@@ -106,8 +106,42 @@ pub fn run_monte_carlo(
     pool: &rayon::ThreadPool,
     mc_scratch: &mut McScratch,
 ) -> McSummary {
+    run_monte_carlo_ranked(
+        graph,
+        policy,
+        values,
+        None,
+        num_rollouts,
+        base_seed,
+        budget,
+        pool,
+        mc_scratch,
+    )
+}
+
+/// Runs `num_rollouts` deterministic parallel Monte Carlo simulations using optional explicit
+/// `tie_ranks` (e.g., `scratch.dist(n)`) so `DesecrationChoose3` tie-breaking matches
+/// [`crate::solve_ssp`] and [`crate::compute_currency_breakdown_from_scratch`] identically.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn run_monte_carlo_ranked(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    num_rollouts: usize,
+    base_seed: u64,
+    budget: f64,
+    pool: &rayon::ThreadPool,
+    mc_scratch: &mut McScratch,
+) -> McSummary {
     let n_states = graph.num_states();
-    if num_rollouts == 0 || n_states == 0 || policy.len() < n_states || values.len() < n_states {
+    if num_rollouts == 0
+        || n_states == 0
+        || policy.len() < n_states
+        || values.len() < n_states
+        || tie_ranks.is_some_and(|r| r.len() < n_states)
+    {
         return McSummary {
             rollouts_completed: 0,
             rollouts_hit_step_limit: 0,
@@ -145,6 +179,7 @@ pub fn run_monte_carlo(
                         graph,
                         policy,
                         values,
+                        tie_ranks,
                         base_seed,
                         rollout_idx,
                         budget,
@@ -209,10 +244,12 @@ pub fn run_monte_carlo(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn simulate_single_rollout(
     graph: &CraftGraph,
     policy: &[u32],
     values: &[f64],
+    tie_ranks: Option<&[u32]>,
     base_seed: u64,
     rollout_idx: u64,
     budget: f64,
@@ -257,7 +294,7 @@ fn simulate_single_rollout(
         state = match action.kind {
             ActionKind::Stochastic => sample_stochastic(outcomes, &mut rng),
             ActionKind::DesecrationChoose3 => {
-                sample_desecration_choose3(outcomes, values, &graph.is_goal, &mut rng)
+                sample_desecration_choose3(outcomes, values, tie_ranks, &graph.is_goal, &mut rng)
             }
         };
     }
@@ -290,14 +327,23 @@ fn sample_stochastic(outcomes: &[Outcome], rng: &mut SplitMix64) -> usize {
 }
 
 /// True sequential weighted draw of 3 distinct outcomes without replacement using **0 scratch bytes**,
-/// breaking exact value ties in favor of `GOAL` states first and then smaller outcome index.
+/// breaking exact value ties using `tie_ranks` (or `GOAL`-first fallback) and then smaller outcome index.
 #[inline]
 fn sample_desecration_choose3(
     outcomes: &[Outcome],
     values: &[f64],
+    tie_ranks: Option<&[u32]>,
     is_goal: &[bool],
     rng: &mut SplitMix64,
 ) -> usize {
+    #[inline]
+    fn rank_of(state: usize, tie_ranks: Option<&[u32]>, is_goal: &[bool]) -> u32 {
+        match tie_ranks {
+            Some(ranks) => ranks[state],
+            None => u32::from(!is_goal[state]),
+        }
+    }
+
     let mut total = 0.0f64;
     let mut pos_count = 0usize;
     let mut best_all_idx = usize::MAX;
@@ -310,7 +356,7 @@ fn sample_desecration_choose3(
             pos_count += 1;
             let next = o.next_state as usize;
             let v = values[next];
-            let rank = u32::from(!is_goal[next]);
+            let rank = rank_of(next, tie_ranks, is_goal);
             if best_all_idx == usize::MAX
                 || is_better_min_ranked(v, rank, idx, best_all_val, best_all_rank, best_all_idx)
             {
@@ -334,11 +380,11 @@ fn sample_desecration_choose3(
     let mut best_idx = i1;
     let s1 = outcomes[i1].next_state as usize;
     let mut best_val = values[s1];
-    let mut best_rank = u32::from(!is_goal[s1]);
+    let mut best_rank = rank_of(s1, tie_ranks, is_goal);
 
     let s2 = outcomes[i2].next_state as usize;
     let v2 = values[s2];
-    let r2 = u32::from(!is_goal[s2]);
+    let r2 = rank_of(s2, tie_ranks, is_goal);
     if is_better_min_ranked(v2, r2, i2, best_val, best_rank, best_idx) {
         best_idx = i2;
         best_val = v2;
@@ -347,7 +393,7 @@ fn sample_desecration_choose3(
 
     let s3 = outcomes[i3].next_state as usize;
     let v3 = values[s3];
-    let r3 = u32::from(!is_goal[s3]);
+    let r3 = rank_of(s3, tie_ranks, is_goal);
     if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
         best_idx = i3;
     }

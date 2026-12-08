@@ -5,12 +5,13 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use poe2_core::{CurrencyId, ItemKey};
+use poe2_core::{AffixSlot, CurrencyId, GoalSpec, ItemKey, ModRequirement, Provenance, Rarity};
 use poe2_solver::{
-    Action, ActionKind, CraftGraph, DesecrationScratch, McScratch, NO_SALVAGE, Outcome,
-    ParetoPoint, SolverScratch, SspConfig, compute_currency_breakdown,
-    compute_currency_breakdown_from_scratch, desecration_expected_min, run_monte_carlo,
-    solve_budget_risk, solve_pareto, solve_ssp,
+    Action, ActionKind, CraftGraph, CraftPool, CraftSolveConfig, CurrencyPriceTable,
+    DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
+    NO_SALVAGE, Outcome, ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec,
+    build_wand_craft_graph, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
+    desecration_expected_min, run_monte_carlo, solve_budget_risk, solve_pareto, solve_ssp,
 };
 
 struct CountingAllocator;
@@ -233,6 +234,125 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
 
     // 6. run_monte_carlo inside pre-warmed rayon worker threads (0 allocs on every worker!)
     verify_rayon_monte_carlo_zero_alloc(&graph, &policy_copy, &values_copy, ssp.expected_cost);
+
+    // 7. Real built PoE 2 Wand CraftGraph solves with 0 heap allocations across all kernels.
+    verify_built_wand_graph_zero_alloc();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_built_wand_graph_zero_alloc() {
+    let pool = CraftPool {
+        item_ilvl: 82,
+        base_id: 1,
+        families: vec![
+            ModFamilySpec {
+                mod_group: 10,
+                name_en: "Spell Damage".to_owned(),
+                name_ru: "Урон от чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0b11,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 80,
+                    weight: 400.0,
+                    desecration_weight: 300.0,
+                    roll_class_weights: vec![],
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость чар".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0b01,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 78,
+                    weight: 350.0,
+                    desecration_weight: 300.0,
+                    roll_class_weights: vec![],
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 99,
+                name_en: "Mana".to_owned(),
+                name_ru: "Мана".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0b100,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 30,
+                    weight: 1_500.0,
+                    desecration_weight: 400.0,
+                    roll_class_weights: vec![],
+                }],
+            },
+        ],
+        essences: vec![],
+        prices: CurrencyPriceTable::default(),
+        current_item: None,
+        current_item_affixes: vec![],
+        entry_bases: vec![EntryBaseOffer {
+            id: "fractured_spell".to_owned(),
+            name_en: "Fractured Spell Wand".to_owned(),
+            name_ru: "Расколотый жезл".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![StartingAffixSpec {
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Fractured,
+            }],
+            price: 20.0,
+            repeatable: true,
+            requires_trade: false,
+        }],
+        goal: GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        },
+        greater_exalt_min_ilvl: 35,
+        perfect_exalt_min_ilvl: 50,
+        allow_homogenising: true,
+        allow_fracturing: true,
+        allow_desecration: true,
+    };
+
+    let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
+    let mut scratch = SolverScratch::for_graph(&built.graph, 32);
+    let mut totals = vec![0.0f64; built.graph.num_currencies()];
+
+    let sol = measure_zero_alloc("wand_graph solve_ssp", || {
+        solve_ssp(&built.graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+    assert!(sol.expected_cost > 0.0 && sol.expected_cost.is_finite());
+
+    let br = measure_zero_alloc("wand_graph breakdown", || {
+        compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals).unwrap()
+    });
+    assert!((br.expected_currency_cost - sol.expected_cost).abs() < 1e-6);
+
+    let budget = measure_zero_alloc("wand_graph budget_risk", || {
+        solve_budget_risk(&built.graph, 120.0, 32, &mut scratch).unwrap()
+    });
+    assert!(budget.prob_within_budget > 0.0);
 }
 
 fn verify_rayon_monte_carlo_zero_alloc(

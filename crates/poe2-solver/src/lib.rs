@@ -8,6 +8,7 @@ pub mod monte_carlo;
 pub mod pareto;
 pub mod scratch;
 pub mod ssp;
+pub mod wand_craft;
 
 pub use breakdown::{
     BreakdownSummary, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
@@ -22,10 +23,17 @@ pub use desecration::{
 pub use graph::{
     ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
 };
-pub use monte_carlo::{McScratch, McSummary, run_monte_carlo};
+pub use monte_carlo::{McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked};
 pub use pareto::{ParetoPoint, solve_pareto};
 pub use scratch::SolverScratch;
 pub use ssp::{SspConfig, SspSolution, solve_ssp};
+pub use wand_craft::{
+    BranchSummary, BuiltWandGraph, CraftCurrency, CraftPool, CraftReport, CraftSolveConfig,
+    CurrencyPriceTable, CurrencyUsage, EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode,
+    EssenceSpec, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, StartingAffixSpec,
+    StrategyKind, StrategyReport, WeightSensitivityReport, build_wand_craft_graph,
+    solve_wand_craft,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

@@ -4,6 +4,8 @@ members = [
     "crates/poe2-core",
     "crates/poe2-solver",
     "crates/poe2-data",
+    "crates/poe2-market",
+    "crates/poe2-vision",
 ]
 
 [workspace.package]
