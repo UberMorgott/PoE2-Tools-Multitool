@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/poe2-core",
+    "crates/poe2-solver",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+poe2-core = { path = "crates/poe2-core" }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+
+[workspace.lints.rust]
+# All library crates enforce #![forbid(unsafe_code)] in src/lib.rs.
+# Workspace uses deny so tests/zero_alloc.rs can allow unsafe strictly on its GlobalAlloc impl.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

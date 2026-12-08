@@ -1,0 +1,296 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use poe2_core::{CurrencyId, ItemKey};
+use poe2_solver::{
+    Action, ActionKind, CraftGraph, DesecrationScratch, McScratch, NO_SALVAGE, Outcome,
+    ParetoPoint, SolverScratch, SspConfig, compute_currency_breakdown,
+    compute_currency_breakdown_from_scratch, desecration_expected_min, run_monte_carlo,
+    solve_budget_risk, solve_pareto, solve_ssp,
+};
+
+struct CountingAllocator;
+
+thread_local! {
+    static COUNTING_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Delegates directly to `std::alloc::System` with identical layouts/pointers,
+// adding only lock-free TLS-guarded atomic counting before forwarding.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ENABLED.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Forwards the caller-validated `layout` directly to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ENABLED.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Forwards the caller-validated `layout` directly to `System::alloc_zeroed`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNTING_ENABLED.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Forwards caller-validated `ptr`, `layout`, and `new_size` directly to `System::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwards caller-validated `ptr` and `layout` directly to `System::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+fn set_thread_counting(enabled: bool) {
+    COUNTING_ENABLED.with(|flag| flag.set(enabled));
+}
+
+fn measure_zero_alloc<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    set_thread_counting(true);
+    let out = black_box(f());
+    set_thread_counting(false);
+    let allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+    assert_eq!(allocs, 0, "{label} performed {allocs} heap allocations");
+    out
+}
+
+fn build_graph() -> CraftGraph {
+    CraftGraph {
+        states: vec![ItemKey::default(); 4],
+        is_goal: vec![false, false, false, true],
+        salvage_value: vec![NO_SALVAGE, NO_SALVAGE, -1.5, NO_SALVAGE],
+        state_action_offsets: vec![0, 2, 3, 4, 4],
+        actions: vec![
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(0),
+                currency_qty: 1.0,
+                outcome_start: 0,
+                outcome_end: 2,
+            },
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(1),
+                currency_qty: 1.0,
+                outcome_start: 2,
+                outcome_end: 3,
+            },
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(2),
+                currency_qty: 1.0,
+                outcome_start: 3,
+                outcome_end: 5,
+            },
+            Action {
+                kind: ActionKind::DesecrationChoose3,
+                currency_id: CurrencyId(3),
+                currency_qty: 1.0,
+                outcome_start: 5,
+                outcome_end: 9,
+            },
+        ],
+        outcomes: vec![
+            Outcome {
+                next_state: 1,
+                weight: 0.45,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 0.55,
+            },
+            Outcome {
+                next_state: 1,
+                weight: 1.0,
+            },
+            Outcome {
+                next_state: 2,
+                weight: 0.5,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 0.5,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 15.0,
+            },
+            Outcome {
+                next_state: 1,
+                weight: 25.0,
+            },
+            Outcome {
+                next_state: 2,
+                weight: 30.0,
+            },
+            Outcome {
+                next_state: 3,
+                weight: 30.0,
+            },
+        ],
+        currency_costs: vec![2.0, 8.0, 3.0, 4.0],
+        start_state: 0,
+        goal_state: 3,
+    }
+}
+
+#[test]
+fn hot_solver_kernels_perform_zero_heap_allocations() {
+    let graph = build_graph();
+    let mut scratch = SolverScratch::for_graph(&graph, 64);
+    let mut desec_scratch = DesecrationScratch::with_capacity(8);
+    let desec_outcomes = [
+        Outcome {
+            next_state: 0,
+            weight: 10.0,
+        },
+        Outcome {
+            next_state: 1,
+            weight: 20.0,
+        },
+        Outcome {
+            next_state: 2,
+            weight: 30.0,
+        },
+        Outcome {
+            next_state: 3,
+            weight: 40.0,
+        },
+        Outcome {
+            next_state: 1,
+            weight: 5.0,
+        },
+    ];
+    let desec_values = [50.0, 20.0, 12.0, 0.0];
+
+    // 1. desecration_expected_min
+    let desec_val = measure_zero_alloc("desecration_expected_min", || {
+        desecration_expected_min(&desec_outcomes, &desec_values, &mut desec_scratch)
+    });
+    assert!(desec_val.is_finite());
+
+    // 2. solve_ssp
+    let ssp = measure_zero_alloc("solve_ssp", || {
+        solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+    assert!(ssp.expected_cost > 0.0 && ssp.expected_cost.is_finite());
+
+    // 3. compute_currency_breakdown_from_scratch AND compute_currency_breakdown
+    let mut totals = [0.0f64; 4];
+    let br_scratch = measure_zero_alloc("compute_currency_breakdown_from_scratch", || {
+        compute_currency_breakdown_from_scratch(&graph, &mut scratch, &mut totals).unwrap()
+    });
+    assert!((br_scratch.expected_currency_cost - ssp.expected_cost).abs() < 1e-8);
+
+    let mut policy_copy = [0u32; 4];
+    let mut values_copy = [0.0f64; 4];
+    scratch.copy_policy_into(&mut policy_copy);
+    scratch.copy_values_into(&mut values_copy);
+
+    let br_ext = measure_zero_alloc("compute_currency_breakdown", || {
+        compute_currency_breakdown(&graph, &policy_copy, &mut scratch, &mut totals).unwrap()
+    });
+    assert!((br_ext.expected_currency_cost - ssp.expected_cost).abs() < 1e-8);
+
+    // 4. solve_budget_risk
+    let budget_res = measure_zero_alloc("solve_budget_risk", || {
+        solve_budget_risk(&graph, 20.0, 64, &mut scratch).unwrap()
+    });
+    assert!(budget_res.prob_within_budget > 0.0 && budget_res.prob_within_budget <= 1.0);
+
+    // 5. solve_pareto (with pre-allocated output Vec)
+    let lambdas = [0.0, 1.0, 5.0, 15.0];
+    let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
+    measure_zero_alloc("solve_pareto", || {
+        solve_pareto(
+            &graph,
+            &lambdas,
+            SspConfig::default(),
+            &mut scratch,
+            &mut frontier,
+        )
+        .unwrap();
+    });
+    assert_ne!(frontier.len(), 0);
+
+    // 6. run_monte_carlo inside pre-warmed rayon worker threads (0 allocs on every worker!)
+    verify_rayon_monte_carlo_zero_alloc(&graph, &policy_copy, &values_copy, ssp.expected_cost);
+}
+
+fn verify_rayon_monte_carlo_zero_alloc(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    expected_cost: f64,
+) {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let num_rollouts = 16_000usize;
+    let mut mc_scratch = McScratch::with_capacity(num_rollouts);
+
+    let warmup = run_monte_carlo(
+        graph,
+        policy,
+        values,
+        1_024,
+        1,
+        20.0,
+        &pool,
+        &mut mc_scratch,
+    );
+    assert_eq!(warmup.rollouts_completed, 1_024);
+
+    let workers_armed = AtomicUsize::new(0);
+    pool.broadcast(|_| {
+        set_thread_counting(true);
+        workers_armed.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(workers_armed.load(Ordering::SeqCst), 4);
+
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    set_thread_counting(true);
+    let mc_summary = black_box(run_monte_carlo(
+        graph,
+        policy,
+        values,
+        num_rollouts,
+        99,
+        20.0,
+        &pool,
+        &mut mc_scratch,
+    ));
+    set_thread_counting(false);
+    let mc_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+
+    pool.broadcast(|_| {
+        set_thread_counting(false);
+    });
+
+    assert_eq!(
+        mc_allocs, 0,
+        "run_monte_carlo performed {mc_allocs} heap allocations on main/worker threads"
+    );
+    assert_eq!(mc_summary.rollouts_completed, num_rollouts);
+    assert_eq!(mc_summary.rollouts_hit_step_limit, 0);
+    assert!((mc_summary.mean - expected_cost).abs() / expected_cost < 0.05);
+}
