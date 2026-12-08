@@ -30,14 +30,17 @@ gh issue create --repo UberMorgott/quality-gate --title "<what broke>" --body "<
 These rules apply to every session and subagent working in `E:\DEV\poe`.
 
 ## 1. Mandatory Codex Peer Discussion & Adversarial Review
+
 - **Design & algorithms first:** Before implementing non-trivial architecture, math/solver changes, data schema formats, or performance refactors, **always discuss options and edge cases with Codex** (`codex-peer` / `agentlink` MCP `discuss` with `with: "codex"`, `folder: "E:\\DEV\\poe"`). Actively challenge assumptions to find the strongest, cleanest solution.
 - **Adversarial review before commit:** Before every non-trivial commit or milestone completion, have Codex review the actual `git diff` / changed files specifically hunting for math bugs, hidden heap allocations, portability leaks, Windows edge cases, and subtle regressions. Fix every valid finding before committing.
 
 ## 2. Mandatory Full Quality Gate (`qgate -All -Full`)
+
 - Run **`qgate -All -Full`** before **every commit and every push**. Never bypass, weaken, or skip the gate.
 - All warnings, clippy lints, formatting (`cargo fmt`), unused dependency checks (`cargo-shear`), license/advisory checks (`cargo-deny`), typos, and secret scans must pass cleanly.
 
 ## 3. Zero Hot-Path Allocations, Zero GC & Maximum Rust Performance
+
 - **Hot solver paths (`poe2-solver`):** **ZERO heap allocations** inside Bellman value iteration, LAO*/LRTDP/TVI sweeps, Desecration expectation, linear visit-count solver, CHVI/budget sweeps, and Monte Carlo rollouts.
   - Pre-allocate all graphs, CSR transition arenas (`state -> action -> outcome`), SoA value/policy arrays, and per-worker `rayon` scratch buffers once during setup.
   - Use compact `Copy` bit-packed state keys (`u128`: 6×20-bit sorted affix IDs + 8-bit item flags), dense `u32` state indices, interned `u16`/`u32` IDs instead of `String`s, and stack-allocated fixed arrays on hot paths.
@@ -46,12 +49,14 @@ These rules apply to every session and subagent working in `E:\DEV\poe`.
 - **No external runtime / GC:** Pure Rust backend + embedded static Vue 3 SPA (`rust-embed`). No Python, Node runtime, or external DLLs required at runtime.
 
 ## 4. 100% Portability & Local Security Contract
+
 - **Portable directory layout:** All runtime files (`data/poe2-craft.db`, `data/config.toml`, `data/cache/`, `data/snapshots/`) MUST resolve relative to `std::env::current_exe()`'s parent directory (with an explicit override flag/env only for tests).
 - **Never write to** `%APPDATA%`, `%LOCALAPPDATA%`, `Documents`, or the Windows Registry. Bundled SQLite (`rusqlite` `bundled`) only.
 - **Dynamic port & local API hardening:** Bind `127.0.0.1:0` (OS-assigned ephemeral port). Never rely on browser `localStorage` for durable state (origin port changes per launch). Protect local HTTP/WS API with `Host`/`Origin` validation + per-launch random session token.
 - **ToS safety (hard line):** Never read game memory, inject input, extract/use `POESESSID`, or call `/api/trade/whisper` programmatically. Only passive `WM_CLIPBOARDUPDATE` (`Ctrl+C`), user-triggered passive window screenshot (`RegisterHotKey`), public economy APIs (`poe.ninja` / `poe2scout`), and rate-limited read-only anonymous Trade2 preview + browser link opening (`pathofexile.com/trade2/search/poe2/{league}/{search_id}`).
 
 ## 5. Architecture & Crate Boundaries
+
 - `crates/poe2-core`: Domain types (canonical `ItemKey(u128)`, affixes, tiers, goals with `K-of-N` & exact roll bounds, `Ctrl+C` item parser). Zero I/O.
 - `crates/poe2-solver`: Pure zero-alloc SSP / LAO* / TVI / `O(M²)` Desecration / Budget-Risk / Pareto / transposed `(I - P_π^T)v = e_0` currency breakdown / `rayon` Monte Carlo engine. Zero I/O.
 - `crates/poe2-data`: Chunked Steam `Bundles2` (`oozextract`) + `.datc64` parser (`dat-schema`), versioned SQLite catalog snapshots, community weights overlay, fallback snapshot.
