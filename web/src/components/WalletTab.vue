@@ -7,6 +7,7 @@ import GameIcon from './GameIcon.vue';
 const props = defineProps<{
   catalog: WandCatalogDto | null;
   wallet: Record<string, number>;
+  walletLoaded: boolean;
   liveScan: WalletScanResponse | null;
   hotkey: string;
   modLang: ModLangMode;
@@ -76,6 +77,7 @@ function iconKind(cat: string): 'currency' | 'omen' | 'essence' | 'bone' {
 }
 
 async function saveWallet(): Promise<void> {
+  if (!props.walletLoaded) return;
   saving.value = true;
   saveMsg.value = '';
   try {
@@ -129,7 +131,7 @@ async function onPaste(ev: ClipboardEvent): Promise<void> {
 }
 
 async function applyScannedToWallet(): Promise<void> {
-  if (!scanResult.value) return;
+  if (!scanResult.value || !props.walletLoaded) return;
   const summed: Record<string, number> = {};
   scanResult.value.items.forEach((item, idx) => {
     const qty = scanCounts[idx];
@@ -181,7 +183,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
           </span>
           <button
             class="btn btn-primary"
-            :disabled="!scanResult.items.length"
+            :disabled="!scanResult.items.length || !walletLoaded || saving"
             @click="applyScannedToWallet"
           >
             Применить в кошелёк
@@ -251,7 +253,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
             <option value="Essences">Сущности (Essences)</option>
             <option value="Abyss">Кости Бездны (Abyss)</option>
           </select>
-          <button class="btn btn-primary" :disabled="saving" @click="saveWallet">
+          <button class="btn btn-primary" :disabled="saving || !walletLoaded" @click="saveWallet">
             {{ saving ? 'Сохранение...' : 'Сохранить кошелёк' }}
           </button>
         </div>

@@ -556,3 +556,138 @@ Item Level: 82\r\n\
     let _ = server.join_handle.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ui_assets_route_status_allowlist_and_market_startup_sync_policy() {
+    let dir = fresh_temp_dir("ui_and_sync");
+    let ui_dir = dir.join("assets").join("ui");
+    fs::create_dir_all(&ui_dir).unwrap();
+    fs::write(ui_dir.join("rare_header_left.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    // Unregistered PNG must NOT be surfaced in status.ui_assets!
+    fs::write(ui_dir.join("unknown_extra.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // 1. /api/status exposes curated ui_assets + background activity flags.
+    let status: Value = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["dump_in_progress"], false);
+    assert_eq!(status["market_sync_in_progress"], false);
+    assert_eq!(status["counts"]["ui_textures"], 1);
+    assert_eq!(
+        status["ui_assets"]["rare_header_left"],
+        "rare_header_left.png"
+    );
+    assert!(status["ui_assets"].get("unknown_extra").is_none());
+
+    // 2. /assets/game/ui/{name} serves PNG with no-cache + CORP and blocks traversal/non-PNG.
+    let bad_ui = client
+        .get(format!("{base}/assets/game/ui/..%2Fpoe2-craft.db"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(bad_ui.status().as_u16(), 200);
+
+    let bad_ui_ext = client
+        .get(format!("{base}/assets/game/ui/rare_header_left.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ui_ext.status().as_u16(), 400);
+
+    let good_ui = client
+        .get(format!("{base}/assets/game/ui/rare_header_left.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_ui.status().as_u16(), 200);
+    assert_eq!(
+        good_ui
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-cache"
+    );
+    assert_eq!(
+        good_ui
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "same-origin"
+    );
+
+    // 3. Startup market sync policy: BuiltinFallback needs sync; fresh non-empty PoeNinja does not;
+    //    stale (>30min) or empty-items Poe2Scout needs sync.
+    assert_eq!(
+        server.state.market_needs_startup_sync().as_deref(),
+        Some("Standard")
+    );
+
+    let now_u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut fresh_items = BTreeMap::new();
+    fresh_items.insert(
+        "divine-orb".to_owned(),
+        poe2_market::CurrencyPriceEntry {
+            id: "divine-orb".to_owned(),
+            name: "Divine Orb".to_owned(),
+            category: "Currency".to_owned(),
+            exalted_value: 1112.0,
+            divine_value: 1.0,
+            volume: 5000.0,
+        },
+    );
+    {
+        let mut guard = server.state.market_prices.write().unwrap();
+        *guard = poe2_market::MarketPrices {
+            league: "Fate of the Vaal".to_owned(),
+            fetched_unix_secs: now_u64,
+            source: poe2_market::PriceSource::PoeNinja,
+            divine_to_exalted: 1112.0,
+            items: fresh_items.clone(),
+        };
+    }
+    assert_eq!(server.state.market_needs_startup_sync(), None);
+
+    {
+        let mut guard = server.state.market_prices.write().unwrap();
+        guard.fetched_unix_secs = now_u64.saturating_sub(31 * 60);
+    }
+    assert_eq!(
+        server.state.market_needs_startup_sync().as_deref(),
+        Some("Fate of the Vaal")
+    );
+
+    {
+        let mut guard = server.state.market_prices.write().unwrap();
+        guard.fetched_unix_secs = now_u64;
+        guard.source = poe2_market::PriceSource::Poe2Scout;
+        guard.items.clear();
+    }
+    assert_eq!(
+        server.state.market_needs_startup_sync().as_deref(),
+        Some("Fate of the Vaal")
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}

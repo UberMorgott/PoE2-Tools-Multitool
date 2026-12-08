@@ -53,7 +53,7 @@ const requiredSuffixes = computed(() =>
 
 <template>
   <div class="poe-tooltip">
-    <div class="poe-tooltip-header">
+    <div class="poe-tooltip-header poe-tooltip-header--rare">
       <div class="poe-tooltip-name">Целевой Жезл Волшебницы</div>
       <div class="poe-tooltip-base">
         <template v-if="primaryBase">
@@ -80,7 +80,7 @@ const requiredSuffixes = computed(() =>
         </div>
       </div>
 
-      <div class="poe-sep" />
+      <div class="poe-sep poe-sep--rare" />
 
       <div v-if="!required.length && !groups.length" class="muted" style="font-size: 0.83rem">
         Добавьте обязательные моды или группу «K из N» ниже
@@ -106,7 +106,7 @@ const requiredSuffixes = computed(() =>
       </template>
 
       <template v-if="requiredSuffixes.length">
-        <div class="poe-sep" v-if="requiredPrefixes.length" />
+        <div class="poe-sep poe-sep--rare" v-if="requiredPrefixes.length" />
         <div class="slot-cap">Суффиксы ({{ requiredSuffixes.length }}/3)</div>
         <div
           v-for="item in requiredSuffixes"
@@ -126,7 +126,7 @@ const requiredSuffixes = computed(() =>
       </template>
 
       <template v-if="groups.length">
-        <div class="poe-sep" />
+        <div class="poe-sep poe-sep--rare" />
         <div v-for="(grp, gi) in groups" :key="`g-${gi}`" class="group-box">
           <div class="slot-cap">
             Любые {{ grp.required_count }} из {{ grp.requirements.length }} (K-of-N)

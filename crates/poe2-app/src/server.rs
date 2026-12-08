@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -17,7 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use poe2_data::{
     CatalogData, CatalogStore, SavedGoal, SnapshotMeta, ensure_catalog_or_fallback,
-    import_from_steam_client,
+    import_from_steam_client, steam_import_is_up_to_date, verified_ui_assets_for_fingerprint,
 };
 use poe2_market::{
     EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
@@ -40,12 +40,14 @@ use crate::catalog_bridge::{
 };
 use crate::error::AppError;
 use crate::portable::{
-    constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, validate_asset_filename,
+    constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, list_extracted_ui_assets,
+    validate_asset_filename,
 };
 
 const DEFAULT_LEAGUE: &str = "Standard";
 const DEFAULT_HOTKEY: &str = "Alt+C";
 const TRADE_CACHE_TTL_SECS: i64 = 300;
+const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
 const PAGE_GATE_COOKIE_NAME: &str = "poe2_page_gate";
 static GOAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +55,13 @@ static GOAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Embed)]
 #[folder = "../../web/dist"]
 struct WebAssets;
+
+/// Non-blocking background activity state broadcast over SSE and exposed in `/api/status`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundActivity {
+    pub dump_in_progress: bool,
+    pub market_sync_in_progress: bool,
+}
 
 /// Real-time Server-Sent Event broadcast to the SPA.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +73,10 @@ pub enum SseMessage {
     WalletScan(WalletScanResponse),
     #[serde(rename = "dump_updated")]
     DumpUpdated(Box<StatusResponse>),
+    #[serde(rename = "market_updated")]
+    MarketUpdated(Box<StatusResponse>),
+    #[serde(rename = "background_state")]
+    BackgroundState(BackgroundActivity),
 }
 
 /// Shared application state across HTTP routes, SSE subscribers, and Windows passive hooks.
@@ -84,6 +97,43 @@ pub struct AppState {
     pub trade2_client: Trade2Client,
     pub events_tx: broadcast::Sender<SseMessage>,
     pub shutdown_tx: watch::Sender<bool>,
+    background_tx: watch::Sender<BackgroundActivity>,
+    dump_lock: Mutex<()>,
+    market_sync_lock: tokio::sync::Mutex<()>,
+}
+
+struct ActivityGuard<'a> {
+    state: &'a AppState,
+    is_dump: bool,
+}
+
+impl<'a> ActivityGuard<'a> {
+    fn dump(state: &'a AppState) -> Self {
+        state.update_background(|b| b.dump_in_progress = true);
+        Self {
+            state,
+            is_dump: true,
+        }
+    }
+
+    fn market(state: &'a AppState) -> Self {
+        state.update_background(|b| b.market_sync_in_progress = true);
+        Self {
+            state,
+            is_dump: false,
+        }
+    }
+}
+
+impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) {
+        if self.is_dump {
+            self.state.update_background(|b| b.dump_in_progress = false);
+        } else {
+            self.state
+                .update_background(|b| b.market_sync_in_progress = false);
+        }
+    }
 }
 
 impl AppState {
@@ -115,6 +165,7 @@ impl AppState {
         let page_gate_token = crate::portable::generate_session_token()?;
         let (events_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = watch::channel(false);
+        let (background_tx, _) = watch::channel(BackgroundActivity::default());
 
         Ok(Arc::new(Self {
             data_dir,
@@ -129,7 +180,27 @@ impl AppState {
             trade2_client,
             events_tx,
             shutdown_tx,
+            background_tx,
+            dump_lock: Mutex::new(()),
+            market_sync_lock: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    fn update_background(&self, mutate: impl FnOnce(&mut BackgroundActivity)) {
+        self.background_tx.send_modify(mutate);
+    }
+
+    /// Returns the active league if cached market prices are missing, fallback, empty, or stale
+    /// (older than 30 minutes) and should be refreshed in the background on startup.
+    #[must_use]
+    pub fn market_needs_startup_sync(&self) -> Option<String> {
+        let prices = self.market_prices.read().ok()?;
+        let now = unix_now_u64();
+        if market_snapshot_needs_sync(&prices, now) {
+            Some(prices.league.clone())
+        } else {
+            None
+        }
     }
 
     /// Triggers graceful server & SSE shutdown.
@@ -160,6 +231,13 @@ impl AppState {
         let wand_bases = wand_bases_sorted(&catalog).len();
         let font_files = list_extracted_assets(&self.data_dir, "fonts", &["ttf", "otf"]);
         let icon_files = list_extracted_assets(&self.data_dir, "icons", &["png"]);
+        let ui_assets = if meta.source == "steam_bundles2" {
+            verified_ui_assets_for_fingerprint(&store, &self.data_dir, &meta.fingerprint)?
+                .unwrap_or_default()
+        } else {
+            list_extracted_ui_assets(&self.data_dir)
+        };
+        let activity = *self.background_tx.borrow();
 
         let saved_game_path = load_setting_string(&store, "game_path")
             .or_else(|| self.game_dir_hint.as_ref().map(|p| p.display().to_string()));
@@ -180,8 +258,12 @@ impl AppState {
                 currencies: catalog.currencies.len() + catalog.omens.len() + catalog.essences.len(),
                 fonts: font_files.len(),
                 icons: icon_files.len(),
+                ui_textures: ui_assets.len(),
             },
             font_files,
+            ui_assets,
+            dump_in_progress: activity.dump_in_progress,
+            market_sync_in_progress: activity.market_sync_in_progress,
             league: prices.league.clone(),
             price_source: prices.source,
             divine_to_exalted: prices.divine_to_exalted,
@@ -192,6 +274,7 @@ impl AppState {
     }
 
     /// Runs a Steam `Bundles2` import into `<data_dir>` and updates in-memory active catalog.
+    /// Skips fast when the active snapshot and assets are already up-to-date (`!force`).
     /// Always refreshes in-memory snapshot from SQLite even if post-commit asset extraction fails.
     ///
     /// # Errors
@@ -201,17 +284,78 @@ impl AppState {
         game_path: &Path,
         force: bool,
     ) -> Result<StatusResponse, AppError> {
+        let _dump_guard = self
+            .dump_lock
+            .lock()
+            .map_err(|_| AppError::Internal("dump lock poisoned".to_owned()))?;
+        self.run_steam_import_locked(game_path, force)
+    }
+
+    /// Startup background Steam import: resolves `game_path` under `dump_lock` so a concurrent
+    /// manual import with a different path can never be reverted by a queued auto-import.
+    ///
+    /// # Errors
+    /// Returns an error if Steam bundle extraction or SQLite publication fails.
+    pub fn run_startup_auto_dump(&self) -> Result<Option<StatusResponse>, AppError> {
+        let _dump_guard = self
+            .dump_lock
+            .lock()
+            .map_err(|_| AppError::Internal("dump lock poisoned".to_owned()))?;
+
+        let saved_game_path = CatalogStore::open(&self.data_dir)
+            .ok()
+            .and_then(|store| load_setting_string(&store, "game_path"))
+            .map(PathBuf::from);
+        let Some(game_path) = saved_game_path
+            .or_else(|| self.game_dir_hint.clone())
+            .or_else(detect_steam_poe2_dir)
+        else {
+            return Ok(None);
+        };
+        let has_index = game_path.join("_.index.bin").is_file()
+            || game_path.join("Bundles2").join("_.index.bin").is_file();
+        if !has_index {
+            return Ok(None);
+        }
+
+        self.run_steam_import_locked(&game_path, false).map(Some)
+    }
+
+    fn run_steam_import_locked(
+        &self,
+        game_path: &Path,
+        force: bool,
+    ) -> Result<StatusResponse, AppError> {
+        // Fast path: skip heavy import & avoid UI spinner flash when DB + assets + memory match.
+        if !force
+            && steam_import_is_up_to_date(game_path, &self.data_dir, true).unwrap_or(false)
+            && let Ok(mut store) = CatalogStore::open(&self.data_dir)
+            && let Ok(Some(db_meta)) = store.active_snapshot_meta()
+        {
+            let mem_matches = self.snapshot_meta.read().is_ok_and(|mem| {
+                mem.id == db_meta.id
+                    && mem.fingerprint == db_meta.fingerprint
+                    && mem.source == db_meta.source
+                    && mem.schema_revision == db_meta.schema_revision
+            });
+            if mem_matches {
+                if let Ok(encoded) = serde_json::to_string(&game_path.display().to_string()) {
+                    let _ = store.set_app_setting("game_path", &encoded);
+                }
+                return self.build_status();
+            }
+        }
+
+        let prev_snapshot_id = self.snapshot_meta.read().ok().map(|m| m.id);
+        let activity_guard = ActivityGuard::dump(self);
         let import_res = import_from_steam_client(game_path, &self.data_dir, true, force);
 
         // Always synchronize in-memory active snapshot with SQLite so a post-promotion asset error
         // never leaves the running server serving a stale snapshot.
+        let mut promoted_new_snapshot = false;
         if let Ok(mut store) = CatalogStore::open(&self.data_dir) {
-            if import_res.is_ok()
-                && let Ok(encoded) = serde_json::to_string(&game_path.display().to_string())
-            {
-                let _ = store.set_app_setting("game_path", &encoded);
-            }
             if let Ok(Some((meta, catalog))) = store.load_active_catalog() {
+                promoted_new_snapshot = prev_snapshot_id != Some(meta.id);
                 if let Ok(mut guard) = self.snapshot_meta.write() {
                     *guard = meta;
                 }
@@ -219,14 +363,106 @@ impl AppState {
                     *guard = catalog;
                 }
             }
+            if (import_res.is_ok() || promoted_new_snapshot)
+                && let Ok(encoded) = serde_json::to_string(&game_path.display().to_string())
+            {
+                let _ = store.set_app_setting("game_path", &encoded);
+            }
         }
 
-        let _report = import_res?;
-        let status = self.build_status()?;
-        let _ = self
-            .events_tx
-            .send(SseMessage::DumpUpdated(Box::new(status.clone())));
-        Ok(status)
+        drop(activity_guard);
+
+        match import_res {
+            Ok(_report) => {
+                let status = self.build_status()?;
+                let _ = self
+                    .events_tx
+                    .send(SseMessage::DumpUpdated(Box::new(status.clone())));
+                Ok(status)
+            }
+            Err(err) => {
+                if promoted_new_snapshot && let Ok(status) = self.build_status() {
+                    let _ = self
+                        .events_tx
+                        .send(SseMessage::DumpUpdated(Box::new(status)));
+                }
+                Err(AppError::from(err))
+            }
+        }
+    }
+
+    /// Synchronizes live `poe.ninja` / `poe2scout` prices for `requested_league`, persists
+    /// them to SQLite, updates in-memory prices, and broadcasts `SseMessage::MarketUpdated`.
+    ///
+    /// When `startup_auto` is `true`, re-checks the currently active league and cache TTL
+    /// under `market_sync_lock` so a queued background sync never reverts a manual league switch.
+    /// Never overwrites a previously cached live snapshot with fallback or empty results.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite persistence or status serialization fails.
+    pub async fn sync_market_prices(
+        &self,
+        requested_league: &str,
+        startup_auto: bool,
+    ) -> Result<MarketPrices, AppError> {
+        let _sync_guard = self.market_sync_lock.lock().await;
+
+        let league = if startup_auto {
+            let current = self
+                .market_prices
+                .read()
+                .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+                .clone();
+            if !market_snapshot_needs_sync(&current, unix_now_u64()) {
+                return Ok(current);
+            }
+            current.league
+        } else {
+            requested_league.trim().to_owned()
+        };
+
+        if league.is_empty() {
+            return Err(AppError::BadRequest("league must not be empty".to_owned()));
+        }
+
+        let activity_guard = ActivityGuard::market(self);
+        let fetched = self
+            .economy_client
+            .fetch_league_prices_or_fallback(&league)
+            .await;
+
+        let mut store = CatalogStore::open(&self.data_dir)?;
+        let applied = if is_live_non_empty_prices(&fetched) {
+            store.set_app_setting("league", &serde_json::to_string(&league)?)?;
+            store.put_market_cache(&league, "economy_prices", &serde_json::to_string(&fetched)?)?;
+            fetched
+        } else {
+            if !startup_auto {
+                store.set_app_setting("league", &serde_json::to_string(&league)?)?;
+            }
+            // Preserve the last live non-empty cached snapshot for this league on network outage.
+            let cached_live = store
+                .get_market_cache(&league, "economy_prices")
+                .ok()
+                .flatten()
+                .and_then(|c| serde_json::from_str::<MarketPrices>(&c.payload_json).ok())
+                .filter(is_live_non_empty_prices);
+            cached_live.unwrap_or_else(|| default_fallback_prices(&league))
+        };
+
+        if let Ok(mut guard) = self.market_prices.write() {
+            *guard = applied.clone();
+        }
+
+        drop(activity_guard);
+
+        if let Ok(status) = self.build_status() {
+            let _ = self
+                .events_tx
+                .send(SseMessage::MarketUpdated(Box::new(status)));
+        }
+
+        Ok(applied)
     }
 
     /// Parses clipboard text against active catalog and broadcasts an SSE `clipboard_item` event.
@@ -392,6 +628,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(handle_index))
         .route("/assets/game/fonts/{name}", get(handle_game_font))
         .route("/assets/game/icons/{name}", get(handle_game_icon))
+        .route("/assets/game/ui/{name}", get(handle_game_ui))
         .route("/assets/{*path}", get(handle_embedded_asset))
         .route("/favicon.svg", get(handle_favicon))
         .nest("/api", api_routes)
@@ -639,14 +876,35 @@ async fn handle_game_font(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    serve_game_asset(&state.data_dir, "fonts", &name, &["ttf", "otf"]).await
+    serve_game_asset(
+        &state.data_dir,
+        "fonts",
+        &name,
+        &["ttf", "otf"],
+        "public, max-age=86400",
+    )
+    .await
 }
 
 async fn handle_game_icon(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    serve_game_asset(&state.data_dir, "icons", &name, &["png"]).await
+    serve_game_asset(
+        &state.data_dir,
+        "icons",
+        &name,
+        &["png"],
+        "public, max-age=86400",
+    )
+    .await
+}
+
+async fn handle_game_ui(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    serve_game_asset(&state.data_dir, "ui", &name, &["png"], "no-cache").await
 }
 
 async fn serve_game_asset(
@@ -654,6 +912,7 @@ async fn serve_game_asset(
     subdir: &str,
     name: &str,
     allowed_exts: &[&str],
+    cache_control: &'static str,
 ) -> Response {
     if !validate_asset_filename(name, allowed_exts) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -678,10 +937,8 @@ async fn serve_game_asset(
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
     );
-    resp.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
     resp
 }
 
@@ -697,6 +954,8 @@ pub struct CatalogCounts {
     pub currencies: usize,
     pub fonts: usize,
     pub icons: usize,
+    #[serde(default)]
+    pub ui_textures: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -710,6 +969,12 @@ pub struct StatusResponse {
     pub steam_detected_path: Option<String>,
     pub counts: CatalogCounts,
     pub font_files: Vec<String>,
+    #[serde(default)]
+    pub ui_assets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dump_in_progress: bool,
+    #[serde(default)]
+    pub market_sync_in_progress: bool,
     pub league: String,
     pub price_source: PriceSource,
     pub divine_to_exalted: f64,
@@ -932,22 +1197,7 @@ async fn handle_market_sync(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MarketSyncRequest>,
 ) -> Result<Json<MarketPrices>, AppError> {
-    let league = req.league.trim();
-    if league.is_empty() {
-        return Err(AppError::BadRequest("league must not be empty".to_owned()));
-    }
-    let prices = state
-        .economy_client
-        .fetch_league_prices_or_fallback(league)
-        .await;
-
-    let mut store = CatalogStore::open(&state.data_dir)?;
-    store.set_app_setting("league", &serde_json::to_string(league)?)?;
-    store.put_market_cache(league, "economy_prices", &serde_json::to_string(&prices)?)?;
-
-    if let Ok(mut guard) = state.market_prices.write() {
-        *guard = prices.clone();
-    }
+    let prices = state.sync_market_prices(&req.league, false).await?;
     Ok(Json(prices))
 }
 
@@ -1334,6 +1584,7 @@ async fn handle_sse_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let mut rx = state.events_tx.subscribe();
+    let mut bg_rx = state.background_tx.subscribe();
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let (tx, stream_rx) = tokio::sync::mpsc::channel(32);
 
@@ -1341,6 +1592,18 @@ async fn handle_sse_events(
         if *shutdown_rx.borrow() {
             return;
         }
+
+        // Immediately emit current authoritative background activity state on SSE connect.
+        let initial_bg = SseMessage::BackgroundState(*bg_rx.borrow_and_update());
+        if let Ok(data) = serde_json::to_string(&initial_bg)
+            && tx
+                .send(Ok(Event::default().event("background_state").data(data)))
+                .await
+                .is_err()
+        {
+            return;
+        }
+
         loop {
             let ev = tokio::select! {
                 biased;
@@ -1349,6 +1612,12 @@ async fn handle_sse_events(
                         break;
                     }
                     continue;
+                }
+                bg_changed = bg_rx.changed() => {
+                    if bg_changed.is_err() {
+                        break;
+                    }
+                    SseMessage::BackgroundState(*bg_rx.borrow_and_update())
                 }
                 msg = rx.recv() => match msg {
                     Ok(ev) => ev,
@@ -1361,6 +1630,8 @@ async fn handle_sse_events(
                 SseMessage::ClipboardItem(_) => "clipboard_item",
                 SseMessage::WalletScan(_) => "wallet_scan",
                 SseMessage::DumpUpdated(_) => "dump_updated",
+                SseMessage::MarketUpdated(_) => "market_updated",
+                SseMessage::BackgroundState(_) => "background_state",
             };
             let Ok(data) = serde_json::to_string(&ev) else {
                 continue;
@@ -1391,10 +1662,25 @@ fn load_setting_string(store: &CatalogStore, key: &str) -> Option<String> {
     serde_json::from_str::<String>(&raw).ok()
 }
 
-fn unix_now_secs() -> i64 {
+fn is_live_non_empty_prices(prices: &MarketPrices) -> bool {
+    prices.source != PriceSource::BuiltinFallback && !prices.items.is_empty()
+}
+
+fn market_snapshot_needs_sync(prices: &MarketPrices, now_unix_secs: u64) -> bool {
+    if !is_live_non_empty_prices(prices) || prices.fetched_unix_secs == 0 {
+        return true;
+    }
+    now_unix_secs.saturating_sub(prices.fetched_unix_secs) >= MARKET_CACHE_MAX_AGE_SECS
+}
+
+fn unix_now_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |d| d.as_secs())
+}
+
+fn unix_now_secs() -> i64 {
+    i64::try_from(unix_now_u64()).unwrap_or(i64::MAX)
 }
 
 const LOCKED_PAGE_HTML: &str = r#"<!doctype html>

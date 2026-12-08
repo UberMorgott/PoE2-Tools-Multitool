@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use poe2_data::{
-    CatalogStore, ResolvedWeight, default_wand_weight_overlay, ensure_catalog_or_fallback,
-    filter_overlay_to_catalog, import_from_steam_client, resolve_effective_weight,
+    CatalogStore, ResolvedWeight, UI_ASSET_SPECS, dds_path_to_png_filename,
+    default_wand_weight_overlay, ensure_catalog_or_fallback, filter_overlay_to_catalog,
+    import_from_steam_client, resolve_effective_weight, steam_import_is_up_to_date,
 };
 
 const DEFAULT_STEAM_GAME_DIR: &str = r"D:\Steam\steamapps\common\Path of Exile 2";
@@ -108,8 +109,15 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         report.assets.icons_extracted > 0,
         "expected decoded PNG icons"
     );
+    assert_eq!(
+        report.assets.ui_extracted,
+        UI_ASSET_SPECS.len(),
+        "expected all {} curated PoE 2 UI frame/separator textures to extract; got {:?}",
+        UI_ASSET_SPECS.len(),
+        report.assets.ui_assets
+    );
 
-    // Verify fonts and PNG icons exist on disk and have valid headers.
+    // Verify fonts, PNG icons, and UI frame textures exist on disk and have valid headers.
     let fonts_dir = tmp.0.join("assets").join("fonts");
     let first_font = fs::read(fonts_dir.join(&report.assets.font_files[0])).unwrap();
     assert!(first_font.len() > 1024);
@@ -117,6 +125,18 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
     let icons_dir = tmp.0.join("assets").join("icons");
     let first_icon = fs::read(icons_dir.join(&report.assets.icon_files[0])).unwrap();
     assert_eq!(&first_icon[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let ui_dir = tmp.0.join("assets").join("ui");
+    for spec in UI_ASSET_SPECS {
+        let filename = report.assets.ui_assets.get(spec.role).unwrap();
+        assert_eq!(filename, spec.filename);
+        let ui_png = fs::read(ui_dir.join(filename)).unwrap();
+        assert_eq!(
+            &ui_png[..8],
+            &[137, 80, 78, 71, 13, 10, 26, 10],
+            "UI asset {filename} must be a valid PNG"
+        );
+    }
 
     // Verify SQLite roundtrip, RU localization, `.it` inherited tags, and calibrated overlay overlap.
     let mut store = CatalogStore::open(&tmp.0).unwrap();
@@ -130,6 +150,32 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         .iter()
         .filter(|b| b.item_class_id.eq_ignore_ascii_case("Wand") && b.name_ru.is_some())
         .count();
+    let craftable_wands: Vec<_> = loaded
+        .base_items
+        .iter()
+        .filter(|b| {
+            b.item_class_id.eq_ignore_ascii_case("Wand")
+                && !b.id.to_ascii_lowercase().contains("unique")
+        })
+        .collect();
+    assert_eq!(
+        craftable_wands.len(),
+        13,
+        "expected all 13 craftable PoE 2 Wand bases"
+    );
+    for wand in &craftable_wands {
+        let dds = wand
+            .dds_icon
+            .as_deref()
+            .unwrap_or_else(|| panic!("Wand {} missing dds_icon", wand.id));
+        let png_name = dds_path_to_png_filename(dds);
+        assert!(
+            icons_dir.join(&png_name).is_file(),
+            "Wand {} ({}) PNG icon missing on disk: {png_name}",
+            wand.id,
+            wand.name_en
+        );
+    }
     let ru_mods = loaded.mods.iter().filter(|m| m.name_ru.is_some()).count();
     assert!(ru_wands > 0, "expected Russian Wand base names");
     assert!(ru_mods > 0, "expected Russian Mod names");
@@ -231,8 +277,19 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         ResolvedWeight::Known { weight, .. } if (weight - 300.0).abs() < 1e-9
     ));
 
-    // Third import with assets already extracted must reuse both snapshot and assets.
+    // Fast-path check + third import with assets already extracted must reuse both snapshot and assets.
+    assert!(steam_import_is_up_to_date(&game_root, &tmp.0, true).unwrap());
     let report3 = import_from_steam_client(&game_root, &tmp.0, true, false).unwrap();
     assert!(report3.reused_existing_snapshot);
     assert_eq!(report3.assets.icons_extracted, 0);
+    assert_eq!(report3.assets.ui_extracted, 0);
+
+    // Deleting a single extracted UI texture invalidates the fast-path and recovers without re-parsing .datc64.
+    fs::remove_file(ui_dir.join("rare_header_left.png")).unwrap();
+    assert!(!steam_import_is_up_to_date(&game_root, &tmp.0, true).unwrap());
+    let report4 = import_from_steam_client(&game_root, &tmp.0, true, false).unwrap();
+    assert!(report4.reused_existing_snapshot);
+    assert_eq!(report4.assets.ui_extracted, UI_ASSET_SPECS.len());
+    assert!(ui_dir.join("rare_header_left.png").is_file());
+    assert!(steam_import_is_up_to_date(&game_root, &tmp.0, true).unwrap());
 }

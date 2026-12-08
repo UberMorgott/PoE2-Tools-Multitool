@@ -8,11 +8,14 @@ pub mod fallback;
 pub mod snapshot;
 pub mod weights;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use assets::{AssetExtractReport, dds_path_to_png_filename, extract_local_assets};
+pub use assets::{
+    AssetExtractReport, UI_ASSET_SPECS, UiAssetSpec, dds_path_to_png_filename, extract_local_assets,
+};
 pub use bundles::{BundleIndex, IndexFingerprint};
 pub use dat64::{
     BaseItemRecord, CatalogData, CurrencyRecord, EssenceModRecord, EssenceRecord, ItemClassRecord,
@@ -30,6 +33,14 @@ pub use weights::{
 };
 
 const ASSETS_FINGERPRINT_KEY: &str = "assets_fingerprint";
+const ASSETS_REVISION: &str = "v2-ui-frames";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AssetsMarker {
+    revision: String,
+    fingerprint: String,
+    ui_files: Vec<String>,
+}
 
 /// Result summary returned by [`import_from_steam_client`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,14 +69,95 @@ fn resolve_bundles_root(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Resolves verified UI assets (`role -> filename`) for the active snapshot by intersecting the
+/// recorded assets marker for `active_fingerprint` with known [`UI_ASSET_SPECS`] and existing
+/// files on disk. Returns `None` if no matching marker is stored for `active_fingerprint`.
+///
+/// # Errors
+/// Returns an error if SQLite settings cannot be read.
+pub fn verified_ui_assets_for_fingerprint(
+    store: &CatalogStore,
+    data_dir: &Path,
+    active_fingerprint: &str,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let Some(saved) = store.get_app_setting(ASSETS_FINGERPRINT_KEY)? else {
+        return Ok(None);
+    };
+    let Ok(marker) = serde_json::from_str::<AssetsMarker>(&saved) else {
+        return Ok(None);
+    };
+    if marker.revision != ASSETS_REVISION || marker.fingerprint != active_fingerprint {
+        return Ok(None);
+    }
+    let recorded: BTreeSet<&str> = marker.ui_files.iter().map(String::as_str).collect();
+    let ui_dir = data_dir.join("assets").join("ui");
+    let mut out = BTreeMap::new();
+    for spec in UI_ASSET_SPECS {
+        if recorded.contains(spec.filename) && ui_dir.join(spec.filename).is_file() {
+            out.insert(spec.role.to_owned(), spec.filename.to_owned());
+        }
+    }
+    Ok(Some(out))
+}
+
+fn save_assets_marker(
+    store: &mut CatalogStore,
+    fp: &str,
+    report: &AssetExtractReport,
+) -> Result<()> {
+    let marker = AssetsMarker {
+        revision: ASSETS_REVISION.to_owned(),
+        fingerprint: fp.to_owned(),
+        ui_files: report.ui_assets.values().cloned().collect(),
+    };
+    store.set_app_setting(ASSETS_FINGERPRINT_KEY, &serde_json::to_string(&marker)?)
+}
+
 fn assets_ready_for_fingerprint(store: &CatalogStore, data_dir: &Path, fp: &str) -> Result<bool> {
-    let saved = store.get_app_setting(ASSETS_FINGERPRINT_KEY)?;
-    let expected = serde_json::to_string(fp)?;
-    if saved.as_deref() != Some(expected.as_str()) {
+    let Some(saved) = store.get_app_setting(ASSETS_FINGERPRINT_KEY)? else {
+        return Ok(false);
+    };
+    let Ok(marker) = serde_json::from_str::<AssetsMarker>(&saved) else {
+        return Ok(false);
+    };
+    if marker.revision != ASSETS_REVISION || marker.fingerprint != fp {
         return Ok(false);
     }
-    Ok(data_dir.join("assets").join("fonts").is_dir()
-        && data_dir.join("assets").join("icons").is_dir())
+    let assets_dir = data_dir.join("assets");
+    let ui_dir = assets_dir.join("ui");
+    if !assets_dir.join("fonts").is_dir() || !assets_dir.join("icons").is_dir() || !ui_dir.is_dir()
+    {
+        return Ok(false);
+    }
+    Ok(marker.ui_files.iter().all(|f| ui_dir.join(f).is_file()))
+}
+
+/// Fast check (without deserializing the full catalog) whether `<data_dir>` already has an
+/// up-to-date active Steam snapshot and extracted assets for `game_or_bundles_root`.
+///
+/// # Errors
+/// Returns an error if the bundle index cannot be fingerprinted or SQLite cannot be read.
+pub fn steam_import_is_up_to_date(
+    game_or_bundles_root: &Path,
+    data_dir: &Path,
+    extract_assets: bool,
+) -> Result<bool> {
+    let bundles_root = resolve_bundles_root(game_or_bundles_root);
+    let quick_fp = BundleIndex::fingerprint_path(&bundles_root)?.to_hex_string();
+    let store = CatalogStore::open(data_dir)?;
+    let Some(meta) = store.active_snapshot_meta()? else {
+        return Ok(false);
+    };
+    if meta.fingerprint != quick_fp
+        || meta.source != "steam_bundles2"
+        || meta.schema_revision != SCHEMA_REVISION
+    {
+        return Ok(false);
+    }
+    if extract_assets && !assets_ready_for_fingerprint(&store, data_dir, &quick_fp)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Imports a verified `PoE` 2 crafting catalog and local UI assets from a Steam client directory
@@ -90,17 +182,21 @@ pub fn import_from_steam_client(
         && meta.source == "steam_bundles2"
         && meta.schema_revision == SCHEMA_REVISION
     {
-        let assets = if extract_assets
-            && !assets_ready_for_fingerprint(&store, data_dir, &quick_fp)?
-        {
-            let index = BundleIndex::open(&bundles_root)?;
-            let report = extract_local_assets(&index, &existing, data_dir)?;
-            index.verify_unchanged()?;
-            store.set_app_setting(ASSETS_FINGERPRINT_KEY, &serde_json::to_string(&quick_fp)?)?;
-            report
-        } else {
-            AssetExtractReport::default()
-        };
+        let assets =
+            if extract_assets && !assets_ready_for_fingerprint(&store, data_dir, &quick_fp)? {
+                let index = BundleIndex::open(&bundles_root)?;
+                if index.fingerprint().to_hex_string() != quick_fp {
+                    return Err(DataError::Validation(
+                        "Steam Bundles2 changed during asset extraction; retry import".to_owned(),
+                    ));
+                }
+                let report = extract_local_assets(&index, &existing, data_dir)?;
+                index.verify_unchanged()?;
+                save_assets_marker(&mut store, &quick_fp, &report)?;
+                report
+            } else {
+                AssetExtractReport::default()
+            };
 
         let wand_bases = existing
             .base_items
@@ -147,7 +243,7 @@ pub fn import_from_steam_client(
     let assets = if extract_assets {
         let report = extract_local_assets(&index, &catalog, data_dir)?;
         index.verify_unchanged()?;
-        store.set_app_setting(ASSETS_FINGERPRINT_KEY, &serde_json::to_string(&fp)?)?;
+        save_assets_marker(&mut store, &fp, &report)?;
         report
     } else {
         AssetExtractReport::default()

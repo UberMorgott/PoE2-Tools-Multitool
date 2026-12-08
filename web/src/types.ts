@@ -11,6 +11,12 @@ export interface CatalogCounts {
   currencies: number;
   fonts: number;
   icons: number;
+  ui_textures: number;
+}
+
+export interface BackgroundActivity {
+  dump_in_progress: boolean;
+  market_sync_in_progress: boolean;
 }
 
 export interface StatusResponse {
@@ -23,6 +29,9 @@ export interface StatusResponse {
   steam_detected_path: string | null;
   counts: CatalogCounts;
   font_files: string[];
+  ui_assets: Record<string, string>;
+  dump_in_progress: boolean;
+  market_sync_in_progress: boolean;
   league: string;
   price_source: 'PoeNinja' | 'Poe2Scout' | 'BuiltinFallback';
   divine_to_exalted: number;

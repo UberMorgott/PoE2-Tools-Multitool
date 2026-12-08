@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
@@ -176,4 +177,18 @@ pub fn list_extracted_assets(data_dir: &Path, subdir: &str, allowed_exts: &[&str
     }
     names.sort();
     names
+}
+
+/// Lists curated `PoE` 2 UI frame/separator assets present in `<data_dir>/assets/ui/`,
+/// returning a deterministic `role -> filename` map strictly filtered against known roles.
+#[must_use]
+pub fn list_extracted_ui_assets(data_dir: &Path) -> BTreeMap<String, String> {
+    let dir = data_dir.join("assets").join("ui");
+    let mut out = BTreeMap::new();
+    for spec in poe2_data::UI_ASSET_SPECS {
+        if validate_asset_filename(spec.filename, &["png"]) && dir.join(spec.filename).is_file() {
+            out.insert(spec.role.to_owned(), spec.filename.to_owned());
+        }
+    }
+    out
 }

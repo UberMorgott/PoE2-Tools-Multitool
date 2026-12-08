@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;
@@ -6,11 +8,14 @@ use std::sync::Arc;
 
 use poe2_app::{InstanceLock, resolve_data_dir, start_server, tray, win_hooks};
 
+#[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
     data_dir: Option<PathBuf>,
     game_dir: Option<PathBuf>,
     no_tray: bool,
     no_browser: bool,
+    no_auto_dump: bool,
+    no_auto_sync: bool,
     print_url: bool,
 }
 
@@ -21,6 +26,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         game_dir: None,
         no_tray: false,
         no_browser: false,
+        no_auto_dump: false,
+        no_auto_sync: false,
         print_url: false,
     };
     while let Some(arg) = args.next() {
@@ -39,10 +46,12 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             }
             "--no-tray" => out.no_tray = true,
             "--no-browser" => out.no_browser = true,
+            "--no-auto-dump" => out.no_auto_dump = true,
+            "--no-auto-sync" => out.no_auto_sync = true,
             "--print-url" => out.print_url = true,
             "--help" | "-h" => {
                 println!(
-                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--print-url]"
+                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--no-auto-dump] [--no-auto-sync] [--print-url]"
                 );
                 std::process::exit(0);
             }
@@ -104,6 +113,26 @@ fn main() -> ExitCode {
     }
     if !cli.no_browser {
         win_hooks::open_url_in_browser(&launch_url);
+    }
+
+    // Automatically create or refresh the local Steam dump (and Wand/Currency PNG icons + game
+    // fonts + UI frame textures) in the background on first launch or whenever PoE 2 updates.
+    if !cli.no_auto_dump {
+        let state_for_dump = Arc::clone(&running.state);
+        rt.spawn_blocking(move || {
+            let _ = state_for_dump.run_startup_auto_dump();
+        });
+    }
+
+    // Automatically synchronize live poe.ninja / poe2scout rates in the background if missing,
+    // fallback, or older than 30 minutes.
+    if !cli.no_auto_sync {
+        let state_for_sync = Arc::clone(&running.state);
+        rt.spawn(async move {
+            if let Some(league) = state_for_sync.market_needs_startup_sync() {
+                let _ = state_for_sync.sync_market_prices(&league, true).await;
+            }
+        });
     }
 
     // Wire Ctrl+C to graceful shutdown.

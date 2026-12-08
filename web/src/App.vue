@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue';
-import { api, getSessionToken, initSessionToken, injectGameFonts } from './api';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import {
+  api,
+  getSessionToken,
+  initSessionToken,
+  injectGameFonts,
+  injectGameUiAssets,
+} from './api';
 import CraftLabTab from './components/CraftLabTab.vue';
 import DataWeightsTab from './components/DataWeightsTab.vue';
 import TradeTab from './components/TradeTab.vue';
 import WalletTab from './components/WalletTab.vue';
 import type {
+  BackgroundActivity,
   ClipboardMatchResponse,
   CustomEntryOfferInput,
   ModLangMode,
@@ -21,10 +28,12 @@ type TabId = 'craft' | 'trade' | 'wallet' | 'data';
 const activeTab = ref<TabId>('craft');
 const modLang = ref<ModLangMode>('ru');
 const bootError = ref('');
+const walletLoadError = ref('');
 
 const status = ref<StatusResponse | null>(null);
 const catalog = ref<WandCatalogDto | null>(null);
 const wallet = ref<Record<string, number>>({});
+const walletLoaded = ref(false);
 const savedGoals = ref<SavedGoal[]>([]);
 const lastSolve = ref<SolveResponse | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
@@ -40,34 +49,91 @@ const pendingTradeSearch = ref<{
   breakEvenDiv: number | null;
 } | null>(null);
 const sseConnected = ref(false);
+const sseBgSynced = ref(false);
 const marketRevision = ref(0);
+const backgroundActivity = ref<BackgroundActivity>({
+  dump_in_progress: false,
+  market_sync_in_progress: false,
+});
+
+const backgroundLabel = computed(() => {
+  const { dump_in_progress, market_sync_in_progress } = backgroundActivity.value;
+  if (dump_in_progress && market_sync_in_progress) return 'Импорт Steam и синхронизация цен…';
+  if (dump_in_progress) return 'Импорт базы Steam…';
+  if (market_sync_in_progress) return 'Синхронизация цен poe.ninja…';
+  return '';
+});
 
 let eventSource: EventSource | null = null;
+let catalogSeq = 0;
+let lastMarketSig: string | null = null;
 
-async function refreshAll(): Promise<void> {
-  bootError.value = '';
-  try {
-    const [st, cat, wal, goals] = await Promise.all([
-      api.getStatus(),
-      api.getWandCatalog(),
-      api.getWallet(),
-      api.listGoals(),
-    ]);
-    status.value = st;
-    catalog.value = cat;
-    wallet.value = wal.balances;
-    savedGoals.value = goals;
-    injectGameFonts(st.font_files);
-  } catch (err) {
-    bootError.value = err instanceof Error ? err.message : String(err);
+function marketSignature(st: StatusResponse): string {
+  return `${st.league}:${st.price_source}:${st.last_market_sync}:${st.divine_to_exalted}`;
+}
+
+function applyStatus(st: StatusResponse): void {
+  const nextSig = marketSignature(st);
+  const marketChanged = lastMarketSig !== null && lastMarketSig !== nextSig;
+  lastMarketSig = nextSig;
+
+  status.value = st;
+  // Once SSE watch stream is connected, it is the strictly ordered source of truth for background flags.
+  if (!sseConnected.value || !sseBgSynced.value) {
+    backgroundActivity.value = {
+      dump_in_progress: Boolean(st.dump_in_progress),
+      market_sync_in_progress: Boolean(st.market_sync_in_progress),
+    };
+  }
+  injectGameFonts(st.font_files);
+  injectGameUiAssets(st.ui_assets, `${st.snapshot_id}-${st.counts.ui_textures}`);
+  if (marketChanged) {
+    marketRevision.value += 1;
   }
 }
 
-async function refreshCatalogOnly(): Promise<void> {
-  const [st, cat] = await Promise.all([api.getStatus(), api.getWandCatalog()]);
-  status.value = st;
-  catalog.value = cat;
-  injectGameFonts(st.font_files);
+async function loadWallet(): Promise<void> {
+  try {
+    const wal = await api.getWallet();
+    wallet.value = wal.balances;
+    walletLoaded.value = true;
+    walletLoadError.value = '';
+  } catch (err) {
+    walletLoadError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function loadGoals(): Promise<void> {
+  try {
+    savedGoals.value = await api.listGoals();
+  } catch {
+    // Saved goals list is non-blocking; wallet and catalog stay usable.
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  bootError.value = '';
+  await Promise.all([
+    refreshCatalogOnly(true).catch((err) => {
+      bootError.value = err instanceof Error ? err.message : String(err);
+    }),
+    loadWallet(),
+    loadGoals(),
+  ]);
+}
+
+async function refreshCatalogOnly(propagateError = false): Promise<void> {
+  const seq = ++catalogSeq;
+  try {
+    const [st, cat] = await Promise.all([api.getStatus(), api.getWandCatalog()]);
+    if (seq !== catalogSeq) return;
+    bootError.value = '';
+    catalog.value = cat;
+    applyStatus(st);
+  } catch (err) {
+    if (propagateError) throw err;
+    // Ignore transient background refresh errors; next SSE event or user action will recover.
+  }
 }
 
 async function refreshGoals(): Promise<void> {
@@ -78,12 +144,16 @@ function connectEvents(): void {
   const token = getSessionToken();
   if (!token) return;
   eventSource?.close();
+  sseBgSynced.value = false;
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   es.onopen = () => {
     sseConnected.value = true;
+    // Always reconcile status/catalog on open (first connect & reconnects) so no event is missed.
+    void refreshCatalogOnly();
   };
   es.onerror = () => {
     sseConnected.value = false;
+    sseBgSynced.value = false;
   };
   es.addEventListener('clipboard_item', (ev) => {
     try {
@@ -104,7 +174,24 @@ function connectEvents(): void {
       // ignore malformed SSE frame
     }
   });
+  es.addEventListener('background_state', (ev) => {
+    try {
+      const msg = JSON.parse((ev as MessageEvent).data) as { payload: BackgroundActivity };
+      if (msg.payload) {
+        sseBgSynced.value = true;
+        backgroundActivity.value = {
+          dump_in_progress: Boolean(msg.payload.dump_in_progress),
+          market_sync_in_progress: Boolean(msg.payload.market_sync_in_progress),
+        };
+      }
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
   es.addEventListener('dump_updated', () => {
+    void refreshCatalogOnly();
+  });
+  es.addEventListener('market_updated', () => {
     void refreshCatalogOnly();
   });
   eventSource = es;
@@ -112,7 +199,6 @@ function connectEvents(): void {
 
 async function handleLeagueSynced(): Promise<void> {
   await refreshCatalogOnly();
-  marketRevision.value += 1;
 }
 
 function handleCheckTrade(payload: {
@@ -153,8 +239,8 @@ function fmtSolveTime(ms: number): string {
 
 onMounted(async () => {
   initSessionToken();
-  await refreshAll();
   connectEvents();
+  await refreshAll();
 });
 
 onUnmounted(() => {
@@ -178,6 +264,10 @@ onUnmounted(() => {
       </div>
 
       <div class="topbar-meta">
+        <span v-if="backgroundLabel" class="pill syncing" role="status" aria-live="polite">
+          <span class="sync-dot" aria-hidden="true" />
+          {{ backgroundLabel }}
+        </span>
         <span class="pill" :class="{ live: sseConnected }">
           {{ sseConnected ? '● Копайлот активен' : '○ Ожидание SSE' }}
         </span>
@@ -214,6 +304,10 @@ onUnmounted(() => {
     <div v-if="bootError" class="alert alert-error" style="margin-top: 12px">
       Ошибка подключения к локальному серверу: {{ bootError }}
     </div>
+    <div v-if="walletLoadError" class="alert alert-error" style="margin-top: 8px">
+      Не удалось загрузить кошелёк из SQLite (сохранение заблокировано для защиты данных):
+      {{ walletLoadError }}
+    </div>
 
     <main>
       <CraftLabTab
@@ -248,6 +342,7 @@ onUnmounted(() => {
         v-show="activeTab === 'wallet'"
         :catalog="catalog"
         :wallet="wallet"
+        :wallet-loaded="walletLoaded"
         :live-scan="liveScan"
         :hotkey="status?.hotkey ?? 'Alt+C'"
         :mod-lang="modLang"

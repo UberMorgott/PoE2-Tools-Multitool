@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,115 @@ use crate::error::{DataError, Result};
 const MAX_ICON_DIMENSION: u32 = 4096;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Summary of extracted local font and PNG icon assets under `<data_dir>/assets/`.
+/// Specification of a curated `PoE` 2 UI frame / separator texture extracted from `Bundles2`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct UiAssetSpec {
+    pub role: &'static str,
+    pub filename: &'static str,
+    pub candidate_paths: &'static [&'static str],
+}
+
+/// Curated set of 12 crisp `PoE` 2 item tooltip header & separator textures (4K preferred, SD fallback).
+pub const UI_ASSET_SPECS: &[UiAssetSpec] = &[
+    UiAssetSpec {
+        role: "rare_header_left",
+        filename: "rare_header_left.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderrareleft.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderrareleft.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "rare_header_mid",
+        filename: "rare_header_mid.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderraremiddle.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderraremiddle.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "rare_header_right",
+        filename: "rare_header_right.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderrareright.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderrareright.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "rare_separator",
+        filename: "rare_separator.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsseparatorrare.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsseparatorrare.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "normal_header_left",
+        filename: "normal_header_left.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderdoublenormalleft.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderdoublenormalleft.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "normal_header_mid",
+        filename: "normal_header_mid.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderdoublenormalmiddle.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderdoublenormalmiddle.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "normal_header_right",
+        filename: "normal_header_right.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheaderdoublenormalright.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheaderdoublenormalright.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "normal_separator",
+        filename: "normal_separator.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsseparatorwhite.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsseparatorwhite.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "magic_header_left",
+        filename: "magic_header_left.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheadermagicleft.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheadermagicleft.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "magic_header_mid",
+        filename: "magic_header_mid.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheadermagicmiddle.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheadermagicmiddle.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "magic_header_right",
+        filename: "magic_header_right.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsheadermagicright.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsheadermagicright.dds",
+        ],
+    },
+    UiAssetSpec {
+        role: "magic_separator",
+        filename: "magic_separator.png",
+        candidate_paths: &[
+            "art/textures/interface/2d/2dart/uiimages/ingame/4k/itemsseparatormagic.dds",
+            "art/textures/interface/2d/2dart/uiimages/ingame/itemsseparatormagic.dds",
+        ],
+    },
+];
+
+/// Summary of extracted local font, PNG icon, and UI frame assets under `<data_dir>/assets/`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AssetExtractReport {
     pub fonts_extracted: usize,
@@ -26,6 +134,10 @@ pub struct AssetExtractReport {
     pub icons_extracted: usize,
     pub icons_skipped: usize,
     pub icon_files: Vec<String>,
+    #[serde(default)]
+    pub ui_extracted: usize,
+    #[serde(default)]
+    pub ui_assets: BTreeMap<String, String>,
 }
 
 fn short_path_hash(normalized_path: &str) -> String {
@@ -475,10 +587,69 @@ pub fn extract_icons_to_png(
     Ok((written, skipped))
 }
 
-/// Extracts both game UI fonts and crafting/wand PNG icons into `<data_dir>/assets/`.
+/// Extracts curated `PoE` 2 UI tooltip header and separator `.dds` textures into
+/// `<data_dir>/assets/ui/<role>.png`, returning a map of `role -> filename`.
 ///
 /// # Errors
-/// Returns an error if font or icon extraction fails.
+/// Returns an error if directory creation, bundle extraction, or atomic file writing fails.
+pub fn extract_ui_textures(
+    index: &BundleIndex,
+    data_dir: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let ui_dir = data_dir.join("assets").join("ui");
+    fs::create_dir_all(&ui_dir).map_err(|e| DataError::io(&ui_dir, e))?;
+
+    let mut chosen: Vec<(&UiAssetSpec, String)> = Vec::with_capacity(UI_ASSET_SPECS.len());
+    let mut path_to_spec: BTreeMap<String, &UiAssetSpec> = BTreeMap::new();
+    for spec in UI_ASSET_SPECS {
+        if let Some(&cand) = spec
+            .candidate_paths
+            .iter()
+            .find(|p| index.find_file(p).is_some())
+        {
+            let norm = BundleIndex::normalize_path(cand);
+            path_to_spec.insert(norm.clone(), spec);
+            chosen.push((spec, norm));
+        }
+    }
+
+    let mut written = BTreeMap::new();
+    if !chosen.is_empty() {
+        let path_refs: Vec<&str> = chosen.iter().map(|(_, p)| p.as_str()).collect();
+        let extracted = index.extract_files(&path_refs)?;
+
+        for (vpath, dds_bytes) in extracted {
+            let norm = BundleIndex::normalize_path(&vpath);
+            let Some(&spec) = path_to_spec.get(&norm) else {
+                continue;
+            };
+            if let Ok(png_bytes) = decode_dds_to_rgba8(&dds_bytes, &vpath)
+                .and_then(|(w, h, srgb, rgba)| encode_rgba8_to_png(w, h, srgb, &rgba, &vpath))
+            {
+                let dest = ui_dir.join(spec.filename);
+                write_file_atomic(&dest, &png_bytes)?;
+                written.insert(spec.role.to_owned(), spec.filename.to_owned());
+            }
+        }
+    }
+
+    // Remove stale PNG files for roles that did not extract in this snapshot so status stays accurate.
+    for spec in UI_ASSET_SPECS {
+        if !written.contains_key(spec.role) {
+            let stale = ui_dir.join(spec.filename);
+            if stale.is_file() {
+                let _ = fs::remove_file(stale);
+            }
+        }
+    }
+
+    Ok(written)
+}
+
+/// Extracts game UI fonts, crafting/wand PNG icons, and curated UI frame textures into `<data_dir>/assets/`.
+///
+/// # Errors
+/// Returns an error if font, icon, or UI texture extraction fails.
 pub fn extract_local_assets(
     index: &BundleIndex,
     catalog: &CatalogData,
@@ -487,12 +658,15 @@ pub fn extract_local_assets(
     let font_files = extract_game_fonts(index, data_dir, true)?;
     let dds_paths = collect_crafting_icon_dds_paths(catalog);
     let (icon_files, icons_skipped) = extract_icons_to_png(index, &dds_paths, data_dir)?;
+    let ui_assets = extract_ui_textures(index, data_dir)?;
     Ok(AssetExtractReport {
         fonts_extracted: font_files.len(),
         font_files,
         icons_extracted: icon_files.len(),
         icons_skipped,
         icon_files,
+        ui_extracted: ui_assets.len(),
+        ui_assets,
     })
 }
 

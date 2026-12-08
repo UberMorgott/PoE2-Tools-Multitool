@@ -1397,7 +1397,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
         role="tooltip"
         :style="{ top: `${tooltipPos.top}px`, left: `${tooltipPos.left}px` }"
       >
-        <div class="poe-tooltip-header">
+        <div class="poe-tooltip-header poe-tooltip-header--normal">
           <div class="poe-tooltip-name">
             {{ formatLabel(hoveredBase.name_en, hoveredBase.name_ru, modLang) }}
           </div>
@@ -1423,7 +1423,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </div>
 
           <template v-if="hoveredBase.implicit_mods_en.length">
-            <div class="poe-sep" />
+            <div class="poe-sep poe-sep--normal" />
             <div class="wand-tooltip-cap">Встроенное умение / Свойство</div>
             <div
               v-for="(impEn, idx) in hoveredBase.implicit_mods_en"
@@ -1434,7 +1434,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
             </div>
           </template>
 
-          <div class="poe-sep" />
+          <div class="poe-sep poe-sep--normal" />
           <div class="wand-tooltip-cap">Ограничения пула модов</div>
           <div v-if="hoveredBase.restrictions_ru.length" class="wand-tooltip-tags">
             <span

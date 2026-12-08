@@ -164,6 +164,34 @@ textarea {
   color: var(--text-desecrated);
 }
 
+.pill.syncing {
+  border-color: var(--border-gold);
+  background: rgba(184, 148, 86, 0.14);
+  color: var(--text-gold);
+  box-shadow: 0 0 10px rgba(200, 164, 100, 0.22);
+}
+
+.sync-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-bright);
+  animation: poe-gold-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes poe-gold-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
 .lang-toggle {
   display: inline-flex;
   border: 1px solid var(--border-bronze);
@@ -617,9 +645,90 @@ input[type='range']:disabled {
 }
 
 .poe-tooltip-header {
-  padding: 8px 12px;
+  position: relative;
+  min-height: 54px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 8px 14px;
   background: linear-gradient(180deg, #3c2f1a 0%, #241b10 60%, #17120c 100%);
   border-bottom: 1px solid #8a6d3f;
+}
+
+.poe-tooltip-header > * {
+  position: relative;
+  z-index: 2;
+}
+
+/* Authentic PoE 2 extracted 3-slice tooltip headers (auto-enabled once Steam dump extracts UI PNG files) */
+:root.poe-ui-rare-header .poe-tooltip-header--rare,
+:root.poe-ui-normal-header .poe-tooltip-header--normal {
+  padding: 6px 52px;
+  border-bottom: none;
+  background-color: #100d0a;
+  background-repeat: repeat-x;
+  background-size: auto 100%;
+  background-position: center;
+}
+
+:root.poe-ui-rare-header .poe-tooltip-header--rare {
+  background-image: var(--poe-ui-rare-header-mid);
+}
+
+:root.poe-ui-normal-header .poe-tooltip-header--normal {
+  background-image: var(--poe-ui-normal-header-mid);
+}
+
+:root.poe-ui-rare-header .poe-tooltip-header--rare::before,
+:root.poe-ui-rare-header .poe-tooltip-header--rare::after,
+:root.poe-ui-normal-header .poe-tooltip-header--normal::before,
+:root.poe-ui-normal-header .poe-tooltip-header--normal::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 48px;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 1;
+}
+
+:root.poe-ui-rare-header .poe-tooltip-header--rare::before {
+  left: 0;
+  background-image: var(--poe-ui-rare-header-left);
+}
+
+:root.poe-ui-rare-header .poe-tooltip-header--rare::after {
+  right: 0;
+  background-image: var(--poe-ui-rare-header-right);
+}
+
+:root.poe-ui-normal-header .poe-tooltip-header--normal::before {
+  left: 0;
+  background-image: var(--poe-ui-normal-header-left);
+}
+
+:root.poe-ui-normal-header .poe-tooltip-header--normal::after {
+  right: 0;
+  background-image: var(--poe-ui-normal-header-right);
+}
+
+:root.poe-ui-rare-header .poe-tooltip-header--rare > *,
+:root.poe-ui-normal-header .poe-tooltip-header--normal > * {
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+/* Compact 310px floating Wand hover tooltip keeps exact 112:128 cap proportions without text overlap */
+:root.poe-ui-normal-header .wand-hover-tooltip .poe-tooltip-header--normal {
+  min-height: 50px;
+  padding: 5px 46px;
+}
+
+:root.poe-ui-normal-header .wand-hover-tooltip .poe-tooltip-header--normal::before,
+:root.poe-ui-normal-header .wand-hover-tooltip .poe-tooltip-header--normal::after {
+  width: 44px;
 }
 
 .poe-tooltip-name {
@@ -627,12 +736,18 @@ input[type='range']:disabled {
   font-size: 1.04rem;
   color: var(--text-rare);
   letter-spacing: 0.04em;
+  line-height: 1.2;
+}
+
+.poe-tooltip-header--normal .poe-tooltip-name {
+  color: #e6dac3;
 }
 
 .poe-tooltip-base {
   font-family: var(--font-display);
   font-size: 0.88rem;
   color: #e4cf98;
+  line-height: 1.2;
 }
 
 .poe-tooltip-body {
@@ -644,6 +759,20 @@ input[type='range']:disabled {
   margin: 8px auto;
   width: 82%;
   background: linear-gradient(90deg, transparent, #8c6f42, transparent);
+}
+
+:root.poe-ui-rare-sep .poe-sep--rare {
+  height: 10px;
+  width: 92%;
+  margin: 6px auto;
+  background: var(--poe-ui-rare-sep) center / 100% 100% no-repeat;
+}
+
+:root.poe-ui-normal-sep .poe-sep--normal {
+  height: 10px;
+  width: 92%;
+  margin: 6px auto;
+  background: var(--poe-ui-normal-sep) center / 100% 100% no-repeat;
 }
 
 .poe-mod-line {

@@ -38,7 +38,7 @@ async function runDumpImport(): Promise<void> {
   importErr.value = '';
   try {
     const updated = await api.importDump(gamePath.value.trim(), forceRebuild.value);
-    importMsg.value = `Дамп готов! Баз: ${updated.counts.bases}, Жезлов: ${updated.counts.wands}, Модов: ${updated.counts.mods}, Шрифтов: ${updated.counts.fonts}, Иконок: ${updated.counts.icons}`;
+    importMsg.value = `Дамп готов! Баз: ${updated.counts.bases}, Жезлов: ${updated.counts.wands}, Модов: ${updated.counts.mods}, Шрифтов: ${updated.counts.fonts}, Иконок: ${updated.counts.icons}, UI: ${updated.counts.ui_textures}`;
     emit('dump-imported');
   } catch (err) {
     importErr.value = err instanceof Error ? err.message : String(err);
@@ -158,6 +158,7 @@ async function resetManualWeight(row: FlatWeightRow): Promise<void> {
         <div class="stat-box"><div class="k">Валюта / Омены</div><div class="v">{{ status.counts.currencies }}</div></div>
         <div class="stat-box"><div class="k">Шрифты игры</div><div class="v">{{ status.counts.fonts }}</div></div>
         <div class="stat-box"><div class="k">Иконки PNG</div><div class="v">{{ status.counts.icons }}</div></div>
+        <div class="stat-box"><div class="k">UI-рамки PNG</div><div class="v">{{ status.counts.ui_textures }}</div></div>
       </div>
 
       <div v-if="status" class="muted mono" style="font-size: 0.76rem; margin-top: 10px">

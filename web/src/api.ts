@@ -189,6 +189,58 @@ export function injectGameFonts(fontFiles: string[]): void {
   document.head.appendChild(style);
 }
 
+/**
+ * Registers CSS custom properties and capability classes for extracted PoE 2 UI header and
+ * separator PNG files served from `/assets/game/ui/{name}`. Falls back cleanly to CSS when absent.
+ */
+export function injectGameUiAssets(
+  uiAssets: Record<string, string> | undefined,
+  cacheBust?: string | number,
+): void {
+  const root = document.documentElement;
+  const map = uiAssets ?? {};
+  const qs = cacheBust !== undefined ? `?v=${encodeURIComponent(String(cacheBust))}` : '';
+  const urlFor = (role: string): string | null => {
+    const file = map[role];
+    return file ? `url('/assets/game/ui/${encodeURIComponent(file)}${qs}')` : null;
+  };
+
+  const setVar = (cssVar: string, role: string): boolean => {
+    const val = urlFor(role);
+    if (val) {
+      root.style.setProperty(cssVar, val);
+      return true;
+    }
+    root.style.removeProperty(cssVar);
+    return false;
+  };
+
+  const hasRareHeader =
+    setVar('--poe-ui-rare-header-left', 'rare_header_left') &&
+    setVar('--poe-ui-rare-header-mid', 'rare_header_mid') &&
+    setVar('--poe-ui-rare-header-right', 'rare_header_right');
+  const hasRareSep = setVar('--poe-ui-rare-sep', 'rare_separator');
+
+  const hasNormalHeader =
+    setVar('--poe-ui-normal-header-left', 'normal_header_left') &&
+    setVar('--poe-ui-normal-header-mid', 'normal_header_mid') &&
+    setVar('--poe-ui-normal-header-right', 'normal_header_right');
+  const hasNormalSep = setVar('--poe-ui-normal-sep', 'normal_separator');
+
+  const hasMagicHeader =
+    setVar('--poe-ui-magic-header-left', 'magic_header_left') &&
+    setVar('--poe-ui-magic-header-mid', 'magic_header_mid') &&
+    setVar('--poe-ui-magic-header-right', 'magic_header_right');
+  const hasMagicSep = setVar('--poe-ui-magic-sep', 'magic_separator');
+
+  root.classList.toggle('poe-ui-rare-header', hasRareHeader);
+  root.classList.toggle('poe-ui-rare-sep', hasRareSep);
+  root.classList.toggle('poe-ui-normal-header', hasNormalHeader);
+  root.classList.toggle('poe-ui-normal-sep', hasNormalSep);
+  root.classList.toggle('poe-ui-magic-header', hasMagicHeader);
+  root.classList.toggle('poe-ui-magic-sep', hasMagicSep);
+}
+
 export function formatLabel(en: string, ru: string, mode: ModLangMode): string {
   if (mode === 'en') return en;
   if (mode === 'ru') return ru || en;
