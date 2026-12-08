@@ -13,6 +13,7 @@ pub use error::{MarketError, Result};
 pub use trade2::{
     RateLimitRule, RateLimitState, RateLimiter, Trade2Client, TradeListingPreview, TradePrice,
     TradeQuery, TradeSearchPreview, TradeStatFilter, WandTradeFilter, build_browser_url,
-    build_wand_trade_query, parse_rate_limit_header, parse_rate_limit_state_header,
-    parse_trade2_fetch_response, parse_trade2_search_response,
+    build_wand_trade_query, clean_trade2_mod_markup, map_fractured_mod_to_trade_stat,
+    parse_rate_limit_header, parse_rate_limit_state_header, parse_trade2_fetch_response,
+    parse_trade2_search_response,
 };

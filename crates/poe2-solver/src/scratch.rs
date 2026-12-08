@@ -41,6 +41,20 @@ pub struct SolverScratch {
     pub(crate) residual: Vec<f64>,
     pub(crate) next_residual: Vec<f64>,
 
+    // BiCGSTAB linear-solver workspace for multi-hub/multi-cycle fixed policies (0 hot allocs).
+    pub(crate) bicg_r0: Vec<f64>,
+    pub(crate) bicg_p: Vec<f64>,
+    pub(crate) bicg_v: Vec<f64>,
+    pub(crate) bicg_t: Vec<f64>,
+    pub(crate) bicg_rhs: Vec<f64>,
+    pub(crate) bicg_x: Vec<f64>,
+    // Cached DesecrationChoose3 winner probabilities for the current fixed policy (0 hot allocs).
+    pub(crate) policy_desec_offsets: Vec<u32>,
+    pub(crate) policy_desec_probs: Vec<f64>,
+    // Fixed-policy Tarjan SCC arrays (separate from outer graph `scc_nodes`/`scc_offsets`).
+    pub(crate) policy_scc_nodes: Vec<u32>,
+    pub(crate) policy_scc_offsets: Vec<u32>,
+
     // Reusable currency totals buffer (eliminates allocation in Pareto sweeps).
     pub(crate) currency_totals: Vec<f64>,
 
@@ -61,6 +75,19 @@ impl SolverScratch {
         let n = graph.num_states();
         let max_out = graph.max_outcomes_per_action();
         let dp_len = (max_budget_buckets + 1).saturating_mul(n);
+        let mut desec_cap = 0usize;
+        for s in 0..n {
+            let mut max_s_desec = 0usize;
+            for a in graph.state_actions(s) {
+                if a.kind == crate::graph::ActionKind::DesecrationChoose3 {
+                    let len = (a.outcome_end.saturating_sub(a.outcome_start)) as usize;
+                    if len > max_s_desec {
+                        max_s_desec = len;
+                    }
+                }
+            }
+            desec_cap = desec_cap.saturating_add(max_s_desec);
+        }
 
         Self {
             values: vec![0.0; n],
@@ -81,6 +108,16 @@ impl SolverScratch {
             visits: vec![0.0; n],
             residual: vec![0.0; n],
             next_residual: vec![0.0; n],
+            bicg_r0: vec![0.0; n],
+            bicg_p: vec![0.0; n],
+            bicg_v: vec![0.0; n],
+            bicg_t: vec![0.0; n],
+            bicg_rhs: vec![0.0; n],
+            bicg_x: vec![0.0; n],
+            policy_desec_offsets: vec![u32::MAX; n],
+            policy_desec_probs: vec![0.0; desec_cap],
+            policy_scc_nodes: vec![0; n],
+            policy_scc_offsets: vec![0; n + 1],
             currency_totals: vec![0.0; graph.num_currencies()],
             budget_dp: vec![0.0; dp_len],
             desecration: DesecrationScratch::with_capacity(max_out),

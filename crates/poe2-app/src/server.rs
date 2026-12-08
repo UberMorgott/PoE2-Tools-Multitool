@@ -1,0 +1,1418 @@
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use poe2_data::{
+    CatalogData, CatalogStore, SavedGoal, SnapshotMeta, ensure_catalog_or_fallback,
+    import_from_steam_client,
+};
+use poe2_market::{
+    EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
+    WandTradeFilter, build_browser_url, build_wand_trade_query, default_fallback_prices,
+    map_fractured_mod_to_trade_stat,
+};
+use poe2_solver::{CraftReport, solve_wand_craft};
+use poe2_vision::{IconLibrary, scan_stash_png};
+use rust_embed::Embed;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::catalog_bridge::{
+    BreakEvenTradeFilterDto, ClipboardMatchResponse, SolveRequest, WandCatalogDto,
+    build_break_even_trade_filters, build_solve_inputs_for_base, build_wand_catalog_dto,
+    craft_currency_slug, decode_base64_png, normalize_currency_key, parse_and_match_clipboard,
+    resolve_action_icon, resolve_target_bases, wand_bases_sorted,
+};
+use crate::error::AppError;
+use crate::portable::{
+    constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, validate_asset_filename,
+};
+
+const DEFAULT_LEAGUE: &str = "Standard";
+const DEFAULT_HOTKEY: &str = "Alt+C";
+const TRADE_CACHE_TTL_SECS: i64 = 300;
+const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+const PAGE_GATE_COOKIE_NAME: &str = "poe2_page_gate";
+static GOAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Embed)]
+#[folder = "../../web/dist"]
+struct WebAssets;
+
+/// Real-time Server-Sent Event broadcast to the SPA.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload")]
+pub enum SseMessage {
+    #[serde(rename = "clipboard_item")]
+    ClipboardItem(Box<ClipboardMatchResponse>),
+    #[serde(rename = "wallet_scan")]
+    WalletScan(WalletScanResponse),
+    #[serde(rename = "dump_updated")]
+    DumpUpdated(Box<StatusResponse>),
+}
+
+/// Shared application state across HTTP routes, SSE subscribers, and Windows passive hooks.
+pub struct AppState {
+    pub data_dir: PathBuf,
+    /// Per-launch 256-bit API bearer secret (NEVER placed in cookies; sent via `X-Session-Token`
+    /// and `/api/events?token=` only).
+    pub session_token: String,
+    /// Independent 256-bit nonce used ONLY to allow F5 reload of the static empty `GET /` shell;
+    /// grants ZERO access to `/api/*`.
+    pub page_gate_token: String,
+    pub bound_port: u16,
+    pub game_dir_hint: Option<PathBuf>,
+    pub snapshot_meta: RwLock<SnapshotMeta>,
+    pub catalog: RwLock<CatalogData>,
+    pub market_prices: RwLock<MarketPrices>,
+    pub economy_client: EconomyClient,
+    pub trade2_client: Trade2Client,
+    pub events_tx: broadcast::Sender<SseMessage>,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    /// Initializes SQLite (publishing calibrated Wand fallback if empty), loads persisted prices,
+    /// and prepares shared state for the local server.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite initialization or HTTP client setup fails.
+    pub fn initialize(
+        data_dir: PathBuf,
+        session_token: String,
+        bound_port: u16,
+        game_dir_hint: Option<PathBuf>,
+    ) -> Result<Arc<Self>, AppError> {
+        let (meta, catalog) = ensure_catalog_or_fallback(&data_dir)?;
+        let store = CatalogStore::open(&data_dir)?;
+
+        let saved_league =
+            load_setting_string(&store, "league").unwrap_or_else(|| DEFAULT_LEAGUE.to_owned());
+        let initial_prices = store
+            .get_market_cache(&saved_league, "economy_prices")
+            .ok()
+            .flatten()
+            .and_then(|c| serde_json::from_str::<MarketPrices>(&c.payload_json).ok())
+            .unwrap_or_else(|| default_fallback_prices(&saved_league));
+
+        let economy_client = EconomyClient::new()?;
+        let trade2_client = Trade2Client::new(RateLimiter::default())?;
+        let page_gate_token = crate::portable::generate_session_token()?;
+        let (events_tx, _) = broadcast::channel(64);
+        let (shutdown_tx, _) = watch::channel(false);
+
+        Ok(Arc::new(Self {
+            data_dir,
+            session_token,
+            page_gate_token,
+            bound_port,
+            game_dir_hint,
+            snapshot_meta: RwLock::new(meta),
+            catalog: RwLock::new(catalog),
+            market_prices: RwLock::new(initial_prices),
+            economy_client,
+            trade2_client,
+            events_tx,
+            shutdown_tx,
+        }))
+    }
+
+    /// Triggers graceful server & SSE shutdown.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Builds current `/api/status` snapshot summary.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite settings cannot be read.
+    pub fn build_status(&self) -> Result<StatusResponse, AppError> {
+        let store = CatalogStore::open(&self.data_dir)?;
+        let meta = self
+            .snapshot_meta
+            .read()
+            .map_err(|_| AppError::Internal("snapshot lock poisoned".to_owned()))?
+            .clone();
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+        let prices = self
+            .market_prices
+            .read()
+            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+
+        let wand_bases = wand_bases_sorted(&catalog).len();
+        let font_files = list_extracted_assets(&self.data_dir, "fonts", &["ttf", "otf"]);
+        let icon_files = list_extracted_assets(&self.data_dir, "icons", &["png"]);
+
+        let saved_game_path = load_setting_string(&store, "game_path")
+            .or_else(|| self.game_dir_hint.as_ref().map(|p| p.display().to_string()));
+        let steam_detected = detect_steam_poe2_dir().map(|p| p.display().to_string());
+
+        Ok(StatusResponse {
+            snapshot_id: meta.id,
+            source: meta.source,
+            fingerprint: meta.fingerprint,
+            patch_hint: meta.patch_hint,
+            schema_revision: meta.schema_revision,
+            game_path: saved_game_path.or_else(|| steam_detected.clone()),
+            steam_detected_path: steam_detected,
+            counts: CatalogCounts {
+                bases: catalog.base_items.len(),
+                wands: wand_bases,
+                mods: catalog.mods.len(),
+                currencies: catalog.currencies.len() + catalog.omens.len() + catalog.essences.len(),
+                fonts: font_files.len(),
+                icons: icon_files.len(),
+            },
+            font_files,
+            league: prices.league.clone(),
+            price_source: prices.source,
+            divine_to_exalted: prices.divine_to_exalted,
+            last_market_sync: prices.fetched_unix_secs,
+            hotkey: DEFAULT_HOTKEY.to_owned(),
+            data_dir: self.data_dir.display().to_string(),
+        })
+    }
+
+    /// Runs a Steam `Bundles2` import into `<data_dir>` and updates in-memory active catalog.
+    /// Always refreshes in-memory snapshot from SQLite even if post-commit asset extraction fails.
+    ///
+    /// # Errors
+    /// Returns an error if bundle extraction, asset extraction, or SQLite commit fails.
+    pub fn run_steam_import(
+        &self,
+        game_path: &Path,
+        force: bool,
+    ) -> Result<StatusResponse, AppError> {
+        let import_res = import_from_steam_client(game_path, &self.data_dir, true, force);
+
+        // Always synchronize in-memory active snapshot with SQLite so a post-promotion asset error
+        // never leaves the running server serving a stale snapshot.
+        if let Ok(mut store) = CatalogStore::open(&self.data_dir) {
+            if import_res.is_ok()
+                && let Ok(encoded) = serde_json::to_string(&game_path.display().to_string())
+            {
+                let _ = store.set_app_setting("game_path", &encoded);
+            }
+            if let Ok(Some((meta, catalog))) = store.load_active_catalog() {
+                if let Ok(mut guard) = self.snapshot_meta.write() {
+                    *guard = meta;
+                }
+                if let Ok(mut guard) = self.catalog.write() {
+                    *guard = catalog;
+                }
+            }
+        }
+
+        let _report = import_res?;
+        let status = self.build_status()?;
+        let _ = self
+            .events_tx
+            .send(SseMessage::DumpUpdated(Box::new(status.clone())));
+        Ok(status)
+    }
+
+    /// Parses clipboard text against active catalog and broadcasts an SSE `clipboard_item` event.
+    ///
+    /// # Errors
+    /// Returns an error if clipboard text is not a valid `PoE` 2 item.
+    pub fn parse_clipboard_text(&self, text: &str) -> Result<ClipboardMatchResponse, AppError> {
+        let store = CatalogStore::open(&self.data_dir)?;
+        let weights = store.load_weights(None)?;
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
+            .clone();
+        let prices = self
+            .market_prices
+            .read()
+            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+            .clone();
+        parse_and_match_clipboard(text, &catalog, &weights, &prices, &self.data_dir)
+    }
+
+    /// Scans a stash PNG screenshot against `<data_dir>/assets/icons/` and resolves catalog names/icons.
+    ///
+    /// # Errors
+    /// Returns an error if PNG decoding or icon loading fails.
+    pub fn scan_wallet_png(&self, png_bytes: &[u8]) -> Result<WalletScanResponse, AppError> {
+        let icons_dir = self.data_dir.join("assets").join("icons");
+        let icon_lib = if icons_dir.is_dir() {
+            IconLibrary::load_from_dir(&icons_dir)?
+        } else {
+            IconLibrary::new()
+        };
+        let scan = scan_stash_png(png_bytes, &icon_lib)?;
+        let catalog = self
+            .catalog
+            .read()
+            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+        let prices = self
+            .market_prices
+            .read()
+            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+        let store = CatalogStore::open(&self.data_dir)?;
+        let weights = store.load_weights(None)?;
+        let dto = build_wand_catalog_dto(&catalog, &weights, &prices, &self.data_dir);
+
+        let items = scan
+            .detected
+            .into_iter()
+            .map(|d| {
+                let norm = normalize_currency_key(&d.currency_id);
+                let matched = dto.currencies.iter().find(|c| {
+                    c.id == norm
+                        || c.icon_file.as_deref().is_some_and(|f| {
+                            f.to_ascii_lowercase()
+                                .contains(&d.currency_id.to_ascii_lowercase())
+                        })
+                        || normalize_currency_key(&c.name_en) == norm
+                });
+                WalletScanItemDto {
+                    currency_id: matched.map_or_else(|| norm.clone(), |c| c.id.clone()),
+                    name_en: matched.map_or_else(|| d.name.clone(), |c| c.name_en.clone()),
+                    name_ru: matched.map_or_else(|| d.name.clone(), |c| c.name_ru.clone()),
+                    icon_file: matched.and_then(|c| c.icon_file.clone()),
+                    count: d.count,
+                    is_approximate: d.is_approximate,
+                    confidence: d.confidence,
+                    ocr_confidence: d.ocr_confidence,
+                    bbox: [d.x, d.y, d.w, d.h],
+                }
+            })
+            .collect();
+
+        Ok(WalletScanResponse {
+            image_width: scan.image_width,
+            image_height: scan.image_height,
+            icons_loaded: icon_lib.len(),
+            items,
+        })
+    }
+}
+
+/// Running bound local server handle.
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    pub token: String,
+    pub state: Arc<AppState>,
+    pub join_handle: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl RunningServer {
+    /// Returns the authenticated localhost launch URL (`http://127.0.0.1:<port>/?token=<token>`).
+    #[must_use]
+    pub fn launch_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/?token={}",
+            self.addr.port(),
+            self.token
+        )
+    }
+}
+
+/// Binds `127.0.0.1:0` (ephemeral OS-assigned port) and spawns the hardened local Axum server.
+///
+/// # Errors
+/// Returns an error if binding localhost, generating CSPRNG token, or initializing SQLite fails.
+pub async fn start_server(
+    data_dir: PathBuf,
+    game_dir_hint: Option<PathBuf>,
+) -> Result<RunningServer, AppError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let token = crate::portable::generate_session_token()?;
+    let state = AppState::initialize(data_dir, token.clone(), addr.port(), game_dir_hint)?;
+    let router = build_router(Arc::clone(&state));
+
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let join_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    Ok(RunningServer {
+        addr,
+        token,
+        state,
+        join_handle,
+    })
+}
+
+/// Builds the full hardened Axum router (exposed for unit & integration testing).
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_routes = Router::new()
+        .route("/status", get(handle_status))
+        .route("/dump/import", post(handle_dump_import))
+        .route("/catalog/wands", get(handle_catalog_wands))
+        .route("/weights/override", post(handle_weight_override))
+        .route("/wallet", get(handle_get_wallet).put(handle_put_wallet))
+        .route(
+            "/wallet/scan-screenshot",
+            post(handle_scan_screenshot).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_BYTES)),
+        )
+        .route("/clipboard/parse", post(handle_clipboard_parse))
+        .route("/market/sync", post(handle_market_sync))
+        .route("/trade/preview", post(handle_trade_preview))
+        .route("/solve", post(handle_solve))
+        .route("/goals", get(handle_list_goals).post(handle_save_goal))
+        .route("/goals/{id}", delete(handle_delete_goal))
+        .route("/events", get(handle_sse_events))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            api_security_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(handle_index))
+        .route("/assets/game/fonts/{name}", get(handle_game_font))
+        .route("/assets/game/icons/{name}", get(handle_game_icon))
+        .route("/assets/{*path}", get(handle_embedded_asset))
+        .route("/favicon.svg", get(handle_favicon))
+        .nest("/api", api_routes)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            host_validation_middleware,
+        ))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Security Middleware
+// ---------------------------------------------------------------------------
+
+fn is_valid_host(host: &str, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_lh = format!("localhost:{port}");
+    host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_lh)
+}
+
+fn is_valid_origin(origin: &str, port: u16) -> bool {
+    let expected_ip = format!("http://127.0.0.1:{port}");
+    let expected_lh = format!("http://localhost:{port}");
+    origin.eq_ignore_ascii_case(&expected_ip) || origin.eq_ignore_ascii_case(&expected_lh)
+}
+
+async fn host_validation_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let valid_host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| is_valid_host(h.trim(), state.bound_port));
+
+    if !valid_host {
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: invalid Host header (DNS rebinding protection)",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn api_security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Reject cross-site / same-site Fetch Metadata requests.
+    if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        let low = sfs.trim().to_ascii_lowercase();
+        if low == "cross-site" || low == "same-site" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden: cross-site request blocked" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. If `Origin` header is present, it MUST match this exact loopback origin and port.
+    if let Some(origin_val) = req.headers().get(ORIGIN) {
+        let ok = origin_val
+            .to_str()
+            .is_ok_and(|o| is_valid_origin(o.trim(), state.bound_port));
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Forbidden: Origin mismatch" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 3. Validate constant-time session token from `X-Session-Token` (or `?token=` for SSE `/api/events`).
+    let header_token = req
+        .headers()
+        .get("x-session-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    let is_sse = req.uri().path().ends_with("/events");
+    let query_token = if is_sse {
+        extract_query_param(req.uri().query(), "token")
+    } else {
+        None
+    };
+
+    let authed = header_token.is_some_and(|t| constant_time_eq(t, &state.session_token))
+        || query_token
+            .as_deref()
+            .is_some_and(|t| constant_time_eq(t, &state.session_token));
+
+    if !authed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Unauthorized: invalid or missing session token" })),
+        )
+            .into_response();
+    }
+
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == name
+            {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Static & Game Asset Handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+async fn handle_index(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let query_ok = q
+        .token
+        .as_deref()
+        .is_some_and(|t| constant_time_eq(t, &state.session_token));
+    // Reload gate uses an independent nonce (`page_gate_token`), NEVER `session_token`,
+    // so the API bearer secret never enters any loopback cookie (RFC 6265 §8.5).
+    let cookie_ok = extract_cookie_value(&headers, PAGE_GATE_COOKIE_NAME)
+        .as_deref()
+        .is_some_and(|t| constant_time_eq(t, &state.page_gate_token));
+
+    if !query_ok && !cookie_ok {
+        return (StatusCode::FORBIDDEN, Html(LOCKED_PAGE_HTML)).into_response();
+    }
+
+    let html_bytes = WebAssets::get("index.html").map_or_else(
+        || {
+            b"<!doctype html><html><body><h1>poe2-craft web bundle missing</h1></body></html>"
+                .to_vec()
+        },
+        |f| f.data.into_owned(),
+    );
+
+    let mut resp = (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/html; charset=utf-8")],
+        html_bytes,
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if query_ok
+        && let Ok(cookie) = HeaderValue::from_str(&format!(
+            "{PAGE_GATE_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+            state.page_gate_token
+        ))
+    {
+        resp.headers_mut().insert(SET_COOKIE, cookie);
+    }
+    resp
+}
+
+async fn handle_embedded_asset(AxumPath(path): AxumPath<String>) -> Response {
+    let clean = path.trim_start_matches('/');
+    if clean.is_empty() || clean.contains("..") || clean.contains('\\') || clean.contains('\0') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let key = format!("assets/{clean}");
+    let Some(file) = WebAssets::get(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = mime_guess::from_path(clean)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_owned();
+    let mut resp = (StatusCode::OK, file.data.into_owned()).into_response();
+    if let Ok(ct) = HeaderValue::from_str(&mime) {
+        resp.headers_mut().insert(CONTENT_TYPE, ct);
+    }
+    resp.headers_mut().insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    resp
+}
+
+async fn handle_favicon() -> Response {
+    if let Some(file) = WebAssets::get("favicon.svg") {
+        let mut resp = (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "image/svg+xml")],
+            file.data.into_owned(),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+        return resp;
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn handle_game_font(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    serve_game_asset(&state.data_dir, "fonts", &name, &["ttf", "otf"]).await
+}
+
+async fn handle_game_icon(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    serve_game_asset(&state.data_dir, "icons", &name, &["png"]).await
+}
+
+async fn serve_game_asset(
+    data_dir: &Path,
+    subdir: &str,
+    name: &str,
+    allowed_exts: &[&str],
+) -> Response {
+    if !validate_asset_filename(name, allowed_exts) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = data_dir.join("assets").join(subdir).join(name);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    };
+    let mut resp = (StatusCode::OK, [(CONTENT_TYPE, mime)], bytes).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// REST & SSE API Handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogCounts {
+    pub bases: usize,
+    pub wands: usize,
+    pub mods: usize,
+    pub currencies: usize,
+    pub fonts: usize,
+    pub icons: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub snapshot_id: i64,
+    pub source: String,
+    pub fingerprint: String,
+    pub patch_hint: String,
+    pub schema_revision: String,
+    pub game_path: Option<String>,
+    pub steam_detected_path: Option<String>,
+    pub counts: CatalogCounts,
+    pub font_files: Vec<String>,
+    pub league: String,
+    pub price_source: PriceSource,
+    pub divine_to_exalted: f64,
+    pub last_market_sync: u64,
+    pub hotkey: String,
+    pub data_dir: String,
+}
+
+async fn handle_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<StatusResponse>, AppError> {
+    Ok(Json(state.build_status()?))
+}
+
+#[derive(Deserialize)]
+struct DumpImportRequest {
+    game_path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn handle_dump_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DumpImportRequest>,
+) -> Result<Json<StatusResponse>, AppError> {
+    let trimmed = req.game_path.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "game_path must not be empty".to_owned(),
+        ));
+    }
+    let state_clone = Arc::clone(&state);
+    let force = req.force;
+    let status = tokio::task::spawn_blocking(move || {
+        state_clone.run_steam_import(Path::new(&trimmed), force)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("dump import task panicked: {e}")))??;
+
+    Ok(Json(status))
+}
+
+async fn handle_catalog_wands(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WandCatalogDto>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+    Ok(Json(build_wand_catalog_dto(
+        &catalog,
+        &weights,
+        &prices,
+        &state.data_dir,
+    )))
+}
+
+#[derive(Deserialize)]
+struct WeightOverrideRequest {
+    mod_id: String,
+    #[serde(default = "default_wand_tag")]
+    base_tag: String,
+    weight: Option<f64>,
+}
+
+fn default_wand_tag() -> String {
+    "wand".to_owned()
+}
+
+#[derive(Serialize)]
+struct WeightOverrideResponse {
+    mod_id: String,
+    base_tag: String,
+    weight: Option<f64>,
+    manual_override: bool,
+}
+
+async fn handle_weight_override(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WeightOverrideRequest>,
+) -> Result<Json<WeightOverrideResponse>, AppError> {
+    let mod_id = req.mod_id.trim();
+    let base_tag = req.base_tag.trim();
+    if mod_id.is_empty() || base_tag.is_empty() {
+        return Err(AppError::BadRequest(
+            "mod_id and base_tag must not be empty".to_owned(),
+        ));
+    }
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    if let Some(w) = req.weight {
+        let patch = state
+            .snapshot_meta
+            .read()
+            .map_or_else(|_| "manual".to_owned(), |m| m.patch_hint.clone());
+        store.set_manual_weight_override(mod_id, base_tag, w, &patch)?;
+        Ok(Json(WeightOverrideResponse {
+            mod_id: mod_id.to_owned(),
+            base_tag: base_tag.to_owned(),
+            weight: Some(w),
+            manual_override: true,
+        }))
+    } else {
+        let _ = store.clear_manual_weight_override(mod_id, base_tag)?;
+        Ok(Json(WeightOverrideResponse {
+            mod_id: mod_id.to_owned(),
+            base_tag: base_tag.to_owned(),
+            weight: None,
+            manual_override: false,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WalletPayload {
+    balances: BTreeMap<String, f64>,
+}
+
+async fn handle_get_wallet(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WalletPayload>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let balances = store.load_wallet()?;
+    Ok(Json(WalletPayload { balances }))
+}
+
+async fn handle_put_wallet(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<WalletPayload>,
+) -> Result<Json<WalletPayload>, AppError> {
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    store.replace_wallet(&payload.balances)?;
+    let balances = store.load_wallet()?;
+    Ok(Json(WalletPayload { balances }))
+}
+
+#[derive(Deserialize)]
+struct ScanScreenshotJson {
+    png_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletScanItemDto {
+    pub currency_id: String,
+    pub name_en: String,
+    pub name_ru: String,
+    pub icon_file: Option<String>,
+    pub count: Option<u64>,
+    pub is_approximate: bool,
+    pub confidence: f32,
+    pub ocr_confidence: f32,
+    pub bbox: [u32; 4],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletScanResponse {
+    pub image_width: u32,
+    pub image_height: u32,
+    pub icons_loaded: usize,
+    pub items: Vec<WalletScanItemDto>,
+}
+
+async fn handle_scan_screenshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<WalletScanResponse>, AppError> {
+    if body.is_empty() {
+        return Err(AppError::BadRequest("empty screenshot body".to_owned()));
+    }
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    let png_bytes = if is_json {
+        let parsed: ScanScreenshotJson = serde_json::from_slice(&body)?;
+        decode_base64_png(&parsed.png_base64)?
+    } else {
+        body.to_vec()
+    };
+
+    let state_clone = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || state_clone.scan_wallet_png(&png_bytes))
+        .await
+        .map_err(|e| AppError::Internal(format!("vision scan task failed: {e}")))??;
+
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+struct ClipboardParseRequest {
+    text: String,
+}
+
+async fn handle_clipboard_parse(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClipboardParseRequest>,
+) -> Result<Json<ClipboardMatchResponse>, AppError> {
+    let parsed = state.parse_clipboard_text(&req.text)?;
+    Ok(Json(parsed))
+}
+
+#[derive(Deserialize)]
+struct MarketSyncRequest {
+    #[serde(default = "default_league")]
+    league: String,
+}
+
+fn default_league() -> String {
+    DEFAULT_LEAGUE.to_owned()
+}
+
+async fn handle_market_sync(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MarketSyncRequest>,
+) -> Result<Json<MarketPrices>, AppError> {
+    let league = req.league.trim();
+    if league.is_empty() {
+        return Err(AppError::BadRequest("league must not be empty".to_owned()));
+    }
+    let prices = state
+        .economy_client
+        .fetch_league_prices_or_fallback(league)
+        .await;
+
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    store.set_app_setting("league", &serde_json::to_string(league)?)?;
+    store.put_market_cache(league, "economy_prices", &serde_json::to_string(&prices)?)?;
+
+    if let Ok(mut guard) = state.market_prices.write() {
+        *guard = prices.clone();
+    }
+    Ok(Json(prices))
+}
+
+#[derive(Deserialize)]
+struct TradePreviewRequest {
+    #[serde(default = "default_league")]
+    league: String,
+    base_name: Option<String>,
+    #[serde(default)]
+    rarity: Option<String>,
+    fractured_mod: Option<String>,
+    #[serde(default)]
+    fractured_min_value: Option<f64>,
+    #[serde(default)]
+    fractured_only: Option<bool>,
+    min_ilvl: Option<u8>,
+    max_price_divine: Option<f64>,
+    #[serde(default = "default_max_lots")]
+    max_lots: usize,
+    #[serde(default = "default_true_flag")]
+    online_only: bool,
+}
+
+const fn default_max_lots() -> usize {
+    6
+}
+const fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TradePreviewResponse {
+    ok: bool,
+    cached: bool,
+    search_id: Option<String>,
+    browser_url: String,
+    total_matches: u64,
+    listings: Vec<TradeListingPreview>,
+    status_message: String,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_trade_preview(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TradePreviewRequest>,
+) -> Result<Json<TradePreviewResponse>, AppError> {
+    let league = req.league.trim();
+    if league.is_empty() {
+        return Err(AppError::BadRequest("league must not be empty".to_owned()));
+    }
+    let mut stat_filters = Vec::new();
+    if let Some(ref frac_hint) = req.fractured_mod {
+        let trimmed_hint = frac_hint.trim();
+        if !trimmed_hint.is_empty() {
+            let Some(stat_filter) =
+                map_fractured_mod_to_trade_stat(trimmed_hint, req.fractured_min_value)
+            else {
+                return Err(AppError::BadRequest(format!(
+                    "Не удалось сопоставить fractured-мод «{trimmed_hint}» с фильтром Trade2 (укажите явный fractured.stat_* или стандартный мод жезла)."
+                )));
+            };
+            stat_filters.push(stat_filter);
+        }
+    }
+    let fractured = req
+        .fractured_only
+        .or_else(|| req.fractured_mod.as_ref().map(|s| !s.trim().is_empty()));
+    let filter = WandTradeFilter {
+        base_type: req.base_name.clone().filter(|s| !s.trim().is_empty()),
+        min_ilvl: req.min_ilvl,
+        max_ilvl: None,
+        fractured,
+        rarity: req.rarity.clone().filter(|s| !s.trim().is_empty()),
+        stat_filters,
+        max_price_divine: req.max_price_divine,
+        online_only: req.online_only,
+    };
+    let max_lots = req.max_lots.clamp(1, 10);
+    let query = build_wand_trade_query(&filter);
+    let cache_key = format!(
+        "trade2v2:{max_lots}:{}:{}",
+        req.fractured_mod.as_deref().unwrap_or(""),
+        query.payload
+    );
+
+    let now = unix_now_secs();
+    if let Ok(store) = CatalogStore::open(&state.data_dir)
+        && let Ok(Some(cached)) = store.get_market_cache(league, &cache_key)
+        && now.saturating_sub(cached.fetched_at) <= TRADE_CACHE_TTL_SECS
+        && let Ok(mut parsed) = serde_json::from_str::<TradePreviewResponse>(&cached.payload_json)
+    {
+        parsed.cached = true;
+        return Ok(Json(parsed));
+    }
+
+    let fallback_browser_url = build_browser_url(league, "");
+    match state
+        .trade2_client
+        .search_and_preview(league, &query, max_lots)
+        .await
+    {
+        Ok(preview) => {
+            let has_warn = preview.fetch_warning.is_some();
+            let status_message = if let Some(ref warn) = preview.fetch_warning {
+                format!(
+                    "Поиск Trade2 создан (найдено: {}), но загрузка карточек лотов временно ограничена ({warn}). Кнопка «Купить на Trade2» ведёт прямо на отфильтрованный поиск.",
+                    preview.total_matches
+                )
+            } else {
+                "Реальные лоты загружены (Read-Only)".to_owned()
+            };
+            let resp = TradePreviewResponse {
+                ok: !has_warn,
+                cached: false,
+                search_id: Some(preview.search_id),
+                browser_url: preview.browser_url,
+                total_matches: preview.total_matches,
+                listings: preview.listings,
+                status_message,
+            };
+            if !has_warn
+                && let Ok(mut store) = CatalogStore::open(&state.data_dir)
+                && let Ok(json) = serde_json::to_string(&resp)
+            {
+                let _ = store.put_market_cache(league, &cache_key, &json);
+            }
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            let msg = match err {
+                poe2_market::MarketError::RateLimited { retry_after_secs } => format!(
+                    "Trade2 временно ограничил частоту запросов (повтор через {retry_after_secs}с). Можно открыть поиск в браузере."
+                ),
+                other => format!(
+                    "Предпросмотр Trade2 недоступен ({other}). Используйте кнопку «Открыть на Trade2» в браузере."
+                ),
+            };
+            Ok(Json(TradePreviewResponse {
+                ok: false,
+                cached: false,
+                search_id: None,
+                browser_url: fallback_browser_url,
+                total_matches: 0,
+                listings: Vec::new(),
+                status_message: msg,
+            }))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SolveResponse {
+    report: CraftReport,
+    best_base_id: u16,
+    best_base_key: String,
+    best_base_name_en: String,
+    best_base_name_ru: String,
+    best_base_icon_file: Option<String>,
+    divine_to_exalted: f64,
+    unknown_weight_tiers: usize,
+    currency_icons: HashMap<String, String>,
+    currency_slugs: HashMap<String, String>,
+    action_icons: HashMap<String, String>,
+    break_even_trade_filters: HashMap<String, BreakEvenTradeFilterDto>,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_solve(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SolveRequest>,
+) -> Result<Json<SolveResponse>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
+        .clone();
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+        .clone();
+    let data_dir = state.data_dir.clone();
+
+    let dto = build_wand_catalog_dto(&catalog, &weights, &prices, &data_dir);
+    let target_bases = resolve_target_bases(&req, &dto);
+    let unknown_weight_tiers = dto.unknown_weight_tiers;
+
+    let mut prepared = Vec::with_capacity(target_bases.len());
+    let mut first_prep_err: Option<AppError> = None;
+    for bid in target_bases {
+        match build_solve_inputs_for_base(&req, bid, &catalog, &weights, &prices, &dto) {
+            Ok((pool, cfg)) => prepared.push((bid, pool, cfg)),
+            Err(e) => {
+                if first_prep_err.is_none() {
+                    first_prep_err = Some(e);
+                }
+            }
+        }
+    }
+    if prepared.is_empty() {
+        return Err(first_prep_err.unwrap_or_else(|| {
+            AppError::Unreachable(
+                "Ни одна из выбранных баз жезлов не допускает запрошенные моды.".to_owned(),
+            )
+        }));
+    }
+    let div_rate = prepared
+        .first()
+        .map_or(prices.divine_to_exalted, |(_, p, _)| {
+            p.prices.divine_to_exalted
+        });
+
+    let (best_base_id, report) = tokio::task::spawn_blocking(move || {
+        let total_started = std::time::Instant::now();
+        let mut best: Option<(u16, f64, CraftReport)> = None;
+        let mut last_err = None;
+        for (bid, pool, cfg) in prepared {
+            match solve_wand_craft(&pool, &cfg) {
+                Ok(rep) => {
+                    let cost = rep
+                        .strategies
+                        .first()
+                        .map_or(f64::INFINITY, |s| s.expected_cost);
+                    let better = best
+                        .as_ref()
+                        .is_none_or(|(_, best_cost, _)| cost < *best_cost);
+                    if better {
+                        best = Some((bid, cost, rep));
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match best {
+            Some((bid, _, mut rep)) => {
+                rep.solve_ms =
+                    u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok((bid, rep))
+            }
+            None => Err(AppError::Solver(
+                last_err.unwrap_or(poe2_solver::SolverError::GoalUnreachable),
+            )),
+        }
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))??;
+
+    let best_base = dto.bases.iter().find(|b| b.base_id == best_base_id);
+    let best_base_key = best_base.map_or_else(String::new, |b| b.id.clone());
+    let best_base_name_en = best_base.map_or_else(|| "Wand".to_owned(), |b| b.name_en.clone());
+    let best_base_name_ru = best_base.map_or_else(|| "Жезл".to_owned(), |b| b.name_ru.clone());
+    let best_base_icon_file = best_base.and_then(|b| b.icon_file.clone());
+
+    let mut currency_icons = HashMap::new();
+    let mut currency_slugs = HashMap::new();
+    for c in &dto.currencies {
+        if let Some(ref icon) = c.icon_file {
+            currency_icons.insert(c.id.clone(), icon.clone());
+            currency_icons.insert(c.name_en.clone(), icon.clone());
+        }
+    }
+    if let Some(ref wand_icon) = best_base_icon_file {
+        currency_icons.insert("entry-base".to_owned(), wand_icon.clone());
+    }
+
+    let mut action_icons = HashMap::new();
+    for strategy in &report.strategies {
+        for item in &strategy.breakdown {
+            let slug = match item.currency {
+                poe2_solver::CraftCurrency::Essence(_) => normalize_currency_key(&item.name_en),
+                other => craft_currency_slug(other).to_owned(),
+            };
+            if let Some(icon) = currency_icons.get(&slug).cloned() {
+                currency_icons.insert(item.name_en.clone(), icon);
+            }
+            currency_slugs.insert(item.name_en.clone(), slug);
+        }
+        for step in &strategy.plan_steps {
+            if !action_icons.contains_key(&step.action_id)
+                && let Some(icon) = resolve_action_icon(
+                    &step.action_id,
+                    &currency_icons,
+                    best_base_icon_file.as_deref(),
+                )
+            {
+                action_icons.insert(step.action_id.clone(), icon);
+            }
+        }
+    }
+
+    let effective_ilvl = req
+        .current_item
+        .as_ref()
+        .and_then(|c| c.ilvl)
+        .unwrap_or(req.ilvl)
+        .clamp(1, 100);
+    let break_even_trade_filters = build_break_even_trade_filters(
+        &report.entry_break_evens,
+        &best_base_name_en,
+        effective_ilvl,
+        div_rate,
+        &dto,
+        &req,
+    );
+
+    Ok(Json(SolveResponse {
+        report,
+        best_base_id,
+        best_base_key,
+        best_base_name_en,
+        best_base_name_ru,
+        best_base_icon_file,
+        divine_to_exalted: div_rate,
+        unknown_weight_tiers,
+        currency_icons,
+        currency_slugs,
+        action_icons,
+        break_even_trade_filters,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveGoalRequest {
+    id: Option<String>,
+    name: String,
+    goal: serde_json::Value,
+}
+
+async fn handle_list_goals(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<SavedGoal>>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    Ok(Json(store.list_goals()?))
+}
+
+async fn handle_save_goal(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveGoalRequest>,
+) -> Result<Json<SavedGoal>, AppError> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "goal name must not be empty".to_owned(),
+        ));
+    }
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                let seq = GOAL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("goal-{}-{seq}", unix_now_secs())
+            },
+            str::to_owned,
+        );
+    let goal_json = serde_json::to_string(&req.goal)?;
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    store.save_goal(&id, name, &goal_json)?;
+    let saved = store
+        .list_goals()?
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or_else(|| AppError::Internal("failed to reload saved goal".to_owned()))?;
+    Ok(Json(saved))
+}
+
+async fn handle_delete_goal(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, AppError> {
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    if store.delete_goal(&id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound(format!("goal `{id}` not found")))
+    }
+}
+
+async fn handle_sse_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.events_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let (tx, stream_rx) = tokio::sync::mpsc::channel(32);
+
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        loop {
+            let ev = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                msg = rx.recv() => match msg {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+
+            let event_name = match &ev {
+                SseMessage::ClipboardItem(_) => "clipboard_item",
+                SseMessage::WalletScan(_) => "wallet_scan",
+                SseMessage::DumpUpdated(_) => "dump_updated",
+            };
+            let Ok(data) = serde_json::to_string(&ev) else {
+                continue;
+            };
+            let item = Ok(Event::default().event(event_name).data(data));
+
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = tx.send(item) => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(stream_rx)).keep_alive(KeepAlive::default())
+}
+
+fn load_setting_string(store: &CatalogStore, key: &str) -> Option<String> {
+    let raw = store.get_app_setting(key).ok()??;
+    serde_json::from_str::<String>(&raw).ok()
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+const LOCKED_PAGE_HTML: &str = r#"<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>PoE 2 Craft Optimizer — Доступ ограничен</title>
+<style>
+body { background:#0a0908; color:#d8c7a3; font-family:Georgia,serif; display:grid; place-items:center; min-height:100vh; margin:0; }
+.card { background:#15120f; border:1px solid #6b5435; padding:2rem 2.5rem; max-width:460px; text-align:center; box-shadow:0 16px 48px rgba(0,0,0,.8); }
+h1 { color:#e4c580; font-size:1.35rem; margin:0 0 .75rem; letter-spacing:.06em; text-transform:uppercase; }
+p { color:#b3a286; line-height:1.5; margin:.5rem 0; font-family:system-ui,sans-serif; font-size:.95rem; }
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Сессия защищена</h1>
+<p>Для защиты локального API откройте приложение через иконку в трее Windows или по ссылке запуска с токеном сессии.</p>
+</div>
+</body>
+</html>"#;

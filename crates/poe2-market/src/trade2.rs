@@ -528,13 +528,218 @@ pub struct TradeListingPreview {
     pub listing_id: String,
     pub item_name: String,
     pub base_type: String,
+    #[serde(default)]
+    pub rarity: String,
+    #[serde(default = "default_identified")]
+    pub identified: bool,
     pub ilvl: u8,
     pub fractured: bool,
     pub price: Option<TradePrice>,
     pub implicit_mods: Vec<String>,
     pub fractured_mods: Vec<String>,
+    #[serde(default)]
+    pub desecrated_mods: Vec<String>,
+    #[serde(default)]
+    pub enchant_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
+    #[serde(default)]
+    pub granted_skills: Vec<String>,
     pub seller_account: Option<String>,
+}
+
+const fn default_identified() -> bool {
+    true
+}
+
+/// Cleans `PoE` 2 Trade2 inline bracket markup in mod descriptions:
+/// `[Gain]` -> `Gain`, `[Critical|Critical Hit]` -> `Critical Hit`, `[Intelligence|Intelligence]` -> `Intelligence`.
+#[must_use]
+pub fn clean_trade2_mod_markup(raw: &str) -> String {
+    if !raw.contains('[') {
+        return raw.trim().to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let rest = &raw[pos..];
+        let Some(rel_open) = rest.find('[') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel_open]);
+        pos += rel_open + 1;
+        let after = &raw[pos..];
+        if let Some(rel_close) = after.find(']') {
+            let inner = &after[..rel_close];
+            let display = inner.rsplit_once('|').map_or(inner, |(_, rhs)| rhs);
+            out.push_str(display);
+            pos += rel_close + 1;
+        } else {
+            out.push('[');
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Maps a fractured mod hint (either a raw `fractured.stat_*` ID, internal `stat_id`, or human-readable
+/// EN/RU mod name) into a verified `PoE` 2 Trade2 [`TradeStatFilter`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn map_fractured_mod_to_trade_stat(
+    hint: &str,
+    min_val: Option<f64>,
+) -> Option<TradeStatFilter> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("fractured.stat_") || trimmed.starts_with("explicit.stat_") {
+        return Some(TradeStatFilter {
+            stat_id: trimmed.to_owned(),
+            min: min_val.filter(|v| v.is_finite()),
+            max: None,
+        });
+    }
+
+    // Do not map composite multi-stat hybrid signatures (e.g. `base_maximum_mana+spell_damage_+%`)
+    // onto a single-stat Trade2 filter.
+    if trimmed
+        .as_bytes()
+        .windows(2)
+        .any(|w| (w[0].is_ascii_alphanumeric() || w[0] == b'%') && w[1] == b'+')
+    {
+        return None;
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+    if (low.contains("spell damage") && low.contains("mana"))
+        || (low.contains("spell") && low.contains("minion"))
+    {
+        return None;
+    }
+    let stat_id: Option<&'static str> = if low.contains("lightning_spell_skill_gem_level")
+        || low.contains("lightning spell skill")
+        || (low.contains("lightning") && low.contains("level"))
+        || trimmed.contains("чар молнии")
+    {
+        Some("fractured.stat_1545858329")
+    } else if low.contains("cold_spell_skill_gem_level")
+        || low.contains("cold spell skill")
+        || (low.contains("cold") && low.contains("level"))
+        || trimmed.contains("чар холода")
+    {
+        Some("fractured.stat_2254480358")
+    } else if low.contains("fire_spell_skill_gem_level")
+        || low.contains("fire spell skill")
+        || (low.contains("fire") && low.contains("level"))
+        || trimmed.contains("чар огня")
+    {
+        Some("fractured.stat_591105508")
+    } else if low.contains("chaos_spell_skill_gem_level")
+        || low.contains("chaos spell skill")
+        || (low.contains("chaos") && low.contains("level"))
+        || trimmed.contains("чар хаоса")
+    {
+        Some("fractured.stat_4226189338")
+    } else if low.contains("physical_spell_skill_gem_level")
+        || low.contains("physical spell skill")
+        || (low.contains("physical") && low.contains("level"))
+        || trimmed.contains("физ. чар")
+    {
+        Some("fractured.stat_1600707273")
+    } else if low.contains("spell_skill_gem_level")
+        || low.contains("all spell skill")
+        || trimmed.contains("всех умений чар")
+    {
+        Some("fractured.stat_124131830")
+    } else if low.contains("base_cast_speed")
+        || low.contains("cast speed")
+        || trimmed.contains("скорость сотворения чар")
+    {
+        Some("fractured.stat_2891184298")
+    } else if low.contains("spell_critical_strike_chance")
+        || (low.contains("critical") && low.contains("chance"))
+        || trimmed.contains("шанс крит")
+    {
+        Some("fractured.stat_737908626")
+    } else if low.contains("spell_critical_strike_damage")
+        || low.contains("critical_strike_multiplier")
+        || low.contains("critical damage bonus")
+        || trimmed.contains("бонус крит")
+    {
+        Some("fractured.stat_3556824919")
+    } else if low.contains("extra_lightning")
+        || low.contains("gain_as_lightning")
+        || low.contains("extra lightning")
+    {
+        Some("fractured.stat_3278136794")
+    } else if low.contains("extra_cold")
+        || low.contains("gain_as_cold")
+        || low.contains("extra cold")
+    {
+        Some("fractured.stat_2505884597")
+    } else if low.contains("extra_fire")
+        || low.contains("gain_as_fire")
+        || low.contains("extra fire")
+    {
+        Some("fractured.stat_3015669065")
+    } else if low.contains("extra_chaos")
+        || low.contains("gain_as_chaos")
+        || low.contains("extra chaos")
+    {
+        Some("fractured.stat_3398787959")
+    } else if low.contains("spell_damage")
+        || low.contains("spell damage")
+        || trimmed.contains("урона от чар")
+        || trimmed.contains("урон от чар")
+    {
+        Some("fractured.stat_2974417149")
+    } else if low.contains("lightning_damage")
+        || low.contains("lightning damage")
+        || trimmed.contains("урона от молнии")
+    {
+        Some("fractured.stat_2231156303")
+    } else if low.contains("cold_damage")
+        || low.contains("cold damage")
+        || trimmed.contains("урона от холода")
+    {
+        Some("fractured.stat_3291658075")
+    } else if low.contains("fire_damage")
+        || low.contains("fire damage")
+        || trimmed.contains("урона от огня")
+    {
+        Some("fractured.stat_3962278098")
+    } else if low.contains("chaos_damage")
+        || low.contains("chaos damage")
+        || trimmed.contains("урона от хаоса")
+    {
+        Some("fractured.stat_736967255")
+    } else if low.contains("elemental_damage")
+        || low.contains("elemental damage")
+        || trimmed.contains("урона от стихий")
+    {
+        Some("fractured.stat_3141070085")
+    } else if low.contains("mana_regeneration")
+        || low.contains("mana regeneration")
+        || trimmed.contains("регенерации маны")
+    {
+        Some("fractured.stat_789117908")
+    } else if low.contains("maximum_mana")
+        || low.contains("maximum mana")
+        || trimmed.contains("максимум маны")
+    {
+        Some("fractured.stat_1050105434")
+    } else if low.contains("intelligence") || trimmed.contains("интеллект") {
+        Some("fractured.stat_328541901")
+    } else {
+        None
+    };
+
+    stat_id.map(|id| TradeStatFilter {
+        stat_id: id.to_owned(),
+        min: min_val.filter(|v| v.is_finite()),
+        max: None,
+    })
 }
 
 /// Result of a read-only anonymous Trade2 search + preview fetch.
@@ -544,6 +749,10 @@ pub struct TradeSearchPreview {
     pub browser_url: String,
     pub total_matches: u64,
     pub listings: Vec<TradeListingPreview>,
+    /// Optional non-fatal error when `POST /search` succeeded (providing `search_id` + `browser_url`)
+    /// but the subsequent `GET /fetch` preview step failed or was rate-limited.
+    #[serde(default)]
+    pub fetch_warning: Option<String>,
 }
 
 /// Parsed response from `POST /api/trade2/search/poe2/{league}`.
@@ -587,6 +796,7 @@ pub fn parse_trade2_search_response(json: &str) -> Result<RawSearchResponse> {
 ///
 /// # Errors
 /// Returns [`MarketError::Json`] or [`MarketError::Parse`] if the payload is malformed.
+#[allow(clippy::too_many_lines)]
 pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview>> {
     let root: Value = serde_json::from_str(json).map_err(|e| MarketError::Json(e.to_string()))?;
     let rows = root
@@ -614,9 +824,10 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        // Prefer canonical `baseType` over `typeLine` (live PoE 2 magic items have affixes in `typeLine`).
         let base_type = item
-            .get("typeLine")
-            .or_else(|| item.get("baseType"))
+            .get("baseType")
+            .or_else(|| item.get("typeLine"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
@@ -647,16 +858,70 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             })
         });
 
-        let extract_str_arr = |field: &str| -> Vec<String> {
+        let extract_mod_arr = |field: &str| -> Vec<String> {
             item.get(field)
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .filter_map(|v| {
+                            let raw = v.as_str().or_else(|| {
+                                v.get("description")
+                                    .or_else(|| v.get("text"))
+                                    .and_then(Value::as_str)
+                            })?;
+                            let cleaned = clean_trade2_mod_markup(raw);
+                            (!cleaned.is_empty()).then_some(cleaned)
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
         };
+
+        let granted_skills: Vec<String> = item
+            .get("grantedSkills")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|entry| {
+                        entry
+                            .get("values")
+                            .and_then(Value::as_array)
+                            .and_then(|vals| vals.first())
+                            .and_then(Value::as_array)
+                            .and_then(|pair| pair.first())
+                            .and_then(Value::as_str)
+                            .map(clean_trade2_mod_markup)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let rarity = item
+            .get("rarity")
+            .or_else(|| item.get("frameTypeId"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || match item.get("frameType").and_then(Value::as_u64) {
+                    Some(0) => "Normal".to_owned(),
+                    Some(1) => "Magic".to_owned(),
+                    Some(2) => "Rare".to_owned(),
+                    Some(3) => "Unique".to_owned(),
+                    _ => String::new(),
+                },
+                str::to_owned,
+            );
+        let identified = item
+            .get("identified")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let implicit_mods = extract_mod_arr("implicitMods");
+        let fractured_mods = extract_mod_arr("fracturedMods");
+        let desecrated_mods = extract_mod_arr("desecratedMods");
+        let enchant_mods = extract_mod_arr("enchantMods");
+        let explicit_mods = extract_mod_arr("explicitMods");
+        let fractured = fractured || !fractured_mods.is_empty();
 
         let seller_account = listing
             .pointer("/account/name")
@@ -667,12 +932,17 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             listing_id,
             item_name,
             base_type,
+            rarity,
+            identified,
             ilvl,
             fractured,
             price,
-            implicit_mods: extract_str_arr("implicitMods"),
-            fractured_mods: extract_str_arr("fracturedMods"),
-            explicit_mods: extract_str_arr("explicitMods"),
+            implicit_mods,
+            fractured_mods,
+            desecrated_mods,
+            enchant_mods,
+            explicit_mods,
+            granted_skills,
             seller_account,
         });
     }
@@ -718,6 +988,7 @@ impl Trade2Client {
     /// # Errors
     /// Returns [`MarketError::RateLimited`] immediately on HTTP 429 or active penalty without
     /// aggressive retrying, or [`MarketError`] on validation/network/parse errors.
+    #[allow(clippy::too_many_lines)]
     pub async fn search_and_preview(
         &self,
         league: &str,
@@ -775,11 +1046,21 @@ impl Trade2Client {
                 browser_url,
                 total_matches: parsed.total,
                 listings: Vec::new(),
+                fetch_warning: None,
             });
         }
 
         // 2. GET /api/trade2/fetch/{ids}?query={search_id}&realm=poe2
-        self.limiter.acquire(false).await?;
+        // Preserve `search_id` + filtered `browser_url` even if the follow-up fetch fails or is 429'd.
+        if let Err(err) = self.limiter.acquire(false).await {
+            return Ok(TradeSearchPreview {
+                search_id: search_id_clean,
+                browser_url,
+                total_matches: parsed.total,
+                listings: Vec::new(),
+                fetch_warning: Some(err.to_string()),
+            });
+        }
         let joined_ids: String = parsed.result_ids[..take_n]
             .iter()
             .map(|id| percent_encode_component(id))
@@ -790,12 +1071,18 @@ impl Trade2Client {
             self.api_base,
             percent_encode_component(&search_id_clean)
         );
-        let f_resp = self
-            .http
-            .get(&fetch_url)
-            .send()
-            .await
-            .map_err(|e| MarketError::Http(e.to_string()))?;
+        let f_resp = match self.http.get(&fetch_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(TradeSearchPreview {
+                    search_id: search_id_clean,
+                    browser_url,
+                    total_matches: parsed.total,
+                    listings: Vec::new(),
+                    fetch_warning: Some(e.to_string()),
+                });
+            }
+        };
 
         let f_now = Instant::now();
         let f_headers = f_resp.headers().clone();
@@ -809,27 +1096,43 @@ impl Trade2Client {
             self.limiter
                 .record_rate_limit_block(f_now, retry_after)
                 .await;
-            return Err(MarketError::RateLimited {
-                retry_after_secs: retry_after,
+            return Ok(TradeSearchPreview {
+                search_id: search_id_clean,
+                browser_url,
+                total_matches: parsed.total,
+                listings: Vec::new(),
+                fetch_warning: Some(format!("HTTP 429 (повтор через {retry_after}с)")),
             });
         }
-        let f_body = f_resp
-            .text()
-            .await
-            .map_err(|e| MarketError::Http(e.to_string()))?;
+        let f_body = match f_resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(TradeSearchPreview {
+                    search_id: search_id_clean,
+                    browser_url,
+                    total_matches: parsed.total,
+                    listings: Vec::new(),
+                    fetch_warning: Some(e.to_string()),
+                });
+            }
+        };
         if !f_status.is_success() {
-            return Err(MarketError::Status {
-                status: f_status.as_u16(),
-                body: f_body,
+            return Ok(TradeSearchPreview {
+                search_id: search_id_clean,
+                browser_url,
+                total_matches: parsed.total,
+                listings: Vec::new(),
+                fetch_warning: Some(format!("HTTP {}", f_status.as_u16())),
             });
         }
 
         let listings = parse_trade2_fetch_response(&f_body)?;
         Ok(TradeSearchPreview {
-            search_id: parsed.search_id,
+            search_id: search_id_clean,
             browser_url,
             total_matches: parsed.total,
             listings,
+            fetch_warning: None,
         })
     }
 }
@@ -950,6 +1253,86 @@ mod tests {
         assert_eq!(lots[0].price.as_ref().unwrap().amount, 12.0);
         assert_eq!(lots[0].price.as_ref().unwrap().currency, "divine");
         assert_eq!(lots[0].fractured_mods.len(), 1);
+    }
+
+    #[test]
+    fn parses_poe2_object_mods_markup_rarity_unidentified_and_fractured_stat_mapping() {
+        let poe2_fetch = r#"{
+            "result": [
+                {
+                    "id": "lot_obj",
+                    "listing": {
+                        "account": {"name": "Exile2"},
+                        "price": {"type": "~price", "amount": 5.0, "currency": "divine"}
+                    },
+                    "item": {
+                        "name": "Beast Cry",
+                        "typeLine": "Attuned Wand",
+                        "rarity": "Rare",
+                        "ilvl": 82,
+                        "identified": true,
+                        "grantedSkills": [{"name": "Grants Skill", "values": [["Level 18 Mana Drain", 25]]}],
+                        "fracturedMods": [{"description": "+5 to Level of all [Lightning] Spell Skills"}],
+                        "desecratedMods": [{"description": "80% increased [Spell] Damage (Desecrated)"}],
+                        "explicitMods": [
+                            {"description": "[Gain] 26% of Damage as Extra [Fire] Damage"},
+                            {"description": "+6 to [Intelligence|Intelligence]"}
+                        ]
+                    }
+                },
+                {
+                    "id": "lot_unid",
+                    "listing": {},
+                    "item": {
+                        "name": "",
+                        "typeLine": "Bone Wand",
+                        "frameType": 0,
+                        "ilvl": 82,
+                        "identified": false
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(poe2_fetch).unwrap();
+        assert_eq!(lots.len(), 2);
+        assert!(lots[0].fractured);
+        assert_eq!(lots[0].rarity, "Rare");
+        assert!(lots[0].identified);
+        assert_eq!(
+            lots[0].fractured_mods,
+            vec!["+5 to Level of all Lightning Spell Skills"]
+        );
+        assert_eq!(
+            lots[0].desecrated_mods,
+            vec!["80% increased Spell Damage (Desecrated)"]
+        );
+        assert_eq!(
+            lots[0].explicit_mods,
+            vec![
+                "Gain 26% of Damage as Extra Fire Damage",
+                "+6 to Intelligence"
+            ]
+        );
+        assert_eq!(lots[0].granted_skills, vec!["Level 18 Mana Drain"]);
+
+        assert_eq!(lots[1].rarity, "Normal");
+        assert!(!lots[1].identified);
+
+        let stat = map_fractured_mod_to_trade_stat(
+            "Fractured T1 +Level of all Lightning Spell Skills",
+            Some(5.0),
+        )
+        .unwrap();
+        assert_eq!(stat.stat_id, "fractured.stat_1545858329");
+        assert_eq!(stat.min, Some(5.0));
+        // Hybrid signature must NOT silently map to plain Spell Damage.
+        assert!(
+            map_fractured_mod_to_trade_stat("base_maximum_mana+spell_damage_+%", None).is_none()
+        );
+        assert!(
+            map_fractured_mod_to_trade_stat("Increased Spell Damage & Maximum Mana", None)
+                .is_none()
+        );
     }
 
     #[tokio::test]

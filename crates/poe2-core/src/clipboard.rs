@@ -92,10 +92,10 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
     let (header_section_idx, item_class, raw_rarity, header_names) = parse_header(&sections)?;
 
     let rarity = match raw_rarity.as_str() {
-        "Normal" => Some(Rarity::Normal),
-        "Magic" => Some(Rarity::Magic),
-        "Rare" => Some(Rarity::Rare),
-        "Unique" => Some(Rarity::Unique),
+        "Normal" | "Обычный" => Some(Rarity::Normal),
+        "Magic" | "Волшебный" => Some(Rarity::Magic),
+        "Rare" | "Редкий" => Some(Rarity::Rare),
+        "Unique" | "Уникальный" => Some(Rarity::Unique),
         _ => None,
     };
 
@@ -113,8 +113,10 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
     };
 
     let is_currency = raw_rarity.eq_ignore_ascii_case("Currency")
+        || raw_rarity == "Валюта"
         || item_class.eq_ignore_ascii_case("Stackable Currency")
-        || item_class.eq_ignore_ascii_case("Currency");
+        || item_class.eq_ignore_ascii_case("Currency")
+        || item_class == "Валюта";
 
     let mut item_level = None;
     let mut stack_size = None;
@@ -132,15 +134,15 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         }
         if section.len() == 1 {
             match section[0] {
-                "Corrupted" => {
+                "Corrupted" | "Осквернено" => {
                     corrupted = true;
                     continue;
                 }
-                "Mirrored" => {
+                "Mirrored" | "Отражено" => {
                     mirrored = true;
                     continue;
                 }
-                "Unidentified" => {
+                "Unidentified" | "Неопознано" => {
                     unidentified = true;
                     continue;
                 }
@@ -179,14 +181,23 @@ fn parse_header<'a>(
     sections: &[Vec<&'a str>],
 ) -> Result<(usize, String, String, Vec<&'a str>), ClipboardParseError> {
     for (sec_idx, section) in sections.iter().enumerate() {
-        if section.iter().any(|l| l.starts_with("Rarity:")) {
+        if section
+            .iter()
+            .any(|l| l.starts_with("Rarity:") || l.starts_with("Редкость:"))
+        {
             let mut item_class = String::new();
             let mut raw_rarity = String::new();
             let mut header_names = Vec::new();
             for &line in section {
-                if let Some(rest) = line.strip_prefix("Item Class:") {
+                if let Some(rest) = line
+                    .strip_prefix("Item Class:")
+                    .or_else(|| line.strip_prefix("Класс предмета:"))
+                {
                     rest.trim().clone_into(&mut item_class);
-                } else if let Some(rest) = line.strip_prefix("Rarity:") {
+                } else if let Some(rest) = line
+                    .strip_prefix("Rarity:")
+                    .or_else(|| line.strip_prefix("Редкость:"))
+                {
                     rest.trim().clone_into(&mut raw_rarity);
                 } else if !is_unusable_warning(line) {
                     header_names.push(line);
@@ -226,7 +237,9 @@ fn split_sections(trimmed: &str) -> Vec<Vec<&str>> {
 
 fn extract_item_level(section: &[&str]) -> Option<u8> {
     for &line in section {
-        if let Some(rest) = line.strip_prefix("Item Level:")
+        if let Some(rest) = line
+            .strip_prefix("Item Level:")
+            .or_else(|| line.strip_prefix("Уровень предмета:"))
             && let Ok(v) = rest.trim().parse::<u8>()
         {
             return Some(v);
@@ -237,7 +250,10 @@ fn extract_item_level(section: &[&str]) -> Option<u8> {
 
 fn extract_stack_size(section: &[&str]) -> Option<(u32, u32)> {
     for &line in section {
-        if let Some(rest) = line.strip_prefix("Stack Size:") {
+        if let Some(rest) = line
+            .strip_prefix("Stack Size:")
+            .or_else(|| line.strip_prefix("Размер стопки:"))
+        {
             let (left, right) = rest.trim().split_once('/')?;
             let cur = parse_grouped_u32(left.trim())?;
             let max = parse_grouped_u32(right.trim())?;
@@ -264,7 +280,7 @@ fn parse_grouped_u32(s: &str) -> Option<u32> {
 }
 
 fn is_unusable_warning(line: &str) -> bool {
-    line.starts_with("You cannot use this item")
+    line.starts_with("You cannot use this item") || line.starts_with("Вы не можете использовать")
 }
 
 fn is_metadata_section(section: &[&str]) -> bool {
@@ -273,11 +289,17 @@ fn is_metadata_section(section: &[&str]) -> bool {
     };
     is_unusable_warning(first)
         || first.starts_with("Quality:")
+        || first.starts_with("Качество:")
         || first.starts_with("Requirements:")
+        || first.starts_with("Требования:")
         || first.starts_with("Item Level:")
+        || first.starts_with("Уровень предмета:")
         || first.starts_with("Sockets:")
+        || first.starts_with("Гнёзда:")
         || first.starts_with("Stack Size:")
+        || first.starts_with("Размер стопки:")
         || first.starts_with("Spirit:")
+        || first.starts_with("Дух:")
         || first.starts_with("Charm Slots:")
         || first.starts_with("Physical Damage:")
         || first.starts_with("Elemental Damage:")
@@ -291,7 +313,9 @@ fn is_metadata_section(section: &[&str]) -> bool {
         || first.starts_with("Energy Shield:")
         || first.starts_with("Block chance:")
         || first.starts_with("Requires:")
+        || first.starts_with("Требуется:")
         || first.starts_with("Grants Skill:")
+        || first.starts_with("Дарует умение:")
         || first.starts_with("Limited to:")
         || first.starts_with("Radius:")
         || first.starts_with("Area Level:")
@@ -301,34 +325,52 @@ fn is_metadata_section(section: &[&str]) -> bool {
         || first.starts_with("Shift click")
         || first.starts_with("Place into")
         || first.starts_with("Note:")
+        || first.starts_with("Примечание:")
 }
 
 fn is_non_mod_line(line: &str) -> bool {
     is_unusable_warning(line)
         || line.starts_with("Item Level:")
+        || line.starts_with("Уровень предмета:")
         || line.starts_with("Quality:")
+        || line.starts_with("Качество:")
         || line.starts_with("Sockets:")
+        || line.starts_with("Гнёзда:")
         || line.starts_with("Spirit:")
+        || line.starts_with("Дух:")
         || line.starts_with("Charm Slots:")
         || line.starts_with("Requires:")
+        || line.starts_with("Требуется:")
         || line.starts_with("Level:")
+        || line.starts_with("Уровень:")
         || line.starts_with("Str:")
         || line.starts_with("Dex:")
         || line.starts_with("Int:")
         || line.starts_with("Grants Skill:")
+        || line.starts_with("Дарует умение:")
         || line.starts_with("Note:")
+        || line.starts_with("Примечание:")
         || line == "Corrupted"
+        || line == "Осквернено"
         || line == "Mirrored"
+        || line == "Отражено"
         || line == "Unidentified"
+        || line == "Неопознано"
 }
 
 fn classify_mod_line(line: &str) -> ParsedModLine {
     let suffixes = [
         (" (fractured)", ModLineKind::Fractured),
+        (" (расколотый)", ModLineKind::Fractured),
         (" (desecrated)", ModLineKind::Desecrated),
+        (" (осквернённый)", ModLineKind::Desecrated),
+        (" (оскверненный)", ModLineKind::Desecrated),
         (" (implicit)", ModLineKind::Implicit),
+        (" (собственный)", ModLineKind::Implicit),
         (" (enchant)", ModLineKind::Enchant),
+        (" (зачаровано)", ModLineKind::Enchant),
         (" (rune)", ModLineKind::Rune),
+        (" (руна)", ModLineKind::Rune),
     ];
 
     for (tag, kind) in suffixes {

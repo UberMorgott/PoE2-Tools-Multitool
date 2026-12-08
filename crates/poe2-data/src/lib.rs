@@ -17,13 +17,13 @@ pub use bundles::{BundleIndex, IndexFingerprint};
 pub use dat64::{
     BaseItemRecord, CatalogData, CurrencyRecord, EssenceModRecord, EssenceRecord, ItemClassRecord,
     ModRecord, ModStatBound, OmenRecord, SCHEMA_REVISION, SpawnWeightRule, TagRecord,
-    TieredCurrencyRecord, extract_catalog_from_index,
+    TieredCurrencyRecord, clean_ggg_ru_text, extract_catalog_from_index,
 };
 pub use error::{DataError, Result};
 pub use fallback::{
     build_fallback_wand_catalog, default_wand_weight_overlay, filter_overlay_to_catalog,
 };
-pub use snapshot::{CatalogStore, SnapshotMeta};
+pub use snapshot::{CatalogStore, MarketCacheEntry, SavedGoal, SnapshotMeta};
 pub use weights::{
     ResolvedWeight, WeightConfidence, WeightEntry, WeightOverlay, perturb_subset,
     resolve_effective_weight,

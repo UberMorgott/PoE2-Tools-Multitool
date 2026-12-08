@@ -85,6 +85,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
                 "no_lightning_spell_mods",
                 "no_physical_spell_mods",
             ],
+            &["Grants Skill: Chaos Bolt"],
+            &["Дарует умение: Снаряд хаоса"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand2",
@@ -97,6 +99,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
                 "no_lightning_spell_mods",
                 "no_chaos_spell_mods",
             ],
+            &["Grants Skill: Bone Blast"],
+            &["Дарует умение: Костяной взрыв"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand3",
@@ -104,6 +108,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             "Вытягивающий жезл",
             2,
             &[],
+            &["Grants Skill: Mana Drain"],
+            &["Дарует умение: Вытягивание маны"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand4",
@@ -111,6 +117,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             "Переливающий жезл",
             11,
             &[],
+            &["Grants Skill: Power Siphon"],
+            &["Дарует умение: Перелив энергии"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand5",
@@ -123,6 +131,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
                 "no_chaos_spell_mods",
                 "no_physical_spell_mods",
             ],
+            &["Grants Skill: Volatile Dead"],
+            &["Дарует умение: Нестабильный труп"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand6",
@@ -135,6 +145,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
                 "no_chaos_spell_mods",
                 "no_physical_spell_mods",
             ],
+            &["Grants Skill: Galvanic Field"],
+            &["Дарует умение: Электризующее поле"],
         ),
         wand_base(
             "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand13",
@@ -142,6 +154,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             "Дуэльный жезл",
             65,
             &[],
+            &["Grants Skill: Spellslinger"],
+            &["Дарует умение: Чароплёт"],
         ),
     ];
 
@@ -680,6 +694,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             mod_domain: 0,
             tags: vec!["default".to_owned()],
             dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
         });
         currencies.push(CurrencyRecord {
             base_item_id: id.to_owned(),
@@ -822,6 +838,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             mod_domain: 0,
             tags: vec!["default".to_owned()],
             dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
         });
     }
 
@@ -955,6 +973,8 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             mod_domain: 0,
             tags: vec!["default".to_owned()],
             dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
         });
         omens.push(OmenRecord {
             base_item_id: id.to_owned(),
@@ -1061,6 +1081,8 @@ fn wand_base(
     name_ru: &str,
     drop_level: i32,
     extra_tags: &[&str],
+    implicit_en: &[&str],
+    implicit_ru: &[&str],
 ) -> BaseItemRecord {
     let mut tags: Vec<String> = extra_tags.iter().map(|&t| t.to_owned()).collect();
     for inherited in ["wand", "onehand", "weapon", "default"] {
@@ -1076,6 +1098,8 @@ fn wand_base(
         mod_domain: 1,
         tags,
         dds_icon: None,
+        implicit_mods_en: implicit_en.iter().map(|&s| s.to_owned()).collect(),
+        implicit_mods_ru: implicit_ru.iter().map(|&s| s.to_owned()).collect(),
     }
 }
 

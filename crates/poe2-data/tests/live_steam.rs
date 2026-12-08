@@ -154,12 +154,43 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         "Bone Wand must inherit `wand` tag from AbstractWand.it; got {:?}",
         bone_wand.tags
     );
+    assert!(
+        bone_wand
+            .implicit_mods_en
+            .iter()
+            .any(|s| s.contains("Bone Blast")),
+        "Bone Wand must resolve inherent skill from ItemInherentSkills; got {:?}",
+        bone_wand.implicit_mods_en
+    );
+    assert!(
+        bone_wand
+            .implicit_mods_ru
+            .iter()
+            .any(|s| s.contains("Костяной взрыв")),
+        "Bone Wand must resolve Russian inherent skill; got {:?}",
+        bone_wand.implicit_mods_ru
+    );
     let attuned_wand = loaded
         .base_items
         .iter()
         .find(|b| b.id == "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand3")
         .unwrap();
     assert!(attuned_wand.tags.iter().any(|t| t == "wand"));
+    assert!(
+        attuned_wand
+            .implicit_mods_en
+            .iter()
+            .any(|s| s.contains("Mana Drain")),
+        "Attuned Wand must resolve Mana Drain; got {:?}",
+        attuned_wand.implicit_mods_en
+    );
+    assert!(
+        !loaded
+            .mods
+            .iter()
+            .any(|m| m.name_ru.as_deref().is_some_and(|s| s.contains("<if:"))),
+        "all Russian mod names must be cleaned of <if:...> grammar chains"
+    );
 
     let weights = store.load_weights(Some("wand")).unwrap();
     let default_overlay = default_wand_weight_overlay();

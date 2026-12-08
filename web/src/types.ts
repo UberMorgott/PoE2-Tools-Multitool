@@ -1,0 +1,383 @@
+export type ModLangMode = 'ru' | 'en' | 'both';
+export type AffixSlot = 'Prefix' | 'Suffix';
+export type Provenance = 'Normal' | 'Essence' | 'Fractured' | 'Desecrated';
+export type Rarity = 'Normal' | 'Magic' | 'Rare' | 'Unique';
+export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'BudgetSafe';
+
+export interface CatalogCounts {
+  bases: number;
+  wands: number;
+  mods: number;
+  currencies: number;
+  fonts: number;
+  icons: number;
+}
+
+export interface StatusResponse {
+  snapshot_id: number;
+  source: string;
+  fingerprint: string;
+  patch_hint: string;
+  schema_revision: string;
+  game_path: string | null;
+  steam_detected_path: string | null;
+  counts: CatalogCounts;
+  font_files: string[];
+  league: string;
+  price_source: 'PoeNinja' | 'Poe2Scout' | 'BuiltinFallback';
+  divine_to_exalted: number;
+  last_market_sync: number;
+  hotkey: string;
+  data_dir: string;
+}
+
+export interface WandBaseDto {
+  id: string;
+  base_id: number;
+  name_en: string;
+  name_ru: string;
+  drop_level: number;
+  tags: string[];
+  icon_file: string | null;
+  implicit_mods_en: string[];
+  implicit_mods_ru: string[];
+  restrictions_en: string[];
+  restrictions_ru: string[];
+}
+
+export interface ModStatBound {
+  stat_id: string;
+  min: number;
+  max: number;
+}
+
+export interface WandModTierDto {
+  tier: number;
+  mod_id: string;
+  name_en: string;
+  name_ru: string;
+  ilvl_req: number;
+  stats: ModStatBound[];
+  roll_summary: string;
+  weight: number;
+  weight_source: string;
+  weight_confidence: string;
+  manual_override: boolean;
+  is_unknown_weight: boolean;
+  is_desecrated: boolean;
+  is_essence_only: boolean;
+  essence_name_en: string | null;
+  essence_name_ru: string | null;
+  primary_base_tag: string;
+}
+
+export interface WandModFamilyDto {
+  mod_group: number;
+  exclusion_groups: number[];
+  family_key: string;
+  label_en: string;
+  label_ru: string;
+  slot: AffixSlot;
+  tags: string[];
+  is_desecrated: boolean;
+  primary_stat_id: string;
+  tiers: WandModTierDto[];
+}
+
+export interface CatalogCurrencyDto {
+  id: string;
+  base_item_id: string;
+  name_en: string;
+  name_ru: string;
+  category: string;
+  icon_file: string | null;
+  price_ex: number;
+  price_div: number;
+}
+
+export interface WandCatalogDto {
+  bases: WandBaseDto[];
+  families: WandModFamilyDto[];
+  currencies: CatalogCurrencyDto[];
+  divine_to_exalted: number;
+  unknown_weight_tiers: number;
+}
+
+export interface SolveModReqInput {
+  mod_group: number;
+  min_tier: number;
+  max_tier: number;
+  min_roll_value: number | null;
+}
+
+export interface SolveGroupReqInput {
+  required_count: number;
+  requirements: SolveModReqInput[];
+}
+
+export interface StartingAffixSpec {
+  mod_group: number;
+  tier: number;
+  roll_class: number;
+  provenance: Provenance;
+}
+
+export interface CurrentAffixInput {
+  mod_group: number;
+  tier: number;
+  roll_class: number;
+  provenance: Provenance;
+  rolled_value?: number | null;
+}
+
+export interface CurrentItemInput {
+  rarity: Rarity;
+  base_id?: number | null;
+  ilvl?: number | null;
+  affixes: CurrentAffixInput[];
+  corrupted: boolean;
+  mirrored: boolean;
+}
+
+export interface CustomEntryOfferInput {
+  id: string;
+  name_en: string;
+  name_ru: string;
+  kind: 'WhiteBase' | 'PartialBase' | 'FinishedItem';
+  rarity: Rarity;
+  base_name?: string | null;
+  ilvl?: number | null;
+  affixes: CurrentAffixInput[];
+  price_ex: number;
+  repeatable: boolean;
+}
+
+export interface BreakEvenTradeFilterDto {
+  base_name: string | null;
+  rarity: string | null;
+  min_ilvl: number;
+  fractured_only: boolean;
+  fractured_mod: string | null;
+  fractured_min_value: number | null;
+  max_price_divine: number | null;
+}
+
+export interface SolveRequest {
+  allowed_base_keys?: string[];
+  allowed_base_ids: number[];
+  ilvl: number;
+  required: SolveModReqInput[];
+  groups: SolveGroupReqInput[];
+  current_item: CurrentItemInput | null;
+  entry_offers: CustomEntryOfferInput[];
+  budget: number;
+  budget_unit: 'div' | 'ex';
+  trade_time_penalty: number;
+  sensitivity_pct: number;
+  allow_homogenising: boolean;
+  allow_fracturing: boolean;
+  allow_desecration: boolean;
+  mc_rollouts: number;
+  max_states: number;
+}
+
+export interface CurrencyUsage {
+  currency: unknown;
+  name_en: string;
+  name_ru: string;
+  expected_qty: number;
+  unit_price: number;
+  expected_cost: number;
+}
+
+export interface MonteCarloReport {
+  rollouts_completed: number;
+  rollouts_hit_step_limit: number;
+  mean: number;
+  p10: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  p99: number;
+  cvar_90: number;
+  prob_within_budget: number;
+}
+
+export interface BranchSummary {
+  next_state_id: number;
+  probability: number;
+  is_goal: boolean;
+  is_restart: boolean;
+  summary_en: string;
+  summary_ru: string;
+}
+
+export interface PlanStep {
+  state_id: number;
+  action_id: string;
+  action_name_en: string;
+  action_name_ru: string;
+  state_summary_en: string;
+  state_summary_ru: string;
+  expected_visits: number;
+  step_cost: number;
+  branches: BranchSummary[];
+}
+
+export interface StrategyReport {
+  kind: StrategyKind;
+  lambda_time: number;
+  expected_cost: number;
+  expected_cost_with_trade_penalty: number;
+  expected_steps: number;
+  dp_prob_within_budget: number;
+  breakdown: CurrencyUsage[];
+  monte_carlo: MonteCarloReport;
+  plan_steps: PlanStep[];
+}
+
+export interface EntryBreakEven {
+  offer_id: string;
+  name_en: string;
+  name_ru: string;
+  current_offer_price: number;
+  base_reachable: boolean;
+  one_shot_max_price: number | null;
+  repeatable_max_price: number | null;
+  profitable_at_offer_price: boolean;
+}
+
+export interface WeightSensitivityReport {
+  perturbation_pct: number;
+  base_expected_cost: number;
+  low_expected_cost: number;
+  high_expected_cost: number;
+  base_top_action: string;
+  low_top_action: string;
+  high_top_action: string;
+  route_changed: boolean;
+}
+
+export interface CraftReport {
+  explored_states: number;
+  evaluated_actions: number;
+  evaluated_outcomes: number;
+  mc_rollouts: number;
+  solve_ms: number;
+  truncated: boolean;
+  strategies: StrategyReport[];
+  entry_break_evens: EntryBreakEven[];
+  sensitivity: WeightSensitivityReport;
+}
+
+export interface SolveResponse {
+  report: CraftReport;
+  best_base_id: number;
+  best_base_key: string;
+  best_base_name_en: string;
+  best_base_name_ru: string;
+  best_base_icon_file: string | null;
+  divine_to_exalted: number;
+  unknown_weight_tiers: number;
+  currency_icons: Record<string, string>;
+  currency_slugs: Record<string, string>;
+  action_icons: Record<string, string>;
+  break_even_trade_filters: Record<string, BreakEvenTradeFilterDto>;
+}
+
+export interface MatchedClipboardAffix {
+  raw_text: string;
+  kind: string;
+  mod_group: number;
+  mod_id: string;
+  label_en: string;
+  label_ru: string;
+  slot: AffixSlot;
+  tier: number;
+  provenance: Provenance;
+  rolled_values: number[];
+}
+
+export interface AmbiguousClipboardMod {
+  raw_text: string;
+  kind: string;
+  candidate_labels: string[];
+}
+
+export interface ClipboardMatchResponse {
+  parsed: {
+    item_class: string;
+    rarity: Rarity | null;
+    raw_rarity: string;
+    name: string | null;
+    base_type: string;
+    item_level: number | null;
+    corrupted: boolean;
+    mirrored: boolean;
+    unidentified: boolean;
+  };
+  is_wand: boolean;
+  matched_base_id: number | null;
+  matched_base_name_en: string | null;
+  matched_base_name_ru: string | null;
+  matched_affixes: MatchedClipboardAffix[];
+  unmatched_mods: string[];
+  ambiguous_mods: AmbiguousClipboardMod[];
+  can_use_as_start: boolean;
+  block_reason: string | null;
+  starting_item: CurrentItemInput | null;
+}
+
+export interface WalletScanItemDto {
+  currency_id: string;
+  name_en: string;
+  name_ru: string;
+  icon_file: string | null;
+  count: number | null;
+  is_approximate: boolean;
+  confidence: number;
+  ocr_confidence: number;
+  bbox: [number, number, number, number];
+}
+
+export interface WalletScanResponse {
+  image_width: number;
+  image_height: number;
+  icons_loaded: number;
+  items: WalletScanItemDto[];
+}
+
+export interface TradeListingPreview {
+  listing_id: string;
+  item_name: string;
+  base_type: string;
+  rarity: string;
+  identified: boolean;
+  ilvl: number;
+  fractured: boolean;
+  price: { amount: number; currency: string; price_type: string } | null;
+  implicit_mods: string[];
+  fractured_mods: string[];
+  desecrated_mods: string[];
+  enchant_mods: string[];
+  explicit_mods: string[];
+  granted_skills: string[];
+  seller_account: string | null;
+}
+
+export interface TradePreviewResponse {
+  ok: boolean;
+  cached: boolean;
+  search_id: string | null;
+  browser_url: string;
+  total_matches: number;
+  listings: TradeListingPreview[];
+  status_message: string;
+}
+
+export interface SavedGoal {
+  id: string;
+  name: string;
+  goal_json: string;
+  updated_at: number;
+}

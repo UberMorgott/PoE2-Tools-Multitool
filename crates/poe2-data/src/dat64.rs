@@ -438,7 +438,150 @@ impl<'a> Dat64Table<'a> {
 }
 
 /// Verified schema layout revision for `PoE` 2 `.datc64` tables (`dat-schema` v7 + live Steam build).
-pub const SCHEMA_REVISION: &str = "dat-schema-v7-poe2-2026.2";
+pub const SCHEMA_REVISION: &str = "dat-schema-v7-poe2-2026.3";
+
+/// Resolves GGG Russian conditional grammar chains (`<if:MS>{...}<elif:FS>{...}<else>{...}`),
+/// unwraps inline markup tags (`<tag>{...}`), preserves surrounding text, and strips stray
+/// `<...>` tags. Selects `MS` (Masculine Singular, matching Russian «жезл»), else `<else>`,
+/// else the first branch in the chain.
+#[must_use]
+pub fn clean_ggg_ru_text(input: &str) -> String {
+    if !input.contains('<') {
+        return input.trim().to_owned();
+    }
+    let raw = clean_ggg_ru_inner(input);
+    collapse_whitespace(&raw)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn parse_braced_body(s: &str) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[1..idx], idx + 1));
+            }
+        }
+    }
+    None
+}
+
+fn parse_tag_at(s: &str) -> Option<(&str, usize)> {
+    if !s.starts_with('<') {
+        return None;
+    }
+    let close = s.find('>')?;
+    let inner = &s[1..close];
+    if inner.is_empty() || inner.contains('<') || inner.contains('\n') {
+        return None;
+    }
+    Some((inner, close + 1))
+}
+
+fn clean_ggg_ru_inner(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let rest = &input[pos..];
+        let Some(rel_lt) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel_lt]);
+        pos += rel_lt;
+
+        let tail = &input[pos..];
+        let Some((tag, tag_len)) = parse_tag_at(tail) else {
+            // Bare `<` with no closing `>` — preserve literally.
+            out.push('<');
+            pos += 1;
+            continue;
+        };
+
+        let after_tag = &tail[tag_len..];
+
+        // Case 1: Conditional grammar chain `<if:COND>{...}(<elif:COND>{...})*(<else>{...})?`.
+        if let Some(cond) = tag.strip_prefix("if:").or_else(|| tag.strip_prefix("IF:"))
+            && let Some((first_body, first_body_len)) = parse_braced_body(after_tag)
+        {
+            let mut branches: Vec<(Option<&str>, &str)> = vec![(Some(cond.trim()), first_body)];
+            let mut chain_end = pos + tag_len + first_body_len;
+
+            loop {
+                let rem = &input[chain_end..];
+                let ws_len = rem.len() - rem.trim_start().len();
+                let next_tail = &rem[ws_len..];
+                let Some((next_tag, next_tag_len)) = parse_tag_at(next_tail) else {
+                    break;
+                };
+                let next_after = &next_tail[next_tag_len..];
+                if let Some(elif_cond) = next_tag
+                    .strip_prefix("elif:")
+                    .or_else(|| next_tag.strip_prefix("ELIF:"))
+                    && let Some((body, body_len)) = parse_braced_body(next_after)
+                {
+                    branches.push((Some(elif_cond.trim()), body));
+                    chain_end += ws_len + next_tag_len + body_len;
+                } else if next_tag.eq_ignore_ascii_case("else")
+                    && let Some((body, body_len)) = parse_braced_body(next_after)
+                {
+                    branches.push((None, body));
+                    chain_end += ws_len + next_tag_len + body_len;
+                    break;
+                } else {
+                    break;
+                }
+            }
+
+            let chosen = branches
+                .iter()
+                .find(|(c, _)| c.is_some_and(|t| t.eq_ignore_ascii_case("MS")))
+                .or_else(|| branches.iter().find(|(c, _)| c.is_none()))
+                .or_else(|| branches.first())
+                .map_or("", |(_, body)| *body);
+
+            out.push_str(&clean_ggg_ru_inner(chosen));
+            pos = chain_end;
+            continue;
+        }
+
+        // Case 2: Inline GGG markup `<tag>{body}` -> recursively clean `body`.
+        if let Some((body, body_len)) = parse_braced_body(after_tag) {
+            out.push_str(&clean_ggg_ru_inner(body));
+            pos += tag_len + body_len;
+            continue;
+        }
+
+        // Case 3: Stray standalone `<...>` tag -> strip it.
+        pos += tag_len;
+    }
+
+    out
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ItemClassRecord {
@@ -467,6 +610,12 @@ pub struct BaseItemRecord {
     /// followed by inherited `.it` template tags (e.g. `wand`, `onehand`, `weapon`, `default`).
     pub tags: Vec<String>,
     pub dds_icon: Option<String>,
+    /// Inherent granted skills and `BaseItemTypes.Implicit_Mods` (English).
+    #[serde(default)]
+    pub implicit_mods_en: Vec<String>,
+    /// Inherent granted skills and `BaseItemTypes.Implicit_Mods` (Russian, cleaned).
+    #[serde(default)]
+    pub implicit_mods_ru: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -595,6 +744,8 @@ const EN_TABLES: &[&str] = &[
 
 const OPTIONAL_TABLES: &[&str] = &[
     "data/balance/omens.datc64",
+    "data/balance/iteminherentskills.datc64",
+    "data/balance/skillgems.datc64",
     "data/balance/russian/itemclasses.datc64",
     "data/balance/russian/tags.datc64",
     "data/balance/russian/baseitemtypes.datc64",
@@ -717,6 +868,7 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         32,
     )?;
     let mut base_items = Vec::with_capacity(bit_tbl.row_count());
+    let mut base_implicit_mod_rows: Vec<Vec<usize>> = Vec::with_capacity(bit_tbl.row_count());
     for r in 0..bit_tbl.row_count() {
         let id = bit_tbl.read_string(r, 0)?;
         let item_class_id = bit_tbl
@@ -724,7 +876,10 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
             .map(|i| item_classes[i].id.clone())
             .unwrap_or_default();
         let name_en = bit_tbl.read_string(r, 32)?;
-        let name_ru = bit_ru.get(&id).cloned().filter(|s| !s.is_empty());
+        let name_ru = bit_ru
+            .get(&id)
+            .map(|s| clean_ggg_ru_text(s))
+            .filter(|s| !s.is_empty());
         let inherits_from = bit_tbl.read_string(r, 40)?;
         let drop_level = bit_tbl.read_i32(r, 48)?;
         let tag_indices = bit_tbl.read_foreign_row_array(r, 104, tags.len())?;
@@ -746,7 +901,10 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
             mod_domain,
             tags: item_tags,
             dds_icon,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
         });
+        base_implicit_mod_rows.push(Vec::new());
     }
 
     // Resolve `.it` inheritance chains so bases inherit class/parent tags (e.g. `wand`, `onehand`,
@@ -789,7 +947,10 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         let level = mods_tbl.read_i32(r, 26)?;
         let domain = mods_tbl.read_i32(r, 94)?;
         let name_en = mods_tbl.read_string(r, 98)?;
-        let name_ru = mods_ru.get(&id).cloned().filter(|s| !s.is_empty());
+        let name_ru = mods_ru
+            .get(&id)
+            .map(|s| clean_ggg_ru_text(s))
+            .filter(|s| !s.is_empty());
         let generation_type = mods_tbl.read_i32(r, 106)?;
         let families: Vec<String> = mods_tbl
             .read_foreign_row_array(r, 110, family_ids.len())?
@@ -865,6 +1026,87 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
             is_essence_only,
             spawn_level_override,
         });
+    }
+
+    // Resolve `BaseItemTypes.Implicit_Mods` (+68) now that `Mods` is loaded.
+    for (r, slot) in base_implicit_mod_rows
+        .iter_mut()
+        .enumerate()
+        .take(bit_tbl.row_count())
+    {
+        if let Ok(mod_indices) = bit_tbl.read_foreign_row_array(r, 68, mods.len()) {
+            *slot = mod_indices;
+        }
+    }
+    for (r, mod_indices) in base_implicit_mod_rows.into_iter().enumerate() {
+        for mod_idx in mod_indices {
+            let m = &mods[mod_idx];
+            let en = if !m.name_en.trim().is_empty() {
+                m.name_en.trim().to_owned()
+            } else if let Some(st) = m.stats.first() {
+                format_implicit_stat_brief(st)
+            } else {
+                continue;
+            };
+            let ru = m
+                .name_ru
+                .as_deref()
+                .map(clean_ggg_ru_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| en.clone());
+            if !base_items[r].implicit_mods_en.contains(&en) {
+                base_items[r].implicit_mods_en.push(en);
+                base_items[r].implicit_mods_ru.push(ru);
+            }
+        }
+    }
+
+    // Resolve `ItemInherentSkills` -> `SkillGems` -> `BaseItemTypes` for PoE 2 inherent weapon skills.
+    if let (Some(inherent_bytes), Some(sg_bytes)) = (
+        blobs.get("data/balance/iteminherentskills.datc64"),
+        blobs.get("data/balance/skillgems.datc64"),
+    ) && let Ok(inherent_tbl) = Dat64Table::parse("ItemInherentSkills", inherent_bytes, &[33])
+        && let Ok(sg_tbl) = parse_skill_gems_table(sg_bytes)
+    {
+        let mut skill_gem_names: Vec<Option<(String, String)>> =
+            Vec::with_capacity(sg_tbl.row_count());
+        for r in 0..sg_tbl.row_count() {
+            let pair = sg_tbl
+                .read_foreign_row(r, 0, base_items.len())
+                .ok()
+                .flatten()
+                .map(|bit_idx| {
+                    let en = base_items[bit_idx].name_en.clone();
+                    let ru = base_items[bit_idx]
+                        .name_ru
+                        .clone()
+                        .unwrap_or_else(|| en.clone());
+                    (en, ru)
+                });
+            skill_gem_names.push(pair);
+        }
+        for r in 0..inherent_tbl.row_count() {
+            let Ok(Some(bit_idx)) = inherent_tbl.read_foreign_row(r, 0, base_items.len()) else {
+                continue;
+            };
+            let Ok(sg_indices) = inherent_tbl.read_foreign_row_array(r, 16, skill_gem_names.len())
+            else {
+                continue;
+            };
+            for sg_idx in sg_indices {
+                if let Some((ref skill_en, ref skill_ru)) = skill_gem_names[sg_idx] {
+                    if skill_en.trim().is_empty() {
+                        continue;
+                    }
+                    let line_en = format!("Grants Skill: {skill_en}");
+                    let line_ru = format!("Дарует умение: {skill_ru}");
+                    if !base_items[bit_idx].implicit_mods_en.contains(&line_en) {
+                        base_items[bit_idx].implicit_mods_en.push(line_en);
+                        base_items[bit_idx].implicit_mods_ru.push(line_ru);
+                    }
+                }
+            }
+        }
     }
 
     // CurrencyItems (209 B).
@@ -1323,12 +1565,55 @@ fn parse_ru_id_name_map(
     let mut map = HashMap::with_capacity(tbl.row_count());
     for r in 0..tbl.row_count() {
         let id = tbl.read_string(r, id_col)?;
-        let name = tbl.read_string(r, name_col)?;
+        let name = clean_ggg_ru_text(&tbl.read_string(r, name_col)?);
         if !id.is_empty() && !name.is_empty() {
             map.insert(id, name);
         }
     }
     Ok(map)
+}
+
+fn format_implicit_stat_brief(st: &ModStatBound) -> String {
+    let range = if st.min == st.max {
+        st.min.to_string()
+    } else {
+        format!("{}–{}", st.min, st.max)
+    };
+    let clean = st
+        .stat_id
+        .trim_start_matches("local_")
+        .trim_start_matches("base_")
+        .replace("_+%", "%")
+        .replace("_%", "%")
+        .replace("_+", "")
+        .replace('_', " ");
+    format!("{range} {clean}")
+}
+
+fn parse_skill_gems_table(bytes: &[u8]) -> Result<Dat64Table<'_>> {
+    // Try verified schema widths first, then auto-discover row width cleanly since we only read
+    // column 0 (`BaseItemType: foreignrow` at offset +0).
+    if let Ok(tbl) = Dat64Table::parse("SkillGems", bytes, &[250, 249, 251, 252, 254, 258]) {
+        return Ok(tbl);
+    }
+    if bytes.len() < 12 {
+        return Err(DataError::Dat64Format {
+            table: "SkillGems".to_owned(),
+            message: "buffer too short".to_owned(),
+        });
+    }
+    let row_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if row_count > 0 {
+        for (rel, window) in bytes[4..].windows(8).enumerate() {
+            if window == SECTION_SEPARATOR && rel % row_count == 0 {
+                let width = rel / row_count;
+                if width >= 16 {
+                    return Dat64Table::parse("SkillGems", bytes, &[width]);
+                }
+            }
+        }
+    }
+    Dat64Table::parse("SkillGems", bytes, &[250])
 }
 
 #[cfg(test)]
@@ -1453,5 +1738,28 @@ Base
         let tbl = Dat64Table::parse("Empty", &empty, &[16]).unwrap();
         assert_eq!(tbl.row_count(), 0);
         assert_eq!(tbl.row_width(), 0);
+    }
+
+    #[test]
+    fn cleans_ggg_russian_grammar_chains_nested_and_mixed_text() {
+        let chain = "<if:MS>{Усиленный Уламаном}<elif:FS>{Усиленная Уламаном}<elif:NS>{Усиленное Уламаном}<elif:MP>{Усиленные Уламаном}<elif:FP>{Усиленные Уламаном}<elif:NP>{Усиленные Уламаном}";
+        assert_eq!(clean_ggg_ru_text(chain), "Усиленный Уламаном");
+
+        let mixed = "Жезл <if:MS>{грозовой}<elif:FS>{грозовая} бури";
+        assert_eq!(clean_ggg_ru_text(mixed), "Жезл грозовой бури");
+
+        let else_fallback = "<if:FS>{Женский}<elif:NS>{Средний}<else>{Универсальный}";
+        assert_eq!(clean_ggg_ru_text(else_fallback), "Универсальный");
+
+        let first_fallback = "<if:FS>{Первый}<elif:NP>{Второй}";
+        assert_eq!(clean_ggg_ru_text(first_fallback), "Первый");
+
+        let nested = "<if:MS>{<default>{Обычный} <if:MS>{жезл}<elif:FS>{палка}}<elif:FS>{Иная}";
+        assert_eq!(clean_ggg_ru_text(nested), "Обычный жезл");
+
+        let stray = "Электризующий <ms> жезл <size:16>{Молнии}";
+        assert_eq!(clean_ggg_ru_text(stray), "Электризующий жезл Молнии");
+
+        assert_eq!(clean_ggg_ru_text("  Дуэльный жезл  "), "Дуэльный жезл");
     }
 }

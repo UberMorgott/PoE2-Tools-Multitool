@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS base_items (
     mod_domain INTEGER NOT NULL,
     tags_json TEXT NOT NULL,
     dds_icon TEXT,
+    implicit_mods_en_json TEXT NOT NULL DEFAULT '[]',
+    implicit_mods_ru_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (snapshot_id, id),
     FOREIGN KEY (snapshot_id, item_class_id) REFERENCES item_classes(snapshot_id, id) ON DELETE CASCADE
 );
@@ -205,6 +207,24 @@ pub struct SnapshotMeta {
     pub created_at: i64,
 }
 
+/// Persisted user crafting goal preset stored in SQLite.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SavedGoal {
+    pub id: String,
+    pub name: String,
+    pub goal_json: String,
+    pub updated_at: i64,
+}
+
+/// Cached market/trade JSON entry stored in SQLite.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MarketCacheEntry {
+    pub league: String,
+    pub item_key: String,
+    pub payload_json: String,
+    pub fetched_at: i64,
+}
+
 /// Portable SQLite catalog, weights, and application state store located under `<data_dir>/poe2-craft.db`.
 pub struct CatalogStore {
     db_path: PathBuf,
@@ -219,12 +239,13 @@ impl CatalogStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir).map_err(|e| DataError::io(data_dir, e))?;
         let db_path = data_dir.join("poe2-craft.db");
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_base_items_implicit_columns(&mut conn)?;
         Ok(Self { db_path, conn })
     }
 
@@ -436,13 +457,16 @@ impl CatalogStore {
 
         let base_items = {
             let mut stmt = tx.prepare(
-                "SELECT id, item_class_id, name_en, name_ru, inherits_from, drop_level, mod_domain, tags_json, dds_icon
+                "SELECT id, item_class_id, name_en, name_ru, inherits_from, drop_level, mod_domain,
+                        tags_json, dds_icon, implicit_mods_en_json, implicit_mods_ru_json
                  FROM base_items WHERE snapshot_id = ?1",
             )?;
             let mut rows = stmt.query(params![sid])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let tags_json: String = r.get(7)?;
+                let imp_en_json: String = r.get(9)?;
+                let imp_ru_json: String = r.get(10)?;
                 out.push(BaseItemRecord {
                     id: r.get(0)?,
                     item_class_id: r.get(1)?,
@@ -453,6 +477,8 @@ impl CatalogStore {
                     mod_domain: r.get(6)?,
                     tags: serde_json::from_str(&tags_json)?,
                     dds_icon: r.get(8)?,
+                    implicit_mods_en: serde_json::from_str(&imp_en_json)?,
+                    implicit_mods_ru: serde_json::from_str(&imp_ru_json)?,
                 });
             }
             out
@@ -781,6 +807,57 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// Loads all saved wallet currency balances sorted by `currency_id`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] if the query fails.
+    pub fn load_wallet(&self) -> Result<std::collections::BTreeMap<String, f64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT currency_id, amount FROM wallet ORDER BY currency_id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (id, amount) = row?;
+            out.insert(id, amount);
+        }
+        Ok(out)
+    }
+
+    /// Atomically replaces the entire portable `wallet` table with `balances`.
+    ///
+    /// # Errors
+    /// Returns an error if any amount is invalid or SQLite fails.
+    pub fn replace_wallet(
+        &mut self,
+        balances: &std::collections::BTreeMap<String, f64>,
+    ) -> Result<()> {
+        for (currency_id, &amount) in balances {
+            if currency_id.trim().is_empty() || !amount.is_finite() || amount < 0.0 {
+                return Err(DataError::Validation(format!(
+                    "invalid wallet entry ({currency_id}, {amount})"
+                )));
+            }
+        }
+        let now = unix_timestamp_secs();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM wallet", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO wallet (currency_id, amount, updated_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for (currency_id, &amount) in balances {
+                if amount > 0.0 {
+                    stmt.execute(params![currency_id, amount, now])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Upserts a saved crafting goal JSON payload.
     ///
     /// # Errors
@@ -793,6 +870,40 @@ impl CatalogStore {
             params![id, name, goal_json, now],
         )?;
         Ok(())
+    }
+
+    /// Lists all saved crafting goals ordered most-recently-updated first.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] if the query fails.
+    pub fn list_goals(&self) -> Result<Vec<SavedGoal>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, goal_json, updated_at FROM saved_goals ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SavedGoal {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                goal_json: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a saved crafting goal by `id`. Returns `true` if a row was deleted.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on delete failure.
+    pub fn delete_goal(&mut self, id: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM saved_goals WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 
     /// Upserts a cached market payload for `(league, item_key)`.
@@ -813,6 +924,56 @@ impl CatalogStore {
         )?;
         Ok(())
     }
+
+    /// Fetches a cached market payload for `(league, item_key)`, if present.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on query failure.
+    pub fn get_market_cache(
+        &self,
+        league: &str,
+        item_key: &str,
+    ) -> Result<Option<MarketCacheEntry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT league, item_key, payload_json, fetched_at
+                 FROM market_cache WHERE league = ?1 AND item_key = ?2",
+                params![league, item_key],
+                |r| {
+                    Ok(MarketCacheEntry {
+                        league: r.get(0)?,
+                        item_key: r.get(1)?,
+                        payload_json: r.get(2)?,
+                        fetched_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
+fn migrate_base_items_implicit_columns(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let cols: HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(base_items)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    if !cols.contains("implicit_mods_en_json") {
+        tx.execute(
+            "ALTER TABLE base_items ADD COLUMN implicit_mods_en_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    if !cols.contains("implicit_mods_ru_json") {
+        tx.execute(
+            "ALTER TABLE base_items ADD COLUMN implicit_mods_ru_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn validate_catalog_references(catalog: &CatalogData) -> Result<()> {
@@ -937,11 +1098,14 @@ fn stage_snapshot_rows(
     {
         let mut stmt = tx.prepare(
             "INSERT INTO base_items
-             (snapshot_id, id, item_class_id, name_en, name_ru, inherits_from, drop_level, mod_domain, tags_json, dds_icon)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (snapshot_id, id, item_class_id, name_en, name_ru, inherits_from, drop_level, mod_domain,
+              tags_json, dds_icon, implicit_mods_en_json, implicit_mods_ru_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         for row in &catalog.base_items {
             let tags_json = serde_json::to_string(&row.tags)?;
+            let imp_en_json = serde_json::to_string(&row.implicit_mods_en)?;
+            let imp_ru_json = serde_json::to_string(&row.implicit_mods_ru)?;
             stmt.execute(params![
                 snapshot_id,
                 row.id,
@@ -953,6 +1117,8 @@ fn stage_snapshot_rows(
                 row.mod_domain,
                 tags_json,
                 row.dds_icon,
+                imp_en_json,
+                imp_ru_json,
             ])?;
         }
     }

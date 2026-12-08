@@ -1,0 +1,234 @@
+import type {
+  ClipboardMatchResponse,
+  ModLangMode,
+  SavedGoal,
+  SolveRequest,
+  SolveResponse,
+  StatusResponse,
+  TradePreviewResponse,
+  WalletScanResponse,
+  WandCatalogDto,
+} from './types';
+
+const SESSION_KEY = 'poe2_craft_session_token';
+let inMemoryToken = '';
+
+/**
+ * Extracts `?token=` on initial launch, keeps it in memory + tab-scoped `sessionStorage`
+ * (never `localStorage`), and removes the token from the address bar via `history.replaceState`.
+ */
+export function initSessionToken(): string {
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl = params.get('token')?.trim();
+  if (fromUrl) {
+    inMemoryToken = fromUrl;
+    try {
+      window.sessionStorage.setItem(SESSION_KEY, fromUrl);
+    } catch {
+      // Ignore restricted storage contexts.
+    }
+    window.history.replaceState({}, '', window.location.pathname || '/');
+    return inMemoryToken;
+  }
+  if (!inMemoryToken) {
+    try {
+      inMemoryToken = window.sessionStorage.getItem(SESSION_KEY) ?? '';
+    } catch {
+      inMemoryToken = '';
+    }
+  }
+  return inMemoryToken;
+}
+
+export function getSessionToken(): string {
+  return inMemoryToken || initSessionToken();
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  const token = getSessionToken();
+  if (token) {
+    headers.set('X-Session-Token', token);
+  }
+  if (!(init.body instanceof Uint8Array) && !(init.body instanceof ArrayBuffer) && !(init.body instanceof Blob)) {
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+  }
+
+  const resp = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  if (resp.status === 204) {
+    return undefined as unknown as T;
+  }
+  const text = await resp.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { error: text };
+    }
+  }
+  if (!resp.ok) {
+    const errMsg =
+      typeof parsed === 'object' && parsed !== null && 'error' in parsed
+        ? String((parsed as { error: unknown }).error)
+        : `HTTP ${resp.status}`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+export const api = {
+  getStatus: () => apiFetch<StatusResponse>('/api/status'),
+  importDump: (gamePath: string, force = false) =>
+    apiFetch<StatusResponse>('/api/dump/import', {
+      method: 'POST',
+      body: JSON.stringify({ game_path: gamePath, force }),
+    }),
+  getWandCatalog: () => apiFetch<WandCatalogDto>('/api/catalog/wands'),
+  overrideWeight: (modId: string, baseTag: string, weight: number | null) =>
+    apiFetch<{ mod_id: string; weight: number | null; manual_override: boolean }>(
+      '/api/weights/override',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mod_id: modId, base_tag: baseTag, weight }),
+      },
+    ),
+  getWallet: () => apiFetch<{ balances: Record<string, number> }>('/api/wallet'),
+  putWallet: (balances: Record<string, number>) =>
+    apiFetch<{ balances: Record<string, number> }>('/api/wallet', {
+      method: 'PUT',
+      body: JSON.stringify({ balances }),
+    }),
+  scanScreenshotPng: (bytes: Uint8Array) =>
+    apiFetch<WalletScanResponse>('/api/wallet/scan-screenshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: bytes as unknown as BodyInit,
+    }),
+  parseClipboard: (text: string) =>
+    apiFetch<ClipboardMatchResponse>('/api/clipboard/parse', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
+  syncMarket: (league: string) =>
+    apiFetch<{ league: string; divine_to_exalted: number; source: string; fetched_unix_secs: number }>(
+      '/api/market/sync',
+      {
+        method: 'POST',
+        body: JSON.stringify({ league }),
+      },
+    ),
+  tradePreview: (payload: {
+    league: string;
+    base_name?: string;
+    rarity?: string;
+    fractured_mod?: string;
+    fractured_min_value?: number;
+    fractured_only?: boolean;
+    min_ilvl?: number;
+    max_price_divine?: number;
+    max_lots?: number;
+    online_only?: boolean;
+  }) =>
+    apiFetch<TradePreviewResponse>('/api/trade/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  solve: (req: SolveRequest, signal?: AbortSignal) =>
+    apiFetch<SolveResponse>('/api/solve', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    }),
+  listGoals: () => apiFetch<SavedGoal[]>('/api/goals'),
+  saveGoal: (name: string, goal: unknown, id?: string) =>
+    apiFetch<SavedGoal>('/api/goals', {
+      method: 'POST',
+      body: JSON.stringify({ id, name, goal }),
+    }),
+  deleteGoal: (id: string) =>
+    apiFetch<void>(`/api/goals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+};
+
+/**
+ * Registers `@font-face` rules dynamically for extracted PoE 2 game fonts served by `poe2-app`.
+ */
+export function injectGameFonts(fontFiles: string[]): void {
+  const existing = document.getElementById('poe2-game-fonts');
+  if (existing) existing.remove();
+  if (!fontFiles.length) return;
+
+  const preferred =
+    fontFiles.find((f) => /fontin.*smallcaps/i.test(f)) ??
+    fontFiles.find((f) => /fontin.*regular/i.test(f)) ??
+    fontFiles.find((f) => /fontin/i.test(f)) ??
+    fontFiles[0];
+  const boldFont = fontFiles.find((f) => /fontin.*bold/i.test(f)) ?? preferred;
+
+  const fmt = (f: string) => (f.toLowerCase().endsWith('.otf') ? 'opentype' : 'truetype');
+  const style = document.createElement('style');
+  style.id = 'poe2-game-fonts';
+  style.textContent = `
+    @font-face {
+      font-family: 'PoE2Display';
+      src: url('/assets/game/fonts/${encodeURIComponent(preferred)}') format('${fmt(preferred)}');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'PoE2Display';
+      src: url('/assets/game/fonts/${encodeURIComponent(boldFont)}') format('${fmt(boldFont)}');
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export function formatLabel(en: string, ru: string, mode: ModLangMode): string {
+  if (mode === 'en') return en;
+  if (mode === 'ru') return ru || en;
+  if (!ru || ru === en) return en;
+  return `${ru} / ${en}`;
+}
+
+export function formatCost(ex: number, divRate: number): string {
+  const safeDiv = divRate > 0 ? divRate : 120;
+  if (!Number.isFinite(ex)) return '∞';
+  const div = ex / safeDiv;
+  if (Math.abs(div) >= 1) {
+    return `${div.toFixed(2)} Div (${Math.round(ex)} Ex)`;
+  }
+  return `${ex.toFixed(1)} Ex`;
+}
+
+export function formatDivShort(ex: number, divRate: number): string {
+  const safeDiv = divRate > 0 ? divRate : 120;
+  if (!Number.isFinite(ex)) return '∞';
+  const div = ex / safeDiv;
+  return Math.abs(div) >= 0.5 ? `${div.toFixed(2)} Div` : `${ex.toFixed(1)} Ex`;
+}
+
+/**
+ * Truncates (floors) a non-negative number to 1 decimal place so a price ceiling is NEVER
+ * rounded above the true mathematical break-even.
+ */
+export function floorTo1Decimal(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return Math.floor(val * 10 + 1e-12) / 10;
+}
+
+export function formatBreakEvenCeiling(ex: number, divRate: number): string {
+  const safeDiv = divRate > 0 ? divRate : 120;
+  if (!Number.isFinite(ex)) return '∞';
+  if (ex <= 0) return '0.0 Ex';
+  const div = ex / safeDiv;
+  if (div >= 0.5) {
+    return `${floorTo1Decimal(div).toFixed(1)} Div`;
+  }
+  return `${floorTo1Decimal(ex).toFixed(1)} Ex`;
+}

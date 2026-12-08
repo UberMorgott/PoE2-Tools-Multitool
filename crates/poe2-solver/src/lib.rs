@@ -904,4 +904,656 @@ mod tests {
         assert_eq!(mc_trunc.rollouts_hit_step_limit, 16);
         assert!(mc_trunc.p90.is_infinite());
     }
+
+    #[test]
+    fn rare_renewal_cycle_p_1e12_and_1e18_matches_exact_closed_form() {
+        // h (0) --cost 3.0--> s (1) --cost 5.0--> { (1 - p): h (0), p: GOAL (2) }
+        // Exact E[visits(h)] = E[visits(s)] = 1 / p
+        // Exact E[currency_cost] = (3 + 5) / p = 8 / p
+        // Exact E[steps] = 2 / p
+        // Exact V(h) with lambda_time = 1.5: (8 + 2 * 1.5) / p = 11 / p
+        for p in [1e-12_f64, 1e-18_f64] {
+            let graph = CraftGraph {
+                states: blank_states(3),
+                is_goal: vec![false, false, true],
+                salvage_value: vec![NO_SALVAGE; 3],
+                state_action_offsets: vec![0, 1, 2, 2],
+                actions: vec![
+                    Action {
+                        kind: ActionKind::Stochastic,
+                        currency_id: CurrencyId(0),
+                        currency_qty: 1.0,
+                        outcome_start: 0,
+                        outcome_end: 1,
+                    },
+                    Action {
+                        kind: ActionKind::Stochastic,
+                        currency_id: CurrencyId(1),
+                        currency_qty: 1.0,
+                        outcome_start: 1,
+                        outcome_end: 3,
+                    },
+                ],
+                outcomes: vec![
+                    Outcome {
+                        next_state: 1,
+                        weight: 1.0,
+                    },
+                    Outcome {
+                        next_state: 0,
+                        weight: 1.0,
+                    },
+                    Outcome {
+                        next_state: 2,
+                        weight: p,
+                    },
+                ],
+                currency_costs: vec![3.0, 5.0],
+                start_state: 0,
+                goal_state: 2,
+            };
+            // Normalized goal probability is p / (1 + p).
+            let exact_p_goal = p / (1.0 + p);
+            let exact_visits = 1.0 / exact_p_goal;
+            let exact_cost = 8.0 * exact_visits;
+            let exact_steps = 2.0 * exact_visits;
+            let lambda = 1.5;
+            let exact_v = exact_cost + lambda * exact_steps;
+
+            let mut scratch = SolverScratch::for_graph(&graph, 1);
+            let sol = solve_ssp(&graph, lambda, SspConfig::default(), &mut scratch).unwrap();
+            let rel_v = (sol.expected_cost - exact_v).abs() / exact_v;
+            assert!(
+                rel_v < 1e-12,
+                "p={p:e}: V={} vs exact={exact_v} (rel={rel_v:e})",
+                sol.expected_cost
+            );
+
+            let mut totals = [0.0f64; 2];
+            let br =
+                compute_currency_breakdown_from_scratch(&graph, &mut scratch, &mut totals).unwrap();
+            assert!((br.expected_currency_cost - exact_cost).abs() / exact_cost < 1e-12);
+            assert!((br.expected_steps - exact_steps).abs() / exact_steps < 1e-12);
+            assert!(
+                ((br.expected_currency_cost + lambda * br.expected_steps) - sol.expected_cost)
+                    .abs()
+                    / exact_v
+                    < 1e-12
+            );
+            assert!((totals[0] - exact_visits).abs() / exact_visits < 1e-12);
+            assert!((totals[1] - exact_visits).abs() / exact_visits < 1e-12);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bicgstab_never_accepts_inaccurate_two_cycle_solution_and_breakdown_never_drops_rare_tail() {
+        // 1. Two disjoint rare cycles inside one outer SCC (via restart edges back to state 0):
+        //    State 0 chooses:
+        //      - Action 0 (cost 1.0) -> State 1 (2-state cycle 1<->2, exit p=1e-12 => V = 2e12 + 1)
+        //      - Action 1 (cost 1.0) -> State 3 (2-state cycle 3<->4, exit p=2e-12 => V = 1e12 + 1)
+        //    Exact optimum from State 0 is Action 1 with cost `1e12 + 1` (NEVER `2e12 + 1`!).
+        let two_cycle = CraftGraph {
+            states: blank_states(6),
+            is_goal: vec![false, false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 6],
+            state_action_offsets: vec![0, 2, 3, 5, 6, 8, 8],
+            actions: vec![
+                // State 0: Action 0 -> 1 (cost 1), Action 1 -> 3 (cost 1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                // State 1: cost 1 -> State 2
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // State 2: Action 3 (cost 1): {1: 1.0, GOAL: 1e-12}; Action 4 (restart -> 0, cost 100)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 6,
+                },
+                // State 3: cost 1 -> State 4
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 6,
+                    outcome_end: 7,
+                },
+                // State 4: Action 6 (cost 1): {3: 1.0, GOAL: 2e-12}; Action 7 (restart -> 0, cost 100)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 7,
+                    outcome_end: 9,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 9,
+                    outcome_end: 10,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 5,
+                    weight: 1e-12,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 5,
+                    weight: 2e-12,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![1.0, 100.0],
+            start_state: 0,
+            goal_state: 5,
+        };
+        let mut sc = SolverScratch::for_graph(&two_cycle, 1);
+        match solve_ssp(&two_cycle, 0.0, SspConfig::default(), &mut sc) {
+            Ok(sol) => {
+                // Exact optimum is 1 + 2 / (2e-12 / (1 + 2e-12)) ~= 1e12 + 3.
+                let exact = 1.0 + 2.0 * (1.0 + 2e-12) / 2e-12;
+                let rel = (sol.expected_cost - exact).abs() / exact;
+                assert!(
+                    rel < 1e-6,
+                    "SSP picked wrong cycle or inaccurate cost: got {} vs exact {exact}",
+                    sol.expected_cost
+                );
+                assert_eq!(
+                    sc.policy(6)[0],
+                    1,
+                    "must choose the cheaper 2e-12 exit cycle"
+                );
+            }
+            Err(SolverError::NonConverged) => {
+                // Acceptable to report NonConverged if condition number 1e12 exceeds VI fallback;
+                // NEVER acceptable to silently accept an inaccurate wrong-route answer!
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+
+        // 2. Rare branch (entry p=1e-15) into a tiny-exit loop (exit q=1e-18) adds ~1000 cost.
+        //    Breakdown MUST NEVER silently drop the 1e-15 tail and return ~2.0!
+        let rare_tail = CraftGraph {
+            states: blank_states(4),
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 1, 2, 3, 3],
+            actions: vec![
+                // State 0 (cost 1): {GOAL: 1.0, State 1: 1e-15}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                // State 1 (cost 0): -> State 2
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // State 2 (cost 1): {State 1: 1.0, GOAL: 1e-18}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1e-15,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1e-18,
+                },
+            ],
+            currency_costs: vec![1.0, 0.0],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc2 = SolverScratch::for_graph(&rare_tail, 1);
+        let sol2 = solve_ssp(&rare_tail, 0.0, SspConfig::default(), &mut sc2).unwrap();
+        assert!(
+            (sol2.expected_cost - 1001.0).abs() < 1.0,
+            "expected ~1001.0, got {}",
+            sol2.expected_cost
+        );
+        let mut totals2 = [0.0f64; 2];
+        let br2 =
+            compute_currency_breakdown_from_scratch(&rare_tail, &mut sc2, &mut totals2).unwrap();
+        assert!(
+            (br2.expected_currency_cost - sol2.expected_cost).abs() / sol2.expected_cost < 1e-9,
+            "breakdown dropped rare tail: br={} vs ssp={}",
+            br2.expected_currency_cost,
+            sol2.expected_cost
+        );
+
+        // 3. Zero-cost / zero-values multi-hub SCC entered with p=1e-15:
+        //    (a) With q=1e-18 exit (numerically singular in f64), breakdown MUST NOT silently drop
+        //        the 1e-15 inflow and report expected_steps ~= 1.0 (must return NonConverged or accurate).
+        //    (b) With q=1e-8 exit (well-conditioned per-SCC), per-SCC normalized BiCGSTAB MUST
+        //        preserve the 1e-15 inflow and match the exact closed-form `1 + 3 * (1e-15/1e-8)`!
+        let build_rare_multihub = |q: f64| CraftGraph {
+            states: blank_states(6),
+            is_goal: vec![false, false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 6],
+            state_action_offsets: vec![0, 1, 2, 3, 4, 5, 5],
+            actions: vec![
+                // 0 -> {GOAL: 1.0, 1: 1e-15}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                // 1 -> {2: 1.0, 3: 1.0}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 4,
+                },
+                // 2 -> {1: 1.0, GOAL: q}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 6,
+                },
+                // 3 -> {4: 1.0, 1: 1.0}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 6,
+                    outcome_end: 8,
+                },
+                // 4 -> {3: 1.0, GOAL: q}
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 8,
+                    outcome_end: 10,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 5,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1e-15,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 5,
+                    weight: q,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 5,
+                    weight: q,
+                },
+            ],
+            currency_costs: vec![0.0],
+            start_state: 0,
+            goal_state: 5,
+        };
+
+        let mh_sing = build_rare_multihub(1e-18);
+        let mut sc3 = SolverScratch::for_graph(&mh_sing, 1);
+        let mut tot3 = [0.0f64; 1];
+        let pol3 = [0, 1, 2, 3, 4, ACTION_NONE];
+        let zero_vals = [0.0f64; 6];
+        match compute_currency_breakdown_with_values(
+            &mh_sing, &pol3, &zero_vals, None, &mut sc3, &mut tot3,
+        ) {
+            Err(SolverError::NonConverged) => {}
+            Ok(br) => {
+                assert!(
+                    (br.expected_steps - 3001.0).abs() < 10.0,
+                    "dropped zero-cost rare multi-hub tail: got {} steps",
+                    br.expected_steps
+                );
+            }
+            Err(other) => panic!("unexpected error on singular multi-hub: {other:?}"),
+        }
+
+        let mh_ok = build_rare_multihub(1e-8);
+        let mut sc4 = SolverScratch::for_graph(&mh_ok, 1);
+        let mut tot4 = [0.0f64; 1];
+        let br4 = compute_currency_breakdown_with_values(
+            &mh_ok, &pol3, &zero_vals, None, &mut sc4, &mut tot4,
+        )
+        .expect("well-conditioned per-SCC normalized multi-hub must converge");
+        let exact_steps = 1.0 + 3.0 * (1e-15 / (1.0 + 1e-15)) * (1.0 + 1e-8) / 1e-8;
+        assert!(
+            (br4.expected_steps - exact_steps).abs() < 1e-12,
+            "per-SCC BiCGSTAB lost rare inflow precision: got {} vs exact {exact_steps}",
+            br4.expected_steps
+        );
+
+        // 4. Intra-SCC rare branch (`START --1e-15--> {1,2,3,4} --1e-18--> START`) so all 5
+        //    non-goal states form ONE single multi-hub SCC. Even with `values = 0` and unit/zero
+        //    costs, breakdown MUST NOT accept `y = [1, 0, 0, 0, 0]` (1 step/cost instead of ~3001)!
+        let build_intra_scc_rare = |cost: f64| CraftGraph {
+            states: blank_states(6),
+            is_goal: vec![false, false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 6],
+            state_action_offsets: vec![0, 1, 2, 3, 4, 5, 5],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 4,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 6,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 6,
+                    outcome_end: 8,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 8,
+                    outcome_end: 10,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 5,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1e-15,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                // Return to START (state 0) instead of GOAL -> merges into ONE SCC with START!
+                Outcome {
+                    next_state: 0,
+                    weight: 1e-18,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1e-18,
+                },
+            ],
+            currency_costs: vec![cost],
+            start_state: 0,
+            goal_state: 5,
+        };
+        for cost in [0.0f64, 1.0f64] {
+            let g_intra = build_intra_scc_rare(cost);
+            let mut sc5 = SolverScratch::for_graph(&g_intra, 1);
+            let mut tot5 = [0.0f64; 1];
+            match compute_currency_breakdown_with_values(
+                &g_intra, &pol3, &zero_vals, None, &mut sc5, &mut tot5,
+            ) {
+                Err(SolverError::NonConverged) => {}
+                Ok(br) => {
+                    assert!(
+                        (br.expected_steps - 3001.0).abs() < 10.0,
+                        "dropped intra-SCC rare branch (cost={cost}): got {} steps",
+                        br.expected_steps
+                    );
+                }
+                Err(other) => panic!("unexpected error on intra-SCC rare branch: {other:?}"),
+            }
+        }
+
+        // 5. Multi-hop rare path where EVERY edge has p >= 1/32 (26 states, 1 single SCC):
+        //    10-step (1/32)^10 entry chain -> 2-cycle trap {10..13} -> 12-step (1/32)^12 return
+        //    chain back to START. With `values = 0` and unit cost, M-matrix L1 dual certificate
+        //    MUST reject (or match ~4130 steps) and NEVER return ~1.032 steps!
+        let mut actions_26 = Vec::new();
+        let mut outcomes_26 = Vec::new();
+        let mut offsets_26 = vec![0u32];
+        let p_rare = 1.0 / 32.0;
+        let p_main = 31.0 / 32.0;
+        let push_act = |acts: &mut Vec<Action>,
+                        outs: &mut Vec<Outcome>,
+                        offs: &mut Vec<u32>,
+                        edges: &[(u32, f64)]| {
+            let start_o = outs.len() as u32;
+            for &(next_state, weight) in edges {
+                outs.push(Outcome { next_state, weight });
+            }
+            acts.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(0),
+                currency_qty: 1.0,
+                outcome_start: start_o,
+                outcome_end: outs.len() as u32,
+            });
+            offs.push(acts.len() as u32);
+        };
+        for i in 0..10u32 {
+            push_act(
+                &mut actions_26,
+                &mut outcomes_26,
+                &mut offsets_26,
+                &[(25, p_main), (i + 1, p_rare)],
+            );
+        }
+        // Two-cycle trap {10, 11, 12, 13}, entering 12-step return chain at state 14.
+        push_act(
+            &mut actions_26,
+            &mut outcomes_26,
+            &mut offsets_26,
+            &[(11, 0.5), (12, 0.5)],
+        );
+        push_act(
+            &mut actions_26,
+            &mut outcomes_26,
+            &mut offsets_26,
+            &[(10, p_main), (14, p_rare)],
+        );
+        push_act(
+            &mut actions_26,
+            &mut outcomes_26,
+            &mut offsets_26,
+            &[(13, 0.5), (10, 0.5)],
+        );
+        push_act(
+            &mut actions_26,
+            &mut outcomes_26,
+            &mut offsets_26,
+            &[(12, p_main), (14, p_rare)],
+        );
+        for j in 14..25u32 {
+            let next_ok = if j == 24 { 0 } else { j + 1 };
+            push_act(
+                &mut actions_26,
+                &mut outcomes_26,
+                &mut offsets_26,
+                &[(10, p_main), (next_ok, p_rare)],
+            );
+        }
+        offsets_26.push(actions_26.len() as u32); // state 25 = GOAL
+        let mut is_goal_26 = vec![false; 26];
+        is_goal_26[25] = true;
+        let chain_26 = CraftGraph {
+            states: blank_states(26),
+            is_goal: is_goal_26,
+            salvage_value: vec![NO_SALVAGE; 26],
+            state_action_offsets: offsets_26,
+            actions: actions_26,
+            outcomes: outcomes_26,
+            currency_costs: vec![1.0],
+            start_state: 0,
+            goal_state: 25,
+        };
+        let mut pol_26: Vec<u32> = (0..25).collect();
+        pol_26.push(ACTION_NONE);
+        let zero_26 = [0.0f64; 26];
+        let mut sc_26 = SolverScratch::for_graph(&chain_26, 1);
+        let mut tot_26 = [0.0f64; 1];
+        match compute_currency_breakdown_with_values(
+            &chain_26,
+            &pol_26,
+            &zero_26,
+            None,
+            &mut sc_26,
+            &mut tot_26,
+        ) {
+            Err(SolverError::NonConverged) => {}
+            Ok(br) => {
+                assert!(
+                    br.expected_steps > 3000.0,
+                    "dropped 26-state 1/32-chain rare branch: got {} steps",
+                    br.expected_steps
+                );
+            }
+            Err(other) => panic!("unexpected error on 26-state chain: {other:?}"),
+        }
+    }
 }

@@ -1,0 +1,558 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use poe2_app::{AppError, InstanceLock, start_server};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("poe2_app_test_{label}_{}_{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn raw_http_status(port: u16, request: &str) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn portable_single_instance_lock_blocks_second_holder_and_recovers_on_drop() {
+    let dir = fresh_temp_dir("lock");
+    let lock1 = InstanceLock::acquire(&dir).unwrap();
+    assert!(lock1.path().is_file());
+
+    let second = InstanceLock::acquire(&dir);
+    assert!(matches!(second, Err(AppError::AlreadyRunning(_))));
+
+    drop(lock1);
+    let lock2 = InstanceLock::acquire(&dir).unwrap();
+    drop(lock2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn security_middleware_enforces_host_origin_token_cookie_and_asset_allowlist() {
+    let dir = fresh_temp_dir("security");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let port = server.addr.port();
+    let token = server.token.clone();
+
+    // 1. DNS rebinding Host attack -> 403 Forbidden.
+    let bad_host = format!(
+        "GET /api/status HTTP/1.1\r\nHost: evil.attacker.com:{port}\r\nX-Session-Token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(raw_http_status(port, &bad_host).await, 403);
+
+    // 2. Wrong port in Host header -> 403 Forbidden.
+    let wrong_port = format!(
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Session-Token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(raw_http_status(port, &wrong_port).await, 403);
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 3. Missing or wrong X-Session-Token -> 401 Unauthorized.
+    let unauth = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let wrong_tok = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", "0".repeat(64))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tok.status().as_u16(), 401);
+
+    // 4. Bad Origin on /api/* -> 403 Forbidden.
+    let bad_origin = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &token)
+        .header("Origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status().as_u16(), 403);
+
+    // 5. Cross-site Fetch Metadata on /api/* -> 403 Forbidden.
+    let cross_site = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &token)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status().as_u16(), 403);
+
+    // 6. GET / without token -> 403 locked page; GET /?token=... -> 200 + HttpOnly SameSite=Strict cookie;
+    //    subsequent GET / with cookie -> 200 (F5 reload works after replaceState!).
+    let locked = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(locked.status().as_u16(), 403);
+
+    let authed_index = client
+        .get(format!("{base}/?token={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed_index.status().as_u16(), 200);
+    let set_cookie = authed_index
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.contains("poe2_page_gate="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    // API bearer secret MUST NEVER be stored in any loopback cookie!
+    assert!(!set_cookie.contains(&token));
+
+    // Page-gate cookie MUST grant ZERO access to `/api/*`!
+    let page_gate_val = set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("poe2_page_gate=")
+        .unwrap();
+    let gate_rejected = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", page_gate_val)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gate_rejected.status().as_u16(), 401);
+
+    let cookie_pair = set_cookie.split(';').next().unwrap();
+    let reload_index = client
+        .get(format!("{base}/"))
+        .header("Cookie", cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_index.status().as_u16(), 200);
+
+    // 7. Path traversal & disallowed extension blocked on /assets/game/*; valid PNG served cleanly.
+    let trav1 = client
+        .get(format!("{base}/assets/game/icons/..%2Fpoe2-craft.db"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(trav1.status().as_u16(), 200);
+
+    let bad_ext = client
+        .get(format!("{base}/assets/game/icons/evil.exe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ext.status().as_u16(), 400);
+
+    let icons_dir = dir.join("assets").join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+    fs::write(icons_dir.join("test_orb_123456.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let good_icon = client
+        .get(format!("{base}/assets/game/icons/test_orb_123456.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_icon.status().as_u16(), 200);
+    assert_eq!(
+        good_icon
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        good_icon
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "same-origin"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn full_http_api_workflow_status_catalog_wallet_clipboard_goals_weights_and_solve() {
+    let dir = fresh_temp_dir("workflow");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // Portable SQLite DB created strictly inside temp dir.
+    assert!(dir.join("poe2-craft.db").is_file());
+
+    // 1. GET /api/status
+    let status: Value = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["source"], "builtin_wand_fallback");
+    assert!(status["counts"]["wands"].as_u64().unwrap() >= 5);
+
+    // 2. GET /api/catalog/wands
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    assert_ne!(families.len(), 0);
+
+    // Verify Lightning +5 and Cold +5 have DISTINCT mod_group (selectable separately)
+    // yet share the SAME exclusion_group (mutually exclusive in solver!).
+    let lightning_lvl = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "lightning_spell_skill_gem_level_+")
+        .unwrap();
+    let cold_lvl = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "cold_spell_skill_gem_level_+")
+        .unwrap();
+    assert_ne!(lightning_lvl["mod_group"], cold_lvl["mod_group"]);
+    assert_eq!(
+        lightning_lvl["exclusion_groups"],
+        cold_lvl["exclusion_groups"]
+    );
+
+    let spell_dmg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap();
+    let cast_speed = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap();
+
+    // 3. POST /api/weights/override (set & reset)
+    let mod_id = spell_dmg["tiers"][0]["mod_id"].as_str().unwrap();
+    let ov: Value = client
+        .post(format!("{base}/api/weights/override"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "mod_id": mod_id, "base_tag": "wand", "weight": 777.0 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["manual_override"], true);
+    assert_eq!(ov["weight"], 777.0);
+
+    let reset_ov: Value = client
+        .post(format!("{base}/api/weights/override"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "mod_id": mod_id, "base_tag": "wand", "weight": null }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_ov["manual_override"], false);
+
+    // 4. PUT & GET /api/wallet
+    let mut balances = BTreeMap::new();
+    balances.insert("divine-orb".to_owned(), 12.0);
+    balances.insert("exalted-orb".to_owned(), 250.0);
+    client
+        .put(format!("{base}/api/wallet"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "balances": balances }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let wal: Value = client
+        .get(format!("{base}/api/wallet"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wal["balances"]["divine-orb"], 12.0);
+    assert_eq!(wal["balances"]["exalted-orb"], 250.0);
+
+    // 5. POST /api/clipboard/parse (valid Rare Wand + blocked Corrupted Wand)
+    let sample_wand = "\
+Item Class: Wands\r\n\
+Rarity: Rare\r\n\
+Storm Spire\r\n\
+Galvanic Wand\r\n\
+--------\r\n\
+Item Level: 82\r\n\
+--------\r\n\
+110% increased Spell Damage\r\n\
++5 to Level of all Lightning Spell Skills (fractured)\r\n\
+26% increased Cast Speed\r\n";
+    let clip: Value = client
+        .post(format!("{base}/api/clipboard/parse"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "text": sample_wand }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clip["is_wand"], true);
+    assert_eq!(clip["can_use_as_start"], true);
+    assert_eq!(clip["matched_affixes"].as_array().unwrap().len(), 3);
+
+    let corrupted_wand = format!("{sample_wand}--------\r\nCorrupted\r\n");
+    let clip_bad: Value = client
+        .post(format!("{base}/api/clipboard/parse"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "text": corrupted_wand }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clip_bad["can_use_as_start"], false);
+
+    // 6. Goals CRUD (/api/goals) — including rapid same-second saves producing distinct IDs.
+    let created: Value = client
+        .post(format!("{base}/api/goals"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "name": "Endgame Lightning Wand",
+            "goal": { "ilvl": 82, "required": [] }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id = created["id"].as_str().unwrap().to_owned();
+
+    let created2: Value = client
+        .post(format!("{base}/api/goals"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "name": "Starter Wand",
+            "goal": { "ilvl": 78, "required": [] }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal_id2 = created2["id"].as_str().unwrap().to_owned();
+    assert_ne!(goal_id, goal_id2);
+
+    let goals: Value = client
+        .get(format!("{base}/api/goals"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(goals.as_array().unwrap().iter().any(|g| g["id"] == goal_id));
+
+    let del = client
+        .delete(format!("{base}/api/goals/{goal_id}"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status().as_u16(), 204);
+
+    // 7. POST /api/solve (real SSP + Breakdown + MC + Break-Even + Sensitivity)
+    let solve_body = json!({
+        "allowed_base_ids": [catalog["bases"][5]["base_id"]],
+        "ilvl": 82,
+        "required": [
+            { "mod_group": spell_dmg["mod_group"], "min_tier": 1, "max_tier": 2, "min_roll_value": 100 },
+            { "mod_group": cast_speed["mod_group"], "min_tier": 1, "max_tier": 2, "min_roll_value": null }
+        ],
+        "groups": [],
+        "budget": 20.0,
+        "budget_unit": "div",
+        "mc_rollouts": 1000,
+        "max_states": 3000
+    });
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(solved["report"]["strategies"].as_array().unwrap().len(), 0);
+    assert!(solved["report"]["explored_states"].as_u64().unwrap() >= 4);
+    assert!(solved["report"]["evaluated_actions"].as_u64().unwrap() > 0);
+    assert!(solved["report"]["evaluated_outcomes"].as_u64().unwrap() > 0);
+    assert_eq!(solved["report"]["mc_rollouts"].as_u64().unwrap(), 1000);
+    assert!(solved["report"]["solve_ms"].as_u64().is_some());
+    assert!(
+        solved["report"]["strategies"][0]["expected_cost"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // 8. Impossible fixed-roll min_roll_value (e.g. >= 6 on fixed +5 Lightning) -> 422 localized Russian error.
+    let impossible_resp = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "allowed_base_ids": [catalog["bases"][5]["base_id"]],
+            "ilvl": 82,
+            "required": [
+                { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": 6 }
+            ],
+            "groups": [],
+            "budget": 50.0,
+            "budget_unit": "div",
+            "mc_rollouts": 500,
+            "max_states": 1000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(impossible_resp.status().as_u16(), 422);
+    let err_json: Value = impossible_resp.json().await.unwrap();
+    let err_msg = err_json["error"].as_str().unwrap();
+    assert!(
+        !err_msg.contains("solver error:"),
+        "raw English solver error leaked: {err_msg}"
+    );
+    // Also verify AppError::Solver variants format cleanly in Russian without raw English prefix.
+    let unreach_msg = AppError::Solver(poe2_solver::SolverError::GoalUnreachable).to_string();
+    assert!(
+        !unreach_msg.contains("solver error:") && unreach_msg.contains("Не удалось"),
+        "expected Russian SolverError::GoalUnreachable, got: {unreach_msg}"
+    );
+
+    // 9. Multi-base order independence: [Attuned, Galvanic] vs [Galvanic, Attuned] -> same best_base_id.
+    let base_attuned = catalog["bases"][2]["base_id"].as_u64().unwrap();
+    let base_galvanic = catalog["bases"][5]["base_id"].as_u64().unwrap();
+    let solve_order_a: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "allowed_base_ids": [base_attuned, base_galvanic],
+            "ilvl": 82,
+            "required": [
+                { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": null }
+            ],
+            "groups": [],
+            "budget": 20.0,
+            "budget_unit": "div",
+            "mc_rollouts": 500,
+            "max_states": 1500
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_order_b: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "allowed_base_ids": [base_galvanic, base_attuned],
+            "ilvl": 82,
+            "required": [
+                { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": null }
+            ],
+            "groups": [],
+            "budget": 20.0,
+            "budget_unit": "div",
+            "mc_rollouts": 500,
+            "max_states": 1500
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(solve_order_a["best_base_id"], solve_order_b["best_base_id"]);
+    assert_eq!(solve_order_a["best_base_id"], base_galvanic);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}

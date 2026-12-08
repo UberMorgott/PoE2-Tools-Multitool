@@ -247,6 +247,7 @@ fn verify_built_wand_graph_zero_alloc() {
         families: vec![
             ModFamilySpec {
                 mod_group: 10,
+                exclusion_groups: vec![],
                 name_en: "Spell Damage".to_owned(),
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
@@ -261,6 +262,7 @@ fn verify_built_wand_graph_zero_alloc() {
             },
             ModFamilySpec {
                 mod_group: 20,
+                exclusion_groups: vec![],
                 name_en: "Cast Speed".to_owned(),
                 name_ru: "Скорость чар".to_owned(),
                 slot: AffixSlot::Suffix,
@@ -275,6 +277,7 @@ fn verify_built_wand_graph_zero_alloc() {
             },
             ModFamilySpec {
                 mod_group: 99,
+                exclusion_groups: vec![],
                 name_en: "Mana".to_owned(),
                 name_ru: "Мана".to_owned(),
                 slot: AffixSlot::Prefix,
