@@ -23,17 +23,47 @@ pub enum ActionKind {
     /// replacement; keep if better than or equal to expected second reveal, else reroll once
     /// from an independent fresh draw of 3 without replacement.
     DesecrationChoose3Echo,
+    /// Desecration unveil with a Lich Omen (`Sovereign` / `Liege` / `Blackblooded`):
+    /// outcomes `0..lich_count` belong to the guaranteed Lich sub-pool (`>= 1` offered),
+    /// and the remaining 2 choices are drawn without replacement from the rest of the pool.
+    DesecrationChoose3Lich { lich_count: u16 },
+    /// Desecration unveil combining a Lich Omen with `Omen of Abyssal Echoes`.
+    DesecrationChoose3LichEcho { lich_count: u16 },
 }
 
 impl ActionKind {
-    /// Returns `true` for Desecration unveil actions (`Choose3` and `Choose3Echo`).
+    /// Returns `true` for any Desecration unveil action (`Choose3`, `Echo`, `Lich`, `LichEcho`).
     #[inline]
     #[must_use]
     pub const fn is_desecration(self) -> bool {
         matches!(
             self,
-            Self::DesecrationChoose3 | Self::DesecrationChoose3Echo
+            Self::DesecrationChoose3
+                | Self::DesecrationChoose3Echo
+                | Self::DesecrationChoose3Lich { .. }
+                | Self::DesecrationChoose3LichEcho { .. }
         )
+    }
+
+    /// Returns `true` for `Omen of Abyssal Echoes` unveil actions (`Echo` and `LichEcho`).
+    #[inline]
+    #[must_use]
+    pub const fn is_desecration_echo(self) -> bool {
+        matches!(
+            self,
+            Self::DesecrationChoose3Echo | Self::DesecrationChoose3LichEcho { .. }
+        )
+    }
+
+    /// Returns the guaranteed Lich sub-pool prefix length (`0..lich_count`), if this is a Lich unveil.
+    #[inline]
+    #[must_use]
+    pub const fn desecration_lich_count(self) -> Option<usize> {
+        match self {
+            Self::DesecrationChoose3Lich { lich_count }
+            | Self::DesecrationChoose3LichEcho { lich_count } => Some(lich_count as usize),
+            Self::Stochastic | Self::DesecrationChoose3 | Self::DesecrationChoose3Echo => None,
+        }
     }
 }
 
@@ -159,6 +189,7 @@ impl CraftGraph {
     ///
     /// # Errors
     /// Returns [`SolverError::InvalidGraph`] if any invariant is violated.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), SolverError> {
         let n = self.states.len();
         if n == 0 {
@@ -258,6 +289,19 @@ impl CraftGraph {
                 return Err(SolverError::InvalidGraph(
                     "stochastic action outcome weights must sum to 1.0",
                 ));
+            }
+            if let Some(lich_count) = a.kind.desecration_lich_count() {
+                if lich_count == 0 || lich_count > outcomes.len() {
+                    return Err(SolverError::InvalidGraph(
+                        "lich desecration lich_count out of bounds",
+                    ));
+                }
+                let lich_w: f64 = outcomes[..lich_count].iter().map(|o| o.weight).sum();
+                if lich_w <= 0.0 || !lich_w.is_finite() {
+                    return Err(SolverError::InvalidGraph(
+                        "lich desecration sub-pool must have positive weight",
+                    ));
+                }
             }
         }
 

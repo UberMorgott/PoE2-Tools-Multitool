@@ -209,9 +209,14 @@ const step1IsMarketBuy = computed(() => {
   );
 });
 
-const backendActionIsDesecration = computed(() =>
-  Boolean(stepResp.value?.action_id?.toLowerCase().includes('desecration')),
-);
+const backendActionIsDesecration = computed(() => {
+  const aid = stepResp.value?.action_id?.toLowerCase() ?? '';
+  return (
+    aid.includes('desecration') ||
+    aid.startsWith('reveal_well_') ||
+    aid.startsWith('abyssal_echoes_reveal_')
+  );
+});
 
 const isDesecrationPanelVisible = computed(
   () => forceShowDesecration.value || backendActionIsDesecration.value,

@@ -340,7 +340,10 @@ fn best_prob_at_bucket(
                     }
                     if exit_w > 0.0 { acc / exit_w } else { 0.0 }
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     // Stage per-outcome probabilities in pre-allocated `scratch.visits` (0 allocs).
                     for o in outcomes {
                         let next = o.next_state as usize;
@@ -387,7 +390,10 @@ fn best_prob_at_bucket(
                         acc / sum_w
                     }
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let row = &scratch.budget_dp[row_offset..row_offset + n];
                     desecration_action_expected_max(
                         action.kind,

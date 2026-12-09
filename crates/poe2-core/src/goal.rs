@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::item::{AffixDef, ItemKey};
+use crate::item::{AffixDef, AffixSpecial, ItemKey};
 
 /// Condition matching a single affix on an item.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -19,7 +19,8 @@ pub struct ModRequirement {
 impl ModRequirement {
     #[must_use]
     pub const fn matches(self, affix: &AffixDef) -> bool {
-        affix.mod_group == self.mod_group
+        matches!(affix.special, AffixSpecial::None)
+            && affix.mod_group == self.mod_group
             && affix.tier >= self.min_tier
             && affix.tier <= self.max_tier
             && affix.roll_class >= self.min_roll_class
@@ -162,6 +163,8 @@ mod tests {
             tag_mask: 0,
             provenance: Provenance::Normal,
             locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
         }
     }
 

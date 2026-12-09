@@ -1,5 +1,5 @@
 use crate::desecration::{
-    DesecrationScratch, desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
+    DesecrationScratch, desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
 };
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, SolverError};
 use crate::scratch::{SolverScratch, TarjanFrame};
@@ -329,7 +329,10 @@ fn next_policy_tarjan_neighbor(
             }
             None
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             let off = desec_offsets[u];
             let probs: &[f64] = if off == u32::MAX {
                 desecration_action_probs_ranked(
@@ -489,11 +492,12 @@ pub(crate) fn cache_policy_desec_probs_with_theta(
         if cursor.saturating_add(len) > probs_buf.len() {
             continue;
         }
-        if action.kind == ActionKind::DesecrationChoose3Echo
+        if action.kind.is_desecration_echo()
             && let Some(theta) = entropic_theta
             && theta > 0.0
         {
-            desecration_echo_entropic_probs_ranked(
+            desecration_action_entropic_probs_ranked(
+                action.kind,
                 outcomes,
                 rank_vals,
                 tie_ranks,
@@ -620,7 +624,10 @@ fn evaluate_policy_hub_cut(
                             sum_b / exit_w,
                         )
                     }
-                    ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                    ActionKind::DesecrationChoose3
+                    | ActionKind::DesecrationChoose3Echo
+                    | ActionKind::DesecrationChoose3Lich { .. }
+                    | ActionKind::DesecrationChoose3LichEcho { .. } => {
                         let off = scratch.policy_desec_offsets[s];
                         let probs: &[f64] = if off == u32::MAX {
                             desecration_action_probs_ranked(
@@ -751,7 +758,10 @@ fn evaluate_policy_hub_cut(
                 }
                 (step_cost + sum_a / sum_w, sum_p / sum_w, sum_b / sum_w)
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = scratch.policy_desec_offsets[hub];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -883,7 +893,10 @@ fn apply_policy_operator(
                 }
                 out_y[s] = x[s] - sum_in / exit_w;
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -998,7 +1011,10 @@ fn evaluate_policy_bicgstab(
                     }
                     step_cost * (1.0 + self_w / exit_w) + out_val / exit_w
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let off = scratch.policy_desec_offsets[s];
                     let probs: &[f64] = if off == u32::MAX {
                         desecration_action_probs_ranked(
@@ -1326,7 +1342,10 @@ fn policy_scc_has_exit(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -1444,7 +1463,10 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                     }
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
                         desecration_action_probs_ranked(
@@ -1557,7 +1579,10 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                     }
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
                         desecration_action_probs_ranked(
@@ -1654,7 +1679,10 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                         (acc_sum + acc_comp) / exit_w
                     }
-                    ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                    ActionKind::DesecrationChoose3
+                    | ActionKind::DesecrationChoose3Echo
+                    | ActionKind::DesecrationChoose3Lich { .. }
+                    | ActionKind::DesecrationChoose3LichEcho { .. } => {
                         let off = scratch.policy_desec_offsets[u];
                         let probs: &[f64] = if off == u32::MAX {
                             desecration_action_probs_ranked(
@@ -1782,7 +1810,10 @@ fn apply_grounded_poisson_operator(
                     }
                     (acc_sum + acc_comp) / exit_w
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let off = desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
                         desecration_action_probs_ranked(
@@ -2056,7 +2087,10 @@ fn certify_negative_gain_via_grounded_poisson(
                     }
                     ((acc_sum + acc_comp) / exit_w, max_h)
                 }
-                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                ActionKind::DesecrationChoose3
+                | ActionKind::DesecrationChoose3Echo
+                | ActionKind::DesecrationChoose3Lich { .. }
+                | ActionKind::DesecrationChoose3LichEcho { .. } => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
                         desecration_action_probs_ranked(
@@ -2297,7 +2331,10 @@ fn eval_action_q_cached_proper(
                 SingletonEval::Fallback
             }
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             let off = scratch.policy_desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
                 desecration_action_probs_ranked(
@@ -2376,7 +2413,10 @@ fn is_pure_negative_self_loop(
         ActionKind::Stochastic => !outcomes
             .iter()
             .any(|o| o.weight > 0.0 && o.next_state as usize != s),
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             desecration_action_probs_ranked(
                 action.kind,
                 outcomes,
@@ -2426,6 +2466,7 @@ fn solve_scc(
         let mut try_hub_cut = true;
         let mut pi_converged = false;
         let mut desec_cache_valid = false;
+        let mut vi_rescues = 0u32;
         'howard: for _ in 0..200u32 {
             pi_iters = pi_iters.saturating_add(1);
             let mut improved = false;
@@ -2513,9 +2554,44 @@ fn solve_scc(
                         if new_probs
                             .iter()
                             .zip(cached.iter())
-                            .any(|(&a, &b)| (a - b).abs() > 0.0)
+                            .any(|(&a, &b)| (a - b).abs() > 1e-15)
                         {
-                            desec_winner_changed = true;
+                            // Shift by `v_min` so even huge-offset switches (`1e16 -> 1e16 - 8`)
+                            // measure exact `delta_q` without cancellation while ignoring pure
+                            // equal-value sibling tie-flips from BiCGSTAB `~1e-12` noise.
+                            let mut v_min = f64::INFINITY;
+                            let mut v_max = f64::NEG_INFINITY;
+                            for (idx, o) in outcomes.iter().enumerate() {
+                                if new_probs[idx] > 0.0 || cached[idx] > 0.0 {
+                                    let v = scratch.prev_values[o.next_state as usize];
+                                    if v.is_finite() {
+                                        if v < v_min {
+                                            v_min = v;
+                                        }
+                                        if v > v_max {
+                                            v_max = v;
+                                        }
+                                    }
+                                }
+                            }
+                            if v_min.is_finite() && v_max.is_finite() {
+                                let spread = (v_max - v_min).max(1.0);
+                                let mut delta_q = 0.0f64;
+                                for (idx, o) in outcomes.iter().enumerate() {
+                                    let dp = new_probs[idx] - cached[idx];
+                                    if dp != 0.0 {
+                                        let v = scratch.prev_values[o.next_state as usize];
+                                        if v.is_finite() {
+                                            delta_q += dp * (v - v_min);
+                                        }
+                                    }
+                                }
+                                if delta_q < -1e-10 * spread {
+                                    desec_winner_changed = true;
+                                }
+                            } else {
+                                desec_winner_changed = true;
+                            }
                         }
                     }
                 }
@@ -2551,6 +2627,53 @@ fn solve_scc(
                 PolicyEvalOutcome::Fallback => {
                     scratch.values[..n].copy_from_slice(&scratch.prev_values[..n]);
                     scratch.policy[..n].copy_from_slice(&scratch.bfs_queue[..n]);
+                    // Transient early greedy policies (e.g. from huge `V^{pi_0} ~ 1e9` after
+                    // disabling a base in break-even analysis) can produce ill-conditioned linear
+                    // systems where BiCGSTAB stalls. Run a brief 16-sweep Gauss-Seidel damping
+                    // phase to drop out of the ill-conditioned transient and resume Howard PI
+                    // instead of immediately abandoning PI for 50,000 sweeps of VI.
+                    if vi_rescues < 4 {
+                        vi_rescues += 1;
+                        let mut rescue_ok = true;
+                        for _ in 0..16u32 {
+                            for pos in scc_start..scc_end {
+                                let s = scratch.scc_nodes[pos] as usize;
+                                if graph.is_goal[s] {
+                                    scratch.values[s] = 0.0;
+                                    scratch.policy[s] = ACTION_NONE;
+                                    continue;
+                                }
+                                let old_v = scratch.values[s];
+                                let old_act = scratch.policy[s];
+                                let (best_q, best_act) = best_action_at_state(
+                                    graph,
+                                    s,
+                                    lambda_time,
+                                    old_act,
+                                    old_v,
+                                    &scratch.values,
+                                    &scratch.safe,
+                                    &scratch.dist,
+                                    &mut scratch.desecration,
+                                );
+                                if !best_q.is_finite() {
+                                    rescue_ok = false;
+                                    break;
+                                }
+                                scratch.values[s] = best_q;
+                                scratch.policy[s] = best_act;
+                            }
+                            if !rescue_ok {
+                                break;
+                            }
+                        }
+                        if rescue_ok {
+                            desec_cache_valid = false;
+                            continue 'howard;
+                        }
+                        scratch.values[..n].copy_from_slice(&scratch.prev_values[..n]);
+                        scratch.policy[..n].copy_from_slice(&scratch.bfs_queue[..n]);
+                    }
                     break;
                 }
             }
@@ -2723,6 +2846,33 @@ pub(crate) fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool])
                 }
             }
             pos_safe > 0 && pos_unsafe < 3
+        }
+        ActionKind::DesecrationChoose3Lich { lich_count }
+        | ActionKind::DesecrationChoose3LichEcho { lich_count } => {
+            let lc = usize::from(lich_count).min(outcomes.len());
+            let mut lich_pos_safe = 0usize;
+            let mut lich_pos_unsafe = 0usize;
+            let mut pos_safe = 0usize;
+            let mut pos_unsafe = 0usize;
+            for (idx, o) in outcomes.iter().enumerate() {
+                if o.weight > 0.0 {
+                    let is_safe = safe[o.next_state as usize];
+                    if is_safe {
+                        pos_safe += 1;
+                        if idx < lc {
+                            lich_pos_safe += 1;
+                        }
+                    } else {
+                        pos_unsafe += 1;
+                        if idx < lc {
+                            lich_pos_unsafe += 1;
+                        }
+                    }
+                }
+            }
+            (lich_pos_safe + lich_pos_unsafe > 0)
+                && pos_safe > 0
+                && (lich_pos_unsafe == 0 || pos_unsafe < 3)
         }
     }
 }
@@ -3012,7 +3162,10 @@ pub(crate) fn eval_action_q(
             // => V[s] = step_cost * (1 + self_w / exit_w) + exit_val / exit_w
             step_cost * (1.0 + self_w / exit_w) + (exit_val / exit_w)
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             desecration_action_probs_ranked(
                 action.kind,
                 outcomes,
@@ -3320,6 +3473,28 @@ pub(crate) fn for_each_policy_successor<F: FnMut(usize)>(
             } else {
                 for &orig_idx in &sorted[2..k] {
                     f(outcomes[orig_idx].next_state as usize);
+                }
+            }
+        }
+        ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
+            let (_, k) = desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                tie_ranks,
+                false,
+                desecration,
+            );
+            if k == 0 {
+                return;
+            }
+            // Lich guarantees slot 1 from `0..lich_count`, so even `sorted[0]` or `sorted[1]`
+            // can win with probability 1.0 when it is the sole positive Lich candidate!
+            let probs = desecration.probs(outcomes.len());
+            for (idx, o) in outcomes.iter().enumerate() {
+                if probs[idx] > 0.0 {
+                    f(o.next_state as usize);
                 }
             }
         }

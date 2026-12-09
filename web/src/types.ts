@@ -2,6 +2,7 @@ export type ModLangMode = 'ru' | 'en' | 'both';
 export type AffixSlot = 'Prefix' | 'Suffix';
 export type Provenance = 'Normal' | 'Essence' | 'Fractured' | 'Desecrated';
 export type Rarity = 'Normal' | 'Magic' | 'Rare' | 'Unique';
+export type RuleProfile = 'Patch05' | 'Patch10';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
 
 export interface ItemClassSummaryDto {
@@ -182,12 +183,22 @@ export interface StartingAffixSpec {
   provenance: Provenance;
 }
 
+export type BoneTier = 'Gnawed' | 'Preserved' | 'Ancient';
+export type LichTarget = 'None' | 'Ulaman' | 'Amanamu' | 'Kurgal';
+export type AffixSpecial =
+  | 'None'
+  | { PendingDesecrate: { bone: BoneTier; lich: LichTarget } }
+  | 'MarkOfAbyssalLord';
+
 export interface CurrentAffixInput {
   mod_group: number;
   tier: number;
   roll_class: number;
   provenance: Provenance;
   rolled_value?: number | null;
+  is_crafted?: boolean;
+  special?: AffixSpecial;
+  slot?: AffixSlot | null;
 }
 
 export interface CurrentItemInput {
@@ -242,6 +253,10 @@ export interface SolveRequest {
   allow_whittling?: boolean;
   allow_fracturing: boolean;
   allow_desecration: boolean;
+  rule_profile?: RuleProfile;
+  allow_hinekora_lock?: boolean;
+  allow_catalysing?: boolean;
+  allow_legacy_omens?: boolean;
   auto_ilvl?: boolean;
   auto_base?: boolean;
   check_trade_bases?: boolean;

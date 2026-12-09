@@ -11,10 +11,11 @@ use poe2_solver::{
     DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
     NO_SALVAGE, Outcome, ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec,
     build_wand_craft_graph, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
-    compute_currency_breakdown_from_scratch_with_theta, desecration_echo_entropic_probs_ranked,
-    desecration_echo_winner_probs_ranked, desecration_expected_min, run_monte_carlo,
-    run_monte_carlo_with_theta, solve_budget_risk, solve_pareto, solve_risk_sensitive_ssp,
-    solve_ssp,
+    compute_currency_breakdown_from_scratch_with_theta, desecration_action_entropic_probs_ranked,
+    desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
+    desecration_echo_winner_probs_ranked, desecration_expected_min,
+    desecration_lich_winner_probs_ranked, run_monte_carlo, run_monte_carlo_with_theta,
+    solve_budget_risk, solve_pareto, solve_risk_sensitive_ssp, solve_ssp,
 };
 
 struct CountingAllocator;
@@ -237,6 +238,44 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     });
     assert!(echo_entropic.is_finite() && echo_entropic >= echo_val - 1e-12);
 
+    // 1b. Lich Desecration (Choose3Lich & Choose3LichEcho, risk-neutral & entropic)
+    let (lich_val, _) = measure_zero_alloc("desecration_lich_winner_probs_ranked", || {
+        desecration_lich_winner_probs_ranked(
+            &desec_outcomes,
+            2,
+            &desec_values,
+            None,
+            false,
+            &mut desec_scratch,
+        )
+    });
+    assert!(lich_val.is_finite());
+
+    let (lich_echo_val, _) = measure_zero_alloc("desecration_lich_echo_probs_ranked", || {
+        desecration_action_probs_ranked(
+            ActionKind::DesecrationChoose3LichEcho { lich_count: 2 },
+            &desec_outcomes,
+            &desec_values,
+            None,
+            false,
+            &mut desec_scratch,
+        )
+    });
+    assert!(lich_echo_val.is_finite() && lich_echo_val <= lich_val + 1e-12);
+
+    let (lich_echo_entropic, _) =
+        measure_zero_alloc("desecration_lich_echo_entropic_probs_ranked", || {
+            desecration_action_entropic_probs_ranked(
+                ActionKind::DesecrationChoose3LichEcho { lich_count: 2 },
+                &desec_outcomes,
+                &desec_values,
+                None,
+                0.05,
+                &mut desec_scratch,
+            )
+        });
+    assert!(lich_echo_entropic.is_finite());
+
     // 2. solve_ssp
     let ssp = measure_zero_alloc("solve_ssp", || {
         solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
@@ -363,6 +402,7 @@ fn verify_built_wand_graph_zero_alloc() {
                     weight: 400.0,
                     desecration_weight: 300.0,
                     roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
                 }],
             },
             ModFamilySpec {
@@ -378,6 +418,7 @@ fn verify_built_wand_graph_zero_alloc() {
                     weight: 350.0,
                     desecration_weight: 300.0,
                     roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
                 }],
             },
             ModFamilySpec {
@@ -393,6 +434,7 @@ fn verify_built_wand_graph_zero_alloc() {
                     weight: 1_500.0,
                     desecration_weight: 400.0,
                     roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
                 }],
             },
         ],
@@ -411,6 +453,7 @@ fn verify_built_wand_graph_zero_alloc() {
                 tier: 1,
                 roll_class: 0,
                 provenance: Provenance::Fractured,
+                is_crafted: false,
             }],
             price: 20.0,
             repeatable: true,
@@ -445,6 +488,13 @@ fn verify_built_wand_graph_zero_alloc() {
         allow_whittling: false,
         allow_fracturing: true,
         allow_desecration: true,
+        rule_profile: poe2_core::RuleProfile::Patch05,
+        allow_hinekora_lock: false,
+        allow_catalysing: false,
+        catalyst_weight_mult: 5.0,
+        allow_legacy_omens: false,
+        allow_lich_omens: true,
+        has_rerollable_implicit: true,
     };
 
     let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
@@ -520,7 +570,7 @@ fn verify_built_wand_graph_zero_alloc() {
     // 7c. Built Wand graph with Symmetry-Class Merging (3 identical junk families -> N=3) +
     //     multi-tier Whittling Desecration (shared `resolve_sid` with repeated `Outcome`s):
     //     verifies 0 heap allocations across SSP, RiskAverse, Breakdown, and Budget DP!
-    let mut sym_pool = pool;
+    let mut sym_pool = pool.clone();
     sym_pool.allow_whittling = true;
     for i in 0u16..3 {
         sym_pool.families.push(ModFamilySpec {
@@ -537,6 +587,7 @@ fn verify_built_wand_graph_zero_alloc() {
                     weight: 400.0,
                     desecration_weight: 200.0,
                     roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
                 },
                 ModTierSpec {
                     tier: 2,
@@ -544,6 +595,7 @@ fn verify_built_wand_graph_zero_alloc() {
                     weight: 600.0,
                     desecration_weight: 100.0,
                     roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
                 },
             ],
         });
@@ -581,6 +633,51 @@ fn verify_built_wand_graph_zero_alloc() {
         solve_budget_risk(&built_sym.graph, 120.0, 32, &mut sym_scratch).unwrap()
     });
     assert!(sym_budget.prob_within_budget >= 0.0 && sym_budget.prob_within_budget <= 1.0);
+
+    // 7c. Also verify 0 heap allocations on R1 features: 2-phase Desecration + Lich Omens +
+    //     Hinekora's Lock Preview gadgets across SSP, Breakdown, Risk-Sensitive SSP, Budget DP, and MC!
+    let mut r1_pool = pool;
+    r1_pool.families[1].tiers[0].lich_target = poe2_core::LichTarget::Ulaman;
+    r1_pool.allow_hinekora_lock = true;
+    r1_pool.prices.hinekoras_lock = 25.0;
+    r1_pool.prices.blessed_orb = 1.0;
+    r1_pool.prices.omen_sovereign = 12.0;
+    let built_r1 = build_wand_craft_graph(&r1_pool, &CraftSolveConfig::default()).unwrap();
+    let mut r1_scratch = SolverScratch::for_graph(&built_r1.graph, 32);
+    let mut r1_totals = vec![0.0f64; built_r1.graph.num_currencies()];
+    let r1_sol = measure_zero_alloc("r1_wand_graph solve_ssp", || {
+        solve_ssp(&built_r1.graph, 0.0, SspConfig::default(), &mut r1_scratch).unwrap()
+    });
+    assert!(r1_sol.expected_cost > 0.0 && r1_sol.expected_cost.is_finite());
+    let r1_br = measure_zero_alloc("r1_wand_graph breakdown", || {
+        compute_currency_breakdown_from_scratch(&built_r1.graph, &mut r1_scratch, &mut r1_totals)
+            .unwrap()
+    });
+    assert!((r1_br.expected_currency_cost - r1_sol.expected_cost).abs() < 1e-6);
+    let r1_policy = r1_scratch.policy(built_r1.graph.num_states()).to_vec();
+    let r1_values = r1_scratch.values(built_r1.graph.num_states()).to_vec();
+    let r1_risk = measure_zero_alloc("r1_wand_graph solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(
+            &built_r1.graph,
+            0.1 / r1_sol.expected_cost.max(1.0),
+            0.0,
+            SspConfig::default(),
+            &mut r1_scratch,
+        )
+        .unwrap()
+    });
+    assert!(r1_risk.certainty_equivalent_cost.is_finite());
+    let r1_budget = measure_zero_alloc("r1_wand_graph solve_budget_risk", || {
+        solve_budget_risk(&built_r1.graph, 150.0, 32, &mut r1_scratch).unwrap()
+    });
+    assert!(r1_budget.prob_within_budget >= 0.0 && r1_budget.prob_within_budget <= 1.0);
+    verify_rayon_monte_carlo_zero_alloc(
+        &built_r1.graph,
+        &r1_policy,
+        &r1_values,
+        None,
+        r1_sol.expected_cost,
+    );
 }
 
 fn verify_rayon_monte_carlo_zero_alloc(
@@ -672,4 +769,170 @@ fn verify_rayon_monte_carlo_zero_alloc(
     assert_eq!(mc_summary.rollouts_completed, num_rollouts);
     assert_eq!(mc_summary.rollouts_hit_step_limit, 0);
     assert!((mc_summary.mean - expected_cost).abs() / expected_cost < 0.05);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn forced_lich_echo_and_lock_preview_perform_zero_heap_allocations() {
+    // Forced-policy graph:
+    // State 0 --[Lock(cost 4.0)]--> PreviewGood(1, p=0.4) | PreviewBad(2, p=0.6)
+    // State 1 --[Accept(cost 1.0)]--> State 3  (or Reject(cost 0.5) -> State 0)
+    // State 2 --[Accept(cost 100.0)]--> State 0 (or Reject(cost 0.5) -> State 0)
+    // State 3 --[DesecrationChoose3LichEcho { lich_count: 1 }(cost 2.0)]-->
+    //   [Goal(4, w=1.0), State 0(w=10.0), State 0(w=10.0), State 0(w=10.0)]
+    // This simultaneously proves:
+    // 1) Codex P1 #1: Lich/LichEcho with ONLY idx==0 reaching goal is proper in SSP & Risk SSP.
+    // 2) Codex P2 #7: 16,000-rollout Rayon MC ACTUALLY traverses BOTH Lock Preview Accept/Reject
+    //    AND `DesecrationChoose3LichEcho` with EXACTLY 0 heap allocations!
+    let graph = CraftGraph {
+        states: vec![ItemKey::default(); 5],
+        is_goal: vec![false, false, false, false, true],
+        salvage_value: vec![NO_SALVAGE; 5],
+        state_action_offsets: vec![0, 1, 3, 5, 6, 6],
+        actions: vec![
+            // State 0: Hinekora's Lock preview
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(0),
+                currency_qty: 1.0,
+                outcome_start: 0,
+                outcome_end: 2,
+            },
+            // State 1: Accept -> State 3
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(1),
+                currency_qty: 1.0,
+                outcome_start: 2,
+                outcome_end: 3,
+            },
+            // State 1: Reject -> State 0
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(2),
+                currency_qty: 1.0,
+                outcome_start: 3,
+                outcome_end: 4,
+            },
+            // State 2: Accept (expensive bad branch) -> State 0
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(3),
+                currency_qty: 1.0,
+                outcome_start: 4,
+                outcome_end: 5,
+            },
+            // State 2: Reject -> State 0
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(2),
+                currency_qty: 1.0,
+                outcome_start: 5,
+                outcome_end: 6,
+            },
+            // State 3: Lich Echo Choose-3 where ONLY the Lich outcome (idx 0) reaches Goal(4)!
+            Action {
+                kind: ActionKind::DesecrationChoose3LichEcho { lich_count: 1 },
+                currency_id: CurrencyId(4),
+                currency_qty: 1.0,
+                outcome_start: 6,
+                outcome_end: 10,
+            },
+        ],
+        outcomes: vec![
+            Outcome {
+                next_state: 1,
+                weight: 0.4,
+            },
+            Outcome {
+                next_state: 2,
+                weight: 0.6,
+            },
+            Outcome {
+                next_state: 3,
+                weight: 1.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 1.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 1.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 1.0,
+            },
+            // Lich outcome (idx 0 -> Goal) + 3 non-Lich outcomes (-> State 0)
+            Outcome {
+                next_state: 4,
+                weight: 1.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 10.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 10.0,
+            },
+            Outcome {
+                next_state: 0,
+                weight: 10.0,
+            },
+        ],
+        currency_costs: vec![4.0, 1.0, 0.5, 100.0, 2.0],
+        start_state: 0,
+        goal_state: 4,
+    };
+
+    let mut scratch = SolverScratch::for_graph(&graph, 32);
+    let mut totals = [0.0f64; 5];
+
+    let ssp = measure_zero_alloc("forced_lich_lock solve_ssp", || {
+        solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+    // Expected cost: Lock loop to state 3 = (4.0 + 0.6 * 0.5) / 0.4 + 1.0 = 10.75 + 1.0 = 11.75.
+    // State 3 Lich(1) ALWAYS offers idx 0 (Goal!) with probability 1.0 -> + 2.0 = 13.75!
+    assert!(
+        (ssp.expected_cost - 13.75).abs() < 1e-8,
+        "expected exact 13.75, got {}",
+        ssp.expected_cost
+    );
+
+    let br = measure_zero_alloc("forced_lich_lock breakdown", || {
+        compute_currency_breakdown_from_scratch(&graph, &mut scratch, &mut totals).unwrap()
+    });
+    assert!((br.expected_currency_cost - 13.75).abs() < 1e-6);
+
+    let policy = scratch.policy(graph.num_states()).to_vec();
+    let values = scratch.values(graph.num_states()).to_vec();
+    // Confirm policy chooses Accept on state 1, Reject on state 2, and LichEcho on state 3.
+    assert_eq!(policy[0], 0);
+    assert_eq!(policy[1], 1);
+    assert_eq!(policy[2], 4);
+    assert_eq!(policy[3], 5);
+
+    let theta = 0.05;
+    let risk = measure_zero_alloc("forced_lich_lock solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(&graph, theta, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+    assert!(risk.certainty_equivalent_cost >= ssp.expected_cost - 1e-8);
+    let risk_policy = scratch.policy(graph.num_states()).to_vec();
+    let risk_values = scratch.values(graph.num_states()).to_vec();
+
+    let budget = measure_zero_alloc("forced_lich_lock solve_budget_risk", || {
+        solve_budget_risk(&graph, 30.0, 32, &mut scratch).unwrap()
+    });
+    assert!(budget.prob_within_budget > 0.8 && budget.prob_within_budget <= 1.0);
+
+    verify_rayon_monte_carlo_zero_alloc(&graph, &policy, &values, None, ssp.expected_cost);
+    verify_rayon_monte_carlo_zero_alloc(
+        &graph,
+        &risk_policy,
+        &risk_values,
+        Some(theta),
+        ssp.expected_cost,
+    );
 }

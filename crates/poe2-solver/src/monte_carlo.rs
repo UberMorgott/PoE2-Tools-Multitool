@@ -1,8 +1,8 @@
 use rayon::prelude::*;
 
 use crate::desecration::{
-    DesecrationScratch, desecration_echo_entropic_probs_ranked, desecration_winner_probs_ranked,
-    is_better_min_ranked,
+    DesecrationScratch, desecration_action_entropic_probs_ranked,
+    desecration_lich_winner_probs_ranked, desecration_winner_probs_ranked, is_better_min_ranked,
 };
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, ActionKind, CraftGraph, Outcome};
 
@@ -218,7 +218,7 @@ pub fn run_monte_carlo_with_theta(
             && act != ACTION_NONE
             && act != ACTION_SALVAGE
             && (act as usize) < graph.actions.len()
-            && graph.actions[act as usize].kind == ActionKind::DesecrationChoose3Echo
+            && graph.actions[act as usize].kind.is_desecration_echo()
     });
     if has_echo_in_policy {
         if mc_scratch.echo_thresholds.len() < n_states {
@@ -238,15 +238,26 @@ pub fn run_monte_carlo_with_theta(
                 continue;
             }
             let action = &graph.actions[act as usize];
-            if action.kind == ActionKind::DesecrationChoose3Echo {
+            if action.kind.is_desecration_echo() {
                 let outcomes = graph.action_outcomes(action);
                 let thresh =
                     if let Some(theta) = entropic_theta.filter(|t| t.is_finite() && *t > 0.0) {
-                        desecration_echo_entropic_probs_ranked(
+                        desecration_action_entropic_probs_ranked(
+                            action.kind,
                             outcomes,
                             values,
                             tie_ranks,
                             theta,
+                            &mut mc_scratch.desecration,
+                        )
+                        .0
+                    } else if let Some(lich_count) = action.kind.desecration_lich_count() {
+                        desecration_lich_winner_probs_ranked(
+                            outcomes,
+                            lich_count,
+                            values,
+                            tie_ranks,
+                            false,
                             &mut mc_scratch.desecration,
                         )
                         .0
@@ -433,6 +444,38 @@ fn simulate_single_rollout(
                     first
                 }
             }
+            ActionKind::DesecrationChoose3Lich { lich_count } => sample_desecration_choose3_lich(
+                outcomes,
+                usize::from(lich_count),
+                values,
+                tie_ranks,
+                &graph.is_goal,
+                &mut rng,
+            ),
+            ActionKind::DesecrationChoose3LichEcho { lich_count } => {
+                let lc = usize::from(lich_count);
+                let first = sample_desecration_choose3_lich(
+                    outcomes,
+                    lc,
+                    values,
+                    tie_ranks,
+                    &graph.is_goal,
+                    &mut rng,
+                );
+                let thresh = echo_thresholds.get(state).copied().unwrap_or(f64::INFINITY);
+                if thresh.is_finite() && values[first] > thresh {
+                    sample_desecration_choose3_lich(
+                        outcomes,
+                        lc,
+                        values,
+                        tie_ranks,
+                        &graph.is_goal,
+                        &mut rng,
+                    )
+                } else {
+                    first
+                }
+            }
         };
     }
 
@@ -509,6 +552,91 @@ fn sample_desecration_choose3(
     }
 
     let i1 = sample_excluding(outcomes, total, usize::MAX, usize::MAX, rng);
+    let rem1 = sum_weights_excluding(outcomes, i1, usize::MAX);
+    let i2 = sample_excluding(outcomes, rem1, i1, usize::MAX, rng);
+    let rem2 = sum_weights_excluding(outcomes, i1, i2);
+    let i3 = sample_excluding(outcomes, rem2, i1, i2, rng);
+
+    let mut best_idx = i1;
+    let s1 = outcomes[i1].next_state as usize;
+    let mut best_val = values[s1];
+    let mut best_rank = rank_of(s1, tie_ranks, is_goal);
+
+    let s2 = outcomes[i2].next_state as usize;
+    let v2 = values[s2];
+    let r2 = rank_of(s2, tie_ranks, is_goal);
+    if is_better_min_ranked(v2, r2, i2, best_val, best_rank, best_idx) {
+        best_idx = i2;
+        best_val = v2;
+        best_rank = r2;
+    }
+
+    let s3 = outcomes[i3].next_state as usize;
+    let v3 = values[s3];
+    let r3 = rank_of(s3, tie_ranks, is_goal);
+    if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
+        best_idx = i3;
+    }
+
+    outcomes[best_idx].next_state as usize
+}
+
+/// True Lich-guaranteed sequential draw of 3 distinct outcomes without replacement using **0 scratch bytes**:
+/// draw 1 from `outcomes[..lich_count]`, then draws 2 & 3 without replacement from `Pool \ {draw 1}`.
+#[inline]
+fn sample_desecration_choose3_lich(
+    outcomes: &[Outcome],
+    lich_count: usize,
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    is_goal: &[bool],
+    rng: &mut SplitMix64,
+) -> usize {
+    #[inline]
+    fn rank_of(state: usize, tie_ranks: Option<&[u32]>, is_goal: &[bool]) -> u32 {
+        match tie_ranks {
+            Some(ranks) => ranks[state],
+            None => u32::from(!is_goal[state]),
+        }
+    }
+
+    let mut lich_total = 0.0f64;
+    let mut pos_count = 0usize;
+    let mut best_all_idx = usize::MAX;
+    let mut best_all_val = f64::INFINITY;
+    let mut best_all_rank = u32::MAX;
+
+    for (idx, o) in outcomes.iter().enumerate() {
+        if o.weight > 0.0 {
+            if idx < lich_count {
+                lich_total += o.weight;
+            }
+            pos_count += 1;
+            let next = o.next_state as usize;
+            let v = values[next];
+            let rank = rank_of(next, tie_ranks, is_goal);
+            if best_all_idx == usize::MAX
+                || is_better_min_ranked(v, rank, idx, best_all_val, best_all_rank, best_all_idx)
+            {
+                best_all_idx = idx;
+                best_all_val = v;
+                best_all_rank = rank;
+            }
+        }
+    }
+
+    if pos_count <= 3 {
+        return outcomes[best_all_idx].next_state as usize;
+    }
+
+    // Draw 1 strictly from Lich sub-pool `0..lich_count`.
+    let i1 = sample_excluding(
+        &outcomes[..lich_count],
+        lich_total,
+        usize::MAX,
+        usize::MAX,
+        rng,
+    );
     let rem1 = sum_weights_excluding(outcomes, i1, usize::MAX);
     let i2 = sample_excluding(outcomes, rem1, i1, usize::MAX, rng);
     let rem2 = sum_weights_excluding(outcomes, i1, i2);

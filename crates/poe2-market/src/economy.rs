@@ -10,8 +10,9 @@ use crate::error::{MarketError, Result};
 const USER_AGENT: &str = "poe2-craft/0.1.0 (+https://github.com/UberMorgott/poe2-craft)";
 const DEFAULT_DIVINE_TO_EXALTED: f64 = 120.0;
 /// Live `poe.ninja` `PoE` 2 exchange overview categories: Omens live under `Ritual`,
-/// Abyssal Desecration bones under `Abyss`.
+/// Abyssal Desecration bones under `Abyss`, Breach Catalysts optionally under `Breach`.
 const POE_NINJA_CATEGORIES: &[&str] = &["Currency", "Ritual", "Essences", "Abyss"];
+const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach"];
 
 /// Provenance of normalized market prices.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -70,10 +71,15 @@ impl MarketPrices {
 }
 
 /// Canonicalizes a currency name or slug to lowercase alphanumeric + hyphen.
+/// Strips ASCII/typographic apostrophes (`'`, `’`) so `"Hinekora's Lock"` -> `"hinekoras-lock"`
+/// and `"Chayula's Catalyst"` -> `"chayulas-catalyst"`, matching `poe.ninja` slugs.
 pub(crate) fn normalize_key(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true;
     for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2019}') {
+            continue;
+        }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             last_dash = false;
@@ -180,7 +186,22 @@ pub fn default_fallback_prices(league: &str) -> MarketPrices {
             85.0,
         ),
         ("fracturing-orb", "Fracturing Orb", "Currency", 240.0),
-        ("preserved-jawbone", "Preserved Jawbone", "Currency", 15.0),
+        ("hinekoras-lock", "Hinekora's Lock", "Currency", 60_000.0),
+        ("blessed-orb", "Blessed Orb", "Currency", 1.0),
+        ("gnawed-jawbone", "Gnawed Jawbone", "Abyss", 3.0),
+        ("preserved-jawbone", "Preserved Jawbone", "Abyss", 15.0),
+        ("ancient-jawbone", "Ancient Jawbone", "Abyss", 220.0),
+        ("gnawed-rib", "Gnawed Rib", "Abyss", 3.0),
+        ("preserved-rib", "Preserved Rib", "Abyss", 15.0),
+        ("ancient-rib", "Ancient Rib", "Abyss", 220.0),
+        ("gnawed-collarbone", "Gnawed Collarbone", "Abyss", 3.0),
+        (
+            "preserved-collarbone",
+            "Preserved Collarbone",
+            "Abyss",
+            15.0,
+        ),
+        ("ancient-collarbone", "Ancient Collarbone", "Abyss", 220.0),
         (
             "omen-of-sinistral-exaltation",
             "Omen of Sinistral Exaltation",
@@ -279,6 +300,62 @@ pub fn default_fallback_prices(league: &str) -> MarketPrices {
             110.0,
         ),
         ("omen-of-whittling", "Omen of Whittling", "Omens", 140.0),
+        (
+            "omen-of-the-sovereign",
+            "Omen of the Sovereign",
+            "Omens",
+            85.0,
+        ),
+        ("omen-of-the-liege", "Omen of the Liege", "Omens", 85.0),
+        (
+            "omen-of-the-blackblooded",
+            "Omen of the Blackblooded",
+            "Omens",
+            85.0,
+        ),
+        (
+            "omen-of-catalysing-exaltation",
+            "Omen of Catalysing Exaltation",
+            "Omens",
+            95.0,
+        ),
+        (
+            "omen-of-greater-annulment",
+            "Omen of Greater Annulment",
+            "Omens",
+            60.0,
+        ),
+        (
+            "omen-of-sinistral-alchemy",
+            "Omen of Sinistral Alchemy",
+            "Omens",
+            25.0,
+        ),
+        (
+            "omen-of-dextral-alchemy",
+            "Omen of Dextral Alchemy",
+            "Omens",
+            25.0,
+        ),
+        (
+            "essence-of-the-abyss",
+            "Essence of the Abyss",
+            "Essences",
+            120.0,
+        ),
+        ("reaver-catalyst", "Reaver Catalyst", "Breach", 2.0),
+        ("adaptive-catalyst", "Adaptive Catalyst", "Breach", 2.0),
+        ("sibilant-catalyst", "Sibilant Catalyst", "Breach", 2.0),
+        ("chayulas-catalyst", "Chayula's Catalyst", "Breach", 2.0),
+        ("tuls-catalyst", "Tul's Catalyst", "Breach", 2.0),
+        ("carapace-catalyst", "Carapace Catalyst", "Breach", 2.0),
+        ("xophs-catalyst", "Xoph's Catalyst", "Breach", 2.0),
+        ("flesh-catalyst", "Flesh Catalyst", "Breach", 2.0),
+        ("eshs-catalyst", "Esh's Catalyst", "Breach", 2.0),
+        ("neural-catalyst", "Neural Catalyst", "Breach", 2.0),
+        ("necrotic-catalyst", "Necrotic Catalyst", "Breach", 2.0),
+        ("uul-netols-catalyst", "Uul-Netol's Catalyst", "Breach", 2.0),
+        ("skittering-catalyst", "Skittering Catalyst", "Breach", 2.0),
         (
             "greater-essence-of-sorcery",
             "Greater Essence of Sorcery",
@@ -745,6 +822,21 @@ impl EconomyClient {
                         .to_owned(),
                 )
             }));
+        }
+        // Best-effort optional categories (e.g. Breach Catalysts): never fail the core sync.
+        for &category in POE_NINJA_OPTIONAL_CATEGORIES {
+            let url = format!(
+                "{}?league={enc_league}&type={}",
+                self.poe_ninja_base,
+                percent_encode_component(category)
+            );
+            if let Ok(resp) = self.http.get(&url).send().await
+                && (200..300).contains(&resp.status().as_u16())
+                && let Ok(body) = resp.text().await
+                && let Ok(parsed) = parse_poe_ninja_exchange_overview(&body, category)
+            {
+                batches.push(parsed);
+            }
         }
         Ok(merge_poe_ninja_categories(league, now_unix_secs(), batches))
     }

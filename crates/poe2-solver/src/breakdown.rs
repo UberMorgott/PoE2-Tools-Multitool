@@ -281,7 +281,10 @@ fn push_singleton_scc(
                 }
             }
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             let off = desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
                 desecration_action_probs_ranked(
@@ -679,7 +682,10 @@ fn compute_scc_visits_hub_cut(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -799,7 +805,10 @@ fn push_state_mass_in_scc(
                 }
             }
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
+        | ActionKind::DesecrationChoose3LichEcho { .. } => {
             let off = desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
                 desecration_action_probs_ranked(
@@ -938,7 +947,10 @@ fn apply_transposed_scc_operator(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -1336,7 +1348,10 @@ fn compute_scc_visits_bicgstab(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(
@@ -1441,7 +1456,10 @@ fn apply_forward_scc_operator(
                 }
                 out_y[s] = x[s] - sum_in / exit_w;
             }
-            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            ActionKind::DesecrationChoose3
+            | ActionKind::DesecrationChoose3Echo
+            | ActionKind::DesecrationChoose3Lich { .. }
+            | ActionKind::DesecrationChoose3LichEcho { .. } => {
                 let off = desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
                     desecration_action_probs_ranked(

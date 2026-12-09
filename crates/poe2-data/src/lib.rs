@@ -36,7 +36,7 @@ pub use weights::{
 };
 
 const ASSETS_FINGERPRINT_KEY: &str = "assets_fingerprint";
-const ASSETS_REVISION: &str = "v4-seamless-ui-headers";
+const ASSETS_REVISION: &str = "v5-r1-currency-icons";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AssetsMarker {

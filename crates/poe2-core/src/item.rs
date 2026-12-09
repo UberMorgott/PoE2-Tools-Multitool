@@ -168,6 +168,100 @@ impl ItemFlags {
     }
 }
 
+/// Crafting ruleset profile (`Patch05` = `PoE` 2 `0.5` live Steam rules, `Patch10` = `PoE` 2 `1.0` notes).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug, Serialize, Deserialize)]
+pub enum RuleProfile {
+    /// `PoE` 2 `0.5`: Single Crafted Modifier cap (1), unrevealed Desecrated counts toward
+    /// Fracturing Orb's 4-mod minimum while excluded from targets (`3 + Pending = 1/3`).
+    #[default]
+    Patch05,
+    /// `PoE` 2 `1.0`: Single Crafted Modifier cap (1), Fracturing Orb requires `>= 4`
+    /// fracturable (non-desecrated) modifiers.
+    Patch10,
+}
+
+impl RuleProfile {
+    /// Maximum number of crafted (Essence / Alloy) modifiers allowed on an item.
+    #[must_use]
+    pub const fn max_crafted_mods(self) -> usize {
+        match self {
+            Self::Patch05 | Self::Patch10 => 1,
+        }
+    }
+
+    /// Whether unrevealed/desecrated modifiers count toward Fracturing Orb's 4-mod minimum
+    /// while remaining excluded as fracture targets (`true` in `Patch05`, `false` in `Patch10`).
+    #[must_use]
+    pub const fn desecrated_counts_for_fracture_min(self) -> bool {
+        match self {
+            Self::Patch05 => true,
+            Self::Patch10 => false,
+        }
+    }
+}
+
+/// Abyssal Bone tier used for Phase 1 Desecration.
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Default, Debug, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum BoneTier {
+    /// Gnawed Jawbone / Rib / Collarbone (`item_ilvl <= 64`).
+    Gnawed = 0,
+    /// Preserved Jawbone / Rib / Collarbone (any ilvl).
+    #[default]
+    Preserved = 1,
+    /// Ancient Jawbone / Rib / Collarbone (`min_mod_level = 40` with family-exception rule).
+    Ancient = 2,
+}
+
+impl BoneTier {
+    /// Maximum allowed item level for this bone (`Some(64)` for `Gnawed`, `None` otherwise).
+    #[must_use]
+    pub const fn max_item_ilvl(self) -> Option<u8> {
+        match self {
+            Self::Gnawed => Some(64),
+            Self::Preserved | Self::Ancient => None,
+        }
+    }
+
+    /// Minimum modifier level enforced at the Well of Souls (`40` for `Ancient`, `0` otherwise).
+    #[must_use]
+    pub const fn min_mod_level(self) -> u8 {
+        match self {
+            Self::Ancient => 40,
+            Self::Gnawed | Self::Preserved => 0,
+        }
+    }
+}
+
+/// Abyssal Lich sub-pool guaranteed (`>= 1` of 3 Well of Souls choices) by Lich Omens.
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Default, Debug, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum LichTarget {
+    #[default]
+    None = 0,
+    /// `Omen of the Sovereign` (Ulaman mod pool).
+    Ulaman = 1,
+    /// `Omen of the Liege` (Amanamu mod pool).
+    Amanamu = 2,
+    /// `Omen of the Blackblooded` (Kurgal mod pool).
+    Kurgal = 3,
+}
+
+/// Special placeholder role carried by an interned `AffixId` inside `ItemKey(u128)` slots.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug, Serialize, Deserialize)]
+pub enum AffixSpecial {
+    #[default]
+    None,
+    /// Unrevealed Desecrated modifier occupying a real Prefix/Suffix slot prior to Well of Souls.
+    PendingDesecrate { bone: BoneTier, lich: LichTarget },
+    /// `Mark of the Abyssal Lord` placed by `Essence of the Abyss` (deterministically replaced by a Bone).
+    MarkOfAbyssalLord,
+}
+
 /// Compact static metadata for a single interned affix (indexed by `AffixId::as_usize()`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct AffixDef {
@@ -180,10 +274,16 @@ pub struct AffixDef {
     pub roll_class: u8,
     /// Minimum item level required to roll this tier (used by Omen of Whittling).
     pub ilvl: u8,
-    /// Bitmask of mod tags (used by Homogenising Exaltation).
+    /// Bitmask of mod tags (used by Homogenising & Catalysing Exaltation).
     pub tag_mask: u64,
     pub provenance: Provenance,
     pub locked: bool,
+    /// Independent Crafted (Essence / Alloy) flag, orthogonal to `locked`/`fractured`.
+    #[serde(default)]
+    pub is_crafted: bool,
+    /// Special placeholder identity (`PendingDesecrate` or `MarkOfAbyssalLord`), if any.
+    #[serde(default)]
+    pub special: AffixSpecial,
 }
 
 impl AffixDef {
@@ -198,12 +298,44 @@ impl AffixDef {
         tag_mask: 0,
         provenance: Provenance::Normal,
         locked: false,
+        is_crafted: false,
+        special: AffixSpecial::None,
     };
 
     /// Returns `true` if this affix cannot be removed by Chaos/Annul/Whittling.
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.locked || matches!(self.provenance, Provenance::Fractured)
+    }
+
+    /// Returns `true` if this slot holds an unrevealed Desecrated modifier.
+    #[must_use]
+    pub const fn is_pending_desecrate(&self) -> bool {
+        matches!(self.special, AffixSpecial::PendingDesecrate { .. })
+    }
+
+    /// Returns `true` if this slot holds `Mark of the Abyssal Lord`.
+    #[must_use]
+    pub const fn is_mark_of_abyssal_lord(&self) -> bool {
+        matches!(self.special, AffixSpecial::MarkOfAbyssalLord)
+    }
+
+    /// Returns `true` if this slot occupies the item's Desecrated cap (revealed OR unrevealed).
+    #[must_use]
+    pub const fn is_desecrated(&self) -> bool {
+        matches!(self.provenance, Provenance::Desecrated) || self.is_pending_desecrate()
+    }
+
+    /// Returns `true` if this slot occupies the item's Crafted (Essence / Alloy) cap.
+    #[must_use]
+    pub const fn counts_as_crafted(&self) -> bool {
+        self.is_crafted || matches!(self.provenance, Provenance::Essence)
+    }
+
+    /// Returns `true` if this affix is an eligible Fracturing Orb target (non-desecrated).
+    #[must_use]
+    pub const fn is_fracturable(&self) -> bool {
+        !self.is_desecrated()
     }
 }
 
@@ -455,6 +587,8 @@ mod tests {
             tag_mask,
             provenance,
             locked: false,
+            is_crafted: matches!(provenance, Provenance::Essence),
+            special: AffixSpecial::None,
         }
     }
 

@@ -497,7 +497,10 @@ pub fn collect_crafting_icon_dds_paths(catalog: &CatalogData) -> Vec<String> {
             || lower_name.contains("regal")
             || lower_name.contains("alchem")
             || lower_name.contains("transmut")
-            || lower_name.contains("augment"))
+            || lower_name.contains("augment")
+            || lower_name.contains("hinekora")
+            || lower_name.contains("blessed")
+            || lower_name.contains("catalyst"))
             && let Some(ref dds) = c.dds_icon
             && let Some(norm) = normalize_full_dds_path(dds)
         {

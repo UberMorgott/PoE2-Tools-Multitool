@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use poe2_core::{
-    AffixDef, AffixGroupReq, AffixId, AffixSlot, GoalSpec, ItemFlags, ItemKey, ModLineKind,
-    ModRequirement, ParsedClipboardItem, Provenance, Rarity, parse_clipboard_item,
+    AffixDef, AffixGroupReq, AffixId, AffixSlot, AffixSpecial, GoalSpec, ItemFlags, ItemKey,
+    LichTarget, ModLineKind, ModRequirement, ParsedClipboardItem, Provenance, Rarity, RuleProfile,
+    parse_clipboard_item,
 };
 use poe2_data::{
     BaseItemRecord, CatalogData, ModRecord, ModStatBound, ResolvedWeight, WeightConfidence,
@@ -14,9 +15,10 @@ use poe2_market::{
     MarketPrices, PriceSource, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
 };
 use poe2_solver::{
-    CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
-    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
-    ModTierSpec, StartingAffixSpec, solve_copilot_recommendation, solve_wand_craft_min_cost_info,
+    CatalystKind, CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig,
+    CurrencyPriceTable, EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo,
+    ModFamilySpec, ModTierSpec, StartingAffixSpec, solve_copilot_recommendation,
+    solve_wand_craft_min_cost_info,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -434,6 +436,12 @@ pub struct CurrentAffixInput {
     pub provenance: Provenance,
     #[serde(default)]
     pub rolled_value: Option<i32>,
+    #[serde(default)]
+    pub is_crafted: bool,
+    #[serde(default)]
+    pub special: AffixSpecial,
+    #[serde(default)]
+    pub slot: Option<AffixSlot>,
 }
 
 /// Optional starting item state (e.g. from `Ctrl+C` clipboard parser).
@@ -495,6 +503,18 @@ pub struct SolveRequest {
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+    /// `PoE` 2 crafting rules profile (`Patch05` default matching installed client; `Patch10` GGG 1.0).
+    #[serde(default)]
+    pub rule_profile: RuleProfile,
+    /// Allow `Hinekora's Lock` preview on high-value Rare states when priced (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_hinekora_lock: bool,
+    /// Allow `Omen of Catalysing Exaltation` + Breach Catalysts on Rings & Amulets (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_catalysing: bool,
+    /// Opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`).
+    #[serde(default)]
+    pub allow_legacy_omens: bool,
     #[serde(default = "default_true")]
     pub auto_ilvl: bool,
     #[serde(default = "default_true")]
@@ -620,6 +640,8 @@ pub struct MatchedClipboardAffix {
     pub tier: u8,
     pub provenance: Provenance,
     pub rolled_values: Vec<i32>,
+    #[serde(default)]
+    pub is_crafted: bool,
 }
 
 /// Ambiguous clipboard mod line matching multiple catalog candidates.
@@ -687,6 +709,7 @@ pub fn tags_to_mask(tags: &[String]) -> u64 {
             "minion" => 1 << 13,
             "life" => 1 << 14,
             "defences" => 1 << 15,
+            "attack" => 1 << 16,
             _ => 0,
         };
         mask |= bit;
@@ -694,12 +717,110 @@ pub fn tags_to_mask(tags: &[String]) -> u64 {
     mask
 }
 
+/// Infers `PoE` 2 mod tag bits from stat IDs & family key when live `.datc64` `tags_json` is empty,
+/// enabling `Omen of Catalysing Exaltation` & Homogenising Omens on real Steam catalogs.
+#[must_use]
+pub fn infer_stat_tag_mask(fam: &WandModFamilyDto) -> u64 {
+    let mut mask = tags_to_mask(&fam.tags);
+    let mut scan_str = |raw: &str| {
+        let s = raw.to_ascii_lowercase();
+        if s.contains("spell_") || s.contains("cast_speed") {
+            mask |= 1 << 0; // caster
+        }
+        if s.contains("_damage") || s.contains("damage_") {
+            mask |= 1 << 1; // damage
+        }
+        if s.contains("all_elements") || s.contains("elemental_") {
+            mask |= (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5); // elemental + fire/cold/lightning
+        }
+        if s.contains("lightning") {
+            mask |= (1 << 2) | (1 << 3); // elemental + lightning
+        }
+        if s.contains("cold") {
+            mask |= (1 << 2) | (1 << 4); // elemental + cold
+        }
+        if s.contains("fire") {
+            mask |= (1 << 2) | (1 << 5); // elemental + fire
+        }
+        if s.contains("chaos") {
+            mask |= 1 << 6; // chaos
+        }
+        if s.contains("_speed")
+            || s.contains("attack_speed")
+            || s.contains("cast_speed")
+            || s.contains("movement_velocity")
+            || s.contains("skill_speed")
+        {
+            mask |= 1 << 7; // speed
+        }
+        if s.contains("critical_strike") || s.contains("crit_") {
+            mask |= 1 << 8; // critical
+        }
+        if s.contains("_mana") || s.contains("mana_") {
+            mask |= 1 << 9; // mana
+        }
+        if s.contains("strength")
+            || s.contains("dexterity")
+            || s.contains("intelligence")
+            || s.contains("all_attributes")
+        {
+            mask |= 1 << 10; // attribute
+        }
+        if s.contains("skill_gem_level") || s.contains("gem_level") {
+            mask |= 1 << 11; // gem
+        }
+        if s.contains("physical") {
+            mask |= 1 << 12; // physical
+        }
+        if s.contains("minion") {
+            mask |= 1 << 13; // minion
+        }
+        if s.contains("_life") || s.contains("life_") {
+            mask |= 1 << 14; // life
+        }
+        if s.contains("armour")
+            || s.contains("evasion")
+            || s.contains("energy_shield")
+            || s.contains("physical_damage_reduction")
+        {
+            mask |= 1 << 15; // defences
+        }
+        if s.contains("attack_") || s.contains("accuracy_rating") || s.contains("leech") {
+            mask |= 1 << 16; // attack
+        }
+    };
+    scan_str(&fam.primary_stat_id);
+    if let Some(first_tier) = fam.tiers.first() {
+        for st in &first_tier.stats {
+            scan_str(&st.stat_id);
+        }
+    }
+    mask
+}
+
+/// Returns `true` when the selected base item has at least one numeric non-skill implicit mod
+/// that `Blessed Orb` can reroll to reset `Hinekora's Lock`.
+#[must_use]
+fn base_has_rerollable_implicit(implicit_mods_en: &[String]) -> bool {
+    implicit_mods_en.iter().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.to_ascii_lowercase().starts_with("grants skill")
+            && trimmed.bytes().any(|b| b.is_ascii_digit())
+    })
+}
+
 /// Canonicalizes a currency display name into the normalized market key format.
+/// Strips apostrophes (`'`, `’`) so `"Hinekora's Lock"` -> `"hinekoras-lock"` and
+/// `"Chayula's Catalyst"` -> `"chayulas-catalyst"`, matching `poe.ninja` slugs.
 #[must_use]
 pub fn normalize_currency_key(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true;
     for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2019}') {
+            continue;
+        }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             last_dash = false;
@@ -1569,7 +1690,12 @@ pub fn build_item_catalog_dto(
                 }
             };
             let ess_names = is_class_essence_mod(catalog, spec.id, &m.id);
-            let ilvl_req = u8::try_from(m.level.clamp(1, i32::from(u8::MAX))).unwrap_or(1);
+            let eff_level = if m.spawn_level_override > 0 {
+                m.spawn_level_override
+            } else {
+                m.level
+            };
+            let ilvl_req = u8::try_from(eff_level.clamp(1, i32::from(u8::MAX))).unwrap_or(1);
             let clean_mod_ru = m
                 .name_ru
                 .as_deref()
@@ -1699,6 +1825,12 @@ fn build_currency_dtos(
             || c.name_en.contains("Rib")
         {
             "Abyss"
+        } else if c
+            .base_item_id
+            .starts_with("Metadata/Items/Currency/CurrencyJewelleryQuality")
+            || c.name_en.ends_with("Catalyst")
+        {
+            "Breach"
         } else {
             "Currency"
         };
@@ -1815,7 +1947,6 @@ pub fn is_relevant_crafting_currency(name_en: &str, base_item_id: &str) -> bool 
         || lower.contains("tainted")
         || lower.contains("awakener")
         || lower.contains("maven")
-        || lower.contains("hinekora")
         || lower.contains("mirror")
         || lower.contains("incursion")
         || lower.contains("cultivation")
@@ -1825,13 +1956,17 @@ pub fn is_relevant_crafting_currency(name_en: &str, base_item_id: &str) -> bool 
         return false;
     }
 
-    if base_item_id.starts_with("Metadata/Items/Currency/AbyssalBenchTicket") {
+    if base_item_id.starts_with("Metadata/Items/Currency/AbyssalBenchTicket")
+        || base_item_id.starts_with("Metadata/Items/Currency/CurrencyJewelleryQuality")
+    {
         return true;
     }
 
     matches!(
         lower.as_str(),
         "divine orb"
+            | "hinekora's lock"
+            | "blessed orb"
             | "exalted orb"
             | "greater exalted orb"
             | "perfect exalted orb"
@@ -1884,25 +2019,33 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
         "perfect-orb-of-augmentation" => (0, 19),
         "vaal-orb" => (0, 20),
         "orb-of-chance" => (0, 21),
+        "blessed-orb" => (0, 22),
+        "hinekoras-lock" => (0, 23),
         "omen-of-sinistral-exaltation" => (1, 1),
         "omen-of-dextral-exaltation" => (1, 2),
         "omen-of-greater-exaltation" => (1, 3),
-        "omen-of-sinistral-coronation" => (1, 4),
-        "omen-of-dextral-coronation" => (1, 5),
-        "omen-of-sinistral-necromancy" => (1, 6),
-        "omen-of-dextral-necromancy" => (1, 7),
-        "omen-of-abyssal-echoes" => (1, 8),
-        "omen-of-light" => (1, 9),
-        "omen-of-sinistral-crystallisation" => (1, 10),
-        "omen-of-dextral-crystallisation" => (1, 11),
-        "omen-of-sinistral-annulment" => (1, 12),
-        "omen-of-dextral-annulment" => (1, 13),
-        "omen-of-greater-annulment" => (1, 14),
-        "omen-of-sinistral-erasure" => (1, 15),
-        "omen-of-dextral-erasure" => (1, 16),
-        "omen-of-whittling" => (1, 17),
-        "omen-of-homogenising-exaltation" => (1, 18),
-        "omen-of-homogenising-coronation" => (1, 19),
+        "omen-of-catalysing-exaltation" => (1, 4),
+        "omen-of-sinistral-coronation" => (1, 5),
+        "omen-of-dextral-coronation" => (1, 6),
+        "omen-of-sinistral-necromancy" => (1, 7),
+        "omen-of-dextral-necromancy" => (1, 8),
+        "omen-of-abyssal-echoes" => (1, 9),
+        "omen-of-the-sovereign" => (1, 10),
+        "omen-of-the-liege" => (1, 11),
+        "omen-of-the-blackblooded" => (1, 12),
+        "omen-of-light" => (1, 13),
+        "omen-of-sinistral-crystallisation" => (1, 14),
+        "omen-of-dextral-crystallisation" => (1, 15),
+        "omen-of-sinistral-annulment" => (1, 16),
+        "omen-of-dextral-annulment" => (1, 17),
+        "omen-of-greater-annulment" => (1, 18),
+        "omen-of-sinistral-alchemy" => (1, 19),
+        "omen-of-dextral-alchemy" => (1, 20),
+        "omen-of-sinistral-erasure" => (1, 21),
+        "omen-of-dextral-erasure" => (1, 22),
+        "omen-of-whittling" => (1, 23),
+        "omen-of-homogenising-exaltation" => (1, 24),
+        "omen-of-homogenising-coronation" => (1, 25),
         "preserved-jawbone" => (2, 1),
         "ancient-jawbone" => (2, 2),
         "gnawed-jawbone" => (2, 3),
@@ -1916,6 +2059,7 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
             "Currency" => (0, 100),
             "Omens" => (1, 100),
             "Abyss" => (2, 100),
+            "Breach" => (2, 150),
             "Essences" => (3, 100),
             _ => (4, 100),
         },
@@ -1938,6 +2082,9 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
     {
         return best_base_icon.map(str::to_owned);
     }
+    if let Some(inner) = action_id.strip_prefix("lock_accept_") {
+        return resolve_action_icon_for_class(inner, item_class_id, currency_icons, best_base_icon);
+    }
     if let Some(ess_slug) = action_id.strip_prefix("essence_") {
         return currency_icons.get(ess_slug).cloned().or_else(|| {
             currency_icons
@@ -1945,9 +2092,11 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
                 .cloned()
         });
     }
-    let bone_slug = find_item_class_spec(item_class_id)
-        .and_then(|s| s.abyssal_bone_keys.first().copied())
-        .unwrap_or("preserved-jawbone");
+    let class_bones =
+        find_item_class_spec(item_class_id).map_or(JAWBONE_KEYS, |s| s.abyssal_bone_keys);
+    let preserved_bone_slug = class_bones.first().copied().unwrap_or("preserved-jawbone");
+    let gnawed_bone_slug = class_bones.get(1).copied().unwrap_or("gnawed-jawbone");
+    let ancient_bone_slug = class_bones.get(2).copied().unwrap_or("ancient-jawbone");
     let slug = match action_id {
         "transmute" => Some("orb-of-transmutation"),
         "greater_transmute" => Some("greater-orb-of-transmutation"),
@@ -1959,6 +2108,8 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
         "greater_regal" => Some("greater-regal-orb"),
         "perfect_regal" => Some("perfect-regal-orb"),
         "alchemy" | "alchemy_magic" => Some("orb-of-alchemy"),
+        "sinistral_alchemy" | "sinistral_alchemy_magic" => Some("omen-of-sinistral-alchemy"),
+        "dextral_alchemy" | "dextral_alchemy_magic" => Some("omen-of-dextral-alchemy"),
         "exalt" => Some("exalted-orb"),
         "greater_exalt" => Some("greater-exalted-orb"),
         "perfect_exalt" => Some("perfect-exalted-orb"),
@@ -1969,16 +2120,36 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
         "light_annul" => Some("omen-of-light"),
         "sinistral_annul" => Some("omen-of-sinistral-annulment"),
         "dextral_annul" => Some("omen-of-dextral-annulment"),
+        "greater_annul" | "greater_sinistral_annul" | "greater_dextral_annul" => {
+            Some("omen-of-greater-annulment")
+        }
         "fracturing_orb" => Some("fracturing-orb"),
         "divine" => Some("divine-orb"),
-        "abyssal_desecration" | "resolve_desecration_roll" => Some(bone_slug),
+        "lock_reject_reset" => Some("blessed-orb"),
+        "abyssal_desecration" | "resolve_desecration_roll" => Some(preserved_bone_slug),
         "abyssal_echoes_desecration" => Some("omen-of-abyssal-echoes"),
-        "sinistral_necromancy_desecration" | "sinistral_necromancy_echoes_desecration" => {
-            Some("omen-of-sinistral-necromancy")
+        id if id.starts_with("hinekora_lock_") => Some("hinekoras-lock"),
+        id if id.starts_with("catalysing_") => Some("omen-of-catalysing-exaltation"),
+        id if id.starts_with("abyssal_echoes_reveal_") => Some("omen-of-abyssal-echoes"),
+        id if id.starts_with("reveal_well_") => {
+            if id.ends_with("_ulaman") {
+                Some("omen-of-the-sovereign")
+            } else if id.ends_with("_amanamu") {
+                Some("omen-of-the-liege")
+            } else if id.ends_with("_kurgal") {
+                Some("omen-of-the-blackblooded")
+            } else {
+                Some(preserved_bone_slug)
+            }
         }
-        "dextral_necromancy_desecration" | "dextral_necromancy_echoes_desecration" => {
-            Some("omen-of-dextral-necromancy")
-        }
+        id if id.starts_with("sinistral_necromancy_") => Some("omen-of-sinistral-necromancy"),
+        id if id.starts_with("dextral_necromancy_") => Some("omen-of-dextral-necromancy"),
+        id if id.starts_with("sovereign_") => Some("omen-of-the-sovereign"),
+        id if id.starts_with("liege_") => Some("omen-of-the-liege"),
+        id if id.starts_with("blackblooded_") => Some("omen-of-the-blackblooded"),
+        id if id.starts_with("gnawed_bone") => Some(gnawed_bone_slug),
+        id if id.starts_with("preserved_bone") => Some(preserved_bone_slug),
+        id if id.starts_with("ancient_bone") => Some(ancient_bone_slug),
         id if id.starts_with("whittling_") => Some("omen-of-whittling"),
         id if id.starts_with("sinistral_coronation_") => Some("omen-of-sinistral-coronation"),
         id if id.starts_with("dextral_coronation_") => Some("omen-of-dextral-coronation"),
@@ -2037,6 +2208,7 @@ fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) ->
 /// Converts normalized `MarketPrices` into solver `CurrencyPriceTable` (in Exalted Orbs)
 /// using the Abyssal Bone currency matching `item_class_id`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn market_to_price_table_for_class(
     prices: &MarketPrices,
     item_class_id: &str,
@@ -2129,7 +2301,50 @@ pub fn market_to_price_table_for_class(
         omen_sinistral_erasure: get(&["omen-of-sinistral-erasure"], def.omen_sinistral_erasure),
         omen_dextral_erasure: get(&["omen-of-dextral-erasure"], def.omen_dextral_erasure),
         omen_whittling: get(&["omen-of-whittling"], def.omen_whittling),
-        abyssal_bone: get(spec.abyssal_bone_keys, def.abyssal_bone),
+        abyssal_bone: get(
+            &[spec
+                .abyssal_bone_keys
+                .first()
+                .copied()
+                .unwrap_or("preserved-jawbone")],
+            def.abyssal_bone,
+        ),
+        gnawed_bone: get(
+            &[spec
+                .abyssal_bone_keys
+                .get(1)
+                .copied()
+                .unwrap_or("gnawed-jawbone")],
+            def.gnawed_bone,
+        ),
+        ancient_bone: get(
+            &[spec
+                .abyssal_bone_keys
+                .get(2)
+                .copied()
+                .unwrap_or("ancient-jawbone")],
+            def.ancient_bone,
+        ),
+        omen_sovereign: get(&["omen-of-the-sovereign"], def.omen_sovereign),
+        omen_liege: get(&["omen-of-the-liege"], def.omen_liege),
+        omen_blackblooded: get(&["omen-of-the-blackblooded"], def.omen_blackblooded),
+        omen_catalysing_exalt: get(
+            &["omen-of-catalysing-exaltation"],
+            def.omen_catalysing_exalt,
+        ),
+        omen_greater_annul: get(&["omen-of-greater-annulment"], def.omen_greater_annul),
+        omen_sinistral_alchemy: get(&["omen-of-sinistral-alchemy"], def.omen_sinistral_alchemy),
+        omen_dextral_alchemy: get(&["omen-of-dextral-alchemy"], def.omen_dextral_alchemy),
+        hinekoras_lock: get(&["hinekoras-lock", "hinekora-s-lock"], def.hinekoras_lock),
+        blessed_orb: get(&["blessed-orb", "blessed"], def.blessed_orb),
+        catalysts: {
+            let mut arr = def.catalysts;
+            for kind in CatalystKind::ALL {
+                let (name_en, _) = kind.names();
+                arr[kind as usize] = get(&[kind.slug(), name_en], arr[kind as usize]);
+            }
+            arr
+        },
     }
 }
 
@@ -2180,7 +2395,19 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::OmenSinistralErasure => "omen-of-sinistral-erasure",
         CraftCurrency::OmenDextralErasure => "omen-of-dextral-erasure",
         CraftCurrency::OmenWhittling => "omen-of-whittling",
+        CraftCurrency::GnawedBone => "gnawed-jawbone",
         CraftCurrency::AbyssalBone => "preserved-jawbone",
+        CraftCurrency::AncientBone => "ancient-jawbone",
+        CraftCurrency::OmenSovereign => "omen-of-the-sovereign",
+        CraftCurrency::OmenLiege => "omen-of-the-liege",
+        CraftCurrency::OmenBlackblooded => "omen-of-the-blackblooded",
+        CraftCurrency::OmenCatalysingExalt => "omen-of-catalysing-exaltation",
+        CraftCurrency::OmenGreaterAnnul => "omen-of-greater-annulment",
+        CraftCurrency::OmenSinistralAlchemy => "omen-of-sinistral-alchemy",
+        CraftCurrency::OmenDextralAlchemy => "omen-of-dextral-alchemy",
+        CraftCurrency::HinekorasLock => "hinekoras-lock",
+        CraftCurrency::BlessedOrb => "blessed-orb",
+        CraftCurrency::Catalyst(kind) => kind.slug(),
         CraftCurrency::Essence(_) => "essence",
         CraftCurrency::EntryBase(_) => "entry-base",
         CraftCurrency::SalvageCredit => "salvage-credit",
@@ -2190,15 +2417,25 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
 /// Maps `CraftCurrency` to its class-appropriate slug (resolving Jawbone / Rib / Collarbone).
 #[must_use]
 pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &'static str {
-    if c == CraftCurrency::AbyssalBone {
-        let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
-        return spec
+    let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+    match c {
+        CraftCurrency::AbyssalBone => spec
             .abyssal_bone_keys
             .first()
             .copied()
-            .unwrap_or("preserved-jawbone");
+            .unwrap_or("preserved-jawbone"),
+        CraftCurrency::GnawedBone => spec
+            .abyssal_bone_keys
+            .get(1)
+            .copied()
+            .unwrap_or("gnawed-jawbone"),
+        CraftCurrency::AncientBone => spec
+            .abyssal_bone_keys
+            .get(2)
+            .copied()
+            .unwrap_or("ancient-jawbone"),
+        _ => craft_currency_slug(c),
     }
-    craft_currency_slug(c)
 }
 
 /// Resolves canonical sorted target base IDs for a [`SolveRequest`].
@@ -2259,6 +2496,64 @@ pub fn build_solve_inputs_for_base(
     dto: &WandCatalogDto,
 ) -> Result<(CraftPool, CraftSolveConfig), AppError> {
     build_solve_inputs_for_base_at_ilvl(req, selected_base_id, None, catalog, weights, prices, dto)
+}
+
+fn detect_mod_lich_target(raw_mod: &ModRecord) -> LichTarget {
+    if raw_mod.domain != DOMAIN_UNVEILED {
+        return LichTarget::None;
+    }
+    for sw in &raw_mod.spawn_weights {
+        if sw.weight <= 0 {
+            continue;
+        }
+        let t = sw.tag_id.to_ascii_lowercase();
+        if t.contains("ulaman") {
+            return LichTarget::Ulaman;
+        }
+        if t.contains("amanamu") {
+            return LichTarget::Amanamu;
+        }
+        if t.contains("kurgal") {
+            return LichTarget::Kurgal;
+        }
+    }
+    let id_low = raw_mod.id.to_ascii_lowercase();
+    let name_low = raw_mod.name_en.to_ascii_lowercase();
+    if id_low.contains("ulaman") || name_low.contains("ulaman") {
+        LichTarget::Ulaman
+    } else if id_low.contains("amanamu") || name_low.contains("amanamu") {
+        LichTarget::Amanamu
+    } else if id_low.contains("kurgal") || name_low.contains("kurgal") {
+        LichTarget::Kurgal
+    } else {
+        LichTarget::None
+    }
+}
+
+fn is_essence_replace_on_rare(ess: &poe2_data::EssenceRecord) -> bool {
+    if ess.is_perfect
+        || ess.base_item_id.contains("VerisiumAlloy")
+        || ess.base_item_id.contains("Alloy")
+        || ess.base_item_id.contains("CorruptedEssence")
+    {
+        return true;
+    }
+    let name_low = ess.name_en.to_ascii_lowercase();
+    name_low.starts_with("perfect essence")
+        || name_low.contains("alloy")
+        || matches!(
+            name_low.as_str(),
+            "essence of delirium"
+                | "essence of horror"
+                | "essence of hysteria"
+                | "essence of insanity"
+                | "essence of the abyss"
+                | "essence of the breach"
+        )
+}
+
+fn is_essence_of_the_abyss(ess: &poe2_data::EssenceRecord, slug: &str) -> bool {
+    ess.base_item_id.contains("CorruptedEssenceAbyss") || slug == "essence-of-the-abyss"
 }
 
 struct BasePoolBundle {
@@ -2359,6 +2654,7 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
                 weight: std_w,
                 desecration_weight: desec_w,
                 roll_class_weights,
+                lich_target: detect_mod_lich_target(raw_mod),
             });
         }
 
@@ -2372,7 +2668,7 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             name_en: fam.label_en.clone(),
             name_ru: fam.label_ru.clone(),
             slot: fam.slot,
-            tag_mask: tags_to_mask(&fam.tags),
+            tag_mask: infer_stat_tag_mask(fam),
             tiers,
         });
     }
@@ -2404,9 +2700,34 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
         }
 
         let slug = normalize_currency_key(&ess.name_en);
+        let is_replace = is_essence_replace_on_rare(ess);
+        let is_abyss = is_essence_of_the_abyss(ess, &slug);
         let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
             .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(if ess.is_perfect { 75.0 } else { 25.0 });
+            .unwrap_or(if is_replace { 75.0 } else { 25.0 });
+
+        if is_abyss {
+            if seen_ess_targets.insert((slug.clone(), 0, 1)) {
+                essences.push(EssenceSpec {
+                    id: slug,
+                    name_en: ess.name_en.clone(),
+                    name_ru: ess
+                        .name_ru
+                        .as_deref()
+                        .map(clean_ggg_ru_text)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| ess.name_en.clone()),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 0,
+                    target_tier: 1,
+                    alt_targets: Vec::new(),
+                    target_roll_class: None,
+                    price,
+                    is_abyss_mark: true,
+                });
+            }
+            continue;
+        }
 
         let mut valid_targets: Vec<(u16, u8)> = Vec::new();
         for mid in candidate_mod_ids {
@@ -2438,7 +2759,7 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
                 .map(clean_ggg_ru_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ess.name_en.clone()),
-            mode: if ess.is_perfect {
+            mode: if is_replace {
                 EssenceMode::ReplaceOnRare
             } else {
                 EssenceMode::UpgradeMagicToRare
@@ -2448,7 +2769,36 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             alt_targets,
             target_roll_class: None,
             price,
+            is_abyss_mark: false,
         });
+    }
+
+    // Ensure `Essence of the Abyss` is also emitted if present in `catalog.essences` even when its
+    // placeholder mods (`EssenceAbyssPrefix`/`Suffix`) were not linked in `essence_mods`.
+    for ess in &catalog.essences {
+        let slug = normalize_currency_key(&ess.name_en);
+        if is_essence_of_the_abyss(ess, &slug) && seen_ess_targets.insert((slug.clone(), 0, 1)) {
+            let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(120.0);
+            essences.push(EssenceSpec {
+                id: slug,
+                name_en: ess.name_en.clone(),
+                name_ru: ess
+                    .name_ru
+                    .as_deref()
+                    .map(clean_ggg_ru_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ess.name_en.clone()),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 0,
+                target_tier: 1,
+                alt_targets: Vec::new(),
+                target_roll_class: None,
+                price,
+                is_abyss_mark: true,
+            });
+        }
     }
 
     BasePoolBundle {
@@ -2504,24 +2854,17 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         .clamp(1, 100);
 
     let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
-    let selected_base_tags: Vec<String> = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(
-            || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
-            |b| b.tags.clone(),
-        );
-    let selected_base_name_en = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
-    let selected_base_name_ru = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
+    let selected_base_dto = dto.bases.iter().find(|b| b.base_id == selected_base_id);
+    let selected_base_tags: Vec<String> = selected_base_dto.map_or_else(
+        || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
+        |b| b.tags.clone(),
+    );
+    let selected_base_name_en =
+        selected_base_dto.map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
+    let selected_base_name_ru =
+        selected_base_dto.map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
+    let has_rerollable_implicit =
+        selected_base_dto.is_some_and(|b| base_has_rerollable_implicit(&b.implicit_mods_en));
 
     let mod_by_id: HashMap<&str, &ModRecord> =
         catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -2669,6 +3012,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
                     tier: a.tier,
                     roll_class: rc,
                     provenance: a.provenance,
+                    is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
                 }
             })
             .collect();
@@ -2712,6 +3056,24 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         allow_whittling: req.allow_whittling,
         allow_fracturing: req.allow_fracturing,
         allow_desecration: req.allow_desecration,
+        rule_profile: req.rule_profile,
+        allow_hinekora_lock: req.allow_hinekora_lock,
+        has_rerollable_implicit,
+        allow_catalysing: req.allow_catalysing && matches!(class_spec.id, "Ring" | "Amulet"),
+        catalyst_weight_mult: 5.0,
+        allow_legacy_omens: req.allow_legacy_omens,
+        allow_lich_omens: matches!(
+            class_spec.id,
+            "Wand"
+                | "Staff"
+                | "Sceptre"
+                | "Bow"
+                | "Crossbow"
+                | "Warstaff"
+                | "Ring"
+                | "Amulet"
+                | "Belt"
+        ),
     };
 
     let budget_ex = if req.budget_unit.eq_ignore_ascii_case("ex") {
@@ -3566,6 +3928,7 @@ fn build_default_entry_offers(
                 tier: tier_num,
                 roll_class: offer_rc,
                 provenance: Provenance::Fractured,
+                is_crafted: false,
             }],
             price: 0.0,
             repeatable: true,
@@ -3635,11 +3998,12 @@ fn compute_ilvl_pool_signature(
         .unwrap_or_else(|| default_white_base_price_ex(ilvl));
     h = fnv1a_step(h, &wbp.to_bits().to_le_bytes());
 
-    // Include tiered-orb item_ilvl eligibility flags (35/44/50/70) and custom entry offer lot_ilvl.
+    // Include tiered-orb item_ilvl eligibility flags (35/44/50/70) + Gnawed Bone (<=64) and custom entry offer lot_ilvl.
     let orb_flags = u8::from(ilvl >= 35)
         | (u8::from(ilvl >= 44) << 1)
         | (u8::from(ilvl >= 50) << 2)
-        | (u8::from(ilvl >= 70) << 3);
+        | (u8::from(ilvl >= 70) << 3)
+        | (u8::from(ilvl <= 64) << 4);
     h = fnv1a_step(h, &[orb_flags]);
 
     for offer in &req.entry_offers {
@@ -4563,6 +4927,9 @@ pub fn parse_trade_listing_to_offer(
                             roll_class: 0,
                             provenance: prov,
                             rolled_value: nums.first().copied(),
+                            is_crafted: prov == Provenance::Essence || tier.is_essence_only,
+                            special: AffixSpecial::None,
+                            slot: None,
                         });
                     }
                     LineMatch::Unmatched | LineMatch::Ambiguous(_) => return false,
@@ -4847,12 +5214,30 @@ pub fn evaluate_copilot_step(
                     affixes: o
                         .next_affixes
                         .into_iter()
-                        .map(|a| CurrentAffixInput {
-                            mod_group: a.mod_group,
-                            tier: resolve_real_tier(a.mod_group, a.tier, a.ilvl),
-                            roll_class: a.roll_class,
-                            provenance: a.provenance,
-                            rolled_value: None,
+                        .map(|a| {
+                            if a.special == AffixSpecial::None {
+                                CurrentAffixInput {
+                                    mod_group: a.mod_group,
+                                    tier: resolve_real_tier(a.mod_group, a.tier, a.ilvl),
+                                    roll_class: a.roll_class,
+                                    provenance: a.provenance,
+                                    rolled_value: None,
+                                    is_crafted: a.is_crafted,
+                                    special: AffixSpecial::None,
+                                    slot: None,
+                                }
+                            } else {
+                                CurrentAffixInput {
+                                    mod_group: a.mod_group,
+                                    tier: 1,
+                                    roll_class: 0,
+                                    provenance: a.provenance,
+                                    rolled_value: None,
+                                    is_crafted: a.is_crafted,
+                                    special: a.special,
+                                    slot: a.slot,
+                                }
+                            }
                         })
                         .collect(),
                     corrupted: o.next_corrupted,
@@ -4892,6 +5277,13 @@ pub fn evaluate_copilot_step(
                 let mut item = copilot_req.live_item.clone();
                 item.base_id = Some(selected_base_id);
                 item.ilvl = Some(effective_ilvl);
+                if let Some(pos) = item
+                    .affixes
+                    .iter()
+                    .position(|a| matches!(a.special, AffixSpecial::PendingDesecrate { .. }))
+                {
+                    item.affixes.remove(pos);
+                }
                 item.affixes.push(CurrentAffixInput {
                     mod_group: d.mod_group,
                     tier: d.tier,
@@ -4901,6 +5293,9 @@ pub fn evaluate_copilot_step(
                         .unwrap_or(0),
                     provenance: Provenance::Desecrated,
                     rolled_value: src.rolled_value,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: None,
                 });
                 Some(item)
             };
@@ -5031,6 +5426,8 @@ fn verify_finished_offer_against_goal(
             tag_mask: 0,
             provenance: a.provenance,
             locked: a.provenance == Provenance::Fractured,
+            is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
+            special: AffixSpecial::None,
         });
     }
 
@@ -5038,6 +5435,7 @@ fn verify_finished_offer_against_goal(
     goal.is_satisfied(key, &defs)
 }
 
+#[allow(clippy::too_many_lines)]
 fn encode_current_item(
     cur: &CurrentItemInput,
     families: &[ModFamilySpec],
@@ -5049,9 +5447,59 @@ fn encode_current_item(
     let mut p_cnt = 0usize;
     let mut s_cnt = 0usize;
     let mut has_fractured = false;
+    let mut has_unrevealed_desecrated = false;
     let mut seen_excl: HashSet<u16> = HashSet::new();
 
     for a in &cur.affixes {
+        if a.special != AffixSpecial::None {
+            let slot = a.slot.unwrap_or(AffixSlot::Prefix);
+            let raw_id = u32::try_from(defs.len())
+                .ok()
+                .and_then(AffixId::new)
+                .ok_or_else(|| AppError::Internal("affix id overflow".to_owned()))?;
+            let (mod_group, provenance) = match a.special {
+                AffixSpecial::PendingDesecrate { .. } => {
+                    has_unrevealed_desecrated = true;
+                    (u16::MAX, Provenance::Desecrated)
+                }
+                AffixSpecial::MarkOfAbyssalLord => (u16::MAX - 1, Provenance::Essence),
+                AffixSpecial::None => unreachable!(),
+            };
+            defs.push(AffixDef {
+                id: raw_id,
+                slot,
+                mod_group,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance,
+                locked: false,
+                is_crafted: false,
+                special: a.special,
+            });
+            match slot {
+                AffixSlot::Prefix => {
+                    if p_cnt >= 3 {
+                        return Err(AppError::BadRequest(
+                            "current_item has more than 3 prefix affixes".to_owned(),
+                        ));
+                    }
+                    prefixes[p_cnt] = raw_id;
+                    p_cnt += 1;
+                }
+                AffixSlot::Suffix => {
+                    if s_cnt >= 3 {
+                        return Err(AppError::BadRequest(
+                            "current_item has more than 3 suffix affixes".to_owned(),
+                        ));
+                    }
+                    suffixes[s_cnt] = raw_id;
+                    s_cnt += 1;
+                }
+            }
+            continue;
+        }
         let Some(fam) = families.iter().find(|f| f.mod_group == a.mod_group) else {
             return Err(AppError::BadRequest(format!(
                 "unknown current_item affix mod_group {}",
@@ -5104,6 +5552,8 @@ fn encode_current_item(
             tag_mask: fam.tag_mask,
             provenance: a.provenance,
             locked: a.provenance == Provenance::Fractured,
+            is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
+            special: AffixSpecial::None,
         });
         match fam.slot {
             AffixSlot::Prefix => {
@@ -5136,6 +5586,9 @@ fn encode_current_item(
     }
     if has_fractured {
         raw_flags |= ItemFlags::HAS_FRACTURED;
+    }
+    if has_unrevealed_desecrated {
+        raw_flags |= ItemFlags::HAS_UNREVEALED_DESECRATED;
     }
     let key = ItemKey::new(prefixes, suffixes, ItemFlags::from_raw(raw_flags));
     Ok((Some(key), defs))
@@ -5246,6 +5699,7 @@ pub fn parse_and_match_clipboard(
                 tier: tier.tier,
                 provenance,
                 rolled_values: nums,
+                is_crafted: provenance == Provenance::Essence || tier.is_essence_only,
             }),
             LineMatch::Ambiguous(candidate_labels) => {
                 ambiguous_mods.push(AmbiguousClipboardMod {
@@ -5302,6 +5756,9 @@ pub fn parse_and_match_clipboard(
                     roll_class: 0,
                     provenance: m.provenance,
                     rolled_value: m.rolled_values.first().copied(),
+                    is_crafted: m.is_crafted || m.provenance == Provenance::Essence,
+                    special: AffixSpecial::None,
+                    slot: None,
                 })
                 .collect(),
             corrupted: parsed.corrupted,
@@ -5739,6 +6196,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -5923,6 +6384,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -6085,6 +6550,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: true,
             auto_base: false,
             check_trade_bases: false,
@@ -6206,6 +6675,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
@@ -6383,6 +6856,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -6583,6 +7060,9 @@ mod tests {
                 roll_class: 0,
                 provenance: Provenance::Desecrated,
                 rolled_value: Some(desec_tier.primary_roll_max),
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: None,
             }];
             desec_req.entry_offers = vec![fin_offer];
             let (pool_fin, cfg_fin) = build_solve_inputs_for_base_at_ilvl(
@@ -6919,6 +7399,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -7058,6 +7542,10 @@ mod tests {
                     allow_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    rule_profile: RuleProfile::Patch05,
+                    allow_hinekora_lock: true,
+                    allow_catalysing: true,
+                    allow_legacy_omens: false,
                     auto_ilvl: false,
                     auto_base: false,
                     check_trade_bases: false,
@@ -7308,6 +7796,10 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -7319,8 +7811,44 @@ mod tests {
             },
         };
 
-        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+        let Some(crit_chance) = live_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_critical_strike_chance_+%")
+        else {
+            panic!("Spell Critical Hit Chance Suffix missing in live Steam DB");
+        };
+
+        // 1. Verify Patch 0.5's Single Crafted Modifier Cap REJECTS illegal 2-crafted-mod stacking
+        //    (`AlloySpellLevelManaHybrid1` Celestial Alloy + `EssenceManaCostReduction` Essence)!
+        let (illegal_pool, illegal_cfg) = build_solve_inputs_for_base_at_ilvl(
             &req,
+            ww.base_id,
+            Some(81),
+            &live_catalog,
+            &live_weights,
+            &live_prices,
+            &live_dto,
+        )
+        .unwrap();
+        assert_eq!(
+            poe2_solver::solve_wand_craft(&illegal_pool, &illegal_cfg).unwrap_err(),
+            poe2_solver::SolverError::GoalUnreachable,
+            "Patch 0.5 must reject stacking 2 crafted-only mods (Celestial Alloy + Essence Mana Efficiency)"
+        );
+
+        // 2. Replace the 2nd crafted-only Suffix with a legal 6th T1 Suffix (Spell Crit Chance)
+        //    and verify the legal 6xT1 Mirror Chaos Wand solves cleanly with finite cost!
+        let mut req_legal = req;
+        req_legal.required[5] = SolveModReqInput {
+            mod_group: crit_chance.mod_group,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: None,
+        };
+
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req_legal,
             ww.base_id,
             Some(81),
             &live_catalog,
@@ -7382,5 +7910,425 @@ mod tests {
                 .any(|s| s.branches.iter().any(|b| b.is_goal)),
             "6xT1 Golden Path must reach GOAL!"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mr1_classifies_alloys_corrupted_essences_abyss_lich_and_resolves_icons() {
+        use poe2_data::{
+            BaseItemRecord, EssenceModRecord, EssenceRecord, ModRecord, ModStatBound,
+            SpawnWeightRule,
+        };
+
+        let mut catalog = CatalogData::default();
+        catalog.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Weapons/OneHandWeapons/Wands/FourWand1".to_owned(),
+            name_en: "Withered Wand".to_owned(),
+            name_ru: Some("Иссохший жезл".to_owned()),
+            item_class_id: "Wand".to_owned(),
+            inherits_from: String::new(),
+            drop_level: 1,
+            mod_domain: DOMAIN_ITEM,
+            tags: vec!["wand".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: vec![],
+            implicit_mods_ru: vec![],
+        });
+        catalog.mods.extend([
+            ModRecord {
+                id: "ModAlloySpell".to_owned(),
+                name_en: "Celestial Spell".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 75,
+                families: vec!["SpellDamage".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 80,
+                    max: 100,
+                }],
+                spawn_weights: vec![SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 500,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "ModCorruptedHorror".to_owned(),
+                name_en: "Horror Mod".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 75,
+                families: vec!["CastSpeed".to_owned()],
+                tags: vec!["caster".to_owned(), "speed".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%".to_owned(),
+                    min: 20,
+                    max: 25,
+                }],
+                spawn_weights: vec![SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 500,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "ModUlamanDesec".to_owned(),
+                name_en: "Ulaman's Desecrated".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_UNVEILED,
+                generation_type: GEN_SUFFIX,
+                level: 70,
+                families: vec!["UlamanCrit".to_owned()],
+                tags: vec!["critical".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "spell_critical_strike_chance_+%".to_owned(),
+                    min: 50,
+                    max: 70,
+                }],
+                spawn_weights: vec![
+                    SpawnWeightRule {
+                        tag_id: "ulaman_mod".to_owned(),
+                        weight: 1000,
+                    },
+                    SpawnWeightRule {
+                        tag_id: "wand".to_owned(),
+                        weight: 500,
+                    },
+                ],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+        ]);
+        catalog.essences.extend([
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyEssenceSorcery3".to_owned(),
+                name_en: "Greater Essence of Sorcery".to_owned(),
+                name_ru: None,
+                tier: 0,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                name_en: "Celestial Alloy".to_owned(),
+                name_ru: None,
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceHorror".to_owned(),
+                name_en: "Essence of Horror".to_owned(),
+                name_ru: None,
+                tier: 2,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss".to_owned(),
+                name_en: "Essence of the Abyss".to_owned(),
+                name_ru: None,
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+        ]);
+        catalog.essence_mods.extend([
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyEssenceSorcery3".to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: Some("ModAlloySpell".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: Some("ModAlloySpell".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceHorror"
+                    .to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: Some("ModCorruptedHorror".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss"
+                    .to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: None,
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![
+                    "EssenceAbyssPrefix".to_owned(),
+                    "EssenceAbyssSuffix".to_owned(),
+                ],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+        ]);
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, Path::new("."));
+        let req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: vec![],
+            allowed_base_ids: vec![1],
+            ilvl: 82,
+            required: vec![SolveModReqInput {
+                mod_group: dto.families[0].mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            }],
+            groups: vec![],
+            current_item: None,
+            entry_offers: vec![],
+            budget: 50.0,
+            budget_unit: "div".to_owned(),
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            allow_legacy_omens: false,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: 500,
+            max_states: 512,
+        };
+        let (pool, _) = build_solve_inputs_for_base(&req, 1, &catalog, &[], &prices, &dto).unwrap();
+
+        let find_ess = |id: &str| pool.essences.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            find_ess("greater-essence-of-sorcery").mode,
+            EssenceMode::UpgradeMagicToRare
+        );
+        assert_eq!(
+            find_ess("celestial-alloy").mode,
+            EssenceMode::ReplaceOnRare,
+            "Celestial Alloy (tier=1, is_perfect=false) MUST be ReplaceOnRare!"
+        );
+        assert_eq!(
+            find_ess("essence-of-horror").mode,
+            EssenceMode::ReplaceOnRare,
+            "Corrupted Essence of Horror (tier=2, is_perfect=false) MUST be ReplaceOnRare!"
+        );
+        let abyss = find_ess("essence-of-the-abyss");
+        assert_eq!(abyss.mode, EssenceMode::ReplaceOnRare);
+        assert!(abyss.is_abyss_mark);
+
+        assert!(
+            pool.families
+                .iter()
+                .flat_map(|f| f.tiers.iter())
+                .any(|t| t.lich_target == LichTarget::Ulaman),
+            "ulaman_mod spawn weight must populate LichTarget::Ulaman"
+        );
+        assert!(pool.allow_lich_omens);
+        assert!(
+            !pool.allow_catalysing,
+            "Wand must NOT enable Ring/Amulet Catalysing"
+        );
+
+        assert!(is_relevant_crafting_currency(
+            "Hinekora's Lock",
+            "Metadata/Items/Currency/CurrencyHinekorasLock"
+        ));
+        assert!(is_relevant_crafting_currency(
+            "Blessed Orb",
+            "Metadata/Items/Currency/CurrencyRerollImplicit"
+        ));
+        assert!(is_relevant_crafting_currency(
+            "Flesh Catalyst",
+            "Metadata/Items/Currency/CurrencyJewelleryQualityLife"
+        ));
+
+        let mut icons = HashMap::new();
+        for slug in [
+            "hinekoras-lock",
+            "blessed-orb",
+            "exalted-orb",
+            "omen-of-the-sovereign",
+            "omen-of-the-liege",
+            "omen-of-the-blackblooded",
+            "omen-of-catalysing-exaltation",
+            "omen-of-greater-annulment",
+            "omen-of-sinistral-alchemy",
+            "omen-of-dextral-alchemy",
+            "omen-of-abyssal-echoes",
+            "ancient-jawbone",
+            "gnawed-jawbone",
+            "preserved-jawbone",
+            "ancient-collarbone",
+            "essence-of-the-abyss",
+        ] {
+            icons.insert(slug.to_owned(), format!("{slug}.png"));
+        }
+        assert_eq!(
+            resolve_action_icon_for_class("hinekora_lock_exalt", "Wand", &icons, None).as_deref(),
+            Some("hinekoras-lock.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("lock_accept_exalt", "Wand", &icons, None).as_deref(),
+            Some("exalted-orb.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("lock_reject_reset", "Wand", &icons, None).as_deref(),
+            Some("blessed-orb.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("ancient_bone", "Ring", &icons, None).as_deref(),
+            Some("ancient-collarbone.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("sovereign_preserved_bone", "Wand", &icons, None)
+                .as_deref(),
+            Some("omen-of-the-sovereign.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("catalysing_flesh_catalyst_exalt", "Ring", &icons, None)
+                .as_deref(),
+            Some("omen-of-catalysing-exaltation.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("greater_sinistral_annul", "Wand", &icons, None)
+                .as_deref(),
+            Some("omen-of-greater-annulment.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("sinistral_alchemy", "Wand", &icons, None).as_deref(),
+            Some("omen-of-sinistral-alchemy.png")
+        );
+        assert_eq!(
+            resolve_action_icon_for_class("essence_essence-of-the-abyss", "Wand", &icons, None)
+                .as_deref(),
+            Some("essence-of-the-abyss.png")
+        );
+
+        // Codex P1 #4, #5, #6, #8 & apostrophe slug regressions:
+        assert_eq!(normalize_currency_key("Hinekora's Lock"), "hinekoras-lock");
+        assert_eq!(
+            normalize_currency_key("Chayula's Catalyst"),
+            "chayulas-catalyst"
+        );
+        assert!(
+            !is_essence_replace_on_rare(&EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyEssenceSorcery3".to_owned(),
+                name_en: "Greater Essence of Sorcery".to_owned(),
+                name_ru: None,
+                tier: 3,
+                is_perfect: false,
+                dds_icon: None,
+            }),
+            "Fallback Greater Essence with tier=3 must remain UpgradeMagicToRare"
+        );
+        assert!(!base_has_rerollable_implicit(&[
+            "Grants Skill: Level 18 Chaos Bolt".to_owned()
+        ]));
+        assert!(base_has_rerollable_implicit(&[
+            "+(20-30)% to Fire Resistance".to_owned()
+        ]));
+        // Empty `tags` with real stat ID must still produce Life catalyst bit (1 << 14)!
+        let ring_life_fam = WandModFamilyDto {
+            mod_group: 99,
+            exclusion_groups: vec![99],
+            family_key: "IncreasedLife:base_maximum_life".to_owned(),
+            label_en: "+ to Maximum Life".to_owned(),
+            label_ru: "+ к максимуму здоровья".to_owned(),
+            slot: AffixSlot::Prefix,
+            tags: vec![],
+            is_desecrated: false,
+            primary_stat_id: "base_maximum_life".to_owned(),
+            compatible_base_ids: vec![1],
+            tiers: vec![],
+        };
+        assert_ne!(
+            infer_stat_tag_mask(&ring_life_fam) & CatalystKind::Life.tag_bit(),
+            0,
+            "infer_stat_tag_mask must recover Life tag bit when tags_json is empty"
+        );
+        // `spawn_level_override = 1` on `level = 65` mod must yield `ilvl_req = 1`!
+        let mut cat_ov = catalog.clone();
+        cat_ov.mods[2].spawn_level_override = 1;
+        let dto_ov = build_item_catalog_dto("Wand", &cat_ov, &[], &prices, Path::new("."));
+        let ulaman_tier = dto_ov
+            .families
+            .iter()
+            .flat_map(|f| f.tiers.iter())
+            .find(|t| t.mod_id == "ModUlamanDesec")
+            .unwrap();
+        assert_eq!(ulaman_tier.ilvl_req, 1);
+
+        // Copilot round-trip with PendingDesecrate & MarkOfAbyssalLord must succeed without HTTP 400!
+        let cur_special = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: u16::MAX,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: poe2_core::BoneTier::Preserved,
+                        lich: LichTarget::Ulaman,
+                    },
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: u16::MAX - 1,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Essence,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::MarkOfAbyssalLord,
+                    slot: Some(AffixSlot::Prefix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+        };
+        let (enc_key, enc_defs) =
+            encode_current_item(&cur_special, &pool.families, &HashMap::new()).unwrap();
+        let enc_key = enc_key.unwrap();
+        assert_eq!((enc_key.prefix_count(), enc_key.suffix_count()), (1, 1));
+        assert!(enc_key.flags().has_unrevealed_desecrated());
+        assert!(enc_defs.iter().any(AffixDef::is_pending_desecrate));
+        assert!(enc_defs.iter().any(AffixDef::is_mark_of_abyssal_lord));
     }
 }

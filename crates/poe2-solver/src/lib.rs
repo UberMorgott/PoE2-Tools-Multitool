@@ -17,9 +17,10 @@ pub use breakdown::{
 };
 pub use budget::{BudgetRiskResult, solve_budget_risk};
 pub use desecration::{
-    DesecrationScratch, desecration_action_expected_max, desecration_action_probs_ranked,
-    desecration_echo_entropic_probs_ranked, desecration_echo_winner_probs_ranked,
-    desecration_expected_max, desecration_expected_min, desecration_winner_probs,
+    DesecrationScratch, desecration_action_entropic_probs_ranked, desecration_action_expected_max,
+    desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
+    desecration_echo_winner_probs_ranked, desecration_expected_max, desecration_expected_min,
+    desecration_lich_winner_probs_ranked, desecration_winner_probs,
     desecration_winner_probs_ranked, is_better_max, is_better_min, is_better_min_ranked,
 };
 pub use graph::{
@@ -33,7 +34,7 @@ pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
 pub use ssp::{SspConfig, SspSolution, solve_ssp};
 pub use wand_craft::{
-    BranchSummary, BuiltWandGraph, CopilotAffixRaw, CopilotDesecrationChoice,
+    BranchSummary, BuiltWandGraph, CatalystKind, CopilotAffixRaw, CopilotDesecrationChoice,
     CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation, CraftCurrency, CraftPool,
     CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, EntryBaseKind,
     EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
@@ -3003,7 +3004,10 @@ mod tests {
                             }
                             c + m + s_exp.ln() / theta
                         }
-                        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                        ActionKind::DesecrationChoose3
+                        | ActionKind::DesecrationChoose3Echo
+                        | ActionKind::DesecrationChoose3Lich { .. }
+                        | ActionKind::DesecrationChoose3LichEcho { .. } => {
                             let _ = desecration_echo_entropic_probs_ranked(
                                 outs, &j, None, theta, &mut dsc,
                             );

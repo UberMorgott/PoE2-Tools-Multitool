@@ -2,13 +2,14 @@ use std::cmp::Ordering;
 
 use crate::graph::{ActionKind, Outcome};
 
-/// Pre-allocated zero-allocation workspace for exact `O(M^2)` Plackett-Luce Desecration evaluation.
+/// Pre-allocated zero-allocation workspace for exact `O(M^2)` Plackett-Luce & Lich Desecration evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct DesecrationScratch {
     indices: Vec<usize>,
     weights: Vec<f64>,
     prefix_sum: Vec<f64>,
     suffix_sum: Vec<f64>,
+    tmp_suffix: Vec<f64>,
     probs: Vec<f64>,
 }
 
@@ -21,6 +22,7 @@ impl DesecrationScratch {
             weights: vec![0.0; max_outcomes],
             prefix_sum: vec![0.0; max_outcomes],
             suffix_sum: vec![0.0; max_outcomes],
+            tmp_suffix: vec![0.0; max_outcomes],
             probs: vec![0.0; max_outcomes],
         }
     }
@@ -270,6 +272,241 @@ fn plackett_luce_sweep(
     }
 }
 
+/// Computes exact Lich-guaranteed winner probabilities (`X_1 ~ L`, `(X_2, X_3)` drawn without
+/// replacement from `Pool \ {X_1}`) in `O(M log M + |L| * M)` time and **0 heap allocations**.
+///
+/// Outcomes `0..lich_count` form the guaranteed Lich sub-pool `L`; outcomes `lich_count..m` are
+/// the rest of the Desecration pool. Uses strictly disjoint positive prefix/suffix sums and
+/// bounded `B in [0, 1]` so extreme weight ratios (`1e-310..1e16`) never cancel or overflow.
+#[allow(clippy::too_many_lines)]
+pub fn desecration_lich_winner_probs_ranked(
+    outcomes: &[Outcome],
+    lich_count: usize,
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    maximize: bool,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    let m = outcomes.len();
+    debug_assert!(
+        m <= scratch.capacity(),
+        "DesecrationScratch capacity exceeded"
+    );
+
+    if m == 0 || m > scratch.capacity() || lich_count == 0 || lich_count > m {
+        return (if maximize { 0.0 } else { f64::INFINITY }, 0);
+    }
+
+    scratch.probs[..m].fill(0.0);
+
+    let mut k = 0usize;
+    let mut max_w = 0.0f64;
+    let mut max_w_idx = usize::MAX;
+    let mut max_w_count = 0usize;
+    let mut second_max_w = 0.0f64;
+    let mut max_lich_w = 0.0f64;
+    for (idx, o) in outcomes.iter().enumerate() {
+        if o.weight > 0.0 && o.weight.is_finite() {
+            scratch.indices[k] = idx;
+            k += 1;
+            if o.weight > max_w {
+                second_max_w = max_w;
+                max_w = o.weight;
+                max_w_idx = idx;
+                max_w_count = 1;
+            } else if o.weight.to_bits() == max_w.to_bits() {
+                max_w_count += 1;
+            } else if o.weight > second_max_w {
+                second_max_w = o.weight;
+            }
+            if idx < lich_count && o.weight > max_lich_w {
+                max_lich_w = o.weight;
+            }
+        }
+    }
+
+    // Must verify positive-weight Lich membership BEFORE the `k <= 3` shortcut.
+    if k == 0 || max_w <= 0.0 || max_lich_w <= 0.0 {
+        return (if maximize { 0.0 } else { f64::INFINITY }, 0);
+    }
+
+    let indices = &mut scratch.indices[..k];
+    indices.sort_unstable_by(|&a, &b| {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let sa = outcomes[a].next_state as usize;
+        let sb = outcomes[b].next_state as usize;
+        let va = values[sa];
+        let vb = values[sb];
+        let b_beats_a = if maximize {
+            is_better_max(vb, b, va, a)
+        } else {
+            let ra = tie_ranks.map_or(0, |r| r[sa]);
+            let rb = tie_ranks.map_or(0, |r| r[sb]);
+            is_better_min_ranked(vb, rb, b, va, ra, a)
+        };
+        if b_beats_a {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    });
+
+    if k <= 3 {
+        let best_orig = scratch.indices[k - 1];
+        scratch.probs[best_orig] = 1.0;
+        return (values[outcomes[best_orig].next_state as usize], k);
+    }
+
+    let mut running = 0.0f64;
+    let mut total_lich_w = 0.0f64;
+    for pos in 0..k {
+        let orig = scratch.indices[pos];
+        let raw_w = outcomes[orig].weight;
+        let w = raw_w / max_w;
+        scratch.weights[pos] = w;
+        scratch.prefix_sum[pos] = running;
+        running += w;
+        if orig < lich_count {
+            total_lich_w += raw_w / max_lich_w;
+        }
+    }
+    if total_lich_w <= 0.0 {
+        return (if maximize { 0.0 } else { f64::INFINITY }, 0);
+    }
+
+    let mut suffix = 0.0f64;
+    for pos in (0..k).rev() {
+        scratch.suffix_sum[pos] = suffix;
+        suffix += scratch.weights[pos];
+    }
+
+    // For each Lich draw `l`, compute exact distribution of `max(X_2, X_3)` drawn without
+    // replacement from `Pool \ {l}` and accumulate into `winner = max(l, m)`.
+    for l in 0..k {
+        let orig_l = scratch.indices[l];
+        if orig_l >= lich_count {
+            continue;
+        }
+        let p_l = (outcomes[orig_l].weight / max_lich_w) / total_lich_w;
+        if p_l <= 0.0 {
+            continue;
+        }
+
+        // If `l` is the unique dominant weight (e.g. `1e16` vs `1e-310`), rescale `Pool \ {l}`
+        // by `second_max_w` so remaining weights never underflow to 0.
+        let need_rescale = orig_l == max_w_idx
+            && max_w_count == 1
+            && second_max_w > 0.0
+            && (scratch.prefix_sum[l] + scratch.suffix_sum[l]) <= 0.0;
+
+        let r_total = if need_rescale {
+            let mut run_after = 0.0f64;
+            for i in (0..k).rev() {
+                if i == l {
+                    scratch.tmp_suffix[i] = run_after;
+                } else {
+                    scratch.tmp_suffix[i] = run_after;
+                    run_after += outcomes[scratch.indices[i]].weight / second_max_w;
+                }
+            }
+            run_after
+        } else {
+            let rt = scratch.prefix_sum[l] + scratch.suffix_sum[l];
+            if rt <= 0.0 {
+                continue;
+            }
+            // Disjoint positive suffix sums excluding `l` for positions `0..l`.
+            let mut run_after = scratch.suffix_sum[l];
+            for i in (0..l).rev() {
+                scratch.tmp_suffix[i] = run_after;
+                run_after += scratch.weights[i];
+            }
+            rt
+        };
+        if r_total <= 0.0 {
+            continue;
+        }
+
+        let mut p_worse = 0.0f64;
+        let mut b_scaled = 0.0f64;
+        for pos in 0..k {
+            if pos == l {
+                continue;
+            }
+            let wm = if need_rescale {
+                outcomes[scratch.indices[pos]].weight / second_max_w
+            } else {
+                scratch.weights[pos]
+            };
+            let t_better = if need_rescale || pos < l {
+                scratch.tmp_suffix[pos]
+            } else {
+                scratch.suffix_sum[pos]
+            };
+            let s_from_m = wm + t_better;
+            let rem_no_m = p_worse + t_better;
+
+            let term1 = if rem_no_m > 0.0 {
+                (wm / r_total) * (p_worse / rem_no_m)
+            } else {
+                0.0
+            };
+            let term2 = if s_from_m > 0.0 {
+                (wm / s_from_m) * b_scaled
+            } else {
+                0.0
+            };
+            let p_m = term1 + term2;
+            let winner_pos = if pos > l { pos } else { l };
+            scratch.probs[scratch.indices[winner_pos]] += p_l * p_m;
+
+            let b_carry = if s_from_m > 0.0 {
+                b_scaled * (t_better / s_from_m)
+            } else {
+                0.0
+            };
+            let b_add = if rem_no_m > 0.0 {
+                (wm / r_total) * (t_better / rem_no_m)
+            } else {
+                0.0
+            };
+            b_scaled = b_carry + b_add;
+            p_worse += wm;
+        }
+    }
+
+    let mut expected = 0.0f64;
+    let mut saw_pos_inf = false;
+    let mut saw_neg_inf = false;
+    for pos in 0..k {
+        let orig_idx = scratch.indices[pos];
+        let prob_pos = scratch.probs[orig_idx];
+        if prob_pos > 0.0 {
+            let v = values[outcomes[orig_idx].next_state as usize];
+            if v.is_nan() {
+                return (f64::NAN, k);
+            }
+            if v == f64::INFINITY {
+                saw_pos_inf = true;
+            } else if v == f64::NEG_INFINITY {
+                saw_neg_inf = true;
+            } else {
+                expected += prob_pos * v;
+            }
+        }
+    }
+
+    let out_val = match (saw_pos_inf, saw_neg_inf) {
+        (true, true) => f64::NAN,
+        (true, false) => f64::INFINITY,
+        (false, true) => f64::NEG_INFINITY,
+        (false, false) => expected,
+    };
+    (out_val, k)
+}
+
 /// Exact `O(M^2)` expected minimum value over a sequential draw of 3 distinct outcomes
 /// without replacement (Plackett-Luce model). Performs **0 heap allocations**.
 #[must_use]
@@ -292,22 +529,14 @@ pub fn desecration_expected_max(
     desecration_winner_probs(outcomes, values, true, scratch).0
 }
 
-/// Computes exact `O(M^2)` optimal-stopping winner probabilities for `Omen of Abyssal Echoes`
-/// (`DesecrationChoose3Echo`) with **0 heap allocations**:
-///
-/// Reveal #1 yields best-of-3 `X` with distribution `p_i` and second-reveal expectation `mu2 = E[X]`.
-/// Keep reveal #1 iff it is at least as good as `mu2` (`v <= mu2` for minimize, `v >= mu2` for
-/// maximize); otherwise reroll once independently. The exact total transition probability is:
-/// `p_echo[i] = p_i * (1_keep(i) + q_reroll)`, satisfying `sum p_echo = 1` and
-/// `sum p_echo[i] * v_i = E[min(X, mu2)]` (or `E[max(X, mu2)]` when `maximize == true`).
-pub fn desecration_echo_winner_probs_ranked(
+fn apply_echo_linear(
     outcomes: &[Outcome],
     values: &[f64],
-    tie_ranks: Option<&[u32]>,
+    mu2: f64,
+    k: usize,
     maximize: bool,
     scratch: &mut DesecrationScratch,
 ) -> (f64, usize) {
-    let (mu2, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch);
     if k == 0 || !mu2.is_finite() {
         return (mu2, k);
     }
@@ -365,19 +594,14 @@ pub fn desecration_echo_winner_probs_ranked(
     (out_val, k)
 }
 
-/// Computes exact `O(M^2)` entropic optimal-stopping threshold `J_reroll` and effective transition
-/// probabilities `p_echo[i]` for `Omen of Abyssal Echoes` under risk-aversion `theta > 0`
-/// with **0 heap allocations**.
-///
-/// Keep reveal #1 iff `J[s_i] <= J_reroll` where `J_reroll = (1/theta) * ln(E[exp(theta * J(X))])`.
-pub fn desecration_echo_entropic_probs_ranked(
+fn apply_echo_entropic(
     outcomes: &[Outcome],
     values: &[f64],
-    tie_ranks: Option<&[u32]>,
+    mu2_lin: f64,
+    k: usize,
     theta: f64,
     scratch: &mut DesecrationScratch,
 ) -> (f64, usize) {
-    let (mu2_lin, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, scratch);
     if k == 0 || !mu2_lin.is_finite() {
         return (mu2_lin, k);
     }
@@ -451,8 +675,43 @@ pub fn desecration_echo_entropic_probs_ranked(
     (j_reroll, k)
 }
 
-/// Dispatches exact `O(M^2)` winner probabilities for either `DesecrationChoose3` or
-/// `DesecrationChoose3Echo` with **0 heap allocations**.
+/// Computes exact `O(M^2)` optimal-stopping winner probabilities for `Omen of Abyssal Echoes`
+/// (`DesecrationChoose3Echo`) with **0 heap allocations**:
+///
+/// Reveal #1 yields best-of-3 `X` with distribution `p_i` and second-reveal expectation `mu2 = E[X]`.
+/// Keep reveal #1 iff it is at least as good as `mu2` (`v <= mu2` for minimize, `v >= mu2` for
+/// maximize); otherwise reroll once independently. The exact total transition probability is:
+/// `p_echo[i] = p_i * (1_keep(i) + q_reroll)`, satisfying `sum p_echo = 1` and
+/// `sum p_echo[i] * v_i = E[min(X, mu2)]` (or `E[max(X, mu2)]` when `maximize == true`).
+pub fn desecration_echo_winner_probs_ranked(
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    maximize: bool,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    let (mu2, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch);
+    apply_echo_linear(outcomes, values, mu2, k, maximize, scratch)
+}
+
+/// Computes exact `O(M^2)` entropic optimal-stopping threshold `J_reroll` and effective transition
+/// probabilities `p_echo[i]` for `Omen of Abyssal Echoes` under risk-aversion `theta > 0`
+/// with **0 heap allocations**.
+///
+/// Keep reveal #1 iff `J[s_i] <= J_reroll` where `J_reroll = (1/theta) * ln(E[exp(theta * J(X))])`.
+pub fn desecration_echo_entropic_probs_ranked(
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    theta: f64,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    let (mu2_lin, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, scratch);
+    apply_echo_entropic(outcomes, values, mu2_lin, k, theta, scratch)
+}
+
+/// Dispatches exact winner probabilities for any Desecration `ActionKind` (`Choose3`, `Echo`,
+/// `Lich`, or `LichEcho`) with **0 heap allocations**.
 pub fn desecration_action_probs_ranked(
     kind: ActionKind,
     outcomes: &[Outcome],
@@ -465,8 +724,66 @@ pub fn desecration_action_probs_ranked(
         ActionKind::DesecrationChoose3Echo => {
             desecration_echo_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch)
         }
+        ActionKind::DesecrationChoose3Lich { lich_count } => desecration_lich_winner_probs_ranked(
+            outcomes,
+            usize::from(lich_count),
+            values,
+            tie_ranks,
+            maximize,
+            scratch,
+        ),
+        ActionKind::DesecrationChoose3LichEcho { lich_count } => {
+            let (mu2, k) = desecration_lich_winner_probs_ranked(
+                outcomes,
+                usize::from(lich_count),
+                values,
+                tie_ranks,
+                maximize,
+                scratch,
+            );
+            apply_echo_linear(outcomes, values, mu2, k, maximize, scratch)
+        }
         ActionKind::DesecrationChoose3 | ActionKind::Stochastic => {
             desecration_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch)
+        }
+    }
+}
+
+/// Dispatches exact entropic Echo stopping threshold `J_reroll` and effective probabilities for
+/// `DesecrationChoose3Echo` or `DesecrationChoose3LichEcho` with **0 heap allocations**.
+pub fn desecration_action_entropic_probs_ranked(
+    kind: ActionKind,
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    theta: f64,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    match kind {
+        ActionKind::DesecrationChoose3Echo => {
+            desecration_echo_entropic_probs_ranked(outcomes, values, tie_ranks, theta, scratch)
+        }
+        ActionKind::DesecrationChoose3LichEcho { lich_count } => {
+            let (mu2_lin, k) = desecration_lich_winner_probs_ranked(
+                outcomes,
+                usize::from(lich_count),
+                values,
+                tie_ranks,
+                false,
+                scratch,
+            );
+            apply_echo_entropic(outcomes, values, mu2_lin, k, theta, scratch)
+        }
+        ActionKind::DesecrationChoose3Lich { lich_count } => desecration_lich_winner_probs_ranked(
+            outcomes,
+            usize::from(lich_count),
+            values,
+            tie_ranks,
+            false,
+            scratch,
+        ),
+        ActionKind::DesecrationChoose3 | ActionKind::Stochastic => {
+            desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, scratch)
         }
     }
 }
@@ -828,6 +1145,223 @@ mod tests {
                 (j_echo - exact_j_echo).abs() < 1e-10,
                 "case {case}: j_echo={j_echo} exact={exact_j_echo}"
             );
+        }
+    }
+
+    fn brute_force_lich(
+        outcomes: &[Outcome],
+        lich_count: usize,
+        values: &[f64],
+        maximize: bool,
+    ) -> (f64, Vec<f64>) {
+        let m = outcomes.len();
+        let active: Vec<usize> = (0..m)
+            .filter(|&i| outcomes[i].weight > 0.0 && outcomes[i].weight.is_finite())
+            .collect();
+        let active_lich: Vec<usize> = active.iter().copied().filter(|&i| i < lich_count).collect();
+        let mut probs = vec![0.0f64; m];
+        if active.is_empty() || active_lich.is_empty() {
+            return (if maximize { 0.0 } else { f64::INFINITY }, probs);
+        }
+        if active.len() <= 3 {
+            let best = active
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    let va = values[outcomes[a].next_state as usize];
+                    let vb = values[outcomes[b].next_state as usize];
+                    let a_better = if maximize {
+                        is_better_max(va, a, vb, b)
+                    } else {
+                        is_better_min_ranked(va, 0, a, vb, 0, b)
+                    };
+                    if a_better {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                })
+                .unwrap_or(active[0]);
+            probs[best] = 1.0;
+            return (values[outcomes[best].next_state as usize], probs);
+        }
+
+        let total_l: f64 = active_lich.iter().map(|&i| outcomes[i].weight).sum();
+        let total_all: f64 = active.iter().map(|&i| outcomes[i].weight).sum();
+        let pick_best = |a: usize, b: usize| -> usize {
+            let va = values[outcomes[a].next_state as usize];
+            let vb = values[outcomes[b].next_state as usize];
+            let a_better = if maximize {
+                is_better_max(va, a, vb, b)
+            } else {
+                is_better_min_ranked(va, 0, a, vb, 0, b)
+            };
+            if a_better { a } else { b }
+        };
+
+        for &l in &active_lich {
+            let p_l = outcomes[l].weight / total_l;
+            let rem1 = total_all - outcomes[l].weight;
+            for &i in &active {
+                if i == l {
+                    continue;
+                }
+                let p_i = outcomes[i].weight / rem1;
+                let rem2 = rem1 - outcomes[i].weight;
+                for &j in &active {
+                    if j == l || j == i {
+                        continue;
+                    }
+                    let p_j = outcomes[j].weight / rem2;
+                    let w = pick_best(pick_best(l, i), j);
+                    probs[w] += p_l * p_i * p_j;
+                }
+            }
+        }
+        let exp: f64 = probs
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| p * values[outcomes[i].next_state as usize])
+            .sum();
+        (exp, probs)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lich_omen_matches_brute_force_across_150_cases_and_extreme_ratios() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut scratch = DesecrationScratch::with_capacity(16);
+        for case in 0..150usize {
+            let m = 1 + (next_u64() as usize % 8);
+            let lich_count = 1 + (next_u64() as usize % m);
+            let mut outcomes = Vec::with_capacity(m);
+            let mut values = Vec::with_capacity(m);
+            for i in 0..m {
+                let w = if next_u64() % 11 == 0 {
+                    0.0
+                } else {
+                    1.0 + (next_u64() % 500) as f64
+                };
+                outcomes.push(Outcome {
+                    next_state: i as u32,
+                    weight: w,
+                });
+                values.push((next_u64() % 60) as f64);
+            }
+            // Ensure at least 1 positive Lich weight on most cases, and test 0-Lich edge cases too!
+            if case % 15 != 0 && outcomes[..lich_count].iter().all(|o| o.weight == 0.0) {
+                outcomes[0].weight = 50.0;
+            }
+
+            for maximize in [false, true] {
+                let (bf_val, bf_probs) = brute_force_lich(&outcomes, lich_count, &values, maximize);
+                let (fast_val, _) = desecration_lich_winner_probs_ranked(
+                    &outcomes,
+                    lich_count,
+                    &values,
+                    None,
+                    maximize,
+                    &mut scratch,
+                );
+                if !bf_val.is_finite() {
+                    assert_eq!(fast_val, bf_val, "case {case} maximize={maximize}");
+                    continue;
+                }
+                assert!(
+                    (fast_val - bf_val).abs() < 1e-11,
+                    "case {case} m={m} lc={lich_count} max={maximize}: fast={fast_val} bf={bf_val}"
+                );
+                let fast_probs = scratch.probs(m);
+                for i in 0..m {
+                    assert!(
+                        (fast_probs[i] - bf_probs[i]).abs() < 1e-11,
+                        "case {case} idx={i}: fast={} bf={}",
+                        fast_probs[i],
+                        bf_probs[i]
+                    );
+                }
+            }
+
+            // Also test Lich + Echo (risk-neutral & entropic).
+            let (bf_min, bf_p) = brute_force_lich(&outcomes, lich_count, &values, false);
+            if bf_min.is_finite() {
+                let exact_echo: f64 = bf_p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| p * values[i].min(bf_min))
+                    .sum();
+                let (echo_val, _) = desecration_action_probs_ranked(
+                    ActionKind::DesecrationChoose3LichEcho {
+                        lich_count: lich_count as u16,
+                    },
+                    &outcomes,
+                    &values,
+                    None,
+                    false,
+                    &mut scratch,
+                );
+                assert!(
+                    (echo_val - exact_echo).abs() < 1e-11,
+                    "LichEcho case {case}: fast={echo_val} exact={exact_echo}"
+                );
+
+                let theta = 0.02;
+                let (j_reroll, _) = desecration_action_entropic_probs_ranked(
+                    ActionKind::DesecrationChoose3LichEcho {
+                        lich_count: lich_count as u16,
+                    },
+                    &outcomes,
+                    &values,
+                    None,
+                    theta,
+                    &mut scratch,
+                );
+                assert!(j_reroll.is_finite());
+                let p_sum: f64 = scratch.probs(m).iter().sum();
+                assert!((p_sum - 1.0).abs() < 1e-11);
+            }
+        }
+
+        // Extreme ratios: `1e16 : 1`, subnormal `1e-310`, AND mixed `[1e-310, 1e16, ...]` /
+        // `[1e16, 1e-310, ...]` must NEVER underflow, cancel, NaN, or overflow.
+        for (lc, extreme) in [
+            (2usize, vec![1e16, 1.0, 1.0, 1.0, 1e8]),
+            (2, vec![1.0, 1e16, 1.0, 1.0, 1e16]),
+            (2, vec![1e-310, 1e-310, 1e-310, 1e-310]),
+            (1, vec![1e-310, 1e16, 1e16, 1e16]),
+            (1, vec![1e16, 1e-310, 1e-310, 1e-310]),
+        ] {
+            let outcomes: Vec<Outcome> = extreme
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| Outcome {
+                    next_state: i as u32,
+                    weight: w,
+                })
+                .collect();
+            let values: Vec<f64> = (0..extreme.len())
+                .map(|i| (i as f64 + 1.0) * 10.0)
+                .collect();
+            let (val, _) = desecration_lich_winner_probs_ranked(
+                &outcomes,
+                lc,
+                &values,
+                None,
+                false,
+                &mut scratch,
+            );
+            assert!(val.is_finite(), "extreme Lich ratio produced {val}");
+            let probs = scratch.probs(outcomes.len());
+            let sum: f64 = probs.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-11, "sum={sum}");
+            assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
         }
     }
 }
