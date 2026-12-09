@@ -311,6 +311,13 @@ impl HotkeyBridge {
         }
         Ok(())
     }
+
+    /// Cancels any open modal Win32 tray popup menu on the attached tray window.
+    pub fn cancel_popup_menu(&self) {
+        if let Some(hwnd) = self.notify_hwnd {
+            crate::tray::notify_cancel_mode(hwnd);
+        }
+    }
 }
 
 /// Runtime attachment state of the OS hotkey thread.

@@ -425,9 +425,14 @@ impl AppState {
         }
     }
 
-    /// Triggers graceful server & SSE shutdown.
+    /// Triggers graceful server & SSE shutdown and dismisses any open tray popup menu.
     pub fn request_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        if let Ok(rt) = self.hotkey_runtime.read()
+            && let HotkeyRuntimeMode::TrayActive(ref bridge) = rt.mode
+        {
+            bridge.cancel_popup_menu();
+        }
     }
 
     /// Builds current `/api/status` snapshot summary.
