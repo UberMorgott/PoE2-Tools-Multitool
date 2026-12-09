@@ -292,6 +292,7 @@ export interface PlanStep {
   branches: BranchSummary[];
   entry_offer_id?: string | null;
   trade_browser_url?: string | null;
+  is_recovery?: boolean;
 }
 
 export interface StrategyReport {
@@ -343,6 +344,8 @@ export interface CraftReport {
   strategies: StrategyReport[];
   entry_break_evens: EntryBreakEven[];
   sensitivity: WeightSensitivityReport;
+  risk_averse_note_en?: string | null;
+  risk_averse_note_ru?: string | null;
 }
 
 export type TradeCandidateKind = 'FracturedBase' | 'FinishedItem';

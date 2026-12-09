@@ -1143,7 +1143,7 @@ function buildSolveRequest(): SolveRequest {
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
     mc_rollouts: 6000,
-    max_states: 6000,
+    max_states: 16000,
   };
 }
 
@@ -1225,6 +1225,14 @@ const concretePlanSteps = computed<PlanStep[]>(() => {
   const raw = activeStrategy.value?.plan_steps ?? [];
   return raw.filter((s) => s.action_id !== 'enter_market').slice(0, 12);
 });
+
+const goldenPlanSteps = computed<PlanStep[]>(() =>
+  concretePlanSteps.value.filter((s) => !s.is_recovery),
+);
+
+const recoveryPlanSteps = computed<PlanStep[]>(() =>
+  concretePlanSteps.value.filter((s) => Boolean(s.is_recovery)),
+);
 
 const tradeChecks = computed<TradeCandidateCheckDto[]>(
   () => solveResult.value?.trade_market_checks ?? [],
@@ -2276,6 +2284,20 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </button>
         </section>
 
+        <div
+          v-if="solveResult.report.risk_averse_note_ru || solveResult.report.risk_averse_note_en"
+          class="alert alert-warn"
+          style="margin-top: 8px; font-size: 0.82rem"
+        >
+          {{
+            formatLabel(
+              solveResult.report.risk_averse_note_en ?? '',
+              solveResult.report.risk_averse_note_ru ?? '',
+              modLang,
+            )
+          }}
+        </div>
+
         <!-- Concrete Step-by-Step Decision Tree -->
         <section class="panel">
           <div class="panel-header">
@@ -2286,7 +2308,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </div>
 
           <div class="plan-list">
-            <div v-for="(step, idx) in concretePlanSteps" :key="`${step.state_id}-${idx}`" class="plan-step">
+            <div v-for="(step, idx) in goldenPlanSteps" :key="`g-${step.state_id}-${idx}`" class="plan-step">
               <div class="row-between" style="flex-wrap: wrap; gap: 8px">
                 <div class="row-wrap" style="gap: 7px">
                   <span class="step-num">{{ idx + 1 }}</span>
@@ -2320,18 +2342,74 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </div>
               </div>
               <div v-if="step.branches.length" class="branch-list">
-                <div v-for="(br, bi) in step.branches.slice(0, 4)" :key="bi" class="branch-item">
+                <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
                   <span class="mono" style="color: var(--text-gold); min-width: 48px">
                     {{ (br.probability * 100).toFixed(1) }}%
                   </span>
                   <span>
                     <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                    <strong v-else-if="br.is_restart" style="color: #f39997">Рестарт базы: </strong>
-                    {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                    <span v-else-if="br.is_restart" style="color: #f39997">
+                      {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                    </span>
+                    <template v-else>
+                      {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                    </template>
                   </span>
                 </div>
               </div>
             </div>
+
+            <template v-if="recoveryPlanSteps.length">
+              <div class="muted" style="font-size: 0.8rem; margin-top: 6px; padding-left: 4px">
+                Ключевые ветки восстановления / альтернативы (при отклонении от основной линии):
+              </div>
+              <div
+                v-for="(step, ridx) in recoveryPlanSteps"
+                :key="`r-${step.state_id}-${ridx}`"
+                class="plan-step"
+                style="opacity: 0.94"
+              >
+                <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+                  <div class="row-wrap" style="gap: 7px">
+                    <span class="step-num" title="Ветка восстановления">↩</span>
+                    <GameIcon
+                      :icon-file="iconForAction(step.action_id)"
+                      :alt="step.action_name_en"
+                      :size="22"
+                      :kind="iconKindForAction(step.action_id)"
+                    />
+                    <strong class="step-action">
+                      {{ formatLabel(step.action_name_en, step.action_name_ru, modLang) }}
+                    </strong>
+                    <span class="muted" style="font-size: 0.8rem">
+                      Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
+                    </span>
+                  </div>
+                  <div class="row-wrap" style="gap: 8px">
+                    <span class="mono muted" style="font-size: 0.78rem">
+                      в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
+                      {{ formatDivShort(step.step_cost, divRate) }}
+                    </span>
+                  </div>
+                </div>
+                <div v-if="step.branches.length" class="branch-list">
+                  <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
+                    <span class="mono" style="color: var(--text-gold); min-width: 48px">
+                      {{ (br.probability * 100).toFixed(1) }}%
+                    </span>
+                    <span>
+                      <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
+                      <span v-else-if="br.is_restart" style="color: #f39997">
+                        {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                      </span>
+                      <template v-else>
+                        {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                      </template>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </template>
           </div>
         </section>
 

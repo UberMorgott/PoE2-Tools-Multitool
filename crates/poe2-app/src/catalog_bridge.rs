@@ -15,9 +15,10 @@ use poe2_market::{
 };
 use poe2_solver::{
     CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
-    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, ModFamilySpec, ModTierSpec,
-    StartingAffixSpec, solve_copilot_recommendation, solve_wand_craft_min_cost,
+    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
+    ModTierSpec, StartingAffixSpec, solve_copilot_recommendation, solve_wand_craft_min_cost_info,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -603,7 +604,7 @@ const fn default_mc_rollouts() -> usize {
     6_000
 }
 const fn default_max_states() -> usize {
-    6_000
+    16_000
 }
 
 /// Matched affix decoded from a `Ctrl+C` clipboard line.
@@ -2727,7 +2728,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         budget: budget_ex,
         budget_buckets: 80,
         trade_time_penalty: req.trade_time_penalty.max(0.0),
-        max_states: req.max_states.clamp(256, 20_000),
+        max_states: req.max_states.clamp(256, 24_000),
         mc_rollouts: req.mc_rollouts.clamp(500, 30_000),
         mc_seed: 0x5EED_CAFE_1234_5678,
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
@@ -3834,6 +3835,8 @@ struct BaseArchetype<'a> {
 /// and optimal `ilvl` breakpoints, returning the strictly cheapest `(base_id, ilvl)` and a
 /// quantitative RU/EN explanation of why it won.
 ///
+type CandidateEvalRow = (usize, u8, u16, bool, Result<MinCostSolveInfo, AppError>);
+
 /// # Errors
 /// Returns [`AppError`] if no candidate base/ilvl can jointly satisfy the requested goal.
 #[allow(clippy::too_many_lines)]
@@ -4027,14 +4030,11 @@ pub fn select_optimal_base_and_ilvl(
         });
     }
 
-    // Build `(archetype_idx, ilvl)` candidates and rank with fast single-SSP evaluation.
-    let mut best_winner: Option<(usize, u8, f64)> = None;
-    let mut best_generic_cost: Option<f64> = None;
-    let mut cost_by_arch_ilvl: HashMap<(usize, u8), f64> = HashMap::new();
+    // Collect `(archetype_idx, ilvl)` candidates deterministically, then evaluate in parallel
+    // with `rayon`, ranking strictly `!truncated` over `truncated` and then lowest `expected_cost`.
     let mut first_err: Option<AppError> = None;
-    let mut evaluated_ilvl_points = 0usize;
-
-    let rank_max_states = req.max_states.clamp(256, 20_000);
+    let mut eval_jobs: Vec<(usize, u8, u16, bool)> = Vec::new();
+    let rank_max_states = req.max_states.clamp(256, 24_000);
 
     for (a_idx, arch) in archetypes.iter().enumerate() {
         let ilvl_candidates: Vec<u8> = if effective_auto_ilvl {
@@ -4076,55 +4076,108 @@ pub fn select_optimal_base_and_ilvl(
         };
 
         for lv in ilvl_candidates {
-            evaluated_ilvl_points += 1;
-            let (pool, mut cfg) = match build_solve_inputs_for_base_at_ilvl(
-                req,
-                arch.rep.base_id,
-                Some(lv),
-                catalog,
-                weights,
-                prices,
-                dto,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                    continue;
-                }
-            };
-            cfg.max_states = rank_max_states;
-            match solve_wand_craft_min_cost(&pool, &cfg) {
-                Ok(cost) if cost.is_finite() => {
-                    cost_by_arch_ilvl.insert((a_idx, lv), cost);
-                    if arch.is_generic {
-                        best_generic_cost =
-                            Some(best_generic_cost.map_or(cost, |cur| cur.min(cost)));
-                    }
-                    let is_better = match best_winner {
+            eval_jobs.push((a_idx, lv, arch.rep.base_id, arch.is_generic));
+        }
+    }
+
+    let evaluated_ilvl_points = eval_jobs.len();
+    let rank_threads = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(1, 6);
+    let eval_results: Vec<CandidateEvalRow> = match rayon::ThreadPoolBuilder::new()
+        .num_threads(rank_threads)
+        .build()
+    {
+        Ok(pool) => pool.install(|| {
+            eval_jobs
+                .par_iter()
+                .map(|&(a_idx, lv, base_id, is_generic)| {
+                    let res = build_solve_inputs_for_base_at_ilvl(
+                        req,
+                        base_id,
+                        Some(lv),
+                        catalog,
+                        weights,
+                        prices,
+                        dto,
+                    )
+                    .and_then(|(p, mut cfg)| {
+                        cfg.max_states = rank_max_states;
+                        solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
+                    });
+                    (a_idx, lv, base_id, is_generic, res)
+                })
+                .collect()
+        }),
+        Err(_) => eval_jobs
+            .iter()
+            .map(|&(a_idx, lv, base_id, is_generic)| {
+                let res = build_solve_inputs_for_base_at_ilvl(
+                    req,
+                    base_id,
+                    Some(lv),
+                    catalog,
+                    weights,
+                    prices,
+                    dto,
+                )
+                .and_then(|(p, mut cfg)| {
+                    cfg.max_states = rank_max_states;
+                    solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
+                });
+                (a_idx, lv, base_id, is_generic, res)
+            })
+            .collect(),
+    };
+
+    let mut best_winner: Option<(usize, u8, f64, bool)> = None;
+    let mut best_generic_cost: Option<(f64, bool)> = None;
+    let mut cost_by_arch_ilvl: HashMap<(usize, u8), (f64, bool)> = HashMap::new();
+
+    for (a_idx, lv, base_id, is_generic, res) in eval_results {
+        match res {
+            Ok(info) if info.expected_cost.is_finite() => {
+                let cost = info.expected_cost;
+                let trunc = info.truncated;
+                cost_by_arch_ilvl.insert((a_idx, lv), (cost, trunc));
+                if is_generic {
+                    let better_gen = match best_generic_cost {
                         None => true,
-                        Some((wb, wlv, wcost)) => {
-                            cost + 1e-6 < wcost
-                                || ((cost - wcost).abs() <= 1e-6
-                                    && (lv, arch.rep.base_id) < (wlv, archetypes[wb].rep.base_id))
+                        Some((gc, gt)) => {
+                            cost + 1e-6 < gc || ((cost - gc).abs() <= 1e-6 && !trunc && gt)
                         }
                     };
-                    if is_better {
-                        best_winner = Some((a_idx, lv, cost));
+                    if better_gen {
+                        best_generic_cost = Some((cost, trunc));
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(AppError::Solver(e));
+                // Rank strictly by feasible policy cost ascending first (a truncated graph yields
+                // a valid conservative upper bound, so a cheaper feasible truncated plan must NEVER
+                // lose to a more expensive untruncated one!); break near-ties by preferring `!trunc`.
+                let is_better = match best_winner {
+                    None => true,
+                    Some((wb, wlv, wcost, wtrunc)) => {
+                        cost + 1e-6 < wcost
+                            || ((cost - wcost).abs() <= 1e-6
+                                && ((!trunc && wtrunc)
+                                    || (trunc == wtrunc
+                                        && (lv, base_id) < (wlv, archetypes[wb].rep.base_id))))
                     }
+                };
+                if is_better {
+                    best_winner = Some((a_idx, lv, cost, trunc));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
         }
     }
 
-    let Some((win_idx, win_ilvl, win_cost)) = best_winner else {
+    let Some((win_idx, win_ilvl, win_cost, win_truncated)) = best_winner else {
         return Err(first_err.unwrap_or_else(|| {
             AppError::Unreachable(format!(
                 "Ни одна из баз класса «{}» не допускает запрошенные моды.",
@@ -4138,8 +4191,8 @@ pub fn select_optimal_base_and_ilvl(
         count_junk_tiers_at_ilvl(req, &winner.solver_families, win_ilvl),
     );
 
-    // Also compute cost at ilvl 82 on the winning base (if we chose < 82) to report exact ilvl savings.
-    let cost_at_82 = if win_ilvl < 82 {
+    // Also compute cost at ilvl 82 on the winning base (if we chose < 82) to report ilvl savings.
+    let cost_at_82: Option<(f64, bool)> = if win_ilvl < 82 {
         cost_by_arch_ilvl.get(&(win_idx, 82)).copied().or_else(|| {
             build_solve_inputs_for_base_at_ilvl(
                 req,
@@ -4153,17 +4206,23 @@ pub fn select_optimal_base_and_ilvl(
             .ok()
             .and_then(|(pool, mut cfg)| {
                 cfg.max_states = rank_max_states;
-                solve_wand_craft_min_cost(&pool, &cfg).ok()
+                solve_wand_craft_min_cost_info(&pool, &cfg)
+                    .ok()
+                    .map(|info| (info.expected_cost, info.truncated))
             })
         })
     } else {
         None
     };
 
+    let generic_cmp_est = win_truncated || best_generic_cost.is_some_and(|(_, gt)| gt);
     let savings_vs_generic_pct = best_generic_cost
+        .map(|(gc, _)| gc)
         .filter(|&gc| !winner.is_generic && gc > win_cost + 1e-6 && gc > 0.0)
         .map(|gc| ((gc - win_cost) / gc * 100.0).round());
+    let ilvl82_cmp_est = win_truncated || cost_at_82.is_some_and(|(_, t82)| t82);
     let savings_vs_82_pct = cost_at_82
+        .map(|(c82, _)| c82)
         .filter(|&c82| c82 > win_cost + 1e-6 && c82 > 0.0)
         .map(|c82| ((c82 - win_cost) / c82 * 100.0).round());
 
@@ -4172,16 +4231,25 @@ pub fn select_optimal_base_and_ilvl(
     if let Some(pct) = savings_vs_generic_pct
         && pct >= 1.0
     {
+        let (est_prefix, est_ru, est_en) = if generic_cmp_est {
+            ("~", " (оценка)", " (est.)")
+        } else {
+            ("", "", "")
+        };
         if winner.rep.restrictions_ru.is_empty() {
-            reasons_ru.push(format!("на {pct:.0}% дешевле универсальных баз"));
-            reasons_en.push(format!("{pct:.0}% cheaper than generic bases"));
+            reasons_ru.push(format!(
+                "на {est_prefix}{pct:.0}% дешевле универсальных баз{est_ru}"
+            ));
+            reasons_en.push(format!(
+                "{est_prefix}{pct:.0}% cheaper than generic bases{est_en}"
+            ));
         } else {
             reasons_ru.push(format!(
-                "на {pct:.0}% дешевле универсальных баз ({})",
+                "на {est_prefix}{pct:.0}% дешевле универсальных баз{est_ru} ({})",
                 winner.rep.restrictions_ru.join(", ")
             ));
             reasons_en.push(format!(
-                "{pct:.0}% cheaper than generic bases ({})",
+                "{est_prefix}{pct:.0}% cheaper than generic bases{est_en} ({})",
                 winner.rep.restrictions_en.join(", ")
             ));
         }
@@ -4199,11 +4267,16 @@ pub fn select_optimal_base_and_ilvl(
         if let Some(pct82) = savings_vs_82_pct
             && pct82 >= 1.0
         {
+            let (est_prefix, est_ru, est_en) = if ilvl82_cmp_est {
+                ("~", " оценка", " est.")
+            } else {
+                ("", "", "")
+            };
             reasons_ru.push(format!(
-                "отсечено {junk_cut} лишних тиров относительно ilvl 82 (−{pct82:.0}% к цене)"
+                "отсечено {junk_cut} лишних тиров относительно ilvl 82 (−{est_prefix}{pct82:.0}% к цене{est_ru})"
             ));
             reasons_en.push(format!(
-                "cuts {junk_cut} junk tiers vs ilvl 82 (−{pct82:.0}% cost)"
+                "cuts {junk_cut} junk tiers vs ilvl 82 (−{est_prefix}{pct82:.0}% cost{est_en})"
             ));
         } else {
             reasons_ru.push(format!("отсечено {junk_cut} лишних тиров vs ilvl 82"));
@@ -4737,20 +4810,26 @@ pub fn evaluate_copilot_step(
     // Helper mapping solver `CopilotAffixRaw` (including `tier == 99` junk) back to a valid
     // real tier on `dto.families` so clicking an outcome round-trips cleanly into `/api/copilot/step`.
     let resolve_real_tier = |mod_group: u16, tier: u8, ilvl: u8| -> u8 {
-        if tier != 99 && tier >= 1 {
+        let Some(fam) = dto.families.iter().find(|f| f.mod_group == mod_group) else {
+            return if tier != 99 && tier >= 1 { tier } else { 1 };
+        };
+        if tier != 99 && tier >= 1 && fam.tiers.iter().any(|t| t.tier == tier) {
             return tier;
         }
-        dto.families
+        fam.tiers
             .iter()
-            .find(|f| f.mod_group == mod_group)
-            .and_then(|fam| {
-                fam.tiers
-                    .iter()
-                    .find(|t| t.ilvl_req == ilvl)
-                    .or_else(|| fam.tiers.last())
-                    .map(|t| t.tier)
+            .find(|t| ilvl > 0 && t.ilvl_req == ilvl)
+            .or_else(|| {
+                if tier == 99 {
+                    fam.tiers.iter().rev().find(|t| t.tier > 2)
+                } else {
+                    fam.tiers
+                        .iter()
+                        .min_by_key(|t| t.tier.abs_diff(tier.max(1)))
+                }
             })
-            .unwrap_or(1)
+            .or_else(|| fam.tiers.last())
+            .map_or(1, |t| t.tier)
     };
 
     let clickable_outcomes: Vec<CopilotOutcomeOption> = eval
@@ -4992,11 +5071,13 @@ fn encode_current_item(
                 )));
             }
         }
-        let ilvl = fam
-            .tiers
-            .iter()
-            .find(|t| t.tier == a.tier)
-            .map_or(80, |t| t.ilvl_req);
+        let Some(tier_spec) = fam.tiers.iter().find(|t| t.tier == a.tier) else {
+            return Err(AppError::BadRequest(format!(
+                "unknown tier T{} for current_item affix mod_group {}",
+                a.tier, a.mod_group
+            )));
+        };
+        let ilvl = tier_spec.ilvl_req;
         let roll_class = if let Some(ts) = roll_thresholds.get(&a.mod_group) {
             if let Some(rolled) = a.rolled_value {
                 roll_class_for_value(rolled, ts)
@@ -6032,7 +6113,7 @@ mod tests {
                 continue;
             };
             cfg.max_states = 2_000;
-            if let Ok(c) = solve_wand_craft_min_cost(&pool, &cfg)
+            if let Ok(c) = poe2_solver::solve_wand_craft_min_cost(&pool, &cfg)
                 && c + 1e-6 < exhaustive_best_cost
             {
                 exhaustive_best_cost = c;
@@ -6050,7 +6131,8 @@ mod tests {
         )
         .unwrap();
         chosen_cfg.max_states = 2_000;
-        let chosen_cost = solve_wand_craft_min_cost(&chosen_pool, &chosen_cfg).unwrap();
+        let chosen_cost =
+            poe2_solver::solve_wand_craft_min_cost(&chosen_pool, &chosen_cfg).unwrap();
 
         assert!(
             (chosen_cost - exhaustive_best_cost).abs() <= 1e-4,
@@ -6910,24 +6992,19 @@ mod tests {
 
         // 4. If the live Steam SQLite DB exists in `target/release/data/poe2-craft.db`, benchmark
         //    the exact user-reported Withered Wand ilvl 81 3-mod craft against REAL Steam data!
-        let live_db_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let live_data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("target")
             .join("release")
-            .join("data")
-            .join("poe2-craft.db");
-        if live_db_path.is_file()
-            && let Ok(mut store) = poe2_data::CatalogStore::open(&live_db_path)
+            .join("data");
+        if live_data_dir.join("poe2-craft.db").is_file()
+            && let Ok(mut store) = poe2_data::CatalogStore::open(&live_data_dir)
             && let Ok(Some((_meta, live_catalog))) = store.load_active_catalog()
             && let Ok(live_weights) = store.load_weights(None)
         {
-            let live_dto = build_wand_catalog_dto(
-                &live_catalog,
-                &live_weights,
-                &live_prices,
-                live_db_path.parent().unwrap_or_else(|| Path::new(".")),
-            );
+            let live_dto =
+                build_wand_catalog_dto(&live_catalog, &live_weights, &live_prices, &live_data_dir);
             if let (Some(ww), Some(sp), Some(ch), Some(asg)) = (
                 live_dto.bases.iter().find(|b| b.name_en == "Withered Wand"),
                 live_dto
@@ -6984,8 +7061,12 @@ mod tests {
                     auto_ilvl: false,
                     auto_base: false,
                     check_trade_bases: false,
-                    mc_rollouts: 1_500,
-                    max_states: 6_000,
+                    mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_500 },
+                    max_states: if cfg!(debug_assertions) {
+                        3_000
+                    } else {
+                        16_000
+                    },
                 };
                 let (lp, lcfg) = build_solve_inputs_for_base_at_ilvl(
                     &live_req,
@@ -6999,27 +7080,56 @@ mod tests {
                 .unwrap();
                 let lrep = poe2_solver::solve_wand_craft(&lp, &lcfg).unwrap();
                 let lc = &lrep.strategies[0];
+                let has_risk = lrep
+                    .strategies
+                    .iter()
+                    .any(|s| s.kind == poe2_solver::StrategyKind::RiskAverse);
                 eprintln!(
-                    "LIVE STEAM WITHERED_WAND_81: states={} truncated={} cost={:.2} Ex ({:.3} Div) mc_mean={:.2} Ex",
+                    "LIVE STEAM WITHERED_WAND_81 (3-mod): states={} actions={} outcomes={} truncated={} solve_ms={} cost={:.2} Ex ({:.3} Div) mc_mean={:.2} Ex risk_averse={}",
                     lrep.explored_states,
+                    lrep.evaluated_actions,
+                    lrep.evaluated_outcomes,
                     lrep.truncated,
+                    lrep.solve_ms,
                     lc.expected_cost,
                     lc.expected_cost / live_prices.divine_to_exalted,
-                    lc.monte_carlo.mean
+                    lc.monte_carlo.mean,
+                    has_risk
                 );
-                for (i, st) in lc.plan_steps.iter().take(5).enumerate() {
+                for (i, st) in lc.plan_steps.iter().enumerate() {
                     eprintln!(
-                        "  live step {}: {} | visits={:.2} | step_cost={:.2} Ex | state={}",
+                        "  live3 step {}: {} | visits={:.2} | cost={:.2} Ex | state={} | branches={}",
                         i + 1,
                         st.action_id,
                         st.expected_visits,
                         st.step_cost,
-                        st.state_summary_en
+                        st.state_summary_en,
+                        st.branches
+                            .iter()
+                            .map(|b| format!("{:.1}% {}", b.probability * 100.0, b.summary_en))
+                            .collect::<Vec<_>>()
+                            .join(" ; ")
                     );
                 }
                 assert!(
-                    lc.expected_cost < 15_000.0,
-                    "live Steam Withered Wand ilvl 81 cost must be realistic (NOT 38,392 Div!), got {:.2} Ex",
+                    has_risk,
+                    "live Steam Withered Wand ilvl 81 3-mod RiskAverse must converge cleanly"
+                );
+                assert!(
+                    lc.plan_steps
+                        .iter()
+                        .all(|s| s.action_id != "restart" && s.action_id != "sell_and_restart"),
+                    "live 3-mod Golden Path must have ZERO standalone restart step cards"
+                );
+                assert!(
+                    lc.plan_steps
+                        .iter()
+                        .any(|s| s.branches.iter().any(|b| b.is_goal)),
+                    "live 3-mod Golden Path must reach GOAL"
+                );
+                assert!(
+                    lc.expected_cost < 3_000.0,
+                    "live Steam Withered Wand ilvl 81 cost must be realistic (<3000 Ex), got {:.2} Ex",
                     lc.expected_cost
                 );
                 let live_aug: f64 = lc
@@ -7029,7 +7139,248 @@ mod tests {
                     .map(|s| s.expected_visits)
                     .sum();
                 assert!(live_aug < 500.0, "live Augment spam regression: {live_aug}");
+
+                // Also measure parallel `auto_base + auto_ilvl` search wall-clock time on live Steam DB!
+                let mut auto_req = live_req;
+                auto_req.allowed_base_keys.clear();
+                auto_req.allowed_base_ids.clear();
+                auto_req.auto_base = true;
+                auto_req.auto_ilvl = true;
+                if cfg!(debug_assertions) {
+                    auto_req.max_states = 1_000;
+                }
+                let t_auto = std::time::Instant::now();
+                let auto_sel = select_optimal_base_and_ilvl(
+                    &auto_req,
+                    &live_catalog,
+                    &live_weights,
+                    &live_prices,
+                    &live_dto,
+                )
+                .unwrap();
+                eprintln!(
+                    "LIVE STEAM AUTO_BASE x AUTO_ILVL (3-mod): {} ilvl {} in {} ms (archetypes={}, points={})",
+                    auto_sel.chosen_base_name_en,
+                    auto_sel.auto_ilvl_chosen,
+                    t_auto.elapsed().as_millis(),
+                    auto_sel.evaluated_archetypes_count,
+                    auto_sel.evaluated_ilvl_points
+                );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn live_steam_withered_wand_6xt1_chaos_mirror_tier_benchmark() {
+        let live_data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("data");
+        if !live_data_dir.join("poe2-craft.db").is_file() {
+            return;
+        }
+        let mut store = poe2_data::CatalogStore::open(&live_data_dir).unwrap();
+        let Some((_meta, live_catalog)) = store.load_active_catalog().unwrap() else {
+            return;
+        };
+        let live_weights = store.load_weights(None).unwrap();
+        let mut live_prices = default_fallback_prices("Standard");
+        live_prices.source = PriceSource::Poe2Scout;
+        live_prices.divine_to_exalted = 1_300.0;
+        let live_dto =
+            build_wand_catalog_dto(&live_catalog, &live_weights, &live_prices, &live_data_dir);
+
+        let Some(ww) = live_dto.bases.iter().find(|b| b.name_en == "Withered Wand") else {
+            panic!("Withered Wand missing in live Steam DB");
+        };
+        let Some(chaos_dmg) = live_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "chaos_damage_+%")
+        else {
+            panic!("Chaos Damage Prefix missing in live Steam DB");
+        };
+        let Some(spell_mana_hybrid) = live_dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Prefix
+                && f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "AlloySpellLevelManaHybrid1")
+        }) else {
+            panic!("+1 Spell Skills & Max Mana Prefix missing in live Steam DB");
+        };
+        let Some(spell_dmg) = live_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+        else {
+            panic!("Spell Damage Prefix missing in live Steam DB");
+        };
+        let Some(chaos_gem) = live_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "chaos_spell_skill_gem_level_+")
+        else {
+            panic!("+5 Chaos Spell Skills Suffix missing in live Steam DB");
+        };
+        let Some(cast_speed) = live_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+        else {
+            panic!("Cast Speed Suffix missing in live Steam DB");
+        };
+        let Some(mana_eff) = live_dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Suffix
+                && f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "EssenceManaCostReduction")
+        }) else {
+            panic!("Mana Cost Efficiency Suffix missing in live Steam DB");
+        };
+
+        let hybrid_tier = spell_mana_hybrid
+            .tiers
+            .iter()
+            .find(|t| t.mod_id == "AlloySpellLevelManaHybrid1")
+            .map_or(1, |t| t.tier);
+        let eff_tier = mana_eff
+            .tiers
+            .iter()
+            .find(|t| t.mod_id == "EssenceManaCostReduction")
+            .map_or(1, |t| t.tier);
+
+        let req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: vec![ww.id.clone()],
+            allowed_base_ids: vec![ww.base_id],
+            ilvl: 81,
+            required: vec![
+                SolveModReqInput {
+                    mod_group: chaos_dmg.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: spell_mana_hybrid.mod_group,
+                    min_tier: hybrid_tier,
+                    max_tier: hybrid_tier,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: spell_dmg.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: chaos_gem.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: cast_speed.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: mana_eff.mod_group,
+                    min_tier: eff_tier,
+                    max_tier: eff_tier,
+                    min_roll_value: None,
+                },
+            ],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 500.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_000 },
+            max_states: if cfg!(debug_assertions) {
+                4_000
+            } else {
+                16_000
+            },
+        };
+
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            ww.base_id,
+            Some(81),
+            &live_catalog,
+            &live_weights,
+            &live_prices,
+            &live_dto,
+        )
+        .unwrap();
+        let rep = poe2_solver::solve_wand_craft(&pool, &cfg).unwrap();
+        let cheapest = &rep.strategies[0];
+        let has_risk = rep
+            .strategies
+            .iter()
+            .any(|s| s.kind == poe2_solver::StrategyKind::RiskAverse);
+        eprintln!(
+            "LIVE STEAM WITHERED_WAND_81 (6xT1 MIRROR CHAOS): states={} actions={} outcomes={} truncated={} solve_ms={} cost={:.2} Ex ({:.2} Div) steps={:.1} risk_averse={} note={:?}",
+            rep.explored_states,
+            rep.evaluated_actions,
+            rep.evaluated_outcomes,
+            rep.truncated,
+            rep.solve_ms,
+            cheapest.expected_cost,
+            cheapest.expected_cost / live_prices.divine_to_exalted,
+            cheapest.expected_steps,
+            has_risk,
+            rep.risk_averse_note_en
+        );
+        for (i, st) in cheapest.plan_steps.iter().enumerate() {
+            eprintln!(
+                "  6xT1 step {}: {} | visits={:.2} | cost={:.2} Ex | state={} | branches={}",
+                i + 1,
+                st.action_id,
+                st.expected_visits,
+                st.step_cost,
+                st.state_summary_ru,
+                st.branches
+                    .iter()
+                    .map(|b| format!("{:.1}% {}", b.probability * 100.0, b.summary_ru))
+                    .collect::<Vec<_>>()
+                    .join(" ; ")
+            );
+        }
+
+        assert!(
+            cheapest.expected_cost.is_finite() && cheapest.expected_cost > 0.0,
+            "6xT1 Mirror Chaos Withered Wand must solve with finite cost!"
+        );
+        assert!(
+            cheapest
+                .plan_steps
+                .iter()
+                .all(|s| s.action_id != "restart" && s.action_id != "sell_and_restart"),
+            "6xT1 Golden Path must NOT contain standalone restart step spam"
+        );
+        assert!(
+            cheapest
+                .plan_steps
+                .iter()
+                .any(|s| s.branches.iter().any(|b| b.is_goal)),
+            "6xT1 Golden Path must reach GOAL!"
+        );
     }
 }

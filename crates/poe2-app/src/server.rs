@@ -24,7 +24,7 @@ use poe2_market::{
     TradeStatCountGroup, WandTradeFilter, build_browser_url, build_item_trade_query,
     default_fallback_prices, map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat,
 };
-use poe2_solver::{CraftReport, EntryBaseKind, solve_wand_craft, solve_wand_craft_min_cost};
+use poe2_solver::{CraftReport, EntryBaseKind, solve_wand_craft, solve_wand_craft_min_cost_info};
 use poe2_vision::{IconLibrary, scan_stash_png};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -2521,7 +2521,7 @@ async fn handle_solve(
         let cur_bid = best_base_id;
         let cur_ilvl = effective_ilvl;
         if let Ok(Some((win_bid, win_ilvl, win_offer))) = tokio::task::spawn_blocking(move || {
-            let baseline_cost = build_solve_inputs_for_base_at_ilvl(
+            let baseline = build_solve_inputs_for_base_at_ilvl(
                 &base_req_eval,
                 cur_bid,
                 Some(cur_ilvl),
@@ -2531,11 +2531,17 @@ async fn handle_solve(
                 &dto_eval,
             )
             .ok()
-            .and_then(|(p, c)| solve_wand_craft_min_cost(&p, &c).ok())
-            .unwrap_or(f64::INFINITY);
+            .and_then(|(p, c)| solve_wand_craft_min_cost_info(&p, &c).ok());
+            let baseline_cost = baseline.map_or(f64::INFINITY, |b| b.expected_cost);
+            let baseline_trunc = baseline.is_none_or(|b| b.truncated);
 
-            let mut best_alt: Option<(f64, u16, u8, crate::catalog_bridge::CustomEntryOfferInput)> =
-                None;
+            let mut best_alt: Option<(
+                bool,
+                f64,
+                u16,
+                u8,
+                crate::catalog_bridge::CustomEntryOfferInput,
+            )> = None;
             for (parsed, _, _) in alt_partial_candidates {
                 let mut alt_req = clean_req_eval.clone();
                 // Always clear `current_item` so `parsed.ilvl` is honored verbatim and the
@@ -2551,14 +2557,26 @@ async fn handle_solve(
                     &w_eval,
                     &p_eval,
                     &dto_eval,
-                ) && let Ok(cost) = solve_wand_craft_min_cost(&p, &c)
-                    && cost + 1e-6 < baseline_cost
-                    && best_alt.as_ref().is_none_or(|(bc, _, _, _)| cost < *bc)
+                ) && let Ok(info) = solve_wand_craft_min_cost_info(&p, &c)
+                    && (info.expected_cost + 1e-6 < baseline_cost
+                        || ((info.expected_cost - baseline_cost).abs() <= 1e-6
+                            && !info.truncated
+                            && baseline_trunc))
+                    && best_alt.as_ref().is_none_or(|(bt, bc, _, _, _)| {
+                        info.expected_cost + 1e-6 < *bc
+                            || ((info.expected_cost - *bc).abs() <= 1e-6 && !info.truncated && *bt)
+                    })
                 {
-                    best_alt = Some((cost, parsed.base_id, parsed.ilvl, parsed.offer));
+                    best_alt = Some((
+                        info.truncated,
+                        info.expected_cost,
+                        parsed.base_id,
+                        parsed.ilvl,
+                        parsed.offer,
+                    ));
                 }
             }
-            best_alt.map(|(_, bid, lv, off)| (bid, lv, off))
+            best_alt.map(|(_, _, bid, lv, off)| (bid, lv, off))
         })
         .await
         {

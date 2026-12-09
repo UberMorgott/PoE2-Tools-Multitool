@@ -516,6 +516,71 @@ fn verify_built_wand_graph_zero_alloc() {
         solve_budget_risk(&built_salv.graph, 120.0, 32, &mut salv_scratch).unwrap()
     });
     assert!(salv_budget.prob_within_budget > 0.0);
+
+    // 7c. Built Wand graph with Symmetry-Class Merging (3 identical junk families -> N=3) +
+    //     multi-tier Whittling Desecration (shared `resolve_sid` with repeated `Outcome`s):
+    //     verifies 0 heap allocations across SSP, RiskAverse, Breakdown, and Budget DP!
+    let mut sym_pool = pool;
+    sym_pool.allow_whittling = true;
+    for i in 0u16..3 {
+        sym_pool.families.push(ModFamilySpec {
+            mod_group: 150 + i,
+            exclusion_groups: vec![150 + i],
+            name_en: format!("SymJunk {i}"),
+            name_ru: format!("МусорСим {i}"),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            tiers: vec![
+                ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 70,
+                    weight: 400.0,
+                    desecration_weight: 200.0,
+                    roll_class_weights: vec![],
+                },
+                ModTierSpec {
+                    tier: 2,
+                    ilvl_req: 30,
+                    weight: 600.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                },
+            ],
+        });
+    }
+    let built_sym = build_wand_craft_graph(&sym_pool, &CraftSolveConfig::default()).unwrap();
+    let mut sym_scratch = SolverScratch::for_graph(&built_sym.graph, 32);
+    let mut sym_totals = vec![0.0f64; built_sym.graph.num_currencies()];
+    let sym_sol = measure_zero_alloc("sym_wand_graph solve_ssp", || {
+        solve_ssp(
+            &built_sym.graph,
+            0.0,
+            SspConfig::default(),
+            &mut sym_scratch,
+        )
+        .unwrap()
+    });
+    assert!(sym_sol.expected_cost > 0.0 && sym_sol.expected_cost.is_finite());
+    let sym_br = measure_zero_alloc("sym_wand_graph breakdown", || {
+        compute_currency_breakdown_from_scratch(&built_sym.graph, &mut sym_scratch, &mut sym_totals)
+            .unwrap()
+    });
+    assert!((sym_br.expected_currency_cost - sym_sol.expected_cost).abs() < 1e-6);
+    let sym_risk = measure_zero_alloc("sym_wand_graph solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(
+            &built_sym.graph,
+            0.1 / sym_sol.expected_cost.max(1.0),
+            0.0,
+            SspConfig::default(),
+            &mut sym_scratch,
+        )
+        .unwrap()
+    });
+    assert!(sym_risk.certainty_equivalent_cost.is_finite());
+    let sym_budget = measure_zero_alloc("sym_wand_graph solve_budget_risk", || {
+        solve_budget_risk(&built_sym.graph, 120.0, 32, &mut sym_scratch).unwrap()
+    });
+    assert!(sym_budget.prob_within_budget >= 0.0 && sym_budget.prob_within_budget <= 1.0);
 }
 
 fn verify_rayon_monte_carlo_zero_alloc(

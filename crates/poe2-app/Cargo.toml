@@ -15,6 +15,7 @@ poe2-data = { path = "../poe2-data" }
 poe2-market = { path = "../poe2-market" }
 poe2-solver = { path = "../poe2-solver" }
 poe2-vision = { path = "../poe2-vision" }
+rayon.workspace = true
 rust-embed = "8"
 serde.workspace = true
 serde_json = "1.0"
