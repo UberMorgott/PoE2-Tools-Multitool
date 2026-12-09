@@ -7,12 +7,14 @@ import {
   formatDivShort,
   formatLabel,
 } from '../api';
+import { requiredIlvlForMod } from '../modSearch';
 import type {
   ClipboardMatchResponse,
   CustomEntryOfferInput,
   EntryBreakEven,
   ItemClassSummaryDto,
   ModLangMode,
+  PlanStep,
   SavedGoal,
   SolveGroupReqInput,
   SolveModReqInput,
@@ -20,12 +22,16 @@ import type {
   SolveResponse,
   StrategyKind,
   StrategyReport,
+  TradeCandidateCheckDto,
   WandBaseDto,
   WandCatalogDto,
   WandModFamilyDto,
 } from '../types';
+import CraftMasterWizard from './CraftMasterWizard.vue';
 import GameIcon from './GameIcon.vue';
 import ItemTooltipCard from './ItemTooltipCard.vue';
+import ModFamilyColumn from './ModFamilyColumn.vue';
+import ModTargetRow from './ModTargetRow.vue';
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
@@ -61,6 +67,17 @@ const emit = defineEmits<{
   (e: 'catalog-remapped'): void;
 }>();
 
+// Mode & Workbench layout state
+const craftMode = ref<'scratch' | 'continue'>('scratch');
+const prefixCollapsed = ref(false);
+const suffixCollapsed = ref(false);
+const kofnExpanded = ref(false);
+const resultsTab = ref<'wizard' | 'plan'>('wizard');
+const resultsAnchorRef = ref<HTMLElement | null>(null);
+
+// Base & ilvl selection
+const autoBase = ref(true);
+const autoIlvl = ref(true);
 const selectedBaseKeys = ref<string[]>([]);
 const selectedBaseIds = computed<number[]>(() => {
   const bases = props.catalog?.bases ?? [];
@@ -69,13 +86,20 @@ const selectedBaseIds = computed<number[]>(() => {
     .filter((id): id is number => id !== undefined);
 });
 const ilvl = ref(82);
+
+// Target mods & K-of-N groups
 const required = ref<SolveModReqInput[]>([]);
 const groups = ref<SolveGroupReqInput[]>([]);
-const modSearch = ref('');
 const newGroupK = ref(1);
 const newGroupMods = ref<number[]>([]);
+
+// Saved presets strip
+const selectedPresetId = ref('');
+const showSavePresetInput = ref(false);
 const presetName = ref('');
 
+// Solver controls
+const checkTradeBases = ref(false);
 const budget = ref(25);
 const budgetUnit = ref<'div' | 'ex'>('div');
 const salvageGoodMissEx = ref(0);
@@ -89,19 +113,22 @@ const activeClassNameRu = computed(() => props.catalog?.item_class_name_ru || '�
 const activeClassNameEn = computed(() => props.catalog?.item_class_name_en || 'Wands');
 const isWandClass = computed(() => activeClassId.value === 'Wand');
 
-const useClipboardStart = ref(false);
+// Clipboard state
 const manualClipboardText = ref('');
 const clipboardError = ref('');
 
+// Solve results state
 const solving = ref(false);
 const solveError = ref('');
 const solveResult = ref<SolveResponse | null>(null);
+const lastSolvedRequest = ref<SolveRequest | null>(null);
+const solveRunId = ref(0);
 const selectedStrategyKind = ref<StrategyKind>('Cheapest');
 const initializedDefaults = ref(false);
 const openingTradeOfferId = ref<string | null>(null);
 const pendingPresetToLoad = ref<{ goal: SavedGoal; targetClass: string } | null>(null);
 
-// Floating Wand Base hover/focus tooltip state.
+// Floating Base hover/focus tooltip state
 const hoveredBase = ref<WandBaseDto | null>(null);
 const tooltipEl = ref<HTMLElement | null>(null);
 const tooltipPos = ref<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -117,6 +144,64 @@ const divRate = computed(
   () => solveResult.value?.divine_to_exalted ?? props.catalog?.divine_to_exalted ?? 120,
 );
 
+const prefixFamilies = computed(() =>
+  (props.catalog?.families ?? []).filter((f) => f.slot === 'Prefix'),
+);
+
+const suffixFamilies = computed(() =>
+  (props.catalog?.families ?? []).filter((f) => f.slot === 'Suffix'),
+);
+
+const selectedRequiredSet = computed(() => new Set(required.value.map((r) => r.mod_group)));
+
+const kofnGroupSet = computed(() => {
+  const s = new Set<number>(newGroupMods.value);
+  for (const g of groups.value) {
+    for (const r of g.requirements) s.add(r.mod_group);
+  }
+  return s;
+});
+
+const workbenchGridClass = computed(() => ({
+  'wb-grid': true,
+  'wb-grid--left-collapsed': prefixCollapsed.value && !suffixCollapsed.value,
+  'wb-grid--right-collapsed': !prefixCollapsed.value && suffixCollapsed.value,
+  'wb-grid--both-collapsed': prefixCollapsed.value && suffixCollapsed.value,
+}));
+
+const minGoalIlvl = computed<number | null>(() => {
+  if (!required.value.length && !groups.value.length) return 1;
+  let maxReq = 0;
+  for (const r of required.value) {
+    const fam = familyByGroup(r.mod_group);
+    const reqLvl = requiredIlvlForMod(fam, r.min_tier, r.max_tier, r.min_roll_value);
+    if (reqLvl === null) return null;
+    if (reqLvl > maxReq) maxReq = reqLvl;
+  }
+  for (const g of groups.value) {
+    if (!g.requirements.length) continue;
+    const lvls = g.requirements
+      .map((r) => requiredIlvlForMod(familyByGroup(r.mod_group), r.min_tier, r.max_tier, r.min_roll_value))
+      .filter((v): v is number => v !== null)
+      .sort((a, b) => a - b);
+    if (lvls.length < Math.max(1, g.required_count)) return null;
+    const kth = lvls[Math.min(Math.max(1, g.required_count) - 1, lvls.length - 1)] ?? 0;
+    if (kth > maxReq) maxReq = kth;
+  }
+  return maxReq;
+});
+
+const effectiveManualIlvlForHint = computed<number | null>(() => {
+  if (craftMode.value === 'continue' && props.liveClipboard?.parsed.item_level) {
+    return props.liveClipboard.parsed.item_level;
+  }
+  return autoIlvl.value ? null : ilvl.value;
+});
+
+const continueModeItemValid = computed(
+  () => craftMode.value === 'continue' && Boolean(props.liveClipboard?.can_use_as_start && props.liveClipboard.starting_item),
+);
+
 function resetSolveState(): void {
   activeSolveController?.abort();
   activeSolveController = null;
@@ -124,6 +209,7 @@ function resetSolveState(): void {
   solving.value = false;
   solveError.value = '';
   solveResult.value = null;
+  lastSolvedRequest.value = null;
   cachedTradeUrls.clear();
   emit('solve-updated', null);
 }
@@ -136,7 +222,7 @@ function findFamilyByStat(statId: string): WandModFamilyDto | undefined {
   );
 }
 
-function applySorceressEndgamePreset(): void {
+function applySorceressEndgamePreset(autoSolve = true): void {
   if (!props.catalog) return;
   resetSolveState();
   const galvanic =
@@ -144,6 +230,8 @@ function applySorceressEndgamePreset(): void {
     props.catalog.bases.find((b) => b.name_en.toLowerCase().includes('dueling')) ??
     props.catalog.bases[0];
   selectedBaseKeys.value = galvanic ? [galvanic.id] : [];
+  autoBase.value = true;
+  autoIlvl.value = true;
   ilvl.value = 82;
 
   const lightningLvl = findFamilyByStat('lightning_spell_skill_gem_level_+');
@@ -202,17 +290,20 @@ function applySorceressEndgamePreset(): void {
     });
   }
   groups.value = optReqs.length >= 2 ? [{ required_count: 1, requirements: optReqs }] : [];
+  if (groups.value.length) kofnExpanded.value = true;
   budget.value = 35;
-  void runSolve();
+  if (autoSolve) void runSolve(false);
 }
 
-function applyStarterPreset(): void {
+function applyStarterPreset(autoSolve = true): void {
   if (!props.catalog) return;
   resetSolveState();
   const attuned =
     props.catalog.bases.find((b) => b.name_en.toLowerCase().includes('attuned')) ??
     props.catalog.bases[0];
   selectedBaseKeys.value = attuned ? [attuned.id] : [];
+  autoBase.value = true;
+  autoIlvl.value = true;
   ilvl.value = 78;
 
   const spellLvl =
@@ -239,20 +330,22 @@ function applyStarterPreset(): void {
   required.value = reqs;
   groups.value = [];
   budget.value = 10;
-  void runSolve();
+  if (autoSolve) void runSolve(false);
 }
 
-function applyClassPreset(endgame: boolean): void {
+function applyClassPreset(endgame: boolean, autoSolve = true): void {
   if (!props.catalog) return;
   if (isWandClass.value) {
-    if (endgame) applySorceressEndgamePreset();
-    else applyStarterPreset();
+    if (endgame) applySorceressEndgamePreset(autoSolve);
+    else applyStarterPreset(autoSolve);
     return;
   }
   resetSolveState();
   const bestBase =
     [...props.catalog.bases].sort((a, b) => b.drop_level - a.drop_level)[0] ?? props.catalog.bases[0];
   selectedBaseKeys.value = bestBase ? [bestBase.id] : [];
+  autoBase.value = true;
+  autoIlvl.value = true;
   ilvl.value = endgame ? 82 : 78;
 
   const classId = activeClassId.value;
@@ -345,8 +438,8 @@ function applyClassPreset(endgame: boolean): void {
   }));
   groups.value = [];
   budget.value = endgame ? 30 : 10;
-  if (required.value.length) {
-    void runSolve();
+  if (autoSolve && required.value.length) {
+    void runSolve(false);
   }
 }
 
@@ -370,7 +463,7 @@ watch(
     if (!initializedDefaults.value) {
       initializedDefaults.value = true;
       snapshotCatalogIndex(cat);
-      applyClassPreset(false);
+      applyClassPreset(false, true);
       return;
     }
 
@@ -381,21 +474,26 @@ watch(
     if (classChanged) {
       snapshotCatalogIndex(cat);
       const loadedClass = cat.item_class_id ?? 'Wand';
-      useClipboardStart.value =
+      if (
         props.liveClipboard?.can_use_as_start === true &&
-        props.liveClipboard?.detected_item_class === loadedClass;
+        props.liveClipboard?.detected_item_class === loadedClass
+      ) {
+        craftMode.value = 'continue';
+      } else {
+        craftMode.value = 'scratch';
+      }
+      newGroupMods.value = [];
       if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
         const queued = pendingPresetToLoad.value.goal;
         pendingPresetToLoad.value = null;
         applyPresetToCurrentCatalog(queued);
       } else {
         pendingPresetToLoad.value = null;
-        applyClassPreset(false);
+        applyClassPreset(false, true);
       }
       return;
     }
 
-    // Detect if mod_group mapping actually shifted (e.g. Fallback <-> Steam Live switch).
     const familyMappingChanged =
       oldCat !== null &&
       oldCat !== undefined &&
@@ -403,10 +501,11 @@ watch(
         oldCat.families.some(
           (f, i) =>
             cat.families[i]?.mod_group !== f.mod_group ||
-            cat.families[i]?.family_key !== f.family_key,
+            cat.families[i]?.family_key !== f.family_key ||
+            cat.families[i]?.tiers.length !== f.tiers.length ||
+            f.tiers.some((t, ti) => cat.families[i]?.tiers[ti]?.mod_id !== t.mod_id),
         ));
 
-    // Preserve stable base_key selections across Steam <-> Fallback switches.
     const valid = selectedBaseKeys.value.filter((k) => cat.bases.some((b) => b.id === k));
     if (valid.length) {
       selectedBaseKeys.value = valid;
@@ -439,7 +538,8 @@ watch(
       };
 
       resetSolveState();
-      useClipboardStart.value = false;
+      craftMode.value = 'scratch';
+      newGroupMods.value = [];
       emit('catalog-remapped');
 
       let dropped = 0;
@@ -481,7 +581,7 @@ watch(
   () => props.customEntryOffers,
   () => {
     if (initializedDefaults.value && (required.value.length || groups.value.length)) {
-      void runSolve();
+      void runSolve(false);
     }
   },
   { deep: true },
@@ -491,22 +591,10 @@ watch(
   () => props.marketRevision,
   (rev) => {
     if (rev > 0 && initializedDefaults.value && (required.value.length || groups.value.length)) {
-      void runSolve();
+      void runSolve(false, true);
     }
   },
 );
-
-const filteredFamilies = computed(() => {
-  const fams = props.catalog?.families ?? [];
-  const q = modSearch.value.trim().toLowerCase();
-  if (!q) return fams;
-  return fams.filter(
-    (f) =>
-      f.label_en.toLowerCase().includes(q) ||
-      f.label_ru.toLowerCase().includes(q) ||
-      f.tags.some((t) => t.toLowerCase().includes(q)),
-  );
-});
 
 function toggleBase(baseKey: string): void {
   if (selectedBaseKeys.value.includes(baseKey)) {
@@ -558,18 +646,34 @@ function hideBaseTooltip(): void {
   hoveredBase.value = null;
 }
 
-function addRequiredMod(fam: WandModFamilyDto): void {
-  if (required.value.some((r) => r.mod_group === fam.mod_group)) return;
+function addRequiredMod(fam: WandModFamilyDto, minTier?: number, maxTier?: number): void {
+  const lo = Math.max(1, Math.min(minTier ?? 1, fam.tiers.length));
+  const hi = Math.max(lo, Math.min(maxTier ?? Math.min(2, fam.tiers.length), fam.tiers.length));
+  const existing = required.value.find((r) => r.mod_group === fam.mod_group);
+  if (existing) {
+    existing.min_tier = lo;
+    existing.max_tier = hi;
+    return;
+  }
   required.value.push({
     mod_group: fam.mod_group,
-    min_tier: 1,
-    max_tier: Math.min(2, fam.tiers.length),
+    min_tier: lo,
+    max_tier: hi,
     min_roll_value: null,
   });
 }
 
 function removeRequiredMod(group: number): void {
   required.value = required.value.filter((r) => r.mod_group !== group);
+}
+
+function toggleModForKofN(fam: WandModFamilyDto): void {
+  kofnExpanded.value = true;
+  if (newGroupMods.value.includes(fam.mod_group)) {
+    newGroupMods.value = newGroupMods.value.filter((g) => g !== fam.mod_group);
+  } else {
+    newGroupMods.value = [...newGroupMods.value, fam.mod_group];
+  }
 }
 
 function addKofNGroup(): void {
@@ -588,10 +692,22 @@ function addKofNGroup(): void {
     requirements: reqs,
   });
   newGroupMods.value = [];
+  newGroupK.value = 1;
 }
 
 function removeGroup(idx: number): void {
   groups.value.splice(idx, 1);
+}
+
+function removeModFromGroup(groupIdx: number, modGroup: number): void {
+  const g = groups.value[groupIdx];
+  if (!g) return;
+  g.requirements = g.requirements.filter((r) => r.mod_group !== modGroup);
+  if (g.requirements.length === 0) {
+    groups.value.splice(groupIdx, 1);
+  } else if (g.required_count > g.requirements.length) {
+    g.required_count = g.requirements.length;
+  }
 }
 
 function familyByGroup(mg: number): WandModFamilyDto | undefined {
@@ -608,6 +724,8 @@ async function saveCurrentPreset(): Promise<void> {
   await api.saveGoal(name, {
     item_class: activeClassId.value,
     base_keys: [...selectedBaseKeys.value],
+    auto_base: autoBase.value,
+    auto_ilvl: autoIlvl.value,
     ilvl: ilvl.value,
     required: required.value.map(mapReqWithKey),
     groups: groups.value.map((g) => ({
@@ -618,7 +736,16 @@ async function saveCurrentPreset(): Promise<void> {
     budget_unit: budgetUnit.value,
   });
   presetName.value = '';
+  showSavePresetInput.value = false;
   emit('goals-changed');
+}
+
+function handlePresetSelectChange(ev: Event): void {
+  const id = (ev.target as HTMLSelectElement).value;
+  selectedPresetId.value = id;
+  if (!id) return;
+  const g = props.savedGoals.find((x) => x.id === id);
+  if (g) loadPreset(g);
 }
 
 function loadPreset(g: SavedGoal): void {
@@ -645,6 +772,8 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
       item_class?: string;
       base_keys?: string[];
       allowed_base_ids?: number[];
+      auto_base?: boolean;
+      auto_ilvl?: boolean;
       ilvl?: number;
       required?: Array<SolveModReqInput & { family_key?: string | null }>;
       groups?: Array<{
@@ -656,6 +785,18 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
     };
     const fams = props.catalog?.families ?? [];
     const bases = props.catalog?.bases ?? [];
+
+    if (typeof parsed.auto_base === 'boolean') {
+      autoBase.value = parsed.auto_base;
+    } else {
+      // Legacy presets saved explicit bases without `auto_base`: preserve them instead of overriding.
+      autoBase.value = !(parsed.base_keys?.length || parsed.allowed_base_ids?.length);
+    }
+    if (typeof parsed.auto_ilvl === 'boolean') {
+      autoIlvl.value = parsed.auto_ilvl;
+    } else {
+      autoIlvl.value = parsed.ilvl == null;
+    }
 
     if (parsed.base_keys?.length) {
       const resolvedKeys = parsed.base_keys
@@ -717,6 +858,7 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
             .filter((m): m is SolveModReqInput => m !== null),
         }))
         .filter((grp) => grp.requirements.length > 0);
+      if (groups.value.length) kofnExpanded.value = true;
     }
     if (parsed.budget) budget.value = parsed.budget;
     if (parsed.budget_unit) budgetUnit.value = parsed.budget_unit;
@@ -724,15 +866,17 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
       solveError.value = `Часть модов пресета (${unresolved}) не найдена в текущем каталоге и была пропущена.`;
     }
     if (required.value.length || groups.value.length) {
-      void runSolve();
+      void runSolve(false);
     }
   } catch {
     solveError.value = 'Не удалось прочитать сохранённый пресет';
   }
 }
 
-async function removePreset(id: string): Promise<void> {
-  await api.deleteGoal(id);
+async function removeSelectedPreset(): Promise<void> {
+  if (!selectedPresetId.value) return;
+  await api.deleteGoal(selectedPresetId.value);
+  selectedPresetId.value = '';
   emit('goals-changed');
 }
 
@@ -743,17 +887,61 @@ async function parseManualClipboard(): Promise<void> {
     const res = await api.parseClipboard(manualClipboardText.value);
     emit('clipboard-updated', res);
     if (res.can_use_as_start) {
-      useClipboardStart.value = true;
+      craftMode.value = 'continue';
     }
   } catch (err) {
     clipboardError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
-async function runSolve(): Promise<void> {
+function buildSolveRequest(): SolveRequest {
+  const isContinue = continueModeItemValid.value;
+  const clipItem = isContinue ? props.liveClipboard!.starting_item : null;
+  const effectiveIlvl =
+    isContinue && props.liveClipboard?.parsed.item_level
+      ? props.liveClipboard.parsed.item_level
+      : ilvl.value;
+
+  return {
+    item_class: activeClassId.value,
+    allowed_base_keys: !isContinue && autoBase.value ? [] : [...selectedBaseKeys.value],
+    allowed_base_ids: !isContinue && autoBase.value ? [] : [...selectedBaseIds.value],
+    ilvl: effectiveIlvl,
+    required: required.value.map((r) => ({ ...r })),
+    groups: groups.value.map((g) => ({
+      required_count: g.required_count,
+      requirements: g.requirements.map((r) => ({ ...r })),
+    })),
+    current_item: clipItem,
+    entry_offers: props.customEntryOffers,
+    budget: budget.value,
+    budget_unit: budgetUnit.value,
+    salvage_good_miss_ex:
+      Number.isFinite(salvageGoodMissEx.value) && salvageGoodMissEx.value > 0
+        ? salvageGoodMissEx.value
+        : 0,
+    trade_time_penalty: (speedPriority.value / 100) * 8.0,
+    sensitivity_pct: 0.2,
+    allow_homogenising: allowHomogenising.value,
+    allow_fracturing: allowFracturing.value,
+    allow_desecration: allowDesecration.value,
+    auto_base: !isContinue && autoBase.value,
+    auto_ilvl: !isContinue && autoIlvl.value,
+    check_trade_bases: checkTradeBases.value,
+    mc_rollouts: 6000,
+    max_states: 6000,
+  };
+}
+
+async function runSolve(scrollToResults = false, isBackgroundRefresh = false): Promise<void> {
   if (!required.value.length && !groups.value.length) {
     resetSolveState();
     solveError.value = 'Выберите хотя бы один целевой мод предмета';
+    return;
+  }
+  if (craftMode.value === 'continue' && !continueModeItemValid.value) {
+    solveError.value =
+      'В режиме докрафта вставьте свой предмет через Ctrl+C (или переключитесь на режим «С нуля»).';
     return;
   }
   activeSolveController?.abort();
@@ -764,39 +952,17 @@ async function runSolve(): Promise<void> {
   solving.value = true;
   solveError.value = '';
   try {
-    const req: SolveRequest = {
-      item_class: activeClassId.value,
-      allowed_base_keys: [...selectedBaseKeys.value],
-      allowed_base_ids: [...selectedBaseIds.value],
-      ilvl: ilvl.value,
-      required: required.value,
-      groups: groups.value,
-      current_item:
-        useClipboardStart.value && props.liveClipboard?.can_use_as_start
-          ? props.liveClipboard.starting_item
-          : null,
-      entry_offers: props.customEntryOffers,
-      budget: budget.value,
-      budget_unit: budgetUnit.value,
-      salvage_good_miss_ex:
-        Number.isFinite(salvageGoodMissEx.value) && salvageGoodMissEx.value > 0
-          ? salvageGoodMissEx.value
-          : 0,
-      trade_time_penalty: (speedPriority.value / 100) * 8.0,
-      sensitivity_pct: 0.2,
-      allow_homogenising: allowHomogenising.value,
-      allow_fracturing: allowFracturing.value,
-      allow_desecration: allowDesecration.value,
-      mc_rollouts: 6000,
-      max_states: 6000,
-    };
+    const req = buildSolveRequest();
     const res = await api.solve(req, controller.signal);
     if (reqId !== solveRequestId) return;
     cachedTradeUrls.clear();
+    lastSolvedRequest.value = req;
+    if (!isBackgroundRefresh) {
+      solveRunId.value += 1;
+    }
     solveResult.value = res;
     emit('solve-updated', res);
 
-    // Auto-select strategy matching speedPriority slider if available.
     const kinds = res.report.strategies.map((s) => s.kind);
     if (speedPriority.value <= 25 && kinds.includes('Cheapest')) {
       selectedStrategyKind.value = 'Cheapest';
@@ -807,11 +973,19 @@ async function runSolve(): Promise<void> {
     } else if (kinds.length) {
       selectedStrategyKind.value = kinds[0];
     }
+
+    if (scrollToResults) {
+      await nextTick();
+      resultsAnchorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   } catch (err) {
     if (reqId !== solveRequestId) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
-    solveResult.value = null;
-    emit('solve-updated', null);
+    if (!isBackgroundRefresh) {
+      solveResult.value = null;
+      lastSolvedRequest.value = null;
+      emit('solve-updated', null);
+    }
     solveError.value = err instanceof Error ? err.message : String(err);
   } finally {
     if (reqId === solveRequestId) {
@@ -831,6 +1005,45 @@ onUnmounted(() => {
 const activeStrategy = computed<StrategyReport | null>(() => {
   const list = solveResult.value?.report.strategies ?? [];
   return list.find((s) => s.kind === selectedStrategyKind.value) ?? list[0] ?? null;
+});
+
+const concretePlanSteps = computed<PlanStep[]>(() => {
+  const raw = activeStrategy.value?.plan_steps ?? [];
+  return raw.filter((s) => s.action_id !== 'enter_market').slice(0, 12);
+});
+
+const tradeChecks = computed<TradeCandidateCheckDto[]>(
+  () => solveResult.value?.trade_market_checks ?? [],
+);
+
+const cheapestRouteSummary = computed<{
+  kind: 'white_base' | 'continue_item' | 'market_lot';
+  costEx: number;
+} | null>(() => {
+  const strategy =
+    solveResult.value?.report.strategies.find((s) => s.kind === 'Cheapest') ??
+    solveResult.value?.report.strategies[0];
+  if (!strategy) return null;
+  const step1 = strategy.plan_steps.find((s) => s.action_id !== 'enter_market');
+  if (step1) {
+    if (step1.action_id === 'continue_current') {
+      return { kind: 'continue_item', costEx: strategy.expected_cost };
+    }
+    if (!solveResult.value?.step1_trade_browser_url && step1.entry_offer_id === 'white_base') {
+      return { kind: 'white_base', costEx: strategy.expected_cost };
+    }
+    if (
+      step1.entry_offer_id ||
+      step1.action_id.startsWith('buy_') ||
+      solveResult.value?.step1_trade_browser_url
+    ) {
+      return { kind: 'market_lot', costEx: strategy.expected_cost };
+    }
+  }
+  if (lastSolvedRequest.value?.current_item !== null) {
+    return { kind: 'continue_item', costEx: strategy.expected_cost };
+  }
+  return { kind: 'market_lot', costEx: strategy.expected_cost };
 });
 
 function strategyTitle(kind: StrategyKind): string {
@@ -957,7 +1170,7 @@ function breakEvenTradeParams(be: EntryBreakEven): {
     baseName: bestBase?.name_en,
     rarity: be.offer_id === 'white_base' ? 'normal' : undefined,
     fracturedOnly: be.offer_id.startsWith('fractured_'),
-    ilvl: ilvl.value,
+    ilvl: solveResult.value?.auto_ilvl_chosen ?? ilvl.value,
     breakEvenDiv: rawDiv,
   };
 }
@@ -1006,395 +1219,772 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
     openingTradeOfferId.value = null;
   }
 }
+
+function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
+  if (chk.status === 'Found') {
+    const priceTxt =
+      chk.lowest_price_ex !== null
+        ? ` от ${formatDivShort(chk.lowest_price_ex, divRate.value)}`
+        : '';
+    return `Найдено ${chk.total_listings}${priceTxt}`;
+  }
+  if (chk.status === 'NoListings') return '0 лотов на рынке';
+  return 'Trade2 недоступен';
+}
 </script>
 
 <template>
-  <div class="craft-grid">
-    <!-- LEFT COLUMN: GOAL EDITOR + TOOLTIP + COPILOT -->
-    <div class="stack-v">
-      <section class="panel">
-        <div class="panel-header">
-          <h2>Редактор цели ({{ activeClassNameRu }})</h2>
-          <div class="row-wrap">
-            <button class="btn btn-sm btn-ghost" @click="applyClassPreset(true)">
-              {{ isWandClass ? '+5 Молния Endgame' : 'Топ 3-мод Endgame' }}
-            </button>
-            <button class="btn btn-sm btn-ghost" @click="applyClassPreset(false)">
-              {{ isWandClass ? 'Стартовый +3/+4' : 'Быстрый 2-мод Старт' }}
-            </button>
-          </div>
+  <div class="workbench-shell">
+    <!-- 1. TOP MODE & CLASS STRIP -->
+    <section class="panel mode-strip">
+      <div class="mode-strip-left">
+        <div class="segmented-mode" role="tablist" aria-label="Режим крафта">
+          <button
+            type="button"
+            class="seg-btn"
+            :class="{ active: craftMode === 'scratch' }"
+            @click="craftMode = 'scratch'"
+          >
+            С нуля (Конструктор цели)
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            :class="{ active: craftMode === 'continue' }"
+            @click="craftMode = 'continue'"
+          >
+            Докрафтить свой предмет (Ctrl+C)
+            <span
+              v-if="liveClipboard?.can_use_as_start"
+              class="clip-ready-dot"
+              title="Предмет из буфера готов"
+            />
+          </button>
         </div>
 
-        <!-- PoE 2 Craftable Item Class Switcher -->
-        <div v-if="itemClasses.length" class="field-block">
-          <div class="field-label">Класс предмета PoE 2 ({{ itemClasses.length }} доступно)</div>
+        <select
+          v-if="itemClasses.length"
+          :value="selectedClassId"
+          class="select class-select strip-class-select"
+          title="Класс предмета PoE 2"
+          @change="
+            (ev) => {
+              pendingPresetToLoad = null;
+              emit('select-class', (ev.target as HTMLSelectElement).value);
+            }
+          "
+        >
+          <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+            {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.base_count }} баз · {{ cls.mod_count }} модов)
+          </option>
+        </select>
+      </div>
+
+      <div class="mode-strip-right">
+        <button class="btn btn-sm btn-ghost" @click="applyClassPreset(true, false)">
+          {{ isWandClass ? '+5 Молния Endgame' : 'Топ 3-мод Endgame' }}
+        </button>
+        <button class="btn btn-sm btn-ghost" @click="applyClassPreset(false, false)">
+          {{ isWandClass ? 'Стартовый +3/+4' : 'Быстрый 2-мод Старт' }}
+        </button>
+
+        <div class="preset-controls">
           <select
-            :value="selectedClassId"
-            class="select class-select"
-            style="width: 100%"
-            @change="
-              (ev) => {
-                pendingPresetToLoad = null;
-                emit('select-class', (ev.target as HTMLSelectElement).value);
-              }
-            "
+            :value="selectedPresetId"
+            class="select preset-select"
+            title="Загрузить сохранённый пресет из SQLite"
+            @change="handlePresetSelectChange"
           >
-            <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
-              {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} — {{ cls.base_count }} баз · {{ cls.mod_count }} модов
+            <option value="">Пресеты ({{ savedGoals.length }})</option>
+            <option v-for="g in savedGoals" :key="g.id" :value="g.id">
+              {{ g.name }}
             </option>
           </select>
-        </div>
-
-        <!-- Item Bases -->
-        <div class="field-block">
-          <div class="field-label">Базы ({{ activeClassNameRu }}, наведите для свойств) &amp; ilvl</div>
-          <div class="base-chips">
-            <button
-              v-for="b in catalog?.bases ?? []"
-              :key="b.id"
-              class="base-chip"
-              :class="{ active: selectedBaseKeys.includes(b.id) }"
-              @click="toggleBase(b.id)"
-              @mouseenter="showBaseTooltip(b, $event)"
-              @mouseleave="hideBaseTooltip"
-              @focus="showBaseTooltip(b, $event)"
-              @blur="hideBaseTooltip"
-            >
-              <GameIcon :icon-file="b.icon_file" :alt="b.name_en" :size="20" kind="wand" />
-              <span>{{ formatLabel(b.name_en, b.name_ru, modLang) }}</span>
-            </button>
-          </div>
-          <div class="row-between" style="margin-top: 8px">
-            <label class="muted">Item Level (ilvl): <strong>{{ ilvl }}</strong></label>
-            <input v-model.number="ilvl" type="range" min="1" max="85" style="width: 190px" />
-            <input v-model.number="ilvl" class="input" type="number" min="1" max="100" style="width: 66px" />
-          </div>
-        </div>
-
-        <!-- Selected Required Mods -->
-        <div class="field-block">
-          <div class="field-label">Обязательные моды ({{ required.length }})</div>
-          <div v-if="!required.length" class="muted" style="font-size: 0.82rem">
-            Выберите моды из списка ниже
-          </div>
-          <div v-for="r in required" :key="r.mod_group" class="req-row">
-            <div class="row-between">
-              <div>
-                <span
-                  class="badge"
-                  :class="familyByGroup(r.mod_group)?.slot === 'Prefix' ? 'badge-prefix' : 'badge-suffix'"
-                >
-                  {{ familyByGroup(r.mod_group)?.slot === 'Prefix' ? 'Преф' : 'Суф' }}
-                </span>
-                <strong style="margin-left: 6px">
-                  {{
-                    familyByGroup(r.mod_group)
-                      ? formatLabel(familyByGroup(r.mod_group)!.label_en, familyByGroup(r.mod_group)!.label_ru, modLang)
-                      : `#${r.mod_group}`
-                  }}
-                </strong>
-              </div>
-              <button class="btn btn-sm btn-crimson" @click="removeRequiredMod(r.mod_group)">✕</button>
-            </div>
-            <div class="row-wrap" style="margin-top: 5px; font-size: 0.8rem">
-              <label>
-                Тир от T
-                <input
-                  v-model.number="r.min_tier"
-                  class="input"
-                  type="number"
-                  min="1"
-                  :max="familyByGroup(r.mod_group)?.tiers.length ?? 10"
-                  style="width: 48px"
-                />
-              </label>
-              <label>
-                до T
-                <input
-                  v-model.number="r.max_tier"
-                  class="input"
-                  type="number"
-                  :min="r.min_tier"
-                  :max="familyByGroup(r.mod_group)?.tiers.length ?? 10"
-                  style="width: 48px"
-                />
-              </label>
-              <label>
-                Мин. ролл:
-                <input
-                  :value="r.min_roll_value ?? ''"
-                  class="input"
-                  type="number"
-                  placeholder="любой"
-                  style="width: 72px"
-                  @input="
-                    (ev) => {
-                      const raw = (ev.target as HTMLInputElement).value.trim();
-                      r.min_roll_value = raw === '' ? null : Number(raw);
-                    }
-                  "
-                />
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <!-- Searchable Mod Picker -->
-        <div class="field-block">
-          <div class="field-label">Добавить мод в цель (поиск RU / EN / теги)</div>
-          <input
-            v-model="modSearch"
-            class="input"
-            style="width: 100%"
-            placeholder="Например: Молния, Cast Speed, Урон от чар, Desecrated..."
-          />
-          <div class="mod-picker-list">
-            <div
-              v-for="fam in filteredFamilies.slice(0, 40)"
-              :key="fam.mod_group"
-              class="mod-pick-item"
-              :title="fam.primary_stat_id"
-            >
-              <div>
-                <span class="badge" :class="fam.slot === 'Prefix' ? 'badge-prefix' : 'badge-suffix'">
-                  {{ fam.slot === 'Prefix' ? 'П' : 'С' }}
-                </span>
-                <span v-if="fam.is_desecrated" class="badge badge-desecrated" style="margin-left: 4px">
-                  Бездна
-                </span>
-                <span style="margin-left: 6px">{{ formatLabel(fam.label_en, fam.label_ru, modLang) }}</span>
-                <span class="muted" style="font-size: 0.76rem; margin-left: 5px">
-                  ({{ fam.tiers.length }}T · {{ fam.tiers[0]?.roll_summary }})
-                </span>
-              </div>
-              <button
-                class="btn btn-sm"
-                :disabled="required.some((r) => r.mod_group === fam.mod_group)"
-                @click="addRequiredMod(fam)"
-              >
-                +
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- K-of-N Optional Group Editor -->
-        <div class="field-block">
-          <div class="field-label">Группы «Любые K из N» ({{ groups.length }})</div>
-          <div v-for="(g, idx) in groups" :key="idx" class="req-row">
-            <div class="row-between">
-              <strong>Нужно {{ g.required_count }} из {{ g.requirements.length }}:</strong>
-              <button class="btn btn-sm btn-crimson" @click="removeGroup(idx)">✕</button>
-            </div>
-            <div class="muted" style="font-size: 0.8rem">
-              {{
-                g.requirements
-                  .map((r) => {
-                    const f = familyByGroup(r.mod_group);
-                    return f ? `${formatLabel(f.label_en, f.label_ru, modLang)} (T${r.min_tier}-${r.max_tier})` : `#${r.mod_group}`;
-                  })
-                  .join(' · ')
-              }}
-            </div>
-          </div>
-          <div class="row-wrap" style="margin-top: 6px">
-            <label class="muted" style="font-size: 0.8rem">
-              K =
-              <input v-model.number="newGroupK" class="input" type="number" min="1" max="5" style="width: 46px" />
-            </label>
-            <select
-              multiple
-              size="3"
-              class="select"
-              style="flex: 1; min-width: 180px"
-              @change="
-                (ev) => {
-                  const sel = Array.from((ev.target as HTMLSelectElement).selectedOptions).map((o) => Number(o.value));
-                  newGroupMods = sel;
-                }
-              "
-            >
-              <option v-for="fam in catalog?.families ?? []" :key="fam.mod_group" :value="fam.mod_group">
-                [{{ fam.slot === 'Prefix' ? 'П' : 'С' }}] {{ formatLabel(fam.label_en, fam.label_ru, modLang) }}
-              </option>
-            </select>
-            <button class="btn btn-sm" :disabled="newGroupMods.length < 2" @click="addKofNGroup">
-              + Группа K/N
-            </button>
-          </div>
-        </div>
-
-        <!-- Saved Presets in SQLite -->
-        <div class="field-block">
-          <div class="field-label">Сохранённые пресеты (SQLite)</div>
-          <div class="row-wrap">
+          <button
+            v-if="selectedPresetId"
+            class="btn btn-sm btn-crimson"
+            title="Удалить выбранный пресет"
+            @click="removeSelectedPreset"
+          >
+            ✕
+          </button>
+          <button
+            v-if="!showSavePresetInput"
+            class="btn btn-sm"
+            title="Сохранить текущую цель в SQLite"
+            @click="showSavePresetInput = true"
+          >
+            + Сохранить
+          </button>
+          <template v-else>
             <input
               v-model="presetName"
-              class="input"
-              style="flex: 1"
-              placeholder="Название пресета..."
+              class="input preset-name-input"
+              placeholder="Имя пресета..."
+              @keydown.enter="saveCurrentPreset"
             />
             <button class="btn btn-sm" :disabled="!presetName.trim()" @click="saveCurrentPreset">
-              Сохранить
+              OK
             </button>
-          </div>
-          <div v-if="savedGoals.length" class="row-wrap" style="margin-top: 6px">
-            <span v-for="g in savedGoals" :key="g.id" class="preset-chip">
-              <button class="preset-load" @click="loadPreset(g)">{{ g.name }}</button>
-              <button class="preset-del" @click="removePreset(g.id)">✕</button>
-            </span>
-          </div>
+            <button class="btn btn-sm btn-ghost" @click="showSavePresetInput = false">✕</button>
+          </template>
         </div>
-      </section>
+      </div>
+    </section>
 
-      <!-- LIVE PoE 2 TOOLTIP CARD -->
-      <ItemTooltipCard
-        :class-name-ru="activeClassNameRu"
-        :class-name-en="activeClassNameEn"
-        :bases="catalog?.bases ?? []"
-        :selected-base-ids="selectedBaseIds"
-        :ilvl="ilvl"
-        :families="catalog?.families ?? []"
-        :required="required"
-        :groups="groups"
+    <!-- 2. FULL-WIDTH 3-COLUMN CRAFT-OF-EXILE WORKBENCH -->
+    <div :class="workbenchGridClass">
+      <!-- LEFT COLUMN: ALL PREFIXES -->
+      <ModFamilyColumn
+        title="Префиксы"
+        slot-kind="Prefix"
+        :families="prefixFamilies"
+        :selected-groups="selectedRequiredSet"
+        :kof-n-groups="kofnGroupSet"
         :mod-lang="modLang"
+        :collapsed="prefixCollapsed"
+        :manual-ilvl="effectiveManualIlvlForHint"
+        @update:collapsed="(v) => (prefixCollapsed = v)"
+        @add-required="addRequiredMod"
+        @toggle-kofn="toggleModForKofN"
       />
 
-      <!-- LIVE CTRL+C COPILOT -->
-      <section class="panel">
-        <div class="panel-header">
-          <h3>Копайлот (Ctrl+C из игры)</h3>
-          <label class="row-wrap" style="font-size: 0.8rem; cursor: pointer">
-            <input
-              v-model="useClipboardStart"
-              type="checkbox"
-              :disabled="!liveClipboard?.can_use_as_start"
-            />
-            <span>Начать с моего предмета</span>
-          </label>
-        </div>
-
-        <div v-if="liveClipboard" class="copilot-card">
-          <div class="row-between">
-            <strong>
-              {{ liveClipboard.parsed.name ?? liveClipboard.matched_base_name_ru ?? liveClipboard.parsed.base_type }}
-            </strong>
-            <span class="badge" :class="liveClipboard.can_use_as_start ? 'badge-ok' : 'badge-danger'">
-              {{ liveClipboard.can_use_as_start ? 'Готов к крафту' : 'Заблокирован' }}
+      <!-- CENTER COLUMN: TARGET ITEM CARD + SETTINGS + TIER/ROLL SLIDERS + CTA -->
+      <div class="wb-center stack-v">
+        <!-- Prominent Continue Mode (Ctrl+C) Card -->
+        <section v-if="craftMode === 'continue'" class="panel copilot-mode-panel">
+          <div class="panel-header" style="margin-bottom: 8px">
+            <h3>Ваш предмет для докрафта (Ctrl+C)</h3>
+            <span
+              class="badge"
+              :class="liveClipboard?.can_use_as_start ? 'badge-ok' : 'badge-warn'"
+            >
+              {{ liveClipboard?.can_use_as_start ? 'Готов к докрафту' : 'Ожидание предмета' }}
             </span>
           </div>
-          <div class="muted" style="font-size: 0.78rem; margin: 3px 0 6px">
-            {{ liveClipboard.parsed.base_type }} · ilvl {{ liveClipboard.parsed.item_level ?? '?' }} ·
-            {{ liveClipboard.parsed.raw_rarity }}
-          </div>
-          <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 6px">
-            {{ liveClipboard.block_reason }}
-          </div>
-          <div
-            v-for="(m, i) in liveClipboard.matched_affixes"
-            :key="i"
-            class="poe-mod-line"
-            :class="{ fractured: m.provenance === 'Fractured', desecrated: m.provenance === 'Desecrated' }"
-            style="text-align: left; font-size: 0.82rem"
-          >
-            [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
-            <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
-          </div>
-          <div v-for="(u, i) in liveClipboard.unmatched_mods" :key="`u-${i}`" class="muted" style="font-size: 0.78rem; color: #f39997">
-            ? Не распознан: {{ u }}
-          </div>
-        </div>
-        <div v-else class="muted" style="font-size: 0.82rem; margin-bottom: 8px">
-          Нажмите <kbd>Ctrl+C</kbd> на жезле в Path of Exile 2 (подхватится автоматически) или вставьте текст предмета ниже:
-        </div>
 
-        <textarea
-          v-model="manualClipboardText"
-          class="textarea"
-          rows="3"
-          style="width: 100%; margin-top: 6px; font-size: 0.78rem"
-          placeholder="Вставьте текст Ctrl+C предмета из PoE 2..."
+          <div v-if="liveClipboard" class="copilot-card">
+            <div class="row-between">
+              <strong>
+                {{
+                  liveClipboard.parsed.name ??
+                  liveClipboard.matched_base_name_ru ??
+                  liveClipboard.parsed.base_type
+                }}
+              </strong>
+              <span class="badge badge-fractured mono">
+                ilvl {{ liveClipboard.parsed.item_level ?? '?' }} (зафиксирован)
+              </span>
+            </div>
+            <div class="muted" style="font-size: 0.78rem; margin: 3px 0 6px">
+              {{ liveClipboard.parsed.base_type }} · {{ liveClipboard.parsed.raw_rarity }}
+            </div>
+            <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 6px">
+              {{ liveClipboard.block_reason }}
+            </div>
+            <div
+              v-for="(m, i) in liveClipboard.matched_affixes"
+              :key="i"
+              class="poe-mod-line"
+              :class="{
+                fractured: m.provenance === 'Fractured',
+                desecrated: m.provenance === 'Desecrated',
+              }"
+              style="text-align: left; font-size: 0.81rem"
+            >
+              [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
+              <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
+            </div>
+            <div
+              v-for="(u, i) in liveClipboard.unmatched_mods"
+              :key="`u-${i}`"
+              class="muted"
+              style="font-size: 0.77rem; color: #f39997"
+            >
+              ? Не распознан: {{ u }}
+            </div>
+          </div>
+          <div v-else class="muted" style="font-size: 0.81rem; margin-bottom: 6px">
+            Нажмите <kbd>Ctrl+C</kbd> на предмете в Path of Exile 2 (подхватится по SSE автоматически) или вставьте текст ниже:
+          </div>
+
+          <textarea
+            v-model="manualClipboardText"
+            class="textarea"
+            rows="3"
+            style="width: 100%; margin-top: 6px; font-size: 0.78rem"
+            placeholder="Вставьте текст Ctrl+C предмета из PoE 2..."
+          />
+          <div class="row-between" style="margin-top: 6px">
+            <span v-if="clipboardError" style="color: #f39997; font-size: 0.78rem">{{ clipboardError }}</span>
+            <span v-else class="muted" style="font-size: 0.74rem">Пассивный перехват (без чтения памяти)</span>
+            <button class="btn btn-sm" @click="parseManualClipboard">Разобрать предмет</button>
+          </div>
+        </section>
+
+        <!-- Live PoE 2 Gothic Item Card -->
+        <ItemTooltipCard
+          :class-name-ru="activeClassNameRu"
+          :class-name-en="activeClassNameEn"
+          :bases="catalog?.bases ?? []"
+          :selected-base-ids="selectedBaseIds"
+          :auto-base="craftMode === 'scratch' && autoBase"
+          :resolved-base-key="solveResult?.best_base_key ?? null"
+          :ilvl="ilvl"
+          :auto-ilvl="craftMode === 'scratch' && autoIlvl"
+          :resolved-ilvl="solveResult?.auto_ilvl_chosen ?? null"
+          :min-goal-ilvl="minGoalIlvl"
+          :families="catalog?.families ?? []"
+          :required="required"
+          :groups="groups"
+          :mod-lang="modLang"
+          :mode="craftMode"
+          :live-clipboard="liveClipboard"
         />
-        <div class="row-between" style="margin-top: 6px">
-          <span v-if="clipboardError" style="color: #f39997; font-size: 0.8rem">{{ clipboardError }}</span>
-          <span v-else class="muted" style="font-size: 0.76rem">Пассивный перехват (без чтения памяти)</span>
-          <button class="btn btn-sm" @click="parseManualClipboard">Разобрать предмет</button>
-        </div>
-      </section>
-    </div>
 
-    <!-- RIGHT / MAIN COLUMN: SOLVER CONTROLS & RESULTS -->
-    <div class="stack-v">
-      <!-- Solver Parameters Bar -->
-      <section class="panel">
-        <div class="solver-controls">
-          <div class="ctrl-item">
-            <label class="field-label">Бюджет</label>
-            <div class="row-wrap">
-              <input v-model.number="budget" class="input" type="number" min="1" step="1" style="width: 90px" />
-              <select v-model="budgetUnit" class="select">
-                <option value="div">Divine</option>
-                <option value="ex">Exalted</option>
-              </select>
+        <!-- Center Settings: Auto-Base, Auto-ilvl, Target Mods with Sliders, K-of-N, Solve CTA -->
+        <section class="panel center-config-panel">
+          <!-- Auto-Base & Auto-ilvl Toggles -->
+          <div class="auto-settings-box">
+            <div class="auto-row">
+              <label class="toggle-line" :class="{ disabled: craftMode === 'continue' }">
+                <input
+                  v-model="autoBase"
+                  type="checkbox"
+                  :disabled="craftMode === 'continue'"
+                />
+                <span>
+                  <strong>Автоподбор лучшей базы</strong>
+                  <span class="muted"> (любая подходящая)</span>
+                </span>
+              </label>
+              <button
+                v-if="craftMode === 'scratch' && autoBase"
+                type="button"
+                class="link-btn"
+                @click="autoBase = false"
+              >
+                Выбрать конкретные базы
+              </button>
+            </div>
+
+            <!-- Manual Base Chips with full PoE 2 Hover Tooltip -->
+            <div v-if="craftMode === 'scratch' && !autoBase" class="base-picker-drawer">
+              <div class="field-label" style="margin-bottom: 5px">
+                Базы {{ activeClassNameRu }} (наведите для свойств и артов)
+              </div>
+              <div class="base-chips">
+                <button
+                  v-for="b in catalog?.bases ?? []"
+                  :key="b.id"
+                  type="button"
+                  class="base-chip"
+                  :class="{ active: selectedBaseKeys.includes(b.id) }"
+                  @click="toggleBase(b.id)"
+                  @mouseenter="showBaseTooltip(b, $event)"
+                  @mouseleave="hideBaseTooltip"
+                  @focus="showBaseTooltip(b, $event)"
+                  @blur="hideBaseTooltip"
+                >
+                  <GameIcon :icon-file="b.icon_file" :alt="b.name_en" :size="20" kind="wand" />
+                  <span>{{ formatLabel(b.name_en, b.name_ru, modLang) }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="auto-row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(90, 70, 44, 0.25)">
+              <label class="toggle-line" :class="{ disabled: craftMode === 'continue' }">
+                <input
+                  v-model="autoIlvl"
+                  type="checkbox"
+                  :disabled="craftMode === 'continue'"
+                />
+                <span>
+                  <strong>Авто-оптимальный ilvl</strong>
+                  <span v-if="craftMode === 'continue'" class="muted">
+                    (зафиксирован: {{ liveClipboard?.parsed.item_level ?? '—' }})
+                  </span>
+                </span>
+              </label>
+              <span
+                class="ilvl-hint-pill mono"
+                :class="{ 'ilvl-hint-pill--bad': minGoalIlvl === null }"
+                title="Оценка минимального ilvl для естественного выпадения тиров с положительным весом (эссенции и Бездна могут обходить естественный ilvl; точный оптимум считает решатель)"
+              >
+                <template v-if="minGoalIlvl === null">
+                  Порог ролла невозможен!
+                </template>
+                <template v-else-if="minGoalIlvl === 0">
+                  Источник: <strong>Эссенция / Бездна</strong>
+                </template>
+                <template v-else>
+                  Ест. дроп ilvl ≥ <strong>{{ minGoalIlvl }}</strong>
+                </template>
+              </span>
+            </div>
+
+            <div v-if="craftMode === 'scratch' && !autoIlvl" class="ilvl-manual-row">
+              <label class="muted" style="font-size: 0.8rem; white-space: nowrap">
+                ilvl: <strong class="mono" style="color: var(--text-gold)">{{ ilvl }}</strong>
+              </label>
+              <input v-model.number="ilvl" type="range" min="1" max="85" style="flex: 1" />
+              <input
+                v-model.number="ilvl"
+                class="input mono"
+                type="number"
+                min="1"
+                max="100"
+                style="width: 62px; padding: 3px 6px"
+              />
             </div>
           </div>
 
-          <div class="ctrl-item">
-            <label class="field-label" title="Оценка перепродажи удачного брака (2+ топовых мода) при рестарте — ограничивается ниже цены входа">
-              Продажа удачного брака (Salvage, Ex)
+          <!-- Selected Required Mods (Visual Tier Pills & Clamped Roll Sliders) -->
+          <div class="field-block" style="margin-top: 12px">
+            <div class="row-between" style="margin-bottom: 6px">
+              <span class="field-label" style="margin-bottom: 0">
+                Выбранные обязательные моды ({{ required.length }})
+              </span>
+              <span class="muted" style="font-size: 0.72rem">
+                Клик по тиру: T1..Tk · Shift+клик: точно Tk
+              </span>
+            </div>
+
+            <div v-if="!required.length" class="empty-target-hint">
+              Нажмите <strong>«+ В цель»</strong> на префиксах слева или суффиксах справа, либо выберите тир внутри семейства.
+            </div>
+
+            <div class="stack-v" style="gap: 7px">
+              <ModTargetRow
+                v-for="r in required"
+                :key="r.mod_group"
+                :req="r"
+                :family="familyByGroup(r.mod_group)"
+                :mod-lang="modLang"
+                @remove="removeRequiredMod(r.mod_group)"
+              />
+            </div>
+          </div>
+
+          <!-- Collapsible K-of-N Groups Section -->
+          <div class="kofn-drawer">
+            <button
+              type="button"
+              class="kofn-toggle-head"
+              @click="kofnExpanded = !kofnExpanded"
+            >
+              <span>
+                {{ kofnExpanded ? '▾' : '▸' }} Группы «Любые K из N» ({{ groups.length }})
+                <span v-if="newGroupMods.length" class="badge badge-prefix" style="margin-left: 6px">
+                  черновик: {{ newGroupMods.length }}
+                </span>
+              </span>
+              <span class="muted" style="font-size: 0.73rem">
+                {{ kofnExpanded ? 'Свернуть' : 'Настроить' }}
+              </span>
+            </button>
+
+            <div v-if="kofnExpanded" class="kofn-body">
+              <!-- Draft K-of-N builder fed by "+ K/N" buttons in left/right columns -->
+              <div class="kofn-builder">
+                <div class="muted" style="font-size: 0.77rem; margin-bottom: 6px">
+                  Нажмите <strong>«+ K/N»</strong> у 2+ модов в колонках Префиксов/Суффиксов, чтобы собрать группу:
+                </div>
+                <div v-if="newGroupMods.length" class="row-wrap" style="margin-bottom: 7px; gap: 5px">
+                  <span v-for="mg in newGroupMods" :key="`draft-${mg}`" class="draft-chip">
+                    {{
+                      familyByGroup(mg)
+                        ? formatLabel(familyByGroup(mg)!.label_en, familyByGroup(mg)!.label_ru, modLang)
+                        : `#${mg}`
+                    }}
+                    <button
+                      type="button"
+                      class="draft-chip-x"
+                      @click="newGroupMods = newGroupMods.filter((x) => x !== mg)"
+                    >
+                      ✕
+                    </button>
+                  </span>
+                </div>
+                <div class="row-wrap" style="gap: 8px">
+                  <label class="muted" style="font-size: 0.78rem">
+                    Нужно совпадений K =
+                    <input
+                      v-model.number="newGroupK"
+                      class="input mono"
+                      type="number"
+                      min="1"
+                      :max="Math.max(1, newGroupMods.length)"
+                      style="width: 50px; padding: 3px 6px; margin-left: 4px"
+                    />
+                  </label>
+                  <button
+                    class="btn btn-sm"
+                    :disabled="newGroupMods.length < 2"
+                    @click="addKofNGroup"
+                  >
+                    + Создать группу ({{ newGroupK }} из {{ newGroupMods.length }})
+                  </button>
+                </div>
+              </div>
+
+              <!-- Active K-of-N Groups -->
+              <div v-for="(g, gi) in groups" :key="`grp-${gi}`" class="kofn-group-box">
+                <div class="row-between" style="margin-bottom: 6px">
+                  <div class="row-wrap" style="gap: 6px">
+                    <strong style="font-size: 0.82rem; color: var(--text-gold)">
+                      Любые
+                    </strong>
+                    <input
+                      v-model.number="g.required_count"
+                      class="input mono"
+                      type="number"
+                      min="1"
+                      :max="g.requirements.length"
+                      style="width: 48px; padding: 2px 5px; font-size: 0.78rem"
+                    />
+                    <strong style="font-size: 0.82rem; color: var(--text-gold)">
+                      из {{ g.requirements.length }}
+                    </strong>
+                  </div>
+                  <button class="btn btn-sm btn-crimson" @click="removeGroup(gi)">Удалить группу</button>
+                </div>
+                <div class="stack-v" style="gap: 6px">
+                  <ModTargetRow
+                    v-for="r in g.requirements"
+                    :key="`g-${gi}-${r.mod_group}`"
+                    :req="r"
+                    :family="familyByGroup(r.mod_group)"
+                    :mod-lang="modLang"
+                    compact
+                    @remove="removeModFromGroup(gi, r.mod_group)"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Compact Solver Controls + Real Buy-vs-Craft Checkbox + Primary CTA -->
+          <div class="solve-footer-box">
+            <label class="trade-check-toggle">
+              <input v-model="checkTradeBases" type="checkbox" />
+              <span>
+                <strong>Проверить реальные заготовки на PoE2 Trade</strong>
+                <span class="muted"> (покупка vs крафт, кэш 5 мин)</span>
+              </span>
             </label>
-            <input
-              v-model.number="salvageGoodMissEx"
-              class="input mono"
-              type="number"
-              min="0"
-              step="10"
-              style="width: 110px"
-            />
-          </div>
 
-          <div class="ctrl-item" style="min-width: 190px">
-            <label class="field-label">Приоритет: Дёшево ↔ Быстро ({{ speedPriority }}%)</label>
-            <input v-model.number="speedPriority" type="range" min="0" max="100" style="width: 100%" />
-          </div>
+            <div class="compact-params-grid">
+              <div class="param-cell">
+                <label class="field-label">Бюджет</label>
+                <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap">
+                  <input
+                    v-model.number="budget"
+                    class="input mono"
+                    type="number"
+                    min="1"
+                    step="1"
+                    style="width: 72px; padding: 4px 6px"
+                  />
+                  <select v-model="budgetUnit" class="select" style="padding: 4px 6px">
+                    <option value="div">Div</option>
+                    <option value="ex">Ex</option>
+                  </select>
+                </div>
+              </div>
 
-          <div class="ctrl-item">
-            <label class="field-label">Механики PoE 2</label>
-            <div class="row-wrap" style="font-size: 0.8rem">
+              <div class="param-cell">
+                <label
+                  class="field-label"
+                  title="Оценка перепродажи удачного брака (2+ топовых мода) при рестарте"
+                >
+                  Salvage (Ex)
+                </label>
+                <input
+                  v-model.number="salvageGoodMissEx"
+                  class="input mono"
+                  type="number"
+                  min="0"
+                  step="10"
+                  style="width: 82px; padding: 4px 6px"
+                />
+              </div>
+
+              <div class="param-cell param-cell--wide">
+                <label class="field-label">
+                  Дёшево ↔ Быстро (<span class="mono">{{ speedPriority }}%</span>)
+                </label>
+                <input v-model.number="speedPriority" type="range" min="0" max="100" style="width: 100%" />
+              </div>
+            </div>
+
+            <div class="mech-toggles">
               <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
               <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
               <label><input v-model="allowHomogenising" type="checkbox" /> Homogenising</label>
             </div>
+
+            <button
+              class="btn btn-primary solve-cta-btn"
+              :disabled="solving"
+              @click="runSolve(true)"
+            >
+              {{ solving ? 'РАССЧИТЫВАЕМ ОПТИМАЛЬНЫЙ ГРАФ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
+            </button>
+
+            <div v-if="solveError" class="alert alert-error" style="margin-top: 8px">
+              {{ solveError }}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: ALL SUFFIXES -->
+      <ModFamilyColumn
+        title="Суффиксы"
+        slot-kind="Suffix"
+        :families="suffixFamilies"
+        :selected-groups="selectedRequiredSet"
+        :kof-n-groups="kofnGroupSet"
+        :mod-lang="modLang"
+        :collapsed="suffixCollapsed"
+        :manual-ilvl="effectiveManualIlvlForHint"
+        @update:collapsed="(v) => (suffixCollapsed = v)"
+        @add-required="addRequiredMod"
+        @toggle-kofn="toggleModForKofN"
+      />
+    </div>
+
+    <!-- 3. SPACIOUS FULL-WIDTH RESULTS & INTERACTIVE MASTER BELOW WORKBENCH -->
+    <section
+      v-if="solveResult && activeStrategy"
+      ref="resultsAnchorRef"
+      class="results-section stack-v"
+    >
+      <!-- Auto-Selection & Market Verdict Banner -->
+      <div class="panel verdict-banner">
+        <div class="verdict-main">
+          <div class="row-wrap" style="gap: 12px">
+            <GameIcon
+              :icon-file="solveResult.best_base_icon_file"
+              :alt="solveResult.best_base_name_en"
+              :size="42"
+              kind="wand"
+            />
+            <div>
+              <div class="verdict-kicker">Вердикт оптимизатора</div>
+              <div class="verdict-headline">
+                Лучшая база:
+                <strong>
+                  {{ formatLabel(solveResult.best_base_name_en, solveResult.best_base_name_ru, modLang) }}
+                </strong>
+                ·
+                <span class="mono">ilvl {{ solveResult.auto_ilvl_chosen ?? ilvl }}</span>
+                <span
+                  v-if="(solveResult.junk_tiers_cut_vs_82 ?? 0) > 0"
+                  class="badge badge-ok"
+                  style="margin-left: 8px"
+                >
+                  −{{ solveResult.junk_tiers_cut_vs_82 }} лишних тиров
+                </span>
+              </div>
+              <div
+                v-if="solveResult.selection_explanation_ru || solveResult.selection_explanation_en"
+                class="muted verdict-expl"
+              >
+                {{
+                  formatLabel(
+                    solveResult.selection_explanation_en ?? '',
+                    solveResult.selection_explanation_ru ?? '',
+                    modLang,
+                  )
+                }}
+              </div>
+            </div>
           </div>
 
-          <button class="btn btn-primary" :disabled="solving" @click="runSolve">
-            {{ solving ? 'Считаем граф...' : 'Рассчитать оптимальный крафт' }}
-          </button>
+          <div class="verdict-badges">
+            <span class="pill">
+              {{ strategyTitle(activeStrategy.kind) }}:
+              <strong class="mono">{{ formatDivShort(activeStrategy.expected_cost, divRate) }}</strong>
+            </span>
+            <span v-if="solveResult.report.truncated" class="badge badge-warn">
+              Граф ограничен ({{ solveResult.report.explored_states }})
+            </span>
+            <span v-if="solveResult.unknown_weight_tiers > 0" class="badge badge-warn">
+              Калибровка весов: {{ solveResult.unknown_weight_tiers }} тиров
+            </span>
+          </div>
         </div>
 
-        <div v-if="solveError" class="alert alert-error" style="margin-top: 10px">
-          {{ solveError }}
+        <!-- Real Trade2 Buy-vs-Craft Market Checks -->
+        <div v-if="tradeChecks.length" class="market-verdict-box">
+          <div class="row-between" style="margin-bottom: 8px; flex-wrap: wrap; gap: 8px">
+            <h3 style="font-size: 0.92rem">Сравнение: Крафт с нуля vs Покупка на PoE2 Trade</h3>
+            <div class="row-wrap" style="gap: 8px">
+              <span v-if="cheapestRouteSummary !== null" class="pill">
+                {{
+                  cheapestRouteSummary.kind === 'white_base'
+                    ? 'Крафт с нуля (белая база):'
+                    : cheapestRouteSummary.kind === 'continue_item'
+                      ? 'Докрафт вашего предмета:'
+                      : 'Лучший маршрут (с покупкой лота):'
+                }}
+                <strong class="mono">{{ formatDivShort(cheapestRouteSummary.costEx, divRate) }}</strong>
+              </span>
+              <span
+                v-if="cheapestRouteSummary !== null && cheapestRouteSummary.kind !== 'white_base'"
+                class="pill"
+                title="В этом расчёте победил докрафт или покупка лота; отдельный расчёт с белой базы не выполнялся"
+              >
+                Крафт с белой базы: <span class="muted">нет отдельной оценки</span>
+              </span>
+              <span class="muted" style="font-size: 0.77rem">
+                Только реальные живые лоты Trade2 (без выдуманных цен)
+              </span>
+            </div>
+          </div>
+
+          <div class="market-checks-grid">
+            <div
+              v-for="(chk, ci) in tradeChecks"
+              :key="`tchk-${ci}`"
+              class="trade-check-card"
+            >
+              <div class="row-between" style="gap: 8px; margin-bottom: 6px">
+                <div>
+                  <span
+                    class="badge"
+                    :class="chk.kind === 'FinishedItem' ? 'badge-ok' : 'badge-fractured'"
+                    style="margin-right: 6px"
+                  >
+                    {{ chk.kind === 'FinishedItem' ? 'Готовый предмет' : 'Fractured база' }}
+                  </span>
+                  <strong style="font-size: 0.85rem">
+                    {{ formatLabel(chk.label_en, chk.label_ru, modLang) }}
+                  </strong>
+                </div>
+                <span
+                  class="badge"
+                  :class="
+                    chk.status === 'Found'
+                      ? 'badge-ok'
+                      : chk.status === 'NoListings'
+                        ? 'badge-warn'
+                        : 'badge-danger'
+                  "
+                >
+                  {{ tradeCheckBadgeText(chk) }}
+                </span>
+              </div>
+
+              <div
+                v-if="chk.status === 'NoListings' && chk.top_listings.length"
+                class="muted"
+                style="font-size: 0.75rem; color: #f3c169; margin-bottom: 6px"
+              >
+                Найдено {{ chk.total_listings }} сырых лотов, но 0 прошли строгую проверку тиров/роллов цели (ниже справочные лоты — не учтены в расчёте):
+              </div>
+
+              <div v-if="chk.top_listings.length" class="check-listings">
+                <div
+                  v-for="lot in chk.top_listings.slice(0, 3)"
+                  :key="lot.listing_id"
+                  class="check-lot-row"
+                  :class="{ 'check-lot-row--unverified': chk.status !== 'Found' }"
+                >
+                  <div class="row-between" style="gap: 6px">
+                    <span class="lot-name">
+                      {{ lot.item_name || lot.base_type }}
+                      <span class="muted mono">ilvl {{ lot.ilvl }}</span>
+                    </span>
+                    <div class="row-wrap" style="gap: 4px">
+                      <span
+                        v-if="chk.status !== 'Found'"
+                        class="badge badge-warn"
+                        style="font-size: 0.64rem; padding: 1px 4px"
+                      >
+                        Не подтверждён
+                      </span>
+                      <span v-if="lot.price" class="mono lot-price">
+                        {{ lot.price.amount }} {{ lot.price.currency }}
+                      </span>
+                      <span v-if="lot.price?.price_type === '~price'" class="badge badge-ok" style="font-size: 0.65rem; padding: 1px 4px">
+                        BUYOUT
+                      </span>
+                    </div>
+                  </div>
+                  <div class="lot-mods">
+                    <span
+                      v-for="(m, mi) in lot.fractured_mods"
+                      :key="`lf-${mi}`"
+                      class="lot-mod lot-mod--frac"
+                    >
+                      [Frac] {{ m }}
+                    </span>
+                    <span
+                      v-for="(m, mi) in lot.explicit_mods.slice(0, 3)"
+                      :key="`le-${mi}`"
+                      class="lot-mod"
+                    >
+                      {{ m }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="chk.browser_url" style="margin-top: 8px">
+                <a
+                  :href="chk.browser_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn-sm"
+                >
+                  Открыть на Trade2 ↗
+                </a>
+              </div>
+            </div>
+          </div>
         </div>
+      </div>
+
+      <!-- Results View Switcher (Tab A: Interactive Master vs Tab B: Full Plan) -->
+      <div class="results-tabs-bar" role="tablist">
+        <button
+          type="button"
+          class="res-tab-btn"
+          :class="{ active: resultsTab === 'wizard' }"
+          @click="resultsTab = 'wizard'"
+        >
+          Пошаговый мастер крафта (Интерактивный)
+        </button>
+        <button
+          type="button"
+          class="res-tab-btn"
+          :class="{ active: resultsTab === 'plan' }"
+          @click="resultsTab = 'plan'"
+        >
+          Полный план, валюта и риск
+        </button>
+      </div>
+
+      <!-- TAB A: INTERACTIVE STEP-BY-STEP CRAFTING MASTER (v-show preserves live session & Undo!) -->
+      <section v-if="lastSolvedRequest && catalog" v-show="resultsTab === 'wizard'" class="panel">
+        <CraftMasterWizard
+          :solve-request="lastSolvedRequest"
+          :solve-response="solveResult"
+          :solve-run-id="solveRunId"
+          :catalog="catalog"
+          :mod-lang="modLang"
+          :mode="craftMode"
+          :live-clipboard="liveClipboard"
+          @clipboard-updated="(p) => emit('clipboard-updated', p)"
+        />
       </section>
 
-      <template v-if="solveResult && activeStrategy">
-        <!-- Truncation / Unknown Weight Notices -->
-        <div class="row-wrap">
-          <span class="pill">
-            Лучшая база: <strong>{{ formatLabel(solveResult.best_base_name_en, solveResult.best_base_name_ru, modLang) }}</strong>
-          </span>
-          <span class="pill">
-            Состояний графа: <strong>{{ solveResult.report.explored_states }}</strong>
-          </span>
-          <span v-if="solveResult.report.truncated" class="badge badge-warn">
-            Граф ограничен ({{ solveResult.report.explored_states }} состояний) — часть редких веток усечена
-          </span>
-          <span v-if="solveResult.unknown_weight_tiers > 0" class="badge badge-warn">
-            Часть весов из калибровки ({{ solveResult.unknown_weight_tiers }} тиров) — проверьте чувствительность
-          </span>
-        </div>
-
-        <!-- Pareto & Risk-Sensitive Strategy Cards -->
+      <!-- TAB B: FULL PLAN, CURRENCY BREAKDOWN, RISK & BREAK-EVEN -->
+      <template v-if="resultsTab === 'plan'">
+        <!-- 5 Single-Row Pareto Strategy Cards -->
         <section class="strategy-grid">
           <button
             v-for="s in solveResult.report.strategies"
@@ -1426,7 +2016,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </button>
         </section>
 
-        <!-- Step-by-Step Decision Tree -->
+        <!-- Concrete Step-by-Step Decision Tree -->
         <section class="panel">
           <div class="panel-header">
             <h3>Пошаговое дерево действий — {{ strategyTitle(activeStrategy.kind) }}</h3>
@@ -1436,8 +2026,8 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </div>
 
           <div class="plan-list">
-            <div v-for="(step, idx) in activeStrategy.plan_steps.slice(0, 12)" :key="step.state_id" class="plan-step">
-              <div class="row-between">
+            <div v-for="(step, idx) in concretePlanSteps" :key="`${step.state_id}-${idx}`" class="plan-step">
+              <div class="row-between" style="flex-wrap: wrap; gap: 8px">
                 <div class="row-wrap" style="gap: 7px">
                   <span class="step-num">{{ idx + 1 }}</span>
                   <GameIcon
@@ -1453,8 +2043,19 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
                     Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
                   </span>
                 </div>
-                <div class="mono muted" style="font-size: 0.78rem">
-                  ×{{ step.expected_visits.toFixed(2) }} · шаг {{ formatDivShort(step.step_cost, divRate) }}
+                <div class="row-wrap" style="gap: 8px">
+                  <a
+                    v-if="step.trade_browser_url"
+                    :href="step.trade_browser_url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="btn btn-sm"
+                  >
+                    Открыть на Trade2 ↗
+                  </a>
+                  <span class="mono muted" style="font-size: 0.78rem">
+                    ×{{ step.expected_visits.toFixed(2) }} · шаг {{ formatDivShort(step.step_cost, divRate) }}
+                  </span>
                 </div>
               </div>
               <div v-if="step.branches.length" class="branch-list">
@@ -1473,158 +2074,159 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </div>
         </section>
 
-        <!-- Currency Breakdown Table vs Wallet -->
-        <section class="panel">
-          <div class="panel-header">
-            <h3>Точный расход валют (сравнение с кошельком)</h3>
-            <span class="muted" style="font-size: 0.8rem">Точное решение (I − Pᵀ)v = e₀</span>
-          </div>
-          <table class="gothic-table">
-            <thead>
-              <tr>
-                <th>Валюта / Заготовка</th>
-                <th>Ожидаемо</th>
-                <th>Стоимость</th>
-                <th>В кошельке</th>
-                <th>Статус</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in activeStrategy.breakdown" :key="row.name_en">
-                <td>
-                  <div class="row-wrap" style="gap: 8px">
-                    <GameIcon
-                      :icon-file="iconForBreakdown(row.name_en)"
-                      :alt="row.name_en"
-                      :size="22"
-                      :kind="iconKindForBreakdown(row.name_en)"
-                    />
-                    <span>{{ formatLabel(row.name_en, row.name_ru, modLang) }}</span>
-                  </div>
-                </td>
-                <td class="mono">{{ row.expected_qty.toFixed(2) }}</td>
-                <td class="mono">{{ formatCost(row.expected_cost, divRate) }}</td>
-                <td class="mono">{{ row.expected_cost < 0 ? '—' : walletHave(row.name_en).toFixed(0) }}</td>
-                <td>
-                  <span v-if="row.expected_cost < 0" class="badge badge-ok">
-                    Кредит (продажа)
-                  </span>
-                  <span
-                    v-else-if="walletHave(row.name_en) >= row.expected_qty"
-                    class="badge badge-ok"
-                  >
-                    Хватает
-                  </span>
-                  <span v-else class="badge badge-warn">
-                    Докупить {{ Math.ceil(row.expected_qty - walletHave(row.name_en)) }}
-                  </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </section>
-
-        <!-- Monte Carlo Risk & Weight Sensitivity -->
-        <section class="panel">
-          <div class="panel-header">
-            <h3>Анализ риска (Monte Carlo · {{ activeStrategy.monte_carlo.rollouts_completed }} прогонов)</h3>
-            <span
-              class="badge"
-              :class="solveResult.report.sensitivity.route_changed ? 'badge-warn' : 'badge-ok'"
-            >
-              Чувствительность ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
-              {{ solveResult.report.sensitivity.route_changed ? 'маршрут меняется!' : 'маршрут устойчив' }}
-            </span>
-          </div>
-
-          <div class="mc-track" title="Межквартильный размах P25–P75, медиана P50 и линия вашего бюджета">
-            <div
-              class="mc-iqr"
-              :style="{
-                left: mcPct(activeStrategy.monte_carlo.p10, mcScaleMax),
-                width: mcPct(activeStrategy.monte_carlo.p90 - activeStrategy.monte_carlo.p10, mcScaleMax),
-              }"
-            />
-            <div
-              class="mc-median"
-              :style="{ left: mcPct(activeStrategy.monte_carlo.p50, mcScaleMax) }"
-            />
-            <div
-              class="mc-budget-line"
-              :style="{ left: mcPct(budgetEx, mcScaleMax) }"
-            />
-          </div>
-
-          <div class="mc-cells">
-            <div class="mc-cell"><div class="k">P10 (везение)</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p10, divRate) }}</div></div>
-            <div class="mc-cell"><div class="k">P50 (медиана)</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p50, divRate) }}</div></div>
-            <div class="mc-cell"><div class="k">P75</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p75, divRate) }}</div></div>
-            <div class="mc-cell"><div class="k">P90 (невезение)</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</div></div>
-            <div class="mc-cell"><div class="k">P99</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p99, divRate) }}</div></div>
-            <div class="mc-cell"><div class="k">CVaR 90</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.cvar_90, divRate) }}</div></div>
-            <div class="mc-cell">
-              <div class="k">Шанс в бюджет</div>
-              <div class="v" style="color: var(--text-desecrated)">
-                {{ (activeStrategy.monte_carlo.prob_within_budget * 100).toFixed(1) }}%
-              </div>
+        <!-- Currency Breakdown Table & Monte Carlo Side-by-Side on Wide Screens -->
+        <div class="results-two-col">
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Точный расход валют (сравнение с кошельком)</h3>
+              <span class="muted" style="font-size: 0.78rem">(I − Pᵀ)v = e₀</span>
             </div>
-          </div>
+            <table class="gothic-table">
+              <thead>
+                <tr>
+                  <th>Валюта / Заготовка</th>
+                  <th>Ожид.</th>
+                  <th>Стоимость</th>
+                  <th>Кошелёк</th>
+                  <th>Статус</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in activeStrategy.breakdown" :key="row.name_en">
+                  <td>
+                    <div class="row-wrap" style="gap: 8px">
+                      <GameIcon
+                        :icon-file="iconForBreakdown(row.name_en)"
+                        :alt="row.name_en"
+                        :size="22"
+                        :kind="iconKindForBreakdown(row.name_en)"
+                      />
+                      <span>{{ formatLabel(row.name_en, row.name_ru, modLang) }}</span>
+                    </div>
+                  </td>
+                  <td class="mono">{{ row.expected_qty.toFixed(2) }}</td>
+                  <td class="mono">{{ formatCost(row.expected_cost, divRate) }}</td>
+                  <td class="mono">{{ row.expected_cost < 0 ? '—' : walletHave(row.name_en).toFixed(0) }}</td>
+                  <td>
+                    <span v-if="row.expected_cost < 0" class="badge badge-ok">Кредит</span>
+                    <span v-else-if="walletHave(row.name_en) >= row.expected_qty" class="badge badge-ok">
+                      Хватает
+                    </span>
+                    <span v-else class="badge badge-warn">
+                      Докупить {{ Math.ceil(row.expected_qty - walletHave(row.name_en)) }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
 
-          <div class="muted" style="font-size: 0.78rem; margin-top: 8px">
-            Разброс стоимости при сдвиге весов целевых модов на ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
-            <strong>{{ formatDivShort(solveResult.report.sensitivity.high_expected_cost, divRate) }}</strong> ..
-            <strong>{{ formatDivShort(solveResult.report.sensitivity.low_expected_cost, divRate) }}</strong>
-          </div>
-        </section>
+          <div class="stack-v">
+            <!-- Monte Carlo Risk & Weight Sensitivity -->
+            <section class="panel">
+              <div class="panel-header">
+                <h3>Анализ риска (Monte Carlo · {{ activeStrategy.monte_carlo.rollouts_completed }})</h3>
+                <span
+                  class="badge"
+                  :class="solveResult.report.sensitivity.route_changed ? 'badge-warn' : 'badge-ok'"
+                >
+                  ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
+                  {{ solveResult.report.sensitivity.route_changed ? 'маршрут меняется!' : 'устойчив' }}
+                </span>
+              </div>
 
-        <!-- Top-3 Break-Even Entry Bases -->
-        <section class="panel">
-          <div class="panel-header">
-            <h3>Пороги покупки заготовок (Break-Even Top-3)</h3>
-            <span class="muted" style="font-size: 0.8rem">Максимальная выгодная цена покупки на рынке</span>
-          </div>
-          <div class="stack-v" style="gap: 8px">
-            <div v-for="be in topBreakEvens" :key="be.offer_id" class="be-row">
-              <div>
-                <strong>{{ formatLabel(be.name_en, be.name_ru, modLang) }}</strong>
-                <div class="muted" style="font-size: 0.8rem">
-                  <template v-if="be.one_shot_max_price !== null">
-                    Выгодно купить, если цена ≤
-                    <strong style="color: var(--text-gold)">
-                      {{ formatBreakEvenCeiling(be.one_shot_max_price, divRate) }}
-                    </strong>
-                    (текущая оценка: {{ formatDivShort(be.current_offer_price, divRate) }})
-                  </template>
-                  <template v-else-if="!be.base_reachable">
-                    Из этой заготовки цель недостижима
-                  </template>
-                  <template v-else>
-                    Базовый вариант входа (оценка: {{ formatDivShort(be.current_offer_price, divRate) }})
-                  </template>
+              <div class="mc-track" title="Размах P10–P90, медиана P50 и линия вашего бюджета">
+                <div
+                  class="mc-iqr"
+                  :style="{
+                    left: mcPct(activeStrategy.monte_carlo.p10, mcScaleMax),
+                    width: mcPct(activeStrategy.monte_carlo.p90 - activeStrategy.monte_carlo.p10, mcScaleMax),
+                  }"
+                />
+                <div
+                  class="mc-median"
+                  :style="{ left: mcPct(activeStrategy.monte_carlo.p50, mcScaleMax) }"
+                />
+                <div
+                  class="mc-budget-line"
+                  :style="{ left: mcPct(budgetEx, mcScaleMax) }"
+                />
+              </div>
+
+              <div class="mc-cells">
+                <div class="mc-cell"><div class="k">P10</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p10, divRate) }}</div></div>
+                <div class="mc-cell"><div class="k">P50 (мед.)</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p50, divRate) }}</div></div>
+                <div class="mc-cell"><div class="k">P75</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p75, divRate) }}</div></div>
+                <div class="mc-cell"><div class="k">P90</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</div></div>
+                <div class="mc-cell"><div class="k">P99</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p99, divRate) }}</div></div>
+                <div class="mc-cell"><div class="k">CVaR 90</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.cvar_90, divRate) }}</div></div>
+                <div class="mc-cell">
+                  <div class="k">В бюджет</div>
+                  <div class="v" style="color: var(--text-desecrated)">
+                    {{ (activeStrategy.monte_carlo.prob_within_budget * 100).toFixed(1) }}%
+                  </div>
                 </div>
               </div>
-              <div class="row-wrap">
-                <button
-                  class="btn btn-sm"
-                  @click="emit('check-trade', breakEvenTradeParams(be))"
-                >
-                  Проверить лоты
-                </button>
-                <button
-                  class="btn btn-sm btn-ghost"
-                  :disabled="openingTradeOfferId === be.offer_id"
-                  @click="openBreakEvenTrade2(be)"
-                >
-                  {{ openingTradeOfferId === be.offer_id ? 'Поиск...' : 'Открыть Trade2 ↗' }}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      </template>
-    </div>
 
-    <!-- FLOATING WAND BASE HOVER TOOLTIP -->
+              <div class="muted" style="font-size: 0.78rem; margin-top: 8px">
+                Чувствительность весов ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
+                <strong>{{ formatDivShort(solveResult.report.sensitivity.high_expected_cost, divRate) }}</strong> ..
+                <strong>{{ formatDivShort(solveResult.report.sensitivity.low_expected_cost, divRate) }}</strong>
+              </div>
+            </section>
+
+            <!-- Top-3 Break-Even Entry Bases -->
+            <section class="panel">
+              <div class="panel-header">
+                <h3>Пороги покупки заготовок (Break-Even Top-3)</h3>
+                <span class="muted" style="font-size: 0.78rem">Потолок выгодной покупки</span>
+              </div>
+              <div class="stack-v" style="gap: 8px">
+                <div v-for="be in topBreakEvens" :key="be.offer_id" class="be-row">
+                  <div>
+                    <strong>{{ formatLabel(be.name_en, be.name_ru, modLang) }}</strong>
+                    <div class="muted" style="font-size: 0.79rem">
+                      <template v-if="be.one_shot_max_price !== null">
+                        Выгодно, если цена ≤
+                        <strong style="color: var(--text-gold)">
+                          {{ formatBreakEvenCeiling(be.one_shot_max_price, divRate) }}
+                        </strong>
+                        <span v-if="!be.is_symbolic">
+                          (рынок: {{ formatDivShort(be.current_offer_price, divRate) }})
+                        </span>
+                      </template>
+                      <template v-else-if="!be.base_reachable">
+                        Из этой заготовки цель недостижима
+                      </template>
+                      <template v-else>
+                        Базовый вариант входа (оценка: {{ formatDivShort(be.current_offer_price, divRate) }})
+                      </template>
+                    </div>
+                  </div>
+                  <div class="row-wrap">
+                    <button
+                      class="btn btn-sm"
+                      @click="emit('check-trade', breakEvenTradeParams(be))"
+                    >
+                      Лоты
+                    </button>
+                    <button
+                      class="btn btn-sm btn-ghost"
+                      :disabled="openingTradeOfferId === be.offer_id"
+                      @click="openBreakEvenTrade2(be)"
+                    >
+                      {{ openingTradeOfferId === be.offer_id ? 'Поиск...' : 'Trade2 ↗' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </template>
+    </section>
+
+    <!-- FLOATING BASE HOVER TOOLTIP (4K PoE 2 Header + Artwork + Implicit Mods + Restrictions) -->
     <Teleport to="body">
       <div
         v-if="hoveredBase"
@@ -1637,7 +2239,10 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           <div class="poe-tooltip-name">
             {{ formatLabel(hoveredBase.name_en, hoveredBase.name_ru, modLang) }}
           </div>
-          <div v-if="modLang !== 'both' && hoveredBase.name_ru !== hoveredBase.name_en" class="poe-tooltip-base muted">
+          <div
+            v-if="modLang !== 'both' && hoveredBase.name_ru !== hoveredBase.name_en"
+            class="poe-tooltip-base muted"
+          >
             {{ modLang === 'ru' ? hoveredBase.name_en : hoveredBase.name_ru }}
           </div>
         </div>
@@ -1691,35 +2296,236 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
 </template>
 
 <style scoped>
+.workbench-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+/* 1. Top Mode & Class Strip */
+.mode-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+}
+
+.mode-strip-left,
+.mode-strip-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.segmented-mode {
+  display: inline-flex;
+  border: 1px solid var(--border-gold);
+  background: var(--bg-input);
+}
+
+.seg-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-family: var(--font-display);
+  font-size: 0.84rem;
+  letter-spacing: 0.03em;
+  transition: all 0.14s ease;
+}
+
+.seg-btn:hover {
+  color: var(--text-main);
+}
+
+.seg-btn.active {
+  background: linear-gradient(180deg, #4b371b 0%, #2b1f10 100%);
+  color: #fff2d1;
+  box-shadow: inset 0 1px 0 rgba(228, 197, 128, 0.28);
+}
+
+.clip-ready-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-desecrated);
+  box-shadow: 0 0 6px rgba(79, 209, 139, 0.8);
+}
+
+.strip-class-select {
+  min-width: 240px;
+  font-weight: 600;
+  color: var(--text-gold);
+  border-color: var(--border-bronze);
+}
+
+.preset-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.preset-select {
+  max-width: 175px;
+  font-size: 0.8rem;
+  padding: 4px 8px;
+}
+
+.preset-name-input {
+  width: 135px;
+  font-size: 0.8rem;
+  padding: 4px 7px;
+}
+
+/* 2. Full-Width 3-Column Workbench Grid */
+.wb-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 34fr) minmax(380px, 32fr) minmax(0, 34fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.wb-grid--left-collapsed {
+  grid-template-columns: 44px minmax(420px, 50fr) minmax(0, 50fr);
+}
+
+.wb-grid--right-collapsed {
+  grid-template-columns: minmax(0, 50fr) minmax(420px, 50fr) 44px;
+}
+
+.wb-grid--both-collapsed {
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+}
+
+@media (max-width: 1099px) {
+  .wb-grid,
+  .wb-grid--left-collapsed,
+  .wb-grid--right-collapsed,
+  .wb-grid--both-collapsed {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wb-center {
+  min-width: 0;
+}
+
+/* Center Panel Controls */
+.center-config-panel {
+  padding: 13px 14px;
+}
+
+.auto-settings-box {
+  padding: 9px 11px;
+  background: #100d0b;
+  border: 1px solid #3f3121;
+}
+
+.auto-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.toggle-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.toggle-line.disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-gold);
+  cursor: pointer;
+  font-size: 0.76rem;
+  text-decoration: underline;
+  padding: 0;
+}
+
+.link-btn:hover {
+  color: #fff2d1;
+}
+
+.ilvl-hint-pill {
+  font-size: 0.75rem;
+  padding: 2px 7px;
+  background: rgba(184, 148, 86, 0.12);
+  border: 1px solid #4e3d28;
+  color: var(--text-muted);
+}
+
+.ilvl-hint-pill strong {
+  color: var(--text-gold);
+}
+
+.ilvl-hint-pill--bad {
+  border-color: #8f2d2d;
+  background: var(--crimson-bg);
+  color: #f6c2c0;
+}
+
+.ilvl-manual-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.base-picker-drawer {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(107, 84, 53, 0.45);
+}
+
 .field-block {
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .field-label {
-  font-size: 0.78rem;
+  font-size: 0.74rem;
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
   display: block;
 }
 
 .base-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
 
 .base-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 9px;
+  gap: 5px;
+  padding: 4px 8px;
   background: var(--bg-input);
   border: 1px solid #3f3120;
   color: var(--text-muted);
   cursor: pointer;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
 }
 
 .base-chip.active {
@@ -1728,73 +2534,307 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   background: rgba(184, 148, 86, 0.16);
 }
 
-.req-row {
-  padding: 7px 9px;
-  background: var(--bg-input);
-  border: 1px solid #3b2f20;
-  margin-bottom: 6px;
+.base-chip:focus-visible {
+  outline: 2px solid var(--border-bright);
+  outline-offset: 2px;
 }
 
-.mod-picker-list {
-  max-height: 190px;
-  overflow-y: auto;
-  border: 1px solid #3b2f20;
-  background: var(--bg-input);
-  margin-top: 6px;
+.empty-target-hint {
+  padding: 12px 10px;
+  border: 1px dashed #4a3a26;
+  background: rgba(14, 12, 10, 0.7);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  text-align: center;
 }
 
-.mod-pick-item {
+/* K-of-N Collapsible Drawer */
+.kofn-drawer {
+  margin-top: 10px;
+  border: 1px solid #3d3021;
+  background: #100d0b;
+}
+
+.kofn-toggle-head {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  border-bottom: 1px solid rgba(90, 70, 44, 0.2);
-  font-size: 0.82rem;
-}
-
-.preset-chip {
-  display: inline-flex;
-  border: 1px solid var(--border-bronze);
-  background: var(--bg-input);
-}
-
-.preset-load,
-.preset-del {
-  border: none;
+  padding: 8px 10px;
   background: transparent;
-  padding: 3px 8px;
+  border: none;
+  color: var(--text-main);
   cursor: pointer;
-  font-size: 0.78rem;
+  font-size: 0.81rem;
+  font-weight: 600;
 }
 
-.preset-load:hover {
+.kofn-toggle-head:hover {
   color: var(--text-gold);
 }
 
-.preset-del {
-  color: var(--text-dim);
-  border-left: 1px solid #3b2f20;
-}
-
-.preset-del:hover {
-  color: #f39997;
-}
-
-.solver-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.ctrl-item {
+.kofn-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid rgba(90, 70, 44, 0.35);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
 }
 
+.kofn-builder {
+  padding: 8px;
+  background: rgba(20, 17, 13, 0.85);
+  border: 1px dashed #4a3b27;
+}
+
+.draft-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  background: rgba(121, 152, 248, 0.14);
+  border: 1px solid rgba(121, 152, 248, 0.5);
+  color: #cddbff;
+  font-size: 0.74rem;
+}
+
+.draft-chip-x {
+  border: none;
+  background: transparent;
+  color: #f39997;
+  cursor: pointer;
+  padding: 0;
+  font-size: 0.72rem;
+}
+
+.kofn-group-box {
+  padding: 8px;
+  background: rgba(18, 15, 12, 0.9);
+  border: 1px solid #483826;
+}
+
+/* Solve Footer & CTA */
+.solve-footer-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(112, 88, 55, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trade-check-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  background: rgba(184, 148, 86, 0.08);
+  border: 1px solid #5a462c;
+  cursor: pointer;
+  font-size: 0.81rem;
+}
+
+.compact-params-grid {
+  display: grid;
+  grid-template-columns: auto auto minmax(120px, 1fr);
+  gap: 10px;
+  align-items: end;
+}
+
+@media (max-width: 520px) {
+  .compact-params-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .param-cell--wide {
+    grid-column: 1 / -1;
+  }
+}
+
+.mech-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.79rem;
+  color: var(--text-muted);
+}
+
+.mech-toggles label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.solve-cta-btn {
+  width: 100%;
+  padding: 12px 18px;
+  font-size: 0.98rem;
+  letter-spacing: 0.07em;
+  box-shadow: 0 4px 18px rgba(184, 148, 86, 0.22), inset 0 1px 0 rgba(255, 242, 209, 0.25);
+}
+
+.copilot-mode-panel {
+  border-color: var(--border-gold);
+}
+
+.copilot-card {
+  padding: 8px 10px;
+  background: var(--bg-input);
+  border: 1px solid #4a3a26;
+}
+
+/* 3. Spacious Results Section */
+.results-section {
+  scroll-margin-top: 14px;
+}
+
+.verdict-banner {
+  border-color: var(--border-gold);
+  background: linear-gradient(180deg, #1d1711 0%, #120f0c 100%);
+}
+
+.verdict-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.verdict-kicker {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-muted);
+}
+
+.verdict-headline {
+  font-family: var(--font-display);
+  font-size: 1.04rem;
+  color: var(--text-gold);
+  margin-top: 2px;
+}
+
+.verdict-expl {
+  font-size: 0.82rem;
+  margin-top: 3px;
+}
+
+.verdict-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.market-verdict-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(112, 88, 55, 0.45);
+}
+
+.market-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 10px;
+}
+
+.trade-check-card {
+  padding: 10px 12px;
+  background: #0e0c0a;
+  border: 1px solid #453624;
+}
+
+.check-listings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.check-lot-row {
+  padding: 6px 8px;
+  background: #14110e;
+  border: 1px solid #33281b;
+  font-size: 0.78rem;
+}
+
+.check-lot-row--unverified {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.lot-name {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.lot-price {
+  color: var(--text-gold);
+  font-weight: 700;
+}
+
+.lot-mods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 3px;
+}
+
+.lot-mod {
+  font-size: 0.74rem;
+  color: var(--text-magic);
+}
+
+.lot-mod--frac {
+  color: var(--text-fractured);
+  font-weight: 600;
+}
+
+.results-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.res-tab-btn {
+  padding: 10px 18px;
+  background: linear-gradient(180deg, #1b1611, #120f0c);
+  border: 1px solid #4c3b25;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  letter-spacing: 0.04em;
+  transition: all 0.14s ease;
+}
+
+.res-tab-btn:hover {
+  border-color: var(--border-gold);
+  color: var(--text-main);
+}
+
+.res-tab-btn.active {
+  background: linear-gradient(180deg, #3c2e19 0%, #1e170e 100%);
+  border-color: var(--border-bright);
+  color: #fff2d1;
+  box-shadow: 0 0 14px rgba(200, 164, 100, 0.22);
+}
+
+.results-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .results-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Plan Steps & Break-Even */
 .plan-list {
   display: flex;
   flex-direction: column;
@@ -1814,7 +2854,6 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   justify-content: center;
   width: 21px;
   height: 21px;
-  margin-right: 7px;
   border: 1px solid var(--border-gold);
   color: var(--text-gold);
   font-size: 0.76rem;
@@ -1851,17 +2890,16 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   border: 1px solid #3e3121;
 }
 
-.copilot-card {
-  padding: 8px 10px;
-  background: var(--bg-input);
-  border: 1px solid #4a3a26;
+.same-policy-badge {
+  font-size: 0.68rem;
+  padding: 1px 5px;
+  border: 1px solid #4d3e2a;
+  color: var(--text-dim);
+  background: rgba(20, 17, 13, 0.7);
+  white-space: nowrap;
 }
 
-.base-chip:focus-visible {
-  outline: 2px solid var(--border-bright);
-  outline-offset: 2px;
-}
-
+/* Floating Base Hover Tooltip */
 .wand-hover-tooltip {
   position: fixed;
   width: 310px;
@@ -1923,20 +2961,5 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   flex-wrap: wrap;
   justify-content: center;
   gap: 5px;
-}
-
-.class-select {
-  font-weight: 600;
-  color: var(--text-gold);
-  border-color: var(--border-bronze);
-}
-
-.same-policy-badge {
-  font-size: 0.68rem;
-  padding: 1px 5px;
-  border: 1px solid #4d3e2a;
-  color: var(--text-dim);
-  background: rgba(20, 17, 13, 0.7);
-  white-space: nowrap;
 }
 </style>

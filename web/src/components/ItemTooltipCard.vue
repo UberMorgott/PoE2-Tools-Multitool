@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { formatLabel } from '../api';
 import type {
+  ClipboardMatchResponse,
   ModLangMode,
   SolveGroupReqInput,
   SolveModReqInput,
@@ -15,16 +16,85 @@ const props = defineProps<{
   classNameEn?: string;
   bases: WandBaseDto[];
   selectedBaseIds: number[];
+  autoBase?: boolean;
+  resolvedBaseKey?: string | null;
   ilvl: number;
+  autoIlvl?: boolean;
+  resolvedIlvl?: number | null;
+  minGoalIlvl?: number | null;
   families: WandModFamilyDto[];
   required: SolveModReqInput[];
   groups: SolveGroupReqInput[];
   modLang: ModLangMode;
+  mode?: 'scratch' | 'continue';
+  liveClipboard?: ClipboardMatchResponse | null;
 }>();
 
-const primaryBase = computed(() => {
-  const firstId = props.selectedBaseIds[0];
-  return props.bases.find((b) => b.base_id === firstId) ?? props.bases[0] ?? null;
+const artFailed = ref(false);
+
+const primaryBase = computed<WandBaseDto | null>(() => {
+  if (props.mode === 'continue' && props.liveClipboard?.matched_base_id) {
+    const clipBase = props.bases.find((b) => b.base_id === props.liveClipboard?.matched_base_id);
+    if (clipBase) return clipBase;
+  }
+  if (props.resolvedBaseKey) {
+    const solved = props.bases.find((b) => b.id === props.resolvedBaseKey);
+    if (solved) return solved;
+  }
+  if (!props.autoBase) {
+    const firstId = props.selectedBaseIds[0];
+    const manual = props.bases.find((b) => b.base_id === firstId);
+    if (manual) return manual;
+  }
+  return props.bases[0] ?? null;
+});
+
+watch(
+  () => primaryBase.value?.icon_file,
+  () => {
+    artFailed.value = false;
+  },
+);
+
+const headerBaseLine = computed(() => {
+  if (props.mode === 'continue' && props.liveClipboard?.can_use_as_start) {
+    return (
+      props.liveClipboard.parsed.name ||
+      (primaryBase.value
+        ? formatLabel(primaryBase.value.name_en, primaryBase.value.name_ru, props.modLang)
+        : props.liveClipboard.parsed.base_type)
+    );
+  }
+  if (props.autoBase) {
+    if (props.resolvedBaseKey && primaryBase.value) {
+      return `Авто: ${formatLabel(primaryBase.value.name_en, primaryBase.value.name_ru, props.modLang)}`;
+    }
+    return `Автоподбор лучшей базы (${props.classNameRu || 'Жезлы'})`;
+  }
+  if (primaryBase.value) {
+    const extra = props.selectedBaseIds.length > 1 ? ` (+${props.selectedBaseIds.length - 1})` : '';
+    return `${formatLabel(primaryBase.value.name_en, primaryBase.value.name_ru, props.modLang)}${extra}`;
+  }
+  return `Любая база (${props.classNameRu || 'Жезлы'})`;
+});
+
+const displayIlvlLabel = computed(() => {
+  if (props.mode === 'continue' && props.liveClipboard?.parsed.item_level) {
+    return `${props.liveClipboard.parsed.item_level} (из Ctrl+C)`;
+  }
+  if (props.autoIlvl) {
+    if (props.resolvedIlvl) {
+      return `${props.resolvedIlvl} (авто-оптимальный)`;
+    }
+    if (props.minGoalIlvl === null) {
+      return 'Невозможный порог ролла';
+    }
+    if (props.minGoalIlvl === 0) {
+      return 'Авто (Эссенция / Бездна)';
+    }
+    return `Авто (ест. дроп ≥ ${props.minGoalIlvl ?? 1})`;
+  }
+  return String(props.ilvl);
 });
 
 function familyOf(group: number): WandModFamilyDto | undefined {
@@ -54,38 +124,47 @@ const requiredSuffixes = computed(() =>
 </script>
 
 <template>
-  <div class="poe-tooltip">
+  <div class="poe-tooltip target-card">
     <div class="poe-tooltip-header poe-tooltip-header--rare">
-      <div class="poe-tooltip-name">Целевой предмет · {{ classNameRu || 'Жезлы' }}</div>
-      <div class="poe-tooltip-base">
-        <template v-if="primaryBase">
-          {{ formatLabel(primaryBase.name_en, primaryBase.name_ru, modLang) }}
-          <span v-if="selectedBaseIds.length > 1" class="muted">
-            (+{{ selectedBaseIds.length - 1 }} баз)
-          </span>
-        </template>
-        <template v-else>Любая база ({{ classNameRu || 'Жезлы' }})</template>
+      <div class="poe-tooltip-name">
+        {{ mode === 'continue' ? 'Цель докрафта' : 'Целевой предмет' }} · {{ classNameRu || 'Жезлы' }}
       </div>
+      <div class="poe-tooltip-base">{{ headerBaseLine }}</div>
     </div>
 
     <div class="poe-tooltip-body">
       <div class="tooltip-icon-row">
-        <GameIcon
-          :icon-file="primaryBase?.icon_file"
-          :alt="primaryBase?.name_en ?? classNameEn ?? 'Wand'"
-          :size="46"
-          kind="wand"
-        />
+        <div class="item-art-box">
+          <img
+            v-if="primaryBase?.icon_file && !artFailed"
+            :src="`/assets/game/icons/${encodeURIComponent(primaryBase.icon_file)}`"
+            :alt="primaryBase.name_en"
+            class="item-art-img"
+            @error="artFailed = true"
+          />
+          <GameIcon
+            v-else
+            :icon-file="null"
+            :alt="primaryBase?.name_en ?? classNameEn ?? 'Item'"
+            :size="54"
+            kind="wand"
+          />
+        </div>
         <div class="tooltip-meta">
-          <div>Класс: <strong>{{ classNameRu || 'Жезлы' }} ({{ classNameEn || 'Wands' }})</strong></div>
-          <div>Уровень предмета (ilvl): <strong>{{ ilvl }}</strong></div>
+          <div>Класс: <strong>{{ classNameRu || 'Жезлы' }}</strong></div>
+          <div>Уровень (ilvl): <strong class="mono">{{ displayIlvlLabel }}</strong></div>
+          <div>
+            Слоты цели:
+            <strong class="mono">{{ requiredPrefixes.length }}/3 П</strong> ·
+            <strong class="mono">{{ requiredSuffixes.length }}/3 С</strong>
+          </div>
         </div>
       </div>
 
       <div class="poe-sep poe-sep--rare" />
 
-      <div v-if="!required.length && !groups.length" class="muted" style="font-size: 0.83rem">
-        Добавьте обязательные моды или группу «K из N» ниже
+      <div v-if="!required.length && !groups.length" class="muted" style="font-size: 0.83rem; padding: 6px 0">
+        Выберите префиксы слева и суффиксы справа, чтобы собрать цель крафта
       </div>
 
       <template v-if="requiredPrefixes.length">
@@ -103,12 +182,12 @@ const requiredSuffixes = computed(() =>
           <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
             ≥ {{ item.req.min_roll_value }}
           </span>
-          <span v-if="item.fam?.is_desecrated" class="tag-pill">(desecrated)</span>
+          <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
         </div>
       </template>
 
       <template v-if="requiredSuffixes.length">
-        <div class="poe-sep poe-sep--rare" v-if="requiredPrefixes.length" />
+        <div v-if="requiredPrefixes.length" class="poe-sep poe-sep--rare" />
         <div class="slot-cap">Суффиксы ({{ requiredSuffixes.length }}/3)</div>
         <div
           v-for="item in requiredSuffixes"
@@ -123,7 +202,7 @@ const requiredSuffixes = computed(() =>
           <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
             ≥ {{ item.req.min_roll_value }}
           </span>
-          <span v-if="item.fam?.is_desecrated" class="tag-pill">(desecrated)</span>
+          <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
         </div>
       </template>
 
@@ -138,8 +217,14 @@ const requiredSuffixes = computed(() =>
             :key="`g-${gi}-${r.mod_group}`"
             class="poe-mod-line group"
           >
-            • {{ familyOf(r.mod_group) ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang) : `#${r.mod_group}` }}
+            •
+            {{
+              familyOf(r.mod_group)
+                ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang)
+                : `#${r.mod_group}`
+            }}
             <span class="mod-tier-note">[T{{ r.min_tier }}–T{{ r.max_tier }}]</span>
+            <span v-if="r.min_roll_value !== null" class="mod-roll-note">≥ {{ r.min_roll_value }}</span>
           </div>
         </div>
       </template>
@@ -148,6 +233,10 @@ const requiredSuffixes = computed(() =>
 </template>
 
 <style scoped>
+.target-card {
+  width: 100%;
+}
+
 .tooltip-icon-row {
   display: flex;
   align-items: center;
@@ -156,10 +245,33 @@ const requiredSuffixes = computed(() =>
   margin: 2px 0;
 }
 
+.item-art-box {
+  width: 64px;
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle, rgba(184, 148, 86, 0.14) 0%, rgba(12, 10, 9, 0.6) 75%);
+  border: 1px solid #3c2f1e;
+  flex-shrink: 0;
+}
+
+.item-art-img {
+  max-width: 56px;
+  max-height: 70px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 3px 8px rgba(228, 197, 128, 0.32));
+}
+
 .tooltip-meta {
   text-align: left;
-  font-size: 0.82rem;
+  font-size: 0.81rem;
   color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .tooltip-meta strong {
@@ -175,13 +287,13 @@ const requiredSuffixes = computed(() =>
 }
 
 .mod-tier-note {
-  font-size: 0.78rem;
+  font-size: 0.77rem;
   color: var(--text-muted);
   margin-left: 4px;
 }
 
 .mod-roll-note {
-  font-size: 0.78rem;
+  font-size: 0.77rem;
   color: var(--text-gold);
   margin-left: 4px;
   font-weight: 600;

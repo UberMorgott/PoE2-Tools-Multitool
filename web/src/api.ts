@@ -1,5 +1,7 @@
 import type {
   ClipboardMatchResponse,
+  CopilotStepRequest,
+  CopilotStepResponse,
   HotkeySettingsResponse,
   ItemClassSummaryDto,
   ModLangMode,
@@ -158,6 +160,12 @@ export const api = {
     }),
   solve: (req: SolveRequest, signal?: AbortSignal) =>
     apiFetch<SolveResponse>('/api/solve', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    }),
+  copilotStep: (req: CopilotStepRequest, signal?: AbortSignal) =>
+    apiFetch<CopilotStepResponse>('/api/copilot/step', {
       method: 'POST',
       body: JSON.stringify(req),
       signal,

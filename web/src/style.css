@@ -68,7 +68,7 @@ textarea {
 
 /* Header & Navigation */
 .app-shell {
-  max-width: 1580px;
+  max-width: 1680px;
   margin: 0 auto;
   padding: 14px 18px 56px;
 }
@@ -913,7 +913,7 @@ input[type='range']:disabled {
 }
 
 .telemetry-inner {
-  max-width: 1580px;
+  max-width: 1680px;
   width: 100%;
   margin: 0 auto;
   display: flex;
