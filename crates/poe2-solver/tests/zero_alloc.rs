@@ -397,6 +397,42 @@ fn verify_built_wand_graph_zero_alloc() {
         wand_risk.certainty_equivalent_cost >= sol.expected_cost - 1e-6
             && wand_risk.certainty_equivalent_cost.is_finite()
     );
+
+    // 7b. Built Wand graph with signed-cost salvage edges (`salvage_good_miss_ex = 300.0`)
+    //     exercising signed Howard PI + hub-cut/BiCGSTAB + SPFA budget DP with 0 heap allocations.
+    let salv_cfg = CraftSolveConfig {
+        salvage_good_miss_ex: 300.0,
+        ..CraftSolveConfig::default()
+    };
+    let built_salv = build_wand_craft_graph(&pool, &salv_cfg).unwrap();
+    let mut salv_scratch = SolverScratch::for_graph(&built_salv.graph, 32);
+    let mut salv_totals = vec![0.0f64; built_salv.graph.num_currencies()];
+
+    let salv_sol = measure_zero_alloc("wand_graph salvage=300 solve_ssp", || {
+        solve_ssp(
+            &built_salv.graph,
+            0.0,
+            SspConfig::default(),
+            &mut salv_scratch,
+        )
+        .unwrap()
+    });
+    assert!(salv_sol.expected_cost > 0.0 && salv_sol.expected_cost.is_finite());
+
+    let salv_br = measure_zero_alloc("wand_graph salvage=300 breakdown", || {
+        compute_currency_breakdown_from_scratch(
+            &built_salv.graph,
+            &mut salv_scratch,
+            &mut salv_totals,
+        )
+        .unwrap()
+    });
+    assert!((salv_br.expected_currency_cost - salv_sol.expected_cost).abs() < 1e-6);
+
+    let salv_budget = measure_zero_alloc("wand_graph salvage=300 budget_risk", || {
+        solve_budget_risk(&built_salv.graph, 120.0, 32, &mut salv_scratch).unwrap()
+    });
+    assert!(salv_budget.prob_within_budget > 0.0);
 }
 
 fn verify_rayon_monte_carlo_zero_alloc(

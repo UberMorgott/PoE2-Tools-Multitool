@@ -2309,4 +2309,559 @@ mod tests {
             bud8.prob_within_budget
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn signed_howard_pi_distinguishes_zero_cost_cycle_from_stochastic_negative_cycle() {
+        // 1. Codex counterexample: A -> GOAL (5e-13), A -> B (-1e6), B -> A (+1e6).
+        //    Exact cycle cost is 0.0 (NOT negative!), even though `1e6 + 5e-13 == 1e6` in f64
+        //    (so sub-ULP exit may yield ImproperPolicy, never UnboundedSalvageCycle).
+        let zero_cycle_large_offset = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 2, 3, 3],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![5e-13, -1e6, 1e6],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc_zero = SolverScratch::for_graph(&zero_cycle_large_offset, 4);
+        let res_zero = solve_ssp(
+            &zero_cycle_large_offset,
+            0.0,
+            SspConfig::default(),
+            &mut sc_zero,
+        );
+        assert_ne!(
+            res_zero,
+            Err(SolverError::UnboundedSalvageCycle),
+            "exact zero-cost cycle (-1e6 + 1e6) must never be misclassified as UnboundedSalvageCycle"
+        );
+
+        // 1b. Above-ULP exit (1.0) with same (-1e6 + 1e6) zero-cost cycle must solve to Ok(1.0).
+        let mut zero_cycle_resolvable = zero_cycle_large_offset;
+        zero_cycle_resolvable.currency_costs[0] = 1.0;
+        let sol_res = solve_ssp(
+            &zero_cycle_resolvable,
+            0.0,
+            SspConfig::default(),
+            &mut sc_zero,
+        )
+        .unwrap();
+        assert!((sol_res.expected_cost - 1.0).abs() < 1e-9);
+        assert_eq!(sc_zero.policy(3)[0], 0);
+
+        // 2. Deterministic tiny net-negative cycle hidden by large cancellation:
+        //    [-1e-9, +1e6, -1e6] -> exact sum is -1e-9 < 0 (must return UnboundedSalvageCycle!).
+        let cancel_neg_cycle = CraftGraph {
+            states: blank_states(4),
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 2, 3, 4, 4],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![1.0, -1e-9, 1e6, -1e6],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc_cancel = SolverScratch::for_graph(&cancel_neg_cycle, 4);
+        assert_eq!(
+            solve_ssp(&cancel_neg_cycle, 0.0, SspConfig::default(), &mut sc_cancel),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+
+        // 3. Slow-mixing stochastic negative cycle: costs [-2, +1], self-loop 1 - 1/65536,
+        //    switch prob 1/65536 -> embedded chain certifies UnboundedSalvageCycle immediately!
+        let p_switch = 1.0 / 65_536.0;
+        let slow_stoch_neg = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 2, 3, 3],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0 - p_switch,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: p_switch,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0 - p_switch,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: p_switch,
+                },
+            ],
+            currency_costs: vec![10.0, -2.0, 1.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc_slow = SolverScratch::for_graph(&slow_stoch_neg, 4);
+        assert_eq!(
+            solve_ssp(&slow_stoch_neg, 0.0, SspConfig::default(), &mut sc_slow),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+
+        // 4. Stochastic zero-cost cycle [[0.5, 0.5], [0.5, 0.5]] with 32,768 tiny weights (2^-56)
+        //    and costs [-1, +1] -> exact stationary cost is 0.0, MUST NOT report UnboundedSalvageCycle!
+        let tiny_w = 2.0f64.powi(-56);
+        let n_tiny = 32_768usize;
+        let rem_w = 0.5 - (n_tiny as f64) * tiny_w;
+        let mut many_outcomes = Vec::with_capacity(n_tiny + 5);
+        many_outcomes.push(Outcome {
+            next_state: 2,
+            weight: 1.0,
+        });
+        many_outcomes.push(Outcome {
+            next_state: 0,
+            weight: 0.5,
+        });
+        many_outcomes.push(Outcome {
+            next_state: 1,
+            weight: rem_w,
+        });
+        for _ in 0..n_tiny {
+            many_outcomes.push(Outcome {
+                next_state: 1,
+                weight: tiny_w,
+            });
+        }
+        let act1_end = many_outcomes.len() as u32;
+        many_outcomes.push(Outcome {
+            next_state: 0,
+            weight: 0.5,
+        });
+        many_outcomes.push(Outcome {
+            next_state: 1,
+            weight: 0.5,
+        });
+        let act2_end = many_outcomes.len() as u32;
+        let many_weight_zero = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 2, 3, 3],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: act1_end,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: act1_end,
+                    outcome_end: act2_end,
+                },
+            ],
+            outcomes: many_outcomes,
+            currency_costs: vec![1.0, -1.0, 1.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc_many = SolverScratch::for_graph(&many_weight_zero, 4);
+        assert_ne!(
+            solve_ssp(&many_weight_zero, 0.0, SspConfig::default(), &mut sc_many),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+
+        // 5. Desecration winner switch with unchanged action_id at huge scale (1e12 -> 1e12 - 1):
+        //    Howard PI must re-evaluate and return 1e12 - 1.0 (not stale 1e12.0!).
+        let desec_high_scale = CraftGraph {
+            states: blank_states(5),
+            is_goal: vec![false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 5],
+            state_action_offsets: vec![0, 1, 2, 4, 5, 5],
+            actions: vec![
+                // S0: DesecrationChoose3 choosing best of {S1, S2, S3} (k=3 => always picks min!)
+                Action {
+                    kind: ActionKind::DesecrationChoose3,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 3,
+                },
+                // S1 -> GOAL cost 1e12 (dist 1, picked first under dist ranking)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+                // S2 -> S3 (cost 0, dist 2) or S2 -> S0 (cost 1e13, creates SCC {S0, S2})
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 5,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 6,
+                },
+                // S3 -> GOAL cost 1e12 - 1.0
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 6,
+                    outcome_end: 7,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![0.0, 1e12, 1e12 - 1.0, 1e13],
+            start_state: 0,
+            goal_state: 4,
+        };
+        let mut sc_desec = SolverScratch::for_graph(&desec_high_scale, 4);
+        let sol_desec =
+            solve_ssp(&desec_high_scale, 0.0, SspConfig::default(), &mut sc_desec).unwrap();
+        assert!(
+            (sol_desec.expected_cost - (1e12 - 1.0)).abs() < 1e-3,
+            "Desecration winner switch at 1e12 must return 1e12 - 1.0, got {}",
+            sol_desec.expected_cost
+        );
+
+        // 5b. Extreme-scale Desecration winner switch (`1e16 -> 1e16 - 8`, below `8*eps*1e16`):
+        //     first Howard PI step must still re-evaluate and return `1e16 - 8.0`.
+        let mut desec_extreme = desec_high_scale;
+        desec_extreme.currency_costs[1] = 1e16;
+        desec_extreme.currency_costs[2] = 1e16 - 8.0;
+        desec_extreme.currency_costs[3] = 1e17;
+        let sol_desec_ext =
+            solve_ssp(&desec_extreme, 0.0, SspConfig::default(), &mut sc_desec).unwrap();
+        assert!(
+            (sol_desec_ext.expected_cost - (1e16 - 8.0)).abs() <= 2.0,
+            "Desecration winner switch at 1e16 must return 1e16 - 8, got {}",
+            sol_desec_ext.expected_cost
+        );
+
+        // 5c. Two 2-state cycles WITHOUT self-loops (costs -2 and +1) coupled by a `1/65536`
+        //     bridge per revolution (mean cost -0.5 < 0): grounded Poisson BiCGSTAB + Farkas
+        //     certificate must detect UnboundedSalvageCycle cleanly!
+        let p_bridge = 1.0 / 65_536.0;
+        let barbell_neg = CraftGraph {
+            states: blank_states(5),
+            is_goal: vec![false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 5],
+            state_action_offsets: vec![0, 2, 3, 4, 5, 5],
+            actions: vec![
+                // S0 -> GOAL (cost 10)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // S0 -> S1 (cost -2)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                // S1 -> (1 - p) S0 + p S2 (cost -2)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 4,
+                },
+                // S2 -> S3 (cost +1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 5,
+                },
+                // S3 -> (1 - p) S2 + p S0 (cost +1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 7,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0 - p_bridge,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: p_bridge,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0 - p_bridge,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: p_bridge,
+                },
+            ],
+            currency_costs: vec![10.0, -2.0, 1.0],
+            start_state: 0,
+            goal_state: 4,
+        };
+        let mut sc_barbell = SolverScratch::for_graph(&barbell_neg, 4);
+        assert_eq!(
+            solve_ssp(&barbell_neg, 0.0, SspConfig::default(), &mut sc_barbell),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+        // Same barbell scaled by 2^520 must stay overflow-free and return UnboundedSalvageCycle!
+        let mut barbell_huge = barbell_neg;
+        let huge_scale = 2.0f64.powi(520);
+        for c in &mut barbell_huge.currency_costs {
+            *c *= huge_scale;
+        }
+        assert_eq!(
+            solve_ssp(&barbell_huge, 0.0, SspConfig::default(), &mut sc_barbell),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+
+        // 6. Multi-branch stochastic negative-cost cycle: S0 -> 0.5*S1 + 0.5*S2 (cost 0),
+        //    S1 -> S0 (-10), S2 -> S0 (+4), S0 -> GOAL (100). Stationary cycle cost = -3 < 0!
+        let stoch_neg_cycle = CraftGraph {
+            states: blank_states(4),
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 2, 3, 4, 4],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 5,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![100.0, 0.0, -10.0, 4.0],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc_neg = SolverScratch::for_graph(&stoch_neg_cycle, 4);
+        assert_eq!(
+            solve_ssp(&stoch_neg_cycle, 0.0, SspConfig::default(), &mut sc_neg),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+    }
 }

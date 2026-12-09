@@ -349,12 +349,24 @@ fn next_policy_tarjan_neighbor(
     }
 }
 
-/// Selects the highest-in-degree non-goal state inside `policy_scc_nodes[ps_start..ps_end]`.
+/// Outcome of fast fixed-policy evaluation on an outer SCC (`evaluate_policy_fast`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum PolicyEvalOutcome {
+    /// Every policy-SCC is proper and solved to tolerance.
+    Solved,
+    /// A closed irreducible sink policy-SCC was certified strictly negative-cost.
+    ClosedNegativeCycle,
+    /// Policy had an uncertified/zero-cost closed trap or numerical evaluation fell short;
+    /// caller should roll back to the last accepted proper policy and fall back to VI.
+    Fallback,
+}
+
+/// Selects the highest-in-degree non-goal state inside `policy_scc_nodes[ps_start..ps_end]`,
+/// reading frozen `DesecrationChoose3` rankings from `scratch.prev_values`.
 fn select_policy_hub(
     graph: &CraftGraph,
     ps_start: usize,
     ps_end: usize,
-    use_dist_ranking: bool,
     scratch: &mut SolverScratch,
 ) -> Option<usize> {
     let n = graph.num_states();
@@ -366,13 +378,8 @@ fn select_policy_hub(
     }
 
     let policy_buf = core::mem::take(&mut scratch.policy);
-    let values_buf = core::mem::take(&mut scratch.values);
+    let prev_buf = core::mem::take(&mut scratch.prev_values);
     let dist_buf = core::mem::take(&mut scratch.dist);
-    let rank_vals: &[f64] = if use_dist_ranking {
-        &scratch.prev_values
-    } else {
-        &values_buf
-    };
 
     for pos in ps_start..ps_end {
         let u = scratch.policy_scc_nodes[pos] as usize;
@@ -383,7 +390,7 @@ fn select_policy_hub(
             graph,
             u,
             &policy_buf,
-            rank_vals,
+            &prev_buf,
             Some(&dist_buf),
             &mut scratch.desecration,
             |v| {
@@ -395,7 +402,7 @@ fn select_policy_hub(
     }
 
     scratch.policy = policy_buf;
-    scratch.values = values_buf;
+    scratch.prev_values = prev_buf;
     scratch.dist = dist_buf;
 
     let mut best_hub: Option<usize> = None;
@@ -468,7 +475,6 @@ fn evaluate_policy_hub_cut(
     ps_start: usize,
     ps_end: usize,
     hub: usize,
-    use_dist_ranking: bool,
     scratch: &mut SolverScratch,
 ) -> bool {
     let n = graph.num_states();
@@ -563,14 +569,9 @@ fn evaluate_policy_hub_cut(
                     ActionKind::DesecrationChoose3 => {
                         let off = scratch.policy_desec_offsets[s];
                         let probs: &[f64] = if off == u32::MAX {
-                            let rank_vals: &[f64] = if use_dist_ranking {
-                                &scratch.prev_values
-                            } else {
-                                &scratch.values
-                            };
                             desecration_winner_probs_ranked(
                                 outcomes,
-                                rank_vals,
+                                &scratch.prev_values,
                                 Some(&scratch.dist),
                                 false,
                                 &mut scratch.desecration,
@@ -698,14 +699,9 @@ fn evaluate_policy_hub_cut(
             ActionKind::DesecrationChoose3 => {
                 let off = scratch.policy_desec_offsets[hub];
                 let probs: &[f64] = if off == u32::MAX {
-                    let rank_vals: &[f64] = if use_dist_ranking {
-                        &scratch.prev_values
-                    } else {
-                        &scratch.values
-                    };
                     desecration_winner_probs_ranked(
                         outcomes,
-                        rank_vals,
+                        &scratch.prev_values,
                         Some(&scratch.dist),
                         false,
                         &mut scratch.desecration,
@@ -870,16 +866,17 @@ fn apply_policy_operator(
     true
 }
 
-/// Solves `(I - P_pi) v = c` on `scc_start..scc_end` via zero-allocation `BiCGSTAB` for
-/// multi-hub / multi-cycle non-negative-cost policies (e.g. Fractured `Annul <-> Exalt` +
-/// `Restart` cycles). Strictly verifies non-negativity and true Bellman residual after clamping.
+/// Solves `(I - P_pi) v = c` on `ps_start..ps_end` via zero-allocation `BiCGSTAB` for
+/// proper multi-hub / multi-cycle policies (both non-negative and signed-cost graphs).
+/// Reads frozen `DesecrationChoose3` rankings from `scratch.prev_values` and strictly
+/// verifies the true Bellman residual after solving.
 #[allow(clippy::too_many_lines)]
 fn evaluate_policy_bicgstab(
     graph: &CraftGraph,
     lambda_time: f64,
     ps_start: usize,
     ps_end: usize,
-    use_dist_ranking: bool,
+    allow_negative: bool,
     scratch: &mut SolverScratch,
 ) -> bool {
     let n = graph.num_states();
@@ -947,14 +944,9 @@ fn evaluate_policy_bicgstab(
                 ActionKind::DesecrationChoose3 => {
                     let off = scratch.policy_desec_offsets[s];
                     let probs: &[f64] = if off == u32::MAX {
-                        let rank_vals: &[f64] = if use_dist_ranking {
-                            &scratch.prev_values
-                        } else {
-                            &scratch.values
-                        };
                         desecration_winner_probs_ranked(
                             outcomes,
-                            rank_vals,
+                            &scratch.prev_values,
                             Some(&scratch.dist),
                             false,
                             &mut scratch.desecration,
@@ -1007,11 +999,7 @@ fn evaluate_policy_bicgstab(
     }
 
     let scc_slice = &scratch.policy_scc_nodes[ps_start..ps_end];
-    let rank_vals: &[f64] = if use_dist_ranking {
-        &scratch.prev_values
-    } else {
-        &scratch.values
-    };
+    let rank_vals: &[f64] = &scratch.prev_values;
 
     // BiCGSTAB with up to 6 restarts: warm start -> continue -> cold start (escapes huge stale
     // previous-policy warm starts) -> deterministic perturbed shadow vector (breaks symmetric
@@ -1202,14 +1190,15 @@ fn evaluate_policy_bicgstab(
         return false;
     }
 
-    // Verify finite non-negative values (clamp tiny numerical noise) and re-check true residual.
+    // Verify finite values (plus non-negativity when all step costs are non-negative)
+    // and re-check the true Bellman residual.
     for &u_u32 in scc_slice {
         let s = u_u32 as usize;
         let xv = scratch.bicg_x[s];
-        if !xv.is_finite() || xv < -1e-6 * b_inf {
+        if !xv.is_finite() || (!allow_negative && xv < -1e-6 * b_inf) {
             return false;
         }
-        if xv < 0.0 {
+        if !allow_negative && xv < 0.0 {
             scratch.bicg_x[s] = 0.0;
         }
     }
@@ -1244,37 +1233,845 @@ fn evaluate_policy_bicgstab(
     true
 }
 
+/// Returns `true` iff at least one state in `policy_scc_nodes[ps_start..ps_end]` is `GOAL`
+/// or has a positive-probability transition leaving `scratch.reachable` (using cached
+/// `policy_desec_probs` / frozen `scratch.prev_values`).
+fn policy_scc_has_exit(
+    graph: &CraftGraph,
+    ps_start: usize,
+    ps_end: usize,
+    scratch: &mut SolverScratch,
+) -> bool {
+    let start = graph.start_state as usize;
+    for pos in ps_start..ps_end {
+        let s = scratch.policy_scc_nodes[pos] as usize;
+        if graph.is_goal[s] {
+            return true;
+        }
+        let act = scratch.policy[s];
+        if act == ACTION_NONE {
+            continue;
+        }
+        if act == ACTION_SALVAGE {
+            if !scratch.reachable[start] {
+                return true;
+            }
+            continue;
+        }
+        let action = &graph.actions[act as usize];
+        let outcomes = graph.action_outcomes(action);
+        match action.kind {
+            ActionKind::Stochastic => {
+                for o in outcomes {
+                    if o.weight > 0.0 && !scratch.reachable[o.next_state as usize] {
+                        return true;
+                    }
+                }
+            }
+            ActionKind::DesecrationChoose3 => {
+                let off = scratch.policy_desec_offsets[s];
+                let probs: &[f64] = if off == u32::MAX {
+                    desecration_winner_probs_ranked(
+                        outcomes,
+                        &scratch.prev_values,
+                        Some(&scratch.dist),
+                        false,
+                        &mut scratch.desecration,
+                    );
+                    scratch.desecration.probs(outcomes.len())
+                } else {
+                    let start_i = off as usize;
+                    &scratch.policy_desec_probs[start_i..start_i + outcomes.len()]
+                };
+                for (idx, o) in outcomes.iter().enumerate() {
+                    if probs[idx] > 0.0 && !scratch.reachable[o.next_state as usize] {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, val: f64) {
+    let t = *sum + val;
+    if sum.abs() >= val.abs() {
+        *comp += (*sum - t) + val;
+    } else {
+        *comp += (val - t) + *sum;
+    }
+    *sum = t;
+}
+
+/// Error-free transformation (`a + b == sum + err` exactly in IEEE-754 arithmetic when finite).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let b_virt = s - a;
+    let a_virt = s - b_virt;
+    let b_round = b - b_virt;
+    let a_round = a - a_virt;
+    (s, a_round + b_round)
+}
+
+/// Rigorously certifies whether an irreducible closed sink policy-SCC `ps_start..ps_end`
+/// (verified to have zero exiting transitions) has strictly negative expected cycle cost `mu^T c < 0`:
+/// - For deterministic simple cycles (unique successor `v != u` at every node): uses Shewchuk's
+///   exact zero-alloc `TwoSum` floating-point expansion inside `scratch.residual[..ps_len]` so
+///   exact zero cycles (`-1e6 + 1e6`) never false-positive and tiny net-negative cycles
+///   (`-1e-9 + 1e6 - 1e6`, `-5e-13`) are certified with ZERO rounding error.
+/// - For stochastic closed sinks: eliminates self-loops analytically into the embedded chain
+///   `P_emb` (`c_emb(u) = c_u * (1 + self_w / exit_w)`, preserving `sign(mu^T c) == sign(nu^T c_emb)`
+///   even for `p = 1/65536` self-loops!) and iterates `r_{t+1} = midpoint(r_t, P_emb r_t)` using
+///   Neumaier summation with a row-length-aware rounding error bound `err_t`.
+#[allow(clippy::too_many_lines)]
+fn is_closed_policy_scc_strictly_negative(
+    graph: &CraftGraph,
+    lambda_time: f64,
+    ps_start: usize,
+    ps_end: usize,
+    scratch: &mut SolverScratch,
+) -> bool {
+    let ps_len = ps_end - ps_start;
+    if ps_len == 0 {
+        return false;
+    }
+    let start = graph.start_state as usize;
+
+    // 1. Check whether the closed SCC is a deterministic simple cycle (unique successor `v != u`
+    //    at every node). If so, sum step costs via exact Shewchuk `TwoSum` expansion (0 allocs).
+    let mut is_det_cycle = true;
+    let mut exp_len = 0usize;
+
+    for pos in ps_start..ps_end {
+        let u = scratch.policy_scc_nodes[pos] as usize;
+        if graph.is_goal[u] {
+            return false;
+        }
+        let act = scratch.policy[u];
+        if act == ACTION_NONE {
+            return false;
+        }
+        let step_cost = if act == ACTION_SALVAGE {
+            if start == u {
+                is_det_cycle = false;
+                break;
+            }
+            -graph.salvage_value[u] + lambda_time
+        } else {
+            let action = &graph.actions[act as usize];
+            let outcomes = graph.action_outcomes(action);
+            let mut distinct_succ: Option<usize> = None;
+            let mut det_ok = true;
+            match action.kind {
+                ActionKind::Stochastic => {
+                    for o in outcomes {
+                        if o.weight > 0.0 {
+                            let next = o.next_state as usize;
+                            if next == u {
+                                det_ok = false;
+                                break;
+                            }
+                            if let Some(prev) = distinct_succ {
+                                if prev != next {
+                                    det_ok = false;
+                                    break;
+                                }
+                            } else {
+                                distinct_succ = Some(next);
+                            }
+                        }
+                    }
+                }
+                ActionKind::DesecrationChoose3 => {
+                    let off = scratch.policy_desec_offsets[u];
+                    let probs: &[f64] = if off == u32::MAX {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            false,
+                            &mut scratch.desecration,
+                        );
+                        scratch.desecration.probs(outcomes.len())
+                    } else {
+                        let start_i = off as usize;
+                        &scratch.policy_desec_probs[start_i..start_i + outcomes.len()]
+                    };
+                    for (idx, o) in outcomes.iter().enumerate() {
+                        if probs[idx] > 0.0 {
+                            let next = o.next_state as usize;
+                            if next == u {
+                                det_ok = false;
+                                break;
+                            }
+                            if let Some(prev) = distinct_succ {
+                                if prev != next {
+                                    det_ok = false;
+                                    break;
+                                }
+                            } else {
+                                distinct_succ = Some(next);
+                            }
+                        }
+                    }
+                }
+            }
+            if !det_ok || distinct_succ.is_none() {
+                is_det_cycle = false;
+                break;
+            }
+            graph.action_cost(action) + lambda_time
+        };
+        if !step_cost.is_finite() {
+            return false;
+        }
+        // Shewchuk Grow-Expansion into `scratch.residual[0..exp_len]` (capacity `n >= ps_len`).
+        let mut q = step_cost;
+        let mut write = 0usize;
+        for i in 0..exp_len {
+            let (s, e) = two_sum(q, scratch.residual[i]);
+            if !s.is_finite() {
+                return false;
+            }
+            q = s;
+            if e != 0.0 {
+                scratch.residual[write] = e;
+                write += 1;
+            }
+        }
+        if q != 0.0 {
+            scratch.residual[write] = q;
+            write += 1;
+        }
+        exp_len = write;
+    }
+
+    if is_det_cycle {
+        // Non-overlapping Shewchuk expansion: sign equals the most significant component.
+        return exp_len > 0 && scratch.residual[exp_len - 1] < 0.0;
+    }
+
+    // 2. Stochastic closed sink: eliminate self-loops into the embedded chain `P_emb`
+    //    (`c_emb(u) = c_u * (1 + self_w / exit_w)`), preserving `sign(mu^T c) == sign(nu^T c_emb)`
+    //    while eliminating O(1/p) slow mixing caused by high-probability self-loops.
+    let mut max_abs_c = 0.0f64;
+    let mut max_row_len = 1usize;
+    let mut init_max = f64::NEG_INFINITY;
+    let mut init_min = f64::INFINITY;
+    for pos in ps_start..ps_end {
+        let u = scratch.policy_scc_nodes[pos] as usize;
+        if graph.is_goal[u] {
+            return false;
+        }
+        let act = scratch.policy[u];
+        if act == ACTION_NONE {
+            return false;
+        }
+        let c_emb = if act == ACTION_SALVAGE {
+            if start == u {
+                return false;
+            }
+            -graph.salvage_value[u] + lambda_time
+        } else {
+            let action = &graph.actions[act as usize];
+            let step_cost = graph.action_cost(action) + lambda_time;
+            let outcomes = graph.action_outcomes(action);
+            let mut row_len = 0usize;
+            let mut self_sum = 0.0f64;
+            let mut self_comp = 0.0f64;
+            let mut exit_sum = 0.0f64;
+            let mut exit_comp = 0.0f64;
+            match action.kind {
+                ActionKind::Stochastic => {
+                    for o in outcomes {
+                        if o.weight > 0.0 {
+                            row_len += 1;
+                            if o.next_state as usize == u {
+                                neumaier_add(&mut self_sum, &mut self_comp, o.weight);
+                            } else {
+                                neumaier_add(&mut exit_sum, &mut exit_comp, o.weight);
+                            }
+                        }
+                    }
+                }
+                ActionKind::DesecrationChoose3 => {
+                    let off = scratch.policy_desec_offsets[u];
+                    let probs: &[f64] = if off == u32::MAX {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            false,
+                            &mut scratch.desecration,
+                        );
+                        scratch.desecration.probs(outcomes.len())
+                    } else {
+                        let start_i = off as usize;
+                        &scratch.policy_desec_probs[start_i..start_i + outcomes.len()]
+                    };
+                    for (idx, o) in outcomes.iter().enumerate() {
+                        let pr = probs[idx];
+                        if pr > 0.0 {
+                            row_len += 1;
+                            if o.next_state as usize == u {
+                                neumaier_add(&mut self_sum, &mut self_comp, pr);
+                            } else {
+                                neumaier_add(&mut exit_sum, &mut exit_comp, pr);
+                            }
+                        }
+                    }
+                }
+            }
+            let self_w = self_sum + self_comp;
+            let exit_w = exit_sum + exit_comp;
+            if exit_w <= 0.0 || !exit_w.is_finite() || !self_w.is_finite() {
+                return false;
+            }
+            if row_len > max_row_len {
+                max_row_len = row_len;
+            }
+            step_cost * (1.0 + self_w / exit_w)
+        };
+        if !c_emb.is_finite() {
+            return false;
+        }
+        scratch.residual[u] = c_emb;
+        scratch.bicg_rhs[u] = c_emb;
+        if c_emb.abs() > max_abs_c {
+            max_abs_c = c_emb.abs();
+        }
+        if c_emb > init_max {
+            init_max = c_emb;
+        }
+        if c_emb < init_min {
+            init_min = c_emb;
+        }
+    }
+
+    let per_step_err = (4.0 + 2.0 * (max_row_len as f64)) * f64::EPSILON * max_abs_c;
+    if init_max < -per_step_err {
+        return true;
+    }
+    if init_min > per_step_err {
+        return false;
+    }
+
+    for step in 1..=256u32 {
+        let mut max_r = f64::NEG_INFINITY;
+        let mut min_r = f64::INFINITY;
+        for pos in ps_start..ps_end {
+            let u = scratch.policy_scc_nodes[pos] as usize;
+            let act = scratch.policy[u];
+            let p_r = if act == ACTION_SALVAGE {
+                scratch.residual[start]
+            } else {
+                let action = &graph.actions[act as usize];
+                let outcomes = graph.action_outcomes(action);
+                match action.kind {
+                    ActionKind::Stochastic => {
+                        let mut exit_sum = 0.0f64;
+                        let mut exit_comp = 0.0f64;
+                        let mut acc_sum = 0.0f64;
+                        let mut acc_comp = 0.0f64;
+                        for o in outcomes {
+                            let next = o.next_state as usize;
+                            if o.weight > 0.0 && next != u {
+                                neumaier_add(&mut exit_sum, &mut exit_comp, o.weight);
+                                neumaier_add(
+                                    &mut acc_sum,
+                                    &mut acc_comp,
+                                    o.weight * scratch.residual[next],
+                                );
+                            }
+                        }
+                        let exit_w = exit_sum + exit_comp;
+                        if exit_w <= 0.0 {
+                            return false;
+                        }
+                        (acc_sum + acc_comp) / exit_w
+                    }
+                    ActionKind::DesecrationChoose3 => {
+                        let off = scratch.policy_desec_offsets[u];
+                        let probs: &[f64] = if off == u32::MAX {
+                            desecration_winner_probs_ranked(
+                                outcomes,
+                                &scratch.prev_values,
+                                Some(&scratch.dist),
+                                false,
+                                &mut scratch.desecration,
+                            );
+                            scratch.desecration.probs(outcomes.len())
+                        } else {
+                            let start_i = off as usize;
+                            &scratch.policy_desec_probs[start_i..start_i + outcomes.len()]
+                        };
+                        let mut exit_sum = 0.0f64;
+                        let mut exit_comp = 0.0f64;
+                        let mut acc_sum = 0.0f64;
+                        let mut acc_comp = 0.0f64;
+                        for (idx, o) in outcomes.iter().enumerate() {
+                            let pr = probs[idx];
+                            let next = o.next_state as usize;
+                            if pr > 0.0 && next != u {
+                                neumaier_add(&mut exit_sum, &mut exit_comp, pr);
+                                neumaier_add(
+                                    &mut acc_sum,
+                                    &mut acc_comp,
+                                    pr * scratch.residual[next],
+                                );
+                            }
+                        }
+                        let exit_p = exit_sum + exit_comp;
+                        if exit_p <= 0.0 {
+                            return false;
+                        }
+                        (acc_sum + acc_comp) / exit_p
+                    }
+                }
+            };
+            let next_r = f64::midpoint(scratch.residual[u], p_r);
+            if !next_r.is_finite() {
+                return false;
+            }
+            scratch.next_residual[u] = next_r;
+            if next_r > max_r {
+                max_r = next_r;
+            }
+            if next_r < min_r {
+                min_r = next_r;
+            }
+        }
+        for pos in ps_start..ps_end {
+            let u = scratch.policy_scc_nodes[pos] as usize;
+            scratch.residual[u] = scratch.next_residual[u];
+        }
+        let err_t = f64::from(step + 1) * per_step_err;
+        if max_r < -err_t {
+            return true;
+        }
+        if min_r > err_t {
+            return false;
+        }
+    }
+
+    // 3. Slow-mixing multi-cluster fallback (e.g. two cycles linked by `1/65536` bridge without
+    //    self-loops): solve the grounded Poisson system `g * 1 + (I - P_emb) h = c_emb`,
+    //    `h[anchor] = 0` via zero-alloc BiCGSTAB, then certify `nu^T c_emb < 0` with an exact
+    //    a-posteriori Farkas residual check `max_u (c_emb[u] + (P_emb h)_u - h_u + err_u) < 0`.
+    certify_negative_gain_via_grounded_poisson(
+        graph,
+        ps_start,
+        ps_end,
+        max_abs_c,
+        max_row_len,
+        scratch,
+    )
+}
+
+/// Applies the grounded Poisson operator `y[u] = g + h[u] - (P_emb h)[u]` on `scc_slice` where
+/// `g = x[anchor]`, `h[anchor] = 0`, and `h[u] = x[u]` for `u != anchor`.
+#[allow(clippy::too_many_arguments)]
+fn apply_grounded_poisson_operator(
+    graph: &CraftGraph,
+    scc_slice: &[u32],
+    anchor: usize,
+    policy: &[u32],
+    rank_vals: &[f64],
+    dist: &[u32],
+    desec_offsets: &[u32],
+    desec_probs: &[f64],
+    x: &[f64],
+    out_y: &mut [f64],
+    desecration: &mut DesecrationScratch,
+) -> bool {
+    let start = graph.start_state as usize;
+    let g = x[anchor];
+    for &u_u32 in scc_slice {
+        let u = u_u32 as usize;
+        let h_u = if u == anchor { 0.0 } else { x[u] };
+        let act = policy[u];
+        let p_h = if act == ACTION_SALVAGE {
+            if start == anchor { 0.0 } else { x[start] }
+        } else if act == ACTION_NONE {
+            return false;
+        } else {
+            let action = &graph.actions[act as usize];
+            let outcomes = graph.action_outcomes(action);
+            match action.kind {
+                ActionKind::Stochastic => {
+                    let mut exit_sum = 0.0f64;
+                    let mut exit_comp = 0.0f64;
+                    let mut acc_sum = 0.0f64;
+                    let mut acc_comp = 0.0f64;
+                    for o in outcomes {
+                        let next = o.next_state as usize;
+                        if o.weight > 0.0 && next != u {
+                            neumaier_add(&mut exit_sum, &mut exit_comp, o.weight);
+                            let h_next = if next == anchor { 0.0 } else { x[next] };
+                            neumaier_add(&mut acc_sum, &mut acc_comp, o.weight * h_next);
+                        }
+                    }
+                    let exit_w = exit_sum + exit_comp;
+                    if exit_w <= 0.0 {
+                        return false;
+                    }
+                    (acc_sum + acc_comp) / exit_w
+                }
+                ActionKind::DesecrationChoose3 => {
+                    let off = desec_offsets[u];
+                    let probs: &[f64] = if off == u32::MAX {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            rank_vals,
+                            Some(dist),
+                            false,
+                            desecration,
+                        );
+                        desecration.probs(outcomes.len())
+                    } else {
+                        let start_i = off as usize;
+                        &desec_probs[start_i..start_i + outcomes.len()]
+                    };
+                    let mut exit_sum = 0.0f64;
+                    let mut exit_comp = 0.0f64;
+                    let mut acc_sum = 0.0f64;
+                    let mut acc_comp = 0.0f64;
+                    for (idx, o) in outcomes.iter().enumerate() {
+                        let pr = probs[idx];
+                        let next = o.next_state as usize;
+                        if pr > 0.0 && next != u {
+                            neumaier_add(&mut exit_sum, &mut exit_comp, pr);
+                            let h_next = if next == anchor { 0.0 } else { x[next] };
+                            neumaier_add(&mut acc_sum, &mut acc_comp, pr * h_next);
+                        }
+                    }
+                    let exit_p = exit_sum + exit_comp;
+                    if exit_p <= 0.0 {
+                        return false;
+                    }
+                    (acc_sum + acc_comp) / exit_p
+                }
+            }
+        };
+        out_y[u] = g + h_u - p_h;
+    }
+    true
+}
+
+/// Solves `g * 1 + (I - P_emb) h = c_emb / b_inf` (`h[anchor] = 0`, normalized RHS in
+/// `scratch.bicg_rhs`) via zero-alloc `BiCGSTAB`, then verifies an exact a-posteriori Farkas
+/// upper bound on `nu^T (c_emb / b_inf)` (scale-invariant for costs up to `2^520` or `2^-520`).
+#[allow(clippy::too_many_lines)]
+fn certify_negative_gain_via_grounded_poisson(
+    graph: &CraftGraph,
+    ps_start: usize,
+    ps_end: usize,
+    b_inf: f64,
+    max_row_len: usize,
+    scratch: &mut SolverScratch,
+) -> bool {
+    if !b_inf.is_finite() || b_inf <= 0.0 {
+        return false;
+    }
+    let anchor = scratch.policy_scc_nodes[ps_start] as usize;
+    let scc_slice = &scratch.policy_scc_nodes[ps_start..ps_end];
+    let start = graph.start_state as usize;
+
+    // Scale-normalize RHS by positive `b_inf` so `rho = r0^T r` never overflows/underflows
+    // even for extreme cost magnitudes (e.g. `2^520`), preserving exact sign of `nu^T c_emb`.
+    for &u_u32 in scc_slice {
+        let s = u_u32 as usize;
+        let scaled = scratch.bicg_rhs[s] / b_inf;
+        if !scaled.is_finite() {
+            return false;
+        }
+        scratch.bicg_rhs[s] = scaled;
+    }
+    let b_inf = 1.0f64;
+
+    let mut solved = false;
+    for restart in 0..3u8 {
+        for &u_u32 in scc_slice {
+            scratch.bicg_x[u_u32 as usize] = 0.0;
+        }
+        let use_perturbed = restart > 0;
+        for (idx, &u_u32) in scc_slice.iter().enumerate() {
+            let s = u_u32 as usize;
+            let r = scratch.bicg_rhs[s];
+            scratch.residual[s] = r;
+            scratch.bicg_r0[s] = if use_perturbed {
+                r * (1.0 + 0.125 * f64::from((idx as u32 + u32::from(restart)) & 7))
+            } else {
+                r
+            };
+            scratch.bicg_p[s] = 0.0;
+            scratch.bicg_v[s] = 0.0;
+        }
+
+        let mut rho_prev = 1.0f64;
+        let mut alpha = 1.0f64;
+        let mut omega = 1.0f64;
+
+        for _ in 0..400u32 {
+            let mut rho = 0.0f64;
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                rho += scratch.bicg_r0[s] * scratch.residual[s];
+            }
+            if !rho.is_finite() || rho.abs() <= 1e-300 {
+                break;
+            }
+            let beta = (rho / rho_prev) * (alpha / omega);
+            if !beta.is_finite() {
+                break;
+            }
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                scratch.bicg_p[s] =
+                    scratch.residual[s] + beta * (scratch.bicg_p[s] - omega * scratch.bicg_v[s]);
+            }
+            if !apply_grounded_poisson_operator(
+                graph,
+                scc_slice,
+                anchor,
+                &scratch.policy,
+                &scratch.prev_values,
+                &scratch.dist,
+                &scratch.policy_desec_offsets,
+                &scratch.policy_desec_probs,
+                &scratch.bicg_p,
+                &mut scratch.bicg_v,
+                &mut scratch.desecration,
+            ) {
+                return false;
+            }
+            let mut denom = 0.0f64;
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                denom += scratch.bicg_r0[s] * scratch.bicg_v[s];
+            }
+            if !denom.is_finite() || denom.abs() <= 1e-300 {
+                break;
+            }
+            alpha = rho / denom;
+            if !alpha.is_finite() {
+                break;
+            }
+            let mut half_ok = true;
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                let sv = scratch.residual[s] - alpha * scratch.bicg_v[s];
+                scratch.next_residual[s] = sv;
+                let cand_x = (scratch.bicg_x[s] + alpha * scratch.bicg_p[s]).abs();
+                let tol_s = (1e-10 * b_inf).max(32.0 * f64::EPSILON * cand_x);
+                if sv.abs() > tol_s {
+                    half_ok = false;
+                }
+            }
+            if half_ok {
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    scratch.bicg_x[s] += alpha * scratch.bicg_p[s];
+                }
+                solved = true;
+                break;
+            }
+            if !apply_grounded_poisson_operator(
+                graph,
+                scc_slice,
+                anchor,
+                &scratch.policy,
+                &scratch.prev_values,
+                &scratch.dist,
+                &scratch.policy_desec_offsets,
+                &scratch.policy_desec_probs,
+                &scratch.next_residual,
+                &mut scratch.bicg_t,
+                &mut scratch.desecration,
+            ) {
+                return false;
+            }
+            let mut tt = 0.0f64;
+            let mut ts = 0.0f64;
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                let tv = scratch.bicg_t[s];
+                tt += tv * tv;
+                ts += tv * scratch.next_residual[s];
+            }
+            if !tt.is_finite() || tt <= 1e-300 {
+                break;
+            }
+            omega = ts / tt;
+            if !omega.is_finite() || omega.abs() <= 1e-300 {
+                break;
+            }
+            let mut step_ok = true;
+            for &u_u32 in scc_slice {
+                let s = u_u32 as usize;
+                let new_x = scratch.bicg_x[s]
+                    + alpha * scratch.bicg_p[s]
+                    + omega * scratch.next_residual[s];
+                let new_r = scratch.next_residual[s] - omega * scratch.bicg_t[s];
+                scratch.bicg_x[s] = new_x;
+                scratch.residual[s] = new_r;
+                let tol_s = (1e-10 * b_inf).max(32.0 * f64::EPSILON * new_x.abs());
+                if !new_x.is_finite() || new_r.abs() > tol_s {
+                    step_ok = false;
+                }
+            }
+            rho_prev = rho;
+            if step_ok {
+                solved = true;
+                break;
+            }
+        }
+        if solved {
+            break;
+        }
+    }
+
+    if !solved {
+        return false;
+    }
+
+    // Rigorous a-posteriori Farkas certificate: for ANY finite vector `h`,
+    // `nu^T (c_emb + P_emb h - h) == nu^T c_emb`. If `res_u + err_u < 0` for EVERY `u in B`,
+    // then `nu^T c_emb < 0` is proven in exact real arithmetic!
+    let err_mult = (8.0 + 2.0 * (max_row_len as f64)) * f64::EPSILON;
+    for &u_u32 in scc_slice {
+        let u = u_u32 as usize;
+        let c_u = scratch.bicg_rhs[u];
+        let h_u = if u == anchor { 0.0 } else { scratch.bicg_x[u] };
+        if !h_u.is_finite() {
+            return false;
+        }
+        let act = scratch.policy[u];
+        let (p_h, max_succ_h) = if act == ACTION_SALVAGE {
+            let hn = if start == anchor {
+                0.0
+            } else {
+                scratch.bicg_x[start]
+            };
+            (hn, hn.abs())
+        } else if act == ACTION_NONE {
+            return false;
+        } else {
+            let action = &graph.actions[act as usize];
+            let outcomes = graph.action_outcomes(action);
+            match action.kind {
+                ActionKind::Stochastic => {
+                    let mut exit_sum = 0.0f64;
+                    let mut exit_comp = 0.0f64;
+                    let mut acc_sum = 0.0f64;
+                    let mut acc_comp = 0.0f64;
+                    let mut max_h = 0.0f64;
+                    for o in outcomes {
+                        let next = o.next_state as usize;
+                        if o.weight > 0.0 && next != u {
+                            let hn = if next == anchor {
+                                0.0
+                            } else {
+                                scratch.bicg_x[next]
+                            };
+                            if !hn.is_finite() {
+                                return false;
+                            }
+                            neumaier_add(&mut exit_sum, &mut exit_comp, o.weight);
+                            neumaier_add(&mut acc_sum, &mut acc_comp, o.weight * hn);
+                            if hn.abs() > max_h {
+                                max_h = hn.abs();
+                            }
+                        }
+                    }
+                    let exit_w = exit_sum + exit_comp;
+                    if exit_w <= 0.0 {
+                        return false;
+                    }
+                    ((acc_sum + acc_comp) / exit_w, max_h)
+                }
+                ActionKind::DesecrationChoose3 => {
+                    let off = scratch.policy_desec_offsets[u];
+                    let probs: &[f64] = if off == u32::MAX {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            false,
+                            &mut scratch.desecration,
+                        );
+                        scratch.desecration.probs(outcomes.len())
+                    } else {
+                        let start_i = off as usize;
+                        &scratch.policy_desec_probs[start_i..start_i + outcomes.len()]
+                    };
+                    let mut exit_sum = 0.0f64;
+                    let mut exit_comp = 0.0f64;
+                    let mut acc_sum = 0.0f64;
+                    let mut acc_comp = 0.0f64;
+                    let mut max_h = 0.0f64;
+                    for (idx, o) in outcomes.iter().enumerate() {
+                        let pr = probs[idx];
+                        let next = o.next_state as usize;
+                        if pr > 0.0 && next != u {
+                            let hn = if next == anchor {
+                                0.0
+                            } else {
+                                scratch.bicg_x[next]
+                            };
+                            if !hn.is_finite() {
+                                return false;
+                            }
+                            neumaier_add(&mut exit_sum, &mut exit_comp, pr);
+                            neumaier_add(&mut acc_sum, &mut acc_comp, pr * hn);
+                            if hn.abs() > max_h {
+                                max_h = hn.abs();
+                            }
+                        }
+                    }
+                    let exit_p = exit_sum + exit_comp;
+                    if exit_p <= 0.0 {
+                        return false;
+                    }
+                    ((acc_sum + acc_comp) / exit_p, max_h)
+                }
+            }
+        };
+        let res_u = c_u + (p_h - h_u);
+        let scale_u = c_u.abs() + h_u.abs() + max_succ_h;
+        let err_u = err_mult * scale_u;
+        if !res_u.is_finite() || res_u + err_u >= 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluates `scratch.policy` on `scc_start..scc_end` in reverse-topological policy-SCC order,
+/// reading frozen `DesecrationChoose3` rankings exclusively from `scratch.prev_values`.
+/// Explicitly verifies every policy-SCC has an exiting transition (both signed and non-negative
+/// graphs) and certifies strictly negative closed sinks as [`PolicyEvalOutcome::ClosedNegativeCycle`].
 #[allow(clippy::too_many_lines)]
 fn evaluate_policy_fast(
     graph: &CraftGraph,
     lambda_time: f64,
     scc_start: usize,
     scc_end: usize,
-    use_dist_ranking: bool,
+    allow_negative: bool,
     try_hub_cut: &mut bool,
     scratch: &mut SolverScratch,
-) -> bool {
+) -> PolicyEvalOutcome {
     let n = graph.num_states();
     let start = graph.start_state as usize;
-    if use_dist_ranking {
-        for s in 0..n {
-            scratch.prev_values[s] = if scratch.safe[s] {
-                f64::from(scratch.dist[s])
-            } else {
-                f64::INFINITY
-            };
-        }
-    }
-    let rank_vals: &[f64] = if use_dist_ranking {
-        &scratch.prev_values
-    } else {
-        &scratch.values
-    };
+
     cache_policy_desec_probs(
         graph,
         &scratch.scc_nodes[scc_start..scc_end],
         &scratch.policy,
-        rank_vals,
+        &scratch.prev_values,
         Some(&scratch.dist),
         &mut scratch.policy_desec_offsets,
         &mut scratch.policy_desec_probs,
@@ -1286,25 +2083,18 @@ fn evaluate_policy_fast(
     // exact 1-step or 1-hub renewal elimination without cancellation!
     let scc_buf = core::mem::take(&mut scratch.scc_nodes);
     let policy_buf = core::mem::take(&mut scratch.policy);
-    let values_buf = core::mem::take(&mut scratch.values);
     let dist_buf = core::mem::take(&mut scratch.dist);
     let prev_buf = core::mem::take(&mut scratch.prev_values);
-    let rank_ref: &[f64] = if use_dist_ranking {
-        &prev_buf
-    } else {
-        &values_buf
-    };
     let p_scc_count = compute_policy_sccs(
         graph,
         &scc_buf[scc_start..scc_end],
         &policy_buf,
-        rank_ref,
+        &prev_buf,
         Some(&dist_buf),
         scratch,
     );
     scratch.scc_nodes = scc_buf;
     scratch.policy = policy_buf;
-    scratch.values = values_buf;
     scratch.dist = dist_buf;
     scratch.prev_values = prev_buf;
 
@@ -1322,41 +2112,58 @@ fn evaluate_policy_fast(
                 continue;
             }
             let act = scratch.policy[s];
-            let q = if act == ACTION_SALVAGE {
-                if start == s {
-                    return false;
-                }
-                -graph.salvage_value[s] + lambda_time + scratch.values[start]
-            } else if act == ACTION_NONE {
-                return false;
-            } else {
-                eval_action_q_cached(
-                    graph,
-                    s,
-                    &graph.actions[act as usize],
-                    lambda_time,
-                    use_dist_ranking,
-                    scratch,
-                )
-            };
-            if !q.is_finite() {
-                return false;
+            if act == ACTION_NONE {
+                return PolicyEvalOutcome::Fallback;
             }
-            scratch.values[s] = q;
+            if act == ACTION_SALVAGE {
+                let c = -graph.salvage_value[s] + lambda_time;
+                if start == s {
+                    return if c < 0.0 {
+                        PolicyEvalOutcome::ClosedNegativeCycle
+                    } else {
+                        PolicyEvalOutcome::Fallback
+                    };
+                }
+                let q = c + scratch.values[start];
+                if !q.is_finite() {
+                    return PolicyEvalOutcome::Fallback;
+                }
+                scratch.values[s] = q;
+                continue;
+            }
+            match eval_action_q_cached_proper(
+                graph,
+                s,
+                &graph.actions[act as usize],
+                lambda_time,
+                scratch,
+            ) {
+                SingletonEval::Value(q) => {
+                    scratch.values[s] = q;
+                }
+                SingletonEval::NegativeSelfLoop => return PolicyEvalOutcome::ClosedNegativeCycle,
+                SingletonEval::Fallback => return PolicyEvalOutcome::Fallback,
+            }
             continue;
         }
 
+        // Verify this multi-state policy-SCC has at least one exiting transition (properness).
+        // Because Tarjan emits sink policy-SCCs first, zero exits proves a closed irreducible trap.
+        scratch.reachable[..n].fill(false);
+        for pos in ps_start..ps_end {
+            scratch.reachable[scratch.policy_scc_nodes[pos] as usize] = true;
+        }
+        if !policy_scc_has_exit(graph, ps_start, ps_end, scratch) {
+            if is_closed_policy_scc_strictly_negative(graph, lambda_time, ps_start, ps_end, scratch)
+            {
+                return PolicyEvalOutcome::ClosedNegativeCycle;
+            }
+            return PolicyEvalOutcome::Fallback;
+        }
+
         if *try_hub_cut
-            && let Some(hub) = select_policy_hub(graph, ps_start, ps_end, use_dist_ranking, scratch)
-            && evaluate_policy_hub_cut(
-                graph,
-                lambda_time,
-                ps_start,
-                ps_end,
-                hub,
-                use_dist_ranking,
-                scratch,
-            )
+            && let Some(hub) = select_policy_hub(graph, ps_start, ps_end, scratch)
+            && evaluate_policy_hub_cut(graph, lambda_time, ps_start, ps_end, hub, scratch)
         {
             continue;
         }
@@ -1365,49 +2172,73 @@ fn evaluate_policy_fast(
             lambda_time,
             ps_start,
             ps_end,
-            use_dist_ranking,
+            allow_negative,
             scratch,
         ) {
-            return false;
+            return PolicyEvalOutcome::Fallback;
         }
         if ps_len > 256 {
             *try_hub_cut = false;
         }
     }
-    true
+    PolicyEvalOutcome::Solved
 }
 
-fn eval_action_q_cached(
+enum SingletonEval {
+    Value(f64),
+    NegativeSelfLoop,
+    Fallback,
+}
+
+fn eval_action_q_cached_proper(
     graph: &CraftGraph,
     s: usize,
     action: &Action,
     lambda_time: f64,
-    use_dist_ranking: bool,
     scratch: &mut SolverScratch,
-) -> f64 {
+) -> SingletonEval {
     let step_cost = graph.action_cost(action) + lambda_time;
     let outcomes = graph.action_outcomes(action);
     match action.kind {
-        ActionKind::Stochastic => eval_action_q(
-            graph,
-            s,
-            action,
-            lambda_time,
-            &scratch.values,
-            &scratch.dist,
-            &mut scratch.desecration,
-        ),
+        ActionKind::Stochastic => {
+            let mut self_w = 0.0f64;
+            let mut exit_w = 0.0f64;
+            let mut exit_val = 0.0f64;
+            for o in outcomes {
+                if o.weight > 0.0 {
+                    let next = o.next_state as usize;
+                    if next == s {
+                        self_w += o.weight;
+                    } else {
+                        let v = scratch.values[next];
+                        if !v.is_finite() {
+                            return SingletonEval::Fallback;
+                        }
+                        exit_w += o.weight;
+                        exit_val += o.weight * v;
+                    }
+                }
+            }
+            if exit_w <= 0.0 {
+                return if step_cost < 0.0 {
+                    SingletonEval::NegativeSelfLoop
+                } else {
+                    SingletonEval::Fallback
+                };
+            }
+            let q = step_cost * (1.0 + self_w / exit_w) + (exit_val / exit_w);
+            if q.is_finite() {
+                SingletonEval::Value(q)
+            } else {
+                SingletonEval::Fallback
+            }
+        }
         ActionKind::DesecrationChoose3 => {
             let off = scratch.policy_desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
-                let rank_vals: &[f64] = if use_dist_ranking {
-                    &scratch.prev_values
-                } else {
-                    &scratch.values
-                };
                 desecration_winner_probs_ranked(
                     outcomes,
-                    rank_vals,
+                    &scratch.prev_values,
                     Some(&scratch.dist),
                     false,
                     &mut scratch.desecration,
@@ -1429,7 +2260,7 @@ fn eval_action_q_cached(
                     } else {
                         let v = scratch.values[next];
                         if !v.is_finite() {
-                            return v;
+                            return SingletonEval::Fallback;
                         }
                         exit_p += pr;
                         exit_val += pr * v;
@@ -1437,9 +2268,56 @@ fn eval_action_q_cached(
                 }
             }
             if exit_p <= 0.0 {
-                return f64::INFINITY;
+                return if step_cost < 0.0 {
+                    SingletonEval::NegativeSelfLoop
+                } else {
+                    SingletonEval::Fallback
+                };
             }
-            step_cost * (1.0 + self_p / exit_p) + (exit_val / exit_p)
+            let q = step_cost * (1.0 + self_p / exit_p) + (exit_val / exit_p);
+            if q.is_finite() {
+                SingletonEval::Value(q)
+            } else {
+                SingletonEval::Fallback
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `(s, act)` is a pure self-loop (`exit == 0`) with strictly negative step cost.
+fn is_pure_negative_self_loop(
+    graph: &CraftGraph,
+    s: usize,
+    act: u32,
+    lambda_time: f64,
+    rank_vals: &[f64],
+    dist: &[u32],
+    desecration: &mut DesecrationScratch,
+) -> bool {
+    let start = graph.start_state as usize;
+    if act == ACTION_NONE {
+        return false;
+    }
+    if act == ACTION_SALVAGE {
+        return start == s && (-graph.salvage_value[s] + lambda_time) < 0.0;
+    }
+    let action = &graph.actions[act as usize];
+    let step_cost = graph.action_cost(action) + lambda_time;
+    if step_cost >= 0.0 {
+        return false;
+    }
+    let outcomes = graph.action_outcomes(action);
+    match action.kind {
+        ActionKind::Stochastic => !outcomes
+            .iter()
+            .any(|o| o.weight > 0.0 && o.next_state as usize != s),
+        ActionKind::DesecrationChoose3 => {
+            desecration_winner_probs_ranked(outcomes, rank_vals, Some(dist), false, desecration);
+            let probs = desecration.probs(outcomes.len());
+            !outcomes
+                .iter()
+                .enumerate()
+                .any(|(i, o)| probs[i] > 0.0 && o.next_state as usize != s)
         }
     }
 }
@@ -1467,18 +2345,22 @@ fn solve_scc(
     }
 
     // Fast exact Howard Policy Iteration with renewal hub-cut / BiCGSTAB policy evaluation
-    // for non-negative-cost SCCs. Uses a frozen value snapshot per improvement sweep so
-    // `DesecrationChoose3` sees consistent outcome rankings across all states.
-    if !has_neg && scc_len >= 2 {
+    // for BOTH non-negative and signed-cost SCCs. Uses a frozen value snapshot (`prev_values`)
+    // across the entire improvement + evaluation step so `DesecrationChoose3` rankings never
+    // drift mid-step, and saves the last accepted proper policy in `bfs_queue` for clean rollback.
+    if scc_len >= 2 {
         let n = graph.num_states();
         let mut pi_iters = 0u32;
         let mut try_hub_cut = true;
-        for _ in 0..200u32 {
+        let mut pi_converged = false;
+        let mut desec_cache_valid = false;
+        'howard: for _ in 0..200u32 {
             pi_iters = pi_iters.saturating_add(1);
             let mut improved = false;
             let mut max_rel_diff = 0.0f64;
 
             scratch.prev_values[..n].copy_from_slice(&scratch.values[..n]);
+            scratch.bfs_queue[..n].copy_from_slice(&scratch.policy[..n]);
             for pos in scc_start..scc_end {
                 let s = scratch.scc_nodes[pos] as usize;
                 if graph.is_goal[s] {
@@ -1487,7 +2369,7 @@ fn solve_scc(
                     continue;
                 }
                 let old_v = scratch.prev_values[s];
-                let old_act = scratch.policy[s];
+                let old_act = scratch.bfs_queue[s];
                 let (best_q, best_act) = best_action_at_state(
                     graph,
                     s,
@@ -1500,15 +2382,72 @@ fn solve_scc(
                     &mut scratch.desecration,
                 );
                 if !best_q.is_finite() {
-                    return Err(SolverError::GoalUnreachable);
+                    if best_q == f64::NEG_INFINITY
+                        && best_act != ACTION_NONE
+                        && is_pure_negative_self_loop(
+                            graph,
+                            s,
+                            best_act,
+                            lambda_time,
+                            &scratch.prev_values,
+                            &scratch.dist,
+                            &mut scratch.desecration,
+                        )
+                    {
+                        return Err(SolverError::UnboundedSalvageCycle);
+                    }
+                    scratch.values[..n].copy_from_slice(&scratch.prev_values[..n]);
+                    scratch.policy[..n].copy_from_slice(&scratch.bfs_queue[..n]);
+                    if best_q == f64::INFINITY {
+                        return Err(SolverError::GoalUnreachable);
+                    }
+                    break 'howard;
                 }
-                let scale = old_v.abs().max(best_q.abs()).max(1.0);
+                let scale = old_v.abs().max(best_q.abs()).max(1e-12);
                 let rel_diff = (best_q - old_v).abs() / scale;
                 if rel_diff > max_rel_diff {
                     max_rel_diff = rel_diff;
                 }
-                // Count both action switches AND strict Desecration ranking improvements.
-                if best_act != old_act || best_q < old_v - 1e-11 * scale {
+                let mut desec_winner_changed = false;
+                if best_act == old_act
+                    && old_act != ACTION_NONE
+                    && old_act != ACTION_SALVAGE
+                    && graph.actions[old_act as usize].kind == ActionKind::DesecrationChoose3
+                {
+                    let outcomes = graph.action_outcomes(&graph.actions[old_act as usize]);
+                    let off = if desec_cache_valid {
+                        scratch.policy_desec_offsets[s]
+                    } else {
+                        u32::MAX
+                    };
+                    if off == u32::MAX {
+                        // On iter 1 (`!desec_cache_valid`) the prior evaluation used `dist`
+                        // ranking from `pi_0`, so force one exact evaluation under `values`
+                        // ranking to catch even sub-`8*eps` winner switches (e.g. `1e16 -> 1e16 - 8`).
+                        desec_winner_changed = !desec_cache_valid || best_q < old_v;
+                    } else {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            false,
+                            &mut scratch.desecration,
+                        );
+                        let new_probs = scratch.desecration.probs(outcomes.len());
+                        let cached = &scratch.policy_desec_probs
+                            [off as usize..off as usize + outcomes.len()];
+                        if new_probs
+                            .iter()
+                            .zip(cached.iter())
+                            .any(|(&a, &b)| (a - b).abs() > 0.0)
+                        {
+                            desec_winner_changed = true;
+                        }
+                    }
+                }
+                // Count action switches, Desecration winner changes (even at huge scale like
+                // 1e12 -> 1e12 - 1), and strict relative improvements.
+                if best_act != old_act || desec_winner_changed || best_q < old_v - 1e-11 * scale {
                     improved = true;
                     scratch.policy[s] = best_act;
                     scratch.values[s] = best_q;
@@ -1516,20 +2455,34 @@ fn solve_scc(
             }
 
             if !improved && max_rel_diff <= cfg.tolerance.max(1e-10) {
-                return Ok(pi_iters);
+                pi_converged = true;
+                break;
             }
 
-            if !evaluate_policy_fast(
+            match evaluate_policy_fast(
                 graph,
                 lambda_time,
                 scc_start,
                 scc_end,
-                false,
+                has_neg,
                 &mut try_hub_cut,
                 scratch,
             ) {
-                break;
+                PolicyEvalOutcome::Solved => {
+                    desec_cache_valid = true;
+                }
+                PolicyEvalOutcome::ClosedNegativeCycle => {
+                    return Err(SolverError::UnboundedSalvageCycle);
+                }
+                PolicyEvalOutcome::Fallback => {
+                    scratch.values[..n].copy_from_slice(&scratch.prev_values[..n]);
+                    scratch.policy[..n].copy_from_slice(&scratch.bfs_queue[..n]);
+                    break;
+                }
             }
+        }
+        if pi_converged {
+            return Ok(pi_iters);
         }
     }
 
@@ -1540,8 +2493,7 @@ fn solve_scc(
 
     for iter in 0..cfg.max_iters {
         iters = iters.saturating_add(1);
-        let mut max_diff = 0.0f64;
-        let mut max_abs_v = 0.0f64;
+        let mut all_within_tol = true;
         let mut cur_min_scc = f64::INFINITY;
 
         for pos in scc_start..scc_end {
@@ -1569,38 +2521,81 @@ fn solve_scc(
 
             if !best_q.is_finite() {
                 if best_q == f64::NEG_INFINITY {
-                    return Err(SolverError::UnboundedSalvageCycle);
+                    if best_act != ACTION_NONE
+                        && is_pure_negative_self_loop(
+                            graph,
+                            s,
+                            best_act,
+                            lambda_time,
+                            &scratch.values,
+                            &scratch.dist,
+                            &mut scratch.desecration,
+                        )
+                    {
+                        return Err(SolverError::UnboundedSalvageCycle);
+                    }
+                    return Err(SolverError::NonConverged);
                 }
                 return Err(SolverError::GoalUnreachable);
             }
 
             let diff = (best_q - old_v).abs();
-            if diff > max_diff {
-                max_diff = diff;
+            // Per-state local rounding bound: keeps tiny-value states strictly bounded at 1e-15
+            // while preventing large-scale states (e.g. V = 1e6 where 1 ULP > 1e-10) from stalling.
+            let local_rel = (cfg.tolerance * best_q.abs().max(1e-12)).max(1e-15);
+            let local_bound = cfg
+                .tolerance
+                .min(local_rel)
+                .max(16.0 * f64::EPSILON * best_q.abs());
+            if diff > local_bound {
+                all_within_tol = false;
             }
             scratch.values[s] = best_q;
             scratch.policy[s] = best_act;
             if best_q < cur_min_scc {
                 cur_min_scc = best_q;
             }
-            if best_q.abs() > max_abs_v {
-                max_abs_v = best_q.abs();
-            }
         }
 
-        // Strict convergence check: allow scaling for large values, but never terminate early
-        // when values are still actively drifting down on a tiny negative cycle.
-        let eff_tol = cfg.tolerance * max_abs_v.max(1e-12);
-        let effective_bound = cfg.tolerance.min(eff_tol.max(1e-15));
-        if max_diff <= effective_bound {
-            // Confirm no greedy trap with strictly negative drift is hiding below tolerance.
-            if cur_min_scc < prev_min_scc
-                && scc_has_negative_trap(graph, lambda_time, scc_start, scc_end, scratch)
-            {
+        if all_within_tol {
+            // Confirm no closed negative trap is hiding below tolerance regardless of `cur_min_scc`.
+            if scc_has_negative_trap(graph, lambda_time, scc_start, scc_end, scratch) {
                 return Err(SolverError::UnboundedSalvageCycle);
             }
-            converged = true;
-            break;
+            // Verify fresh frozen Bellman residual across the entire SCC before accepting.
+            let mut frozen_ok = true;
+            for pos in scc_start..scc_end {
+                let s = scratch.scc_nodes[pos] as usize;
+                if graph.is_goal[s] {
+                    continue;
+                }
+                let cur_v = scratch.values[s];
+                let cur_act = scratch.policy[s];
+                let (best_q, _) = best_action_at_state(
+                    graph,
+                    s,
+                    lambda_time,
+                    cur_act,
+                    cur_v,
+                    &scratch.values,
+                    &scratch.safe,
+                    &scratch.dist,
+                    &mut scratch.desecration,
+                );
+                let local_rel = (cfg.tolerance * cur_v.abs().max(1e-12)).max(1e-15);
+                let local_bound = cfg
+                    .tolerance
+                    .min(local_rel)
+                    .max(16.0 * f64::EPSILON * cur_v.abs());
+                if !best_q.is_finite() || (best_q - cur_v).abs() > local_bound {
+                    frozen_ok = false;
+                    break;
+                }
+            }
+            if frozen_ok {
+                converged = true;
+                break;
+            }
         }
 
         if iter > 0 && cur_min_scc < prev_min_scc {
@@ -1620,9 +2615,7 @@ fn solve_scc(
     }
 
     if !converged {
-        if neg_drift_streak > 0
-            && scc_has_negative_trap(graph, lambda_time, scc_start, scc_end, scratch)
-        {
+        if scc_has_negative_trap(graph, lambda_time, scc_start, scc_end, scratch) {
             return Err(SolverError::UnboundedSalvageCycle);
         }
         return Err(SolverError::NonConverged);
@@ -1978,43 +2971,6 @@ pub(crate) fn eval_action_q(
     }
 }
 
-/// Evaluates raw one-step Bellman Q(s, a) WITHOUT self-loop elimination (used for exact Jacobi
-/// negative-cycle certificates).
-#[inline]
-fn eval_action_q_one_step(
-    graph: &CraftGraph,
-    action: &Action,
-    lambda_time: f64,
-    values: &[f64],
-    dist: &[u32],
-    desecration: &mut DesecrationScratch,
-) -> f64 {
-    let step_cost = graph.action_cost(action) + lambda_time;
-    let outcomes = graph.action_outcomes(action);
-    match action.kind {
-        ActionKind::Stochastic => {
-            let mut sum_w = 0.0f64;
-            let mut acc = 0.0f64;
-            for o in outcomes {
-                if o.weight > 0.0 {
-                    let v = values[o.next_state as usize];
-                    if !v.is_finite() {
-                        return v;
-                    }
-                    sum_w += o.weight;
-                    acc += o.weight * v;
-                }
-            }
-            step_cost + acc / sum_w
-        }
-        ActionKind::DesecrationChoose3 => {
-            step_cost
-                + desecration_winner_probs_ranked(outcomes, values, Some(dist), false, desecration)
-                    .0
-        }
-    }
-}
-
 fn evaluate_initial_policy(
     graph: &CraftGraph,
     lambda_time: f64,
@@ -2023,28 +2979,55 @@ fn evaluate_initial_policy(
     has_neg: bool,
     scratch: &mut SolverScratch,
 ) -> Result<(), SolverError> {
+    let n = graph.num_states();
     let start = graph.start_state as usize;
+
+    // Freeze hop-distance ranking in `scratch.prev_values` for the entire initial proper-policy
+    // evaluation (both fast hub-cut/BiCGSTAB and Gauss-Seidel fallback) so `DesecrationChoose3`
+    // stays proper under `pi_0`.
+    for s in 0..n {
+        scratch.prev_values[s] = if scratch.safe[s] {
+            f64::from(scratch.dist[s])
+        } else {
+            f64::INFINITY
+        };
+    }
 
     for scc_idx in 0..scc_count {
         let scc_start = scratch.scc_offsets[scc_idx] as usize;
         let scc_end = scratch.scc_offsets[scc_idx + 1] as usize;
         let scc_len = scc_end - scc_start;
 
-        let mut try_hub_cut = true;
-        if !has_neg
-            && scc_len >= 2
-            && evaluate_policy_fast(
+        if scc_len >= 2 {
+            let mut try_hub_cut = true;
+            match evaluate_policy_fast(
                 graph,
                 lambda_time,
                 scc_start,
                 scc_end,
-                true,
+                has_neg,
                 &mut try_hub_cut,
                 scratch,
-            )
-        {
-            continue;
+            ) {
+                PolicyEvalOutcome::Solved => continue,
+                PolicyEvalOutcome::ClosedNegativeCycle => {
+                    return Err(SolverError::UnboundedSalvageCycle);
+                }
+                PolicyEvalOutcome::Fallback => {}
+            }
         }
+
+        // Ensure Desecration probs are cached under frozen `dist` ranking before fallback sweeps.
+        cache_policy_desec_probs(
+            graph,
+            &scratch.scc_nodes[scc_start..scc_end],
+            &scratch.policy,
+            &scratch.prev_values,
+            Some(&scratch.dist),
+            &mut scratch.policy_desec_offsets,
+            &mut scratch.policy_desec_probs,
+            &mut scratch.desecration,
+        );
 
         let mut converged = false;
         for _ in 0..cfg.max_iters {
@@ -2063,15 +3046,19 @@ fn evaluate_initial_policy(
                     }
                     -graph.salvage_value[s] + lambda_time + scratch.values[start]
                 } else {
-                    eval_action_q(
+                    match eval_action_q_cached_proper(
                         graph,
                         s,
                         &graph.actions[act as usize],
                         lambda_time,
-                        &scratch.values,
-                        &scratch.dist,
-                        &mut scratch.desecration,
-                    )
+                        scratch,
+                    ) {
+                        SingletonEval::Value(v) => v,
+                        SingletonEval::NegativeSelfLoop => {
+                            return Err(SolverError::UnboundedSalvageCycle);
+                        }
+                        SingletonEval::Fallback => return Err(SolverError::GoalUnreachable),
+                    }
                 };
                 if !q.is_finite() {
                     return Err(SolverError::GoalUnreachable);
@@ -2348,8 +3335,88 @@ pub(crate) fn is_policy_proper_from_start(graph: &CraftGraph, scratch: &mut Solv
     ok
 }
 
+/// Checks whether `scratch.bfs_queue[..trap_len]` contains any closed irreducible sink
+/// policy-SCC certified to have strictly negative expected cycle cost `mu^T c < 0`.
+fn trap_nodes_contain_negative_sink(
+    graph: &CraftGraph,
+    lambda_time: f64,
+    trap_len: usize,
+    scratch: &mut SolverScratch,
+) -> bool {
+    if trap_len == 0 {
+        return false;
+    }
+    let n = graph.num_states();
+    scratch.prev_values[..n].copy_from_slice(&scratch.values[..n]);
+
+    cache_policy_desec_probs(
+        graph,
+        &scratch.bfs_queue[..trap_len],
+        &scratch.policy,
+        &scratch.prev_values,
+        Some(&scratch.dist),
+        &mut scratch.policy_desec_offsets,
+        &mut scratch.policy_desec_probs,
+        &mut scratch.desecration,
+    );
+
+    let bfs_buf = core::mem::take(&mut scratch.bfs_queue);
+    let policy_buf = core::mem::take(&mut scratch.policy);
+    let prev_buf = core::mem::take(&mut scratch.prev_values);
+    let dist_buf = core::mem::take(&mut scratch.dist);
+    let p_scc_count = compute_policy_sccs(
+        graph,
+        &bfs_buf[..trap_len],
+        &policy_buf,
+        &prev_buf,
+        Some(&dist_buf),
+        scratch,
+    );
+    scratch.bfs_queue = bfs_buf;
+    scratch.policy = policy_buf;
+    scratch.prev_values = prev_buf;
+    scratch.dist = dist_buf;
+
+    for p_idx in 0..p_scc_count {
+        let ps_start = scratch.policy_scc_offsets[p_idx] as usize;
+        let ps_end = scratch.policy_scc_offsets[p_idx + 1] as usize;
+        let ps_len = ps_end - ps_start;
+        if ps_len == 0 {
+            continue;
+        }
+        if ps_len == 1 {
+            let s = scratch.policy_scc_nodes[ps_start] as usize;
+            if !graph.is_goal[s]
+                && is_pure_negative_self_loop(
+                    graph,
+                    s,
+                    scratch.policy[s],
+                    lambda_time,
+                    &scratch.prev_values,
+                    &scratch.dist,
+                    &mut scratch.desecration,
+                )
+            {
+                return true;
+            }
+            continue;
+        }
+
+        scratch.reachable[..n].fill(false);
+        for pos in ps_start..ps_end {
+            scratch.reachable[scratch.policy_scc_nodes[pos] as usize] = true;
+        }
+        if !policy_scc_has_exit(graph, ps_start, ps_end, scratch)
+            && is_closed_policy_scc_strictly_negative(graph, lambda_time, ps_start, ps_end, scratch)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether the current SCC contains a closed recurrent trap under `scratch.policy`
-/// with a strict negative-cost certificate (`forall u in T: Q(u) <= V[u]` and `exists u in T: Q(u) < V[u]`).
+/// with a certified strictly negative closed sink policy-SCC.
 fn scc_has_negative_trap(
     graph: &CraftGraph,
     lambda_time: f64,
@@ -2358,7 +3425,6 @@ fn scc_has_negative_trap(
     scratch: &mut SolverScratch,
 ) -> bool {
     let n = graph.num_states();
-    let start = graph.start_state as usize;
     scratch.reachable[..n].fill(false);
     scratch.can_hit_goal[..n].fill(true);
 
@@ -2397,43 +3463,15 @@ fn scc_has_negative_trap(
         }
     }
 
-    // Verify exact one-step Jacobi Bellman inequality on the closed trap T:
-    // if Q(u, pi[u], V) <= V[u] for all u in T and strictly < for at least one u in T,
-    // then for any stationary distribution mu on T, mu^T c = mu^T (Q - V) < 0 (proven negative cycle).
-    let mut has_trap = false;
-    let mut all_non_increasing = true;
-    let mut any_strict_neg = false;
+    let mut trap_len = 0usize;
     for pos in scc_start..scc_end {
         let u = scratch.scc_nodes[pos] as usize;
-        if scratch.can_hit_goal[u] || graph.is_goal[u] {
-            continue;
-        }
-        has_trap = true;
-        let act = scratch.policy[u];
-        let q = if act == ACTION_SALVAGE {
-            -graph.salvage_value[u] + lambda_time + scratch.values[start]
-        } else if act == ACTION_NONE {
-            all_non_increasing = false;
-            continue;
-        } else {
-            eval_action_q_one_step(
-                graph,
-                &graph.actions[act as usize],
-                lambda_time,
-                &scratch.values,
-                &scratch.dist,
-                &mut scratch.desecration,
-            )
-        };
-        let resid = q - scratch.values[u];
-        if resid > 0.0 {
-            all_non_increasing = false;
-        } else if resid < 0.0 {
-            any_strict_neg = true;
+        if !scratch.can_hit_goal[u] && !graph.is_goal[u] {
+            scratch.bfs_queue[trap_len] = u as u32;
+            trap_len += 1;
         }
     }
-
-    has_trap && all_non_increasing && any_strict_neg
+    trap_nodes_contain_negative_sink(graph, lambda_time, trap_len, scratch)
 }
 
 fn has_negative_cycle_on_trap(
@@ -2442,39 +3480,12 @@ fn has_negative_cycle_on_trap(
     scratch: &mut SolverScratch,
 ) -> bool {
     let n = graph.num_states();
-    let start = graph.start_state as usize;
-    let mut has_trap = false;
-    let mut all_non_increasing = true;
-    let mut any_strict_neg = false;
-
+    let mut trap_len = 0usize;
     for u in 0..n {
-        if !scratch.reachable[u] || scratch.can_hit_goal[u] || graph.is_goal[u] {
-            continue;
-        }
-        has_trap = true;
-        let act = scratch.policy[u];
-        let q = if act == ACTION_SALVAGE {
-            -graph.salvage_value[u] + lambda_time + scratch.values[start]
-        } else if act == ACTION_NONE {
-            all_non_increasing = false;
-            continue;
-        } else {
-            eval_action_q_one_step(
-                graph,
-                &graph.actions[act as usize],
-                lambda_time,
-                &scratch.values,
-                &scratch.dist,
-                &mut scratch.desecration,
-            )
-        };
-        let resid = q - scratch.values[u];
-        if resid > 0.0 {
-            all_non_increasing = false;
-        } else if resid < 0.0 {
-            any_strict_neg = true;
+        if scratch.reachable[u] && !scratch.can_hit_goal[u] && !graph.is_goal[u] {
+            scratch.bfs_queue[trap_len] = u as u32;
+            trap_len += 1;
         }
     }
-
-    has_trap && all_non_increasing && any_strict_neg
+    trap_nodes_contain_negative_sink(graph, lambda_time, trap_len, scratch)
 }

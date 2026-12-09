@@ -5489,4 +5489,138 @@ mod tests {
             "salvage breakdown mismatch: sum={sum_bd} vs cost={salv_cost}"
         );
     }
+
+    #[test]
+    fn wand_2mod_6000_states_with_salvage_300_converges_fast() {
+        let mut pool = large_steam_like_endgame_pool(true);
+        // Live-like prices (1 Div = 1212 Ex).
+        pool.prices.divine_to_exalted = 1_212.0;
+        pool.prices.divine = 1_212.0;
+        pool.prices.fracturing = 2_400.0;
+        pool.prices.annul = 80.0;
+        pool.prices.chaos = 12.0;
+        pool.prices.greater_exalted = 90.0;
+        pool.prices.perfect_exalted = 600.0;
+        pool.prices.omen_whittling = 900.0;
+        pool.prices.omen_sinistral_exalt = 180.0;
+        pool.prices.omen_dextral_exalt = 180.0;
+        pool.prices.omen_greater_exalt = 240.0;
+        pool.prices.omen_homogenising_exalt = 450.0;
+        pool.prices.omen_sinistral_annul = 300.0;
+        pool.prices.omen_dextral_annul = 300.0;
+        // Entry bases matching catalog_bridge.rs with div = 1212 Ex:
+        // white base = 0.25 * 1212 = 303 Ex, fractured #1 = 12 * 1212, fractured #2 = 6 * 1212.
+        pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: "Normal Galvanic Wand (ilvl 82)".to_owned(),
+                name_ru: "Обычный Электризующий жезл (уровень 82)".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: vec![],
+                price: 0.25 * 1_212.0,
+                repeatable: true,
+                requires_trade: true,
+            },
+            EntryBaseOffer {
+                id: "fractured_mod_100".to_owned(),
+                name_en: "Fractured T1 Spell Damage".to_owned(),
+                name_ru: "Расколотый T1 Урон от чар".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 100,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                }],
+                price: 12.0 * 1_212.0,
+                repeatable: true,
+                requires_trade: true,
+            },
+            EntryBaseOffer {
+                id: "fractured_mod_102".to_owned(),
+                name_en: "Fractured T1 Cast Speed".to_owned(),
+                name_ru: "Расколотый T1 Скорость чар".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 102,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                }],
+                price: 6.0 * 1_212.0,
+                repeatable: true,
+                requires_trade: true,
+            },
+        ];
+        // 2 required mods: Spell Damage T1-T2 (100) + Cast Speed T1-T2 (102), no optional group.
+        pool.goal.required = vec![
+            ModRequirement {
+                mod_group: 100,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+            ModRequirement {
+                mod_group: 102,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+        ];
+        pool.goal.groups.clear();
+
+        let cfg_zero = CraftSolveConfig {
+            budget: 30_000.0,
+            budget_buckets: 8,
+            trade_time_penalty: 0.0,
+            max_states: 6_000,
+            mc_rollouts: 32,
+            mc_seed: 0x5EED_CAFE,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let cfg_salvage = CraftSolveConfig {
+            salvage_good_miss_ex: 300.0,
+            ..cfg_zero
+        };
+
+        let built_zero = build_wand_craft_graph(&pool, &cfg_zero).unwrap();
+        let mut sc_z = SolverScratch::for_graph(&built_zero.graph, 1);
+        let ssp_z = solve_ssp(&built_zero.graph, 0.0, cfg_zero.ssp_config, &mut sc_z).unwrap();
+
+        let built_salv = build_wand_craft_graph(&pool, &cfg_salvage).unwrap();
+        let mut sc = SolverScratch::for_graph(&built_salv.graph, cfg_salvage.budget_buckets);
+        let ssp_s = solve_ssp(&built_salv.graph, 0.0, cfg_salvage.ssp_config, &mut sc).unwrap();
+        // Signed-cost Howard PI must converge in a handful of iterations (matching salvage=0),
+        // never falling back to 5,000..50,000-sweep VI or returning NonConverged!
+        assert!(
+            ssp_s.iterations <= 32,
+            "expected fast Howard PI convergence with salvage=300, got {} iterations",
+            ssp_s.iterations
+        );
+        assert!(
+            ssp_s.expected_cost <= ssp_z.expected_cost + 1e-6,
+            "salvage=300 cost {} exceeded salvage=0 cost {}",
+            ssp_s.expected_cost,
+            ssp_z.expected_cost
+        );
+
+        let rep_salv = solve_wand_craft(&pool, &cfg_salvage).unwrap();
+        assert!(rep_salv.explored_states <= 6_000);
+        assert_eq!(rep_salv.strategies.len(), 5);
+        let cheapest = &rep_salv.strategies[0];
+        assert!(cheapest.expected_cost.is_finite() && cheapest.expected_cost > 0.0);
+        let sum_bd: f64 = cheapest.breakdown.iter().map(|u| u.expected_cost).sum();
+        assert!(
+            (sum_bd - cheapest.expected_cost).abs() / cheapest.expected_cost.max(1.0) < 1e-6,
+            "breakdown mismatch: sum={sum_bd} vs cost={}",
+            cheapest.expected_cost
+        );
+    }
 }
