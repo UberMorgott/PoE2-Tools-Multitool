@@ -1061,3 +1061,281 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
     let _ = reloaded.join_handle.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ux_solver_upgrade_auto_base_ilvl_hidden_hub_roll_bounds_and_copilot_wizard() {
+    let dir = fresh_temp_dir("ux_copilot");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // 1. Catalog tiers MUST carry exact per-tier roll bounds & primary stat RU/EN labels.
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_dmg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap();
+    let cast_speed = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap();
+    let lightning_lvl = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "lightning_spell_skill_gem_level_+")
+        .unwrap();
+    let mana_fam = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_maximum_mana")
+        .unwrap();
+    let crit_fam = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_critical_strike_chance_+%")
+        .unwrap();
+
+    for t in spell_dmg["tiers"].as_array().unwrap() {
+        let lo = t["primary_roll_min"].as_i64().unwrap();
+        let hi = t["primary_roll_max"].as_i64().unwrap();
+        assert!(lo <= hi && hi > 0);
+        assert_ne!(t["primary_stat_label_ru"].as_str().unwrap(), "");
+        assert_ne!(t["primary_stat_label_en"].as_str().unwrap(), "");
+    }
+
+    // 2. Auto-base ("Любая база" = empty allowed_base_ids) + Auto-ilvl + check_trade_bases=false:
+    //    - Must pick Galvanic Wand for Lightning goal
+    //    - Step 1 MUST be concrete (NO `enter_market` dummy step!)
+    //    - Zero synthetic 12/6 Div offers; symbolic break-even present with `is_symbolic: true`
+    let solve_req = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [],
+        "ilvl": 82,
+        "required": [
+            { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": null },
+            { "mod_group": cast_speed["mod_group"], "min_tier": 1, "max_tier": 2, "min_roll_value": null }
+        ],
+        "groups": [],
+        "budget": 30.0,
+        "budget_unit": "div",
+        "auto_base": true,
+        "auto_ilvl": true,
+        "check_trade_bases": false,
+        "mc_rollouts": 500,
+        "max_states": 2500
+    });
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(solved["best_base_name_en"], "Galvanic Wand");
+    assert!(solved["considered_bases_count"].as_u64().unwrap() >= 5);
+    assert!(solved["auto_ilvl_chosen"].as_u64().unwrap() >= 81);
+    assert_ne!(solved["selection_explanation_ru"].as_str().unwrap(), "");
+    assert_ne!(solved["selection_explanation_en"].as_str().unwrap(), "");
+    assert_eq!(solved["trade_market_checks"].as_array().unwrap().len(), 0);
+
+    let plan_steps = solved["report"]["strategies"][0]["plan_steps"]
+        .as_array()
+        .unwrap();
+    assert_ne!(plan_steps.len(), 0);
+    assert!(
+        !plan_steps.iter().any(|s| s["action_id"] == "enter_market"),
+        "enter_market dummy step must be hidden from plan_steps"
+    );
+    assert_eq!(plan_steps[0]["action_id"], "buy_white_base");
+    assert_eq!(plan_steps[0]["entry_offer_id"], "white_base");
+
+    let break_evens = solved["report"]["entry_break_evens"].as_array().unwrap();
+    assert_ne!(break_evens.len(), 0);
+    assert!(break_evens.iter().all(|b| b["is_symbolic"] == true));
+
+    // 3. POST /api/copilot/step:
+    //    (a) 0-mod Normal white base -> concrete action (Transmute/Alchemy) + clickable next_item!
+    let galvanic_id = solved["best_base_id"].as_u64().unwrap();
+    let copilot_goal = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [galvanic_id],
+        "ilvl": 82,
+        "required": [
+            { "mod_group": spell_dmg["mod_group"], "min_tier": 1, "max_tier": 2, "min_roll_value": null },
+            { "mod_group": cast_speed["mod_group"], "min_tier": 1, "max_tier": 2, "min_roll_value": null }
+        ],
+        "groups": [],
+        "budget": 20.0,
+        "budget_unit": "div",
+        "auto_base": false,
+        "auto_ilvl": false,
+        "check_trade_bases": false,
+        "mc_rollouts": 500,
+        "max_states": 2000
+    });
+
+    let step_normal: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": copilot_goal,
+            "live_item": {
+                "rarity": "Normal",
+                "base_id": galvanic_id,
+                "ilvl": 82,
+                "affixes": [],
+                "corrupted": false,
+                "mirrored": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step_normal["done"], false);
+    assert!(step_normal["action_id"].as_str().is_some());
+    assert!(step_normal["remaining_expected_cost_ex"].as_f64().unwrap() > 0.0);
+    assert!(step_normal["remaining_expected_steps"].as_f64().unwrap() >= 1.0);
+    let outcomes = step_normal["clickable_outcomes"].as_array().unwrap();
+    assert_ne!(outcomes.len(), 0);
+
+    //    (b) Click the first non-goal outcome to advance cleanly from Normal -> Magic/Rare!
+    let clicked_next = outcomes
+        .iter()
+        .find(|o| o["is_goal"] == false && o["next_item"].is_object())
+        .unwrap()["next_item"]
+        .clone();
+    let step_next: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": copilot_goal,
+            "live_item": clicked_next
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step_next["done"], false);
+    assert!(step_next["action_id"].as_str().is_some());
+
+    //    (c) Rare item with 1 of 2 required mods + 3 Well of Souls Desecration choices:
+    //        choice #2 completes the goal -> MUST be ranked #1 with recommended=true, cost=0.0!
+    let step_desec: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": copilot_goal,
+            "live_item": {
+                "rarity": "Rare",
+                "base_id": galvanic_id,
+                "ilvl": 82,
+                "affixes": [
+                    { "mod_group": spell_dmg["mod_group"], "tier": 1, "roll_class": 0, "provenance": "Normal" }
+                ],
+                "corrupted": false,
+                "mirrored": false
+            },
+            "desecration_choices": [
+                { "mod_group": mana_fam["mod_group"], "tier": 1 },
+                { "mod_group": cast_speed["mod_group"], "tier": 1 },
+                { "mod_group": crit_fam["mod_group"], "tier": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rankings = step_desec["desecration_rankings"].as_array().unwrap();
+    assert_eq!(rankings.len(), 3);
+    assert_eq!(rankings[0]["mod_group"], cast_speed["mod_group"]);
+    assert_eq!(rankings[0]["recommended"], true);
+    assert_eq!(rankings[0]["is_goal"], true);
+    assert_eq!(rankings[0]["remaining_expected_cost_ex"], 0.0);
+    assert_eq!(rankings[1]["recommended"], false);
+    assert_eq!(rankings[2]["recommended"], false);
+
+    //    (d) Advancing with the winning Desecration pick reaches Goal -> done=true!
+    let step_done: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": copilot_goal,
+            "live_item": rankings[0]["next_item"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step_done["done"], true);
+    assert_eq!(step_done["message_ru"], "Цель достигнута!");
+
+    //    (e) Invalid Desecration choice on a Normal item MUST NOT be recommended or clickable!
+    let step_invalid_desec: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": copilot_goal,
+            "live_item": {
+                "rarity": "Normal",
+                "base_id": galvanic_id,
+                "ilvl": 82,
+                "affixes": [],
+                "corrupted": false,
+                "mirrored": false
+            },
+            "desecration_choices": [
+                { "mod_group": cast_speed["mod_group"], "tier": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bad_rankings = step_invalid_desec["desecration_rankings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(bad_rankings.len(), 1);
+    assert_eq!(bad_rankings[0]["recommended"], false);
+    assert!(bad_rankings[0]["remaining_expected_cost_ex"].is_null());
+    assert!(bad_rankings[0]["next_item"].is_null());
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}

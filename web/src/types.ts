@@ -110,6 +110,10 @@ export interface WandModTierDto {
   essence_name_en: string | null;
   essence_name_ru: string | null;
   primary_base_tag: string;
+  primary_roll_min: number;
+  primary_roll_max: number;
+  primary_stat_label_ru: string;
+  primary_stat_label_en: string;
 }
 
 export interface WandModFamilyDto {
@@ -225,6 +229,9 @@ export interface SolveRequest {
   allow_homogenising: boolean;
   allow_fracturing: boolean;
   allow_desecration: boolean;
+  auto_ilvl?: boolean;
+  auto_base?: boolean;
+  check_trade_bases?: boolean;
   mc_rollouts: number;
   max_states: number;
 }
@@ -270,6 +277,8 @@ export interface PlanStep {
   expected_visits: number;
   step_cost: number;
   branches: BranchSummary[];
+  entry_offer_id?: string | null;
+  trade_browser_url?: string | null;
 }
 
 export interface StrategyReport {
@@ -297,6 +306,7 @@ export interface EntryBreakEven {
   one_shot_max_price: number | null;
   repeatable_max_price: number | null;
   profitable_at_offer_price: boolean;
+  is_symbolic?: boolean;
 }
 
 export interface WeightSensitivityReport {
@@ -322,6 +332,22 @@ export interface CraftReport {
   sensitivity: WeightSensitivityReport;
 }
 
+export type TradeCandidateKind = 'FracturedBase' | 'FinishedItem';
+export type TradeCandidateStatus = 'Found' | 'NoListings' | 'Unavailable';
+
+export interface TradeCandidateCheckDto {
+  label_ru: string;
+  label_en: string;
+  kind: TradeCandidateKind;
+  status: TradeCandidateStatus;
+  total_listings: number;
+  lowest_price_ex: number | null;
+  lowest_price_div: number | null;
+  browser_url: string | null;
+  top_listings: TradeListingPreview[];
+  offer_id?: string | null;
+}
+
 export interface SolveResponse {
   report: CraftReport;
   item_class_id?: string;
@@ -330,12 +356,70 @@ export interface SolveResponse {
   best_base_name_en: string;
   best_base_name_ru: string;
   best_base_icon_file: string | null;
+  auto_ilvl_chosen?: number;
+  junk_tiers_cut_vs_82?: number;
+  considered_bases_count?: number;
+  selection_explanation_ru?: string;
+  selection_explanation_en?: string;
+  trade_market_checks?: TradeCandidateCheckDto[];
+  step1_trade_browser_url?: string | null;
+  step1_trade_listing?: TradeListingPreview | null;
   divine_to_exalted: number;
   unknown_weight_tiers: number;
   currency_icons: Record<string, string>;
   currency_slugs: Record<string, string>;
   action_icons: Record<string, string>;
   break_even_trade_filters: Record<string, BreakEvenTradeFilterDto>;
+}
+
+export interface DesecrationOfferInput {
+  mod_group: number;
+  tier: number;
+  rolled_value?: number | null;
+}
+
+export interface CopilotStepRequest {
+  solve_request: SolveRequest;
+  live_item: CurrentItemInput;
+  desecration_choices?: DesecrationOfferInput[];
+}
+
+export interface CopilotOutcomeOption {
+  label_en: string;
+  label_ru: string;
+  probability_pct: number;
+  is_goal: boolean;
+  is_restart: boolean;
+  next_item: CurrentItemInput | null;
+}
+
+export interface CopilotDesecrationRank {
+  mod_group: number;
+  tier: number;
+  label_en: string;
+  label_ru: string;
+  remaining_expected_cost_ex: number | null;
+  remaining_expected_cost_div: number | null;
+  is_goal: boolean;
+  recommended: boolean;
+  next_item: CurrentItemInput | null;
+}
+
+export interface CopilotStepResponse {
+  done: boolean;
+  message_ru: string;
+  message_en: string;
+  action_id: string | null;
+  action_name_ru: string | null;
+  action_name_en: string | null;
+  icon_file: string | null;
+  step_cost_ex: number;
+  remaining_expected_cost_ex: number;
+  remaining_expected_cost_div: number;
+  remaining_expected_steps: number;
+  clickable_outcomes: CopilotOutcomeOption[];
+  desecration_rankings: CopilotDesecrationRank[];
+  divine_to_exalted: number;
 }
 
 export interface MatchedClipboardAffix {
@@ -410,6 +494,8 @@ export interface TradeListingPreview {
   identified: boolean;
   ilvl: number;
   fractured: boolean;
+  corrupted?: boolean;
+  mirrored?: boolean;
   price: { amount: number; currency: string; price_type: string } | null;
   implicit_mods: string[];
   fractured_mods: string[];

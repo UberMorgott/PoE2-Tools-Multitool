@@ -30,11 +30,13 @@ pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
 pub use ssp::{SspConfig, SspSolution, solve_ssp};
 pub use wand_craft::{
-    BranchSummary, BuiltWandGraph, CraftCurrency, CraftPool, CraftReport, CraftSolveConfig,
-    CurrencyPriceTable, CurrencyUsage, EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode,
-    EssenceSpec, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, StartingAffixSpec,
-    StrategyKind, StrategyReport, WeightSensitivityReport, build_wand_craft_graph,
-    solve_wand_craft,
+    BranchSummary, BuiltWandGraph, CopilotAffixRaw, CopilotDesecrationChoice,
+    CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation, CraftCurrency, CraftPool,
+    CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, EntryBaseKind,
+    EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, ModFamilySpec, ModTierSpec,
+    MonteCarloReport, PlanStep, StartingAffixSpec, StrategyKind, StrategyReport,
+    WeightSensitivityReport, build_wand_craft_graph, solve_copilot_recommendation,
+    solve_wand_craft, solve_wand_craft_min_cost,
 };
 
 #[cfg(test)]

@@ -10,10 +10,13 @@ use poe2_data::{
     WeightEntry, calibrated_tier_weight, clean_ggg_ru_text, dds_path_to_png_filename,
     is_craftable_base_item, resolve_effective_weight,
 };
-use poe2_market::MarketPrices;
+use poe2_market::{
+    MarketPrices, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
+};
 use poe2_solver::{
-    CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EntryBaseOffer,
-    EssenceMode, EssenceSpec, ModFamilySpec, ModTierSpec, StartingAffixSpec,
+    CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
+    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, ModFamilySpec, ModTierSpec,
+    StartingAffixSpec, solve_copilot_recommendation, solve_wand_craft_min_cost,
 };
 use serde::{Deserialize, Serialize};
 
@@ -291,6 +294,10 @@ pub struct WandModTierDto {
     pub essence_name_en: Option<String>,
     pub essence_name_ru: Option<String>,
     pub primary_base_tag: String,
+    pub primary_roll_min: i32,
+    pub primary_roll_max: i32,
+    pub primary_stat_label_ru: String,
+    pub primary_stat_label_en: String,
 }
 
 /// Serialized targetable Wand mod family (distinct stat series; shares `exclusion_groups`
@@ -437,6 +444,7 @@ pub struct CurrentItemInput {
 
 /// Request body for `POST /api/solve`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SolveRequest {
     #[serde(default)]
     pub item_class: Option<String>,
@@ -470,10 +478,94 @@ pub struct SolveRequest {
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+    #[serde(default = "default_true")]
+    pub auto_ilvl: bool,
+    #[serde(default = "default_true")]
+    pub auto_base: bool,
+    #[serde(default)]
+    pub check_trade_bases: bool,
     #[serde(default = "default_mc_rollouts")]
     pub mc_rollouts: usize,
     #[serde(default = "default_max_states")]
     pub max_states: usize,
+}
+
+/// Summary of auto-base and auto-ilvl optimization returned alongside a solve report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoSelectionResult {
+    pub chosen_base_id: u16,
+    pub chosen_base_key: String,
+    pub chosen_base_name_en: String,
+    pub chosen_base_name_ru: String,
+    pub auto_ilvl_chosen: u8,
+    pub junk_tiers_cut_vs_82: usize,
+    pub considered_bases_count: usize,
+    pub evaluated_archetypes_count: usize,
+    pub evaluated_ilvl_points: usize,
+    pub selection_explanation_ru: String,
+    pub selection_explanation_en: String,
+}
+
+/// One offered Well of Souls Desecration choice entered by the player in Copilot mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesecrationOfferInput {
+    pub mod_group: u16,
+    pub tier: u8,
+    #[serde(default)]
+    pub rolled_value: Option<i32>,
+}
+
+/// Request payload for `POST /api/copilot/step`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CopilotStepRequest {
+    pub solve_request: SolveRequest,
+    pub live_item: CurrentItemInput,
+    #[serde(default)]
+    pub desecration_choices: Vec<DesecrationOfferInput>,
+}
+
+/// Concrete clickable outcome button advancing the interactive Copilot wizard.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CopilotOutcomeOption {
+    pub label_en: String,
+    pub label_ru: String,
+    pub probability_pct: f64,
+    pub is_goal: bool,
+    pub is_restart: bool,
+    pub next_item: Option<CurrentItemInput>,
+}
+
+/// Ranked Well of Souls Desecration option with exact remaining expected cost `V(s ∪ {m})`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CopilotDesecrationRank {
+    pub mod_group: u16,
+    pub tier: u8,
+    pub label_en: String,
+    pub label_ru: String,
+    pub remaining_expected_cost_ex: Option<f64>,
+    pub remaining_expected_cost_div: Option<f64>,
+    pub is_goal: bool,
+    pub recommended: bool,
+    pub next_item: Option<CurrentItemInput>,
+}
+
+/// Response payload for `POST /api/copilot/step`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CopilotStepResponse {
+    pub done: bool,
+    pub message_ru: String,
+    pub message_en: String,
+    pub action_id: Option<String>,
+    pub action_name_ru: Option<String>,
+    pub action_name_en: Option<String>,
+    pub icon_file: Option<String>,
+    pub step_cost_ex: f64,
+    pub remaining_expected_cost_ex: f64,
+    pub remaining_expected_cost_div: f64,
+    pub remaining_expected_steps: f64,
+    pub clickable_outcomes: Vec<CopilotOutcomeOption>,
+    pub desecration_rankings: Vec<CopilotDesecrationRank>,
+    pub divine_to_exalted: f64,
 }
 
 const fn default_true() -> bool {
@@ -1421,16 +1513,28 @@ pub fn build_item_catalog_dto(
             };
             let ess_names = is_class_essence_mod(catalog, spec.id, &m.id);
             let ilvl_req = u8::try_from(m.level.clamp(1, i32::from(u8::MAX))).unwrap_or(1);
+            let clean_mod_ru = m
+                .name_ru
+                .as_deref()
+                .map(clean_ggg_ru_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| m.name_en.clone());
+            let (primary_roll_min, primary_roll_max, primary_stat_label_en, primary_stat_label_ru) =
+                if let Some(first_stat) = m.stats.first() {
+                    let (en, ru) = stat_series_labels(
+                        std::slice::from_ref(first_stat),
+                        &m.name_en,
+                        &clean_mod_ru,
+                    );
+                    (first_stat.min, first_stat.max, en, ru)
+                } else {
+                    (0, 0, label_en.clone(), label_ru.clone())
+                };
             tiers.push(WandModTierDto {
                 tier: tier_num,
                 mod_id: m.id.clone(),
                 name_en: m.name_en.clone(),
-                name_ru: m
-                    .name_ru
-                    .as_deref()
-                    .map(clean_ggg_ru_text)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| m.name_en.clone()),
+                name_ru: clean_mod_ru,
                 ilvl_req,
                 stats: m.stats.clone(),
                 roll_summary: format_roll_summary(&m.stats),
@@ -1446,6 +1550,10 @@ pub fn build_item_catalog_dto(
                     .map(|(_, ru)| clean_ggg_ru_text(&ru))
                     .filter(|s| !s.is_empty()),
                 primary_base_tag: spec.primary_base_tag.to_owned(),
+                primary_roll_min,
+                primary_roll_max,
+                primary_stat_label_ru,
+                primary_stat_label_en,
             });
         }
 
@@ -1943,11 +2051,11 @@ pub fn resolve_target_bases(req: &SolveRequest, dto: &WandCatalogDto) -> Vec<u16
     ids
 }
 
-/// Builds a solver-ready [`CraftPool`] and [`CraftSolveConfig`] for one specific Wand base ID.
+/// Builds a solver-ready [`CraftPool`] and [`CraftSolveConfig`] for one specific base ID.
 ///
 /// # Errors
-/// Returns [`AppError::BadRequest`] if goal conditions, base selection, or budget are invalid.
-#[allow(clippy::too_many_lines)]
+/// Returns [`AppError::BadRequest`] or [`AppError::Unreachable`] if goal conditions, base
+/// selection, or budget are invalid or jointly infeasible.
 pub fn build_solve_inputs_for_base(
     req: &SolveRequest,
     selected_base_id: u16,
@@ -1956,47 +2064,27 @@ pub fn build_solve_inputs_for_base(
     prices: &MarketPrices,
     dto: &WandCatalogDto,
 ) -> Result<(CraftPool, CraftSolveConfig), AppError> {
-    if req.required.is_empty() && req.groups.is_empty() {
-        return Err(AppError::BadRequest(
-            "select at least one required mod or K-of-N group".to_owned(),
-        ));
-    }
-    if !req.budget.is_finite() || req.budget <= 0.0 {
-        return Err(AppError::BadRequest(
-            "budget must be positive and finite".to_owned(),
-        ));
-    }
+    build_solve_inputs_for_base_at_ilvl(req, selected_base_id, None, catalog, weights, prices, dto)
+}
 
-    let effective_ilvl = req
-        .current_item
-        .as_ref()
-        .and_then(|c| c.ilvl)
-        .unwrap_or(req.ilvl)
-        .clamp(1, 100);
+struct BasePoolBundle {
+    solver_families: Vec<ModFamilySpec>,
+    essences: Vec<EssenceSpec>,
+    split_families: HashSet<u16>,
+    roll_thresholds: HashMap<u16, Vec<i32>>,
+}
 
-    let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
-    let selected_base_tags: Vec<String> = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(
-            || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
-            |b| b.tags.clone(),
-        );
-    let selected_base_name_en = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
-    let selected_base_name_ru = dto
-        .bases
-        .iter()
-        .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
-
-    let mod_by_id: HashMap<&str, &ModRecord> =
-        catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
-
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_base_families_and_essences<S: std::hash::BuildHasher>(
+    req: &SolveRequest,
+    class_spec: &ItemClassSpec,
+    selected_base_tags: &[String],
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
+) -> BasePoolBundle {
     // Collect ALL unique per-family `min_roll_value` thresholds so distinct goal requirements on
     // the same family (e.g. required >= 80 and group >= 100) get exact multi-class roll buckets.
     let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
@@ -2033,7 +2121,6 @@ pub fn build_solve_inputs_for_base(
         let thresholds = roll_thresholds.get(&fam.mod_group).map(Vec::as_slice);
         let mut any_split = false;
 
-        // Collect all raw ModRecords in this family once so `calibrated_tier_weight` matches DTO identically.
         let family_raw_mods: Vec<&ModRecord> = fam
             .tiers
             .iter()
@@ -2045,7 +2132,7 @@ pub fn build_solve_inputs_for_base(
             let Some(&raw_mod) = mod_by_id.get(t.mod_id.as_str()) else {
                 continue;
             };
-            let resolved = resolve_item_mod_weight(raw_mod, &selected_base_tags, weights);
+            let resolved = resolve_item_mod_weight(raw_mod, selected_base_tags, weights);
             let eff_w = match resolved {
                 ResolvedWeight::Known { weight, .. } => weight,
                 ResolvedWeight::EligibleUnknownWeight { .. } => {
@@ -2062,8 +2149,6 @@ pub fn build_solve_inputs_for_base(
                 (eff_w, eff_w * 0.25)
             };
 
-            // Partition `[stat.min..=stat.max]` across ALL thresholds of this family (both ranged
-            // and fixed-roll mods so impossible thresholds stay unreachable).
             let roll_class_weights = if let Some(ts) = thresholds
                 && !ts.is_empty()
                 && let Some(stat) = t.stats.first()
@@ -2129,18 +2214,13 @@ pub fn build_solve_inputs_for_base(
             .filter(|p| p.is_finite() && *p > 0.0)
             .unwrap_or(if ess.is_perfect { 75.0 } else { 25.0 });
 
-        // Collect ALL eligible outcomes for this Essence on this base into a SINGLE EssenceSpec so
-        // multi-outcome Essences (e.g. `Essence of the Infinite` on Rings -> Str/Dex/Int) roll
-        // uniformly across their valid targets instead of becoming separate guaranteed actions!
-        // Essence applicability checks explicit non-`default` base-tag bans (e.g. `no_lightning_spell_mods`),
-        // NOT `default = 0` (which Essence-only mods like `EssenceGlobalDefences1` have by design).
         let mut valid_targets: Vec<(u16, u8)> = Vec::new();
         for mid in candidate_mod_ids {
             let Some(&(target_group, target_tier)) = mod_id_to_group_tier.get(mid) else {
                 continue;
             };
             if let Some(&raw_mod) = mod_by_id.get(mid)
-                && is_essence_mod_banned_on_base(raw_mod, &selected_base_tags)
+                && is_essence_mod_banned_on_base(raw_mod, selected_base_tags)
             {
                 continue;
             }
@@ -2177,21 +2257,93 @@ pub fn build_solve_inputs_for_base(
         });
     }
 
-    // Validate that every requested required mod can actually roll on this base / ilvl / roll bound
-    // (or is already satisfied on `current_item`) instead of silently dropping requirements!
-    validate_required_mods_on_base(
-        req,
-        effective_ilvl,
-        &selected_base_name_ru,
-        &selected_base_tags,
-        dto,
-        &solver_families,
-        &essences,
-        &mod_by_id,
-        weights,
-    )?;
+    BasePoolBundle {
+        solver_families,
+        essences,
+        split_families,
+        roll_thresholds,
+    }
+}
 
-    // Build GoalSpec with exact per-requirement minimum roll class.
+/// Builds a solver-ready [`CraftPool`] and [`CraftSolveConfig`] for one specific base ID at an
+/// optional explicit `ilvl_override` (ignored when `req.current_item` carries an explicit `ilvl`).
+///
+/// # Errors
+/// Returns [`AppError::BadRequest`] or [`AppError::Unreachable`] if goal conditions, base
+/// selection, or budget are invalid or jointly infeasible.
+#[allow(clippy::too_many_lines)]
+pub fn build_solve_inputs_for_base_at_ilvl(
+    req: &SolveRequest,
+    selected_base_id: u16,
+    ilvl_override: Option<u8>,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+) -> Result<(CraftPool, CraftSolveConfig), AppError> {
+    if req.required.is_empty() && req.groups.is_empty() {
+        return Err(AppError::BadRequest(
+            "select at least one required mod or K-of-N group".to_owned(),
+        ));
+    }
+    if !req.budget.is_finite() || req.budget <= 0.0 {
+        return Err(AppError::BadRequest(
+            "budget must be positive and finite".to_owned(),
+        ));
+    }
+    let _ = validate_global_required_structure(req, dto)?;
+
+    // In Continue Craft mode (`current_item`), ALWAYS lock ilvl to the pasted item's actual ilvl.
+    let effective_ilvl = req
+        .current_item
+        .as_ref()
+        .and_then(|c| c.ilvl)
+        .or(ilvl_override)
+        .unwrap_or(req.ilvl)
+        .clamp(1, 100);
+
+    let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+    let selected_base_tags: Vec<String> = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == selected_base_id)
+        .map_or_else(
+            || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
+            |b| b.tags.clone(),
+        );
+    let selected_base_name_en = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == selected_base_id)
+        .map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
+    let selected_base_name_ru = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == selected_base_id)
+        .map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
+
+    let mod_by_id: HashMap<&str, &ModRecord> =
+        catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+
+    let BasePoolBundle {
+        solver_families,
+        essences,
+        split_families,
+        roll_thresholds,
+    } = build_base_families_and_essences(
+        req,
+        class_spec,
+        &selected_base_tags,
+        catalog,
+        weights,
+        prices,
+        dto,
+        &mod_by_id,
+    );
+
+    // Build GoalSpec first so every `FinishedItem` offer (whether from Trade2 or client input)
+    // is verified strictly against `goal.is_satisfied(...)` before entering the solver or
+    // bypassing craft-from-scratch feasibility checks.
     let to_mod_req = |r: &SolveModReqInput| -> ModRequirement {
         let min_rc = if split_families.contains(&r.mod_group) {
             min_roll_class_for_threshold(
@@ -2224,11 +2376,47 @@ pub fn build_solve_inputs_for_base(
         allowed_bases: vec![selected_base_id],
     };
 
+    let mut verified_entry_offer: Vec<bool> = Vec::with_capacity(req.entry_offers.len());
+    let mut has_verified_finished_offer = false;
+    for o in &req.entry_offers {
+        let base_ok = o.base_name.as_deref().map(str::trim).is_none_or(|bn| {
+            bn.is_empty()
+                || bn.eq_ignore_ascii_case(&selected_base_name_en)
+                || bn.eq_ignore_ascii_case(&selected_base_name_ru)
+        });
+        if o.kind == EntryBaseKind::FinishedItem {
+            let ok = base_ok && verify_finished_offer_against_goal(o, &goal, dto, &roll_thresholds);
+            if ok {
+                has_verified_finished_offer = true;
+            }
+            verified_entry_offer.push(ok);
+        } else {
+            verified_entry_offer.push(base_ok);
+        }
+    }
+
+    // Joint feasibility validation: required mods + K-of-N groups must jointly fit (<=3P, <=3S,
+    // disjoint exclusion_groups) and be rollable on this base at `effective_ilvl`, unless a
+    // verified `FinishedItem` entry offer genuinely satisfies `goal` directly.
+    if !has_verified_finished_offer {
+        validate_joint_goal_on_base(
+            req,
+            effective_ilvl,
+            &selected_base_name_ru,
+            &selected_base_tags,
+            dto,
+            &solver_families,
+            &essences,
+            &mod_by_id,
+            weights,
+        )?;
+    }
+
     let price_table = market_to_price_table_for_class(prices, class_spec.id);
     let div_rate = price_table.divine_to_exalted.max(1.0);
 
-    // Always keep default baseline offers (White Base + reachable Fractured candidates)
-    // and append any custom Trade2 offers that match this base & ilvl with server-classified rolls.
+    // Pure craft-from-scratch baseline (White Base) + symbolic-only fractured break-even targets
+    // (NEVER injecting fake hardcoded 12 Div / 6 Div purchasable offers!).
     let mut entry_bases = build_default_entry_offers(
         &selected_base_name_en,
         &selected_base_name_ru,
@@ -2241,7 +2429,10 @@ pub fn build_solve_inputs_for_base(
         div_rate,
         class_spec.white_base_div_est,
     );
-    for o in &req.entry_offers {
+    for (offer_idx, o) in req.entry_offers.iter().enumerate() {
+        if !verified_entry_offer[offer_idx] {
+            continue;
+        }
         if let Some(ref bn) = o.base_name
             && !bn.trim().is_empty()
             && !bn.trim().eq_ignore_ascii_case(&selected_base_name_en)
@@ -2250,6 +2441,7 @@ pub fn build_solve_inputs_for_base(
             continue;
         }
         if let Some(lot_ilvl) = o.ilvl
+            && o.kind != EntryBaseKind::FinishedItem
             && lot_ilvl < effective_ilvl
         {
             continue;
@@ -2287,6 +2479,7 @@ pub fn build_solve_inputs_for_base(
             price: o.price_ex.max(0.0),
             repeatable: o.repeatable,
             requires_trade: true,
+            symbolic_only: false,
         });
     }
 
@@ -2341,7 +2534,8 @@ pub fn build_solve_inputs_for_base(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn validate_required_mods_on_base(
+fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
+    r: &SolveModReqInput,
     req: &SolveRequest,
     effective_ilvl: u8,
     base_name_ru: &str,
@@ -2349,124 +2543,589 @@ fn validate_required_mods_on_base(
     dto: &WandCatalogDto,
     solver_families: &[ModFamilySpec],
     essences: &[EssenceSpec],
-    mod_by_id: &HashMap<&str, &ModRecord>,
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
     weights: &[WeightEntry],
 ) -> Result<(), AppError> {
+    let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+        return Err(AppError::BadRequest(format!(
+            "Запрошенный мод #{} не найден в текущем каталоге.",
+            r.mod_group
+        )));
+    };
+    let min_t = r.min_tier.max(1);
+    let max_t = r.max_tier.max(min_t);
+
+    // Already satisfied on `current_item` -> allowed even if base wouldn't roll it anew.
+    // Match `encode_current_item` semantics: either explicit `rolled_value >= min_v` OR a
+    // pre-classified Copilot `roll_class` meeting the family's threshold rank.
+    let mut fam_thresholds: Vec<i32> = Vec::new();
+    if let Some(mv) = r.min_roll_value {
+        for r2 in &req.required {
+            if r2.mod_group == r.mod_group
+                && let Some(v) = r2.min_roll_value
+            {
+                fam_thresholds.push(v);
+            }
+        }
+        for g in &req.groups {
+            for r2 in &g.requirements {
+                if r2.mod_group == r.mod_group
+                    && let Some(v) = r2.min_roll_value
+                {
+                    fam_thresholds.push(v);
+                }
+            }
+        }
+        fam_thresholds.push(mv);
+        fam_thresholds.sort_unstable();
+        fam_thresholds.dedup();
+    }
+    let min_rc_needed = min_roll_class_for_threshold(r.min_roll_value, Some(&fam_thresholds));
+    let already_on_item = req.current_item.as_ref().is_some_and(|cur| {
+        cur.affixes.iter().any(|a| {
+            a.mod_group == r.mod_group
+                && a.tier >= min_t
+                && a.tier <= max_t
+                && r.min_roll_value.is_none_or(|min_v| {
+                    a.rolled_value
+                        .map_or(a.roll_class >= min_rc_needed && min_rc_needed > 0, |v| {
+                            v >= min_v
+                        })
+                })
+        })
+    });
+    if already_on_item {
+        return Ok(());
+    }
+
+    let Some(solver_fam) = solver_families.iter().find(|f| f.mod_group == r.mod_group) else {
+        return Err(AppError::BadRequest(format!(
+            "Мод «{}» недоступен в пуле решателя.",
+            fam.label_ru
+        )));
+    };
+
+    let mut any_rollable = false;
+    let mut forbidden_tag: Option<String> = None;
+    let mut min_needed_ilvl: Option<u8> = None;
+    let mut max_possible_roll: Option<i32> = None;
+
+    for dto_tier in fam
+        .tiers
+        .iter()
+        .filter(|t| t.tier >= min_t && t.tier <= max_t)
+    {
+        if let Some(st) = dto_tier.stats.first() {
+            max_possible_roll = Some(max_possible_roll.map_or(st.max, |cur| cur.max(st.max)));
+        }
+        let has_essence_source = essences.iter().any(|e| {
+            (e.target_mod_group == fam.mod_group && e.target_tier == dto_tier.tier)
+                || e.alt_targets
+                    .iter()
+                    .any(|&(mg, tier)| mg == fam.mod_group && tier == dto_tier.tier)
+        });
+        let is_base_forbidden = if let Some(&raw_mod) = mod_by_id.get(dto_tier.mod_id.as_str())
+            && let ResolvedWeight::Forbidden { matched_tag } =
+                resolve_item_mod_weight(raw_mod, base_tags, weights)
+        {
+            forbidden_tag = Some(matched_tag);
+            true
+        } else {
+            false
+        };
+        if is_base_forbidden && !has_essence_source {
+            continue;
+        }
+        let Some(stier) = solver_fam.tiers.iter().find(|t| t.tier == dto_tier.tier) else {
+            continue;
+        };
+        let has_source = has_essence_source
+            || (!is_base_forbidden
+                && (stier.weight > 0.0
+                    || (req.allow_desecration && stier.desecration_weight > 0.0)));
+        if !has_source {
+            continue;
+        }
+        if !has_essence_source && stier.ilvl_req > effective_ilvl {
+            min_needed_ilvl =
+                Some(min_needed_ilvl.map_or(stier.ilvl_req, |cur| cur.min(stier.ilvl_req)));
+            continue;
+        }
+        if let Some(min_v) = r.min_roll_value
+            && dto_tier.stats.first().is_some_and(|s| min_v > s.max)
+        {
+            continue;
+        }
+        any_rollable = true;
+        break;
+    }
+
+    if !any_rollable {
+        if let Some(tag) = forbidden_tag {
+            return Err(AppError::Unreachable(format!(
+                "Мод «{}» запрещён на базе «{base_name_ru}» (тег {tag}). Выберите другую базу.",
+                fam.label_ru
+            )));
+        }
+        if let Some(need_ilvl) = min_needed_ilvl {
+            return Err(AppError::Unreachable(format!(
+                "Мод «{}» (T{min_t}–T{max_t}) требует ilvl ≥ {need_ilvl}, но выбран ilvl {effective_ilvl}.",
+                fam.label_ru
+            )));
+        }
+        if let (Some(min_v), Some(max_r)) = (r.min_roll_value, max_possible_roll)
+            && min_v > max_r
+        {
+            return Err(AppError::Unreachable(format!(
+                "Для мода «{}» (T{min_t}–T{max_t}) запрошен ролл ≥ {min_v}, но максимум этих тиров — {max_r}.",
+                fam.label_ru
+            )));
+        }
+        return Err(AppError::Unreachable(format!(
+            "Мод «{}» (T{min_t}–T{max_t}) не может выпасть на базе «{base_name_ru}» при текущих настройках.",
+            fam.label_ru
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct AssignedSlot {
+    mod_group: u16,
+    exclusion_groups: Vec<u16>,
+    min_tier: u8,
+    max_tier: u8,
+    min_roll_value: Option<i32>,
+}
+
+fn exclusion_groups_of(fam: &WandModFamilyDto) -> Vec<u16> {
+    if fam.exclusion_groups.is_empty() {
+        vec![fam.mod_group]
+    } else {
+        fam.exclusion_groups.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_satisfy_groups_jointly<S: std::hash::BuildHasher>(
+    group_idx: usize,
+    active_groups: &[&SolveGroupReqInput],
+    assigned: &mut Vec<AssignedSlot>,
+    p_cnt: usize,
+    s_cnt: usize,
+    req: &SolveRequest,
+    effective_ilvl: u8,
+    base_name_ru: &str,
+    base_tags: &[String],
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
+    weights: &[WeightEntry],
+) -> bool {
+    if group_idx >= active_groups.len() {
+        return true;
+    }
+    let grp = active_groups[group_idx];
+    let need = usize::from(grp.required_count);
+    if need == 0 {
+        return can_satisfy_groups_jointly(
+            group_idx + 1,
+            active_groups,
+            assigned,
+            p_cnt,
+            s_cnt,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        );
+    }
+    if need > grp.requirements.len() || need > 6 {
+        return false;
+    }
+    let mut used_in_group: Vec<u16> = Vec::with_capacity(need);
+    pick_k_from_group(
+        group_idx,
+        0,
+        need,
+        &mut used_in_group,
+        active_groups,
+        assigned,
+        p_cnt,
+        s_cnt,
+        req,
+        effective_ilvl,
+        base_name_ru,
+        base_tags,
+        dto,
+        solver_families,
+        essences,
+        mod_by_id,
+        weights,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn pick_k_from_group<S: std::hash::BuildHasher>(
+    group_idx: usize,
+    req_start: usize,
+    remaining_need: usize,
+    used_in_group: &mut Vec<u16>,
+    active_groups: &[&SolveGroupReqInput],
+    assigned: &mut Vec<AssignedSlot>,
+    p_cnt: usize,
+    s_cnt: usize,
+    req: &SolveRequest,
+    effective_ilvl: u8,
+    base_name_ru: &str,
+    base_tags: &[String],
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
+    weights: &[WeightEntry],
+) -> bool {
+    if remaining_need == 0 {
+        return can_satisfy_groups_jointly(
+            group_idx + 1,
+            active_groups,
+            assigned,
+            p_cnt,
+            s_cnt,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        );
+    }
+    let reqs = &active_groups[group_idx].requirements;
+    if req_start + remaining_need > reqs.len() {
+        return false;
+    }
+
+    let end_exclusive = reqs.len() - remaining_need + 1;
+    for (idx, cand) in reqs.iter().enumerate().take(end_exclusive).skip(req_start) {
+        // Distinct slots within one K-of-N group require distinct mod_groups on a valid PoE 2 item.
+        if used_in_group.contains(&cand.mod_group) {
+            continue;
+        }
+        let Some(fam) = dto.families.iter().find(|f| f.mod_group == cand.mod_group) else {
+            continue;
+        };
+        if validate_single_mod_req_on_base(
+            cand,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        )
+        .is_err()
+        {
+            continue;
+        }
+
+        // Case A: mod_group is already assigned on the item -> check tier/roll intersection.
+        if let Some(pos) = assigned.iter().position(|a| a.mod_group == cand.mod_group) {
+            let prev = assigned[pos].clone();
+            let lo = prev.min_tier.max(cand.min_tier.max(1));
+            let hi = prev.max_tier.min(cand.max_tier.max(cand.min_tier.max(1)));
+            if lo > hi {
+                continue;
+            }
+            let merged_roll = match (prev.min_roll_value, cand.min_roll_value) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let merged_req = SolveModReqInput {
+                mod_group: cand.mod_group,
+                min_tier: lo,
+                max_tier: hi,
+                min_roll_value: merged_roll,
+            };
+            if validate_single_mod_req_on_base(
+                &merged_req,
+                req,
+                effective_ilvl,
+                base_name_ru,
+                base_tags,
+                dto,
+                solver_families,
+                essences,
+                mod_by_id,
+                weights,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            assigned[pos].min_tier = lo;
+            assigned[pos].max_tier = hi;
+            assigned[pos].min_roll_value = merged_roll;
+            used_in_group.push(cand.mod_group);
+            let ok = pick_k_from_group(
+                group_idx,
+                idx + 1,
+                remaining_need - 1,
+                used_in_group,
+                active_groups,
+                assigned,
+                p_cnt,
+                s_cnt,
+                req,
+                effective_ilvl,
+                base_name_ru,
+                base_tags,
+                dto,
+                solver_families,
+                essences,
+                mod_by_id,
+                weights,
+            );
+            used_in_group.pop();
+            assigned[pos] = prev;
+            if ok {
+                return true;
+            }
+            continue;
+        }
+
+        // Case B: allocate a new Prefix or Suffix slot, verifying <=3P, <=3S, disjoint exclusions.
+        let (np, ns) = match fam.slot {
+            AffixSlot::Prefix => (p_cnt + 1, s_cnt),
+            AffixSlot::Suffix => (p_cnt, s_cnt + 1),
+        };
+        if np > 3 || ns > 3 {
+            continue;
+        }
+        let excl = exclusion_groups_of(fam);
+        let conflicts = assigned
+            .iter()
+            .any(|a| a.exclusion_groups.iter().any(|eg| excl.contains(eg)));
+        if conflicts {
+            continue;
+        }
+        assigned.push(AssignedSlot {
+            mod_group: cand.mod_group,
+            exclusion_groups: excl,
+            min_tier: cand.min_tier.max(1),
+            max_tier: cand.max_tier.max(cand.min_tier.max(1)),
+            min_roll_value: cand.min_roll_value,
+        });
+        used_in_group.push(cand.mod_group);
+        let ok = pick_k_from_group(
+            group_idx,
+            idx + 1,
+            remaining_need - 1,
+            used_in_group,
+            active_groups,
+            assigned,
+            np,
+            ns,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        );
+        used_in_group.pop();
+        assigned.pop();
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates base-independent structural invariants on `req.required` (`<= 3` Prefixes,
+/// `<= 3` Suffixes, non-conflicting `exclusion_groups`, non-empty tier intersections) BEFORE
+/// checking any specific base so users always get the root structural error immediately.
+pub(crate) fn validate_global_required_structure(
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+) -> Result<(Vec<AssignedSlot>, usize, usize), AppError> {
+    if req.required.len() > 12 {
+        return Err(AppError::BadRequest(
+            "too many required mod conditions (max 12)".to_owned(),
+        ));
+    }
+    if req.groups.len() > 8 {
+        return Err(AppError::BadRequest(
+            "too many K-of-N groups (max 8)".to_owned(),
+        ));
+    }
+    for g in &req.groups {
+        if g.requirements.len() > 24 {
+            return Err(AppError::BadRequest(
+                "too many candidates in one K-of-N group (max 24)".to_owned(),
+            ));
+        }
+        if g.required_count > 0 && g.requirements.is_empty() {
+            return Err(AppError::Unreachable(
+                "Группа «K из N» требует K > 0, но список модов пуст.".to_owned(),
+            ));
+        }
+    }
+    let mut assigned: Vec<AssignedSlot> = Vec::with_capacity(6);
+    let mut p_cnt = 0usize;
+    let mut s_cnt = 0usize;
+
     for r in &req.required {
         let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
             return Err(AppError::BadRequest(format!(
-                "Запрошенный мод #{} не найден в текущем каталоге жезлов.",
+                "Запрошенный мод #{} не найден в текущем каталоге.",
                 r.mod_group
             )));
         };
         let min_t = r.min_tier.max(1);
         let max_t = r.max_tier.max(min_t);
-
-        // Already satisfied on `current_item` -> allowed even if base wouldn't roll it anew.
-        let already_on_item = req.current_item.as_ref().is_some_and(|cur| {
-            cur.affixes.iter().any(|a| {
-                a.mod_group == r.mod_group
-                    && a.tier >= min_t
-                    && a.tier <= max_t
-                    && r.min_roll_value
-                        .is_none_or(|min_v| a.rolled_value.is_none_or(|v| v >= min_v))
-            })
-        });
-        if already_on_item {
+        if let Some(existing) = assigned.iter_mut().find(|a| a.mod_group == r.mod_group) {
+            let lo = existing.min_tier.max(min_t);
+            let hi = existing.max_tier.min(max_t);
+            if lo > hi {
+                return Err(AppError::Unreachable(format!(
+                    "Несовместимые требования по тирам для мода «{}».",
+                    fam.label_ru
+                )));
+            }
+            existing.min_tier = lo;
+            existing.max_tier = hi;
+            existing.min_roll_value = match (existing.min_roll_value, r.min_roll_value) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             continue;
         }
-
-        let Some(solver_fam) = solver_families.iter().find(|f| f.mod_group == r.mod_group) else {
-            return Err(AppError::BadRequest(format!(
-                "Мод «{}» недоступен в пуле решателя.",
-                fam.label_ru
-            )));
-        };
-
-        let mut any_rollable = false;
-        let mut forbidden_tag: Option<String> = None;
-        let mut min_needed_ilvl: Option<u8> = None;
-        let mut max_possible_roll: Option<i32> = None;
-
-        for dto_tier in fam
-            .tiers
+        let excl = exclusion_groups_of(fam);
+        if let Some(conf) = assigned
             .iter()
-            .filter(|t| t.tier >= min_t && t.tier <= max_t)
+            .find(|a| a.exclusion_groups.iter().any(|eg| excl.contains(eg)))
         {
-            if let Some(st) = dto_tier.stats.first() {
-                max_possible_roll = Some(max_possible_roll.map_or(st.max, |cur| cur.max(st.max)));
-            }
-            let has_essence_source = essences.iter().any(|e| {
-                (e.target_mod_group == fam.mod_group && e.target_tier == dto_tier.tier)
-                    || e.alt_targets
-                        .iter()
-                        .any(|&(mg, tier)| mg == fam.mod_group && tier == dto_tier.tier)
-            });
-            let is_base_forbidden = if let Some(&raw_mod) = mod_by_id.get(dto_tier.mod_id.as_str())
-                && let ResolvedWeight::Forbidden { matched_tag } =
-                    resolve_item_mod_weight(raw_mod, base_tags, weights)
-            {
-                forbidden_tag = Some(matched_tag);
-                true
-            } else {
-                false
-            };
-            // If an Essence explicitly provides this mod on this base (already checked against
-            // non-`default` base bans), allow it even when natural spawn weight has `default=0`!
-            if is_base_forbidden && !has_essence_source {
-                continue;
-            }
-            let Some(stier) = solver_fam.tiers.iter().find(|t| t.tier == dto_tier.tier) else {
-                continue;
-            };
-            let has_source = has_essence_source
-                || (!is_base_forbidden
-                    && (stier.weight > 0.0
-                        || (req.allow_desecration && stier.desecration_weight > 0.0)));
-            if !has_source {
-                continue;
-            }
-            if !has_essence_source && stier.ilvl_req > effective_ilvl {
-                min_needed_ilvl =
-                    Some(min_needed_ilvl.map_or(stier.ilvl_req, |cur| cur.min(stier.ilvl_req)));
-                continue;
-            }
-            if let Some(min_v) = r.min_roll_value
-                && dto_tier.stats.first().is_some_and(|s| min_v > s.max)
-            {
-                continue;
-            }
-            any_rollable = true;
-            break;
-        }
-
-        if !any_rollable {
-            if let Some(tag) = forbidden_tag {
-                return Err(AppError::Unreachable(format!(
-                    "Мод «{}» запрещён на базе «{base_name_ru}» (тег {tag}). Выберите другую базу.",
-                    fam.label_ru
-                )));
-            }
-            if let Some(need_ilvl) = min_needed_ilvl {
-                return Err(AppError::Unreachable(format!(
-                    "Мод «{}» (T{min_t}–T{max_t}) требует ilvl ≥ {need_ilvl}, но выбран ilvl {effective_ilvl}.",
-                    fam.label_ru
-                )));
-            }
-            if let (Some(min_v), Some(max_r)) = (r.min_roll_value, max_possible_roll)
-                && min_v > max_r
-            {
-                return Err(AppError::Unreachable(format!(
-                    "Для мода «{}» (T{min_t}–T{max_t}) запрошен ролл ≥ {min_v}, но максимум этих тиров — {max_r}.",
-                    fam.label_ru
-                )));
-            }
+            let other_name = dto
+                .families
+                .iter()
+                .find(|f| f.mod_group == conf.mod_group)
+                .map_or("другим модом", |f| f.label_ru.as_str());
             return Err(AppError::Unreachable(format!(
-                "Мод «{}» (T{min_t}–T{max_t}) не может выпасть на базе «{base_name_ru}» при текущих настройках.",
+                "Взаимоисключающие моды: «{}» не может быть одновременно с «{other_name}».",
                 fam.label_ru
             )));
         }
+        match fam.slot {
+            AffixSlot::Prefix => p_cnt += 1,
+            AffixSlot::Suffix => s_cnt += 1,
+        }
+        if p_cnt > 3 {
+            return Err(AppError::Unreachable(
+                "Невозможно поместить больше 3 обязательных префиксов на один предмет.".to_owned(),
+            ));
+        }
+        if s_cnt > 3 {
+            return Err(AppError::Unreachable(
+                "Невозможно поместить больше 3 обязательных суффиксов на один предмет.".to_owned(),
+            ));
+        }
+        assigned.push(AssignedSlot {
+            mod_group: r.mod_group,
+            exclusion_groups: excl,
+            min_tier: min_t,
+            max_tier: max_t,
+            min_roll_value: r.min_roll_value,
+        });
     }
+    Ok((assigned, p_cnt, s_cnt))
+}
+
+/// Exact Joint Feasibility Validator: verifies that all `required` mods AND all `K-of-N` `groups`
+/// can jointly fit on a single item (`<= 3` Prefixes, `<= 3` Suffixes, non-conflicting
+/// `exclusion_groups`, and every chosen mod rollable on this base at `effective_ilvl`).
+///
+/// # Errors
+/// Returns [`AppError::BadRequest`] on unknown/excessive goal terms or [`AppError::Unreachable`]
+/// when the combined requirements cannot jointly fit or roll on this base and `ilvl`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn validate_joint_goal_on_base<S: std::hash::BuildHasher>(
+    req: &SolveRequest,
+    effective_ilvl: u8,
+    base_name_ru: &str,
+    base_tags: &[String],
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
+    weights: &[WeightEntry],
+) -> Result<(), AppError> {
+    let (mut assigned, p_cnt, s_cnt) = validate_global_required_structure(req, dto)?;
+
+    for slot in &assigned {
+        let merged_req = SolveModReqInput {
+            mod_group: slot.mod_group,
+            min_tier: slot.min_tier,
+            max_tier: slot.max_tier,
+            min_roll_value: slot.min_roll_value,
+        };
+        validate_single_mod_req_on_base(
+            &merged_req,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        )?;
+    }
+
+    let active_groups: Vec<&SolveGroupReqInput> =
+        req.groups.iter().filter(|g| g.required_count > 0).collect();
+    if !active_groups.is_empty()
+        && !can_satisfy_groups_jointly(
+            0,
+            &active_groups,
+            &mut assigned,
+            p_cnt,
+            s_cnt,
+            req,
+            effective_ilvl,
+            base_name_ru,
+            base_tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        )
+    {
+        return Err(AppError::Unreachable(format!(
+            "Группы «K из N» невозможно совместить с обязательными модами на базе «{base_name_ru}» при ilvl {effective_ilvl} (лимит 3 префикса / 3 суффикса, взаимоисключения или недоступные тиры)."
+        )));
+    }
+
     Ok(())
 }
 
@@ -2613,17 +3272,20 @@ fn build_default_entry_offers(
     let mut offers = vec![EntryBaseOffer {
         id: "white_base".to_owned(),
         name_en: format!("Normal {base_en} (ilvl {effective_ilvl})"),
-        name_ru: format!("Обычный {base_ru} (уровень {effective_ilvl})"),
+        name_ru: format!("Обычный {base_ru} (ilvl {effective_ilvl})"),
         kind: EntryBaseKind::WhiteBase,
         rarity: Rarity::Normal,
         affixes: Vec::new(),
         price: (white_base_div_est * div_rate).max(10.0),
         repeatable: true,
         requires_trade: true,
+        symbolic_only: false,
     }];
 
-    // Add up to 2 reachable fractured candidate bases for required mods so Break-Even is actionable.
-    for (idx, r) in req.required.iter().take(2).enumerate() {
+    // Rank rollable required mods by rarest natural weight first and expose up to 2 as
+    // SYMBOLIC-ONLY break-even targets (NEVER injecting fake 12 Div / 6 Div purchasable offers!).
+    let mut scored: Vec<(f64, usize, &SolveModReqInput, &WandModFamilyDto, u8)> = Vec::new();
+    for (idx, r) in req.required.iter().enumerate() {
         let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
             continue;
         };
@@ -2634,22 +3296,26 @@ fn build_default_entry_offers(
         if tier_dto.ilvl_req > effective_ilvl {
             continue;
         }
-        // Only offer fractured candidates that can actually exist on this Wand base.
-        let rollable_on_base = solver_families
+        let Some(nat_weight) = solver_families
             .iter()
             .find(|f| f.mod_group == fam.mod_group)
             .and_then(|f| f.tiers.iter().find(|t| t.tier == tier_num))
-            .is_some_and(|t| t.weight > 0.0);
-        if !rollable_on_base {
+            .map(|t| t.weight)
+            .filter(|&w| w > 0.0)
+        else {
             continue;
-        }
-        // Reject impossible fractured offers whose threshold exceeds the tier's max stat roll.
+        };
         if let Some(min_val) = r.min_roll_value
             && tier_dto.stats.first().is_some_and(|s| min_val > s.max)
         {
             continue;
         }
-        let offer_rc = if split_families.contains(&fam.mod_group) {
+        scored.push((nat_weight, idx, r, fam, tier_num));
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, _, r, fam, tier_num) in scored.into_iter().take(2) {
+        let min_rc = if split_families.contains(&fam.mod_group) {
             min_roll_class_for_threshold(
                 r.min_roll_value,
                 roll_thresholds.get(&fam.mod_group).map(Vec::as_slice),
@@ -2657,7 +3323,33 @@ fn build_default_entry_offers(
         } else {
             0
         };
-        let price_mult = if idx == 0 { 12.0 } else { 6.0 };
+        // Clamp symbolic offer roll class to the lowest achievable positive-weight roll class
+        // of this tier (e.g. if tier.min=110 > threshold=80, class 1 has weight 0 and class 2 has >0).
+        let offer_rc = if split_families.contains(&fam.mod_group) {
+            let Some(stier) = solver_families
+                .iter()
+                .find(|f| f.mod_group == fam.mod_group)
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == tier_num))
+            else {
+                continue;
+            };
+            if stier.roll_class_weights.is_empty() {
+                min_rc
+            } else {
+                let Some((rc_idx, _)) = stier
+                    .roll_class_weights
+                    .iter()
+                    .enumerate()
+                    .skip(usize::from(min_rc))
+                    .find(|&(_, &w)| w > 0.0)
+                else {
+                    continue;
+                };
+                u8::try_from(rc_idx).unwrap_or(min_rc)
+            }
+        } else {
+            0
+        };
         offers.push(EntryBaseOffer {
             id: format!("fractured_mod_{}", fam.mod_group),
             name_en: format!("Fractured T{tier_num} {} ({base_en})", fam.label_en),
@@ -2670,13 +3362,1345 @@ fn build_default_entry_offers(
                 roll_class: offer_rc,
                 provenance: Provenance::Fractured,
             }],
-            price: price_mult * div_rate,
+            price: 0.0,
             repeatable: true,
             requires_trade: true,
+            symbolic_only: true,
         });
     }
 
     offers
+}
+
+fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn compute_base_archetype_signature(
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for fam in solver_families {
+        let any_active = fam
+            .tiers
+            .iter()
+            .any(|t| t.weight > 0.0 || t.desecration_weight > 0.0);
+        if !any_active {
+            continue;
+        }
+        h = fnv1a_step(h, &fam.mod_group.to_le_bytes());
+        for t in &fam.tiers {
+            if t.weight <= 0.0 && t.desecration_weight <= 0.0 {
+                continue;
+            }
+            h = fnv1a_step(h, &[t.tier, t.ilvl_req]);
+            h = fnv1a_step(h, &t.weight.to_bits().to_le_bytes());
+            h = fnv1a_step(h, &t.desecration_weight.to_bits().to_le_bytes());
+        }
+    }
+    h = fnv1a_step(h, b"|ESS|");
+    for e in essences {
+        h = fnv1a_step(h, e.id.as_bytes());
+        h = fnv1a_step(h, &e.target_mod_group.to_le_bytes());
+        h = fnv1a_step(h, &[e.target_tier]);
+        for &(mg, tier) in &e.alt_targets {
+            h = fnv1a_step(h, &mg.to_le_bytes());
+            h = fnv1a_step(h, &[tier]);
+        }
+    }
+    h
+}
+
+fn compute_ilvl_pool_signature(solver_families: &[ModFamilySpec], ilvl: u8) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for fam in solver_families {
+        let mut max_std = 0u8;
+        let mut active_cnt = 0u16;
+        for t in &fam.tiers {
+            if t.ilvl_req > ilvl {
+                continue;
+            }
+            // Include standard/desecration tiers AND roll-constrained essence-only tiers whose
+            // `roll_class_weights` become registered in `CanonicalCatalog` once `t.ilvl_req <= ilvl`.
+            if t.weight > 0.0 || t.desecration_weight > 0.0 || !t.roll_class_weights.is_empty() {
+                active_cnt += 1;
+                if t.weight > 0.0 && t.ilvl_req > max_std {
+                    max_std = t.ilvl_req;
+                }
+                h = fnv1a_step(h, &fam.mod_group.to_le_bytes());
+                h = fnv1a_step(h, &[t.tier, t.ilvl_req]);
+                h = fnv1a_step(h, &t.weight.to_bits().to_le_bytes());
+                h = fnv1a_step(h, &t.desecration_weight.to_bits().to_le_bytes());
+                for &rw in &t.roll_class_weights {
+                    h = fnv1a_step(h, &rw.to_bits().to_le_bytes());
+                }
+            }
+        }
+        if active_cnt > 0 {
+            // Encode Greater (35) and Perfect (50) Exalt minimum-modifier-level effective shifts.
+            let ge_flag = u8::from(max_std >= 35);
+            let pe_flag = u8::from(max_std >= 50);
+            h = fnv1a_step(h, &[max_std, ge_flag, pe_flag]);
+        }
+    }
+    h
+}
+
+/// Counts active non-target (junk) standard + desecration tiers available at `ilvl`.
+#[must_use]
+pub fn count_junk_tiers_at_ilvl(
+    req: &SolveRequest,
+    solver_families: &[ModFamilySpec],
+    ilvl: u8,
+) -> usize {
+    let mut target_groups: HashSet<u16> = HashSet::new();
+    for r in &req.required {
+        target_groups.insert(r.mod_group);
+    }
+    for g in &req.groups {
+        for r in &g.requirements {
+            target_groups.insert(r.mod_group);
+        }
+    }
+    let mut count = 0usize;
+    for fam in solver_families {
+        if target_groups.contains(&fam.mod_group) {
+            continue;
+        }
+        for t in &fam.tiers {
+            if t.ilvl_req <= ilvl && (t.weight > 0.0 || t.desecration_weight > 0.0) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Computes `(min_valid_ilvl, breakpoints)` for auto-optimal `ilvl` search on a feasible base:
+/// deduplicates consecutive identical effective pools across `[min_valid_ilvl..=scan_max]`,
+/// always preserving `min_valid_ilvl`, higher target-tier unlocks, tiered currency thresholds
+/// (`35, 44, 50, 70`), `82` (when distinct), and up to 6 informative pool-change points.
+///
+/// # Errors
+/// Returns [`AppError::Unreachable`] if no `ilvl` up to `scan_max` satisfies the joint goal.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn compute_candidate_ilvl_breakpoints<S: std::hash::BuildHasher>(
+    req: &SolveRequest,
+    base: &WandBaseDto,
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    mod_by_id: &HashMap<&str, &ModRecord, S>,
+    weights: &[WeightEntry],
+) -> Result<(u8, Vec<u8>), AppError> {
+    let base_floor = u8::try_from(base.drop_level.clamp(1, 84)).unwrap_or(1);
+
+    // Ensure scan upper bound reaches at least 84 and covers EVERY allowed target tier > 84.
+    let mut scan_max = 84u8;
+    let update_scan_max = |r: &SolveModReqInput, s_max: &mut u8| {
+        if let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) {
+            let min_t = r.min_tier.max(1);
+            let max_t = r.max_tier.max(min_t);
+            for t in fam
+                .tiers
+                .iter()
+                .filter(|t| t.tier >= min_t && t.tier <= max_t)
+            {
+                if t.ilvl_req > *s_max {
+                    *s_max = t.ilvl_req.min(100);
+                }
+            }
+        }
+    };
+    for r in &req.required {
+        update_scan_max(r, &mut scan_max);
+    }
+    for g in &req.groups {
+        if g.required_count > 0 {
+            for r in &g.requirements {
+                update_scan_max(r, &mut scan_max);
+            }
+        }
+    }
+
+    // Find exact `min_valid_ilvl` where the joint goal first becomes feasible on this base.
+    let mut min_valid_ilvl: Option<u8> = None;
+    let mut last_err: Option<AppError> = None;
+    for lv in base_floor..=scan_max {
+        match validate_joint_goal_on_base(
+            req,
+            lv,
+            &base.name_ru,
+            &base.tags,
+            dto,
+            solver_families,
+            essences,
+            mod_by_id,
+            weights,
+        ) {
+            Ok(()) => {
+                min_valid_ilvl = Some(lv);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let Some(min_lv) = min_valid_ilvl else {
+        return Err(last_err.unwrap_or_else(|| {
+            AppError::Unreachable(format!(
+                "Цель недостижима на базе «{}» ни на одном ilvl.",
+                base.name_ru
+            ))
+        }));
+    };
+
+    // Scan `[min_lv..=scan_max]` and keep EVERY distinct effective pool (lowest ilvl of each
+    // constant-pool equivalence class), guaranteeing exact global optimality over all ilvl pools!
+    let mut distinct_changes: Vec<u8> = Vec::new();
+    let mut prev_sig: Option<u64> = None;
+    for lv in min_lv..=scan_max {
+        let sig = compute_ilvl_pool_signature(solver_families, lv);
+        if prev_sig != Some(sig) {
+            distinct_changes.push(lv);
+            prev_sig = Some(sig);
+        }
+    }
+
+    Ok((min_lv, distinct_changes))
+}
+
+struct BaseArchetype<'a> {
+    rep: &'a WandBaseDto,
+    solver_families: Vec<ModFamilySpec>,
+    essences: Vec<EssenceSpec>,
+    is_generic: bool,
+}
+
+/// Evaluates feasible base archetypes (deduplicated by effective mod-pool & essence signature)
+/// and optimal `ilvl` breakpoints, returning the strictly cheapest `(base_id, ilvl)` and a
+/// quantitative RU/EN explanation of why it won.
+///
+/// # Errors
+/// Returns [`AppError`] if no candidate base/ilvl can jointly satisfy the requested goal.
+#[allow(clippy::too_many_lines)]
+pub fn select_optimal_base_and_ilvl(
+    req: &SolveRequest,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+) -> Result<AutoSelectionResult, AppError> {
+    if req.required.is_empty() && req.groups.is_empty() {
+        return Err(AppError::BadRequest(
+            "select at least one required mod or K-of-N group".to_owned(),
+        ));
+    }
+    if !req.budget.is_finite() || req.budget <= 0.0 {
+        return Err(AppError::BadRequest(
+            "budget must be positive and finite".to_owned(),
+        ));
+    }
+    let _ = validate_global_required_structure(req, dto)?;
+
+    let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+    let mod_by_id: HashMap<&str, &ModRecord> =
+        catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+
+    // Continue Craft (`current_item`) ALWAYS locks ilvl to the pasted item's actual ilvl.
+    let has_current_item = req.current_item.is_some();
+    let effective_auto_ilvl = req.auto_ilvl && !has_current_item;
+    let locked_ilvl = req
+        .current_item
+        .as_ref()
+        .and_then(|c| c.ilvl)
+        .unwrap_or(req.ilvl)
+        .clamp(1, 100);
+
+    // Resolve candidate bases:
+    // 1. Pasted item with matched `base_id` -> lock to that exact base.
+    // 2. Explicit `allowed_base_keys` or `allowed_base_ids` -> restrict to those bases.
+    // 3. Empty selection + `auto_base == true` -> evaluate ALL craftable bases of this class!
+    // 4. Empty selection + `auto_base == false` -> fallback to first unrestricted base.
+    let candidate_bases: Vec<&WandBaseDto> = if let Some(ref cur) = req.current_item
+        && let Some(bid) = cur.base_id
+        && let Some(b) = dto.bases.iter().find(|b| b.base_id == bid)
+    {
+        vec![b]
+    } else if !req.allowed_base_keys.is_empty() {
+        let mut out: Vec<&WandBaseDto> = req
+            .allowed_base_keys
+            .iter()
+            .filter_map(|k| {
+                let kt = k.trim();
+                dto.bases
+                    .iter()
+                    .find(|b| b.id == kt || b.name_en.eq_ignore_ascii_case(kt))
+            })
+            .collect();
+        out.sort_by_key(|b| b.base_id);
+        out.dedup_by_key(|b| b.base_id);
+        out
+    } else if !req.allowed_base_ids.is_empty() {
+        let mut out: Vec<&WandBaseDto> = req
+            .allowed_base_ids
+            .iter()
+            .filter_map(|id| dto.bases.iter().find(|b| b.base_id == *id))
+            .collect();
+        out.sort_by_key(|b| b.base_id);
+        out.dedup_by_key(|b| b.base_id);
+        out
+    } else if req.auto_base {
+        dto.bases.iter().collect()
+    } else {
+        dto.bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+            .into_iter()
+            .collect()
+    };
+
+    if candidate_bases.is_empty() {
+        return Err(AppError::BadRequest(format!(
+            "В каталоге нет доступных баз класса «{}».",
+            class_spec.name_ru
+        )));
+    }
+    let considered_bases_count = candidate_bases.len();
+
+    // Deduplicate candidate bases into archetypes by exact `(mod_pool_sig, essence_sig, matching_offers)`.
+    // Within each archetype, retain the lowest-`drop_level` representative (widest valid ilvl range).
+    let mut archetype_map: BTreeMap<u64, BaseArchetype<'_>> = BTreeMap::new();
+    for &b in &candidate_bases {
+        let BasePoolBundle {
+            solver_families: fams,
+            essences: ess,
+            ..
+        } = build_base_families_and_essences(
+            req, class_spec, &b.tags, catalog, weights, prices, dto, &mod_by_id,
+        );
+        let mut sig = compute_base_archetype_signature(&fams, &ess);
+        // Preserve distinct bases referenced by named `req.entry_offers` so cheaper offers are never dropped.
+        for offer in &req.entry_offers {
+            if let Some(ref bn) = offer.base_name
+                && (bn.trim().eq_ignore_ascii_case(&b.name_en)
+                    || bn.trim().eq_ignore_ascii_case(&b.name_ru))
+            {
+                sig = fnv1a_step(sig, b"|OFFER|");
+                sig = fnv1a_step(sig, offer.id.as_bytes());
+                sig = fnv1a_step(sig, &offer.price_ex.to_bits().to_le_bytes());
+            }
+        }
+        let is_generic =
+            b.restrictions_en.is_empty() && !b.tags.iter().any(|t| t.starts_with("no_"));
+        match archetype_map.get_mut(&sig) {
+            Some(existing) => {
+                if (b.drop_level, b.base_id) < (existing.rep.drop_level, existing.rep.base_id) {
+                    existing.rep = b;
+                    existing.is_generic = is_generic;
+                }
+            }
+            None => {
+                archetype_map.insert(
+                    sig,
+                    BaseArchetype {
+                        rep: b,
+                        solver_families: fams,
+                        essences: ess,
+                        is_generic,
+                    },
+                );
+            }
+        }
+    }
+
+    let archetypes: Vec<BaseArchetype<'_>> = archetype_map.into_values().collect();
+    let evaluated_archetypes_count = archetypes.len();
+
+    // Single base + locked ilvl fast path (e.g. Ctrl+C item or manual base + auto_ilvl=false).
+    if archetypes.len() == 1 && !effective_auto_ilvl {
+        let arch = &archetypes[0];
+        validate_joint_goal_on_base(
+            req,
+            locked_ilvl,
+            &arch.rep.name_ru,
+            &arch.rep.tags,
+            dto,
+            &arch.solver_families,
+            &arch.essences,
+            &mod_by_id,
+            weights,
+        )?;
+        let junk_cut = count_junk_tiers_at_ilvl(req, &arch.solver_families, 82).saturating_sub(
+            count_junk_tiers_at_ilvl(req, &arch.solver_families, locked_ilvl),
+        );
+        let (expl_ru, expl_en) = if has_current_item {
+            (
+                format!(
+                    "Зафиксированы база «{}» и ilvl {locked_ilvl} вашего предмета (Ctrl+C)",
+                    arch.rep.name_ru
+                ),
+                format!(
+                    "Locked to your item's base {} and ilvl {locked_ilvl} (Ctrl+C)",
+                    arch.rep.name_en
+                ),
+            )
+        } else {
+            (
+                format!("Выбрана база «{}» (ilvl {locked_ilvl})", arch.rep.name_ru),
+                format!("Selected base {} (ilvl {locked_ilvl})", arch.rep.name_en),
+            )
+        };
+        return Ok(AutoSelectionResult {
+            chosen_base_id: arch.rep.base_id,
+            chosen_base_key: arch.rep.id.clone(),
+            chosen_base_name_en: arch.rep.name_en.clone(),
+            chosen_base_name_ru: arch.rep.name_ru.clone(),
+            auto_ilvl_chosen: locked_ilvl,
+            junk_tiers_cut_vs_82: junk_cut,
+            considered_bases_count,
+            evaluated_archetypes_count,
+            evaluated_ilvl_points: 1,
+            selection_explanation_ru: expl_ru,
+            selection_explanation_en: expl_en,
+        });
+    }
+
+    // Build `(archetype_idx, ilvl)` candidates and rank with fast single-SSP evaluation.
+    let mut best_winner: Option<(usize, u8, f64)> = None;
+    let mut best_generic_cost: Option<f64> = None;
+    let mut cost_by_arch_ilvl: HashMap<(usize, u8), f64> = HashMap::new();
+    let mut first_err: Option<AppError> = None;
+    let mut evaluated_ilvl_points = 0usize;
+
+    let rank_max_states = req.max_states.clamp(256, 20_000);
+
+    for (a_idx, arch) in archetypes.iter().enumerate() {
+        let ilvl_candidates: Vec<u8> = if effective_auto_ilvl {
+            match compute_candidate_ilvl_breakpoints(
+                req,
+                arch.rep,
+                dto,
+                &arch.solver_families,
+                &arch.essences,
+                &mod_by_id,
+                weights,
+            ) {
+                Ok((_, bps)) => bps,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            if let Err(e) = validate_joint_goal_on_base(
+                req,
+                locked_ilvl,
+                &arch.rep.name_ru,
+                &arch.rep.tags,
+                dto,
+                &arch.solver_families,
+                &arch.essences,
+                &mod_by_id,
+                weights,
+            ) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+            vec![locked_ilvl]
+        };
+
+        for lv in ilvl_candidates {
+            evaluated_ilvl_points += 1;
+            let (pool, mut cfg) = match build_solve_inputs_for_base_at_ilvl(
+                req,
+                arch.rep.base_id,
+                Some(lv),
+                catalog,
+                weights,
+                prices,
+                dto,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            cfg.max_states = rank_max_states;
+            match solve_wand_craft_min_cost(&pool, &cfg) {
+                Ok(cost) if cost.is_finite() => {
+                    cost_by_arch_ilvl.insert((a_idx, lv), cost);
+                    if arch.is_generic {
+                        best_generic_cost =
+                            Some(best_generic_cost.map_or(cost, |cur| cur.min(cost)));
+                    }
+                    let is_better = match best_winner {
+                        None => true,
+                        Some((wb, wlv, wcost)) => {
+                            cost + 1e-6 < wcost
+                                || ((cost - wcost).abs() <= 1e-6
+                                    && (lv, arch.rep.base_id) < (wlv, archetypes[wb].rep.base_id))
+                        }
+                    };
+                    if is_better {
+                        best_winner = Some((a_idx, lv, cost));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(AppError::Solver(e));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((win_idx, win_ilvl, win_cost)) = best_winner else {
+        return Err(first_err.unwrap_or_else(|| {
+            AppError::Unreachable(format!(
+                "Ни одна из баз класса «{}» не допускает запрошенные моды.",
+                class_spec.name_ru
+            ))
+        }));
+    };
+
+    let winner = &archetypes[win_idx];
+    let junk_cut = count_junk_tiers_at_ilvl(req, &winner.solver_families, 82).saturating_sub(
+        count_junk_tiers_at_ilvl(req, &winner.solver_families, win_ilvl),
+    );
+
+    // Also compute cost at ilvl 82 on the winning base (if we chose < 82) to report exact ilvl savings.
+    let cost_at_82 = if win_ilvl < 82 {
+        cost_by_arch_ilvl.get(&(win_idx, 82)).copied().or_else(|| {
+            build_solve_inputs_for_base_at_ilvl(
+                req,
+                winner.rep.base_id,
+                Some(82),
+                catalog,
+                weights,
+                prices,
+                dto,
+            )
+            .ok()
+            .and_then(|(pool, mut cfg)| {
+                cfg.max_states = rank_max_states;
+                solve_wand_craft_min_cost(&pool, &cfg).ok()
+            })
+        })
+    } else {
+        None
+    };
+
+    let savings_vs_generic_pct = best_generic_cost
+        .filter(|&gc| !winner.is_generic && gc > win_cost + 1e-6 && gc > 0.0)
+        .map(|gc| ((gc - win_cost) / gc * 100.0).round());
+    let savings_vs_82_pct = cost_at_82
+        .filter(|&c82| c82 > win_cost + 1e-6 && c82 > 0.0)
+        .map(|c82| ((c82 - win_cost) / c82 * 100.0).round());
+
+    let mut reasons_ru: Vec<String> = Vec::new();
+    let mut reasons_en: Vec<String> = Vec::new();
+    if let Some(pct) = savings_vs_generic_pct
+        && pct >= 1.0
+    {
+        if winner.rep.restrictions_ru.is_empty() {
+            reasons_ru.push(format!("на {pct:.0}% дешевле универсальных баз"));
+            reasons_en.push(format!("{pct:.0}% cheaper than generic bases"));
+        } else {
+            reasons_ru.push(format!(
+                "на {pct:.0}% дешевле универсальных баз ({})",
+                winner.rep.restrictions_ru.join(", ")
+            ));
+            reasons_en.push(format!(
+                "{pct:.0}% cheaper than generic bases ({})",
+                winner.rep.restrictions_en.join(", ")
+            ));
+        }
+    } else if !winner.rep.restrictions_ru.is_empty() {
+        reasons_ru.push(format!(
+            "узкий пул модов ({})",
+            winner.rep.restrictions_ru.join(", ")
+        ));
+        reasons_en.push(format!(
+            "narrower mod pool ({})",
+            winner.rep.restrictions_en.join(", ")
+        ));
+    }
+    if junk_cut > 0 {
+        if let Some(pct82) = savings_vs_82_pct
+            && pct82 >= 1.0
+        {
+            reasons_ru.push(format!(
+                "отсечено {junk_cut} лишних тиров относительно ilvl 82 (−{pct82:.0}% к цене)"
+            ));
+            reasons_en.push(format!(
+                "cuts {junk_cut} junk tiers vs ilvl 82 (−{pct82:.0}% cost)"
+            ));
+        } else {
+            reasons_ru.push(format!("отсечено {junk_cut} лишних тиров vs ilvl 82"));
+            reasons_en.push(format!("cuts {junk_cut} junk tiers vs ilvl 82"));
+        }
+    }
+
+    let selection_explanation_ru = if reasons_ru.is_empty() {
+        format!(
+            "{} (ilvl {win_ilvl}) — оптимальное сочетание базы и ilvl из {considered_bases_count} баз",
+            winner.rep.name_ru
+        )
+    } else {
+        format!(
+            "{} (ilvl {win_ilvl}) — {}",
+            winner.rep.name_ru,
+            reasons_ru.join(" и ")
+        )
+    };
+    let selection_explanation_en = if reasons_en.is_empty() {
+        format!(
+            "{} (ilvl {win_ilvl}) — optimal base and ilvl across {considered_bases_count} bases",
+            winner.rep.name_en
+        )
+    } else {
+        format!(
+            "{} (ilvl {win_ilvl}) — {}",
+            winner.rep.name_en,
+            reasons_en.join(" and ")
+        )
+    };
+
+    Ok(AutoSelectionResult {
+        chosen_base_id: winner.rep.base_id,
+        chosen_base_key: winner.rep.id.clone(),
+        chosen_base_name_en: winner.rep.name_en.clone(),
+        chosen_base_name_ru: winner.rep.name_ru.clone(),
+        auto_ilvl_chosen: win_ilvl,
+        junk_tiers_cut_vs_82: junk_cut,
+        considered_bases_count,
+        evaluated_archetypes_count,
+        evaluated_ilvl_points,
+        selection_explanation_ru,
+        selection_explanation_en,
+    })
+}
+
+/// Candidate fractured required mod suitable for Trade2 live search (verified stat mapping).
+#[derive(Clone, Debug)]
+pub struct FracturedTradeCandidate {
+    pub mod_group: u16,
+    pub tier: u8,
+    pub label_en: String,
+    pub label_ru: String,
+    pub primary_stat_id: String,
+    pub min_value: Option<f64>,
+}
+
+/// Returns up to 2 rarest rollable required mods that have a verified Trade2 `fractured.stat_*`
+/// mapping, sorted ascending by natural tier weight on `selected_base_id`.
+#[must_use]
+pub fn rarest_mappable_fractured_candidates(
+    req: &SolveRequest,
+    selected_base_id: u16,
+    effective_ilvl: u8,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+) -> Vec<FracturedTradeCandidate> {
+    let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+    let base_tags: Vec<String> = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == selected_base_id)
+        .map_or_else(
+            || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
+            |b| b.tags.clone(),
+        );
+    let mod_by_id: HashMap<&str, &ModRecord> =
+        catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+    let BasePoolBundle {
+        solver_families, ..
+    } = build_base_families_and_essences(
+        req, class_spec, &base_tags, catalog, weights, prices, dto, &mod_by_id,
+    );
+
+    let mut scored: Vec<(f64, usize, FracturedTradeCandidate)> = Vec::new();
+    for (idx, r) in req.required.iter().enumerate() {
+        let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+            continue;
+        };
+        let tier_num = r.min_tier.max(1);
+        let Some(tier_dto) = fam.tiers.iter().find(|t| t.tier == tier_num) else {
+            continue;
+        };
+        if tier_dto.ilvl_req > effective_ilvl {
+            continue;
+        }
+        let Some(nat_weight) = solver_families
+            .iter()
+            .find(|f| f.mod_group == fam.mod_group)
+            .and_then(|f| f.tiers.iter().find(|t| t.tier == tier_num))
+            .map(|t| t.weight)
+            .filter(|&w| w > 0.0)
+        else {
+            continue;
+        };
+        let tier_min = tier_dto.stats.first().map(|s| s.min);
+        let effective_min = match (r.min_roll_value, tier_min) {
+            (Some(rv), Some(tm)) => Some(f64::from(rv.max(tm))),
+            (Some(rv), None) => Some(f64::from(rv)),
+            (None, Some(tm)) => Some(f64::from(tm)),
+            (None, None) => None,
+        };
+        if poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)
+            .is_none()
+        {
+            continue;
+        }
+        scored.push((
+            nat_weight,
+            idx,
+            FracturedTradeCandidate {
+                mod_group: fam.mod_group,
+                tier: tier_num,
+                label_en: fam.label_en.clone(),
+                label_ru: fam.label_ru.clone(),
+                primary_stat_id: fam.primary_stat_id.clone(),
+                min_value: effective_min,
+            },
+        ));
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(2).map(|(_, _, c)| c).collect()
+}
+
+/// Parses a single Trade2 mod line into `(mod_group, tier, rolled_value)` against `dto.families`.
+enum LineMatch<'a> {
+    Matched(&'a WandModFamilyDto, &'a WandModTierDto, Vec<i32>),
+    Unmatched,
+    Ambiguous(Vec<String>),
+}
+
+fn match_single_mod_line<'a>(
+    line: &str,
+    dto: &'a WandCatalogDto,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    let nums = extract_integers(line);
+    let stat_hints = infer_stat_ids_from_mod_line(line);
+    if stat_hints.is_empty() {
+        return LineMatch::Unmatched;
+    }
+
+    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
+    for fam in &dto.families {
+        if !stat_hints.contains(&fam.primary_stat_id.as_str()) {
+            continue;
+        }
+        for tier in &fam.tiers {
+            if tier.stats.len() != 1 {
+                continue;
+            }
+            if let Some(st) = tier.stats.first() {
+                if let Some(&v) = nums.first() {
+                    if v >= st.min && v <= st.max {
+                        candidates.push((fam, tier));
+                    }
+                } else {
+                    candidates.push((fam, tier));
+                }
+            }
+        }
+    }
+
+    candidates.sort_by_key(|(_, t)| (t.is_essence_only, t.tier));
+    let mut distinct_groups: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
+    for c in candidates {
+        if !distinct_groups
+            .iter()
+            .any(|(f, t)| f.mod_group == c.0.mod_group && t.tier == c.1.tier)
+        {
+            distinct_groups.push(c);
+        }
+    }
+
+    match distinct_groups.as_slice() {
+        [] => LineMatch::Unmatched,
+        [(fam, tier)] => LineMatch::Matched(fam, tier, nums),
+        many => {
+            let first_group = many[0].0.mod_group;
+            let same_group = many.iter().all(|(f, _)| f.mod_group == first_group);
+            if same_group && !strict_tiers {
+                LineMatch::Matched(many[0].0, many[0].1, nums)
+            } else {
+                LineMatch::Ambiguous(
+                    many.iter()
+                        .map(|(f, t)| format!("{} (T{})", f.label_en, t.tier))
+                        .collect(),
+                )
+            }
+        }
+    }
+}
+
+/// Verified Trade2 listing converted into a concrete one-shot offer along with its exact base,
+/// actual `ilvl`, and whether its crafting pool matches the Phase 1 winning `(base, ilvl)`.
+#[derive(Clone, Debug)]
+pub struct ParsedTradeOffer {
+    pub offer: CustomEntryOfferInput,
+    pub base_id: u16,
+    pub ilvl: u8,
+    pub matches_target_pool: bool,
+    pub listing_item: CurrentItemInput,
+}
+
+/// Converts a real Trade2 [`TradeListingPreview`] into a verified one-shot (`repeatable: false`)
+/// [`ParsedTradeOffer`] using its actual price, actual base, actual `ilvl`, and strictly parsed
+/// unambiguous mods.
+///
+/// - Rejects unidentified, unpriced, unique, or unknown-base listings (never substituting a wrong base).
+/// - Rejects `corrupted` or `mirrored` listings for [`EntryBaseKind::PartialBase`].
+/// - Enforces the FULL `GoalSpec::is_satisfied` predicate for [`EntryBaseKind::FinishedItem`].
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn parse_trade_listing_to_offer(
+    listing: &TradeListingPreview,
+    kind: EntryBaseKind,
+    offer_id: &str,
+    label_en: &str,
+    label_ru: &str,
+    selected_base_id: u16,
+    target_ilvl: u8,
+    req: &SolveRequest,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+) -> Option<ParsedTradeOffer> {
+    if !listing.identified || listing.ilvl == 0 {
+        return None;
+    }
+    if kind == EntryBaseKind::PartialBase && (listing.corrupted || listing.mirrored) {
+        return None;
+    }
+    let price_ex = trade_price_to_exalted(listing.price.as_ref()?, prices)?;
+
+    // Require an EXACT base match in catalog (never silently substitute an unrelated base!).
+    let matched_base = dto.bases.iter().find(|b| {
+        b.name_en.eq_ignore_ascii_case(listing.base_type.trim())
+            || b.name_ru.eq_ignore_ascii_case(listing.base_type.trim())
+    })?;
+    let effective_base_id = matched_base.base_id;
+
+    // Respect explicit user base restrictions if specified.
+    if !req.allowed_base_keys.is_empty()
+        && !req.allowed_base_keys.iter().any(|k| {
+            let kt = k.trim();
+            matched_base.id == kt || matched_base.name_en.eq_ignore_ascii_case(kt)
+        })
+    {
+        return None;
+    }
+    if !req.allowed_base_ids.is_empty() && !req.allowed_base_ids.contains(&effective_base_id) {
+        return None;
+    }
+
+    // Parse all actual explicit/fractured/desecrated mods on the listing strictly (rejecting
+    // ambiguous overlapping tiers so GoalSpec never evaluates a wrongly tiered item).
+    let mut parsed_affixes: Vec<CurrentAffixInput> = Vec::new();
+    let parse_group =
+        |lines: &[String], prov: Provenance, out: &mut Vec<CurrentAffixInput>| -> bool {
+            for raw in lines {
+                let clean = clean_trade2_mod_markup(raw);
+                if clean.is_empty() {
+                    continue;
+                }
+                match match_single_mod_line(&clean, dto, true) {
+                    LineMatch::Matched(fam, tier, nums) => {
+                        out.push(CurrentAffixInput {
+                            mod_group: fam.mod_group,
+                            tier: tier.tier,
+                            roll_class: 0,
+                            provenance: prov,
+                            rolled_value: nums.first().copied(),
+                        });
+                    }
+                    LineMatch::Unmatched | LineMatch::Ambiguous(_) => return false,
+                }
+            }
+            true
+        };
+    if !parse_group(
+        &listing.fractured_mods,
+        Provenance::Fractured,
+        &mut parsed_affixes,
+    ) || !parse_group(
+        &listing.desecrated_mods,
+        Provenance::Desecrated,
+        &mut parsed_affixes,
+    ) || !parse_group(
+        &listing.explicit_mods,
+        Provenance::Normal,
+        &mut parsed_affixes,
+    ) {
+        return None;
+    }
+
+    let rarity = match listing.rarity.trim().to_ascii_lowercase().as_str() {
+        "normal" => Rarity::Normal,
+        "magic" => Rarity::Magic,
+        "unique" => return None,
+        _ => Rarity::Rare,
+    };
+
+    let listing_item = CurrentItemInput {
+        rarity,
+        base_id: Some(effective_base_id),
+        ilvl: Some(listing.ilvl),
+        affixes: parsed_affixes.clone(),
+        corrupted: listing.corrupted,
+        mirrored: listing.mirrored,
+    };
+
+    // Build goal/pool for this listing's actual base & actual ilvl and verify strictly.
+    let mut check_req = req.clone();
+    check_req.current_item = Some(listing_item.clone());
+    check_req.auto_ilvl = false;
+    check_req.auto_base = false;
+    check_req.entry_offers.clear();
+
+    let (pool, _) = build_solve_inputs_for_base_at_ilvl(
+        &check_req,
+        effective_base_id,
+        Some(listing.ilvl),
+        catalog,
+        weights,
+        prices,
+        dto,
+    )
+    .ok()?;
+
+    let curr_key = pool.current_item?;
+    let matches_target_pool = if kind == EntryBaseKind::FinishedItem {
+        // Finished item MUST satisfy the full GoalSpec (all required + K-of-N + min_roll_value)!
+        if !pool.goal.is_satisfied(curr_key, &pool.current_item_affixes) {
+            return None;
+        }
+        true
+    } else {
+        effective_base_id == selected_base_id && listing.ilvl == target_ilvl
+    };
+
+    let div_rate = prices.divine_to_exalted.max(1.0);
+    let price_tag = if price_ex >= div_rate * 0.5 {
+        format!("{:.2} Div", price_ex / div_rate)
+    } else {
+        format!("{price_ex:.0} Ex")
+    };
+
+    let offer = CustomEntryOfferInput {
+        id: offer_id.to_owned(),
+        name_en: format!(
+            "{label_en} ({}, ilvl {}, {price_tag})",
+            matched_base.name_en, listing.ilvl
+        ),
+        name_ru: format!(
+            "{label_ru} ({}, ilvl {}, {price_tag})",
+            matched_base.name_ru, listing.ilvl
+        ),
+        kind,
+        rarity,
+        base_name: if kind == EntryBaseKind::FinishedItem {
+            None
+        } else {
+            Some(matched_base.name_en.clone())
+        },
+        ilvl: Some(listing.ilvl),
+        affixes: parsed_affixes,
+        price_ex,
+        repeatable: false,
+    };
+
+    Some(ParsedTradeOffer {
+        offer,
+        base_id: effective_base_id,
+        ilvl: listing.ilvl,
+        matches_target_pool,
+        listing_item,
+    })
+}
+
+/// Evaluates `POST /api/copilot/step`: exact optimal next action for `live_item` from the Bellman
+/// SSP policy (never truncated `plan_steps`), concrete clickable outcomes with round-trippable
+/// `next_item: CurrentItemInput`, and optional ranking of 3 Well of Souls Desecration choices.
+///
+/// # Errors
+/// Returns [`AppError`] if the item class, live item, or goal is invalid or unreachable.
+#[allow(clippy::too_many_lines)]
+pub fn evaluate_copilot_step(
+    copilot_req: &CopilotStepRequest,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+) -> Result<CopilotStepResponse, AppError> {
+    let class_spec = match copilot_req
+        .solve_request
+        .item_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => find_item_class_spec(raw).ok_or_else(|| {
+            AppError::BadRequest(format!("unsupported craftable item class `{raw}`"))
+        })?,
+        None => find_item_class_spec("Wand")
+            .ok_or_else(|| AppError::Internal("default Wand class missing".to_owned()))?,
+    };
+    let dto = build_item_catalog_dto(class_spec.id, catalog, weights, prices, data_dir);
+
+    let mut locked_req = copilot_req.solve_request.clone();
+    locked_req.current_item = Some(copilot_req.live_item.clone());
+    locked_req.auto_ilvl = false;
+    locked_req.auto_base = false;
+    locked_req.check_trade_bases = false;
+
+    let selected_base_id = copilot_req
+        .live_item
+        .base_id
+        .filter(|bid| dto.bases.iter().any(|b| b.base_id == *bid))
+        .unwrap_or_else(|| {
+            resolve_target_bases(&locked_req, &dto)
+                .into_iter()
+                .next()
+                .unwrap_or(1)
+        });
+    let effective_ilvl = copilot_req
+        .live_item
+        .ilvl
+        .unwrap_or(locked_req.ilvl)
+        .clamp(1, 100);
+
+    let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+        &locked_req,
+        selected_base_id,
+        Some(effective_ilvl),
+        catalog,
+        weights,
+        prices,
+        &dto,
+    )?;
+
+    let div_rate = pool.prices.divine_to_exalted.max(1.0);
+
+    // Collect roll thresholds for accurate roll_class classification of Desecration choices.
+    let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
+    for r in &locked_req.required {
+        if let Some(v) = r.min_roll_value {
+            roll_thresholds.entry(r.mod_group).or_default().push(v);
+        }
+    }
+    for g in &locked_req.groups {
+        for r in &g.requirements {
+            if let Some(v) = r.min_roll_value {
+                roll_thresholds.entry(r.mod_group).or_default().push(v);
+            }
+        }
+    }
+    for ts in roll_thresholds.values_mut() {
+        ts.sort_unstable();
+        ts.dedup();
+    }
+
+    let desec_specs: Vec<CopilotDesecrationChoice> = copilot_req
+        .desecration_choices
+        .iter()
+        .take(3)
+        .map(|c| {
+            let known_roll_class = c.rolled_value.map(|v| {
+                roll_thresholds
+                    .get(&c.mod_group)
+                    .map_or(0, |ts| roll_class_for_value(v, ts))
+            });
+            CopilotDesecrationChoice {
+                mod_group: c.mod_group,
+                tier: c.tier.max(1),
+                known_roll_class,
+            }
+        })
+        .collect();
+
+    let eval = solve_copilot_recommendation(&pool, &cfg, &desec_specs)?;
+
+    if eval.done {
+        return Ok(CopilotStepResponse {
+            done: true,
+            message_ru: "Цель достигнута!".to_owned(),
+            message_en: "Goal achieved!".to_owned(),
+            action_id: None,
+            action_name_ru: None,
+            action_name_en: None,
+            icon_file: None,
+            step_cost_ex: 0.0,
+            remaining_expected_cost_ex: 0.0,
+            remaining_expected_cost_div: 0.0,
+            remaining_expected_steps: 0.0,
+            clickable_outcomes: Vec::new(),
+            desecration_rankings: Vec::new(),
+            divine_to_exalted: div_rate,
+        });
+    }
+
+    let mut currency_icons = HashMap::new();
+    for c in &dto.currencies {
+        if let Some(ref icon) = c.icon_file {
+            currency_icons.insert(c.id.clone(), icon.clone());
+            currency_icons.insert(c.name_en.clone(), icon.clone());
+        }
+    }
+    let best_base_icon = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == selected_base_id)
+        .and_then(|b| b.icon_file.as_deref());
+    let icon_file = eval.action_id.as_deref().and_then(|aid| {
+        resolve_action_icon_for_class(aid, class_spec.id, &currency_icons, best_base_icon)
+    });
+
+    // Helper mapping solver `CopilotAffixRaw` (including `tier == 99` junk) back to a valid
+    // real tier on `dto.families` so clicking an outcome round-trips cleanly into `/api/copilot/step`.
+    let resolve_real_tier = |mod_group: u16, tier: u8, ilvl: u8| -> u8 {
+        if tier != 99 && tier >= 1 {
+            return tier;
+        }
+        dto.families
+            .iter()
+            .find(|f| f.mod_group == mod_group)
+            .and_then(|fam| {
+                fam.tiers
+                    .iter()
+                    .find(|t| t.ilvl_req == ilvl)
+                    .or_else(|| fam.tiers.last())
+                    .map(|t| t.tier)
+            })
+            .unwrap_or(1)
+    };
+
+    let clickable_outcomes: Vec<CopilotOutcomeOption> = eval
+        .outcomes
+        .into_iter()
+        .map(|o| {
+            let next_item = if o.is_goal || o.is_restart {
+                // Goal completes the craft; Restart transitions to HUB_MARKET purchase (never a free base).
+                None
+            } else {
+                o.next_rarity.map(|rarity| CurrentItemInput {
+                    rarity,
+                    base_id: Some(selected_base_id),
+                    ilvl: Some(effective_ilvl),
+                    affixes: o
+                        .next_affixes
+                        .into_iter()
+                        .map(|a| CurrentAffixInput {
+                            mod_group: a.mod_group,
+                            tier: resolve_real_tier(a.mod_group, a.tier, a.ilvl),
+                            roll_class: a.roll_class,
+                            provenance: a.provenance,
+                            rolled_value: None,
+                        })
+                        .collect(),
+                    corrupted: o.next_corrupted,
+                    mirrored: o.next_mirrored,
+                })
+            };
+            CopilotOutcomeOption {
+                label_en: o.summary_en,
+                label_ru: o.summary_ru,
+                probability_pct: (o.probability * 100.0).clamp(0.0, 100.0),
+                is_goal: o.is_goal,
+                is_restart: o.is_restart,
+                next_item,
+            }
+        })
+        .collect();
+
+    let desecration_rankings: Vec<CopilotDesecrationRank> = eval
+        .desecration_evals
+        .into_iter()
+        .filter_map(|d| {
+            let src = copilot_req.desecration_choices.get(d.choice_index)?;
+            let fam = dto.families.iter().find(|f| f.mod_group == d.mod_group);
+            let label_en = fam.map_or_else(
+                || format!("T{} Mod #{}", d.tier, d.mod_group),
+                |f| format!("T{} {}", d.tier, f.label_en),
+            );
+            let label_ru = fam.map_or_else(
+                || format!("T{} Мод #{}", d.tier, d.mod_group),
+                |f| format!("T{} {}", d.tier, f.label_ru),
+            );
+            let roll_matters_and_unknown =
+                src.rolled_value.is_none() && roll_thresholds.contains_key(&d.mod_group);
+            let next_item = if d.remaining_expected_cost.is_none() || roll_matters_and_unknown {
+                None
+            } else {
+                let mut item = copilot_req.live_item.clone();
+                item.base_id = Some(selected_base_id);
+                item.ilvl = Some(effective_ilvl);
+                item.affixes.push(CurrentAffixInput {
+                    mod_group: d.mod_group,
+                    tier: d.tier,
+                    roll_class: roll_thresholds
+                        .get(&d.mod_group)
+                        .and_then(|ts| src.rolled_value.map(|v| roll_class_for_value(v, ts)))
+                        .unwrap_or(0),
+                    provenance: Provenance::Desecrated,
+                    rolled_value: src.rolled_value,
+                });
+                Some(item)
+            };
+            Some(CopilotDesecrationRank {
+                mod_group: d.mod_group,
+                tier: d.tier,
+                label_en,
+                label_ru,
+                remaining_expected_cost_ex: d.remaining_expected_cost,
+                remaining_expected_cost_div: d.remaining_expected_cost.map(|ex| ex / div_rate),
+                is_goal: d.is_goal,
+                recommended: d.recommended,
+                next_item,
+            })
+        })
+        .collect();
+
+    let msg_ru = eval.action_name_ru.as_deref().map_or_else(
+        || "Рекомендованное действие определено".to_owned(),
+        |a| format!("Следующий шаг: {a}"),
+    );
+    let msg_en = eval.action_name_en.as_deref().map_or_else(
+        || "Optimal next action ready".to_owned(),
+        |a| format!("Next step: {a}"),
+    );
+
+    Ok(CopilotStepResponse {
+        done: false,
+        message_ru: msg_ru,
+        message_en: msg_en,
+        action_id: eval.action_id,
+        action_name_ru: eval.action_name_ru,
+        action_name_en: eval.action_name_en,
+        icon_file,
+        step_cost_ex: eval.step_cost,
+        remaining_expected_cost_ex: eval.remaining_expected_cost,
+        remaining_expected_cost_div: eval.remaining_expected_cost / div_rate,
+        remaining_expected_steps: eval.remaining_expected_steps,
+        clickable_outcomes,
+        desecration_rankings,
+        divine_to_exalted: div_rate,
+    })
+}
+
+/// Strictly verifies a `FinishedItem` entry offer (from Trade2 or client input) against the
+/// active `GoalSpec` (valid catalog mods/tiers, `<= 3` Prefixes, `<= 3` Suffixes, disjoint
+/// exclusion groups, exact `rolled_value` thresholds, and full `goal.is_satisfied`).
+fn verify_finished_offer_against_goal(
+    offer: &CustomEntryOfferInput,
+    goal: &GoalSpec,
+    dto: &WandCatalogDto,
+    roll_thresholds: &HashMap<u16, Vec<i32>>,
+) -> bool {
+    if offer.affixes.is_empty() || !offer.price_ex.is_finite() || offer.price_ex < 0.0 {
+        return false;
+    }
+    let mut defs = vec![AffixDef::EMPTY];
+    let mut prefixes = [AffixId::EMPTY; 3];
+    let mut suffixes = [AffixId::EMPTY; 3];
+    let mut p_cnt = 0usize;
+    let mut s_cnt = 0usize;
+    let mut seen_excl: HashSet<u16> = HashSet::new();
+
+    for a in &offer.affixes {
+        let Some(fam) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
+            return false;
+        };
+        let Some(tier_dto) = fam.tiers.iter().find(|t| t.tier == a.tier) else {
+            return false;
+        };
+        let excl_list: &[u16] = if fam.exclusion_groups.is_empty() {
+            std::slice::from_ref(&fam.mod_group)
+        } else {
+            &fam.exclusion_groups
+        };
+        for &eg in excl_list {
+            if !seen_excl.insert(eg) {
+                return false;
+            }
+        }
+        if let Some(rolled) = a.rolled_value
+            && let Some(stat) = tier_dto.stats.first()
+        {
+            let lo = stat.min.min(stat.max);
+            let hi = stat.min.max(stat.max);
+            if rolled < lo || rolled > hi {
+                return false;
+            }
+        }
+        let roll_class = if let Some(ts) = roll_thresholds.get(&a.mod_group) {
+            let Some(rolled) = a.rolled_value else {
+                return false;
+            };
+            roll_class_for_value(rolled, ts)
+        } else {
+            0
+        };
+        let Ok(raw_id) = u32::try_from(defs.len()) else {
+            return false;
+        };
+        let Some(aid) = AffixId::new(raw_id) else {
+            return false;
+        };
+        let slot = fam.slot;
+        match slot {
+            AffixSlot::Prefix => {
+                if p_cnt >= 3 {
+                    return false;
+                }
+                prefixes[p_cnt] = aid;
+                p_cnt += 1;
+            }
+            AffixSlot::Suffix => {
+                if s_cnt >= 3 {
+                    return false;
+                }
+                suffixes[s_cnt] = aid;
+                s_cnt += 1;
+            }
+        }
+        defs.push(AffixDef {
+            id: aid,
+            slot,
+            mod_group: a.mod_group,
+            tier: a.tier,
+            roll_class,
+            ilvl: tier_dto.ilvl_req,
+            tag_mask: 0,
+            provenance: a.provenance,
+            locked: a.provenance == Provenance::Fractured,
+        });
+    }
+
+    let key = ItemKey::new(prefixes, suffixes, ItemFlags::with_rarity(offer.rarity));
+    goal.is_satisfied(key, &defs)
 }
 
 fn encode_current_item(
@@ -2746,16 +4770,22 @@ fn encode_current_item(
         });
         match fam.slot {
             AffixSlot::Prefix => {
-                if p_cnt < 3 {
-                    prefixes[p_cnt] = raw_id;
-                    p_cnt += 1;
+                if p_cnt >= 3 {
+                    return Err(AppError::BadRequest(
+                        "current_item has more than 3 prefix affixes".to_owned(),
+                    ));
                 }
+                prefixes[p_cnt] = raw_id;
+                p_cnt += 1;
             }
             AffixSlot::Suffix => {
-                if s_cnt < 3 {
-                    suffixes[s_cnt] = raw_id;
-                    s_cnt += 1;
+                if s_cnt >= 3 {
+                    return Err(AppError::BadRequest(
+                        "current_item has more than 3 suffix affixes".to_owned(),
+                    ));
                 }
+                suffixes[s_cnt] = raw_id;
+                s_cnt += 1;
             }
         }
     }
@@ -2866,55 +4896,9 @@ pub fn parse_and_match_clipboard(
             ModLineKind::Desecrated => Provenance::Desecrated,
             _ => Provenance::Normal,
         };
-        let nums = extract_integers(&line.text);
-        let stat_hints = infer_stat_ids_from_mod_line(&line.text);
-
-        if stat_hints.is_empty() {
-            unmatched_mods.push(line.text.clone());
-            continue;
-        }
-
-        let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
-        for fam in &dto.families {
-            if !stat_hints.contains(&fam.primary_stat_id.as_str()) {
-                continue;
-            }
-            for tier in &fam.tiers {
-                // Single-line clipboard text represents a 1-stat mod; never confuse it with
-                // a multi-stat hybrid mod (e.g. SpellDamage + Mana).
-                if tier.stats.len() != 1 {
-                    continue;
-                }
-                if let Some(st) = tier.stats.first() {
-                    if let Some(&v) = nums.first() {
-                        if v >= st.min && v <= st.max {
-                            candidates.push((fam, tier));
-                        }
-                    } else {
-                        candidates.push((fam, tier));
-                    }
-                }
-            }
-        }
-
-        // Only match exact bounds (do not silently force out-of-range rolls into a wrong tier
-        // or hybrid mod; unmatched rolls stay explicit in `unmatched_mods`).
-
-        // Deduplicate by `(mod_group, tier)` preferring non-essence normal mods unless essence-only.
-        candidates.sort_by_key(|(_, t)| (t.is_essence_only, t.tier));
-        let mut distinct_groups: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
-        for c in candidates {
-            if !distinct_groups
-                .iter()
-                .any(|(f, t)| f.mod_group == c.0.mod_group && t.tier == c.1.tier)
-            {
-                distinct_groups.push(c);
-            }
-        }
-
-        match distinct_groups.as_slice() {
-            [] => unmatched_mods.push(line.text.clone()),
-            [(fam, tier)] => matched_affixes.push(MatchedClipboardAffix {
+        match match_single_mod_line(&line.text, &dto, false) {
+            LineMatch::Unmatched => unmatched_mods.push(line.text.clone()),
+            LineMatch::Matched(fam, tier, nums) => matched_affixes.push(MatchedClipboardAffix {
                 raw_text: line.text.clone(),
                 kind: line.kind,
                 mod_group: fam.mod_group,
@@ -2926,33 +4910,12 @@ pub fn parse_and_match_clipboard(
                 provenance,
                 rolled_values: nums,
             }),
-            many => {
-                // If all candidates share the same mod_group (e.g. identical normal & essence tier), pick the first non-essence tier.
-                let first_group = many[0].0.mod_group;
-                if many.iter().all(|(f, _)| f.mod_group == first_group) {
-                    let (fam, tier) = many[0];
-                    matched_affixes.push(MatchedClipboardAffix {
-                        raw_text: line.text.clone(),
-                        kind: line.kind,
-                        mod_group: fam.mod_group,
-                        mod_id: tier.mod_id.clone(),
-                        label_en: fam.label_en.clone(),
-                        label_ru: fam.label_ru.clone(),
-                        slot: fam.slot,
-                        tier: tier.tier,
-                        provenance,
-                        rolled_values: nums,
-                    });
-                } else {
-                    ambiguous_mods.push(AmbiguousClipboardMod {
-                        raw_text: line.text.clone(),
-                        kind: line.kind,
-                        candidate_labels: many
-                            .iter()
-                            .map(|(f, t)| format!("{} (T{})", f.label_en, t.tier))
-                            .collect(),
-                    });
-                }
+            LineMatch::Ambiguous(candidate_labels) => {
+                ambiguous_mods.push(AmbiguousClipboardMod {
+                    raw_text: line.text.clone(),
+                    kind: line.kind,
+                    candidate_labels,
+                });
             }
         }
     }
@@ -3437,6 +5400,9 @@ mod tests {
             allow_homogenising: true,
             allow_fracturing: true,
             allow_desecration: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
             mc_rollouts: 500,
             max_states: 1000,
         };
@@ -3616,6 +5582,9 @@ mod tests {
             allow_homogenising: true,
             allow_fracturing: true,
             allow_desecration: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
             mc_rollouts: 100,
             max_states: 500,
         };
@@ -3723,5 +5692,571 @@ mod tests {
             matched.block_reason
         );
         assert_eq!(matched.matched_affixes.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_ilvl_matches_exhaustive_wand_scan_and_cuts_junk_tiers() {
+        let cat = build_fallback_wand_catalog();
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let dto = build_wand_catalog_dto(&cat, &weights, &prices, Path::new("."));
+
+        // Pick Galvanic Wand and a target tier available well below ilvl 82 so higher ilvls
+        // unlock high-ilvl junk tiers (like T1 Mana / T1 Spell Damage / +5 Gem).
+        let galvanic = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Galvanic Wand")
+            .unwrap();
+        let cast_speed = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+        let t2 = cast_speed
+            .tiers
+            .iter()
+            .find(|t| t.tier == 2)
+            .unwrap_or(&cast_speed.tiers[0]);
+
+        let req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: vec![galvanic.id.clone()],
+            allowed_base_ids: vec![galvanic.base_id],
+            ilvl: 82,
+            required: vec![SolveModReqInput {
+                mod_group: cast_speed.mod_group,
+                min_tier: 1,
+                max_tier: t2.tier,
+                min_roll_value: None,
+            }],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 25.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            auto_ilvl: true,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: 500,
+            max_states: 2_000,
+        };
+
+        let sel = select_optimal_base_and_ilvl(&req, &cat, &weights, &prices, &dto).unwrap();
+        assert_eq!(sel.chosen_base_id, galvanic.base_id);
+
+        // Exhaustive scan across EVERY ilvl in [base.drop_level..=84] and verify auto_ilvl
+        // achieves the exact global minimum expected crafting cost!
+        let mut exhaustive_best_cost = f64::INFINITY;
+        let mut exhaustive_best_ilvl = 84u8;
+        let floor = u8::try_from(galvanic.drop_level.clamp(1, 84)).unwrap_or(1);
+        for lv in floor..=84 {
+            let Ok((pool, mut cfg)) = build_solve_inputs_for_base_at_ilvl(
+                &req,
+                galvanic.base_id,
+                Some(lv),
+                &cat,
+                &weights,
+                &prices,
+                &dto,
+            ) else {
+                continue;
+            };
+            cfg.max_states = 2_000;
+            if let Ok(c) = solve_wand_craft_min_cost(&pool, &cfg)
+                && c + 1e-6 < exhaustive_best_cost
+            {
+                exhaustive_best_cost = c;
+                exhaustive_best_ilvl = lv;
+            }
+        }
+        let (chosen_pool, mut chosen_cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            sel.chosen_base_id,
+            Some(sel.auto_ilvl_chosen),
+            &cat,
+            &weights,
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        chosen_cfg.max_states = 2_000;
+        let chosen_cost = solve_wand_craft_min_cost(&chosen_pool, &chosen_cfg).unwrap();
+
+        assert!(
+            (chosen_cost - exhaustive_best_cost).abs() <= 1e-4,
+            "auto_ilvl chose ilvl={} (cost={chosen_cost:.4}) vs exhaustive ilvl={exhaustive_best_ilvl} (cost={exhaustive_best_cost:.4})",
+            sel.auto_ilvl_chosen
+        );
+        assert!(
+            sel.auto_ilvl_chosen < 82 && sel.junk_tiers_cut_vs_82 > 0,
+            "expected auto_ilvl to cut junk tiers vs 82, got ilvl={} cut={}",
+            sel.auto_ilvl_chosen,
+            sel.junk_tiers_cut_vs_82
+        );
+
+        // Continue Craft (`current_item`) MUST always lock ilvl to the pasted item's actual ilvl!
+        let mut locked_req = req;
+        locked_req.current_item = Some(CurrentItemInput {
+            rarity: Rarity::Magic,
+            base_id: Some(galvanic.base_id),
+            ilvl: Some(83),
+            affixes: Vec::new(),
+            corrupted: false,
+            mirrored: false,
+        });
+        let locked_sel =
+            select_optimal_base_and_ilvl(&locked_req, &cat, &weights, &prices, &dto).unwrap();
+        assert_eq!(locked_sel.auto_ilvl_chosen, 83);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_base_picks_restricted_wand_and_rejects_jointly_infeasible_goals() {
+        let cat = build_fallback_wand_catalog();
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let dto = build_wand_catalog_dto(&cat, &weights, &prices, Path::new("."));
+
+        let lightning = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "lightning_spell_skill_gem_level_+")
+            .unwrap();
+        let cold = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "cold_spell_skill_gem_level_+")
+            .unwrap();
+
+        // 1. "Любая база" (`allowed_base_ids: []`, `auto_base: true`) MUST select Galvanic Wand
+        //    (narrower lightning pool) over unrestricted Wands and explain why.
+        let req_any = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: Vec::new(),
+            allowed_base_ids: Vec::new(),
+            ilvl: 82,
+            required: vec![SolveModReqInput {
+                mod_group: lightning.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            }],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 25.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            auto_ilvl: true,
+            auto_base: true,
+            check_trade_bases: false,
+            mc_rollouts: 500,
+            max_states: 2_000,
+        };
+        let sel = select_optimal_base_and_ilvl(&req_any, &cat, &weights, &prices, &dto).unwrap();
+        assert_eq!(sel.chosen_base_name_en, "Galvanic Wand");
+        assert!(sel.considered_bases_count >= 5);
+        assert_ne!(sel.selection_explanation_ru, "");
+        assert_ne!(sel.selection_explanation_en, "");
+
+        // 2. Zero fake synthetic 12/6 Div purchasable fractured offers when `check_trade_bases == false`!
+        let (pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &req_any,
+            sel.chosen_base_id,
+            Some(sel.auto_ilvl_chosen),
+            &cat,
+            &weights,
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            !pool
+                .entry_bases
+                .iter()
+                .any(|o| !o.symbolic_only && o.kind == EntryBaseKind::PartialBase),
+            "no synthetic purchasable fractured offer should be injected when check_trade_bases is false"
+        );
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.symbolic_only && o.kind == EntryBaseKind::PartialBase),
+            "symbolic break-even candidate should still exist for break-even calculation"
+        );
+
+        // 3. Joint feasibility validator MUST reject mutually exclusive required mods (+5 Lightning & +5 Cold).
+        let req_conflict = SolveRequest {
+            required: vec![
+                SolveModReqInput {
+                    mod_group: lightning.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: cold.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+            ],
+            ..req_any.clone()
+        };
+        let err =
+            select_optimal_base_and_ilvl(&req_conflict, &cat, &weights, &prices, &dto).unwrap_err();
+        assert!(
+            err.to_string().contains("Взаимоисключающие"),
+            "expected mutual-exclusion error, got: {err}"
+        );
+
+        // 4. Joint feasibility validator MUST reject > 3 prefixes (2 required + K=2-of-2 more prefixes).
+        let mut prefixes: Vec<u16> = Vec::new();
+        let mut used_excl: Vec<u16> = Vec::new();
+        for f in &dto.families {
+            if f.slot == AffixSlot::Prefix
+                && !f.exclusion_groups.iter().any(|eg| used_excl.contains(eg))
+            {
+                prefixes.push(f.mod_group);
+                used_excl.extend_from_slice(&f.exclusion_groups);
+                if prefixes.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            prefixes.len(),
+            4,
+            "expected at least 4 distinct prefix families"
+        );
+        let req_overflow = SolveRequest {
+            required: vec![
+                SolveModReqInput {
+                    mod_group: prefixes[0],
+                    min_tier: 1,
+                    max_tier: 3,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: prefixes[1],
+                    min_tier: 1,
+                    max_tier: 3,
+                    min_roll_value: None,
+                },
+            ],
+            groups: vec![SolveGroupReqInput {
+                required_count: 2,
+                requirements: vec![
+                    SolveModReqInput {
+                        mod_group: prefixes[2],
+                        min_tier: 1,
+                        max_tier: 3,
+                        min_roll_value: None,
+                    },
+                    SolveModReqInput {
+                        mod_group: prefixes[3],
+                        min_tier: 1,
+                        max_tier: 3,
+                        min_roll_value: None,
+                    },
+                ],
+            }],
+            ..req_any
+        };
+        assert!(
+            select_optimal_base_and_ilvl(&req_overflow, &cat, &weights, &prices, &dto).is_err(),
+            "4 joint prefixes (2 required + 2-of-2 group) must be rejected as infeasible"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn trade_listing_parser_enforces_full_goal_predicate_for_finished_items() {
+        let cat = build_fallback_wand_catalog();
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let dto = build_wand_catalog_dto(&cat, &weights, &prices, Path::new("."));
+
+        let galvanic = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Galvanic Wand")
+            .unwrap();
+        let spell = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let cast_speed = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+
+        let req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: vec![galvanic.id.clone()],
+            allowed_base_ids: vec![galvanic.base_id],
+            ilvl: 82,
+            required: vec![
+                SolveModReqInput {
+                    mod_group: spell.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: Some(110),
+                },
+                SolveModReqInput {
+                    mod_group: cast_speed.mod_group,
+                    min_tier: 1,
+                    max_tier: 2,
+                    min_roll_value: None,
+                },
+            ],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 25.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: 500,
+            max_states: 1_500,
+        };
+
+        // Listing with roll 102% (< min_roll_value 110) MUST be rejected as FinishedItem!
+        let low_roll_listing = TradeListingPreview {
+            listing_id: "lot-low".to_owned(),
+            item_name: "Storm Spire".to_owned(),
+            base_type: "Galvanic Wand".to_owned(),
+            rarity: "Rare".to_owned(),
+            identified: true,
+            ilvl: 82,
+            fractured: false,
+            corrupted: false,
+            mirrored: false,
+            price: Some(poe2_market::TradePrice {
+                amount: 5.0,
+                currency: "divine".to_owned(),
+                price_type: "~price".to_owned(),
+            }),
+            implicit_mods: Vec::new(),
+            fractured_mods: Vec::new(),
+            desecrated_mods: Vec::new(),
+            enchant_mods: Vec::new(),
+            explicit_mods: vec![
+                "102% increased Spell Damage".to_owned(),
+                "26% increased Cast Speed".to_owned(),
+            ],
+            granted_skills: Vec::new(),
+            seller_account: Some("seller1".to_owned()),
+        };
+        assert!(
+            parse_trade_listing_to_offer(
+                &low_roll_listing,
+                EntryBaseKind::FinishedItem,
+                "trade_fin",
+                "Finished",
+                "Готовый",
+                galvanic.base_id,
+                82,
+                &req,
+                &cat,
+                &weights,
+                &prices,
+                &dto,
+            )
+            .is_none()
+        );
+
+        // Listing with roll 115% (>= 110) + T1 Cast Speed MUST be accepted as one-shot FinishedItem!
+        let mut good_listing = low_roll_listing;
+        good_listing.explicit_mods[0] = "115% increased Spell Damage".to_owned();
+        let parsed = parse_trade_listing_to_offer(
+            &good_listing,
+            EntryBaseKind::FinishedItem,
+            "trade_fin",
+            "Finished",
+            "Готовый",
+            galvanic.base_id,
+            82,
+            &req,
+            &cat,
+            &weights,
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(!parsed.offer.repeatable);
+        assert_eq!(parsed.offer.kind, EntryBaseKind::FinishedItem);
+        assert!((parsed.offer.price_ex - 5.0 * prices.divine_to_exalted).abs() < 1e-6);
+
+        // PartialBase with lower ilvl (82 vs target_ilvl 83) MUST set `matches_target_pool = false`
+        // so server routes it to `alt_partial_candidates` at its true `ilvl 82` instead of dropping
+        // it inside `build_solve_inputs_for_base_at_ilvl`!
+        let partial_ilvl82 = parse_trade_listing_to_offer(
+            &good_listing,
+            EntryBaseKind::PartialBase,
+            "trade_part_82",
+            "Fractured",
+            "Расколотый",
+            galvanic.base_id,
+            83,
+            &req,
+            &cat,
+            &weights,
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(!partial_ilvl82.matches_target_pool);
+        assert_eq!(partial_ilvl82.ilvl, 82);
+
+        // FinishedItem with an impossible tier/roll pair (e.g. T2 claiming 115% > T2 max) MUST
+        // be rejected by `build_solve_inputs_for_base_at_ilvl`!
+        let mut spoofed_roll_offer = parsed.offer.clone();
+        spoofed_roll_offer.id = "trade_finished_spoofed_roll".to_owned();
+        spoofed_roll_offer.affixes[0].tier = 2;
+        spoofed_roll_offer.affixes[0].rolled_value = Some(115);
+        let mut spoof_req = req.clone();
+        spoof_req.required[0].max_tier = 2;
+        spoof_req.entry_offers = vec![spoofed_roll_offer];
+        let (spoof_pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &spoof_req,
+            galvanic.base_id,
+            Some(82),
+            &cat,
+            &weights,
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            !spoof_pool
+                .entry_bases
+                .iter()
+                .any(|o| o.id == "trade_finished_spoofed_roll"),
+            "FinishedItem with out-of-range rolled_value for its tier must be rejected"
+        );
+
+        // Corrupted PartialBase listing MUST be rejected as uncraftable!
+        let mut corrupted_partial = good_listing;
+        corrupted_partial.corrupted = true;
+        assert!(
+            parse_trade_listing_to_offer(
+                &corrupted_partial,
+                EntryBaseKind::PartialBase,
+                "trade_part_bad",
+                "Fractured",
+                "Расколотый",
+                galvanic.base_id,
+                82,
+                &req,
+                &cat,
+                &weights,
+                &prices,
+                &dto,
+            )
+            .is_none()
+        );
+
+        // Verified FinishedItem MUST remain solvable in Phase 2 even when crafting from scratch
+        // cannot roll the mod (e.g., `allow_desecration = false` on a Desecrated-only target mod).
+        let desec_fam = dto
+            .families
+            .iter()
+            .find(|f| f.tiers.iter().all(|t| t.is_desecrated))
+            .unwrap();
+        let desec_tier = desec_fam.tiers.first().unwrap();
+        {
+            let mut desec_req = req;
+            desec_req.allow_desecration = false;
+            desec_req.required = vec![SolveModReqInput {
+                mod_group: desec_fam.mod_group,
+                min_tier: 1,
+                max_tier: desec_tier.tier,
+                min_roll_value: None,
+            }];
+            // Without FinishedItem, crafting from scratch MUST be rejected.
+            assert!(
+                build_solve_inputs_for_base_at_ilvl(
+                    &desec_req,
+                    galvanic.base_id,
+                    Some(82),
+                    &cat,
+                    &weights,
+                    &prices,
+                    &dto,
+                )
+                .is_err()
+            );
+            // A FinishedItem whose affixes do NOT satisfy the Desecrated-only goal MUST be
+            // rejected (never bypassing feasibility checks via `kind: FinishedItem` alone!).
+            let mut wrong_fin_offer = parsed.offer.clone();
+            wrong_fin_offer.id = "trade_finished_wrong_0".to_owned();
+            desec_req.entry_offers = vec![wrong_fin_offer];
+            assert!(
+                build_solve_inputs_for_base_at_ilvl(
+                    &desec_req,
+                    galvanic.base_id,
+                    Some(82),
+                    &cat,
+                    &weights,
+                    &prices,
+                    &dto,
+                )
+                .is_err()
+            );
+            // With a genuinely goal-satisfying FinishedItem offer (actual Desecrated affix),
+            // Phase 2 MUST succeed and buy that FinishedItem.
+            let mut fin_offer = parsed.offer;
+            fin_offer.id = "trade_finished_desec_0".to_owned();
+            fin_offer.affixes = vec![CurrentAffixInput {
+                mod_group: desec_fam.mod_group,
+                tier: desec_tier.tier,
+                roll_class: 0,
+                provenance: Provenance::Desecrated,
+                rolled_value: Some(desec_tier.primary_roll_max),
+            }];
+            desec_req.entry_offers = vec![fin_offer];
+            let (pool_fin, cfg_fin) = build_solve_inputs_for_base_at_ilvl(
+                &desec_req,
+                galvanic.base_id,
+                Some(82),
+                &cat,
+                &weights,
+                &prices,
+                &dto,
+            )
+            .unwrap();
+            let rep_fin = poe2_solver::solve_wand_craft(&pool_fin, &cfg_fin).unwrap();
+            let first_step = rep_fin
+                .strategies
+                .first()
+                .and_then(|s| s.plan_steps.first())
+                .unwrap();
+            assert_eq!(
+                first_step.entry_offer_id.as_deref(),
+                Some("trade_finished_desec_0")
+            );
+        }
     }
 }

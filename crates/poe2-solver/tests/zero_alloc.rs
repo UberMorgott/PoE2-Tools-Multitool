@@ -336,6 +336,7 @@ fn verify_built_wand_graph_zero_alloc() {
             price: 20.0,
             repeatable: true,
             requires_trade: false,
+            symbolic_only: false,
         }],
         goal: GoalSpec {
             required: vec![

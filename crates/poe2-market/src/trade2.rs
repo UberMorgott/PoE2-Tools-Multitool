@@ -379,6 +379,13 @@ pub struct TradeStatFilter {
     pub max: Option<f64>,
 }
 
+/// `K-of-N` Trade2 `count` stat filter group (`{ "type": "count", "value": { "min": K }, "filters": [...] }`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TradeStatCountGroup {
+    pub min: u8,
+    pub filters: Vec<TradeStatFilter>,
+}
+
 /// High-level item search parameters translated into a `PoE` 2 Trade2 JSON query payload.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct WandTradeFilter {
@@ -393,6 +400,8 @@ pub struct WandTradeFilter {
     /// Optional rarity filter (e.g., `"normal"`, `"magic"`, `"rare"`, `"nonunique"`).
     pub rarity: Option<String>,
     pub stat_filters: Vec<TradeStatFilter>,
+    #[serde(default)]
+    pub count_groups: Vec<TradeStatCountGroup>,
     pub max_price_divine: Option<f64>,
     pub online_only: bool,
 }
@@ -484,29 +493,7 @@ pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) ->
         );
     }
 
-    let stat_entries: Vec<Value> = filter
-        .stat_filters
-        .iter()
-        .filter(|s| !s.stat_id.trim().is_empty())
-        .map(|s| {
-            let mut val = serde_json::Map::new();
-            if let Some(min) = s.min
-                && min.is_finite()
-            {
-                val.insert("min".to_owned(), json!(min));
-            }
-            if let Some(max) = s.max
-                && max.is_finite()
-            {
-                val.insert("max".to_owned(), json!(max));
-            }
-            if val.is_empty() {
-                json!({ "id": s.stat_id.trim(), "disabled": false })
-            } else {
-                json!({ "id": s.stat_id.trim(), "value": Value::Object(val), "disabled": false })
-            }
-        })
-        .collect();
+    let stats_blocks = encode_trade_stat_blocks(&filter.stat_filters, &filter.count_groups);
 
     let mut query_obj = serde_json::Map::new();
     query_obj.insert("status".to_owned(), json!({ "option": status_opt }));
@@ -516,10 +503,7 @@ pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) ->
         query_obj.insert("type".to_owned(), json!(base.trim()));
     }
     query_obj.insert("filters".to_owned(), Value::Object(filters));
-    query_obj.insert(
-        "stats".to_owned(),
-        json!([{ "type": "and", "filters": stat_entries }]),
-    );
+    query_obj.insert("stats".to_owned(), Value::Array(stats_blocks));
 
     TradeQuery {
         payload: json!({
@@ -527,6 +511,57 @@ pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) ->
             "sort": { "price": "asc" }
         }),
     }
+}
+
+fn encode_trade_stat_blocks(
+    stat_filters: &[TradeStatFilter],
+    count_groups: &[TradeStatCountGroup],
+) -> Vec<Value> {
+    let encode_stat = |s: &TradeStatFilter| -> Value {
+        let mut val = serde_json::Map::new();
+        if let Some(min) = s.min
+            && min.is_finite()
+        {
+            val.insert("min".to_owned(), json!(min));
+        }
+        if let Some(max) = s.max
+            && max.is_finite()
+        {
+            val.insert("max".to_owned(), json!(max));
+        }
+        if val.is_empty() {
+            json!({ "id": s.stat_id.trim(), "disabled": false })
+        } else {
+            json!({ "id": s.stat_id.trim(), "value": Value::Object(val), "disabled": false })
+        }
+    };
+
+    let stat_entries: Vec<Value> = stat_filters
+        .iter()
+        .filter(|s| !s.stat_id.trim().is_empty())
+        .map(encode_stat)
+        .collect();
+
+    let mut stats_blocks: Vec<Value> = vec![json!({ "type": "and", "filters": stat_entries })];
+    for cg in count_groups {
+        if cg.min == 0 {
+            continue;
+        }
+        let entries: Vec<Value> = cg
+            .filters
+            .iter()
+            .filter(|s| !s.stat_id.trim().is_empty())
+            .map(encode_stat)
+            .collect();
+        if !entries.is_empty() {
+            stats_blocks.push(json!({
+                "type": "count",
+                "value": { "min": cg.min },
+                "filters": entries
+            }));
+        }
+    }
+    stats_blocks
 }
 
 /// Builds the browser URL for opening a Trade2 search in the user's browser.
@@ -549,6 +584,7 @@ pub struct TradePrice {
 
 /// Read-only listing preview (strictly whisper-free!).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TradeListingPreview {
     pub listing_id: String,
     pub item_name: String,
@@ -559,6 +595,10 @@ pub struct TradeListingPreview {
     pub identified: bool,
     pub ilvl: u8,
     pub fractured: bool,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default)]
+    pub mirrored: bool,
     pub price: Option<TradePrice>,
     pub implicit_mods: Vec<String>,
     pub fractured_mods: Vec<String>,
@@ -767,6 +807,46 @@ pub fn map_fractured_mod_to_trade_stat(
     })
 }
 
+/// Maps a required mod hint into a verified `PoE` 2 Trade2 `explicit.stat_*` filter for
+/// finished-item searches (reusing the verified stat hash table from [`map_fractured_mod_to_trade_stat`]).
+#[must_use]
+pub fn map_explicit_mod_to_trade_stat(hint: &str, min_val: Option<f64>) -> Option<TradeStatFilter> {
+    let mut filter = map_fractured_mod_to_trade_stat(hint, min_val)?;
+    if let Some(rest) = filter.stat_id.strip_prefix("fractured.") {
+        filter.stat_id = format!("explicit.{rest}");
+    }
+    Some(filter)
+}
+
+/// Converts a Trade2 listing [`TradePrice`] into Exalted Orbs using `prices`.
+/// Returns `None` if the price is non-positive, non-finite, or uses an unpriced currency.
+#[must_use]
+pub fn trade_price_to_exalted(
+    price: &TradePrice,
+    prices: &crate::economy::MarketPrices,
+) -> Option<f64> {
+    if !price.amount.is_finite() || price.amount <= 0.0 {
+        return None;
+    }
+    let div_rate = if prices.divine_to_exalted.is_finite() && prices.divine_to_exalted > 0.0 {
+        prices.divine_to_exalted
+    } else {
+        120.0
+    };
+    let cur = price.currency.trim().to_ascii_lowercase();
+    let unit_ex = match cur.as_str() {
+        "exalted" | "exa" | "ex" | "exalted-orb" => Some(1.0),
+        "divine" | "div" | "divine-orb" => Some(div_rate),
+        "chaos" | "chaos-orb" => prices.price_in_exalted("chaos").or(Some(1.5)),
+        "alch" | "alchemy" | "orb-of-alchemy" => prices.price_in_exalted("alchemy").or(Some(0.4)),
+        "regal" | "regal-orb" => prices.price_in_exalted("regal").or(Some(0.35)),
+        "annul" | "orb-of-annulment" => prices.price_in_exalted("annul").or(Some(12.0)),
+        other => prices.price_in_exalted(other),
+    }?;
+    let total = price.amount * unit_ex;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
 /// Result of a read-only anonymous Trade2 search + preview fetch.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TradeSearchPreview {
@@ -940,6 +1020,14 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             .get("identified")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let corrupted = item
+            .get("corrupted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mirrored = item
+            .get("duplicated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let implicit_mods = extract_mod_arr("implicitMods");
         let fractured_mods = extract_mod_arr("fracturedMods");
@@ -961,6 +1049,8 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             identified,
             ilvl,
             fractured,
+            corrupted,
+            mirrored,
             price,
             implicit_mods,
             fractured_mods,
@@ -1219,6 +1309,7 @@ mod tests {
                 min: Some(5.0),
                 max: None,
             }],
+            count_groups: Vec::new(),
             max_price_divine: Some(25.0),
             online_only: true,
         };

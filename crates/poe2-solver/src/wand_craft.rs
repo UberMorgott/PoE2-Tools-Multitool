@@ -283,6 +283,10 @@ pub struct EntryBaseOffer {
     pub repeatable: bool,
     /// Whether acquiring this offer incurs `trade_time_penalty`.
     pub requires_trade: bool,
+    /// If `true`, expand this offer's state ONLY for symbolic break-even evaluation; never
+    /// expose it as a purchasable action in `START` or `HUB_MARKET`.
+    #[serde(default)]
+    pub symbolic_only: bool,
 }
 
 /// Pure-data input pool for `PoE` 2 Wand crafting optimization (zero I/O).
@@ -451,6 +455,12 @@ pub struct PlanStep {
     pub expected_visits: f64,
     pub step_cost: f64,
     pub branches: Vec<BranchSummary>,
+    /// Concrete entry offer ID when this step buys a base or item from market.
+    #[serde(default)]
+    pub entry_offer_id: Option<String>,
+    /// Optional Trade2 search URL attached when this step buys a verified market listing.
+    #[serde(default)]
+    pub trade_browser_url: Option<String>,
 }
 
 /// Complete report for a single Pareto/Budget/Risk strategy.
@@ -497,6 +507,9 @@ pub struct EntryBreakEven {
     /// Max price for repeatable purchases from `HUB_MARKET` (`None` if base or baseline unreachable).
     pub repeatable_max_price: Option<f64>,
     pub profitable_at_offer_price: bool,
+    /// `true` when computed purely symbolically (no live listing price injected into solver).
+    #[serde(default)]
+    pub is_symbolic: bool,
 }
 
 /// Weight perturbation robustness report (`±sensitivity_pct` on target mod weights).
@@ -537,6 +550,10 @@ pub struct BuiltWandGraph {
     action_meta: Vec<ActionMeta>,
     currency_specs: Vec<CompositeCurrencySpec>,
     entry_offer_links: Vec<EntryOfferLink>,
+    current_item_state: Option<u32>,
+    /// For each Copilot Desecration choice, weighted `(state_id, probability)` variants across
+    /// its roll classes (empty if invalid/conflicting on `current_item`).
+    extra_eval_states: Vec<Vec<(u32, f64)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -544,6 +561,7 @@ struct ActionMeta {
     id: String,
     name_en: String,
     name_ru: String,
+    entry_offer_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -557,8 +575,9 @@ struct CompositeCurrencySpec {
 struct EntryOfferLink {
     offer_idx: usize,
     owner_state: u32,
-    action_idx: usize,
+    action_idx: Option<usize>,
     target_state: u32,
+    symbolic_only: bool,
 }
 
 /// Internal canonical catalog preserving exact `mod_group` mutual exclusion, exact Whittling
@@ -658,9 +677,9 @@ fn validate_pool(pool: &CraftPool, config: &CraftSolveConfig) -> Result<(), Solv
             "sensitivity_pct must be in [0.0, 1.0)",
         ));
     }
-    if pool.current_item.is_none() && pool.entry_bases.is_empty() {
+    if pool.current_item.is_none() && !pool.entry_bases.iter().any(|o| !o.symbolic_only) {
         return Err(SolverError::InvalidInput(
-            "must provide current_item or at least one entry_base",
+            "must provide current_item or at least one purchasable entry_base",
         ));
     }
     for fam in &pool.families {
@@ -708,6 +727,9 @@ impl CanonicalCatalog {
             }
         }
         for offer in &pool.entry_bases {
+            if offer.symbolic_only {
+                continue;
+            }
             for a in &offer.affixes {
                 tracked_groups.entry(a.mod_group).or_insert(false);
             }
@@ -902,6 +924,9 @@ impl CanonicalCatalog {
         }
 
         for offer in &pool.entry_bases {
+            if offer.symbolic_only {
+                continue;
+            }
             for a in &offer.affixes {
                 let _ = cat.intern_starting_affix(pool, *a)?;
             }
@@ -2045,6 +2070,16 @@ fn pop_next_best(heaps: &mut [RootFrontier], next_root: &mut usize) -> Option<(u
     None
 }
 
+/// Input choice for Well of Souls Desecration ranking in [`solve_copilot_recommendation`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub struct CopilotDesecrationChoice {
+    pub mod_group: u16,
+    pub tier: u8,
+    /// Known discrete `roll_class` if the unveil roll is already visible, or `None` to compute
+    /// exact expected continuation cost `Σ p_i V(s ∪ {m, rc_i})` across the tier's roll classes.
+    pub known_roll_class: Option<u8>,
+}
+
 /// Builds the bounded canonical `PoE` 2 Wand crafting MDP graph from `pool` and `config`.
 ///
 /// All heap allocations happen here during setup; solving the returned [`BuiltWandGraph::graph`]
@@ -2054,10 +2089,18 @@ fn pop_next_best(heaps: &mut [RootFrontier], next_root: &mut usize) -> Option<(u
 /// # Errors
 /// Returns [`SolverError::InvalidInput`] or [`SolverError::InvalidGraph`] if `pool` or `config`
 /// is malformed.
-#[allow(clippy::too_many_lines)]
 pub fn build_wand_craft_graph(
     pool: &CraftPool,
     config: &CraftSolveConfig,
+) -> Result<BuiltWandGraph, SolverError> {
+    build_wand_craft_graph_with_desec_evals(pool, config, &[])
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_wand_craft_graph_with_desec_evals(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    desecration_eval_choices: &[CopilotDesecrationChoice],
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
     let mut cat = CanonicalCatalog::build(pool)?;
@@ -2131,6 +2174,9 @@ pub fn build_wand_craft_graph(
     let mut entry_offer_links: Vec<EntryOfferLink> = Vec::new();
 
     // Optional current item (one-shot from START at cost 0; never reachable from HUB_MARKET).
+    let mut current_item_state: Option<u32> = None;
+    let mut extra_eval_states: Vec<Vec<(u32, f64)>> =
+        Vec::with_capacity(desecration_eval_choices.len());
     if let Some(curr_raw) = pool.current_item {
         let curr_key = cat.convert_item_key(pool, curr_raw)?;
         if let Some(sid) = register_root_state(
@@ -2141,6 +2187,7 @@ pub fn build_wand_craft_graph(
             &mut truncated,
             &cat.affix_defs,
         ) {
+            current_item_state = Some(sid);
             start_actions.push(PendingAction {
                 kind: ActionKind::Stochastic,
                 currency_id: zero_cid,
@@ -2150,15 +2197,115 @@ pub fn build_wand_craft_graph(
                 }],
                 meta: ActionMeta {
                     id: "continue_current".to_owned(),
-                    name_en: "Continue crafting current item".to_owned(),
-                    name_ru: "Продолжить крафт текущего предмета".to_owned(),
+                    name_en: "Continue your item (Ctrl+C)".to_owned(),
+                    name_ru: "Продолжить ваш предмет (Ctrl+C)".to_owned(),
+                    entry_offer_id: None,
                 },
             });
+        }
+
+        // Register optional Well of Souls Desecration candidate states so exact V(s ∪ {m}) is solved.
+        // Enforces the exact same legality rules as `desecration_options`: `allow_desecration`,
+        // uncorrupted/unmirrored Rare item, open slot, no existing Desecrated affix, no exclusion
+        // conflict, and the offered `(mod_group, tier)` actually exists in the Desecration pool
+        // at `pool.item_ilvl` with positive `desecration_weight`.
+        if !desecration_eval_choices.is_empty() {
+            let fl = curr_key.flags();
+            let can_desecrate_item = pool.allow_desecration
+                && fl.rarity() == Rarity::Rare
+                && !fl.is_corrupted()
+                && !fl.is_mirrored()
+                && !fl.has_unrevealed_desecrated()
+                && !cat.has_desecrated(curr_key)
+                && curr_key.total_affix_count() < 6;
+            let (present_groups, pg_len) = cat.present_all_groups(curr_key);
+            let present = &present_groups[..pg_len];
+            for &choice in desecration_eval_choices {
+                if !can_desecrate_item {
+                    extra_eval_states.push(Vec::new());
+                    continue;
+                }
+                let Some(fam) = pool
+                    .families
+                    .iter()
+                    .find(|f| f.mod_group == choice.mod_group)
+                else {
+                    extra_eval_states.push(Vec::new());
+                    continue;
+                };
+                let tier_valid = fam.tiers.iter().any(|t| {
+                    t.tier == choice.tier
+                        && t.ilvl_req <= pool.item_ilvl
+                        && t.desecration_weight > 0.0
+                });
+                if !tier_valid || cat.conflicts_with_present(present, choice.mod_group) {
+                    extra_eval_states.push(Vec::new());
+                    continue;
+                }
+                let rc_dist: Vec<(u8, f64)> = if let Some(rc) = choice.known_roll_class {
+                    let rc_ok = cat
+                        .roll_weights
+                        .get(&(choice.mod_group, choice.tier))
+                        .map_or(rc == 0, |ws| {
+                            ws.get(usize::from(rc)).is_some_and(|&w| w > 0.0)
+                        });
+                    if rc_ok { vec![(rc, 1.0)] } else { Vec::new() }
+                } else if let Some(weights) = cat.roll_weights.get(&(choice.mod_group, choice.tier))
+                {
+                    let total: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+                    if total > 0.0 {
+                        weights
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &w)| (w > 0.0).then_some((i as u8, w / total)))
+                            .collect()
+                    } else {
+                        vec![(0, 1.0)]
+                    }
+                } else {
+                    vec![(0, 1.0)]
+                };
+                if rc_dist.is_empty() {
+                    extra_eval_states.push(Vec::new());
+                    continue;
+                }
+                let mut variants = Vec::with_capacity(rc_dist.len());
+                for (rc, prob) in rc_dist {
+                    let spec = StartingAffixSpec {
+                        mod_group: choice.mod_group,
+                        tier: choice.tier,
+                        roll_class: rc,
+                        provenance: Provenance::Desecrated,
+                    };
+                    let Ok(aid) = cat.intern_starting_affix(pool, spec) else {
+                        continue;
+                    };
+                    if let Some(next_key) = curr_key.with_added_affix(fam.slot, aid)
+                        && let Some(next_sid) = register_root_state(
+                            next_key,
+                            &mut states,
+                            &mut key_to_state,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        )
+                    {
+                        variants.push((next_sid, prob));
+                    }
+                }
+                extra_eval_states.push(variants);
+            }
         }
     }
 
     // Entry base offers (white base, fractured/partial bases, finished item).
+    // Symbolic-only offers are NEVER expanded in the main graph so they never consume `max_states`,
+    // never inflate Budget DP tables, and never perturb Risk/MC/Breakdown; they are evaluated in
+    // isolated SSP queries inside `compute_entry_break_evens`.
     for (idx, offer) in pool.entry_bases.iter().enumerate() {
+        if offer.symbolic_only {
+            continue;
+        }
         let target_sid = match offer.kind {
             EntryBaseKind::WhiteBase => {
                 let white_key = ItemKey::new(
@@ -2202,6 +2349,16 @@ pub fn build_wand_craft_graph(
             &[(CraftCurrency::EntryBase(idx as u16), 1.0)],
             trade_pen,
         );
+        let (name_en, name_ru) = match offer.kind {
+            EntryBaseKind::WhiteBase => (
+                format!("Buy normal base: {}", offer.name_en),
+                format!("Купить обычную базу: {}", offer.name_ru),
+            ),
+            EntryBaseKind::PartialBase | EntryBaseKind::FinishedItem => (
+                format!("Buy on market: {}", offer.name_en),
+                format!("Купить на рынке: {}", offer.name_ru),
+            ),
+        };
         let action = PendingAction {
             kind: ActionKind::Stochastic,
             currency_id: cid,
@@ -2211,8 +2368,9 @@ pub fn build_wand_craft_graph(
             }],
             meta: ActionMeta {
                 id: format!("buy_{}", offer.id),
-                name_en: format!("Buy {}", offer.name_en),
-                name_ru: format!("Купить {}", offer.name_ru),
+                name_en,
+                name_ru,
+                entry_offer_id: Some(offer.id.clone()),
             },
         };
         let (owner_state, local_action_idx) = if offer.repeatable {
@@ -2227,8 +2385,9 @@ pub fn build_wand_craft_graph(
         entry_offer_links.push(EntryOfferLink {
             offer_idx: idx,
             owner_state,
-            action_idx: local_action_idx,
+            action_idx: Some(local_action_idx),
             target_state: sid,
+            symbolic_only: false,
         });
     }
 
@@ -2245,6 +2404,7 @@ pub fn build_wand_craft_graph(
                 id: "enter_market".to_owned(),
                 name_en: "Buy starting base / item from market".to_owned(),
                 name_ru: "Купить стартовую базу / предмет на рынке".to_owned(),
+                entry_offer_id: None,
             },
         });
     }
@@ -2274,6 +2434,7 @@ pub fn build_wand_craft_graph(
                     id: "restart".to_owned(),
                     name_en: "Abandon item & buy fresh base".to_owned(),
                     name_ru: "Сбросить предмет и купить новую базу".to_owned(),
+                    entry_offer_id: None,
                 },
             });
         }
@@ -2356,6 +2517,7 @@ pub fn build_wand_craft_graph(
                     id,
                     name_en,
                     name_ru,
+                    entry_offer_id: None,
                 },
             });
         };
@@ -3044,6 +3206,7 @@ pub fn build_wand_craft_graph(
                                                 name_en: "Resolve Desecration mod roll".to_owned(),
                                                 name_ru: "Определение ролла осквернённого мода"
                                                     .to_owned(),
+                                                entry_offer_id: None,
                                             },
                                         }];
                                         outcomes.push(Outcome {
@@ -3158,6 +3321,7 @@ pub fn build_wand_craft_graph(
                             name_en: "Abyssal Desecration (Well of Souls, Choose 1 of 3)"
                                 .to_owned(),
                             name_ru: "Осквернение Бездны (Колодец Душ, выбор 1 из 3)".to_owned(),
+                            entry_offer_id: None,
                         },
                     });
                 }
@@ -3207,6 +3371,7 @@ pub fn build_wand_craft_graph(
                     name_ru: format!(
                         "Продать удачный брак (+{clamped_credit:.1} Ex) и купить новую базу"
                     ),
+                    entry_offer_id: None,
                 },
             });
         }
@@ -3246,12 +3411,14 @@ pub fn build_wand_craft_graph(
     let hub_action_base = emit_state_actions(hub_actions);
     let _ = emit_state_actions(Vec::new()); // GOAL_STATE has 0 outgoing actions.
     for link in &mut entry_offer_links {
-        let base = if link.owner_state == HUB_MARKET_STATE {
-            hub_action_base
-        } else {
-            start_action_base
-        };
-        link.action_idx += base;
+        if let Some(ref mut act_idx) = link.action_idx {
+            let base = if link.owner_state == HUB_MARKET_STATE {
+                hub_action_base
+            } else {
+                start_action_base
+            };
+            *act_idx += base;
+        }
     }
     for list in item_actions {
         emit_state_actions(list);
@@ -3283,6 +3450,8 @@ pub fn build_wand_craft_graph(
         action_meta,
         currency_specs: cur.specs,
         entry_offer_links,
+        current_item_state,
+        extra_eval_states,
     })
 }
 
@@ -3421,14 +3590,32 @@ fn extract_plan_steps(
     max_steps: usize,
 ) -> Vec<PlanStep> {
     let n = built.graph.num_states();
+    // Hide the internal 0-cost `START -> HUB_MARKET` routing hop (`enter_market`) so Step 1
+    // directly shows the concrete starting purchase or `continue_current` action.
+    let start_act = policy[START_STATE as usize];
+    let start_is_enter_market = start_act != ACTION_NONE
+        && built
+            .action_meta
+            .get(start_act as usize)
+            .is_some_and(|m| m.id == "enter_market");
+    let primary_step_state = if start_is_enter_market {
+        HUB_MARKET_STATE as usize
+    } else {
+        START_STATE as usize
+    };
+
     let mut active_states: Vec<(usize, f64)> = (0..n)
-        .filter(|&s| !built.graph.is_goal[s] && visits[s] > 1e-6 && policy[s] != ACTION_NONE)
+        .filter(|&s| {
+            !(built.graph.is_goal[s] || (start_is_enter_market && s == START_STATE as usize))
+                && visits[s] > 1e-6
+                && policy[s] != ACTION_NONE
+        })
         .map(|s| (s, visits[s]))
         .collect();
-    // Always keep START first, then sort by expected visits descending.
+    // Always keep the concrete starting step first, then sort by expected visits descending.
     active_states.sort_unstable_by(|a, b| {
-        (a.0 == START_STATE as usize)
-            .cmp(&(b.0 == START_STATE as usize))
+        (a.0 == primary_step_state)
+            .cmp(&(b.0 == primary_step_state))
             .reverse()
             .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.0.cmp(&b.0))
@@ -3440,7 +3627,11 @@ fn extract_plan_steps(
         let act_idx = policy[s] as usize;
         let action = &built.graph.actions[act_idx];
         let meta = &built.action_meta[act_idx];
-        let (state_en, state_ru) = describe_built_state(built, s as u32);
+        let (state_en, state_ru) = if s == primary_step_state && start_is_enter_market {
+            ("Start".to_owned(), "Старт".to_owned())
+        } else {
+            describe_built_state(built, s as u32)
+        };
         let outcomes = built.graph.action_outcomes(action);
 
         let mut probs_by_state: BTreeMap<u32, f64> = BTreeMap::new();
@@ -3501,6 +3692,8 @@ fn extract_plan_steps(
             expected_visits: v_count,
             step_cost: monetary_step_cost,
             branches,
+            entry_offer_id: meta.entry_offer_id.clone(),
+            trade_browser_url: None,
         });
     }
     steps
@@ -3963,13 +4156,43 @@ fn compute_entry_break_evens(
                 one_shot_max_price: None,
                 repeatable_max_price: None,
                 profitable_at_offer_price: false,
+                is_symbolic: link.symbolic_only,
+            });
+            continue;
+        }
+
+        let trade_pen = if offer.requires_trade {
+            config.trade_time_penalty
+        } else {
+            0.0
+        };
+
+        if link.symbolic_only || link.action_idx.is_none() {
+            let v_start = full_values[START_STATE as usize];
+            let v_hub = full_values[HUB_MARKET_STATE as usize];
+            let v_base = full_values[link.target_state as usize];
+            let one_shot =
+                (v_start.is_finite() && v_base.is_finite()).then_some(v_start - v_base - trade_pen);
+            let repeatable =
+                (v_hub.is_finite() && v_base.is_finite()).then_some(v_hub - v_base - trade_pen);
+            results.push(EntryBreakEven {
+                offer_id: offer.id.clone(),
+                name_en: offer.name_en.clone(),
+                name_ru: offer.name_ru.clone(),
+                current_offer_price: 0.0,
+                base_reachable: true,
+                one_shot_max_price: one_shot,
+                repeatable_max_price: repeatable,
+                profitable_at_offer_price: false,
+                is_symbolic: true,
             });
             continue;
         }
 
         // Disable this candidate's purchase edge cleanly by redirecting its single outcome to a
         // self-loop on `owner_state` (no magic 1e12 cost constant, 0 heap allocations!).
-        let out_idx = built.graph.actions[link.action_idx].outcome_start as usize;
+        let act_idx = link.action_idx.unwrap_or(0);
+        let out_idx = built.graph.actions[act_idx].outcome_start as usize;
         let orig_next = built.graph.outcomes[out_idx].next_state;
         built.graph.outcomes[out_idx].next_state = link.owner_state;
 
@@ -3977,12 +4200,6 @@ fn compute_entry_break_evens(
 
         // Always restore the outcome before inspecting results.
         built.graph.outcomes[out_idx].next_state = orig_next;
-
-        let trade_pen = if offer.requires_trade {
-            config.trade_time_penalty
-        } else {
-            0.0
-        };
 
         let (one_shot_max, repeatable_max, profitable) = match baseline_res {
             Ok(_) => {
@@ -4020,7 +4237,89 @@ fn compute_entry_break_evens(
             one_shot_max_price: one_shot_max,
             repeatable_max_price: repeatable_max,
             profitable_at_offer_price: profitable,
+            is_symbolic: false,
         });
+    }
+
+    // Evaluate symbolic-only fractured candidates in isolated SSP graphs (never sharing the main
+    // graph's `max_states`, Budget DP table, or Risk/MC policy!) while preserving identical
+    // repeatable `HUB_MARKET` restart rules.
+    let v_start_baseline = full_values[START_STATE as usize];
+    let v_hub_baseline = full_values[HUB_MARKET_STATE as usize];
+    for offer in pool
+        .entry_bases
+        .iter()
+        .filter(|o| o.symbolic_only && o.kind == EntryBaseKind::PartialBase)
+    {
+        let trade_pen = if offer.requires_trade {
+            config.trade_time_penalty
+        } else {
+            0.0
+        };
+        let mut sym_pool = pool.clone();
+        sym_pool.current_item = None;
+        sym_pool.current_item_affixes.clear();
+        sym_pool
+            .entry_bases
+            .retain(|o| !o.symbolic_only && o.repeatable);
+        let mut forced_entry = offer.clone();
+        forced_entry.price = 0.0;
+        forced_entry.repeatable = false;
+        forced_entry.requires_trade = false;
+        forced_entry.symbolic_only = false;
+        sym_pool.entry_bases.push(forced_entry);
+
+        let v_base_opt = build_wand_craft_graph(&sym_pool, config)
+            .ok()
+            .and_then(|sym_built| {
+                let target_sid = sym_built
+                    .entry_offer_links
+                    .iter()
+                    .find(|l| {
+                        sym_pool
+                            .entry_bases
+                            .get(l.offer_idx)
+                            .is_some_and(|o| o.id == offer.id)
+                    })
+                    .map(|l| l.target_state)?;
+                let mut sym_scratch = SolverScratch::for_graph(&sym_built.graph, 1);
+                let _ =
+                    solve_ssp(&sym_built.graph, 0.0, config.ssp_config, &mut sym_scratch).ok()?;
+                let v = sym_scratch.values(sym_built.graph.num_states())[target_sid as usize];
+                v.is_finite().then_some(v)
+            });
+
+        if let Some(v_base) = v_base_opt {
+            let one_shot = v_start_baseline
+                .is_finite()
+                .then_some(v_start_baseline - v_base - trade_pen);
+            let repeatable = v_hub_baseline
+                .is_finite()
+                .then_some(v_hub_baseline - v_base - trade_pen);
+            results.push(EntryBreakEven {
+                offer_id: offer.id.clone(),
+                name_en: offer.name_en.clone(),
+                name_ru: offer.name_ru.clone(),
+                current_offer_price: 0.0,
+                base_reachable: true,
+                one_shot_max_price: one_shot,
+                repeatable_max_price: repeatable,
+                profitable_at_offer_price: false,
+                is_symbolic: true,
+            });
+        } else {
+            results.push(EntryBreakEven {
+                offer_id: offer.id.clone(),
+                name_en: offer.name_en.clone(),
+                name_ru: offer.name_ru.clone(),
+                current_offer_price: 0.0,
+                base_reachable: false,
+                one_shot_max_price: None,
+                repeatable_max_price: None,
+                profitable_at_offer_price: false,
+                is_symbolic: true,
+            });
+        }
     }
 
     // Sort reachable, highest break-even bases first; dead-end bases sort last. Keep Top 3.
@@ -4319,6 +4618,354 @@ pub fn solve_wand_craft(
     })
 }
 
+/// Fast single-SSP expected monetary cost evaluation (no Pareto/MC/Risk/Sensitivity) for
+/// ranking `(base, ilvl)` candidates during auto-base and auto-ilvl selection.
+///
+/// # Errors
+/// Returns [`SolverError`] if validation fails or `GOAL` is unreachable.
+pub fn solve_wand_craft_min_cost(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+) -> Result<f64, SolverError> {
+    let built = build_wand_craft_graph(pool, config)?;
+    let mut scratch = SolverScratch::for_graph(&built.graph, 1);
+    let sol = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
+    Ok(sol.expected_cost)
+}
+
+/// Decoded affix entry of a solver state returned for interactive Copilot outcomes.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CopilotAffixRaw {
+    pub mod_group: u16,
+    pub tier: u8,
+    pub roll_class: u8,
+    pub ilvl: u8,
+    pub provenance: Provenance,
+}
+
+/// Decoded outcome branch of the exact optimal policy action at the player's live item state.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CopilotOutcomeRaw {
+    pub next_state_id: u32,
+    pub probability: f64,
+    pub is_goal: bool,
+    pub is_restart: bool,
+    pub summary_en: String,
+    pub summary_ru: String,
+    pub next_rarity: Option<Rarity>,
+    pub next_affixes: Vec<CopilotAffixRaw>,
+    pub next_corrupted: bool,
+    pub next_mirrored: bool,
+}
+
+/// Ranked evaluation of one candidate Desecration unveil offer `live_item ∪ {m}`.
+#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CopilotDesecrationEval {
+    pub choice_index: usize,
+    pub mod_group: u16,
+    pub tier: u8,
+    pub remaining_expected_cost: Option<f64>,
+    pub is_goal: bool,
+    pub recommended: bool,
+}
+
+/// Exact policy recommendation for a player's live item during interactive crafting.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CopilotStepEvaluation {
+    pub done: bool,
+    pub action_id: Option<String>,
+    pub action_name_en: Option<String>,
+    pub action_name_ru: Option<String>,
+    pub step_cost: f64,
+    pub remaining_expected_cost: f64,
+    pub remaining_expected_steps: f64,
+    pub outcomes: Vec<CopilotOutcomeRaw>,
+    pub desecration_evals: Vec<CopilotDesecrationEval>,
+}
+
+fn is_resolve_desecration_roll_state(built: &BuiltWandGraph, sid: u32) -> bool {
+    if sid < FIRST_ITEM_STATE {
+        return false;
+    }
+    let (a_start, a_end) = built.graph.state_action_range(sid as usize);
+    a_start < a_end
+        && built
+            .action_meta
+            .get(a_start as usize)
+            .is_some_and(|m| m.id == "resolve_desecration_roll")
+}
+
+/// Solves the exact optimal next action for `pool.current_item` directly from the Bellman SSP
+/// policy (never truncated `plan_steps`) and optionally ranks up to 3 Well of Souls Desecration
+/// choices by exact remaining expected cost `V(s ∪ {m})`.
+///
+/// # Errors
+/// Returns [`SolverError`] if `current_item` is missing, input is invalid, or `GOAL` is unreachable.
+#[allow(clippy::too_many_lines)]
+pub fn solve_copilot_recommendation(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    desecration_choices: &[CopilotDesecrationChoice],
+) -> Result<CopilotStepEvaluation, SolverError> {
+    let Some(curr_raw) = pool.current_item else {
+        return Err(SolverError::InvalidInput(
+            "copilot recommendation requires pool.current_item",
+        ));
+    };
+    if pool.goal.is_satisfied(curr_raw, &pool.current_item_affixes) {
+        return Ok(CopilotStepEvaluation {
+            done: true,
+            action_id: None,
+            action_name_en: None,
+            action_name_ru: None,
+            step_cost: 0.0,
+            remaining_expected_cost: 0.0,
+            remaining_expected_steps: 0.0,
+            outcomes: Vec::new(),
+            desecration_evals: Vec::new(),
+        });
+    }
+
+    let mut built = build_wand_craft_graph_with_desec_evals(pool, config, desecration_choices)?;
+    let Some(curr_sid) = built.current_item_state else {
+        return Err(SolverError::GoalUnreachable);
+    };
+    if curr_sid == GOAL_STATE {
+        return Ok(CopilotStepEvaluation {
+            done: true,
+            action_id: None,
+            action_name_en: None,
+            action_name_ru: None,
+            step_cost: 0.0,
+            remaining_expected_cost: 0.0,
+            remaining_expected_steps: 0.0,
+            outcomes: Vec::new(),
+            desecration_evals: Vec::new(),
+        });
+    }
+
+    let n = built.graph.num_states();
+    let mut scratch = SolverScratch::for_graph(&built.graph, 1);
+    let _sol = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
+
+    let policy_copy = scratch.policy(n).to_vec();
+    let values_copy = scratch.values(n).to_vec();
+    let dist_copy = scratch.dist(n).to_vec();
+
+    let curr_idx = curr_sid as usize;
+    let curr_val = values_copy[curr_idx];
+    let curr_act = policy_copy[curr_idx];
+    if !curr_val.is_finite() || curr_act == ACTION_NONE {
+        return Err(SolverError::GoalUnreachable);
+    }
+
+    // Compute exact remaining monetary cost and remaining steps starting directly at `curr_sid`.
+    let orig_start = built.graph.start_state;
+    built.graph.start_state = curr_sid;
+    for (dst, spec) in built
+        .graph
+        .currency_costs
+        .iter_mut()
+        .zip(built.currency_specs.iter())
+    {
+        *dst = spec.monetary_cost;
+    }
+    let mut totals_buf = vec![0.0f64; built.graph.num_currencies()];
+    let br = compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals_buf)?;
+    let visits_slice = scratch.visits(n);
+    // Exclude ONLY internal 0-cost `resolve_desecration_roll` helper states from player step count
+    // (never conflating them with an empty `Normal` white base, which also has `ItemKey::default()`!).
+    let internal_visits: f64 = (FIRST_ITEM_STATE as usize..n)
+        .filter(|&s| is_resolve_desecration_roll_state(&built, s as u32))
+        .map(|s| visits_slice[s])
+        .sum();
+    let remaining_expected_cost = br.expected_currency_cost;
+    let remaining_expected_steps = (br.expected_steps - internal_visits).max(0.0);
+    built.graph.start_state = orig_start;
+
+    let act_idx = curr_act as usize;
+    let action = &built.graph.actions[act_idx];
+    let meta = &built.action_meta[act_idx];
+    let step_cost = built
+        .currency_specs
+        .get(action.currency_id.as_usize())
+        .map_or(0.0, |c| c.monetary_cost);
+    let raw_outcomes = built.graph.action_outcomes(action);
+
+    let mut probs_by_state: BTreeMap<u32, f64> = BTreeMap::new();
+    match action.kind {
+        ActionKind::Stochastic => {
+            for o in raw_outcomes {
+                if o.weight > 0.0 {
+                    *probs_by_state.entry(o.next_state).or_insert(0.0) += o.weight;
+                }
+            }
+        }
+        ActionKind::DesecrationChoose3 => {
+            let _ = desecration_winner_probs_ranked(
+                raw_outcomes,
+                &values_copy,
+                Some(&dist_copy),
+                false,
+                &mut scratch.desecration,
+            );
+            let win_probs = scratch.desecration.probs(raw_outcomes.len());
+            for (o, &p) in raw_outcomes.iter().zip(win_probs.iter()) {
+                if p > 1e-9 {
+                    *probs_by_state.entry(o.next_state).or_insert(0.0) += p;
+                }
+            }
+        }
+    }
+
+    // Unfold any intermediate 0-cost `resolve_desecration_roll` states so every clickable outcome
+    // represents a concrete item state (or GOAL / HUB_MARKET restart).
+    let mut resolved_probs: BTreeMap<u32, f64> = BTreeMap::new();
+    for (ns, p) in probs_by_state {
+        if is_resolve_desecration_roll_state(&built, ns) {
+            let sub_actions = built.graph.state_actions(ns as usize);
+            if let Some(sub_act) = sub_actions.first() {
+                for so in built.graph.action_outcomes(sub_act) {
+                    if so.weight > 0.0 {
+                        *resolved_probs.entry(so.next_state).or_insert(0.0) += p * so.weight;
+                    }
+                }
+                continue;
+            }
+        }
+        *resolved_probs.entry(ns).or_insert(0.0) += p;
+    }
+
+    let mut outcomes: Vec<CopilotOutcomeRaw> = resolved_probs
+        .into_iter()
+        .map(|(ns, prob)| {
+            let is_goal = built.graph.is_goal[ns as usize];
+            let is_restart = ns == HUB_MARKET_STATE;
+            let (summary_en, summary_ru) = describe_built_state(&built, ns);
+            let (next_rarity, next_affixes, next_corrupted, next_mirrored) = if is_goal {
+                (None, Vec::new(), false, false)
+            } else if is_restart {
+                (Some(Rarity::Normal), Vec::new(), false, false)
+            } else {
+                let key = built.graph.states[ns as usize];
+                let fl = key.flags();
+                let mut affs = Vec::with_capacity(6);
+                let p_arr = key.prefixes();
+                let s_arr = key.suffixes();
+                for aid in [p_arr[0], p_arr[1], p_arr[2], s_arr[0], s_arr[1], s_arr[2]] {
+                    if !aid.is_empty()
+                        && let Some(def) = built.affix_defs.get(aid.as_usize())
+                    {
+                        affs.push(CopilotAffixRaw {
+                            mod_group: def.mod_group,
+                            tier: def.tier,
+                            roll_class: def.roll_class,
+                            ilvl: def.ilvl,
+                            provenance: def.provenance,
+                        });
+                    }
+                }
+                (Some(fl.rarity()), affs, fl.is_corrupted(), fl.is_mirrored())
+            };
+            CopilotOutcomeRaw {
+                next_state_id: ns,
+                probability: prob,
+                is_goal,
+                is_restart,
+                summary_en,
+                summary_ru,
+                next_rarity,
+                next_affixes,
+                next_corrupted,
+                next_mirrored,
+            }
+        })
+        .collect();
+    outcomes.sort_unstable_by(|a, b| {
+        b.is_goal
+            .cmp(&a.is_goal)
+            .then_with(|| b.probability.total_cmp(&a.probability))
+    });
+    outcomes.truncate(8);
+
+    // Rank any provided Well of Souls Desecration choices by exact remaining expected cost
+    // `Σ p_i V(s ∪ {m, rc_i})` across roll classes (or exact `V(s')` if roll is known).
+    let mut desecration_evals: Vec<CopilotDesecrationEval> =
+        Vec::with_capacity(desecration_choices.len());
+    for (idx, choice) in desecration_choices.iter().enumerate() {
+        let variants = built
+            .extra_eval_states
+            .get(idx)
+            .map_or(&[][..], Vec::as_slice);
+        let (rem_cost, is_goal) = if variants.is_empty() {
+            (None, false)
+        } else {
+            let mut sum_p = 0.0f64;
+            let mut sum_pv = 0.0f64;
+            let mut all_goal = true;
+            let mut all_finite = true;
+            for &(sid, p) in variants {
+                if p <= 0.0 {
+                    continue;
+                }
+                if sid == GOAL_STATE {
+                    sum_p += p;
+                } else {
+                    all_goal = false;
+                    let v = values_copy[sid as usize];
+                    if !v.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    sum_p += p;
+                    sum_pv += p * v;
+                }
+            }
+            if all_finite && sum_p > 0.0 {
+                (Some(sum_pv / sum_p), all_goal)
+            } else {
+                (None, false)
+            }
+        };
+        desecration_evals.push(CopilotDesecrationEval {
+            choice_index: idx,
+            mod_group: choice.mod_group,
+            tier: choice.tier,
+            remaining_expected_cost: rem_cost,
+            is_goal,
+            recommended: false,
+        });
+    }
+    desecration_evals.sort_unstable_by(|a, b| {
+        match (a.remaining_expected_cost, b.remaining_expected_cost) {
+            (Some(ca), Some(cb)) => ca
+                .total_cmp(&cb)
+                .then_with(|| a.choice_index.cmp(&b.choice_index)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.choice_index.cmp(&b.choice_index),
+        }
+    });
+    if let Some(best) = desecration_evals.first_mut()
+        && best.remaining_expected_cost.is_some()
+    {
+        best.recommended = true;
+    }
+
+    Ok(CopilotStepEvaluation {
+        done: false,
+        action_id: Some(meta.id.clone()),
+        action_name_en: Some(meta.name_en.clone()),
+        action_name_ru: Some(meta.name_ru.clone()),
+        step_cost,
+        remaining_expected_cost,
+        remaining_expected_steps,
+        outcomes,
+        desecration_evals,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
@@ -4547,6 +5194,7 @@ mod tests {
                     price: 5.0,
                     repeatable: true,
                     requires_trade: true,
+                    symbolic_only: false,
                 },
                 EntryBaseOffer {
                     id: "fractured_plus5_lightning".to_owned(),
@@ -4563,6 +5211,7 @@ mod tests {
                     price: 280.0,
                     repeatable: true,
                     requires_trade: true,
+                    symbolic_only: false,
                 },
                 EntryBaseOffer {
                     id: "buy_finished_wand".to_owned(),
@@ -4574,6 +5223,7 @@ mod tests {
                     price: 2_500.0,
                     repeatable: true,
                     requires_trade: true,
+                    symbolic_only: false,
                 },
             ],
             goal: GoalSpec {
@@ -4804,6 +5454,7 @@ mod tests {
                 price: 2.0,
                 repeatable: true,
                 requires_trade: false,
+                symbolic_only: false,
             }],
             goal: GoalSpec {
                 required: vec![ModRequirement {
@@ -4966,6 +5617,7 @@ mod tests {
                     price: 5.0,
                     repeatable: false,
                     requires_trade: false,
+                    symbolic_only: false,
                 },
                 EntryBaseOffer {
                     id: "finished".to_owned(),
@@ -4977,6 +5629,7 @@ mod tests {
                     price: 500.0,
                     repeatable: true,
                     requires_trade: false,
+                    symbolic_only: false,
                 },
             ],
             goal: GoalSpec {
@@ -5075,6 +5728,7 @@ mod tests {
                 price: 1.0,
                 repeatable: true,
                 requires_trade: false,
+                symbolic_only: false,
             }],
             goal: GoalSpec {
                 required: vec![ModRequirement {
@@ -5284,6 +5938,7 @@ mod tests {
             price: 30.0,
             repeatable: true,
             requires_trade: true,
+            symbolic_only: false,
         }];
         if include_fractured {
             entry_bases.push(EntryBaseOffer {
@@ -5301,6 +5956,7 @@ mod tests {
                 price: 1_440.0,
                 repeatable: true,
                 requires_trade: true,
+                symbolic_only: false,
             });
             entry_bases.push(EntryBaseOffer {
                 id: "fractured_mod_100".to_owned(),
@@ -5317,6 +5973,7 @@ mod tests {
                 price: 720.0,
                 repeatable: true,
                 requires_trade: true,
+                symbolic_only: false,
             });
         }
 
@@ -5521,6 +6178,7 @@ mod tests {
                 price: 0.25 * 1_212.0,
                 repeatable: true,
                 requires_trade: true,
+                symbolic_only: false,
             },
             EntryBaseOffer {
                 id: "fractured_mod_100".to_owned(),
@@ -5537,6 +6195,7 @@ mod tests {
                 price: 12.0 * 1_212.0,
                 repeatable: true,
                 requires_trade: true,
+                symbolic_only: false,
             },
             EntryBaseOffer {
                 id: "fractured_mod_102".to_owned(),
@@ -5553,6 +6212,7 @@ mod tests {
                 price: 6.0 * 1_212.0,
                 repeatable: true,
                 requires_trade: true,
+                symbolic_only: false,
             },
         ];
         // 2 required mods: Spell Damage T1-T2 (100) + Cast Speed T1-T2 (102), no optional group.
@@ -5622,5 +6282,105 @@ mod tests {
             "breakdown mismatch: sum={sum_bd} vs cost={}",
             cheapest.expected_cost
         );
+    }
+
+    #[test]
+    fn hides_internal_enter_market_step_and_keeps_symbolic_break_evens_unpurchasable() {
+        let mut pool = sorceress_wand_pool();
+        pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: "Galvanic Wand (ilvl 82)".to_owned(),
+                name_ru: "Электризующий жезл (ilvl 82)".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: vec![],
+                price: 25.0,
+                repeatable: true,
+                requires_trade: true,
+                symbolic_only: false,
+            },
+            EntryBaseOffer {
+                id: "fractured_mod_11".to_owned(),
+                name_en: "Fractured +5 Lightning".to_owned(),
+                name_ru: "Расколотый +5 молния".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 11,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                }],
+                price: 0.0,
+                repeatable: true,
+                requires_trade: true,
+                symbolic_only: true,
+            },
+        ];
+        pool.goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            budget_buckets: 30,
+            trade_time_penalty: 0.0,
+            max_states: 2_500,
+            mc_rollouts: 500,
+            mc_seed: 0xABCD,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let rep = solve_wand_craft(&pool, &cfg).unwrap();
+        let cheapest = &rep.strategies[0];
+
+        // Step 1 MUST NEVER be the internal `enter_market` routing hop; it must be concrete!
+        assert_ne!(cheapest.plan_steps.len(), 0);
+        assert!(
+            !cheapest
+                .plan_steps
+                .iter()
+                .any(|s| s.action_id == "enter_market"),
+            "internal START->HUB_MARKET enter_market step leaked into plan_steps"
+        );
+        let step1 = &cheapest.plan_steps[0];
+        assert_eq!(step1.action_id, "buy_white_base");
+        assert_eq!(step1.entry_offer_id.as_deref(), Some("white_base"));
+
+        // Even though symbolic fractured offer has price 0.0, it MUST NOT be bought by the solver!
+        assert!(
+            !cheapest
+                .breakdown
+                .iter()
+                .any(|u| matches!(u.currency, CraftCurrency::EntryBase(1))),
+            "symbolic_only offer must never appear in breakdown"
+        );
+
+        // Symbolic break-even MUST still be computed accurately!
+        assert_eq!(rep.entry_break_evens.len(), 1);
+        let be = &rep.entry_break_evens[0];
+        assert_eq!(be.offer_id, "fractured_mod_11");
+        assert!(be.is_symbolic);
+        assert!(be.base_reachable);
+        assert!(!be.profitable_at_offer_price);
+        assert!(be.one_shot_max_price.is_some_and(|p| p > 0.0));
     }
 }

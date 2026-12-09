@@ -12,8 +12,9 @@ pub use economy::{
 pub use error::{MarketError, Result};
 pub use trade2::{
     RateLimitRule, RateLimitState, RateLimiter, Trade2Client, TradeListingPreview, TradePrice,
-    TradeQuery, TradeSearchPreview, TradeStatFilter, WandTradeFilter, build_browser_url,
-    build_item_trade_query, build_wand_trade_query, clean_trade2_mod_markup,
-    map_fractured_mod_to_trade_stat, parse_rate_limit_header, parse_rate_limit_state_header,
-    parse_trade2_fetch_response, parse_trade2_search_response,
+    TradeQuery, TradeSearchPreview, TradeStatCountGroup, TradeStatFilter, WandTradeFilter,
+    build_browser_url, build_item_trade_query, build_wand_trade_query, clean_trade2_mod_markup,
+    map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat, parse_rate_limit_header,
+    parse_rate_limit_state_header, parse_trade2_fetch_response, parse_trade2_search_response,
+    trade_price_to_exalted,
 };
