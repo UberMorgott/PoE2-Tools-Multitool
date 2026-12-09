@@ -36,11 +36,12 @@ pub use ssp::{SspConfig, SspSolution, solve_ssp};
 pub use wand_craft::{
     BranchSummary, BuiltWandGraph, CatalystKind, CopilotAffixRaw, CopilotDesecrationChoice,
     CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation, CraftCurrency, CraftPool,
-    CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, EntryBaseKind,
-    EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
-    ModTierSpec, MonteCarloReport, PlanStep, StartingAffixSpec, StrategyKind, StrategyReport,
-    WeightSensitivityReport, build_wand_craft_graph, solve_copilot_recommendation,
-    solve_wand_craft, solve_wand_craft_min_cost, solve_wand_craft_min_cost_info,
+    CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, DiscoveredTechnique,
+    EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, HiddenSnipeBase,
+    MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, StartingAffixSpec,
+    StrategyKind, StrategyReport, WeightSensitivityReport, build_wand_craft_graph,
+    solve_copilot_recommendation, solve_wand_craft, solve_wand_craft_min_cost,
+    solve_wand_craft_min_cost_info,
 };
 
 #[cfg(test)]

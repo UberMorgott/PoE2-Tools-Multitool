@@ -842,9 +842,26 @@ pub struct CraftSolveConfig {
     /// Clamped strictly below exact `HUB_MARKET -> state` entry+craft cost to prevent negative cycles.
     #[serde(default)]
     pub salvage_good_miss_ex: f64,
+    /// Soft outcome edge budget guard checked before expanding each state/batch (prevents OOM on
+    /// high-depth graphs while preserving atomic, normalized probability distributions per action).
+    #[serde(default = "default_max_outcomes")]
+    pub max_outcomes: usize,
+    /// Wall-clock graph build guard in milliseconds (`0` = unlimited).
+    #[serde(default = "default_max_build_ms")]
+    pub max_build_ms: u64,
     /// Inner Bellman SSP tolerances.
     #[serde(skip)]
     pub ssp_config: SspConfig,
+}
+
+const fn default_max_outcomes() -> usize {
+    12_000_000
+}
+
+const fn default_max_build_ms() -> u64 {
+    // Unlimited by default so library calls and unit tests are 100% deterministic independent of
+    // CPU load or debug/release speed; interactive callers (e.g. `poe2-app`) set an explicit cap.
+    0
 }
 
 impl Default for CraftSolveConfig {
@@ -858,6 +875,8 @@ impl Default for CraftSolveConfig {
             mc_seed: 0x5EED_CAFE_1234_5678,
             sensitivity_pct: 0.20,
             salvage_good_miss_ex: 0.0,
+            max_outcomes: default_max_outcomes(),
+            max_build_ms: default_max_build_ms(),
             ssp_config: SspConfig::default(),
         }
     }
@@ -1010,6 +1029,33 @@ pub struct WeightSensitivityReport {
     pub low_top_action: String,
     pub high_top_action: String,
     pub route_changed: bool,
+    /// `true` if any of the sensitivity runs (`-pct`, `0%`, `+pct`) hit state/outcome/time limits.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Clever crafting technique genuinely used by the solved optimal policy.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DiscoveredTechnique {
+    pub id: String,
+    pub title_ru: String,
+    pub title_en: String,
+    pub description_ru: String,
+    pub description_en: String,
+}
+
+/// High-value 2- or 3-mod intermediate item discovered in the solved graph worth sniping on Trade2.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HiddenSnipeBase {
+    pub label_ru: String,
+    pub label_en: String,
+    pub rarity: Rarity,
+    pub ilvl: u8,
+    pub max_buy_price_ex: f64,
+    pub finish_cost_ex: f64,
+    pub affix_labels_ru: Vec<String>,
+    pub affix_labels_en: Vec<String>,
+    pub is_fractured: bool,
 }
 
 /// Full result returned by [`solve_wand_craft`].
@@ -1021,8 +1067,24 @@ pub struct CraftReport {
     pub mc_rollouts: usize,
     pub solve_ms: u64,
     pub truncated: bool,
+    /// `true` iff bounded LAO\* certified global optimality (`V_lower == V* == V_upper` at `lambda = 0`).
+    #[serde(default)]
+    pub certified_optimal: bool,
+    /// Admissible lower bound `V_lower <= V*` on expected cost at `lambda = 0` (`None` when salvage
+    /// resale credit is active on a truncated graph).
+    #[serde(default)]
+    pub lower_bound_cost: Option<f64>,
+    /// Relative optimality gap `((V_upper - V_lower) / V_upper.max(1e-9)) * 100.0`.
+    #[serde(default)]
+    pub optimality_gap_pct: Option<f64>,
     pub strategies: Vec<StrategyReport>,
     pub entry_break_evens: Vec<EntryBreakEven>,
+    /// Automated insight badges for crafting techniques genuinely used by the solved optimal policy.
+    #[serde(default)]
+    pub discovered_techniques: Vec<DiscoveredTechnique>,
+    /// Top-4 hidden 2-3 mod Magic/Rare intermediate items worth one-shot sniping on Trade2.
+    #[serde(default)]
+    pub hidden_snipe_bases: Vec<HiddenSnipeBase>,
     pub sensitivity: WeightSensitivityReport,
     /// Optional English diagnostic explaining why `RiskAverse` was omitted when entropic MGF did not converge.
     #[serde(default)]
@@ -1053,6 +1115,8 @@ pub struct BuiltWandGraph {
     pub graph: CraftGraph,
     pub explored_states: usize,
     pub truncated: bool,
+    pub certified_optimal: bool,
+    pub lower_bound_cost: Option<f64>,
     pub affix_defs: Vec<AffixDef>,
     affix_labels: Vec<(String, String)>,
     action_meta: Vec<ActionMeta>,
@@ -3700,7 +3764,746 @@ struct PendingAction {
     kind: ActionKind,
     currency_id: CurrencyId,
     outcomes: Vec<Outcome>,
+    /// Optimistic-only outcomes used ONLY when an outcome overflowed `max_states` (mapping overflow
+    /// mass to `OPT_SINK_TAG` heuristic sinks instead of `HUB_MARKET_STATE`). `None` when no
+    /// overflow occurred, keeping memory overhead at zero in the common case.
+    opt_outcomes: Option<Vec<Outcome>>,
     meta: ActionMeta,
+}
+
+const OPT_SINK_TAG: u32 = 1 << 31;
+const NUM_OPT_SINKS: usize = 3 * 7;
+
+#[inline]
+const fn encode_opt_sink(rarity_bucket: u8, missing_new: u8) -> u32 {
+    let r = if rarity_bucket > 2 { 2 } else { rarity_bucket };
+    let m = if missing_new > 6 { 6 } else { missing_new };
+    OPT_SINK_TAG | ((r as u32) << 4) | (m as u32)
+}
+
+#[inline]
+const fn decode_opt_sink(encoded: u32) -> Option<(usize, usize)> {
+    if (encoded & OPT_SINK_TAG) == 0 {
+        return None;
+    }
+    let r = ((encoded >> 4) & 0x3) as usize;
+    let m = (encoded & 0xF) as usize;
+    Some((if r > 2 { 2 } else { r }, if m > 6 { 6 } else { m }))
+}
+
+#[inline]
+const fn rarity_bucket(r: Rarity) -> u8 {
+    match r {
+        Rarity::Normal => 0,
+        Rarity::Magic => 1,
+        Rarity::Rare | Rarity::Unique => 2,
+    }
+}
+
+/// Strictly admissible lower-bound heuristic `h_craft(s) <= V*_no_restart(s)` over the 3-rarity
+/// relaxation (`Normal`, `Magic`, `Rare`) for bounded LAO\*.
+struct AdmissibleHeuristic {
+    /// `true` iff all non-salvage currency/entry prices are finite and `>= 0.0` (safe for LAO\* guidance).
+    guidance_valid: bool,
+    /// `true` iff `guidance_valid` AND `salvage_good_miss_ex == 0.0` (provably admissible for `[V_lower, V_upper]` and `certified_optimal`).
+    bounds_valid: bool,
+    h_table: [[f64; 7]; 3],
+    c_alch_min: f64,
+    c_rare_2_min: f64,
+    c_extra_min: f64,
+}
+
+impl AdmissibleHeuristic {
+    #[allow(clippy::too_many_lines)]
+    fn build(pool: &CraftPool, config: &CraftSolveConfig, cat: &CanonicalCatalog) -> Self {
+        let p = &pool.prices;
+        let non_neg_prices = [
+            p.transmute,
+            p.greater_transmute,
+            p.perfect_transmute,
+            p.augment,
+            p.greater_augment,
+            p.perfect_augment,
+            p.regal,
+            p.greater_regal,
+            p.perfect_regal,
+            p.alchemy,
+            p.exalted,
+            p.greater_exalted,
+            p.perfect_exalted,
+            p.chaos,
+            p.greater_chaos,
+            p.perfect_chaos,
+            p.annul,
+            p.divine,
+            p.fracturing,
+            p.omen_sinistral_coronation,
+            p.omen_dextral_coronation,
+            p.omen_homogenising_coronation,
+            p.omen_sinistral_exalt,
+            p.omen_dextral_exalt,
+            p.omen_greater_exalt,
+            p.omen_homogenising_exalt,
+            p.omen_sinistral_annul,
+            p.omen_dextral_annul,
+            p.omen_light,
+            p.omen_sinistral_crystallisation,
+            p.omen_dextral_crystallisation,
+            p.omen_sinistral_erasure,
+            p.omen_dextral_erasure,
+            p.omen_whittling,
+            p.omen_sinistral_necromancy,
+            p.omen_dextral_necromancy,
+            p.omen_abyssal_echoes,
+            p.omen_sovereign,
+            p.omen_liege,
+            p.omen_blackblooded,
+            p.omen_catalysing_exalt,
+            p.omen_greater_annul,
+            p.omen_sinistral_alchemy,
+            p.omen_dextral_alchemy,
+            p.gnawed_bone,
+            p.abyssal_bone,
+            p.ancient_bone,
+            p.hinekoras_lock,
+            p.blessed_orb,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+            && p.catalysts.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && pool
+                .essences
+                .iter()
+                .all(|e| e.price.is_finite() && e.price >= 0.0)
+            && pool
+                .entry_bases
+                .iter()
+                .all(|b| b.price.is_finite() && b.price >= 0.0);
+
+        if !non_neg_prices {
+            return Self {
+                guidance_valid: false,
+                bounds_valid: false,
+                h_table: [[0.0; 7]; 3],
+                c_alch_min: 0.0,
+                c_rare_2_min: 0.0,
+                c_extra_min: 0.0,
+            };
+        }
+
+        let c_exalt_min = p.exalted.min(p.greater_exalted).min(p.perfect_exalted);
+        let c_chaos_min = p.chaos.min(p.greater_chaos).min(p.perfect_chaos);
+        let mut c_ess_rare_min = f64::INFINITY;
+        let mut c_ess_magic_min = f64::INFINITY;
+        for (i, ess) in pool.essences.iter().enumerate() {
+            if !cat.active_essences.get(i).copied().unwrap_or(false) || ess.is_abyss_mark {
+                continue;
+            }
+            match ess.mode {
+                EssenceMode::ReplaceOnRare => c_ess_rare_min = c_ess_rare_min.min(ess.price),
+                EssenceMode::UpgradeMagicToRare => {
+                    c_ess_magic_min = c_ess_magic_min.min(ess.price);
+                }
+            }
+        }
+        let c_bone_min = if pool.allow_desecration {
+            p.gnawed_bone.min(p.abyssal_bone).min(p.ancient_bone)
+        } else {
+            f64::INFINITY
+        };
+        let c_rare_1 = c_exalt_min
+            .min(c_chaos_min)
+            .min(c_ess_rare_min)
+            .min(c_bone_min);
+        let c_rare_2 = p.omen_greater_exalt + c_exalt_min;
+        let c_aug = p.augment.min(p.greater_augment).min(p.perfect_augment);
+        let c_regal = p
+            .regal
+            .min(p.greater_regal)
+            .min(p.perfect_regal)
+            .min(c_ess_magic_min);
+        let c_trans = p
+            .transmute
+            .min(p.greater_transmute)
+            .min(p.perfect_transmute);
+        let mut c_alch = p.alchemy;
+        if pool.allow_legacy_omens {
+            c_alch = c_alch
+                .min(p.omen_sinistral_alchemy + p.alchemy)
+                .min(p.omen_dextral_alchemy + p.alchemy);
+        }
+
+        let mut h_table = [[0.0f64; 7]; 3];
+        // Rare (bucket 2): single-mod add/replace (`c_rare_1`) or 2-mod Greater Exalt (`c_rare_2`).
+        for m in 1..=6 {
+            let v1 = c_rare_1 + h_table[2][m - 1];
+            let v2 = c_rare_2 + h_table[2][m.saturating_sub(2)];
+            let v = v1.min(v2);
+            h_table[2][m] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+        // Magic (bucket 1): Augment (stays Magic, <=1 mod), Regal/Essence (-> Rare, <=1 mod),
+        // and Alchemy (-> Rare, <=4 mods).
+        for m in 1..=6 {
+            let v_aug = c_aug + h_table[1][m - 1];
+            let v_reg = c_regal + h_table[2][m - 1];
+            let v_alch = c_alch + h_table[2][m.saturating_sub(4)];
+            let v = v_aug.min(v_reg).min(v_alch);
+            h_table[1][m] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+        // Normal (bucket 0): Transmute (-> Magic, <=1 mod) and Alchemy (-> Rare, <=4 mods).
+        for m in 1..=6 {
+            let v_tr = c_trans + h_table[1][m - 1];
+            let v_alch = c_alch + h_table[2][m.saturating_sub(4)];
+            let v = v_tr.min(v_alch);
+            h_table[0][m] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+
+        let c_extra_min = if pool.allow_desecration && pool.allow_fracturing {
+            p.ancient_bone.min(p.fracturing)
+        } else if pool.allow_desecration {
+            p.ancient_bone
+        } else if pool.allow_fracturing {
+            p.fracturing
+        } else {
+            0.0
+        };
+
+        Self {
+            guidance_valid: true,
+            bounds_valid: config.salvage_good_miss_ex == 0.0,
+            h_table,
+            c_alch_min: c_alch,
+            c_rare_2_min: c_rare_2,
+            c_extra_min,
+        }
+    }
+
+    /// Returns a strictly admissible lower bound on NEW `(mod_group, tier)` affixes still required
+    /// beyond any already-paid `PendingDesecrate` slot (ignoring intra-tier `roll_class`).
+    fn missing_new_mods_lb(goal: &GoalSpec, key: ItemKey, affixes: &[AffixDef]) -> u8 {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let raw_ids = [p[0], p[1], p[2], s[0], s[1], s[2]];
+
+        let mut defs = [AffixDef::EMPTY; 6];
+        let mut present_count = 0usize;
+        let mut has_pending = false;
+        for id in raw_ids {
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(def) = affixes.get(id.as_usize()) {
+                if def.is_pending_desecrate() {
+                    has_pending = true;
+                }
+                defs[present_count] = *def;
+                present_count += 1;
+            }
+        }
+        let present = &defs[..present_count];
+
+        let matches_tier_only = |req: &poe2_core::ModRequirement, a: &AffixDef| -> bool {
+            a.mod_group == req.mod_group && a.tier >= req.min_tier && a.tier <= req.max_tier
+        };
+
+        // Count distinct unsatisfied required mod_groups (never double-count duplicate mod_group).
+        let mut missing_req_groups = [0u16; 6];
+        let mut req_missing = 0usize;
+        for req in &goal.required {
+            if !present.iter().any(|a| matches_tier_only(req, a))
+                && !missing_req_groups[..req_missing].contains(&req.mod_group)
+            {
+                if req_missing < 6 {
+                    missing_req_groups[req_missing] = req.mod_group;
+                }
+                req_missing += 1;
+            }
+        }
+
+        // For each K-of-N group, compute exact max bipartite matching ignoring roll_class.
+        let mut max_group_missing = 0usize;
+        for group in &goal.groups {
+            let need = usize::from(group.required_count);
+            if need == 0 {
+                continue;
+            }
+            if present_count == 0 || group.requirements.is_empty() {
+                max_group_missing = max_group_missing.max(need);
+                continue;
+            }
+            let mut reachable: u64 = 1u64;
+            for req in &group.requirements {
+                let mut match_slots = 0u8;
+                for (slot_idx, def) in present.iter().enumerate() {
+                    if matches_tier_only(req, def) {
+                        match_slots |= 1u8 << slot_idx;
+                    }
+                }
+                if match_slots == 0 {
+                    continue;
+                }
+                let prev = reachable;
+                let mut next = prev;
+                let mut bits = prev;
+                while bits != 0 {
+                    let mask = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let mut candidates = match_slots & !(mask as u8);
+                    while candidates != 0 {
+                        let slot = candidates.trailing_zeros() as usize;
+                        candidates &= candidates - 1;
+                        next |= 1u64 << (mask | (1usize << slot));
+                    }
+                }
+                reachable = next;
+            }
+            let mut best = 0usize;
+            let mut bits = reachable;
+            while bits != 0 {
+                let mask = bits.trailing_zeros();
+                bits &= bits - 1;
+                best = best.max(mask.count_ones() as usize);
+            }
+            max_group_missing = max_group_missing.max(need.saturating_sub(best));
+        }
+
+        // Take max across potentially overlapping `required` and `groups` so we NEVER overcount.
+        let raw = req_missing.max(max_group_missing);
+        raw.saturating_sub(usize::from(has_pending)).min(6) as u8
+    }
+
+    /// Returns `Some((rarity_bucket, missing_new))` if `key` can legally be crafted further without
+    /// restarting, or `None` if `key` is corrupted/mirrored/invalid-unrevealed (restart only).
+    fn eval_sink(&self, goal: &GoalSpec, key: ItemKey, affixes: &[AffixDef]) -> Option<(u8, u8)> {
+        if !self.guidance_valid {
+            return None;
+        }
+        let fl = key.flags();
+        if fl.is_corrupted() || fl.is_mirrored() {
+            return None;
+        }
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let has_pending = [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+            !id.is_empty()
+                && affixes
+                    .get(id.as_usize())
+                    .is_some_and(AffixDef::is_pending_desecrate)
+        });
+        if fl.has_unrevealed_desecrated() && !has_pending {
+            return None;
+        }
+        let r = rarity_bucket(fl.rarity());
+        let m = Self::missing_new_mods_lb(goal, key, affixes);
+        Some((r, m))
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum OptActionTag {
+    Real,
+    ExpandExtra(u32),
+    ExpandBroad(u32),
+    ExpandLock(u32),
+    Truncated,
+}
+
+struct LaoRoundOutcome {
+    lower_bound: f64,
+    fringe_states: Vec<u32>,
+    extra_states: Vec<u32>,
+    broad_states: Vec<u32>,
+    lock_states: Vec<u32>,
+    hit_overflow: bool,
+}
+
+/// Builds a temporary optimistic CSR graph over the currently expanded + fringe states, solves
+/// zero-alloc `solve_ssp` at `lambda = 0`, and traces the optimistic optimal policy `π_opt` from
+/// `START_STATE` (and optional Copilot eval roots) to discover any unexpanded fringe states or
+/// deferred actions needed to close the optimality envelope.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn solve_optimistic_and_trace(
+    states: &[ItemKey],
+    start_actions: &[PendingAction],
+    hub_actions: &[PendingAction],
+    item_actions: &[Vec<PendingAction>],
+    state_expanded: &[bool],
+    state_pending_extra: &[bool],
+    state_pending_broad: &[bool],
+    state_pending_lock: &[bool],
+    opt_truncated_placeholders: &[Vec<(f64, u32)>],
+    base_currency_costs: &[f64],
+    zero_cid: CurrencyId,
+    lock_cid: Option<CurrencyId>,
+    heuristic: &AdmissibleHeuristic,
+    goal: &GoalSpec,
+    affix_defs: &[AffixDef],
+    has_hub: bool,
+    extra_roots: &[u32],
+    include_truncated: bool,
+    ssp_config: SspConfig,
+) -> Result<LaoRoundOutcome, SolverError> {
+    let n_real = states.len();
+    let n_total = n_real + NUM_OPT_SINKS;
+    let sink_sid = |r: usize, m: usize| -> u32 { (n_real + r * 7 + m) as u32 };
+
+    // Append synthetic currency prices for heuristic sinks and deferred Pass2 placeholders.
+    let mut currency_costs = Vec::with_capacity(base_currency_costs.len() + NUM_OPT_SINKS + 3);
+    currency_costs.extend_from_slice(base_currency_costs);
+    let h_cid_base = currency_costs.len() as u16;
+    for row in &heuristic.h_table {
+        for &val in row {
+            currency_costs.push(val);
+        }
+    }
+    let alch_cid = CurrencyId(currency_costs.len() as u16);
+    currency_costs.push(heuristic.c_alch_min);
+    let rare2_cid = CurrencyId(currency_costs.len() as u16);
+    currency_costs.push(heuristic.c_rare_2_min);
+    let extra_cid = CurrencyId(currency_costs.len() as u16);
+    currency_costs.push(heuristic.c_extra_min);
+    let mut trunc_cost_cids: HashMap<u64, CurrencyId> = HashMap::new();
+
+    let decode_target = |raw: u32| -> u32 {
+        if let Some((r, m)) = decode_opt_sink(raw) {
+            sink_sid(r, m)
+        } else {
+            raw
+        }
+    };
+
+    let mut opt_states = Vec::with_capacity(n_total);
+    opt_states.extend_from_slice(states);
+    opt_states.resize(n_total, ItemKey::default());
+
+    let mut is_goal = vec![false; n_total];
+    is_goal[GOAL_STATE as usize] = true;
+    let salvage_value = vec![NO_SALVAGE; n_total];
+
+    let mut state_action_offsets = Vec::with_capacity(n_total + 1);
+    let mut actions = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut action_tags: Vec<OptActionTag> = Vec::new();
+
+    let emit_slice = |list: &[PendingAction],
+                      state_action_offsets: &mut Vec<u32>,
+                      actions: &mut Vec<Action>,
+                      outcomes: &mut Vec<Outcome>,
+                      action_tags: &mut Vec<OptActionTag>| {
+        state_action_offsets.push(actions.len() as u32);
+        for pa in list {
+            let src = pa.opt_outcomes.as_deref().unwrap_or(&pa.outcomes);
+            let out_start = outcomes.len() as u32;
+            for o in src {
+                outcomes.push(Outcome {
+                    next_state: decode_target(o.next_state),
+                    weight: o.weight,
+                });
+            }
+            let out_end = outcomes.len() as u32;
+            actions.push(Action {
+                kind: pa.kind,
+                currency_id: pa.currency_id,
+                currency_qty: 1.0,
+                outcome_start: out_start,
+                outcome_end: out_end,
+            });
+            action_tags.push(OptActionTag::Real);
+        }
+    };
+
+    emit_slice(
+        start_actions,
+        &mut state_action_offsets,
+        &mut actions,
+        &mut outcomes,
+        &mut action_tags,
+    );
+    emit_slice(
+        hub_actions,
+        &mut state_action_offsets,
+        &mut actions,
+        &mut outcomes,
+        &mut action_tags,
+    );
+    state_action_offsets.push(actions.len() as u32); // GOAL_STATE
+
+    for sid_usize in (FIRST_ITEM_STATE as usize)..n_real {
+        let sid = sid_usize as u32;
+        let local_idx = sid_usize - (FIRST_ITEM_STATE as usize);
+        state_action_offsets.push(actions.len() as u32);
+
+        if !state_expanded[sid_usize] {
+            if has_hub {
+                let os = outcomes.len() as u32;
+                outcomes.push(Outcome {
+                    next_state: HUB_MARKET_STATE,
+                    weight: 1.0,
+                });
+                actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: zero_cid,
+                    currency_qty: 1.0,
+                    outcome_start: os,
+                    outcome_end: os + 1,
+                });
+                action_tags.push(OptActionTag::Real);
+            }
+            if let Some((r, m)) = heuristic.eval_sink(goal, states[sid_usize], affix_defs) {
+                let os = outcomes.len() as u32;
+                outcomes.push(Outcome {
+                    next_state: sink_sid(usize::from(r), usize::from(m)),
+                    weight: 1.0,
+                });
+                actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: zero_cid,
+                    currency_qty: 1.0,
+                    outcome_start: os,
+                    outcome_end: os + 1,
+                });
+                action_tags.push(OptActionTag::Real);
+            }
+            continue;
+        }
+
+        if let Some(list) = item_actions.get(local_idx) {
+            for pa in list {
+                let src = pa.opt_outcomes.as_deref().unwrap_or(&pa.outcomes);
+                let out_start = outcomes.len() as u32;
+                for o in src {
+                    outcomes.push(Outcome {
+                        next_state: decode_target(o.next_state),
+                        weight: o.weight,
+                    });
+                }
+                let out_end = outcomes.len() as u32;
+                actions.push(Action {
+                    kind: pa.kind,
+                    currency_id: pa.currency_id,
+                    currency_qty: 1.0,
+                    outcome_start: out_start,
+                    outcome_end: out_end,
+                });
+                action_tags.push(OptActionTag::Real);
+            }
+        }
+
+        // Deferred Pass2 / Lock optimistic placeholders so LAO* expands them ONLY when `π_opt` wants them!
+        let key = states[sid_usize];
+        let m_now = AdmissibleHeuristic::missing_new_mods_lb(goal, key, affix_defs);
+        if state_pending_extra[sid_usize] {
+            let os = outcomes.len() as u32;
+            outcomes.push(Outcome {
+                next_state: sink_sid(2, usize::from(m_now.saturating_sub(1))),
+                weight: 1.0,
+            });
+            actions.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: extra_cid,
+                currency_qty: 1.0,
+                outcome_start: os,
+                outcome_end: os + 1,
+            });
+            action_tags.push(OptActionTag::ExpandExtra(sid));
+        }
+        if state_pending_broad[sid_usize] {
+            let (cid, drop_k) = match key.flags().rarity() {
+                Rarity::Normal | Rarity::Magic => (alch_cid, 4u8),
+                Rarity::Rare | Rarity::Unique => (rare2_cid, 2u8),
+            };
+            let os = outcomes.len() as u32;
+            outcomes.push(Outcome {
+                next_state: sink_sid(2, usize::from(m_now.saturating_sub(drop_k))),
+                weight: 1.0,
+            });
+            actions.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: cid,
+                currency_qty: 1.0,
+                outcome_start: os,
+                outcome_end: os + 1,
+            });
+            action_tags.push(OptActionTag::ExpandBroad(sid));
+        }
+        if state_pending_lock[sid_usize]
+            && let Some(lcid) = lock_cid
+        {
+            let os = outcomes.len() as u32;
+            outcomes.push(Outcome {
+                next_state: GOAL_STATE,
+                weight: 1.0,
+            });
+            actions.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: lcid,
+                currency_qty: 1.0,
+                outcome_start: os,
+                outcome_end: os + 1,
+            });
+            action_tags.push(OptActionTag::ExpandLock(sid));
+        }
+        if include_truncated && let Some(trunc_list) = opt_truncated_placeholders.get(local_idx) {
+            for &(cost_val, target_raw) in trunc_list {
+                let c_clean = if cost_val.is_finite() && cost_val >= 0.0 {
+                    cost_val
+                } else {
+                    0.0
+                };
+                let tcid = *trunc_cost_cids
+                    .entry(canon_f64_bits(c_clean))
+                    .or_insert_with(|| {
+                        let id = CurrencyId(currency_costs.len() as u16);
+                        currency_costs.push(c_clean);
+                        id
+                    });
+                let os = outcomes.len() as u32;
+                outcomes.push(Outcome {
+                    next_state: decode_target(target_raw),
+                    weight: 1.0,
+                });
+                actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: tcid,
+                    currency_qty: 1.0,
+                    outcome_start: os,
+                    outcome_end: os + 1,
+                });
+                action_tags.push(OptActionTag::Truncated);
+            }
+        }
+    }
+
+    // Emit the 21 FRINGE_SINK states: `{restart -> HUB (if has_hub), h_table[r][m] -> GOAL}`.
+    for r in 0..3usize {
+        for m in 0..7usize {
+            state_action_offsets.push(actions.len() as u32);
+            if has_hub {
+                let os = outcomes.len() as u32;
+                outcomes.push(Outcome {
+                    next_state: HUB_MARKET_STATE,
+                    weight: 1.0,
+                });
+                actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: zero_cid,
+                    currency_qty: 1.0,
+                    outcome_start: os,
+                    outcome_end: os + 1,
+                });
+                action_tags.push(OptActionTag::Real);
+            }
+            let os = outcomes.len() as u32;
+            outcomes.push(Outcome {
+                next_state: GOAL_STATE,
+                weight: 1.0,
+            });
+            actions.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(h_cid_base + (r * 7 + m) as u16),
+                currency_qty: 1.0,
+                outcome_start: os,
+                outcome_end: os + 1,
+            });
+            action_tags.push(OptActionTag::Real);
+        }
+    }
+    state_action_offsets.push(actions.len() as u32);
+
+    let opt_graph = CraftGraph {
+        states: opt_states,
+        is_goal,
+        salvage_value,
+        state_action_offsets,
+        actions,
+        outcomes,
+        currency_costs,
+        start_state: START_STATE,
+        goal_state: GOAL_STATE,
+    };
+
+    let mut scratch = SolverScratch::for_graph(&opt_graph, 1);
+    let sol = solve_ssp(&opt_graph, 0.0, ssp_config, &mut scratch)?;
+    let policy = scratch.policy(n_total);
+
+    // Trace `π_opt` forward from START_STATE (and any Copilot extra roots), visiting ALL positive-
+    // weight outcomes (including all Desecration options so certification has 0 false positives!).
+    let mut visited = vec![false; n_total];
+    let mut queue: Vec<u32> = Vec::with_capacity(64 + extra_roots.len());
+    visited[START_STATE as usize] = true;
+    queue.push(START_STATE);
+    for &r in extra_roots {
+        let ru = r as usize;
+        if ru < n_real && !visited[ru] {
+            visited[ru] = true;
+            queue.push(r);
+        }
+    }
+
+    let mut fringe_states = Vec::new();
+    let mut extra_states = Vec::new();
+    let mut broad_states = Vec::new();
+    let mut lock_states = Vec::new();
+    let mut hit_overflow = false;
+    let mut head = 0usize;
+
+    while head < queue.len() {
+        let u = queue[head] as usize;
+        head += 1;
+        if u == GOAL_STATE as usize {
+            continue;
+        }
+        if u >= n_real {
+            hit_overflow = true;
+            continue;
+        }
+        if u >= FIRST_ITEM_STATE as usize && !state_expanded[u] {
+            fringe_states.push(u as u32);
+            continue;
+        }
+        let act = policy[u];
+        if act == ACTION_NONE {
+            continue;
+        }
+        match action_tags[act as usize] {
+            OptActionTag::ExpandExtra(sid) => {
+                extra_states.push(sid);
+                continue;
+            }
+            OptActionTag::ExpandBroad(sid) => {
+                broad_states.push(sid);
+                continue;
+            }
+            OptActionTag::ExpandLock(sid) => {
+                lock_states.push(sid);
+                continue;
+            }
+            OptActionTag::Truncated => {
+                hit_overflow = true;
+                continue;
+            }
+            OptActionTag::Real => {}
+        }
+        let action = &opt_graph.actions[act as usize];
+        for o in opt_graph.action_outcomes(action) {
+            if o.weight > 0.0 {
+                let ns = o.next_state as usize;
+                if ns < n_total && !visited[ns] {
+                    visited[ns] = true;
+                    queue.push(o.next_state);
+                }
+            }
+        }
+    }
+
+    Ok(LaoRoundOutcome {
+        lower_bound: sol.expected_cost,
+        fringe_states,
+        extra_states,
+        broad_states,
+        lock_states,
+        hit_overflow,
+    })
 }
 
 /// Priority tuple `(missing_goal_units, junk_affix_count)` for goal-guided best-first expansion.
@@ -3881,21 +4684,40 @@ fn build_wand_craft_graph_internal(
     enable_symmetry_merging: bool,
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
+    let build_started = Instant::now();
     let mut cat = CanonicalCatalog::build_internal(
         pool,
         config.salvage_good_miss_ex > 0.0,
         enable_symmetry_merging,
     )?;
+    let heuristic = AdmissibleHeuristic::build(pool, config, &cat);
     let mut cur = CurrencyInterner::new();
     let zero_cid = cur.intern(pool, &[], 0.0);
 
+    let lock_enabled = pool.allow_hinekora_lock
+        && pool.has_rerollable_implicit
+        && pool.prices.hinekoras_lock.is_finite()
+        && pool.prices.hinekoras_lock > 0.0
+        && pool.prices.blessed_orb.is_finite()
+        && pool.prices.blessed_orb > 0.0;
+    let lock_cid_opt =
+        lock_enabled.then(|| cur.intern(pool, &[(CraftCurrency::HinekorasLock, 1.0)], 0.0));
+    let reset_cid_opt =
+        lock_enabled.then(|| cur.intern(pool, &[(CraftCurrency::BlessedOrb, 1.0)], 0.0));
+
     // State 0 = START, State 1 = HUB_MARKET, State 2 = GOAL, States 3.. = item keys.
     let mut states = vec![ItemKey::default(); FIRST_ITEM_STATE as usize];
+    let mut state_expanded = vec![true; FIRST_ITEM_STATE as usize];
+    let mut state_root_idx = vec![0usize; FIRST_ITEM_STATE as usize];
+    let mut state_pending_extra = vec![false; FIRST_ITEM_STATE as usize];
+    let mut state_pending_broad = vec![false; FIRST_ITEM_STATE as usize];
+    let mut state_pending_lock = vec![false; FIRST_ITEM_STATE as usize];
     let mut key_to_state: HashMap<ItemKey, u32> = HashMap::new();
     // One goal-guided min-heap per distinct entry root so WhiteBase and fractured/partial
     // offers share expansion budget fairly (crucial for both White-only and Break-Even solves).
     let mut heaps: Vec<RootFrontier> = Vec::new();
     let mut truncated = false;
+    let mut root_truncated = false;
 
     let register_item_state = |key: ItemKey,
                                root_idx: usize,
@@ -3977,6 +4799,7 @@ fn build_wand_craft_graph_internal(
                     next_state: sid,
                     weight: 1.0,
                 }],
+                opt_outcomes: None,
                 meta: ActionMeta {
                     id: "continue_current".to_owned(),
                     name_en: "Continue your item (Ctrl+C)".to_owned(),
@@ -3984,6 +4807,8 @@ fn build_wand_craft_graph_internal(
                     entry_offer_id: None,
                 },
             });
+        } else {
+            root_truncated = true;
         }
 
         // Register optional Well of Souls Desecration candidate states so exact V(s ∪ {m}) is solved.
@@ -4210,6 +5035,7 @@ fn build_wand_craft_graph_internal(
             EntryBaseKind::FinishedItem => Some(GOAL_STATE),
         };
         let Some(sid) = target_sid else {
+            root_truncated = true;
             continue;
         };
 
@@ -4240,6 +5066,7 @@ fn build_wand_craft_graph_internal(
                 next_state: sid,
                 weight: 1.0,
             }],
+            opt_outcomes: None,
             meta: ActionMeta {
                 id: format!("buy_{}", offer.id),
                 name_en,
@@ -4274,6 +5101,7 @@ fn build_wand_craft_graph_internal(
                 next_state: HUB_MARKET_STATE,
                 weight: 1.0,
             }],
+            opt_outcomes: None,
             meta: ActionMeta {
                 id: "enter_market".to_owned(),
                 name_en: "Buy starting base / item from market".to_owned(),
@@ -4283,16 +5111,21 @@ fn build_wand_craft_graph_internal(
         });
     }
 
-    // Two-pass goal-guided best-first expansion (round-robin across entry roots):
-    // - Pass 1 expands all single-mod actions first in best-first `(missing, junk)` order so
-    //   5-mod/6-mod paths toward `GOAL` expand immediately without ever dropping transitions while
-    //   state budget remains.
-    // - Pass 2 adds broad multi-mod actions (`Alchemy` 4-mod & `Omen of Greater Exaltation` 2-mod)
-    //   over all expanded states (including when `states.len() == max_states` so actions whose
-    //   outcomes all land in already-registered states or `GOAL` are NEVER skipped!), looping back
-    //   to Pass 1 for any newly discovered states. When the full graph fits inside `max_states`,
-    //   Pass 1 + Pass 2 produces the exact same complete graph (100% lossless).
+    // Sync state-tracking arrays for all registered root states.
+    if state_expanded.len() < states.len() {
+        state_expanded.resize(states.len(), false);
+        state_root_idx.resize(states.len(), 0);
+        state_pending_extra.resize(states.len(), false);
+        state_pending_broad.resize(states.len(), false);
+        state_pending_lock.resize(states.len(), false);
+    }
+
+    // Bounded LAO* optimistic envelope expansion (falls back to classic two-pass best-first when
+    // salvage resale credit introduces negative-cost edges).
     let mut item_actions: Vec<Vec<PendingAction>> = Vec::new();
+    let mut opt_truncated_placeholders: Vec<Vec<(f64, u32)>> = Vec::new();
+    let mut preview_state_meta: HashMap<u32, (u32, String, String)> = HashMap::new();
+    let mut preview_dedup: HashMap<(u32, CurrencyId, u32), u32> = HashMap::new();
     let max_alchemy_intermediate = config.max_states.max(256);
     let has_hub = !hub_actions.is_empty();
     let mut pass2_broad: Vec<(usize, u32)> = Vec::new();
@@ -4316,15 +5149,76 @@ fn build_wand_craft_graph_internal(
         && (any_filtered_by_ancient || pool.prices.ancient_bone < pool.prices.abyssal_bone);
     let defer_ancient_to_pass2 =
         emit_ancient_bone && pool.prices.ancient_bone >= pool.prices.abyssal_bone;
+
+    let lao_mode = heuristic.guidance_valid && !root_truncated;
+    let seed_expand_limit = (config.max_states / 4).clamp(16, 2_048);
+    let round_expand_batch = (config.max_states / 6).clamp(64, 4_096);
+    let max_lao_rounds: u32 = 64;
+    let extra_roots: Vec<u32> = extra_eval_states
+        .iter()
+        .flat_map(|v| v.iter().map(|&(sid, _)| sid))
+        .filter(|&sid| sid >= FIRST_ITEM_STATE)
+        .collect();
+
     let mut next_root = 0usize;
+    let mut total_outcomes = 0usize;
+    let mut pass1_queue: Vec<(usize, u32)> = Vec::new();
+    let mut extra_batch_next: Vec<(usize, u32)> = Vec::new();
+    let mut broad_batch_next: Vec<(usize, u32)> = Vec::new();
+    let mut lock_batch_next: Vec<u32> = Vec::new();
+    let mut seed_done = !lao_mode;
+    let mut seed_expanded = 0usize;
+    let mut lao_round = 0u32;
+    let mut certified_optimal = false;
+    let mut lower_bound_cost: Option<f64> = None;
+
+    let time_ok = |started: Instant, max_ms: u64| -> bool {
+        max_ms == 0 || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) < max_ms
+    };
+    let push_opt_trunc =
+        |slots: &mut Vec<Vec<(f64, u32)>>, local_idx: usize, cost: f64, sink: u32| {
+            if slots.len() <= local_idx {
+                slots.resize_with(local_idx + 1, Vec::new);
+            }
+            slots[local_idx].push((cost, sink));
+        };
+
     loop {
-        while let Some((root_idx, sid)) = pop_next_best(&mut heaps, &mut next_root) {
+        while let Some((root_idx, sid)) = if let Some(pair) = pass1_queue.pop() {
+            Some(pair)
+        } else if !lao_mode || (!seed_done && seed_expanded < seed_expand_limit) {
+            if total_outcomes >= config.max_outcomes || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                None
+            } else {
+                pop_next_best(&mut heaps, &mut next_root)
+            }
+        } else {
+            None
+        } {
+            if state_expanded.get(sid as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if total_outcomes >= config.max_outcomes || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                break;
+            }
+            state_expanded[sid as usize] = true;
+            if !seed_done {
+                seed_expanded += 1;
+            }
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
             if item_actions.len() <= local_idx {
                 item_actions.resize_with(local_idx + 1, Vec::new);
             }
             let key = states[sid as usize];
             let mut acts: Vec<PendingAction> = Vec::new();
+            let mut local_opt_trunc: Vec<(f64, u32)> = Vec::new();
+            let mut reveal_opt_trunc: Vec<(f64, u32)> = Vec::new();
+            let mut newly_synthetic: Vec<u32> = Vec::new();
+            let mut resolve_outcomes_added = 0usize;
 
             // Explicit Restart -> HUB_MARKET (never back to START!).
             if has_hub {
@@ -4335,6 +5229,7 @@ fn build_wand_craft_graph_internal(
                         next_state: HUB_MARKET_STATE,
                         weight: 1.0,
                     }],
+                    opt_outcomes: None,
                     meta: ActionMeta {
                         id: "restart".to_owned(),
                         name_en: "Abandon item & buy fresh base".to_owned(),
@@ -4342,6 +5237,7 @@ fn build_wand_craft_graph_internal(
                         entry_offer_id: None,
                     },
                 });
+                total_outcomes += 1;
             }
 
             // Corrupted or mirrored items cannot be modified by crafting orbs.
@@ -4420,10 +5316,55 @@ fn build_wand_craft_graph_internal(
                     }
 
                     let rem_slots = config.max_states.saturating_sub(states.len());
-                    if unseen.len() > rem_slots {
+                    let overflowed = unseen.len() > rem_slots;
+                    if overflowed {
                         *truncated = true;
                         if !has_hub {
-                            // Without a repeatable market hub, HUB_MARKET is a dead end; drop atomically.
+                            // Without a repeatable market hub, HUB_MARKET is a dead end; drop atomically
+                            // from feasible graph, recording optimistic placeholder over the ENTIRE
+                            // transition support (`known_or_goal` + `unseen`) so `V_lower <= V*` holds!
+                            if heuristic.guidance_valid {
+                                let action_cost: f64 = comps
+                                    .iter()
+                                    .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                    .sum();
+                                let mut best_sink = encode_opt_sink(2, 6);
+                                let mut best_h = f64::INFINITY;
+                                for &(ns, _) in &known_or_goal {
+                                    if ns == GOAL_STATE {
+                                        best_h = 0.0;
+                                        best_sink = encode_opt_sink(2, 0);
+                                        break;
+                                    }
+                                    if let Some(&nk) = states.get(ns as usize)
+                                        && let Some((r, m)) =
+                                            heuristic.eval_sink(&pool.goal, nk, affix_defs)
+                                    {
+                                        let hv = heuristic.h_table[usize::from(r)][usize::from(m)];
+                                        if hv < best_h {
+                                            best_h = hv;
+                                            best_sink = encode_opt_sink(r, m);
+                                        }
+                                    }
+                                }
+                                if best_h > 0.0 {
+                                    for &(nk, _, _) in &unseen {
+                                        if let Some((r, m)) =
+                                            heuristic.eval_sink(&pool.goal, nk, affix_defs)
+                                        {
+                                            let hv =
+                                                heuristic.h_table[usize::from(r)][usize::from(m)];
+                                            if hv < best_h {
+                                                best_h = hv;
+                                                best_sink = encode_opt_sink(r, m);
+                                            }
+                                        }
+                                    }
+                                }
+                                if best_h.is_finite() {
+                                    local_opt_trunc.push((action_cost, best_sink));
+                                }
+                            }
                             return;
                         }
                         // Keep goal-closest & highest-probability unseen outcomes first; collapse the
@@ -4437,26 +5378,33 @@ fn build_wand_craft_graph_internal(
 
                     let mut outcomes: Vec<Outcome> =
                         Vec::with_capacity(known_or_goal.len() + unseen.len() + 1);
+                    let mut opt_outcomes_vec: Option<Vec<Outcome>> =
+                        if overflowed && heuristic.guidance_valid {
+                            Some(Vec::with_capacity(known_or_goal.len() + unseen.len() + 1))
+                        } else {
+                            None
+                        };
                     let mut sum_w = 0.0f64;
-                    let mut add_outcome = |next_sid: u32, w: f64| {
-                        if let Some(existing) =
-                            outcomes.iter_mut().find(|o| o.next_state == next_sid)
-                        {
+                    let add_to = |vec: &mut Vec<Outcome>, next_sid: u32, w: f64| {
+                        if let Some(existing) = vec.iter_mut().find(|o| o.next_state == next_sid) {
                             existing.weight += w;
                         } else {
-                            outcomes.push(Outcome {
+                            vec.push(Outcome {
                                 next_state: next_sid,
                                 weight: w,
                             });
                         }
-                        sum_w += w;
                     };
 
                     for (ns, w) in known_or_goal {
-                        add_outcome(ns, w);
+                        add_to(&mut outcomes, ns, w);
+                        if let Some(ref mut ov) = opt_outcomes_vec {
+                            add_to(ov, ns, w);
+                        }
+                        sum_w += w;
                     }
                     for (nk, w, _) in unseen {
-                        let next_sid = register_item_state(
+                        let reg = register_item_state(
                             nk,
                             root_idx,
                             states,
@@ -4464,28 +5412,65 @@ fn build_wand_craft_graph_internal(
                             heaps,
                             truncated,
                             affix_defs,
-                        )
-                        .unwrap_or(HUB_MARKET_STATE);
-                        add_outcome(next_sid, w);
+                        );
+                        let next_sid = reg.unwrap_or(HUB_MARKET_STATE);
+                        add_to(&mut outcomes, next_sid, w);
+                        if let Some(ref mut ov) = opt_outcomes_vec {
+                            let opt_ns = match reg {
+                                Some(s) => s,
+                                None => heuristic
+                                    .eval_sink(&pool.goal, nk, affix_defs)
+                                    .map_or(HUB_MARKET_STATE, |(r, m)| encode_opt_sink(r, m)),
+                            };
+                            add_to(ov, opt_ns, w);
+                        }
+                        sum_w += w;
                     }
 
                     if sum_w <= 0.0 || outcomes.is_empty() {
                         return;
                     }
                     // Paying positive currency to land 100% on HUB_MARKET_STATE is strictly dominated
-                    // by the 0-cost `restart -> HUB_MARKET_STATE` edge.
+                    // by the 0-cost `restart -> HUB_MARKET_STATE` edge in the feasible graph;
+                    // preserve optimistic lower bound if outcomes overflowed!
                     if has_hub && outcomes.len() == 1 && outcomes[0].next_state == HUB_MARKET_STATE
                     {
+                        if let Some(ov) = opt_outcomes_vec {
+                            let action_cost: f64 = comps
+                                .iter()
+                                .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                .sum();
+                            let mut best_sink = None;
+                            let mut best_h = f64::INFINITY;
+                            for o in ov {
+                                if let Some((r, m)) = decode_opt_sink(o.next_state) {
+                                    let hv = heuristic.h_table[r][m];
+                                    if hv < best_h {
+                                        best_h = hv;
+                                        best_sink = Some(o.next_state);
+                                    }
+                                }
+                            }
+                            if let Some(bs) = best_sink {
+                                local_opt_trunc.push((action_cost, bs));
+                            }
+                        }
                         return;
                     }
                     for o in &mut outcomes {
                         o.weight /= sum_w;
+                    }
+                    if let Some(ref mut ov) = opt_outcomes_vec {
+                        for o in ov {
+                            o.weight /= sum_w;
+                        }
                     }
                     let cid = cur.intern(pool, comps, 0.0);
                     acts.push(PendingAction {
                         kind: ActionKind::Stochastic,
                         currency_id: cid,
                         outcomes,
+                        opt_outcomes: opt_outcomes_vec,
                         meta: ActionMeta {
                             id,
                             name_en,
@@ -4500,6 +5485,8 @@ fn build_wand_craft_graph_internal(
             let p_cnt = key.prefix_count();
             let s_cnt = key.suffix_count();
             let open_slots = 6usize.saturating_sub(total_mods);
+            let prev_trunc = truncated;
+            truncated = false;
             let mut deferred_reveal: Vec<(PendingAction, bool)> = Vec::new();
             let dist_cap = |st_len: usize| -> usize {
                 if has_hub {
@@ -4553,8 +5540,11 @@ fn build_wand_craft_graph_internal(
                         );
                     }
 
-                    // Alchemy: Normal -> Rare 4 mods (deferred to Pass 2 so single-mod paths never starve).
-                    pass2_broad.push((root_idx, sid));
+                    // Alchemy: Normal -> Rare 4 mods (deferred to Pass 2 / LAO* so single-mod paths never starve).
+                    state_pending_broad[sid as usize] = true;
+                    if !lao_mode {
+                        pass2_broad.push((root_idx, sid));
+                    }
                 }
                 Rarity::Magic => {
                     // Narrowest Magic actions first: Annul -> Essences -> Augment -> Regal/Coronation -> Alchemy.
@@ -4836,8 +5826,11 @@ fn build_wand_craft_graph_internal(
                         }
                     }
 
-                    // Alchemy (0.3.1+): Magic -> Rare 4 mods (deferred to Pass 2 so single-mod paths never starve).
-                    pass2_broad.push((root_idx, sid));
+                    // Alchemy (0.3.1+): Magic -> Rare 4 mods (deferred to Pass 2 / LAO* so single-mod paths never starve).
+                    state_pending_broad[sid as usize] = true;
+                    if !lao_mode {
+                        pass2_broad.push((root_idx, sid));
+                    }
                 }
                 Rarity::Rare => {
                     // Narrowest Rare actions first so targeted/high-ilvl routes always fit before
@@ -4885,6 +5878,17 @@ fn build_wand_craft_graph_internal(
                                     > config.max_states
                                 {
                                     truncated = true;
+                                    if heuristic.guidance_valid {
+                                        let m_now = AdmissibleHeuristic::missing_new_mods_lb(
+                                            &pool.goal,
+                                            base_after_strip,
+                                            &cat.affix_defs,
+                                        );
+                                        reveal_opt_trunc.push((
+                                            0.0,
+                                            encode_opt_sink(2, m_now.saturating_sub(1)),
+                                        ));
+                                    }
                                     false
                                 } else {
                                     true
@@ -4923,39 +5927,59 @@ fn build_wand_craft_graph_internal(
                                 let total_instances: usize =
                                     opts.iter().map(|(_, _, mult, _)| *mult).sum();
                                 let mut outcomes = Vec::with_capacity(total_instances);
+                                let mut opt_reveal_outcomes = if heuristic.guidance_valid {
+                                    Vec::with_capacity(total_instances)
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut reveal_overflowed = false;
                                 let mut lich_outcome_count = 0usize;
                                 for (opt_idx, is_target_lich, _, _) in indexed_opts {
                                     let (ref variants, w, mult, _) = opts[opt_idx];
-                                    let target_sid = if variants.len() == 1 {
+                                    let (target_sid, opt_target_sid) = if variants.len() == 1 {
                                         let nk = variants[0].0;
                                         if pool.goal.is_satisfied(nk, &cat.affix_defs) {
-                                            GOAL_STATE
+                                            (GOAL_STATE, GOAL_STATE)
                                         } else if let Some(&ex_sid) = key_to_state.get(&nk) {
-                                            ex_sid
+                                            (ex_sid, ex_sid)
+                                        } else if let Some(ns) = register_item_state(
+                                            nk,
+                                            root_idx,
+                                            &mut states,
+                                            &mut key_to_state,
+                                            &mut heaps,
+                                            &mut truncated,
+                                            &cat.affix_defs,
+                                        ) {
+                                            (ns, ns)
                                         } else {
-                                            register_item_state(
-                                                nk,
-                                                root_idx,
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
-                                            )
-                                            .unwrap_or(HUB_MARKET_STATE)
+                                            reveal_overflowed = true;
+                                            let opt_ns = heuristic
+                                                .eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                                .map_or(HUB_MARKET_STATE, |(r, m)| {
+                                                    encode_opt_sink(r, m)
+                                                });
+                                            (HUB_MARKET_STATE, opt_ns)
                                         }
                                     } else if states.len() < config.max_states {
                                         let resolve_sid = states.len() as u32;
                                         states.push(ItemKey::default());
+                                        newly_synthetic.push(resolve_sid);
                                         let mut var_outcomes: Vec<Outcome> =
                                             Vec::with_capacity(variants.len());
+                                        let mut var_opt_outcomes: Vec<Outcome> =
+                                            if heuristic.guidance_valid {
+                                                Vec::with_capacity(variants.len())
+                                            } else {
+                                                Vec::new()
+                                            };
+                                        let mut var_overflowed = false;
                                         let mut sum_p = 0.0f64;
                                         for &(nk, p) in variants {
-                                            let ns = if pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                            {
-                                                GOAL_STATE
-                                            } else {
-                                                register_item_state(
+                                            let (ns, opt_ns) =
+                                                if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                                                    (GOAL_STATE, GOAL_STATE)
+                                                } else if let Some(s) = register_item_state(
                                                     nk,
                                                     root_idx,
                                                     &mut states,
@@ -4963,9 +5987,17 @@ fn build_wand_craft_graph_internal(
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
-                                                )
-                                                .unwrap_or(HUB_MARKET_STATE)
-                                            };
+                                                ) {
+                                                    (s, s)
+                                                } else {
+                                                    var_overflowed = true;
+                                                    let ons = heuristic
+                                                        .eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                                        .map_or(HUB_MARKET_STATE, |(r, m)| {
+                                                            encode_opt_sink(r, m)
+                                                        });
+                                                    (HUB_MARKET_STATE, ons)
+                                                };
                                             if let Some(ex) =
                                                 var_outcomes.iter_mut().find(|o| o.next_state == ns)
                                             {
@@ -4976,20 +6008,42 @@ fn build_wand_craft_graph_internal(
                                                     weight: p,
                                                 });
                                             }
+                                            if heuristic.guidance_valid {
+                                                if let Some(ex) = var_opt_outcomes
+                                                    .iter_mut()
+                                                    .find(|o| o.next_state == opt_ns)
+                                                {
+                                                    ex.weight += p;
+                                                } else {
+                                                    var_opt_outcomes.push(Outcome {
+                                                        next_state: opt_ns,
+                                                        weight: p,
+                                                    });
+                                                }
+                                            }
                                             sum_p += p;
                                         }
                                         if sum_p > 0.0 && !var_outcomes.is_empty() {
                                             for o in &mut var_outcomes {
                                                 o.weight /= sum_p;
                                             }
+                                            if var_overflowed && heuristic.guidance_valid {
+                                                for o in &mut var_opt_outcomes {
+                                                    o.weight /= sum_p;
+                                                }
+                                            }
                                             let r_local = (resolve_sid - FIRST_ITEM_STATE) as usize;
                                             if item_actions.len() <= r_local {
                                                 item_actions.resize_with(r_local + 1, Vec::new);
                                             }
+                                            resolve_outcomes_added += var_outcomes.len();
                                             item_actions[r_local] = vec![PendingAction {
                                                 kind: ActionKind::Stochastic,
                                                 currency_id: zero_cid,
                                                 outcomes: var_outcomes,
+                                                opt_outcomes: (var_overflowed
+                                                    && heuristic.guidance_valid)
+                                                    .then_some(var_opt_outcomes),
                                                 meta: ActionMeta {
                                                     id: "resolve_desecration_roll".to_owned(),
                                                     name_en: "Resolve Desecration mod roll"
@@ -4999,19 +6053,44 @@ fn build_wand_craft_graph_internal(
                                                     entry_offer_id: None,
                                                 },
                                             }];
-                                            resolve_sid
+                                            (resolve_sid, resolve_sid)
                                         } else {
-                                            HUB_MARKET_STATE
+                                            (HUB_MARKET_STATE, HUB_MARKET_STATE)
                                         }
                                     } else {
                                         truncated = true;
-                                        HUB_MARKET_STATE
+                                        reveal_overflowed = true;
+                                        let mut best_sink = HUB_MARKET_STATE;
+                                        let mut best_h = f64::INFINITY;
+                                        if heuristic.guidance_valid {
+                                            for &(nk, _) in variants {
+                                                if let Some((r, m)) = heuristic.eval_sink(
+                                                    &pool.goal,
+                                                    nk,
+                                                    &cat.affix_defs,
+                                                ) {
+                                                    let hv = heuristic.h_table[usize::from(r)]
+                                                        [usize::from(m)];
+                                                    if hv < best_h {
+                                                        best_h = hv;
+                                                        best_sink = encode_opt_sink(r, m);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (HUB_MARKET_STATE, best_sink)
                                     };
                                     for _ in 0..mult {
                                         outcomes.push(Outcome {
                                             next_state: target_sid,
                                             weight: w,
                                         });
+                                        if heuristic.guidance_valid {
+                                            opt_reveal_outcomes.push(Outcome {
+                                                next_state: opt_target_sid,
+                                                weight: w,
+                                            });
+                                        }
                                         if is_target_lich {
                                             lich_outcome_count += 1;
                                         }
@@ -5019,6 +6098,20 @@ fn build_wand_craft_graph_internal(
                                 }
                                 let has_non_hub =
                                     outcomes.iter().any(|o| o.next_state != HUB_MARKET_STATE);
+                                if !outcomes.is_empty()
+                                    && has_hub
+                                    && !has_non_hub
+                                    && reveal_overflowed
+                                    && heuristic.guidance_valid
+                                {
+                                    let m_now = AdmissibleHeuristic::missing_new_mods_lb(
+                                        &pool.goal,
+                                        base_after_strip,
+                                        &cat.affix_defs,
+                                    );
+                                    reveal_opt_trunc
+                                        .push((0.0, encode_opt_sink(2, m_now.saturating_sub(1))));
+                                }
                                 if !outcomes.is_empty() && (!has_hub || has_non_hub) {
                                     let (kind_plain, kind_echo, valid_lich) = if lich_target
                                         == LichTarget::None
@@ -5062,11 +6155,18 @@ fn build_wand_craft_graph_internal(
                                                 ("_kurgal", " [Kurgal]", " [Кургал]")
                                             }
                                         };
+                                        let opt_rev_plain = (reveal_overflowed
+                                            && heuristic.guidance_valid)
+                                            .then(|| opt_reveal_outcomes.clone());
+                                        let opt_rev_echo = (reveal_overflowed
+                                            && heuristic.guidance_valid)
+                                            .then_some(opt_reveal_outcomes);
                                         deferred_reveal.push((
                                             PendingAction {
                                                 kind: kind_plain,
                                                 currency_id: zero_cid,
                                                 outcomes: outcomes.clone(),
+                                                opt_outcomes: opt_rev_plain,
                                                 meta: ActionMeta {
                                                     id: format!(
                                                         "reveal_well_{side_slug}{lich_slug}"
@@ -5087,6 +6187,7 @@ fn build_wand_craft_graph_internal(
                                                 kind: kind_echo,
                                                 currency_id: zero_cid,
                                                 outcomes,
+                                                opt_outcomes: opt_rev_echo,
                                                 meta: ActionMeta {
                                                     id: format!(
                                                         "abyssal_echoes_reveal_{side_slug}{lich_slug}"
@@ -5387,7 +6488,10 @@ fn build_wand_craft_graph_internal(
                                     &cat.affix_defs,
                                 );
                             } else {
-                                pass2_rare_extra.push((root_idx, sid));
+                                state_pending_extra[sid as usize] = true;
+                                if !lao_mode {
+                                    pass2_rare_extra.push((root_idx, sid));
+                                }
                             }
                         }
                     }
@@ -5858,7 +6962,10 @@ fn build_wand_craft_graph_internal(
                                 "Древняя кость Бездны",
                             ));
                         } else if defer_ancient_to_pass2 {
-                            pass2_rare_extra.push((root_idx, sid));
+                            state_pending_extra[sid as usize] = true;
+                            if !lao_mode {
+                                pass2_rare_extra.push((root_idx, sid));
+                            }
                         }
 
                         let mut lich_modes: Vec<(
@@ -6329,13 +7436,27 @@ fn build_wand_craft_graph_internal(
                         }
                     }
 
-                    // 8. Omen of Greater Exaltation (broad 2-mod action; deferred to Pass 2 so
+                    // 8. Omen of Greater Exaltation (broad 2-mod action; deferred to Pass 2 / LAO* so
                     //    single-mod routes reach GOAL without being starved by 2-mod junk pairs).
                     if open_slots >= 2 {
-                        pass2_broad.push((root_idx, sid));
+                        state_pending_broad[sid as usize] = true;
+                        if !lao_mode {
+                            pass2_broad.push((root_idx, sid));
+                        }
                     }
                 }
                 Rarity::Unique => {}
+            }
+
+            let state_had_trunc = truncated;
+            truncated |= prev_trunc;
+            if !has_hub && state_had_trunc && heuristic.guidance_valid {
+                let m_now =
+                    AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &cat.affix_defs);
+                local_opt_trunc.push((
+                    0.0,
+                    encode_opt_sink(rarity_bucket(rarity), m_now.saturating_sub(1)),
+                ));
             }
 
             if !deferred_reveal.is_empty() {
@@ -6347,22 +7468,70 @@ fn build_wand_craft_graph_internal(
                     acts.push(pa);
                 }
             }
+            total_outcomes +=
+                resolve_outcomes_added + acts.iter().map(|a| a.outcomes.len()).sum::<usize>();
             item_actions[local_idx] = acts;
+            for (cost_v, sink_raw) in local_opt_trunc.into_iter().chain(reveal_opt_trunc) {
+                push_opt_trunc(&mut opt_truncated_placeholders, local_idx, cost_v, sink_raw);
+            }
+            if state_expanded.len() < states.len() {
+                state_expanded.resize(states.len(), false);
+                state_root_idx.resize(states.len(), root_idx);
+                state_pending_extra.resize(states.len(), false);
+                state_pending_broad.resize(states.len(), false);
+                state_pending_lock.resize(states.len(), false);
+            }
+            for syn_sid in newly_synthetic {
+                state_expanded[syn_sid as usize] = true;
+            }
+            if lock_enabled
+                && rarity == Rarity::Rare
+                && total_mods >= 2
+                && !flags.is_corrupted()
+                && !flags.is_mirrored()
+            {
+                let (_, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+                let pending_cnt = usize::from(pending_desec.is_some());
+                let useful_mods = total_mods.saturating_sub(usize::from(junk) + pending_cnt);
+                let high_value = useful_mods >= 3
+                    || (flags.has_fractured() && useful_mods >= 2)
+                    || (total_mods >= 5 && useful_mods >= 2);
+                if high_value {
+                    state_pending_lock[sid as usize] = true;
+                }
+            }
         }
 
-        // Pass 2: expand deferred broad multi-mod actions (`Alchemy`, `Omen of Greater Exaltation`,
-        // `Ancient` Bone when more expensive than `Preserved`, and 0-useful-mod Fracturing)
-        // in goal-closest `(missing, junk)` order while state budget remains.
-        if pass2_broad.is_empty() && pass2_rare_extra.is_empty() {
-            break;
+        // In LAO* mode, once Round 0 seed finishes (or after each targeted expansion batch),
+        // expand any LAO*-selected Pass2/Lock batches and then solve the optimistic MDP to
+        // either certify global optimality or pick the next frontier batch under `π_opt`.
+        if lao_mode {
+            seed_done = true;
         }
-        let mut extra_batch = std::mem::take(&mut pass2_rare_extra);
+        let mut extra_batch = if lao_mode {
+            std::mem::take(&mut extra_batch_next)
+        } else {
+            std::mem::take(&mut pass2_rare_extra)
+        };
+        let mut batch = if lao_mode {
+            std::mem::take(&mut broad_batch_next)
+        } else {
+            std::mem::take(&mut pass2_broad)
+        };
+        let lock_batch = std::mem::take(&mut lock_batch_next);
+
         extra_batch.sort_unstable_by_key(|&(_, sid)| {
             let (m, j) = goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
             (m, j, sid)
         });
         extra_batch.dedup_by_key(|x| x.1);
         for (root_idx, sid) in extra_batch {
+            if total_outcomes >= config.max_outcomes || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                break;
+            }
+            state_pending_extra[sid as usize] = false;
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
             let key = states[sid as usize];
             if key.flags().rarity() != Rarity::Rare {
@@ -6378,6 +7547,7 @@ fn build_wand_craft_graph_internal(
             let already_has_frac = item_actions[local_idx]
                 .iter()
                 .any(|a| a.meta.id == "fracturing_orb");
+            let mut local_extra_trunc: Vec<(f64, u32)> = Vec::new();
             let mut push_extra = |dist: Vec<(ItemKey, f64)>,
                                   comps: &[(CraftCurrency, f64)],
                                   id: String,
@@ -6413,9 +7583,51 @@ fn build_wand_craft_graph_internal(
                     }
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
-                if unseen.len() > rem_slots {
+                let overflowed = unseen.len() > rem_slots;
+                if overflowed {
                     *truncated = true;
                     if !has_hub {
+                        if heuristic.guidance_valid {
+                            let action_cost: f64 = comps
+                                .iter()
+                                .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                .sum();
+                            let mut best_sink = encode_opt_sink(2, 6);
+                            let mut best_h = f64::INFINITY;
+                            for &(ns, _) in &known_or_goal {
+                                if ns == GOAL_STATE {
+                                    best_h = 0.0;
+                                    best_sink = encode_opt_sink(2, 0);
+                                    break;
+                                }
+                                if let Some(&nk) = states.get(ns as usize)
+                                    && let Some((r, m)) =
+                                        heuristic.eval_sink(&pool.goal, nk, affix_defs)
+                                {
+                                    let hv = heuristic.h_table[usize::from(r)][usize::from(m)];
+                                    if hv < best_h {
+                                        best_h = hv;
+                                        best_sink = encode_opt_sink(r, m);
+                                    }
+                                }
+                            }
+                            if best_h > 0.0 {
+                                for &(nk, _, _) in &unseen {
+                                    if let Some((r, m)) =
+                                        heuristic.eval_sink(&pool.goal, nk, affix_defs)
+                                    {
+                                        let hv = heuristic.h_table[usize::from(r)][usize::from(m)];
+                                        if hv < best_h {
+                                            best_h = hv;
+                                            best_sink = encode_opt_sink(r, m);
+                                        }
+                                    }
+                                }
+                            }
+                            if best_h.is_finite() {
+                                local_extra_trunc.push((action_cost, best_sink));
+                            }
+                        }
                         return;
                     }
                     unseen.sort_unstable_by(|a, b| {
@@ -6426,23 +7638,31 @@ fn build_wand_craft_graph_internal(
                 }
                 let mut outcomes: Vec<Outcome> =
                     Vec::with_capacity(known_or_goal.len() + unseen.len());
+                let mut opt_ov: Option<Vec<Outcome>> = if overflowed && heuristic.guidance_valid {
+                    Some(Vec::with_capacity(known_or_goal.len() + unseen.len()))
+                } else {
+                    None
+                };
                 let mut sum_w = 0.0f64;
-                let mut add_outcome = |next_sid: u32, w: f64| {
-                    if let Some(ex) = outcomes.iter_mut().find(|o| o.next_state == next_sid) {
+                let add_to = |vec: &mut Vec<Outcome>, next_sid: u32, w: f64| {
+                    if let Some(ex) = vec.iter_mut().find(|o| o.next_state == next_sid) {
                         ex.weight += w;
                     } else {
-                        outcomes.push(Outcome {
+                        vec.push(Outcome {
                             next_state: next_sid,
                             weight: w,
                         });
                     }
-                    sum_w += w;
                 };
                 for (ns, w) in known_or_goal {
-                    add_outcome(ns, w);
+                    add_to(&mut outcomes, ns, w);
+                    if let Some(ref mut ov) = opt_ov {
+                        add_to(ov, ns, w);
+                    }
+                    sum_w += w;
                 }
                 for (nk, w, _) in unseen {
-                    let ns = register_item_state(
+                    let reg = register_item_state(
                         nk,
                         root_idx,
                         states,
@@ -6450,24 +7670,61 @@ fn build_wand_craft_graph_internal(
                         heaps,
                         truncated,
                         affix_defs,
-                    )
-                    .unwrap_or(HUB_MARKET_STATE);
-                    add_outcome(ns, w);
+                    );
+                    let ns = reg.unwrap_or(HUB_MARKET_STATE);
+                    add_to(&mut outcomes, ns, w);
+                    if let Some(ref mut ov) = opt_ov {
+                        let opt_ns = match reg {
+                            Some(s) => s,
+                            None => heuristic
+                                .eval_sink(&pool.goal, nk, affix_defs)
+                                .map_or(HUB_MARKET_STATE, |(r, m)| encode_opt_sink(r, m)),
+                        };
+                        add_to(ov, opt_ns, w);
+                    }
+                    sum_w += w;
                 }
                 if sum_w <= 0.0 || outcomes.is_empty() {
                     return;
                 }
                 if has_hub && outcomes.len() == 1 && outcomes[0].next_state == HUB_MARKET_STATE {
+                    if let Some(ov) = opt_ov {
+                        let action_cost: f64 = comps
+                            .iter()
+                            .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                            .sum();
+                        let mut best_sink = None;
+                        let mut best_h = f64::INFINITY;
+                        for o in ov {
+                            if let Some((r, m)) = decode_opt_sink(o.next_state) {
+                                let hv = heuristic.h_table[r][m];
+                                if hv < best_h {
+                                    best_h = hv;
+                                    best_sink = Some(o.next_state);
+                                }
+                            }
+                        }
+                        if let Some(bs) = best_sink {
+                            local_extra_trunc.push((action_cost, bs));
+                        }
+                    }
                     return;
                 }
                 for o in &mut outcomes {
                     o.weight /= sum_w;
                 }
+                if let Some(ref mut ov) = opt_ov {
+                    for o in ov {
+                        o.weight /= sum_w;
+                    }
+                }
                 let cid = cur.intern(pool, comps, 0.0);
+                total_outcomes += outcomes.len();
                 item_actions[local_idx].push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: cid,
                     outcomes,
+                    opt_outcomes: opt_ov,
                     meta: ActionMeta {
                         id,
                         name_en,
@@ -6780,12 +8037,24 @@ fn build_wand_craft_graph_internal(
                     );
                 }
             }
+            if !local_extra_trunc.is_empty() {
+                for (cv, sk) in local_extra_trunc {
+                    push_opt_trunc(&mut opt_truncated_placeholders, local_idx, cv, sk);
+                }
+            }
+            if state_expanded.len() < states.len() {
+                state_expanded.resize(states.len(), false);
+                state_root_idx.resize(states.len(), root_idx);
+                state_pending_extra.resize(states.len(), false);
+                state_pending_broad.resize(states.len(), false);
+                state_pending_lock.resize(states.len(), false);
+            }
         }
-        let mut batch = std::mem::take(&mut pass2_broad);
         batch.sort_unstable_by_key(|&(_, sid)| {
             let (m, j) = goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
             (m, j, sid)
         });
+        batch.dedup_by_key(|x| x.1);
         let exalt_tiers = [
             (
                 CraftCurrency::PerfectExalted,
@@ -6810,9 +8079,19 @@ fn build_wand_craft_graph_internal(
             ),
         ];
         for (root_idx, sid) in batch {
+            if total_outcomes >= config.max_outcomes || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                break;
+            }
+            state_pending_broad[sid as usize] = false;
             let rem_cap = config.max_states.saturating_sub(states.len());
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
             let key = states[sid as usize];
+            let m_broad_now =
+                AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &cat.affix_defs);
+            let mut local_broad_trunc: Vec<(f64, u32)> = Vec::new();
+            let mut broad_else_trunc: Vec<(f64, u32)> = Vec::new();
             let mut push_broad = |dist: Vec<(ItemKey, f64)>,
                                   comps: &[(CraftCurrency, f64)],
                                   id: String,
@@ -6847,9 +8126,60 @@ fn build_wand_craft_graph_internal(
                     }
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
-                if unseen.len() > rem_slots {
+                // Prevent a single broad multi-mod action (e.g. 4-mod Alchemy) from consuming
+                // > 50% of remaining state budget with 4-junk outcomes on tight caps while
+                // keeping 100% lossless expansion whenever the pool comfortably fits.
+                let broad_slot_cap =
+                    if has_hub && unseen.len() > rem_slots / 2 && unseen.len() > 256 {
+                        (rem_slots / 3).max(64)
+                    } else {
+                        rem_slots
+                    };
+                let overflowed = unseen.len() > broad_slot_cap;
+                if overflowed {
                     *truncated = true;
                     if !has_hub {
+                        if heuristic.guidance_valid {
+                            let action_cost: f64 = comps
+                                .iter()
+                                .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                .sum();
+                            let mut best_sink = encode_opt_sink(2, 6);
+                            let mut best_h = f64::INFINITY;
+                            for &(ns, _) in &known_or_goal {
+                                if ns == GOAL_STATE {
+                                    best_h = 0.0;
+                                    best_sink = encode_opt_sink(2, 0);
+                                    break;
+                                }
+                                if let Some(&nk) = states.get(ns as usize)
+                                    && let Some((r, m)) =
+                                        heuristic.eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                {
+                                    let hv = heuristic.h_table[usize::from(r)][usize::from(m)];
+                                    if hv < best_h {
+                                        best_h = hv;
+                                        best_sink = encode_opt_sink(r, m);
+                                    }
+                                }
+                            }
+                            if best_h > 0.0 {
+                                for &(nk, _, _) in &unseen {
+                                    if let Some((r, m)) =
+                                        heuristic.eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                    {
+                                        let hv = heuristic.h_table[usize::from(r)][usize::from(m)];
+                                        if hv < best_h {
+                                            best_h = hv;
+                                            best_sink = encode_opt_sink(r, m);
+                                        }
+                                    }
+                                }
+                            }
+                            if best_h.is_finite() {
+                                local_broad_trunc.push((action_cost, best_sink));
+                            }
+                        }
                         return;
                     }
                     unseen.sort_unstable_by(|a, b| {
@@ -6860,48 +8190,103 @@ fn build_wand_craft_graph_internal(
                 }
                 let mut outcomes: Vec<Outcome> =
                     Vec::with_capacity(known_or_goal.len() + unseen.len());
+                let mut opt_ov: Option<Vec<Outcome>> = if overflowed && heuristic.guidance_valid {
+                    Some(Vec::with_capacity(known_or_goal.len() + unseen.len()))
+                } else {
+                    None
+                };
                 let mut sum_w = 0.0f64;
-                let mut add_outcome = |next_sid: u32, w: f64| {
-                    if let Some(ex) = outcomes.iter_mut().find(|o| o.next_state == next_sid) {
+                let add_to = |vec: &mut Vec<Outcome>, next_sid: u32, w: f64| {
+                    if let Some(ex) = vec.iter_mut().find(|o| o.next_state == next_sid) {
                         ex.weight += w;
                     } else {
-                        outcomes.push(Outcome {
+                        vec.push(Outcome {
                             next_state: next_sid,
                             weight: w,
                         });
                     }
-                    sum_w += w;
                 };
                 for (ns, w) in known_or_goal {
-                    add_outcome(ns, w);
+                    add_to(&mut outcomes, ns, w);
+                    if let Some(ref mut ov) = opt_ov {
+                        add_to(ov, ns, w);
+                    }
+                    sum_w += w;
                 }
+                let mut broad_registered = 0usize;
                 for (nk, w, _) in unseen {
-                    let ns = register_item_state(
-                        nk,
-                        root_idx,
-                        states,
-                        key_to_state,
-                        heaps,
-                        truncated,
-                        &cat.affix_defs,
-                    )
-                    .unwrap_or(HUB_MARKET_STATE);
-                    add_outcome(ns, w);
+                    let reg = if broad_registered < broad_slot_cap {
+                        let r = register_item_state(
+                            nk,
+                            root_idx,
+                            states,
+                            key_to_state,
+                            heaps,
+                            truncated,
+                            &cat.affix_defs,
+                        );
+                        if r.is_some() {
+                            broad_registered += 1;
+                        }
+                        r
+                    } else {
+                        *truncated = true;
+                        None
+                    };
+                    let ns = reg.unwrap_or(HUB_MARKET_STATE);
+                    add_to(&mut outcomes, ns, w);
+                    if let Some(ref mut ov) = opt_ov {
+                        let opt_ns = match reg {
+                            Some(s) => s,
+                            None => heuristic
+                                .eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                .map_or(HUB_MARKET_STATE, |(r, m)| encode_opt_sink(r, m)),
+                        };
+                        add_to(ov, opt_ns, w);
+                    }
+                    sum_w += w;
                 }
                 if sum_w <= 0.0 || outcomes.is_empty() {
                     return;
                 }
                 if has_hub && outcomes.len() == 1 && outcomes[0].next_state == HUB_MARKET_STATE {
+                    if let Some(ov) = opt_ov {
+                        let action_cost: f64 = comps
+                            .iter()
+                            .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                            .sum();
+                        let mut best_sink = None;
+                        let mut best_h = f64::INFINITY;
+                        for o in ov {
+                            if let Some((r, m)) = decode_opt_sink(o.next_state) {
+                                let hv = heuristic.h_table[r][m];
+                                if hv < best_h {
+                                    best_h = hv;
+                                    best_sink = Some(o.next_state);
+                                }
+                            }
+                        }
+                        if let Some(bs) = best_sink {
+                            local_broad_trunc.push((action_cost, bs));
+                        }
+                    }
                     return;
                 }
                 for o in &mut outcomes {
                     o.weight /= sum_w;
                 }
+                if let Some(ref mut ov) = opt_ov {
+                    for o in ov {
+                        o.weight /= sum_w;
+                    }
+                }
                 let cid = cur.intern(pool, comps, 0.0);
+                total_outcomes += outcomes.len();
                 item_actions[local_idx].push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: cid,
                     outcomes,
+                    opt_outcomes: opt_ov,
                     meta: ActionMeta {
                         id,
                         name_en,
@@ -6933,6 +8318,12 @@ fn build_wand_craft_graph_internal(
                         );
                     } else {
                         truncated = true;
+                        if heuristic.guidance_valid {
+                            broad_else_trunc.push((
+                                pool.prices.alchemy,
+                                encode_opt_sink(2, m_broad_now.saturating_sub(4)),
+                            ));
+                        }
                     }
                     // Legacy Opt-In: `Omen of Sinistral / Dextral Alchemy` (3P+1S or 1P+3S).
                     if pool.allow_legacy_omens {
@@ -6975,6 +8366,14 @@ fn build_wand_craft_graph_internal(
                                 );
                             } else {
                                 truncated = true;
+                                if heuristic.guidance_valid {
+                                    let c =
+                                        pool.prices.unit_price(omen_c, pool) + pool.prices.alchemy;
+                                    broad_else_trunc.push((
+                                        c,
+                                        encode_opt_sink(2, m_broad_now.saturating_sub(4)),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -7000,6 +8399,12 @@ fn build_wand_craft_graph_internal(
                         );
                     } else {
                         truncated = true;
+                        if heuristic.guidance_valid {
+                            broad_else_trunc.push((
+                                pool.prices.alchemy,
+                                encode_opt_sink(2, m_broad_now.saturating_sub(4)),
+                            ));
+                        }
                     }
                     if pool.allow_legacy_omens {
                         let sided_modes = [
@@ -7041,6 +8446,14 @@ fn build_wand_craft_graph_internal(
                                 );
                             } else {
                                 truncated = true;
+                                if heuristic.guidance_valid {
+                                    let c =
+                                        pool.prices.unit_price(omen_c, pool) + pool.prices.alchemy;
+                                    broad_else_trunc.push((
+                                        c,
+                                        encode_opt_sink(2, m_broad_now.saturating_sub(4)),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -7071,34 +8484,461 @@ fn build_wand_craft_graph_internal(
                             );
                         } else {
                             truncated = true;
+                            if heuristic.guidance_valid {
+                                let c = pool.prices.omen_greater_exalt
+                                    + pool.prices.unit_price(orb, pool);
+                                broad_else_trunc
+                                    .push((c, encode_opt_sink(2, m_broad_now.saturating_sub(2))));
+                            }
                         }
                     }
                 }
                 Rarity::Unique => {}
             }
+            for (cv, sk) in local_broad_trunc.into_iter().chain(broad_else_trunc) {
+                push_opt_trunc(&mut opt_truncated_placeholders, local_idx, cv, sk);
+            }
+            if state_expanded.len() < states.len() {
+                state_expanded.resize(states.len(), false);
+                state_root_idx.resize(states.len(), root_idx);
+                state_pending_extra.resize(states.len(), false);
+                state_pending_broad.resize(states.len(), false);
+                state_pending_lock.resize(states.len(), false);
+            }
         }
-        if heaps.iter().all(BinaryHeap::is_empty) {
-            break;
+
+        // Expand LAO*-requested Hinekora's Lock previews (only on states where `π_opt` selected Lock!).
+        if let (Some(lock_cid), Some(reset_cid)) = (lock_cid_opt, reset_cid_opt) {
+            for sid in lock_batch {
+                if total_outcomes >= config.max_outcomes
+                    || !time_ok(build_started, config.max_build_ms)
+                {
+                    truncated = true;
+                    break;
+                }
+                state_pending_lock[sid as usize] = false;
+                let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+                if local_idx >= item_actions.len() {
+                    continue;
+                }
+                let eligible_targets: Vec<(
+                    CurrencyId,
+                    Vec<Outcome>,
+                    bool,
+                    String,
+                    String,
+                    String,
+                )> = item_actions[local_idx]
+                    .iter()
+                    .filter(|pa| {
+                        pa.kind == ActionKind::Stochastic
+                            && pa.outcomes.len() >= 2
+                            && is_hinekora_previewable_action(&pa.meta.id)
+                    })
+                    .map(|pa| {
+                        (
+                            pa.currency_id,
+                            pa.outcomes.clone(),
+                            pa.opt_outcomes.is_some(),
+                            pa.meta.id.clone(),
+                            pa.meta.name_en.clone(),
+                            pa.meta.name_ru.clone(),
+                        )
+                    })
+                    .collect();
+                let mut any_lock_trunc = false;
+                for (act_cid, act_outcomes, had_opt_ov, act_id, act_en, act_ru) in eligible_targets
+                {
+                    if had_opt_ov {
+                        any_lock_trunc = true;
+                    }
+                    let mut unseen_previews = 0usize;
+                    for o in &act_outcomes {
+                        if o.weight > 0.0
+                            && !preview_dedup.contains_key(&(sid, act_cid, o.next_state))
+                        {
+                            unseen_previews += 1;
+                        }
+                    }
+                    if states.len().saturating_add(unseen_previews) > config.max_states {
+                        truncated = true;
+                        any_lock_trunc = true;
+                        continue;
+                    }
+                    let mut lock_outcomes: Vec<Outcome> = Vec::with_capacity(act_outcomes.len());
+                    for o in act_outcomes {
+                        if o.weight <= 0.0 {
+                            continue;
+                        }
+                        let preview_sid = if let Some(&existing_psid) =
+                            preview_dedup.get(&(sid, act_cid, o.next_state))
+                        {
+                            existing_psid
+                        } else {
+                            let psid = states.len() as u32;
+                            states.push(ItemKey::default());
+                            state_expanded.push(true);
+                            state_root_idx.push(0);
+                            state_pending_extra.push(false);
+                            state_pending_broad.push(false);
+                            state_pending_lock.push(false);
+                            preview_dedup.insert((sid, act_cid, o.next_state), psid);
+                            let p_local = (psid - FIRST_ITEM_STATE) as usize;
+                            if item_actions.len() <= p_local {
+                                item_actions.resize_with(p_local + 1, Vec::new);
+                            }
+                            total_outcomes += 2;
+                            item_actions[p_local] = vec![
+                                PendingAction {
+                                    kind: ActionKind::Stochastic,
+                                    currency_id: act_cid,
+                                    outcomes: vec![Outcome {
+                                        next_state: o.next_state,
+                                        weight: 1.0,
+                                    }],
+                                    opt_outcomes: None,
+                                    meta: ActionMeta {
+                                        id: format!("lock_accept_{act_id}"),
+                                        name_en: format!("Accept Lock preview: {act_en}"),
+                                        name_ru: format!("Принять предпросмотр Пряди: {act_ru}"),
+                                        entry_offer_id: None,
+                                    },
+                                },
+                                PendingAction {
+                                    kind: ActionKind::Stochastic,
+                                    currency_id: reset_cid,
+                                    outcomes: vec![Outcome {
+                                        next_state: sid,
+                                        weight: 1.0,
+                                    }],
+                                    opt_outcomes: None,
+                                    meta: ActionMeta {
+                                        id: "lock_reject_reset".to_owned(),
+                                        name_en: "Reject Lock preview & reset (Blessed Orb)"
+                                            .to_owned(),
+                                        name_ru:
+                                            "Отклонить предпросмотр Пряди и сбросить (Благодатная)"
+                                                .to_owned(),
+                                        entry_offer_id: None,
+                                    },
+                                },
+                            ];
+                            let (out_en, out_ru) =
+                                describe_item_state(&states, &cat.affix_labels, o.next_state);
+                            preview_state_meta.insert(
+                                psid,
+                                (
+                                    sid,
+                                    format!("Lock Preview ({act_en} → {out_en})"),
+                                    format!("Предпросмотр Пряди ({act_ru} → {out_ru})"),
+                                ),
+                            );
+                            psid
+                        };
+                        lock_outcomes.push(Outcome {
+                            next_state: preview_sid,
+                            weight: o.weight,
+                        });
+                    }
+                    if !lock_outcomes.is_empty() {
+                        total_outcomes += lock_outcomes.len();
+                        item_actions[local_idx].push(PendingAction {
+                            kind: ActionKind::Stochastic,
+                            currency_id: lock_cid,
+                            outcomes: lock_outcomes,
+                            opt_outcomes: None,
+                            meta: ActionMeta {
+                                id: format!("hinekora_lock_{act_id}"),
+                                name_en: format!("Hinekora's Lock → preview {act_en}"),
+                                name_ru: format!("Прядь Хинекоры → предпросмотр {act_ru}"),
+                                entry_offer_id: None,
+                            },
+                        });
+                    }
+                }
+                if any_lock_trunc && heuristic.guidance_valid {
+                    push_opt_trunc(
+                        &mut opt_truncated_placeholders,
+                        local_idx,
+                        pool.prices.hinekoras_lock,
+                        encode_opt_sink(2, 0),
+                    );
+                }
+            }
+        }
+
+        if !lao_mode {
+            if heaps.iter().all(BinaryHeap::is_empty)
+                && pass2_broad.is_empty()
+                && pass2_rare_extra.is_empty()
+            {
+                break;
+            }
+            if total_outcomes >= config.max_outcomes || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+
+        // LAO* optimistic solve + envelope trace!
+        // Use fast tolerance on intermediate rounds; always re-verify with full `config.ssp_config`
+        // before certifying global optimality or emitting the final `lower_bound_cost`.
+        let base_costs = cur.costs_with_penalty();
+        let is_final_budget = lao_round >= max_lao_rounds
+            || total_outcomes >= config.max_outcomes
+            || !time_ok(build_started, config.max_build_ms);
+        let round_ssp_cfg = if is_final_budget {
+            config.ssp_config
+        } else {
+            SspConfig {
+                tolerance: config.ssp_config.tolerance.max(1e-5),
+                max_iters: config.ssp_config.max_iters.min(2_000),
+            }
+        };
+        match solve_optimistic_and_trace(
+            &states,
+            &start_actions,
+            &hub_actions,
+            &item_actions,
+            &state_expanded,
+            &state_pending_extra,
+            &state_pending_broad,
+            &state_pending_lock,
+            &opt_truncated_placeholders,
+            &base_costs,
+            zero_cid,
+            lock_cid_opt,
+            &heuristic,
+            &pool.goal,
+            &cat.affix_defs,
+            has_hub,
+            &extra_roots,
+            true,
+            round_ssp_cfg,
+        ) {
+            Ok(mut round) => {
+                let mut closed = round.fringe_states.is_empty()
+                    && round.extra_states.is_empty()
+                    && round.broad_states.is_empty()
+                    && round.lock_states.is_empty()
+                    && !round.hit_overflow;
+                // Re-verify exact tolerance before certifying optimality if intermediate tolerance was looser.
+                if closed && round_ssp_cfg != config.ssp_config {
+                    if let Ok(exact_round) = solve_optimistic_and_trace(
+                        &states,
+                        &start_actions,
+                        &hub_actions,
+                        &item_actions,
+                        &state_expanded,
+                        &state_pending_extra,
+                        &state_pending_broad,
+                        &state_pending_lock,
+                        &opt_truncated_placeholders,
+                        &base_costs,
+                        zero_cid,
+                        lock_cid_opt,
+                        &heuristic,
+                        &pool.goal,
+                        &cat.affix_defs,
+                        has_hub,
+                        &extra_roots,
+                        true,
+                        config.ssp_config,
+                    ) {
+                        round = exact_round;
+                        closed = round.fringe_states.is_empty()
+                            && round.extra_states.is_empty()
+                            && round.broad_states.is_empty()
+                            && round.lock_states.is_empty()
+                            && !round.hit_overflow;
+                    } else {
+                        closed = false;
+                    }
+                }
+                if heuristic.bounds_valid {
+                    lower_bound_cost = Some(round.lower_bound);
+                }
+                if closed {
+                    // When salvage resale credit is active (`!heuristic.bounds_valid`), keep
+                    // flushing any remaining deferred Pass2/Lock actions and heaps under budget so
+                    // salvage-enabled routes (e.g. `Greater Exalt -> sell good miss -> buy finished`)
+                    // are not skipped by the salvage-free optimistic guidance!
+                    if !heuristic.bounds_valid && !is_final_budget {
+                        for (sid_u, &pend) in state_pending_extra
+                            .iter()
+                            .enumerate()
+                            .skip(FIRST_ITEM_STATE as usize)
+                        {
+                            if pend {
+                                extra_batch_next.push((state_root_idx[sid_u], sid_u as u32));
+                            }
+                        }
+                        for (sid_u, &pend) in state_pending_broad
+                            .iter()
+                            .enumerate()
+                            .skip(FIRST_ITEM_STATE as usize)
+                        {
+                            if pend {
+                                broad_batch_next.push((state_root_idx[sid_u], sid_u as u32));
+                            }
+                        }
+                        for (sid_u, &pend) in state_pending_lock
+                            .iter()
+                            .enumerate()
+                            .skip(FIRST_ITEM_STATE as usize)
+                        {
+                            if pend {
+                                lock_batch_next.push(sid_u as u32);
+                            }
+                        }
+                        let mut popped = 0usize;
+                        while popped < round_expand_batch
+                            && let Some((r_i, sid)) = pop_next_best(&mut heaps, &mut next_root)
+                        {
+                            if !state_expanded[sid as usize] {
+                                pass1_queue.push((r_i, sid));
+                                popped += 1;
+                            }
+                        }
+                        pass1_queue.reverse();
+                        if !extra_batch_next.is_empty()
+                            || !broad_batch_next.is_empty()
+                            || !lock_batch_next.is_empty()
+                            || !pass1_queue.is_empty()
+                        {
+                            lao_round += 1;
+                            continue;
+                        }
+                    }
+                    // On tiny graphs (<= 256 states with generous budget), flush deferred
+                    // `Pass2RareExtra` once so graph-inspection tests see all legal rare actions.
+                    if !is_final_budget
+                        && states.len() <= 256
+                        && states.len() * 2 <= config.max_states
+                    {
+                        for (sid_u, &pend) in state_pending_extra
+                            .iter()
+                            .enumerate()
+                            .skip(FIRST_ITEM_STATE as usize)
+                        {
+                            if pend {
+                                extra_batch_next.push((state_root_idx[sid_u], sid_u as u32));
+                            }
+                        }
+                        if !extra_batch_next.is_empty() {
+                            lao_round += 1;
+                            continue;
+                        }
+                    }
+                    if heuristic.bounds_valid {
+                        certified_optimal = true;
+                    }
+                    break;
+                }
+                let can_continue = !is_final_budget;
+                if !can_continue {
+                    truncated = true;
+                    break;
+                }
+                // If `π_opt` got stuck solely on an unexpandable truncated placeholder (e.g.
+                // skipped 4-mod Alchemy on tight `max_states`), re-trace WITHOUT truncated
+                // placeholders to guide expansion along the best real expandable path!
+                // Note: `lower_bound_cost` ALWAYS comes from the `include_truncated = true` solve.
+                let mut guide_round = round;
+                if guide_round.hit_overflow
+                    && guide_round.fringe_states.is_empty()
+                    && guide_round.extra_states.is_empty()
+                    && guide_round.broad_states.is_empty()
+                    && guide_round.lock_states.is_empty()
+                    && let Ok(guided) = solve_optimistic_and_trace(
+                        &states,
+                        &start_actions,
+                        &hub_actions,
+                        &item_actions,
+                        &state_expanded,
+                        &state_pending_extra,
+                        &state_pending_broad,
+                        &state_pending_lock,
+                        &opt_truncated_placeholders,
+                        &base_costs,
+                        zero_cid,
+                        lock_cid_opt,
+                        &heuristic,
+                        &pool.goal,
+                        &cat.affix_defs,
+                        has_hub,
+                        &extra_roots,
+                        false,
+                        round_ssp_cfg,
+                    )
+                {
+                    guide_round = guided;
+                }
+                for sid in guide_round.extra_states {
+                    extra_batch_next.push((state_root_idx[sid as usize], sid));
+                }
+                for sid in guide_round.broad_states {
+                    broad_batch_next.push((state_root_idx[sid as usize], sid));
+                }
+                lock_batch_next.extend(guide_round.lock_states);
+                let mut fringe = guide_round.fringe_states;
+                fringe.sort_unstable_by_key(|&sid| {
+                    let (m, j) =
+                        goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
+                    (m, j, sid)
+                });
+                fringe.truncate(round_expand_batch);
+                // Push in reverse so `pass1_queue.pop()` expands best `(missing, junk)` first.
+                for sid in fringe.into_iter().rev() {
+                    pass1_queue.push((state_root_idx[sid as usize], sid));
+                }
+                // Fallback: if LAO* guidance had no fringe left yet unexpanded registered states
+                // remain in `heaps`, expand a goal-closest batch so recovery edges (like Omen of
+                // Light + Annul) connect already-registered states and tighten `V_upper`.
+                if pass1_queue.is_empty()
+                    && extra_batch_next.is_empty()
+                    && broad_batch_next.is_empty()
+                    && lock_batch_next.is_empty()
+                {
+                    let mut popped = 0usize;
+                    while popped < round_expand_batch
+                        && let Some((r_i, sid)) = pop_next_best(&mut heaps, &mut next_root)
+                    {
+                        if !state_expanded[sid as usize] {
+                            pass1_queue.push((r_i, sid));
+                            popped += 1;
+                        }
+                    }
+                    pass1_queue.reverse();
+                }
+                if pass1_queue.is_empty()
+                    && extra_batch_next.is_empty()
+                    && broad_batch_next.is_empty()
+                    && lock_batch_next.is_empty()
+                {
+                    truncated = true;
+                    break;
+                }
+                lao_round += 1;
+            }
+            Err(SolverError::GoalUnreachable) => {
+                // Return the built graph cleanly so callers / tests can inspect states and let
+                // `solve_ssp` report `SolverError::GoalUnreachable`.
+                lower_bound_cost = None;
+                break;
+            }
+            Err(_) => {
+                lower_bound_cost = None;
+                truncated = true;
+                break;
+            }
         }
     }
 
-    // Hinekora's Lock (Option B: explicit CSR Preview gadget states — exact across SSP,
-    // Breakdown, Budget DP, Risk-Sensitive SSP, and Monte Carlo with 0 hot allocations).
-    // Applied on high-value Rare states (`>= 3` target mods, or fractured + `>= 2` target mods,
-    // or `>= 5` total mods with `>= 2` target mods) after real item expansion finishes so Preview
-    // states never starve item states. Guarded strictly by `blessed_orb > 0.0` (no 0-cost cycle).
-    let mut preview_state_meta: HashMap<u32, (u32, String, String)> = HashMap::new();
-    if pool.allow_hinekora_lock
-        && pool.has_rerollable_implicit
-        && pool.prices.hinekoras_lock.is_finite()
-        && pool.prices.hinekoras_lock > 0.0
-        && pool.prices.blessed_orb.is_finite()
-        && pool.prices.blessed_orb > 0.0
-    {
-        let lock_cid = cur.intern(pool, &[(CraftCurrency::HinekorasLock, 1.0)], 0.0);
-        let reset_cid = cur.intern(pool, &[(CraftCurrency::BlessedOrb, 1.0)], 0.0);
-        let mut preview_dedup: HashMap<(u32, CurrencyId, u32), u32> = HashMap::new();
-
+    // Salvage fallback mode only: expand Hinekora's Lock after classic two-pass loop.
+    if !lao_mode && let (Some(lock_cid), Some(reset_cid)) = (lock_cid_opt, reset_cid_opt) {
         let item_state_limit = states.len();
         let mut lock_candidates: Vec<(u8, u8, u32)> = Vec::new();
         for (sid_usize, &key) in states
@@ -7107,6 +8947,9 @@ fn build_wand_craft_graph_internal(
             .take(item_state_limit)
             .skip(FIRST_ITEM_STATE as usize)
         {
+            if !state_expanded[sid_usize] {
+                continue;
+            }
             let fl = key.flags();
             if fl.rarity() != Rarity::Rare || fl.is_corrupted() || fl.is_mirrored() {
                 continue;
@@ -7175,6 +9018,11 @@ fn build_wand_craft_graph_internal(
                     } else {
                         let psid = states.len() as u32;
                         states.push(ItemKey::default());
+                        state_expanded.push(true);
+                        state_root_idx.push(0);
+                        state_pending_extra.push(false);
+                        state_pending_broad.push(false);
+                        state_pending_lock.push(false);
                         preview_dedup.insert((sid, act_cid, o.next_state), psid);
                         let p_local = (psid - FIRST_ITEM_STATE) as usize;
                         if item_actions.len() <= p_local {
@@ -7188,6 +9036,7 @@ fn build_wand_craft_graph_internal(
                                     next_state: o.next_state,
                                     weight: 1.0,
                                 }],
+                                opt_outcomes: None,
                                 meta: ActionMeta {
                                     id: format!("lock_accept_{act_id}"),
                                     name_en: format!("Accept Lock preview: {act_en}"),
@@ -7202,6 +9051,7 @@ fn build_wand_craft_graph_internal(
                                     next_state: sid,
                                     weight: 1.0,
                                 }],
+                                opt_outcomes: None,
                                 meta: ActionMeta {
                                     id: "lock_reject_reset".to_owned(),
                                     name_en: "Reject Lock preview & reset (Blessed Orb)".to_owned(),
@@ -7234,6 +9084,7 @@ fn build_wand_craft_graph_internal(
                         kind: ActionKind::Stochastic,
                         currency_id: lock_cid,
                         outcomes: lock_outcomes,
+                        opt_outcomes: None,
                         meta: ActionMeta {
                             id: format!("hinekora_lock_{act_id}"),
                             name_en: format!("Hinekora's Lock → preview {act_en}"),
@@ -7242,6 +9093,35 @@ fn build_wand_craft_graph_internal(
                         },
                     });
                 }
+            }
+        }
+    }
+
+    // Ensure every unexpanded fringe state in the final feasible CSR graph has a legal conservative
+    // executable fallback (`restart -> HUB_MARKET_STATE` if `has_hub`).
+    let item_count = states.len().saturating_sub(FIRST_ITEM_STATE as usize);
+    if item_actions.len() < item_count {
+        item_actions.resize_with(item_count, Vec::new);
+    }
+    if has_hub {
+        for (local_idx, acts) in item_actions.iter_mut().enumerate().take(item_count) {
+            let sid_usize = (FIRST_ITEM_STATE as usize) + local_idx;
+            if !state_expanded[sid_usize] && acts.is_empty() {
+                acts.push(PendingAction {
+                    kind: ActionKind::Stochastic,
+                    currency_id: zero_cid,
+                    outcomes: vec![Outcome {
+                        next_state: HUB_MARKET_STATE,
+                        weight: 1.0,
+                    }],
+                    opt_outcomes: None,
+                    meta: ActionMeta {
+                        id: "restart".to_owned(),
+                        name_en: "Abandon item & buy fresh base".to_owned(),
+                        name_ru: "Сбросить предмет и купить новую базу".to_owned(),
+                        entry_offer_id: None,
+                    },
+                });
             }
         }
     }
@@ -7279,6 +9159,7 @@ fn build_wand_craft_graph_internal(
                     next_state: HUB_MARKET_STATE,
                     weight: 1.0,
                 }],
+                opt_outcomes: None,
                 meta: ActionMeta {
                     id: "sell_and_restart".to_owned(),
                     name_en: format!("Sell good miss (+{clamped_credit:.1} Ex) & buy fresh base"),
@@ -7355,9 +9236,31 @@ fn build_wand_craft_graph_internal(
     };
     graph.validate()?;
 
+    let any_deferred_remaining = state_pending_extra.iter().any(|&p| p)
+        || state_pending_broad.iter().any(|&p| p)
+        || state_pending_lock.iter().any(|&p| p)
+        || opt_truncated_placeholders.iter().any(|v| !v.is_empty());
+    let any_unexpanded = state_expanded.iter().any(|&e| !e);
+    let fully_expanded =
+        !truncated && !root_truncated && !any_unexpanded && !any_deferred_remaining;
+    let final_certified = if heuristic.bounds_valid {
+        certified_optimal || fully_expanded
+    } else {
+        // When salvage resale credit introduces signed costs, NEVER certify optimality unless the
+        // entire graph (every state + every deferred Pass 2 / Lock action) was 100% expanded!
+        fully_expanded
+    };
+    let final_truncated = !final_certified;
+
     Ok(BuiltWandGraph {
         explored_states: n_states,
-        truncated,
+        truncated: final_truncated,
+        certified_optimal: final_certified,
+        lower_bound_cost: if heuristic.bounds_valid {
+            lower_bound_cost
+        } else {
+            None
+        },
         graph,
         affix_defs: cat.affix_defs,
         affix_labels: cat.affix_labels,
@@ -8790,6 +10693,440 @@ fn top_action_id(built: &BuiltWandGraph, scratch: &SolverScratch) -> String {
     meta.id.clone()
 }
 
+/// Inspects the solved optimal policy (`policy`, `visits`) and exact currency breakdown to emit
+/// human-readable RU/EN insight badges ONLY for clever crafting techniques genuinely used.
+#[allow(clippy::too_many_lines)]
+fn extract_discovered_techniques(
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    policy: &[u32],
+    visits: &[f64],
+    breakdown: &[CurrencyUsage],
+) -> Vec<DiscoveredTechnique> {
+    let has_cur = |pred: &dyn Fn(CraftCurrency) -> bool| -> bool {
+        breakdown
+            .iter()
+            .any(|u| u.expected_qty > 1e-6 && pred(u.currency))
+    };
+
+    let state_has_pending = |key: ItemKey| -> bool {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+            !id.is_empty()
+                && built
+                    .affix_defs
+                    .get(id.as_usize())
+                    .is_some_and(AffixDef::is_pending_desecrate)
+        })
+    };
+    let state_has_mark = |key: ItemKey| -> bool {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+            !id.is_empty()
+                && built
+                    .affix_defs
+                    .get(id.as_usize())
+                    .is_some_and(AffixDef::is_mark_of_abyssal_lord)
+        })
+    };
+
+    let mut used_unrevealed_fracture = false;
+    let mut used_unrevealed_slot_block = false;
+    let mut used_mark_state = false;
+
+    let n = built.graph.num_states();
+    for sid in (FIRST_ITEM_STATE as usize)..n {
+        if visits[sid] <= 1e-6 {
+            continue;
+        }
+        let sid_u32 = sid as u32;
+        if built.preview_state_meta.contains_key(&sid_u32)
+            || is_resolve_desecration_roll_state(built, sid_u32)
+        {
+            continue;
+        }
+        let key = built.graph.states[sid];
+        let act = policy[sid];
+        if act == ACTION_NONE {
+            continue;
+        }
+        let Some(meta) = built.action_meta.get(act as usize) else {
+            continue;
+        };
+        let aid = meta.id.as_str();
+        // Mark of the Abyssal Lord technique: ONLY when a Bone action actually consumes/overwrites the Mark!
+        if state_has_mark(key) && aid.ends_with("_consume_mark") {
+            used_mark_state = true;
+        }
+        if state_has_pending(key) {
+            if pool.rule_profile.desecrated_counts_for_fracture_min()
+                && (aid == "fracturing_orb" || aid == "hinekora_lock_fracturing_orb")
+            {
+                // True 1/3 fracture trick ONLY when `< 4` fracturable non-desecrated mods are on
+                // the item (e.g. 3 regular + 1 PendingDesecrate = 1/3; NOT 4 regular + 1 Pending = 1/4!).
+                let p_k = key.prefixes();
+                let s_k = key.suffixes();
+                let fracturable_cnt = [p_k[0], p_k[1], p_k[2], s_k[0], s_k[1], s_k[2]]
+                    .into_iter()
+                    .filter(|id| {
+                        !id.is_empty()
+                            && built
+                                .affix_defs
+                                .get(id.as_usize())
+                                .is_some_and(AffixDef::is_fracturable)
+                    })
+                    .count();
+                if fracturable_cnt > 0 && fracturable_cnt <= 3 {
+                    used_unrevealed_fracture = true;
+                }
+            } else if !aid.starts_with("reveal_well_")
+                && !aid.starts_with("abyssal_echoes_reveal_")
+                && aid != "fracturing_orb"
+                && aid != "hinekora_lock_fracturing_orb"
+                && aid != "light_annul"
+                && aid != "divine"
+                && !is_restart_action_id(aid)
+            {
+                used_unrevealed_slot_block = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut push = |id: &str, ru: &str, en: &str, desc_ru: &str, desc_en: &str| {
+        out.push(DiscoveredTechnique {
+            id: id.to_owned(),
+            title_ru: ru.to_owned(),
+            title_en: en.to_owned(),
+            description_ru: desc_ru.to_owned(),
+            description_en: desc_en.to_owned(),
+        });
+    };
+
+    if used_unrevealed_fracture {
+        push(
+            "unrevealed_fracture_1_in_3",
+            "1/3 Раскол через нераскрытую кость Бездны",
+            "1/3 Fracture via Unrevealed Abyssal Bone",
+            "В правилах PoE 2 0.5 нераскрытый слот Бездны засчитывается в минимум 4 модов, но не может быть расколот — шанс поймать нужный мод возрастает с 1/4 до 1/3.",
+            "In PoE 2 0.5, an unrevealed Desecrated slot counts toward the 4-mod minimum while being ineligible for Fracturing, raising hit odds from 1/4 to 1/3.",
+        );
+    }
+    if used_unrevealed_slot_block {
+        push(
+            "unrevealed_slot_block",
+            "Блокировка слота нераскрытой костью",
+            "Unrevealed Bone Slot Blocking",
+            "Оптимизатор оставляет кость Бездны нераскрытой на время возвышения / хаоса / сущности, чтобы занять сторону и направить ролл в нужный слот.",
+            "Keeps an Abyssal Bone unrevealed while applying Exalts, Essences, or Chaos to occupy a side and steer rolls cleanly.",
+        );
+    }
+    if has_cur(&|c| c == CraftCurrency::AncientBone) {
+        push(
+            "ancient_bone",
+            "Древняя кость Бездны (min ilvl 40)",
+            "Ancient Abyssal Bone (min ilvl 40)",
+            "Отсекает низкоуровневые тиры (< ilvl 40) при раскрытии в Колодце Душ, резко повышая шанс топ-тиров.",
+            "Cuts low-level mod tiers (< ilvl 40) at the Well of Souls reveal, raising top-tier hit rates.",
+        );
+    }
+    if has_cur(&|c| {
+        matches!(
+            c,
+            CraftCurrency::OmenSovereign
+                | CraftCurrency::OmenLiege
+                | CraftCurrency::OmenBlackblooded
+        )
+    }) {
+        push(
+            "lich_omen",
+            "Таргет Лича Бездны (Уламан / Аманаму / Кургал)",
+            "Abyssal Lich Targeting (Ulaman / Amanamu / Kurgal)",
+            "Гарантирует минимум 1 мод выбранного Лича в тройке Колодца Душ.",
+            "Guarantees at least 1 mod from the chosen Abyssal Lich pool in the Well of Souls choice of 3.",
+        );
+    }
+    let used_abyss_mark_ess = has_cur(&|c| {
+        if let CraftCurrency::Essence(idx) = c {
+            pool.essences
+                .get(usize::from(idx))
+                .is_some_and(|e| e.is_abyss_mark)
+        } else {
+            false
+        }
+    });
+    if used_abyss_mark_ess || used_mark_state {
+        push(
+            "mark_of_abyssal_lord",
+            "Метка Владыки Бездны (прицельная перезапись костью)",
+            "Mark of the Abyssal Lord (Targeted Bone Overwrite)",
+            "Essence of the Abyss ставит Метку, которую Кость Бездны заменяет детерминированно — без риска снести нужные моды.",
+            "Essence of the Abyss applies a Mark that an Abyssal Bone overwrites deterministically without risking other mods.",
+        );
+    }
+    if has_cur(&|c| {
+        matches!(
+            c,
+            CraftCurrency::OmenAbyssalEchoes | CraftCurrency::OmenLight
+        )
+    }) {
+        push(
+            "abyssal_echoes_light",
+            "Эхо Бездны / Омен Света (безопасный переролл 6-го мода)",
+            "Abyssal Echoes / Omen of Light (Safe 6th-Mod Reroll)",
+            "Эхо даёт повторный выбор в Колодце Душ, а Предзнаменование Света безопасно снимает неудачный осквернённый мод без потери остальных.",
+            "Abyssal Echoes grants a second Well of Souls roll, while Omen of Light safely strips a missed Desecrated mod without risking other affixes.",
+        );
+    }
+    if has_cur(&|c| c == CraftCurrency::HinekorasLock) {
+        push(
+            "hinekora_lock",
+            "Предпросмотр Hinekora's Lock",
+            "Hinekora's Lock Preview",
+            "Предпросмотр результата дорогой сферы с откатом через Благодатную сферу на финальных стадиях крафта.",
+            "Previews high-stakes orb outcomes and resets via Blessed Orb on mirror-tier Rare states.",
+        );
+    }
+    if has_cur(&|c| c == CraftCurrency::OmenCatalysingExalt) {
+        push(
+            "catalysing_exalt",
+            "Катализ (Omen of Catalysing Exaltation)",
+            "Catalysing Exaltation (20% Breach Catalysts)",
+            "Использует 20% катализаторов Разлома на кольцах/амулетах, усиливая вес модов нужного тега при возвышении.",
+            "Uses 20% Breach Catalysts on Rings/Amulets to boost matching-tag weights during Exaltation.",
+        );
+    }
+    if has_cur(&|c| {
+        matches!(
+            c,
+            CraftCurrency::OmenSinistralCrystallisation
+                | CraftCurrency::OmenDextralCrystallisation
+                | CraftCurrency::OmenSinistralCoronation
+                | CraftCurrency::OmenDextralCoronation
+                | CraftCurrency::OmenSinistralNecromancy
+                | CraftCurrency::OmenDextralNecromancy
+        )
+    }) {
+        push(
+            "crystallisation_targeting",
+            "Кристаллизация / Коронация / Некромантия (защита стороны)",
+            "Crystallisation / Coronation / Necromancy (Side Protection)",
+            "Левые/правые предзнаменования защищают готовые префиксы или суффиксы при применении сущностей, царей и костей.",
+            "Sinistral/Dextral omens protect finished prefixes or suffixes during Essence, Regal, and Bone steps.",
+        );
+    }
+    if has_cur(&|c| {
+        matches!(
+            c,
+            CraftCurrency::GreaterTransmute
+                | CraftCurrency::PerfectTransmute
+                | CraftCurrency::GreaterAugment
+                | CraftCurrency::PerfectAugment
+                | CraftCurrency::GreaterRegal
+                | CraftCurrency::PerfectRegal
+                | CraftCurrency::GreaterExalted
+                | CraftCurrency::PerfectExalted
+                | CraftCurrency::GreaterChaos
+                | CraftCurrency::PerfectChaos
+        )
+    }) {
+        push(
+            "tiered_orbs",
+            "Совершенные / Великие сферы (отсечение нижних тиров)",
+            "Perfect / Greater Orbs (Low-Tier Cutoff)",
+            "Использует Великие и Совершенные сферы для отсечения низкоуровневых тиров и резкого сжатия пула.",
+            "Uses Greater/Perfect tiered orbs to cut low-level tiers and compress the mod pool.",
+        );
+    }
+
+    out
+}
+
+/// Scans reachable non-goal 2-mod and 3-mod Magic & Rare intermediate states in the solved graph
+/// carrying `>= 2` distinct goal-matching affixes (excluding already-listed `entry_break_evens`
+/// and states with `PendingDesecrate` / `MarkOfAbyssalLord`) and ranks Top-4 by one-shot buy
+/// ceiling `floor_1dp(V(START) - V(s) - trade_time_penalty)`.
+#[allow(clippy::too_many_lines)]
+fn extract_hidden_snipe_bases(
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    base_values: &[f64],
+    entry_break_evens: &[EntryBreakEven],
+) -> Vec<HiddenSnipeBase> {
+    let v_start = base_values[START_STATE as usize];
+    if !v_start.is_finite() {
+        return Vec::new();
+    }
+
+    // Collect states already covered by `entry_break_evens` (non-symbolic & symbolic) so we never
+    // duplicate bases already shown in Break-Even Top-3.
+    let listed_offer_ids: std::collections::HashSet<&str> = entry_break_evens
+        .iter()
+        .map(|b| b.offer_id.as_str())
+        .collect();
+    let mut excluded_sids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for link in &built.entry_offer_links {
+        if let Some(offer) = pool.entry_bases.get(link.offer_idx)
+            && listed_offer_ids.contains(offer.id.as_str())
+        {
+            excluded_sids.insert(link.target_state);
+        }
+    }
+    if let Some(curr_sid) = built.current_item_state {
+        excluded_sids.insert(curr_sid);
+    }
+
+    let matches_any_goal_req = |def: &AffixDef| -> bool {
+        pool.goal.required.iter().any(|r| r.matches(def))
+            || pool
+                .goal
+                .groups
+                .iter()
+                .any(|g| g.requirements.iter().any(|r| r.matches(def)))
+    };
+
+    let n = built.graph.num_states();
+    let mut candidates: Vec<HiddenSnipeBase> = Vec::new();
+
+    for sid_usize in (FIRST_ITEM_STATE as usize)..n {
+        let sid = sid_usize as u32;
+        if built.graph.is_goal[sid_usize]
+            || excluded_sids.contains(&sid)
+            || built.preview_state_meta.contains_key(&sid)
+            || is_resolve_desecration_roll_state(built, sid)
+        {
+            continue;
+        }
+        let v_s = base_values[sid_usize];
+        if !v_s.is_finite() {
+            continue;
+        }
+        let key = built.graph.states[sid_usize];
+        if key == ItemKey::default() {
+            continue;
+        }
+        let fl = key.flags();
+        let rarity = fl.rarity();
+        if !matches!(rarity, Rarity::Magic | Rarity::Rare)
+            || fl.is_corrupted()
+            || fl.is_mirrored()
+            || fl.has_unrevealed_desecrated()
+        {
+            continue;
+        }
+        let total_mods = key.total_affix_count();
+        if total_mods != 2 && total_mods != 3 {
+            continue;
+        }
+
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let mut goal_groups = [0u16; 6];
+        let mut goal_group_cnt = 0usize;
+        let mut has_unsearchable = false;
+        let mut affix_labels_en = Vec::with_capacity(total_mods);
+        let mut affix_labels_ru = Vec::with_capacity(total_mods);
+        let mut is_fractured = fl.has_fractured();
+
+        for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+            if id.is_empty() {
+                continue;
+            }
+            let Some(def) = built.affix_defs.get(id.as_usize()) else {
+                has_unsearchable = true;
+                break;
+            };
+            if def.is_pending_desecrate() || def.is_mark_of_abyssal_lord() {
+                has_unsearchable = true;
+                break;
+            }
+            if def.is_locked() {
+                is_fractured = true;
+            }
+            if matches_any_goal_req(def) && !goal_groups[..goal_group_cnt].contains(&def.mod_group)
+            {
+                if goal_group_cnt < 6 {
+                    goal_groups[goal_group_cnt] = def.mod_group;
+                }
+                goal_group_cnt += 1;
+            }
+            if let Some((en, ru)) = built.affix_labels.get(id.as_usize()) {
+                // Exclude abstract/merged generic junk affixes so every Hidden Snipe Base is a
+                // concrete, unambiguously searchable Trade2 item!
+                if en.starts_with("Junk ") || ru.starts_with("Мусорный ") {
+                    has_unsearchable = true;
+                    break;
+                }
+                affix_labels_en.push(en.clone());
+                affix_labels_ru.push(ru.clone());
+            }
+        }
+        if has_unsearchable || goal_group_cnt < 2 || affix_labels_en.len() < 2 {
+            continue;
+        }
+
+        let raw_max_buy = v_start - v_s - config.trade_time_penalty;
+        // Strictly floor to 1 decimal (never round up!).
+        let max_buy_price_ex = (raw_max_buy * 10.0).floor() / 10.0;
+        if !max_buy_price_ex.is_finite() || max_buy_price_ex < 0.1 {
+            continue;
+        }
+
+        let (rar_en, rar_ru) = match rarity {
+            Rarity::Magic => ("Magic", "Волшебная"),
+            Rarity::Rare => ("Rare", "Редкая"),
+            Rarity::Normal => ("Normal", "Обычная"),
+            Rarity::Unique => ("Unique", "Уникальная"),
+        };
+        let label_en = format!("{rar_en} {total_mods}-mod: {}", affix_labels_en.join(" + "));
+        let label_ru = format!(
+            "{rar_ru} ({total_mods} мод.): {}",
+            affix_labels_ru.join(" + ")
+        );
+
+        candidates.push(HiddenSnipeBase {
+            label_ru,
+            label_en,
+            rarity,
+            ilvl: pool.item_ilvl,
+            max_buy_price_ex,
+            finish_cost_ex: v_s,
+            affix_labels_ru,
+            affix_labels_en,
+            is_fractured,
+        });
+    }
+
+    candidates.sort_unstable_by(|a, b| {
+        b.max_buy_price_ex
+            .total_cmp(&a.max_buy_price_ex)
+            .then_with(|| a.finish_cost_ex.total_cmp(&b.finish_cost_ex))
+            .then_with(|| a.label_en.cmp(&b.label_en))
+    });
+
+    // Deduplicate visually identical labels (e.g. crafted vs non-crafted variants), keeping highest ceiling.
+    let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(4);
+    for cand in candidates {
+        let dedup_key = format!(
+            "{:?}|{}|{}",
+            cand.rarity,
+            cand.is_fractured,
+            cand.affix_labels_en.join("|")
+        );
+        if seen_labels.insert(dedup_key) {
+            out.push(cand);
+            if out.len() == 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Solves a full `PoE` 2 Wand crafting optimization problem, returning Pareto strategies
 /// (`Cheapest`, `Balanced`, `Fastest`, `BudgetSafe`), exact currency breakdowns,
 /// `rayon` Monte Carlo quantiles, human-readable RU/EN plans, Top-3 entry base break-evens,
@@ -8969,41 +11306,136 @@ pub fn solve_wand_craft(
     let budget_sig = strategy_sigs[best_idx].1.clone();
     push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, budget_safe, budget_sig);
 
-    // Capture base top action & base expected cost at lambda = 0 for sensitivity comparison.
+    // Capture base top action, exact lambda=0 values/policy/visits, and LAO* optimality certificate.
     let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
     let base_top = top_action_id(&built, &scratch);
+    let _ = compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals_buf)?;
+    let base_policy_snapshot = scratch.policy(n).to_vec();
+    let base_values_snapshot = scratch.values(n).to_vec();
+    let base_visits_snapshot = scratch.visits(n).to_vec();
+
+    let v_upper = base_ssp.expected_cost;
+    let (certified_optimal, lower_bound_cost, optimality_gap_pct) = if built.certified_optimal {
+        if let Some(lb_raw) = built.lower_bound_cost {
+            let tol = 1e-4 * v_upper.max(1.0) + 1e-6;
+            if (v_upper - lb_raw).abs() <= tol {
+                (true, Some(lb_raw.min(v_upper)), Some(0.0))
+            } else {
+                let lb = lb_raw.min(v_upper);
+                let gap = ((v_upper - lb).max(0.0) / v_upper.max(1e-9)) * 100.0;
+                (false, Some(lb), Some(gap))
+            }
+        } else {
+            // Non-LAO* complete graph (e.g. salvage > 0 with 0 truncation).
+            (true, Some(v_upper), Some(0.0))
+        }
+    } else if let Some(lb_raw) = built.lower_bound_cost {
+        let lb = lb_raw.min(v_upper);
+        let gap = ((v_upper - lb).max(0.0) / v_upper.max(1e-9)) * 100.0;
+        (false, Some(lb), Some(gap))
+    } else {
+        (false, None, None)
+    };
+
+    // Automated Lifehack Insights (strictly from the solved optimal Cheapest policy!).
+    let discovered_techniques = strategies.first().map_or_else(Vec::new, |cheapest| {
+        extract_discovered_techniques(
+            &built,
+            pool,
+            &base_policy_snapshot,
+            &base_visits_snapshot,
+            &cheapest.breakdown,
+        )
+    });
 
     // 3. Exact 1-solve Bellman Break-Even Entry Prices for Top-3 candidate fractured/partial bases.
     let entry_break_evens =
         compute_entry_break_evens(&mut built, pool, config, &mut scratch, &rayon_pool);
 
+    // 3b. Hidden Goldmine Intermediate Snipes (Top-4 reachable 2-3 mod Magic/Rare states).
+    let hidden_snipe_bases = extract_hidden_snipe_bases(
+        &built,
+        pool,
+        config,
+        &base_values_snapshot,
+        &entry_break_evens,
+    );
+
     // 4. Target-mod Weight Sensitivity Check (±sensitivity_pct), solved in parallel via `rayon_pool`.
+    // Cap sensitivity solves to a fast screening budget (3,000 states / 4s) so deep 16k-96k solves
+    // do not triple total latency; whenever capped below `config.max_states`, compare `-pct / 0% / +pct`
+    // at the same screening depth to prevent depth-induced false `route_changed` alerts, and degrade
+    // cleanly to `perturbation_pct = 0.0` if a deep goal cannot be reached within the screening budget.
     let pct = config.sensitivity_pct;
     let sensitivity = if pct > 0.0 {
         let low_pool = perturb_goal_weights(pool, 1.0 - pct);
         let high_pool = perturb_goal_weights(pool, 1.0 + pct);
-        let solve_perturbed = |p: &CraftPool| -> Result<(f64, String), SolverError> {
-            let b = build_wand_craft_graph(p, config)?;
+        let mut sens_cfg = config.clone();
+        sens_cfg.max_states = config.max_states.min(3_000);
+        if config.max_build_ms > 0 {
+            sens_cfg.max_build_ms = config.max_build_ms.min(4_000);
+        }
+        let solve_perturbed = |p: &CraftPool| -> Result<(f64, String, bool), SolverError> {
+            let b = build_wand_craft_graph(p, &sens_cfg)?;
             let mut sc = SolverScratch::for_graph(&b.graph, 1);
-            let sol = solve_ssp(&b.graph, 0.0, config.ssp_config, &mut sc)?;
-            Ok((sol.expected_cost, top_action_id(&b, &sc)))
+            let sol = solve_ssp(&b.graph, 0.0, sens_cfg.ssp_config, &mut sc)?;
+            Ok((
+                sol.expected_cost,
+                top_action_id(&b, &sc),
+                b.truncated && !b.certified_optimal,
+            ))
         };
-        let (low_res, high_res) = rayon_pool.join(
-            || solve_perturbed(&low_pool),
-            || solve_perturbed(&high_pool),
+        let same_budget = sens_cfg.max_states == config.max_states
+            && sens_cfg.max_build_ms == config.max_build_ms;
+        let ((low_res, high_res), base_ref_res) = rayon_pool.join(
+            || {
+                rayon_pool.join(
+                    || solve_perturbed(&low_pool),
+                    || solve_perturbed(&high_pool),
+                )
+            },
+            || {
+                if same_budget {
+                    Ok((
+                        base_ssp.expected_cost,
+                        base_top.clone(),
+                        built.truncated && !certified_optimal,
+                    ))
+                } else {
+                    solve_perturbed(pool)
+                }
+            },
         );
-        let (low_expected_cost, low_top) = low_res?;
-        let (high_expected_cost, high_top) = high_res?;
-        let route_changed = low_top != base_top || high_top != base_top;
-        WeightSensitivityReport {
-            perturbation_pct: pct,
-            base_expected_cost: base_ssp.expected_cost,
-            low_expected_cost,
-            high_expected_cost,
-            base_top_action: base_top,
-            low_top_action: low_top,
-            high_top_action: high_top,
-            route_changed,
+        if let (
+            Ok((low_expected_cost, low_top, low_trunc)),
+            Ok((high_expected_cost, high_top, high_trunc)),
+            Ok((ref_expected_cost, ref_top, ref_trunc)),
+        ) = (low_res, high_res, base_ref_res)
+        {
+            let route_changed = low_top != ref_top || high_top != ref_top;
+            WeightSensitivityReport {
+                perturbation_pct: pct,
+                base_expected_cost: ref_expected_cost,
+                low_expected_cost,
+                high_expected_cost,
+                base_top_action: ref_top,
+                low_top_action: low_top,
+                high_top_action: high_top,
+                route_changed,
+                truncated: low_trunc || high_trunc || ref_trunc,
+            }
+        } else {
+            WeightSensitivityReport {
+                perturbation_pct: 0.0,
+                base_expected_cost: base_ssp.expected_cost,
+                low_expected_cost: base_ssp.expected_cost,
+                high_expected_cost: base_ssp.expected_cost,
+                base_top_action: base_top.clone(),
+                low_top_action: base_top.clone(),
+                high_top_action: base_top,
+                route_changed: false,
+                truncated: false,
+            }
         }
     } else {
         WeightSensitivityReport {
@@ -9015,6 +11447,7 @@ pub fn solve_wand_craft(
             low_top_action: base_top.clone(),
             high_top_action: base_top,
             route_changed: false,
+            truncated: false,
         }
     };
 
@@ -9025,9 +11458,14 @@ pub fn solve_wand_craft(
         evaluated_outcomes: built.graph.outcomes.len(),
         mc_rollouts: config.mc_rollouts,
         solve_ms,
-        truncated: built.truncated,
+        truncated: built.truncated && !certified_optimal,
+        certified_optimal,
+        lower_bound_cost,
+        optimality_gap_pct,
         strategies,
         entry_break_evens,
+        discovered_techniques,
+        hidden_snipe_bases,
         sensitivity,
         risk_averse_note_en,
         risk_averse_note_ru,
@@ -9868,7 +12306,7 @@ mod tests {
             mc_seed: 0xABCD_1234,
             sensitivity_pct: 0.20,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
 
         let report = solve_wand_craft(&pool, &cfg).unwrap();
@@ -10075,7 +12513,7 @@ mod tests {
             mc_seed: 7,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let report = solve_wand_craft(&pool, &cfg).unwrap();
         let cheapest = report
@@ -10136,7 +12574,7 @@ mod tests {
             mc_seed: 99,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let built = build_wand_craft_graph(&pool, &cfg).unwrap();
         // Verify NO non-START state has any transition targeting START_STATE (0).
@@ -10683,7 +13121,7 @@ mod tests {
             mc_seed: 0x5EED_CAFE,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
 
         // 1. White + both Fractured entry offers (default CraftLab preset setup).
@@ -10748,7 +13186,7 @@ mod tests {
             mc_seed: 1234,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let cfg_with_salvage = CraftSolveConfig {
             salvage_good_miss_ex: 10_000.0, // Intentionally huge to verify 0.95*d_hub clamping prevents negative cycles!
@@ -10878,7 +13316,7 @@ mod tests {
             mc_seed: 0x5EED_CAFE,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let cfg_salvage = CraftSolveConfig {
             salvage_good_miss_ex: 300.0,
@@ -10983,7 +13421,7 @@ mod tests {
             mc_seed: 0xABCD,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let rep = solve_wand_craft(&pool, &cfg).unwrap();
         let cheapest = &rep.strategies[0];
@@ -11209,7 +13647,7 @@ mod tests {
             mc_seed: 0xECE0_1234,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let rep = solve_wand_craft(&pool, &cfg).unwrap();
         let cheapest = &rep.strategies[0];
@@ -11363,7 +13801,7 @@ mod tests {
             mc_seed: 42,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let rep_exact = solve_wand_craft(&pool, &cfg_exact).unwrap();
         let exact_cost = rep_exact.strategies[0].expected_cost;
@@ -11821,7 +14259,7 @@ mod tests {
             mc_seed: 0x0081_CAFE,
             sensitivity_pct: 0.0,
             salvage_good_miss_ex: 0.0,
-            ssp_config: SspConfig::default(),
+            ..CraftSolveConfig::default()
         };
         let report = solve_wand_craft(&pool, &cfg).unwrap();
         let cheapest = &report.strategies[0];
@@ -15009,6 +17447,618 @@ mod tests {
                 .iter()
                 .any(|m| m.id.starts_with("hinekora_lock_")),
             "Skill-only / no-implicit bases must not emit Blessed-reset Hinekora's Lock actions"
+        );
+    }
+
+    #[test]
+    fn lao_bounds_admissible_and_exact_when_envelope_closes() {
+        // Multi-family pool (2 goal families + 2 junk families, Desecration, Fracturing,
+        // Essence, Alchemy, Greater Exalt) whose full reachable graph closes cleanly under LAO*.
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "Spell Damage".to_owned(),
+                name_ru: "Урон от чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_CASTER | TAG_DAMAGE,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 78,
+                        weight: 300.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 40,
+                        weight: 600.0,
+                        desecration_weight: 200.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    },
+                ],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![],
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость чар".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_CASTER | TAG_SPEED,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 75,
+                    weight: 350.0,
+                    desecration_weight: 250.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 90,
+                exclusion_groups: vec![],
+                name_en: "Mana".to_owned(),
+                name_ru: "Мана".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_MANA,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 30,
+                    weight: 1_200.0,
+                    desecration_weight: 400.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 91,
+                exclusion_groups: vec![],
+                name_en: "Mana Regen".to_owned(),
+                name_ru: "Регенерация маны".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_MANA,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 30,
+                    weight: 1_200.0,
+                    desecration_weight: 400.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+        ];
+        let mut pool = r1_base_pool(
+            families,
+            GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.allow_fracturing = true;
+        pool.allow_desecration = true;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "white_base".to_owned(),
+            name_en: "White Wand".to_owned(),
+            name_ru: "Белый жезл".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+
+        // 1. Exact reference solve with full graph budget (`certified_optimal == true`).
+        let cfg_full = CraftSolveConfig {
+            max_states: 8_000,
+            mc_rollouts: 200,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let rep_full = solve_wand_craft(&pool, &cfg_full).unwrap();
+        assert!(
+            rep_full.certified_optimal,
+            "expected certified_optimal == true when envelope closes (explored={} truncated={} v_upper={:.4} v_lower={:?} gap={:?})",
+            rep_full.explored_states,
+            rep_full.truncated,
+            rep_full.strategies[0].expected_cost,
+            rep_full.lower_bound_cost,
+            rep_full.optimality_gap_pct,
+        );
+        assert!(!rep_full.truncated);
+        let v_exact = rep_full.strategies[0].expected_cost;
+        let lb_full = rep_full.lower_bound_cost.unwrap();
+        assert!(
+            (lb_full - v_exact).abs() < 1e-6,
+            "certified optimal lower bound {lb_full} must match exact cost {v_exact}"
+        );
+        assert!(
+            rep_full.optimality_gap_pct.unwrap() < 1e-6,
+            "certified optimal gap must be ~0%"
+        );
+
+        // Compare against complete non-LAO* exact graph (`salvage_good_miss_ex = 0`, all states).
+        let rep_exact_again = solve_wand_craft(
+            &pool,
+            &CraftSolveConfig {
+                max_states: 16_000,
+                ..cfg_full
+            },
+        )
+        .unwrap();
+        assert!(
+            (rep_full.strategies[0].expected_cost - rep_exact_again.strategies[0].expected_cost)
+                .abs()
+                < 1e-9,
+            "certified LAO* must match full exact SSP within 1e-9"
+        );
+
+        // 2. Tight `max_states` caps: LAO* must satisfy `V_lower <= V_exact <= V_upper` strictly!
+        for cap in [20usize, 40, 80] {
+            let cfg_small = CraftSolveConfig {
+                max_states: cap,
+                ..cfg_full
+            };
+            let rep_small = solve_wand_craft(&pool, &cfg_small).unwrap();
+            let v_upper = rep_small.strategies[0].expected_cost;
+            let v_lower = rep_small
+                .lower_bound_cost
+                .expect("LAO* must emit admissible lower_bound_cost when salvage == 0");
+            assert!(
+                v_lower <= v_exact + 1e-6,
+                "ADMISSIBILITY VIOLATION at cap={cap}: V_lower={v_lower} > V_exact={v_exact}"
+            );
+            assert!(
+                v_exact <= v_upper + 1e-6,
+                "UPPER-BOUND VIOLATION at cap={cap}: V_exact={v_exact} > V_upper={v_upper}"
+            );
+            let gap = rep_small.optimality_gap_pct.unwrap();
+            assert!(
+                (0.0..=100.0 + 1e-6).contains(&gap),
+                "optimality_gap_pct out of range at cap={cap}: {gap}"
+            );
+        }
+
+        // 3. Cheap Magic Alchemy edge case: verify `h_table[Magic]` never overestimates Alchemy!
+        let mut cheap_alch_pool = pool;
+        cheap_alch_pool.prices.alchemy = 0.01;
+        cheap_alch_pool.prices.exalted = 50.0;
+        cheap_alch_pool.prices.greater_exalted = 100.0;
+        cheap_alch_pool.prices.perfect_exalted = 200.0;
+        cheap_alch_pool.prices.chaos = 50.0;
+        cheap_alch_pool.prices.greater_chaos = 100.0;
+        cheap_alch_pool.prices.perfect_chaos = 200.0;
+        cheap_alch_pool.prices.abyssal_bone = 80.0;
+        cheap_alch_pool.prices.gnawed_bone = 80.0;
+        cheap_alch_pool.prices.ancient_bone = 200.0;
+        let rep_alch_full = solve_wand_craft(&cheap_alch_pool, &cfg_full).unwrap();
+        assert!(rep_alch_full.certified_optimal);
+        let v_alch_exact = rep_alch_full.strategies[0].expected_cost;
+        let rep_alch_small = solve_wand_craft(
+            &cheap_alch_pool,
+            &CraftSolveConfig {
+                max_states: 25,
+                ..cfg_full
+            },
+        )
+        .unwrap();
+        let v_alch_lo = rep_alch_small.lower_bound_cost.unwrap();
+        let v_alch_hi = rep_alch_small.strategies[0].expected_cost;
+        assert!(
+            v_alch_lo <= v_alch_exact + 1e-6 && v_alch_exact <= v_alch_hi + 1e-6,
+            "Cheap Magic Alchemy admissibility violated: [{v_alch_lo}, {v_alch_hi}] vs exact {v_alch_exact}"
+        );
+    }
+
+    #[test]
+    fn discovered_techniques_and_hidden_snipe_bases_are_honest_and_strictly_floored() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_homogenising = false;
+        pool.allow_whittling = false;
+        pool.allow_fracturing = true;
+        pool.allow_desecration = true;
+        pool.allow_hinekora_lock = false;
+        pool.allow_catalysing = false;
+        // Start from white base only so 2-mod and 3-mod intermediate states are discovered as hidden snipes!
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+
+        let cfg = CraftSolveConfig {
+            max_states: 6_000,
+            mc_rollouts: 300,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let rep = solve_wand_craft(&pool, &cfg).unwrap();
+        let v_start = rep.strategies[0].expected_cost;
+
+        // Disabled mechanics MUST NEVER be fabricated in `discovered_techniques`!
+        let tech_ids: Vec<&str> = rep
+            .discovered_techniques
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(
+            !tech_ids.contains(&"hinekora_lock"),
+            "hinekora_lock must not be emitted when disabled"
+        );
+        assert!(
+            !tech_ids.contains(&"catalysing_exalt"),
+            "catalysing_exalt must not be emitted when disabled"
+        );
+        assert!(
+            !tech_ids.contains(&"mark_of_abyssal_lord"),
+            "mark_of_abyssal_lord must not be emitted when no Abyss essence exists"
+        );
+
+        // Hidden snipe bases: 2-3 mod Magic/Rare intermediate states with >= 2 goal mods,
+        // Top-4 sorted descending, strictly floored to 1 decimal, never exceeding `V(START) - V(s)`.
+        assert!(
+            !rep.hidden_snipe_bases.is_empty(),
+            "expected hidden 2-3 mod snipe bases on a 3-mod white-base craft"
+        );
+        assert!(rep.hidden_snipe_bases.len() <= 4);
+        for pair in rep.hidden_snipe_bases.windows(2) {
+            assert!(pair[0].max_buy_price_ex >= pair[1].max_buy_price_ex);
+        }
+        for snipe in &rep.hidden_snipe_bases {
+            assert!(matches!(snipe.rarity, Rarity::Magic | Rarity::Rare));
+            assert!(
+                snipe.affix_labels_en.len() == 2 || snipe.affix_labels_en.len() == 3,
+                "hidden snipe must have 2 or 3 mods, got {:?}",
+                snipe.affix_labels_en
+            );
+            assert!(snipe.max_buy_price_ex >= 0.1);
+            let scaled = snipe.max_buy_price_ex * 10.0;
+            assert!(
+                (scaled - scaled.round()).abs() < 1e-9,
+                "max_buy_price_ex must be floored to 1 decimal, got {}",
+                snipe.max_buy_price_ex
+            );
+            let exact_saving = v_start - snipe.finish_cost_ex;
+            assert!(
+                snipe.max_buy_price_ex <= exact_saving + 1e-9,
+                "hidden snipe ceiling {} must NEVER exceed exact saving {}",
+                snipe.max_buy_price_ex,
+                exact_saving
+            );
+            assert!(
+                snipe
+                    .affix_labels_en
+                    .iter()
+                    .all(|l| !l.starts_with("Junk ")),
+                "hidden snipe must only contain concrete searchable mods, got {:?}",
+                snipe.affix_labels_en
+            );
+        }
+    }
+
+    #[test]
+    fn codex_r2_regressions_no_hub_overflow_salvage_cert_and_mark_false_positive() {
+        // 1. Codex P1 #1: Without HUB_MARKET, overflowed action whose `known_or_goal` contains
+        //    GOAL_STATE MUST NOT over-estimate `V_lower` or falsely set `certified_optimal = true`!
+        let families = vec![
+            r1_family(
+                10,
+                "Goal Mod",
+                AffixSlot::Prefix,
+                0,
+                75,
+                990.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "Miss A",
+                AffixSlot::Prefix,
+                0,
+                75,
+                5.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Miss B",
+                AffixSlot::Suffix,
+                0,
+                75,
+                5.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let mut no_hub_pool = r1_base_pool(
+            families,
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        no_hub_pool.allow_desecration = false;
+        no_hub_pool.allow_fracturing = false;
+        no_hub_pool.prices.transmute = 1.0;
+        no_hub_pool.prices.greater_transmute = 100.0;
+        no_hub_pool.prices.perfect_transmute = 100.0;
+        no_hub_pool.prices.alchemy = 50.0;
+        no_hub_pool.prices.augment = 10.0;
+        no_hub_pool.prices.greater_augment = 100.0;
+        no_hub_pool.prices.perfect_augment = 100.0;
+        no_hub_pool.prices.regal = 10.0;
+        no_hub_pool.prices.greater_regal = 100.0;
+        no_hub_pool.prices.perfect_regal = 100.0;
+        no_hub_pool.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Normal),
+        ));
+        no_hub_pool.entry_bases.push(EntryBaseOffer {
+            id: "one_shot_finished".to_owned(),
+            name_en: "Finished".to_owned(),
+            name_ru: "Готовый".to_owned(),
+            kind: EntryBaseKind::FinishedItem,
+            rarity: Rarity::Rare,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: false,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+        let rep_exact_no_hub = solve_wand_craft(
+            &no_hub_pool,
+            &CraftSolveConfig {
+                max_states: 64,
+                mc_rollouts: 100,
+                sensitivity_pct: 0.0,
+                ..CraftSolveConfig::default()
+            },
+        )
+        .unwrap();
+        let rep_tiny_no_hub = solve_wand_craft(
+            &no_hub_pool,
+            &CraftSolveConfig {
+                max_states: 4,
+                mc_rollouts: 100,
+                sensitivity_pct: 0.0,
+                ..CraftSolveConfig::default()
+            },
+        )
+        .unwrap();
+        let v_exact_nh = rep_exact_no_hub.strategies[0].expected_cost;
+        assert!(
+            !rep_tiny_no_hub.certified_optimal,
+            "max_states=4 with dropped Transmute->GOAL MUST NOT falsely certify optimality!"
+        );
+        if let Some(lb) = rep_tiny_no_hub.lower_bound_cost {
+            assert!(
+                lb <= v_exact_nh + 1e-6,
+                "ADMISSIBILITY VIOLATION without HUB: V_lower={lb} > V_exact={v_exact_nh}"
+            );
+        }
+
+        // 2. Codex P2 #5: `current_item` holding `MarkOfAbyssalLord` with `allow_desecration=false`
+        //    MUST NOT emit `mark_of_abyssal_lord` when the policy never overwrites it with a Bone!
+        let mark_id = AffixId::new(1).unwrap();
+        let mark_def = AffixDef {
+            id: mark_id,
+            mod_group: MOD_GROUP_MARK_OF_ABYSSAL_LORD,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            provenance: Provenance::Essence,
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            locked: false,
+            is_crafted: true,
+            special: AffixSpecial::MarkOfAbyssalLord,
+        };
+        let mut mark_pool = r1_base_pool(
+            vec![r1_family(
+                10,
+                "Goal Prefix",
+                AffixSlot::Prefix,
+                0,
+                75,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            )],
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        mark_pool.allow_desecration = false;
+        mark_pool.allow_fracturing = false;
+        mark_pool.current_item_affixes = vec![AffixDef::EMPTY, mark_def];
+        mark_pool.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [mark_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        let rep_mark = solve_wand_craft(
+            &mark_pool,
+            &CraftSolveConfig {
+                max_states: 64,
+                mc_rollouts: 100,
+                sensitivity_pct: 0.0,
+                ..CraftSolveConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !rep_mark
+                .discovered_techniques
+                .iter()
+                .any(|t| t.id == "mark_of_abyssal_lord"),
+            "mark_of_abyssal_lord must NOT trigger when no Bone overwrites the Mark!"
+        );
+
+        // 3. Codex Round-2 P1 #3: `max_outcomes = 1` on a small graph with deferred Pass2RareExtra
+        //    (4-mod Rare with 0 useful mods queueing Fracturing Orb + Desecration) MUST terminate
+        //    promptly (never loop!).
+        let make_non_goal = |raw: u32, mod_group: u16, slot: AffixSlot| {
+            let id = AffixId::new(raw).unwrap();
+            (
+                id,
+                AffixDef {
+                    id,
+                    mod_group,
+                    tier: 1,
+                    roll_class: 0,
+                    ilvl: 75,
+                    provenance: Provenance::Normal,
+                    slot,
+                    tag_mask: 0,
+                    locked: false,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                },
+            )
+        };
+        let (p1_id, p1_def) = make_non_goal(1, 11, AffixSlot::Prefix);
+        let (p2_id, p2_def) = make_non_goal(2, 12, AffixSlot::Prefix);
+        let (s1_id, s1_def) = make_non_goal(3, 20, AffixSlot::Suffix);
+        let (s2_id, s2_def) = make_non_goal(4, 21, AffixSlot::Suffix);
+        let mut frac_loop_pool = r1_base_pool(
+            vec![
+                r1_family(
+                    10,
+                    "Goal Mod",
+                    AffixSlot::Prefix,
+                    0,
+                    75,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    11,
+                    "Miss P1",
+                    AffixSlot::Prefix,
+                    0,
+                    75,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    12,
+                    "Miss P2",
+                    AffixSlot::Prefix,
+                    0,
+                    75,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "Miss S1",
+                    AffixSlot::Suffix,
+                    0,
+                    75,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "Miss S2",
+                    AffixSlot::Suffix,
+                    0,
+                    75,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        frac_loop_pool.allow_fracturing = true;
+        frac_loop_pool.allow_desecration = true;
+        frac_loop_pool.current_item_affixes = vec![AffixDef::EMPTY, p1_def, p2_def, s1_def, s2_def];
+        frac_loop_pool.current_item = Some(ItemKey::new(
+            [p1_id, p2_id, AffixId::EMPTY],
+            [s1_id, s2_id, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        frac_loop_pool.entry_bases.push(EntryBaseOffer {
+            id: "one_shot_finished_frac_loop".to_owned(),
+            name_en: "Finished".to_owned(),
+            name_ru: "Готовый".to_owned(),
+            kind: EntryBaseKind::FinishedItem,
+            rarity: Rarity::Rare,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: false,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+        let tiny_out_cfg = CraftSolveConfig {
+            max_states: 128,
+            max_outcomes: 1,
+            mc_rollouts: 50,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let built_tiny_out = build_wand_craft_graph(&frac_loop_pool, &tiny_out_cfg).unwrap();
+        assert!(built_tiny_out.explored_states <= 128);
+        // `Exalt` deterministically hits the only remaining prefix (Goal) in 1 outcome (`<= 1.0`),
+        // closing the optimistic envelope while `Pass2RareExtra` (`fracturing_orb`) remains deferred
+        // under `max_outcomes = 1` — the exact branch that previously looped at the tiny-graph flush!
+        assert!(built_tiny_out.certified_optimal && !built_tiny_out.truncated);
+        assert!(
+            built_tiny_out
+                .action_meta
+                .iter()
+                .all(|m| m.id != "fracturing_orb"),
+            "expected deferred fracturing_orb to remain unexpanded under max_outcomes=1"
         );
     }
 }

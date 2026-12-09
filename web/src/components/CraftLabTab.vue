@@ -16,6 +16,7 @@ import type {
   ModBlockInfo,
   ModLangMode,
   PlanStep,
+  RuleProfile,
   SavedGoal,
   SolveGroupReqInput,
   SolveModReqInput,
@@ -107,13 +108,20 @@ const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
 const allowDesecration = ref(true);
 const allowFracturing = ref(true);
-const allowHomogenising = ref(false);
+const allowHinekoraLock = ref(true);
+const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
+const allowLegacy = ref(false);
+const ruleProfile = ref<RuleProfile>('Patch05');
+const maxStatesDepth = ref<number>(4000);
 
 const activeClassId = computed(() => props.catalog?.item_class_id || props.selectedClassId || 'Wand');
 const activeClassNameRu = computed(() => props.catalog?.item_class_name_ru || 'Жезлы');
 const activeClassNameEn = computed(() => props.catalog?.item_class_name_en || 'Wands');
 const isWandClass = computed(() => activeClassId.value === 'Wand');
+const isJewelleryCatalystClass = computed(
+  () => activeClassId.value === 'Ring' || activeClassId.value === 'Amulet',
+);
 
 // Clipboard state
 const manualClipboardText = ref('');
@@ -1135,25 +1143,33 @@ function buildSolveRequest(): SolveRequest {
         : 0,
     trade_time_penalty: (speedPriority.value / 100) * 8.0,
     sensitivity_pct: 0.2,
-    allow_homogenising: allowHomogenising.value,
+    allow_homogenising: allowLegacy.value,
     allow_whittling: allowWhittling.value,
     allow_fracturing: allowFracturing.value,
     allow_desecration: allowDesecration.value,
+    rule_profile: ruleProfile.value,
+    allow_hinekora_lock: allowHinekoraLock.value,
+    allow_catalysing: allowCatalysing.value,
+    allow_legacy_omens: allowLegacy.value,
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
     mc_rollouts: 6000,
-    max_states: 16000,
+    max_states: maxStatesDepth.value,
   };
 }
 
-async function runSolve(scrollToResults = false, isBackgroundRefresh = false): Promise<void> {
-  if (!required.value.length && !groups.value.length) {
+async function runSolve(
+  scrollToResults = false,
+  isBackgroundRefresh = false,
+  explicitRequest?: SolveRequest,
+): Promise<void> {
+  if (!explicitRequest && !required.value.length && !groups.value.length) {
     resetSolveState();
     solveError.value = 'Выберите хотя бы один целевой мод предмета';
     return;
   }
-  if (craftMode.value === 'continue' && !continueModeItemValid.value) {
+  if (!explicitRequest && craftMode.value === 'continue' && !continueModeItemValid.value) {
     solveError.value =
       'В режиме докрафта вставьте свой предмет через Ctrl+C (или переключитесь на режим «С нуля»).';
     return;
@@ -1166,7 +1182,7 @@ async function runSolve(scrollToResults = false, isBackgroundRefresh = false): P
   solving.value = true;
   solveError.value = '';
   try {
-    const req = buildSolveRequest();
+    const req = explicitRequest ?? buildSolveRequest();
     const res = await api.solve(req, controller.signal);
     if (reqId !== solveRequestId) return;
     cachedTradeUrls.clear();
@@ -1358,6 +1374,51 @@ const budgetEx = computed(() =>
 const topBreakEvens = computed(() =>
   (solveResult.value?.report.entry_break_evens ?? []).slice(0, 3),
 );
+
+const discoveredTechniques = computed(
+  () => solveResult.value?.report.discovered_techniques ?? [],
+);
+
+const hiddenSnipes = computed(
+  () => (solveResult.value?.report.hidden_snipe_bases ?? []).slice(0, 4),
+);
+
+const cheapestUpperCostEx = computed(() => {
+  const s0 = solveResult.value?.report.strategies?.[0];
+  if (!s0) return 0;
+  return s0.expected_cost_with_trade_penalty ?? s0.expected_cost;
+});
+
+const nextDeepenDepth = computed<number | null>(() => {
+  const solvedDepth = lastSolvedRequest.value?.max_states ?? maxStatesDepth.value;
+  if (solvedDepth < 16000) return 16000;
+  if (solvedDepth < 48000) return 48000;
+  if (solvedDepth < 96000) return 96000;
+  return null;
+});
+
+function formatOutwardBound(ex: number, divToEx: number, mode: 'floor' | 'ceil'): string {
+  const safeDiv = divToEx > 0 ? divToEx : 120;
+  const round = (val: number, decimals: number): string => {
+    const f = 10 ** decimals;
+    const adj = mode === 'floor' ? Math.floor(val * f + 1e-9) / f : Math.ceil(val * f - 1e-9) / f;
+    return Math.max(0, adj).toFixed(decimals);
+  };
+  if (Math.abs(ex) < safeDiv * 0.1) {
+    return `${round(ex, 1)} Ex`;
+  }
+  const d = ex / safeDiv;
+  return `${round(d, d < 10 ? 2 : 1)} Div`;
+}
+
+function deepenAndResolve(targetDepth: number): void {
+  maxStatesDepth.value = targetDepth;
+  const baseReq = lastSolvedRequest.value;
+  const nextReq: SolveRequest = baseReq
+    ? { ...baseReq, max_states: targetDepth }
+    : { ...buildSolveRequest(), max_states: targetDepth };
+  void runSolve(false, false, nextReq);
+}
 
 function breakEvenTradeParams(be: EntryBreakEven): {
   tradeCategory?: string;
@@ -1918,7 +1979,31 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </span>
             </label>
 
-            <div class="compact-params-grid">
+            <div class="compact-params-grid compact-params-grid--r2">
+              <div class="param-cell">
+                <label class="field-label" for="rule-profile-select">Профиль правил</label>
+                <select id="rule-profile-select" v-model="ruleProfile" class="select" style="padding: 4px 6px">
+                  <option value="Patch05">PoE 2 0.5 (текущий)</option>
+                  <option value="Patch10">PoE 2 1.0</option>
+                </select>
+              </div>
+
+              <div class="param-cell">
+                <label
+                  class="field-label"
+                  for="lao-depth-select"
+                  title="Глубина bounded LAO* поиска (больше состояний = плотнее интервал [V_lower, V_upper])"
+                >
+                  Глубина LAO*
+                </label>
+                <select id="lao-depth-select" v-model.number="maxStatesDepth" class="select mono" style="padding: 4px 6px">
+                  <option :value="4000">4k (Быстро)</option>
+                  <option :value="16000">16k (Стандарт)</option>
+                  <option :value="48000">48k (Глубоко)</option>
+                  <option :value="96000">96k (Максимум)</option>
+                </select>
+              </div>
+
               <div class="param-cell">
                 <label class="field-label">Бюджет</label>
                 <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap">
@@ -1928,7 +2013,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     type="number"
                     min="1"
                     step="1"
-                    style="width: 72px; padding: 4px 6px"
+                    style="width: 68px; padding: 4px 6px"
                   />
                   <select v-model="budgetUnit" class="select" style="padding: 4px 6px">
                     <option value="div">Div</option>
@@ -1950,7 +2035,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   type="number"
                   min="0"
                   step="10"
-                  style="width: 82px; padding: 4px 6px"
+                  style="width: 74px; padding: 4px 6px"
                 />
               </div>
 
@@ -1966,14 +2051,25 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
               <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
               <label
+                title="Предпросмотр Hinekora's Lock с откатом через Blessed Orb на редких базах с числовым имплиситом."
+              >
+                <input v-model="allowHinekoraLock" type="checkbox" /> Hinekora's Lock
+              </label>
+              <label
+                v-if="isJewelleryCatalystClass"
+                title="Omen of Catalysing Exaltation + 20% Breach Catalysts для колец и амулетов."
+              >
+                <input v-model="allowCatalysing" type="checkbox" /> Катализ
+              </label>
+              <label
                 title="Предзнаменование стачивания (Chaos удаляет самый низкоуровневый мод). При выключении граф сжимается в 50–200× без потери точности."
               >
                 <input v-model="allowWhittling" type="checkbox" /> Обтачивание (Whittling)
               </label>
               <label
-                title="Предзнаменования однородного возвышения/коронации перестали выпадать в PoE 2 0.4/0.5 (только Legacy / Standard)."
+                title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy)."
               >
-                <input v-model="allowHomogenising" type="checkbox" /> Homogenising (Legacy)
+                <input v-model="allowLegacy" type="checkbox" /> Legacy (Homogenising / Greater Annul / Alchemy)
               </label>
             </div>
 
@@ -2066,23 +2162,82 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               {{ strategyTitle(activeStrategy.kind) }}:
               <strong class="mono">{{ formatDivShort(activeStrategy.expected_cost, divRate) }}</strong>
             </span>
-            <span v-if="solveResult.report.truncated" class="badge badge-warn">
-              Граф ограничен ({{ solveResult.report.explored_states }})
+            <span
+              v-if="solveResult.report.certified_optimal"
+              class="badge badge-ok badge-lao-cert"
+              title="Доказанный глобальный оптимум (Cheapest, λ=0) для выбранной базы, ilvl, профиля правил и входных офферов: V_lower == V_upper."
+            >
+              ✓ Доказанный оптимум (LAO*)
             </span>
+            <template v-else-if="solveResult.report.lower_bound_cost != null">
+              <span
+                class="badge badge-warn badge-lao-bound"
+                title="Интервал LAO* [V_lower, V_upper] (округлён наружу, включая штраф за время трейда) для выбранной базы и ilvl при λ=0."
+              >
+                <span>Интервал LAO*:</span>
+                <strong class="mono">{{ formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor') }}</strong>
+                <span>..</span>
+                <strong class="mono">{{ formatOutwardBound(cheapestUpperCostEx, divRate, 'ceil') }}</strong>
+                <span>(зазор {{ (solveResult.report.optimality_gap_pct ?? 0).toFixed(1) }}%)</span>
+              </span>
+              <button
+                v-if="nextDeepenDepth !== null"
+                class="btn btn-sm deepen-btn"
+                :disabled="solving"
+                @click="deepenAndResolve(nextDeepenDepth)"
+              >
+                Углубить до {{ nextDeepenDepth / 1000 }}k
+              </button>
+            </template>
+            <template v-else-if="solveResult.report.truncated">
+              <span class="badge badge-warn">
+                Граф ограничен ({{ solveResult.report.explored_states }})
+              </span>
+              <button
+                v-if="nextDeepenDepth !== null"
+                class="btn btn-sm deepen-btn"
+                :disabled="solving"
+                @click="deepenAndResolve(nextDeepenDepth)"
+              >
+                Углубить до {{ nextDeepenDepth / 1000 }}k
+              </button>
+            </template>
             <span v-if="solveResult.unknown_weight_tiers > 0" class="badge badge-warn">
               Калибровка весов: {{ solveResult.unknown_weight_tiers }} тиров
             </span>
           </div>
         </div>
 
-        <!-- Honest Truncation Upper-Bound Banner -->
+        <!-- Honest Truncation Banner (only when optimality is NOT certified) -->
         <div
-          v-if="solveResult.report.truncated"
+          v-if="!solveResult.report.certified_optimal && solveResult.report.truncated"
           class="alert alert-warn"
           style="margin-top: 10px; font-size: 0.84rem"
         >
-          Граф усечён ({{ solveResult.report.explored_states }} состояний) — оценка стоимости является
-          верхней границей, возможен более дешёвый маршрут.
+          <template v-if="solveResult.report.lower_bound_cost != null">
+            Граф усечён ({{ solveResult.report.explored_states }} состояний) — оценка стоимости является
+            верхней границей, возможен более дешёвый маршрут. Доказанный минимум LAO*:
+            <strong class="mono">{{ formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor') }}</strong>.
+          </template>
+          <template v-else>
+            Граф усечён ({{ solveResult.report.explored_states }} состояний) — оценка приблизительная
+            (при включённом Salvage усечение может влиять на расчёт кредита перепродажи).
+          </template>
+        </div>
+
+        <!-- Automated Lifehack Insights Strip -->
+        <div v-if="discoveredTechniques.length" class="lifehacks-strip">
+          <div class="lifehacks-caption">Применённые приёмы и лайфхаки</div>
+          <div class="lifehacks-pills">
+            <span
+              v-for="tech in discoveredTechniques"
+              :key="tech.id"
+              class="lifehack-pill"
+              :title="formatLabel(tech.description_en, tech.description_ru, modLang)"
+            >
+              ✦ {{ formatLabel(tech.title_en, tech.title_ru, modLang) }}
+            </span>
+          </div>
         </div>
 
         <!-- Real Trade2 Buy-vs-Craft Market Checks -->
@@ -2466,11 +2621,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <div class="panel-header">
                 <h3>Анализ риска (Monte Carlo · {{ activeStrategy.monte_carlo.rollouts_completed }})</h3>
                 <span
+                  v-if="solveResult.report.sensitivity.perturbation_pct > 0"
                   class="badge"
                   :class="solveResult.report.sensitivity.route_changed ? 'badge-warn' : 'badge-ok'"
                 >
                   ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
-                  {{ solveResult.report.sensitivity.route_changed ? 'маршрут меняется!' : 'устойчив' }}
+                  {{ solveResult.report.sensitivity.route_changed ? 'маршрут меняется!' : 'устойчив'
+                  }}{{ solveResult.report.sensitivity.truncated ? ' (оценка)' : '' }}
                 </span>
               </div>
 
@@ -2507,7 +2664,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </div>
               </div>
 
-              <div class="muted" style="font-size: 0.78rem; margin-top: 8px">
+              <div
+                v-if="solveResult.report.sensitivity.perturbation_pct > 0"
+                class="muted"
+                style="font-size: 0.78rem; margin-top: 8px"
+              >
                 Чувствительность весов ±{{ Math.round(solveResult.report.sensitivity.perturbation_pct * 100) }}%:
                 <strong>{{ formatDivShort(solveResult.report.sensitivity.high_expected_cost, divRate) }}</strong> ..
                 <strong>{{ formatDivShort(solveResult.report.sensitivity.low_expected_cost, divRate) }}</strong>
@@ -2556,6 +2717,50 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     >
                       {{ openingTradeOfferId === be.offer_id ? 'Поиск...' : 'Trade2 ↗' }}
                     </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Hidden Goldmine Intermediate Snipes (2-3 mods, one-shot buy) -->
+            <section v-if="hiddenSnipes.length" class="panel hidden-snipes-panel">
+              <div class="panel-header">
+                <h3>Скрытые выгодные заготовки (2–3 мода, разовая покупка)</h3>
+                <span class="muted" style="font-size: 0.78rem">
+                  Ориентир разовой покупки на основе текущего графа
+                </span>
+              </div>
+              <div class="stack-v" style="gap: 8px">
+                <div
+                  v-for="(snipe, si) in hiddenSnipes"
+                  :key="`hsnipe-${si}`"
+                  class="be-row hidden-snipe-row"
+                >
+                  <div>
+                    <div class="row-wrap" style="gap: 6px; margin-bottom: 3px">
+                      <span
+                        class="badge"
+                        :class="snipe.rarity === 'Magic' ? 'badge-magic' : 'badge-rare'"
+                      >
+                        {{ snipe.rarity === 'Magic' ? 'Magic' : 'Rare' }} · ilvl {{ snipe.ilvl }}
+                      </span>
+                      <span v-if="snipe.is_fractured" class="badge badge-fractured">
+                        Расколот
+                      </span>
+                    </div>
+                    <div class="snipe-mods-line">
+                      {{
+                        (modLang === 'en' ? snipe.affix_labels_en : snipe.affix_labels_ru).join(' · ')
+                      }}
+                    </div>
+                    <div class="muted" style="font-size: 0.79rem; margin-top: 3px">
+                      {{ solveResult.report.certified_optimal ? 'Выгодно купить ≤' : 'Оценка покупки ≤' }}
+                      <strong class="mono" style="color: var(--text-gold)">
+                        {{ formatBreakEvenCeiling(snipe.max_buy_price_ex, divRate) }}
+                      </strong>
+                      · Докрафт:
+                      <strong class="mono">{{ formatDivShort(snipe.finish_cost_ex, divRate) }}</strong>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2984,6 +3189,93 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   grid-template-columns: auto auto minmax(120px, 1fr);
   gap: 10px;
   align-items: end;
+}
+
+.compact-params-grid--r2 {
+  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+}
+
+.compact-params-grid--r2 .param-cell--wide {
+  grid-column: 1 / -1;
+}
+
+.badge-lao-cert {
+  border-color: rgba(68, 184, 128, 0.75);
+  background: rgba(24, 72, 50, 0.55);
+  color: #8df0bc;
+  font-weight: 600;
+}
+
+.badge-lao-bound {
+  border-color: rgba(212, 160, 72, 0.7);
+  background: rgba(74, 52, 20, 0.55);
+  gap: 5px;
+}
+
+.deepen-btn {
+  border-color: var(--border-gold);
+  color: var(--text-gold);
+  background: rgba(184, 148, 86, 0.14);
+}
+
+.deepen-btn:hover:not(:disabled) {
+  background: rgba(184, 148, 86, 0.28);
+}
+
+.lifehacks-strip {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(112, 88, 55, 0.4);
+}
+
+.lifehacks-caption {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.lifehacks-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lifehack-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  font-size: 0.78rem;
+  color: #e8d5a8;
+  background: linear-gradient(180deg, rgba(58, 45, 24, 0.78), rgba(28, 22, 14, 0.92));
+  border: 1px solid rgba(196, 158, 92, 0.55);
+  cursor: help;
+}
+
+.hidden-snipes-panel {
+  border-color: rgba(184, 148, 86, 0.45);
+}
+
+.hidden-snipe-row {
+  border-left: 2px solid var(--border-gold);
+}
+
+.snipe-mods-line {
+  font-size: 0.82rem;
+  color: var(--text-main);
+}
+
+.badge-magic {
+  border-color: rgba(110, 148, 224, 0.6);
+  background: rgba(30, 46, 86, 0.55);
+  color: #9ec0ff;
+}
+
+.badge-rare {
+  border-color: rgba(212, 178, 92, 0.65);
+  background: rgba(70, 56, 22, 0.55);
+  color: #f4d88c;
 }
 
 @media (max-width: 520px) {

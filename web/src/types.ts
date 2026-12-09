@@ -347,6 +347,27 @@ export interface WeightSensitivityReport {
   low_top_action: string;
   high_top_action: string;
   route_changed: boolean;
+  truncated?: boolean;
+}
+
+export interface DiscoveredTechnique {
+  id: string;
+  title_ru: string;
+  title_en: string;
+  description_ru: string;
+  description_en: string;
+}
+
+export interface HiddenSnipeBase {
+  label_ru: string;
+  label_en: string;
+  rarity: Rarity;
+  ilvl: number;
+  max_buy_price_ex: number;
+  finish_cost_ex: number;
+  affix_labels_ru: string[];
+  affix_labels_en: string[];
+  is_fractured: boolean;
 }
 
 export interface CraftReport {
@@ -356,8 +377,13 @@ export interface CraftReport {
   mc_rollouts: number;
   solve_ms: number;
   truncated: boolean;
+  certified_optimal?: boolean;
+  lower_bound_cost?: number | null;
+  optimality_gap_pct?: number | null;
   strategies: StrategyReport[];
   entry_break_evens: EntryBreakEven[];
+  discovered_techniques?: DiscoveredTechnique[];
+  hidden_snipe_bases?: HiddenSnipeBase[];
   sensitivity: WeightSensitivityReport;
   risk_averse_note_en?: string | null;
   risk_averse_note_ru?: string | null;

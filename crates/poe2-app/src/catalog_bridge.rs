@@ -624,7 +624,24 @@ const fn default_mc_rollouts() -> usize {
     6_000
 }
 const fn default_max_states() -> usize {
-    16_000
+    4_000
+}
+
+/// Scales the wall-clock LAO* build guard to the requested state budget in release builds
+/// (`10s / 25s / 60s / 120s`), while keeping debug test builds unlimited for determinism.
+#[must_use]
+pub(crate) const fn build_ms_for_max_states(clamped_max_states: usize) -> u64 {
+    if cfg!(debug_assertions) {
+        0
+    } else if clamped_max_states <= 4_000 {
+        10_000
+    } else if clamped_max_states <= 16_000 {
+        25_000
+    } else if clamped_max_states <= 48_000 {
+        60_000
+    } else {
+        120_000
+    }
 }
 
 /// Matched affix decoded from a `Ctrl+C` clipboard line.
@@ -3086,11 +3103,14 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             "salvage_good_miss_ex must be finite and non-negative".to_owned(),
         ));
     }
+    let clamped_max_states = req.max_states.clamp(256, 96_000);
+    let max_build_ms = build_ms_for_max_states(clamped_max_states);
     let config = CraftSolveConfig {
         budget: budget_ex,
         budget_buckets: 80,
         trade_time_penalty: req.trade_time_penalty.max(0.0),
-        max_states: req.max_states.clamp(256, 24_000),
+        max_states: clamped_max_states,
+        max_build_ms,
         mc_rollouts: req.mc_rollouts.clamp(500, 30_000),
         mc_seed: 0x5EED_CAFE_1234_5678,
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
@@ -4395,10 +4415,15 @@ pub fn select_optimal_base_and_ilvl(
     }
 
     // Collect `(archetype_idx, ilvl)` candidates deterministically, then evaluate in parallel
-    // with `rayon`, ranking strictly `!truncated` over `truncated` and then lowest `expected_cost`.
+    // with `rayon` using a fast screening budget (3,000 states / 3.5s in release) so multi-base
+    // auto-selection stays snappy; if every candidate fails screening on a deep goal, retry once
+    // at up to 16,000 states before giving up.
     let mut first_err: Option<AppError> = None;
     let mut eval_jobs: Vec<(usize, u8, u16, bool)> = Vec::new();
-    let rank_max_states = req.max_states.clamp(256, 24_000);
+    let screen_max_states = req.max_states.clamp(256, 3_000);
+    let screen_max_build_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
+    let retry_max_states = req.max_states.clamp(256, 16_000);
+    let retry_max_build_ms = build_ms_for_max_states(retry_max_states);
 
     for (a_idx, arch) in archetypes.iter().enumerate() {
         let ilvl_candidates: Vec<u8> = if effective_auto_ilvl {
@@ -4448,61 +4473,65 @@ pub fn select_optimal_base_and_ilvl(
     let rank_threads = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
         .clamp(1, 6);
-    let eval_results: Vec<CandidateEvalRow> = match rayon::ThreadPoolBuilder::new()
-        .num_threads(rank_threads)
-        .build()
-    {
-        Ok(pool) => pool.install(|| {
-            eval_jobs
-                .par_iter()
-                .map(|&(a_idx, lv, base_id, is_generic)| {
-                    let res = build_solve_inputs_for_base_at_ilvl(
-                        req,
-                        base_id,
-                        Some(lv),
-                        catalog,
-                        weights,
-                        prices,
-                        dto,
-                    )
-                    .and_then(|(p, mut cfg)| {
-                        cfg.max_states = rank_max_states;
-                        solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
-                    });
-                    (a_idx, lv, base_id, is_generic, res)
-                })
-                .collect()
-        }),
-        Err(_) => eval_jobs
-            .iter()
-            .map(|&(a_idx, lv, base_id, is_generic)| {
-                let res = build_solve_inputs_for_base_at_ilvl(
-                    req,
-                    base_id,
-                    Some(lv),
-                    catalog,
-                    weights,
-                    prices,
-                    dto,
-                )
-                .and_then(|(p, mut cfg)| {
-                    cfg.max_states = rank_max_states;
-                    solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
-                });
-                (a_idx, lv, base_id, is_generic, res)
-            })
-            .collect(),
+    let run_eval_pass = |budget_states: usize, budget_ms: Option<u64>| -> Vec<CandidateEvalRow> {
+        let eval_one = |&(a_idx, lv, base_id, is_generic): &(usize, u8, u16, bool)| {
+            let res = build_solve_inputs_for_base_at_ilvl(
+                req,
+                base_id,
+                Some(lv),
+                catalog,
+                weights,
+                prices,
+                dto,
+            )
+            .and_then(|(p, mut cfg)| {
+                cfg.max_states = budget_states;
+                if let Some(ms) = budget_ms {
+                    cfg.max_build_ms = ms;
+                }
+                // Disable salvage credit during truncated-safe candidate ranking so an
+                // over-estimated truncated `d_min(HUB -> s)` can never bias base/ilvl selection.
+                cfg.salvage_good_miss_ex = 0.0;
+                solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
+            });
+            (a_idx, lv, base_id, is_generic, res)
+        };
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(rank_threads)
+            .build()
+        {
+            Ok(pool) => pool.install(|| eval_jobs.par_iter().map(eval_one).collect()),
+            Err(_) => eval_jobs.iter().map(eval_one).collect(),
+        }
     };
+
+    let mut used_rank_states = screen_max_states;
+    let mut used_rank_ms = screen_max_build_ms;
+    let mut eval_results = run_eval_pass(used_rank_states, Some(used_rank_ms));
+    let any_feasible = eval_results
+        .iter()
+        .any(|(_, _, _, _, res)| matches!(res, Ok(info) if info.expected_cost.is_finite()));
+    let can_expand_retry =
+        retry_max_states > screen_max_states || retry_max_build_ms > screen_max_build_ms;
+    if !any_feasible && can_expand_retry {
+        used_rank_states = retry_max_states;
+        used_rank_ms = retry_max_build_ms;
+        eval_results = run_eval_pass(used_rank_states, Some(used_rank_ms));
+    }
 
     let mut best_winner: Option<(usize, u8, f64, bool)> = None;
     let mut best_generic_cost: Option<(f64, bool)> = None;
     let mut cost_by_arch_ilvl: HashMap<(usize, u8), (f64, bool)> = HashMap::new();
+    let mut any_ranking_incomplete = false;
 
     for (a_idx, lv, base_id, is_generic, res) in eval_results {
         match res {
             Ok(info) if info.expected_cost.is_finite() => {
                 let cost = info.expected_cost;
                 let trunc = info.truncated;
+                if trunc {
+                    any_ranking_incomplete = true;
+                }
                 cost_by_arch_ilvl.insert((a_idx, lv), (cost, trunc));
                 if is_generic {
                     let better_gen = match best_generic_cost {
@@ -4532,8 +4561,11 @@ pub fn select_optimal_base_and_ilvl(
                     best_winner = Some((a_idx, lv, cost, trunc));
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                any_ranking_incomplete = true;
+            }
             Err(e) => {
+                any_ranking_incomplete = true;
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -4569,7 +4601,9 @@ pub fn select_optimal_base_and_ilvl(
             )
             .ok()
             .and_then(|(pool, mut cfg)| {
-                cfg.max_states = rank_max_states;
+                cfg.max_states = used_rank_states;
+                cfg.max_build_ms = used_rank_ms;
+                cfg.salvage_good_miss_ex = 0.0;
                 solve_wand_craft_min_cost_info(&pool, &cfg)
                     .ok()
                     .map(|info| (info.expected_cost, info.truncated))
@@ -4649,10 +4683,17 @@ pub fn select_optimal_base_and_ilvl(
     }
 
     let selection_explanation_ru = if reasons_ru.is_empty() {
-        format!(
-            "{} (ilvl {win_ilvl}) — оптимальное сочетание базы и ilvl из {considered_bases_count} баз",
-            winner.rep.name_ru
-        )
+        if any_ranking_incomplete {
+            format!(
+                "{} (ilvl {win_ilvl}) — предварительный лидер из {considered_bases_count} баз (оценка по скринингу)",
+                winner.rep.name_ru
+            )
+        } else {
+            format!(
+                "{} (ilvl {win_ilvl}) — оптимальное сочетание базы и ilvl из {considered_bases_count} баз",
+                winner.rep.name_ru
+            )
+        }
     } else {
         format!(
             "{} (ilvl {win_ilvl}) — {}",
@@ -4661,10 +4702,17 @@ pub fn select_optimal_base_and_ilvl(
         )
     };
     let selection_explanation_en = if reasons_en.is_empty() {
-        format!(
-            "{} (ilvl {win_ilvl}) — optimal base and ilvl across {considered_bases_count} bases",
-            winner.rep.name_en
-        )
+        if any_ranking_incomplete {
+            format!(
+                "{} (ilvl {win_ilvl}) — preliminary best across {considered_bases_count} bases (screening estimate)",
+                winner.rep.name_en
+            )
+        } else {
+            format!(
+                "{} (ilvl {win_ilvl}) — optimal base and ilvl across {considered_bases_count} bases",
+                winner.rep.name_en
+            )
+        }
     } else {
         format!(
             "{} (ilvl {win_ilvl}) — {}",
@@ -7864,18 +7912,34 @@ mod tests {
             .iter()
             .any(|s| s.kind == poe2_solver::StrategyKind::RiskAverse);
         eprintln!(
-            "LIVE STEAM WITHERED_WAND_81 (6xT1 MIRROR CHAOS): states={} actions={} outcomes={} truncated={} solve_ms={} cost={:.2} Ex ({:.2} Div) steps={:.1} risk_averse={} note={:?}",
+            "LIVE STEAM WITHERED_WAND_81 (6xT1 MIRROR CHAOS): states={} actions={} outcomes={} truncated={} certified={} lower_bound={:?} gap={:?} solve_ms={} cost={:.2} Ex ({:.2} Div) steps={:.1} risk_averse={} techniques={:?} hidden_snipes={}",
             rep.explored_states,
             rep.evaluated_actions,
             rep.evaluated_outcomes,
             rep.truncated,
+            rep.certified_optimal,
+            rep.lower_bound_cost,
+            rep.optimality_gap_pct,
             rep.solve_ms,
             cheapest.expected_cost,
             cheapest.expected_cost / live_prices.divine_to_exalted,
             cheapest.expected_steps,
             has_risk,
-            rep.risk_averse_note_en
+            rep.discovered_techniques
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            rep.hidden_snipe_bases.len(),
         );
+        for snipe in &rep.hidden_snipe_bases {
+            eprintln!(
+                "  6xT1 hidden snipe: {} | buy <= {:.1} Ex ({:.2} Div) | finish={:.1} Ex",
+                snipe.label_ru,
+                snipe.max_buy_price_ex,
+                snipe.max_buy_price_ex / live_prices.divine_to_exalted,
+                snipe.finish_cost_ex,
+            );
+        }
         for (i, st) in cheapest.plan_steps.iter().enumerate() {
             eprintln!(
                 "  6xT1 step {}: {} | visits={:.2} | cost={:.2} Ex | state={} | branches={}",

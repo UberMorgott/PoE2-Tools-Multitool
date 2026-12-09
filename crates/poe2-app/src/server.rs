@@ -2521,19 +2521,46 @@ async fn handle_solve(
         let cur_bid = best_base_id;
         let cur_ilvl = effective_ilvl;
         if let Ok(Some((win_bid, win_ilvl, win_offer))) = tokio::task::spawn_blocking(move || {
-            let baseline = build_solve_inputs_for_base_at_ilvl(
-                &base_req_eval,
-                cur_bid,
-                Some(cur_ilvl),
-                &cat_eval,
-                &w_eval,
-                &p_eval,
-                &dto_eval,
-            )
-            .ok()
-            .and_then(|(p, c)| solve_wand_craft_min_cost_info(&p, &c).ok());
-            let baseline_cost = baseline.map_or(f64::INFINITY, |b| b.expected_cost);
-            let baseline_trunc = baseline.is_none_or(|b| b.truncated);
+            let screen_states = base_req_eval.max_states.clamp(256, 3_000);
+            let screen_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
+            let full_states = base_req_eval.max_states.clamp(256, 16_000);
+            let full_ms = crate::catalog_bridge::build_ms_for_max_states(full_states);
+
+            let eval_baseline = |budget_states: usize, budget_ms: u64| {
+                build_solve_inputs_for_base_at_ilvl(
+                    &base_req_eval,
+                    cur_bid,
+                    Some(cur_ilvl),
+                    &cat_eval,
+                    &w_eval,
+                    &p_eval,
+                    &dto_eval,
+                )
+                .ok()
+                .and_then(|(p, mut c)| {
+                    // Disable salvage resale credit during alternative comparison so truncated graphs
+                    // cannot over-credit salvage and bias base selection; the winning base's final
+                    // solve below still honors `req.salvage_good_miss_ex`.
+                    c.max_states = budget_states;
+                    c.max_build_ms = budget_ms;
+                    c.salvage_good_miss_ex = 0.0;
+                    solve_wand_craft_min_cost_info(&p, &c).ok()
+                })
+            };
+
+            let (baseline_opt, eval_states, eval_ms) = match eval_baseline(screen_states, screen_ms)
+            {
+                Some(info) => (Some(info), screen_states, screen_ms),
+                None if full_states > screen_states || full_ms > screen_ms => {
+                    (eval_baseline(full_states, full_ms), full_states, full_ms)
+                }
+                None => (None, screen_states, screen_ms),
+            };
+            // Never replace the chosen base with an alternative Trade2 lot if the baseline itself
+            // could not be evaluated (avoid treating an unknown baseline as `∞`).
+            let baseline = baseline_opt?;
+            let baseline_cost = baseline.expected_cost;
+            let baseline_trunc = baseline.truncated;
 
             let mut best_alt: Option<(
                 bool,
@@ -2557,7 +2584,13 @@ async fn handle_solve(
                     &w_eval,
                     &p_eval,
                     &dto_eval,
-                ) && let Ok(info) = solve_wand_craft_min_cost_info(&p, &c)
+                )
+                .map(|(p, mut c)| {
+                    c.max_states = eval_states;
+                    c.max_build_ms = eval_ms;
+                    c.salvage_good_miss_ex = 0.0;
+                    (p, c)
+                }) && let Ok(info) = solve_wand_craft_min_cost_info(&p, &c)
                     && (info.expected_cost + 1e-6 < baseline_cost
                         || ((info.expected_cost - baseline_cost).abs() <= 1e-6
                             && !info.truncated
