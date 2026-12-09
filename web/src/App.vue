@@ -15,6 +15,7 @@ import type {
   BackgroundActivity,
   ClipboardMatchResponse,
   CustomEntryOfferInput,
+  HotkeySettingsResponse,
   ModLangMode,
   SavedGoal,
   SolveResponse,
@@ -66,6 +67,7 @@ const backgroundLabel = computed(() => {
 
 let eventSource: EventSource | null = null;
 let catalogSeq = 0;
+let hotkeySeq = 0;
 let lastMarketSig: string | null = null;
 
 function marketSignature(st: StatusResponse): string {
@@ -124,12 +126,23 @@ async function refreshAll(): Promise<void> {
 
 async function refreshCatalogOnly(propagateError = false): Promise<void> {
   const seq = ++catalogSeq;
+  const hkSeqAtStart = hotkeySeq;
   try {
     const [st, cat] = await Promise.all([api.getStatus(), api.getWandCatalog()]);
     if (seq !== catalogSeq) return;
     bootError.value = '';
     catalog.value = cat;
-    applyStatus(st);
+    if (hkSeqAtStart !== hotkeySeq && status.value) {
+      // Preserve newer hotkey state saved via PUT while this GET /api/status was in flight.
+      applyStatus({
+        ...st,
+        hotkey: status.value.hotkey,
+        hotkey_active: status.value.hotkey_active,
+        hotkey_error: status.value.hotkey_error,
+      });
+    } else {
+      applyStatus(st);
+    }
   } catch (err) {
     if (propagateError) throw err;
     // Ignore transient background refresh errors; next SSE event or user action will recover.
@@ -226,6 +239,18 @@ function handleApplyOfferPrice(offer: CustomEntryOfferInput): void {
     offer,
   ];
   activeTab.value = 'craft';
+}
+
+function handleHotkeyUpdated(res: HotkeySettingsResponse): void {
+  hotkeySeq += 1;
+  if (status.value) {
+    status.value = {
+      ...status.value,
+      hotkey: res.hotkey,
+      hotkey_active: res.active,
+      hotkey_error: res.error,
+    };
+  }
 }
 
 function fmtInt(n: number): string {
@@ -345,8 +370,11 @@ onUnmounted(() => {
         :wallet-loaded="walletLoaded"
         :live-scan="liveScan"
         :hotkey="status?.hotkey ?? 'Alt+C'"
+        :hotkey-active="status?.hotkey_active ?? false"
+        :hotkey-error="status?.hotkey_error ?? null"
         :mod-lang="modLang"
         @wallet-saved="(b) => (wallet = b)"
+        @hotkey-updated="handleHotkeyUpdated"
       />
 
       <DataWeightsTab

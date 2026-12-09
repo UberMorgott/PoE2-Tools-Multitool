@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use poe2_app::{InstanceLock, resolve_data_dir, start_server, tray, win_hooks};
+use poe2_app::{InstanceLock, resolve_data_dir, start_server_with_tray, tray, win_hooks};
 
 #[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
@@ -98,7 +98,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let running = match rt.block_on(start_server(data_dir, cli.game_dir)) {
+    let running = match rt.block_on(start_server_with_tray(data_dir, cli.game_dir, !cli.no_tray)) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("failed to start local server: {e}");

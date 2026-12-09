@@ -1,14 +1,19 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win_tray {
+    use std::cell::RefCell;
     use std::ffi::{OsStr, c_void};
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
         DeleteObject, HBITMAP,
@@ -20,35 +25,169 @@ mod win_tray {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, HICON, ICONINFO,
-        MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetForegroundWindow,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
+        GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, PeekMessageW,
+        PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
+    use crate::hotkey::{HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeySpec, PrepareOutcome};
     use crate::portable::detect_steam_poe2_dir;
     use crate::server::{AppState, SseMessage};
     use crate::win_hooks::open_url_in_browser;
 
     const CF_UNICODETEXT: u32 = 13;
-    const HOTKEY_SCAN_ID: i32 = 0x2042;
-    const VK_C: u32 = 0x43;
+    const HOTKEY_SCAN_ID_A: i32 = 0x2042;
+    const HOTKEY_SCAN_ID_B: i32 = 0x2043;
     const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_APP_HOTKEY_CMD: u32 = WM_APP + 2;
     const TRAY_UID: u32 = 1;
     const CMD_OPEN: usize = 1001;
     const CMD_DUMP: usize = 1002;
     const CMD_EXIT: usize = 1003;
+    // Strictly exceeds SQLite's 5s busy_timeout so an in-flight Commit/Abort can finish cleanly.
+    const SHUTDOWN_STAGE_WAIT: Duration = Duration::from_secs(7);
+
+    struct TrayHotkeyState {
+        cmd_rx: mpsc::Receiver<HotkeyCommand>,
+        active_hotkey: Option<(i32, HotkeySpec)>,
+        staged_id: Option<i32>,
+        shutting_down: bool,
+    }
+
+    struct TrayBridgeGuard<'a>(&'a AppState);
+
+    impl Drop for TrayBridgeGuard<'_> {
+        fn drop(&mut self) {
+            self.0.detach_tray_hotkey_bridge();
+        }
+    }
+
+    struct WndUserDataGuard(HWND);
+
+    impl Drop for WndUserDataGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Clears GWLP_USERDATA before `TrayHotkeyState` drops or `DestroyWindow` runs.
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                }
+            }
+        }
+    }
+
+    struct ScanInFlightGuard(Arc<AtomicBool>);
+
+    impl Drop for ScanInFlightGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    /// Wakes the tray window's `WndProc` to process queued hotkey commands immediately, even while
+    /// a modal Win32 popup menu (`TrackPopupMenu`) is open.
+    pub fn notify_hotkey_command(raw_hwnd: isize) {
+        if raw_hwnd == 0 {
+            return;
+        }
+        let hwnd = raw_hwnd as HWND;
+        // SAFETY: `PostMessageW` is thread-safe and harmless if `hwnd` is concurrently destroyed.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_HOTKEY_CMD, 0, 0);
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn try_register_hotkey(hwnd: HWND, id: i32, spec: &HotkeySpec) -> Result<(), HotkeyBindError> {
+        // SAFETY: Registers global passive WM_HOTKEY on the tray thread's owned `hwnd`.
+        let ok = unsafe {
+            RegisterHotKey(hwnd, id, spec.win32_modifiers() | MOD_NOREPEAT, spec.vk()) != 0
+        };
+        if ok {
+            Ok(())
+        } else {
+            // SAFETY: Reads thread-local Win32 error immediately after failed `RegisterHotKey`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                Err(HotkeyBindError::AlreadyTaken)
+            } else {
+                Err(HotkeyBindError::OsError(err))
+            }
+        }
+    }
+
+    fn handle_hotkey_command(hwnd: HWND, cmd: HotkeyCommand, st: &mut TrayHotkeyState) {
+        match cmd {
+            HotkeyCommand::Prepare { spec, reply } => {
+                if st.shutting_down {
+                    // Reject new Prepare requests during teardown by dropping `reply`.
+                    drop(reply);
+                    return;
+                }
+                if st
+                    .active_hotkey
+                    .as_ref()
+                    .is_some_and(|(_, cur)| cur == &spec)
+                {
+                    let _ = reply.send(Ok(PrepareOutcome::AlreadyActive));
+                    return;
+                }
+                let next_id = match st.active_hotkey {
+                    Some((HOTKEY_SCAN_ID_A, _)) => HOTKEY_SCAN_ID_B,
+                    _ => HOTKEY_SCAN_ID_A,
+                };
+                match try_register_hotkey(hwnd, next_id, &spec) {
+                    Ok(()) => {
+                        st.staged_id = Some(next_id);
+                        let _ = reply.send(Ok(PrepareOutcome::Registered(next_id)));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            HotkeyCommand::Commit {
+                new_id,
+                spec,
+                reply,
+            } => {
+                if let Some((old_id, _)) = st.active_hotkey.replace((new_id, spec))
+                    && old_id != new_id
+                {
+                    // SAFETY: Unregisters the superseded hotkey ID owned by `hwnd`.
+                    let _ = unsafe { UnregisterHotKey(hwnd, old_id) };
+                }
+                if st.staged_id == Some(new_id) {
+                    st.staged_id = None;
+                }
+                let _ = reply.send(());
+            }
+            HotkeyCommand::Abort { new_id, reply } => {
+                // SAFETY: Rolls back the staged hotkey ID owned by `hwnd` without touching active.
+                let _ = unsafe { UnregisterHotKey(hwnd, new_id) };
+                if st.staged_id == Some(new_id) {
+                    st.staged_id = None;
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    fn drain_hotkey_commands(hwnd: HWND, st: &mut TrayHotkeyState) {
+        while let Ok(cmd) = st.cmd_rx.try_recv() {
+            handle_hotkey_command(hwnd, cmd, st);
+        }
     }
 
     fn read_clipboard_unicode_text() -> Option<String> {
@@ -205,12 +344,26 @@ mod win_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_APP_HOTKEY_CMD {
+            // SAFETY: `GWLP_USERDATA` points to the stack-owned `RefCell<TrayHotkeyState>` on this
+            // exact owning UI thread and is cleared by `WndUserDataGuard` before drop.
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if raw != 0 {
+                // SAFETY: Non-zero pointer set by `run_tray_and_hooks` on this same thread;
+                // `RefCell::try_borrow_mut` prevents any re-entrant aliasing.
+                let cell = unsafe { &*(raw as *const RefCell<TrayHotkeyState>) };
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    drain_hotkey_commands(hwnd, &mut st);
+                }
+            }
+            return 0;
+        }
         // SAFETY: Delegates window messages to default handler.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// Runs the native Win32 system tray icon + passive `WM_CLIPBOARDUPDATE` + `Alt+C` `WM_HOTKEY`
-    /// loop on the current thread until "Выход" or `shutdown_tx` is signaled.
+    /// Runs the native Win32 system tray icon + passive `WM_CLIPBOARDUPDATE` + live-configurable
+    /// `WM_HOTKEY` loop on the current thread until "Выход" or `shutdown_tx` is signaled.
     #[allow(clippy::too_many_lines)]
     pub fn run_tray_and_hooks(state: &Arc<AppState>, launch_url: &str) {
         let class_name = to_wide_null("Poe2CraftTrayWindow");
@@ -249,7 +402,6 @@ mod win_tray {
             let mut added = false;
             if !hwnd.is_null() {
                 let _ = AddClipboardFormatListener(hwnd);
-                let _ = RegisterHotKey(hwnd, HOTKEY_SCAN_ID, MOD_ALT | MOD_NOREPEAT, VK_C);
                 nid.cbSize = u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0);
                 nid.hWnd = hwnd;
                 nid.uID = TRAY_UID;
@@ -264,9 +416,59 @@ mod win_tray {
             (hwnd, hicon, nid, added)
         };
 
+        let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCommand>();
+        let hk_state = RefCell::new(TrayHotkeyState {
+            cmd_rx,
+            active_hotkey: None,
+            staged_id: None,
+            shutting_down: false,
+        });
+        let user_data_guard = WndUserDataGuard(hwnd);
+
+        if hwnd.is_null() {
+            state.detach_tray_hotkey_bridge();
+        } else {
+            // SAFETY: `hk_state` lives on this thread's stack until after `user_data_guard` clears
+            // `GWLP_USERDATA` to 0 and `DestroyWindow` finishes.
+            unsafe {
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    (&raw const hk_state).cast::<c_void>() as isize,
+                );
+            }
+            let bridge = HotkeyBridge::new(cmd_tx, Some(hwnd as isize));
+            let initial_spec = state.current_hotkey_spec();
+            match try_register_hotkey(hwnd, HOTKEY_SCAN_ID_A, &initial_spec) {
+                Ok(()) => {
+                    hk_state.borrow_mut().active_hotkey = Some((HOTKEY_SCAN_ID_A, initial_spec));
+                    state.attach_tray_hotkey_bridge(bridge, true, None);
+                }
+                Err(HotkeyBindError::AlreadyTaken) => {
+                    let msg = format!(
+                        "Комбинация {} уже занята другим приложением Windows. Выберите другую горячую клавишу.",
+                        initial_spec.canonical()
+                    );
+                    state.attach_tray_hotkey_bridge(bridge, false, Some(msg));
+                }
+                Err(HotkeyBindError::OsError(code)) => {
+                    let msg = format!(
+                        "Не удалось зарегистрировать хоткей {} (код Windows {code}).",
+                        initial_spec.canonical()
+                    );
+                    state.attach_tray_hotkey_bridge(bridge, false, Some(msg));
+                }
+            }
+        }
+        let bridge_guard = TrayBridgeGuard(state);
+        let scan_in_progress = Arc::new(AtomicBool::new(false));
+
         // SAFETY: Standard Win32 non-blocking message loop on the owning thread.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
+            if !hwnd.is_null() {
+                drain_hotkey_commands(hwnd, &mut hk_state.borrow_mut());
+            }
             if *state.shutdown_tx.borrow() {
                 break;
             }
@@ -285,15 +487,30 @@ mod win_tray {
                                 .send(SseMessage::ClipboardItem(Box::new(parsed)));
                         }
                     }
-                } else if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_SCAN_ID as usize {
-                    let s = Arc::clone(state);
-                    std::thread::spawn(move || {
-                        if let Ok(captured) = poe2_vision::capture_poe2_window_png()
-                            && let Ok(scan) = s.scan_wallet_png(&captured.png_bytes)
-                        {
-                            let _ = s.events_tx.send(SseMessage::WalletScan(scan));
-                        }
-                    });
+                } else if msg.message == WM_HOTKEY {
+                    let matches_active = hk_state.borrow().active_hotkey.as_ref().is_some_and(
+                        |(active_id, spec)| {
+                            msg.wParam == *active_id as usize && spec.matches_lparam(msg.lParam)
+                        },
+                    );
+                    // Allow at most one concurrent WGC capture + OCR scan so rapid hotkey presses
+                    // never pile up parallel D3D11/OCR worker threads.
+                    if matches_active
+                        && scan_in_progress
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let s = Arc::clone(state);
+                        let flag = Arc::clone(&scan_in_progress);
+                        std::thread::spawn(move || {
+                            let _guard = ScanInFlightGuard(flag);
+                            if let Ok(captured) = poe2_vision::capture_poe2_window_png()
+                                && let Ok(scan) = s.scan_wallet_png(&captured.png_bytes)
+                            {
+                                let _ = s.events_tx.send(SseMessage::WalletScan(scan));
+                            }
+                        });
+                    }
                 } else if msg.message == WM_TRAYICON {
                     let ev = (msg.lParam & 0xFFFF) as u32;
                     if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -328,11 +545,37 @@ mod win_tray {
                     let _ = DispatchMessageW(&raw const msg);
                 }
             } else {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
 
-        // SAFETY: Removes tray icon, frees icon/hotkey/clipboard listener, and destroys helper window.
+        // Stop accepting new Prepare requests, detach AppState's Sender, and let any already-staged
+        // Commit/Abort complete cleanly (up to SHUTDOWN_STAGE_WAIT > SQLite busy_timeout).
+        hk_state.borrow_mut().shutting_down = true;
+        drop(bridge_guard);
+        if !hwnd.is_null() {
+            let mut st = hk_state.borrow_mut();
+            drain_hotkey_commands(hwnd, &mut st);
+            let deadline = Instant::now() + SHUTDOWN_STAGE_WAIT;
+            while st.staged_id.is_some() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match st.cmd_rx.recv_timeout(remaining) {
+                    Ok(cmd) => handle_hotkey_command(hwnd, cmd, &mut st),
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(user_data_guard);
+
+        let (final_active, final_staged) = {
+            let mut st = hk_state.borrow_mut();
+            (st.active_hotkey.take(), st.staged_id.take())
+        };
+
+        // SAFETY: Removes tray icon, frees icon/hotkeys/clipboard listener, and destroys helper window.
         unsafe {
             if added {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &raw mut nid);
@@ -341,7 +584,12 @@ mod win_tray {
                 let _ = DestroyIcon(hicon);
             }
             if !hwnd.is_null() {
-                let _ = UnregisterHotKey(hwnd, HOTKEY_SCAN_ID);
+                if let Some((active_id, _)) = final_active {
+                    let _ = UnregisterHotKey(hwnd, active_id);
+                }
+                if let Some(sid) = final_staged {
+                    let _ = UnregisterHotKey(hwnd, sid);
+                }
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = DestroyWindow(hwnd);
             }
@@ -350,7 +598,10 @@ mod win_tray {
 }
 
 #[cfg(windows)]
-pub use win_tray::run_tray_and_hooks;
+pub use win_tray::{notify_hotkey_command, run_tray_and_hooks};
+
+#[cfg(not(windows))]
+pub fn notify_hotkey_command(_raw_hwnd: isize) {}
 
 #[cfg(not(windows))]
 pub fn run_tray_and_hooks(_state: &std::sync::Arc<crate::server::AppState>, _launch_url: &str) {}

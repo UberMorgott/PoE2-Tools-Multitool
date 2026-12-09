@@ -39,13 +39,16 @@ use crate::catalog_bridge::{
     resolve_action_icon, resolve_target_bases, wand_bases_sorted,
 };
 use crate::error::AppError;
+use crate::hotkey::{
+    HOTKEY_SETTING_KEY, HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeyRuntime,
+    HotkeyRuntimeMode, HotkeySettingsResponse, HotkeySpec, PrepareOutcome,
+};
 use crate::portable::{
     constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, list_extracted_ui_assets,
     validate_asset_filename,
 };
 
 const DEFAULT_LEAGUE: &str = "Standard";
-const DEFAULT_HOTKEY: &str = "Alt+C";
 const TRADE_CACHE_TTL_SECS: i64 = 300;
 const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -98,6 +101,8 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<SseMessage>,
     pub shutdown_tx: watch::Sender<bool>,
     background_tx: watch::Sender<BackgroundActivity>,
+    hotkey_runtime: RwLock<HotkeyRuntime>,
+    hotkey_lock: tokio::sync::Mutex<()>,
     dump_lock: Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
 }
@@ -148,11 +153,31 @@ impl AppState {
         bound_port: u16,
         game_dir_hint: Option<PathBuf>,
     ) -> Result<Arc<Self>, AppError> {
+        Self::initialize_with_tray(data_dir, session_token, bound_port, game_dir_hint, false)
+    }
+
+    /// Initializes SQLite, persisted settings (league, prices, hotkey), and shared app state.
+    ///
+    /// When `tray_enabled` is `true`, hotkey updates wait for the Win32 tray thread to attach
+    /// instead of silently skipping OS registration.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite initialization or HTTP client setup fails.
+    pub fn initialize_with_tray(
+        data_dir: PathBuf,
+        session_token: String,
+        bound_port: u16,
+        game_dir_hint: Option<PathBuf>,
+        tray_enabled: bool,
+    ) -> Result<Arc<Self>, AppError> {
         let (meta, catalog) = ensure_catalog_or_fallback(&data_dir)?;
         let store = CatalogStore::open(&data_dir)?;
 
         let saved_league =
             load_setting_string(&store, "league").unwrap_or_else(|| DEFAULT_LEAGUE.to_owned());
+        let saved_hotkey = load_setting_string(&store, HOTKEY_SETTING_KEY)
+            .and_then(|raw| HotkeySpec::parse(&raw).ok())
+            .unwrap_or_default();
         let initial_prices = store
             .get_market_cache(&saved_league, "economy_prices")
             .ok()
@@ -181,9 +206,200 @@ impl AppState {
             events_tx,
             shutdown_tx,
             background_tx,
+            hotkey_runtime: RwLock::new(HotkeyRuntime::new(saved_hotkey, tray_enabled)),
+            hotkey_lock: tokio::sync::Mutex::new(()),
             dump_lock: Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    /// Returns the currently configured (persisted) screenshot hotkey specification.
+    #[must_use]
+    pub fn current_hotkey_spec(&self) -> HotkeySpec {
+        self.hotkey_runtime
+            .read()
+            .map_or_else(|_| HotkeySpec::default(), |rt| rt.saved.clone())
+    }
+
+    /// Attaches the live Win32 tray hotkey command bridge and records startup registration state.
+    pub fn attach_tray_hotkey_bridge(
+        &self,
+        bridge: HotkeyBridge,
+        active: bool,
+        error: Option<String>,
+    ) {
+        if let Ok(mut rt) = self.hotkey_runtime.write() {
+            rt.active = active;
+            rt.error = error;
+            rt.mode = HotkeyRuntimeMode::TrayActive(bridge);
+        }
+    }
+
+    /// Detaches the Win32 tray hotkey bridge when the tray thread exits or fails to start.
+    pub fn detach_tray_hotkey_bridge(&self) {
+        if let Ok(mut rt) = self.hotkey_runtime.write() {
+            rt.active = false;
+            if !matches!(rt.mode, HotkeyRuntimeMode::Disabled) {
+                rt.mode = HotkeyRuntimeMode::TrayStopped;
+            }
+        }
+    }
+
+    /// Returns current screenshot hotkey settings and supported safe presets.
+    ///
+    /// # Errors
+    /// Returns an error if the hotkey state lock is poisoned.
+    pub fn hotkey_settings(&self) -> Result<HotkeySettingsResponse, AppError> {
+        let rt = self
+            .hotkey_runtime
+            .read()
+            .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+        Ok(rt.to_response())
+    }
+
+    /// Validates, live-rebinds on the Win32 tray thread (two-phase atomic swap), and persists the
+    /// screenshot hotkey in SQLite. Runs inside a detached task so HTTP client disconnects cannot
+    /// abandon a half-registered hotkey ID.
+    ///
+    /// # Errors
+    /// Returns `400` on invalid/forbidden syntax, `409` if taken by another app, `503` if tray
+    /// is initializing/stopped, or `500` on SQLite/OS failure.
+    pub async fn update_hotkey(
+        self: &Arc<Self>,
+        raw_hotkey: &str,
+    ) -> Result<HotkeySettingsResponse, AppError> {
+        let spec = HotkeySpec::parse(raw_hotkey).map_err(AppError::BadRequest)?;
+        let state = Arc::clone(self);
+        tokio::spawn(async move { state.update_hotkey_owned(spec).await })
+            .await
+            .map_err(|e| AppError::Internal(format!("hotkey update task panicked: {e}")))?
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn update_hotkey_owned(
+        self: &Arc<Self>,
+        spec: HotkeySpec,
+    ) -> Result<HotkeySettingsResponse, AppError> {
+        let _guard = self.hotkey_lock.lock().await;
+
+        let tray_tx = {
+            let rt = self
+                .hotkey_runtime
+                .read()
+                .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+            match &rt.mode {
+                HotkeyRuntimeMode::Disabled => None,
+                HotkeyRuntimeMode::TrayPending => {
+                    return Err(AppError::ServiceUnavailable(
+                        "Системный трей ещё инициализируется — повторите через секунду.".to_owned(),
+                    ));
+                }
+                HotkeyRuntimeMode::TrayStopped => {
+                    return Err(AppError::ServiceUnavailable(
+                        "Системный трей остановлен; изменение горячей клавиши недоступно."
+                            .to_owned(),
+                    ));
+                }
+                HotkeyRuntimeMode::TrayActive(tx) => Some(tx.clone()),
+            }
+        };
+
+        let Some(tx) = tray_tx else {
+            persist_hotkey_sqlite(self.data_dir.clone(), spec.canonical().to_owned()).await?;
+            let mut rt = self
+                .hotkey_runtime
+                .write()
+                .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+            rt.saved = spec;
+            rt.active = false;
+            rt.error = None;
+            return Ok(rt.to_response());
+        };
+
+        // Phase 1: Register the new chord under a fresh ID while keeping the old binding active.
+        let (prep_tx, prep_rx) = tokio::sync::oneshot::channel();
+        tx.send(HotkeyCommand::Prepare {
+            spec: spec.clone(),
+            reply: prep_tx,
+        })
+        .map_err(|_| {
+            AppError::ServiceUnavailable(
+                "Поток системного трея недоступен для переназначения хоткея.".to_owned(),
+            )
+        })?;
+        let prep = prep_rx.await.map_err(|_| {
+            AppError::ServiceUnavailable(
+                "Поток системного трея завершился во время переназначения хоткея.".to_owned(),
+            )
+        })?;
+
+        let staged_id = match prep {
+            Ok(PrepareOutcome::AlreadyActive) => None,
+            Ok(PrepareOutcome::Registered(id)) => Some(id),
+            Err(HotkeyBindError::AlreadyTaken) => {
+                return Err(AppError::Conflict(format!(
+                    "Комбинация {} уже занята другим приложением Windows. Прежняя клавиша сохранена.",
+                    spec.canonical()
+                )));
+            }
+            Err(HotkeyBindError::OsError(code)) => {
+                return Err(AppError::Internal(format!(
+                    "Windows не смогла зарегистрировать хоткей {} (код ошибки {code}).",
+                    spec.canonical()
+                )));
+            }
+        };
+
+        // Phase 2: Persist to SQLite off the tray thread; on failure, roll back ONLY the new ID.
+        if let Err(db_err) =
+            persist_hotkey_sqlite(self.data_dir.clone(), spec.canonical().to_owned()).await
+        {
+            if let Some(new_id) = staged_id {
+                let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(HotkeyCommand::Abort {
+                        new_id,
+                        reply: abort_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = abort_rx.await;
+                }
+            }
+            return Err(db_err);
+        }
+
+        // Phase 3: Commit the new ID on the tray thread and unregister the superseded old ID.
+        // Only report `active: true` when the tray thread explicitly confirms `Commit`!
+        let commit_confirmed = if let Some(new_id) = staged_id {
+            let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+            tx.send(HotkeyCommand::Commit {
+                new_id,
+                spec: spec.clone(),
+                reply: commit_tx,
+            })
+            .is_ok()
+                && commit_rx.await.is_ok()
+        } else {
+            true
+        };
+
+        let mut rt = self
+            .hotkey_runtime
+            .write()
+            .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+        rt.saved = spec;
+        if commit_confirmed {
+            rt.active = true;
+            rt.error = None;
+        } else {
+            rt.active = false;
+            rt.error = Some(
+                "Горячая клавиша сохранена в SQLite, но системный трей остановился до её активации."
+                    .to_owned(),
+            );
+        }
+        Ok(rt.to_response())
     }
 
     fn update_background(&self, mutate: impl FnOnce(&mut BackgroundActivity)) {
@@ -242,6 +458,7 @@ impl AppState {
         let saved_game_path = load_setting_string(&store, "game_path")
             .or_else(|| self.game_dir_hint.as_ref().map(|p| p.display().to_string()));
         let steam_detected = detect_steam_poe2_dir().map(|p| p.display().to_string());
+        let hotkey_info = self.hotkey_settings()?;
 
         Ok(StatusResponse {
             snapshot_id: meta.id,
@@ -268,7 +485,9 @@ impl AppState {
             price_source: prices.source,
             divine_to_exalted: prices.divine_to_exalted,
             last_market_sync: prices.fetched_unix_secs,
-            hotkey: DEFAULT_HOTKEY.to_owned(),
+            hotkey: hotkey_info.hotkey,
+            hotkey_active: hotkey_info.active,
+            hotkey_error: hotkey_info.error,
             data_dir: self.data_dir.display().to_string(),
         })
     }
@@ -573,10 +792,29 @@ pub async fn start_server(
     data_dir: PathBuf,
     game_dir_hint: Option<PathBuf>,
 ) -> Result<RunningServer, AppError> {
+    start_server_with_tray(data_dir, game_dir_hint, false).await
+}
+
+/// Binds `127.0.0.1:0` and spawns the hardened local Axum server, configuring whether a Win32
+/// tray thread will attach for live global hotkey registration.
+///
+/// # Errors
+/// Returns an error if binding localhost, generating CSPRNG token, or initializing SQLite fails.
+pub async fn start_server_with_tray(
+    data_dir: PathBuf,
+    game_dir_hint: Option<PathBuf>,
+    tray_enabled: bool,
+) -> Result<RunningServer, AppError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let token = crate::portable::generate_session_token()?;
-    let state = AppState::initialize(data_dir, token.clone(), addr.port(), game_dir_hint)?;
+    let state = AppState::initialize_with_tray(
+        data_dir,
+        token.clone(),
+        addr.port(),
+        game_dir_hint,
+        tray_enabled,
+    )?;
     let router = build_router(Arc::clone(&state));
 
     let mut shutdown_rx = state.shutdown_tx.subscribe();
@@ -604,6 +842,10 @@ pub async fn start_server(
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/status", get(handle_status))
+        .route(
+            "/settings/hotkey",
+            get(handle_get_hotkey).put(handle_put_hotkey),
+        )
         .route("/dump/import", post(handle_dump_import))
         .route("/catalog/wands", get(handle_catalog_wands))
         .route("/weights/override", post(handle_weight_override))
@@ -980,6 +1222,10 @@ pub struct StatusResponse {
     pub divine_to_exalted: f64,
     pub last_market_sync: u64,
     pub hotkey: String,
+    #[serde(default)]
+    pub hotkey_active: bool,
+    #[serde(default)]
+    pub hotkey_error: Option<String>,
     pub data_dir: String,
 }
 
@@ -987,6 +1233,24 @@ async fn handle_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<StatusResponse>, AppError> {
     Ok(Json(state.build_status()?))
+}
+
+#[derive(Deserialize)]
+struct UpdateHotkeyRequest {
+    hotkey: String,
+}
+
+async fn handle_get_hotkey(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<HotkeySettingsResponse>, AppError> {
+    Ok(Json(state.hotkey_settings()?))
+}
+
+async fn handle_put_hotkey(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateHotkeyRequest>,
+) -> Result<Json<HotkeySettingsResponse>, AppError> {
+    Ok(Json(state.update_hotkey(&req.hotkey).await?))
 }
 
 #[derive(Deserialize)]
@@ -1660,6 +1924,17 @@ async fn handle_sse_events(
 fn load_setting_string(store: &CatalogStore, key: &str) -> Option<String> {
     let raw = store.get_app_setting(key).ok()??;
     serde_json::from_str::<String>(&raw).ok()
+}
+
+async fn persist_hotkey_sqlite(data_dir: PathBuf, canonical: String) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = CatalogStore::open(&data_dir)?;
+        let encoded = serde_json::to_string(&canonical)?;
+        store.set_app_setting(HOTKEY_SETTING_KEY, &encoded)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("hotkey persist task panicked: {e}")))?
 }
 
 fn is_live_non_empty_prices(prices: &MarketPrices) -> bool {

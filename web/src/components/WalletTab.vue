@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { api, formatLabel } from '../api';
-import type { ModLangMode, WalletScanResponse, WandCatalogDto } from '../types';
+import type {
+  HotkeySettingsResponse,
+  ModLangMode,
+  WalletScanResponse,
+  WandCatalogDto,
+} from '../types';
 import GameIcon from './GameIcon.vue';
+
+const DEFAULT_HOTKEY_PRESETS = ['Alt+C', 'Ctrl+Shift+C', 'Ctrl+Alt+S', 'Alt+S', 'F8', 'F9'];
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
@@ -10,17 +17,28 @@ const props = defineProps<{
   walletLoaded: boolean;
   liveScan: WalletScanResponse | null;
   hotkey: string;
+  hotkeyActive?: boolean;
+  hotkeyError?: string | null;
   modLang: ModLangMode;
 }>();
 
 const emit = defineEmits<{
   (e: 'wallet-saved', balances: Record<string, number>): void;
+  (e: 'hotkey-updated', settings: HotkeySettingsResponse): void;
 }>();
 
 const drafts = reactive<Record<string, number>>({});
 const categoryFilter = ref('All');
 const saving = ref(false);
 const saveMsg = ref('');
+
+const hotkeyDraft = ref(props.hotkey);
+const hotkeyDirty = ref(false);
+const hotkeyPresets = ref<string[]>([...DEFAULT_HOTKEY_PRESETS]);
+const savingHotkey = ref(false);
+const hotkeyMsg = ref('');
+const hotkeyErr = ref('');
+let hotkeyEpoch = 0;
 
 const scanning = ref(false);
 const scanError = ref('');
@@ -34,6 +52,14 @@ watch(
     for (const [k, v] of Object.entries(w)) drafts[k] = v;
   },
   { immediate: true, deep: true },
+);
+
+watch(
+  () => props.hotkey,
+  (hk) => {
+    if (hk && !hotkeyDirty.value) hotkeyDraft.value = hk;
+  },
+  { immediate: true },
 );
 
 watch(
@@ -145,7 +171,64 @@ async function applyScannedToWallet(): Promise<void> {
   await saveWallet();
 }
 
-onMounted(() => window.addEventListener('paste', onPaste));
+async function loadHotkeyPresets(): Promise<void> {
+  const epoch = hotkeyEpoch;
+  try {
+    const res = await api.getHotkeySettings();
+    if (res.supported_presets.length) {
+      hotkeyPresets.value = res.supported_presets;
+    }
+    // Discard stale GET results if a PUT started/finished while this GET was in flight.
+    if (epoch !== hotkeyEpoch) return;
+    if (!hotkeyDirty.value) {
+      hotkeyDraft.value = res.hotkey;
+    }
+    emit('hotkey-updated', res);
+  } catch {
+    // Keep fallback presets until server status reconciles.
+  }
+}
+
+function selectPreset(preset: string): void {
+  hotkeyDraft.value = preset;
+  hotkeyDirty.value = true;
+  hotkeyMsg.value = '';
+  hotkeyErr.value = '';
+}
+
+async function saveHotkey(): Promise<void> {
+  const next = hotkeyDraft.value.trim();
+  if (!next || savingHotkey.value) return;
+  hotkeyEpoch += 1;
+  savingHotkey.value = true;
+  hotkeyMsg.value = '';
+  hotkeyErr.value = '';
+  try {
+    const res = await api.updateHotkey(next);
+    hotkeyDraft.value = res.hotkey;
+    hotkeyDirty.value = false;
+    if (res.supported_presets.length) {
+      hotkeyPresets.value = res.supported_presets;
+    }
+    emit('hotkey-updated', res);
+    if (res.error) {
+      hotkeyErr.value = res.error;
+    } else {
+      hotkeyMsg.value = res.active
+        ? `Горячая клавиша ${res.hotkey} сохранена и переназначена на лету.`
+        : `Горячая клавиша ${res.hotkey} сохранена в SQLite.`;
+    }
+  } catch (err) {
+    hotkeyErr.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    savingHotkey.value = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('paste', onPaste);
+  void loadHotkeyPresets();
+});
 onUnmounted(() => window.removeEventListener('paste', onPaste));
 </script>
 
@@ -155,7 +238,51 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
     <section class="panel">
       <div class="panel-header">
         <h2>Сканер вкладки валюты (Vision + OCR)</h2>
-        <span class="pill">Горячая клавиша в игре: <strong>{{ hotkey }}</strong></span>
+        <span class="pill" :class="{ live: hotkeyActive }">
+          Горячая клавиша в игре: <strong>{{ hotkey }}</strong>
+          <template v-if="hotkeyActive"> · активна</template>
+        </span>
+      </div>
+
+      <div class="hotkey-bar">
+        <div class="hotkey-presets">
+          <span class="muted" style="font-size: 0.78rem">Пресеты:</span>
+          <button
+            v-for="preset in hotkeyPresets"
+            :key="preset"
+            type="button"
+            class="preset-chip mono"
+            :class="{ active: hotkeyDraft.trim().toLowerCase() === preset.toLowerCase() }"
+            @click="selectPreset(preset)"
+          >
+            {{ preset }}
+          </button>
+        </div>
+        <div class="hotkey-editor">
+          <input
+            v-model="hotkeyDraft"
+            class="input mono hotkey-input"
+            type="text"
+            maxlength="32"
+            placeholder="Alt+C, Ctrl+Shift+C, F9"
+            aria-label="Горячая клавиша скриншота"
+            @input="hotkeyDirty = true"
+            @keydown.enter="saveHotkey"
+          />
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingHotkey || !hotkeyDraft.trim()"
+            @click="saveHotkey"
+          >
+            {{ savingHotkey ? 'Применяем...' : 'Сохранить хоткей' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="hotkeyMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ hotkeyMsg }}</div>
+      <div v-if="hotkeyErr || hotkeyError" class="alert alert-error" style="margin-bottom: 10px">
+        {{ hotkeyErr || hotkeyError }}
       </div>
 
       <div class="drop-zone">
@@ -286,6 +413,55 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
 </template>
 
 <style scoped>
+.hotkey-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: rgba(15, 13, 11, 0.85);
+  border: 1px solid #3c2f20;
+}
+
+.hotkey-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.preset-chip {
+  padding: 4px 8px;
+  font-size: 0.78rem;
+  color: var(--text-main, #d8c7a3);
+  background: var(--bg-input);
+  border: 1px solid #4c3b27;
+  cursor: pointer;
+}
+
+.preset-chip:hover {
+  border-color: var(--border-gold);
+}
+
+.preset-chip.active {
+  color: #120f0c;
+  background: var(--text-gold, #e4c580);
+  border-color: var(--text-gold, #e4c580);
+  font-weight: 700;
+}
+
+.hotkey-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hotkey-input {
+  width: 170px;
+}
+
 .drop-zone {
   border: 1px dashed var(--border-gold);
   background: rgba(15, 13, 11, 0.85);

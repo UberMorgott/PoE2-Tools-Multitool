@@ -9,6 +9,10 @@ use thiserror::Error;
 pub enum AppError {
     #[error("already running in this portable directory ({0})")]
     AlreadyRunning(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("invalid input: {0}")]
     BadRequest(String),
     #[error("{0}")]
@@ -86,7 +90,8 @@ impl IntoResponse for AppError {
             | Self::Data(poe2_data::DataError::Validation(_))
             | Self::Market(poe2_market::MarketError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::AlreadyRunning(_) => StatusCode::CONFLICT,
+            Self::AlreadyRunning(_) | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unreachable(_) | Self::Solver(poe2_solver::SolverError::GoalUnreachable) => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }

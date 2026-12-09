@@ -37,7 +37,16 @@ export interface StatusResponse {
   divine_to_exalted: number;
   last_market_sync: number;
   hotkey: string;
+  hotkey_active?: boolean;
+  hotkey_error?: string | null;
   data_dir: string;
+}
+
+export interface HotkeySettingsResponse {
+  hotkey: string;
+  active: boolean;
+  error: string | null;
+  supported_presets: string[];
 }
 
 export interface WandBaseDto {

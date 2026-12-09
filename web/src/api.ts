@@ -1,5 +1,6 @@
 import type {
   ClipboardMatchResponse,
+  HotkeySettingsResponse,
   ModLangMode,
   SavedGoal,
   SolveRequest,
@@ -81,6 +82,12 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   getStatus: () => apiFetch<StatusResponse>('/api/status'),
+  getHotkeySettings: () => apiFetch<HotkeySettingsResponse>('/api/settings/hotkey'),
+  updateHotkey: (hotkey: string) =>
+    apiFetch<HotkeySettingsResponse>('/api/settings/hotkey', {
+      method: 'PUT',
+      body: JSON.stringify({ hotkey }),
+    }),
   importDump: (gamePath: string, force = false) =>
     apiFetch<StatusResponse>('/api/dump/import', {
       method: 'POST',

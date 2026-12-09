@@ -691,3 +691,230 @@ async fn ui_assets_route_status_allowlist_and_market_startup_sync_policy() {
     let _ = server.join_handle.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebind() {
+    let dir = fresh_temp_dir("hotkey_api");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // 1. Default GET /api/settings/hotkey returns Alt+C + safe presets.
+    let initial: Value = client
+        .get(format!("{base}/api/settings/hotkey"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["hotkey"], "Alt+C");
+    let presets = initial["supported_presets"].as_array().unwrap();
+    assert!(presets.iter().any(|p| p == "Alt+C"));
+    assert!(presets.iter().any(|p| p == "Ctrl+Shift+C"));
+    assert!(presets.iter().any(|p| p == "F8"));
+
+    // 2. Reject bare printable keys and dangerous/clipboard shortcuts with 400 + Russian message.
+    for bad in ["C", "Ctrl+C", "Alt+F4", "F12", "Ctrl+Alt+Delete", "Shift+S"] {
+        let resp = client
+            .put(format!("{base}/api/settings/hotkey"))
+            .header("X-Session-Token", &token)
+            .json(&json!({ "hotkey": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "expected 400 Bad Request for `{bad}`"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert!(
+            !body["error"].as_str().unwrap_or("").is_empty(),
+            "expected error text for `{bad}`"
+        );
+    }
+
+    // 3. Valid PUT canonicalizes hotkey, persists to SQLite, and updates /api/status.
+    let updated: Value = client
+        .put(format!("{base}/api/settings/hotkey"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "hotkey": "shift + ctrl + c" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["hotkey"], "Ctrl+Shift+C");
+
+    let status: Value = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["hotkey"], "Ctrl+Shift+C");
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+
+    // 4. Reload against same SQLite data_dir with tray_enabled=true: persists "Ctrl+Shift+C",
+    //    returns 503 while TrayPending, then handles live two-phase rebind & 409 conflict cleanly.
+    let reloaded = poe2_app::start_server_with_tray(dir.clone(), None, true)
+        .await
+        .unwrap();
+    let base2 = format!("http://127.0.0.1:{}", reloaded.addr.port());
+    let token2 = reloaded.token.clone();
+
+    let after_reload: Value = client
+        .get(format!("{base2}/api/settings/hotkey"))
+        .header("X-Session-Token", &token2)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_reload["hotkey"], "Ctrl+Shift+C");
+
+    let pending_resp = client
+        .put(format!("{base2}/api/settings/hotkey"))
+        .header("X-Session-Token", &token2)
+        .json(&json!({ "hotkey": "F9" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pending_resp.status().as_u16(), 503);
+
+    // Attach simulated tray thread that rejects "Alt+S" as AlreadyTaken and accepts "F9".
+    let (tx, rx) = std::sync::mpsc::channel::<poe2_app::hotkey::HotkeyCommand>();
+    reloaded.state.attach_tray_hotkey_bridge(
+        poe2_app::hotkey::HotkeyBridge::new(tx, None),
+        true,
+        None,
+    );
+    let tray_sim = std::thread::spawn(move || {
+        let mut active_id = 0x2042;
+        let mut committed = Vec::new();
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                poe2_app::hotkey::HotkeyCommand::Prepare { spec, reply } => {
+                    if spec.canonical() == "Alt+S" {
+                        let _ = reply.send(Err(poe2_app::hotkey::HotkeyBindError::AlreadyTaken));
+                    } else {
+                        let next_id = if active_id == 0x2042 { 0x2043 } else { 0x2042 };
+                        let _ =
+                            reply.send(Ok(poe2_app::hotkey::PrepareOutcome::Registered(next_id)));
+                    }
+                }
+                poe2_app::hotkey::HotkeyCommand::Commit {
+                    new_id,
+                    spec,
+                    reply,
+                } => {
+                    active_id = new_id;
+                    committed.push((new_id, spec.canonical().to_owned()));
+                    let _ = reply.send(());
+                }
+                poe2_app::hotkey::HotkeyCommand::Abort { reply, .. } => {
+                    let _ = reply.send(());
+                }
+            }
+        }
+        committed
+    });
+
+    // Conflict -> 409 with Russian message; old hotkey "Ctrl+Shift+C" remains intact.
+    let conflict = client
+        .put(format!("{base2}/api/settings/hotkey"))
+        .header("X-Session-Token", &token2)
+        .json(&json!({ "hotkey": "Alt+S" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status().as_u16(), 409);
+    let conflict_body: Value = conflict.json().await.unwrap();
+    assert!(
+        conflict_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("уже занята"),
+        "expected localized conflict error, got {conflict_body}"
+    );
+
+    // Successful live rebind to F9 -> 200 OK, active=true, committed on tray thread.
+    let rebound: Value = client
+        .put(format!("{base2}/api/settings/hotkey"))
+        .header("X-Session-Token", &token2)
+        .json(&json!({ "hotkey": "f9" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rebound["hotkey"], "F9");
+    assert_eq!(rebound["active"], true);
+    assert!(rebound["error"].is_null());
+
+    reloaded.state.detach_tray_hotkey_bridge();
+    let committed = tray_sim.join().unwrap();
+    assert_eq!(committed, vec![(0x2043, "F9".to_owned())]);
+
+    // 5. Simulate tray stopping right after Prepare (before Commit): SQLite persists "F10",
+    //    and PUT MUST NOT falsely claim `active: true`!
+    let (tx_drop, rx_drop) = std::sync::mpsc::channel::<poe2_app::hotkey::HotkeyCommand>();
+    reloaded.state.attach_tray_hotkey_bridge(
+        poe2_app::hotkey::HotkeyBridge::new(tx_drop, None),
+        true,
+        None,
+    );
+    let tray_dropper = std::thread::spawn(move || {
+        if let Ok(poe2_app::hotkey::HotkeyCommand::Prepare { reply, .. }) = rx_drop.recv() {
+            let _ = reply.send(Ok(poe2_app::hotkey::PrepareOutcome::Registered(0x2042)));
+        }
+        // Drop `rx_drop` before receiving `Commit`, simulating tray shutdown during SQLite write.
+    });
+    let unconfirmed: Value = client
+        .put(format!("{base2}/api/settings/hotkey"))
+        .header("X-Session-Token", &token2)
+        .json(&json!({ "hotkey": "F10" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tray_dropper.join().unwrap();
+    assert_eq!(unconfirmed["hotkey"], "F10");
+    assert_eq!(unconfirmed["active"], false);
+    assert!(
+        unconfirmed["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("остановился"),
+        "expected unconfirmed commit error, got {unconfirmed}"
+    );
+
+    reloaded.state.request_shutdown();
+    let _ = reloaded.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
