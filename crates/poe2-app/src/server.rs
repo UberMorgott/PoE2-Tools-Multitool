@@ -2635,9 +2635,32 @@ async fn handle_solve(
     )?;
     let final_div_rate = pool.prices.divine_to_exalted;
 
-    let mut report = tokio::task::spawn_blocking(move || solve_wand_craft(&pool, &cfg))
+    let final_base_name_ru = dto
+        .bases
+        .iter()
+        .find(|b| b.base_id == best_base_id)
+        .map_or_else(|| sel.chosen_base_name_ru.clone(), |b| b.name_ru.clone());
+    let final_used_states = cfg.max_states;
+    let pool_for_diag_fams = pool.families.clone();
+    let pool_for_diag_ess = pool.essences.clone();
+
+    let mut report = match tokio::task::spawn_blocking(move || solve_wand_craft(&pool, &cfg))
         .await
-        .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))??;
+        .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))?
+    {
+        Ok(rep) => rep,
+        Err(poe2_solver::SolverError::GoalUnreachable) => {
+            return Err(crate::catalog_bridge::diagnose_goal_unreachable_error(
+                &final_req,
+                &dto,
+                &pool_for_diag_fams,
+                &pool_for_diag_ess,
+                &[final_base_name_ru.as_str()],
+                final_used_states,
+            ));
+        }
+        Err(e) => return Err(AppError::Solver(e)),
+    };
     report.solve_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     // Attach verified Trade2 browser URLs directly onto matching market purchase steps.

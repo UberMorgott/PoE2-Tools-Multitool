@@ -252,6 +252,7 @@ const modAvailability = computed<{
   let reqSuffixCount = 0;
   const reqByGroup = new Map<number, SolveModReqInput>();
   const exclBlocker = new Map<number, { modGroup: number; label: string }>();
+  let craftedBlocker: { modGroup: number; label: string } | null = null;
   for (const r of required.value) {
     reqByGroup.set(r.mod_group, r);
     const rf = familyByGroup(r.mod_group);
@@ -262,6 +263,12 @@ const modAvailability = computed<{
     for (const eg of rf.exclusion_groups) {
       if (!exclBlocker.has(eg)) {
         exclBlocker.set(eg, { modGroup: rf.mod_group, label });
+      }
+    }
+    if (craftMode.value === 'scratch' && craftedBlocker === null) {
+      const selectedTiers = rf.tiers.filter((t) => t.tier >= r.min_tier && t.tier <= r.max_tier);
+      if (selectedTiers.length > 0 && selectedTiers.every((t) => t.is_essence_only)) {
+        craftedBlocker = { modGroup: rf.mod_group, label };
       }
     }
   }
@@ -306,6 +313,20 @@ const modAvailability = computed<{
         kind: 'exclusion',
         reasonShort: `Блокирует: ${conflictingLabel}`,
         reasonTitle: `Конфликт группы исключения с выбранным аффиксом «${conflictingLabel}»`,
+      };
+      continue;
+    }
+
+    if (
+      craftedBlocker !== null &&
+      craftedBlocker.modGroup !== fam.mod_group &&
+      fam.tiers.length > 0 &&
+      fam.tiers.every((t) => t.is_essence_only)
+    ) {
+      blockedMap[fam.mod_group] = {
+        kind: 'exclusion',
+        reasonShort: `Лимит 1 крафтового мода (${craftedBlocker.label})`,
+        reasonTitle: `По правилам PoE 2 (0.5/1.0) на предмете может быть не более 1 мода от Сплава/Сущности — уже выбран «${craftedBlocker.label}»`,
       };
       continue;
     }

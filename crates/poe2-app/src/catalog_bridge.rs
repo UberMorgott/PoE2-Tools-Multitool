@@ -4418,7 +4418,12 @@ pub fn select_optimal_base_and_ilvl(
     // with `rayon` using a fast screening budget (3,000 states / 3.5s in release) so multi-base
     // auto-selection stays snappy; if every candidate fails screening on a deep goal, retry once
     // at up to 16,000 states before giving up.
-    let mut first_err: Option<AppError> = None;
+    // Keep base-compatibility validation errors strictly separate from solver errors so an
+    // incompatible skipped base (e.g. Bone Wand with `no_chaos_spell_mods`) can NEVER mask the
+    // real solver error on a valid base (e.g. Withered Wand hitting crafted-mod cap or depth cap).
+    let mut first_validation_err: Option<AppError> = None;
+    let mut first_solver_err: Option<AppError> = None;
+    let mut valid_archetype_indices: Vec<usize> = Vec::new();
     let mut eval_jobs: Vec<(usize, u8, u16, bool)> = Vec::new();
     let screen_max_states = req.max_states.clamp(256, 3_000);
     let screen_max_build_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
@@ -4438,8 +4443,8 @@ pub fn select_optimal_base_and_ilvl(
             ) {
                 Ok((_, bps)) => bps,
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                    if first_validation_err.is_none() {
+                        first_validation_err = Some(e);
                     }
                     continue;
                 }
@@ -4456,17 +4461,32 @@ pub fn select_optimal_base_and_ilvl(
                 &mod_by_id,
                 weights,
             ) {
-                if first_err.is_none() {
-                    first_err = Some(e);
+                if first_validation_err.is_none() {
+                    first_validation_err = Some(e);
                 }
                 continue;
             }
             vec![locked_ilvl]
         };
 
+        if !ilvl_candidates.is_empty() {
+            valid_archetype_indices.push(a_idx);
+        }
         for lv in ilvl_candidates {
             eval_jobs.push((a_idx, lv, arch.rep.base_id, arch.is_generic));
         }
+    }
+
+    if eval_jobs.is_empty() {
+        if archetypes.len() == 1
+            && let Some(err) = first_validation_err
+        {
+            return Err(err);
+        }
+        return Err(AppError::Unreachable(format!(
+            "Ни одна из {considered_bases_count} баз класса «{}» не допускает выбранную комбинацию модов одновременно (проверьте взаимоисключающие теги стихий/хаоса/физ. модов или требуемый ilvl).",
+            class_spec.name_ru
+        )));
     }
 
     let evaluated_ilvl_points = eval_jobs.len();
@@ -4566,15 +4586,33 @@ pub fn select_optimal_base_and_ilvl(
             }
             Err(e) => {
                 any_ranking_incomplete = true;
-                if first_err.is_none() {
-                    first_err = Some(e);
+                if first_solver_err.is_none() {
+                    first_solver_err = Some(e);
                 }
             }
         }
     }
 
     let Some((win_idx, win_ilvl, win_cost, win_truncated)) = best_winner else {
-        return Err(first_err.unwrap_or_else(|| {
+        if matches!(
+            first_solver_err,
+            Some(AppError::Solver(poe2_solver::SolverError::GoalUnreachable))
+        ) {
+            let valid_names: Vec<&str> = valid_archetype_indices
+                .iter()
+                .map(|&idx| archetypes[idx].rep.name_ru.as_str())
+                .collect();
+            let sample_arch = &archetypes[valid_archetype_indices[0]];
+            return Err(diagnose_goal_unreachable_error(
+                req,
+                dto,
+                &sample_arch.solver_families,
+                &sample_arch.essences,
+                &valid_names,
+                used_rank_states,
+            ));
+        }
+        return Err(first_solver_err.unwrap_or_else(|| {
             AppError::Unreachable(format!(
                 "Ни одна из баз класса «{}» не допускает запрошенные моды.",
                 class_spec.name_ru
@@ -6110,6 +6148,146 @@ pub fn decode_base64_png(input: &str) -> Result<Vec<u8>, AppError> {
     }
 
     Ok(out)
+}
+
+fn crafted_only_mod_label(
+    r: &SolveModReqInput,
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+) -> Option<String> {
+    let min_t = r.min_tier.max(1);
+    let max_t = r.max_tier.max(min_t);
+    let sfam = solver_families
+        .iter()
+        .find(|f| f.mod_group == r.mod_group)?;
+    let has_non_crafted_source = sfam.tiers.iter().any(|t| {
+        t.tier >= min_t
+            && t.tier <= max_t
+            && (t.weight > 0.0 || (req.allow_desecration && t.desecration_weight > 0.0))
+    });
+    if has_non_crafted_source {
+        return None;
+    }
+    let has_crafted_source = essences.iter().any(|e| {
+        (e.target_mod_group == r.mod_group && e.target_tier >= min_t && e.target_tier <= max_t)
+            || e.alt_targets
+                .iter()
+                .any(|&(mg, tier)| mg == r.mod_group && tier >= min_t && tier <= max_t)
+    });
+    if !has_crafted_source {
+        return None;
+    }
+    let label = dto
+        .families
+        .iter()
+        .find(|f| f.mod_group == r.mod_group)
+        .map_or_else(|| sfam.name_ru.clone(), |f| f.label_ru.clone());
+    Some(label)
+}
+
+/// Translates `SolverError::GoalUnreachable` into an actionable Russian explanation, distinguishing
+/// the `PoE` 2 `0.5/1.0` Single Crafted Modifier Cap (stacking ≥ 2 Alloy/Essence-only mods) from
+/// state-budget exhaustion on deep 5–6 mod goals.
+#[must_use]
+pub(crate) fn diagnose_goal_unreachable_error(
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    valid_base_names: &[&str],
+    used_states: usize,
+) -> AppError {
+    let max_crafted = req.rule_profile.max_crafted_mods();
+    let mut crafted_only_names: Vec<String> = Vec::new();
+    let mut req_crafted_groups: Vec<u16> = Vec::new();
+    let mut seen_groups: Vec<u16> = Vec::new();
+    for r in &req.required {
+        if seen_groups.contains(&r.mod_group) {
+            continue;
+        }
+        seen_groups.push(r.mod_group);
+        if let Some(label) = crafted_only_mod_label(r, req, dto, solver_families, essences) {
+            req_crafted_groups.push(r.mod_group);
+            crafted_only_names.push(label);
+        }
+    }
+
+    // Also account for `K-of-N` groups that force at least one additional crafted-only mod
+    // beyond `req.required` (e.g. a `2-of-2` group containing two Alloy/Essence-only mods).
+    // Keep `req_crafted_count` fixed so overlapping groups (e.g. `1 of {A, B}` and `1 of {A, C}`)
+    // never double-count the same crafted mod `A`.
+    let req_crafted_count = req_crafted_groups.len();
+    let mut min_total_crafted = req_crafted_count;
+    for g in &req.groups {
+        if g.required_count == 0 || g.requirements.is_empty() {
+            continue;
+        }
+        let mut group_status: HashMap<u16, Option<String>> = HashMap::new();
+        for r in &g.requirements {
+            let crafted_label = crafted_only_mod_label(r, req, dto, solver_families, essences);
+            group_status
+                .entry(r.mod_group)
+                .and_modify(|slot| {
+                    // If ANY alternative for this `mod_group` in the group has a non-crafted
+                    // source, the family does NOT force a crafted mod regardless of order.
+                    if crafted_label.is_none() {
+                        *slot = None;
+                    }
+                })
+                .or_insert(crafted_label);
+        }
+        let mut group_crafted_groups: Vec<u16> = Vec::new();
+        let mut group_crafted_labels: Vec<String> = Vec::new();
+        let mut group_non_crafted = 0usize;
+        for (mg, label_opt) in group_status {
+            if let Some(label) = label_opt {
+                group_crafted_groups.push(mg);
+                group_crafted_labels.push(label);
+            } else {
+                group_non_crafted += 1;
+            }
+        }
+        let forced_from_group = usize::from(g.required_count).saturating_sub(group_non_crafted);
+        if forced_from_group > 0 {
+            let overlap_req_crafted = group_crafted_groups
+                .iter()
+                .filter(|mg| req_crafted_groups.contains(mg))
+                .count();
+            let group_extra = forced_from_group.saturating_sub(overlap_req_crafted);
+            if req_crafted_count + group_extra > min_total_crafted {
+                min_total_crafted = req_crafted_count + group_extra;
+                for label in group_crafted_labels {
+                    if !crafted_only_names.contains(&label) {
+                        crafted_only_names.push(label);
+                    }
+                }
+            }
+        }
+    }
+
+    if min_total_crafted > max_crafted && crafted_only_names.len() >= 2 {
+        return AppError::Unreachable(format!(
+            "Невозможно получить оба крафтовых мода одновременно: «{}» и «{}». По правилам PoE 2 (Patch 0.5/1.0) на одном предмете может быть не более {} крафтового мода (Сплав / Сущность). Замените один из них на обычный или осквернённый мод.",
+            crafted_only_names[0], crafted_only_names[1], max_crafted
+        ));
+    }
+
+    let bases_label = if valid_base_names.is_empty() {
+        "выбранной базе".to_owned()
+    } else if valid_base_names.len() <= 3 {
+        valid_base_names.join(", ")
+    } else {
+        format!(
+            "{} и ещё {}",
+            valid_base_names[..2].join(", "),
+            valid_base_names.len() - 2
+        )
+    };
+    AppError::Unreachable(format!(
+        "Не удалось построить маршрут до цели на подходящих базах ({bases_label}) за {used_states} состояний графа. Попробуйте увеличить «Глубину LAO*» (16k / 48k / 96k) или временно отключить лишние опции."
+    ))
 }
 
 #[cfg(test)]
@@ -8394,5 +8572,343 @@ mod tests {
         assert!(enc_key.flags().has_unrevealed_desecrated());
         assert!(enc_defs.iter().any(AffixDef::is_pending_desecrate));
         assert!(enc_defs.iter().any(AffixDef::is_mark_of_abyssal_lord));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_base_never_blames_skipped_incompatible_base_on_crafted_cap_or_class_conflict() {
+        use poe2_data::{
+            BaseItemRecord, EssenceModRecord, EssenceRecord, ModRecord, ModStatBound,
+            SpawnWeightRule,
+        };
+
+        // Synthetic Wand catalog with Bone Wand (`no_chaos_spell_mods`) FIRST and Withered Wand SECOND,
+        // plus two crafted-only (Alloy/Essence-only) mods so Withered Wand passes validation and hits
+        // Patch 0.5's Single Crafted Modifier Cap (`GoalUnreachable`).
+        let mut catalog = CatalogData::default();
+        catalog.base_items.extend([
+            BaseItemRecord {
+                id: "Metadata/Items/Weapons/OneHandWeapons/Wands/BoneWand".to_owned(),
+                name_en: "Bone Wand".to_owned(),
+                name_ru: Some("Костяной жезл".to_owned()),
+                item_class_id: "Wand".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: DOMAIN_ITEM,
+                tags: vec![
+                    "wand".to_owned(),
+                    "default".to_owned(),
+                    "no_chaos_spell_mods".to_owned(),
+                ],
+                dds_icon: None,
+                implicit_mods_en: vec![],
+                implicit_mods_ru: vec![],
+            },
+            BaseItemRecord {
+                id: "Metadata/Items/Weapons/OneHandWeapons/Wands/WitheredWand".to_owned(),
+                name_en: "Withered Wand".to_owned(),
+                name_ru: Some("Увядший жезл".to_owned()),
+                item_class_id: "Wand".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: DOMAIN_ITEM,
+                tags: vec![
+                    "wand".to_owned(),
+                    "default".to_owned(),
+                    "no_fire_spell_mods".to_owned(),
+                ],
+                dds_icon: None,
+                implicit_mods_en: vec![],
+                implicit_mods_ru: vec![],
+            },
+        ]);
+        catalog.mods.extend([
+            ModRecord {
+                id: "ChaosGemT1".to_owned(),
+                name_en: "+5 Chaos".to_owned(),
+                name_ru: Some("+5 хаос".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 81,
+                families: vec!["ChaosGemGrp".to_owned()],
+                tags: vec!["chaos".to_owned(), "caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "chaos_spell_skill_gem_level_+".to_owned(),
+                    min: 5,
+                    max: 5,
+                }],
+                spawn_weights: vec![
+                    SpawnWeightRule {
+                        tag_id: "no_chaos_spell_mods".to_owned(),
+                        weight: 0,
+                    },
+                    SpawnWeightRule {
+                        tag_id: "wand".to_owned(),
+                        weight: 100,
+                    },
+                ],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "FireGemT1".to_owned(),
+                name_en: "+5 Fire".to_owned(),
+                name_ru: Some("+5 огонь".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 81,
+                families: vec!["FireGemGrp".to_owned()],
+                tags: vec!["fire".to_owned(), "caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "fire_spell_skill_gem_level_+".to_owned(),
+                    min: 5,
+                    max: 5,
+                }],
+                spawn_weights: vec![
+                    SpawnWeightRule {
+                        tag_id: "no_fire_spell_mods".to_owned(),
+                        weight: 0,
+                    },
+                    SpawnWeightRule {
+                        tag_id: "wand".to_owned(),
+                        weight: 100,
+                    },
+                ],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "AlloyMod1".to_owned(),
+                name_en: "Alloy Spell".to_owned(),
+                name_ru: Some("Сплав чар".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 65,
+                families: vec!["AlloyGrp".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "spell_level_and_mana".to_owned(),
+                    min: 1,
+                    max: 1,
+                }],
+                spawn_weights: Vec::new(),
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "EssenceMod2".to_owned(),
+                name_en: "Essence Mana".to_owned(),
+                name_ru: Some("Сущность маны".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["EssGrp".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "mana_cost_efficiency_+%".to_owned(),
+                    min: 18,
+                    max: 20,
+                }],
+                spawn_weights: Vec::new(),
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+        ]);
+        catalog.essences.extend([
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                name_en: "Celestial Alloy".to_owned(),
+                name_ru: Some("Небесный сплав".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceInsanity".to_owned(),
+                name_en: "Essence of Insanity".to_owned(),
+                name_ru: Some("Сущность безумия".to_owned()),
+                tier: 2,
+                is_perfect: false,
+                dds_icon: None,
+            },
+        ]);
+        catalog.essence_mods.extend([
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: Some("AlloyMod1".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceInsanity"
+                    .to_owned(),
+                target_category_id: "Wand".to_owned(),
+                mod_id: Some("EssenceMod2".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Wand".to_owned()],
+            },
+        ]);
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, Path::new("."));
+        let chaos_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "chaos_spell_skill_gem_level_+")
+            .unwrap()
+            .mod_group;
+        let fire_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "fire_spell_skill_gem_level_+")
+            .unwrap()
+            .mod_group;
+        let alloy_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_level_and_mana")
+            .unwrap()
+            .mod_group;
+        let ess_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "mana_cost_efficiency_+%")
+            .unwrap()
+            .mod_group;
+
+        // Case 1: Withered Wand is valid for Chaos + Alloy + Essence, while Bone Wand is skipped.
+        // Solver hits Patch 0.5 single crafted cap -> MUST report crafted cap, NEVER Bone Wand!
+        let req_crafted = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: Vec::new(),
+            allowed_base_ids: Vec::new(),
+            ilvl: 81,
+            required: vec![
+                SolveModReqInput {
+                    mod_group: chaos_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: alloy_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: ess_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+            ],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 50.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            allow_legacy_omens: false,
+            auto_ilvl: true,
+            auto_base: true,
+            check_trade_bases: false,
+            mc_rollouts: 500,
+            max_states: 2_000,
+        };
+        let err_crafted = select_optimal_base_and_ilvl(&req_crafted, &catalog, &[], &prices, &dto)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_crafted.contains("Костяной жезл") && !err_crafted.contains("no_chaos_spell_mods"),
+            "auto_base must NOT blame skipped Bone Wand, got: {err_crafted}"
+        );
+        assert!(
+            err_crafted.contains("крафтовых мода") && err_crafted.contains("Patch 0.5/1.0"),
+            "expected explicit Patch 0.5/1.0 crafted-mod cap error, got: {err_crafted}"
+        );
+
+        // Case 2: K-of-N `2 of 2` group containing two crafted-only mods -> MUST also detect crafted cap!
+        let mut req_kofn = req_crafted.clone();
+        req_kofn.required = vec![SolveModReqInput {
+            mod_group: chaos_mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: None,
+        }];
+        req_kofn.groups = vec![SolveGroupReqInput {
+            required_count: 2,
+            requirements: vec![
+                SolveModReqInput {
+                    mod_group: alloy_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: ess_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+            ],
+        }];
+        let err_kofn = select_optimal_base_and_ilvl(&req_kofn, &catalog, &[], &prices, &dto)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_kofn.contains("крафтовых мода") && err_kofn.contains("Patch 0.5/1.0"),
+            "expected crafted-mod cap error for 2-of-2 K-of-N group, got: {err_kofn}"
+        );
+
+        // Case 3: Mutually incompatible Chaos + Fire across ALL bases with `auto_base = true`
+        // -> MUST report class-wide incompatibility, NEVER blame a single skipped base!
+        let mut req_conflict = req_crafted;
+        req_conflict.required = vec![
+            SolveModReqInput {
+                mod_group: chaos_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+            SolveModReqInput {
+                mod_group: fire_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+        let err_conflict =
+            select_optimal_base_and_ilvl(&req_conflict, &catalog, &[], &prices, &dto)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            !err_conflict.contains("Костяной жезл")
+                && !err_conflict.contains("Выберите другую базу"),
+            "auto_base class-wide conflict must NOT blame single base, got: {err_conflict}"
+        );
+        assert!(
+            err_conflict.contains("Ни одна из"),
+            "expected class-wide incompatibility message, got: {err_conflict}"
+        );
     }
 }
