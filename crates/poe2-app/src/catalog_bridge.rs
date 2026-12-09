@@ -7,7 +7,8 @@ use poe2_core::{
 };
 use poe2_data::{
     BaseItemRecord, CatalogData, ModRecord, ModStatBound, ResolvedWeight, WeightConfidence,
-    WeightEntry, clean_ggg_ru_text, dds_path_to_png_filename, resolve_effective_weight,
+    WeightEntry, calibrated_tier_weight, clean_ggg_ru_text, dds_path_to_png_filename,
+    is_craftable_base_item, resolve_effective_weight,
 };
 use poe2_market::MarketPrices;
 use poe2_solver::{
@@ -18,11 +19,236 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-const DEFAULT_UNKNOWN_WEIGHT: f64 = 500.0;
 const DOMAIN_ITEM: i32 = 1;
 const DOMAIN_UNVEILED: i32 = 28;
 const GEN_PREFIX: i32 = 1;
 const GEN_SUFFIX: i32 = 2;
+
+/// Static metadata describing a supported craftable `PoE` 2 item class.
+#[derive(Copy, Clone, Debug)]
+pub struct ItemClassSpec {
+    pub id: &'static str,
+    pub name_en: &'static str,
+    pub name_ru: &'static str,
+    pub trade_category: &'static str,
+    pub primary_base_tag: &'static str,
+    pub abyssal_bone_keys: &'static [&'static str],
+    pub white_base_div_est: f64,
+    pub clipboard_aliases: &'static [&'static str],
+}
+
+const JAWBONE_KEYS: &[&str] = &["preserved-jawbone", "gnawed-jawbone", "ancient-jawbone"];
+const RIB_KEYS: &[&str] = &["preserved-rib", "gnawed-rib", "ancient-rib"];
+const COLLARBONE_KEYS: &[&str] = &[
+    "preserved-collarbone",
+    "gnawed-collarbone",
+    "ancient-collarbone",
+];
+
+/// All 16 supported craftable `PoE` 2 item classes mapped to live `ItemClasses.datc64` IDs,
+/// Trade2 categories, Abyssal Bone types, and EN/RU localization.
+pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
+    ItemClassSpec {
+        id: "Wand",
+        name_en: "Wands",
+        name_ru: "Жезлы",
+        trade_category: "weapon.wand",
+        primary_base_tag: "wand",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.25,
+        clipboard_aliases: &["Wand", "Wands", "Жезл", "Жезлы"],
+    },
+    ItemClassSpec {
+        id: "Staff",
+        name_en: "Staves",
+        name_ru: "Посохи",
+        trade_category: "weapon.staff",
+        primary_base_tag: "staff",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &["Staff", "Staves", "Посох", "Посохи"],
+    },
+    ItemClassSpec {
+        id: "Sceptre",
+        name_en: "Sceptres",
+        name_ru: "Скипетры",
+        trade_category: "weapon.sceptre",
+        primary_base_tag: "sceptre",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &["Sceptre", "Sceptres", "Скипетр", "Скипетры"],
+    },
+    ItemClassSpec {
+        id: "Focus",
+        name_en: "Foci",
+        name_ru: "Фокусы",
+        trade_category: "armour.focus",
+        primary_base_tag: "focus",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &["Focus", "Foci", "Фокус", "Фокусы"],
+    },
+    ItemClassSpec {
+        id: "Ring",
+        name_en: "Rings",
+        name_ru: "Кольца",
+        trade_category: "accessory.ring",
+        primary_base_tag: "ring",
+        abyssal_bone_keys: COLLARBONE_KEYS,
+        white_base_div_est: 0.25,
+        clipboard_aliases: &["Ring", "Rings", "Кольцо", "Кольца"],
+    },
+    ItemClassSpec {
+        id: "Amulet",
+        name_en: "Amulets",
+        name_ru: "Амулеты",
+        trade_category: "accessory.amulet",
+        primary_base_tag: "amulet",
+        abyssal_bone_keys: COLLARBONE_KEYS,
+        white_base_div_est: 0.25,
+        clipboard_aliases: &["Amulet", "Amulets", "Амулет", "Амулеты"],
+    },
+    ItemClassSpec {
+        id: "Belt",
+        name_en: "Belts",
+        name_ru: "Пояса",
+        trade_category: "accessory.belt",
+        primary_base_tag: "belt",
+        abyssal_bone_keys: COLLARBONE_KEYS,
+        white_base_div_est: 0.15,
+        clipboard_aliases: &["Belt", "Belts", "Пояс", "Пояса"],
+    },
+    ItemClassSpec {
+        id: "Bow",
+        name_en: "Bows",
+        name_ru: "Луки",
+        trade_category: "weapon.bow",
+        primary_base_tag: "bow",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.25,
+        clipboard_aliases: &["Bow", "Bows", "Лук", "Луки"],
+    },
+    ItemClassSpec {
+        id: "Crossbow",
+        name_en: "Crossbows",
+        name_ru: "Арбалеты",
+        trade_category: "weapon.crossbow",
+        primary_base_tag: "crossbow",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &["Crossbow", "Crossbows", "Арбалет", "Арбалеты"],
+    },
+    ItemClassSpec {
+        id: "Warstaff",
+        name_en: "Quarterstaves",
+        name_ru: "Боевые посохи",
+        trade_category: "weapon.warstaff",
+        primary_base_tag: "warstaff",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &[
+            "Warstaff",
+            "Quarterstaff",
+            "Quarterstaves",
+            "Боевой посох",
+            "Боевые посохи",
+        ],
+    },
+    ItemClassSpec {
+        id: "Helmet",
+        name_en: "Helmets",
+        name_ru: "Шлемы",
+        trade_category: "armour.helmet",
+        primary_base_tag: "helmet",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.15,
+        clipboard_aliases: &["Helmet", "Helmets", "Шлем", "Шлемы"],
+    },
+    ItemClassSpec {
+        id: "Body Armour",
+        name_en: "Body Armours",
+        name_ru: "Доспехи",
+        trade_category: "armour.chest",
+        primary_base_tag: "body_armour",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.25,
+        clipboard_aliases: &[
+            "Body Armour",
+            "Body Armours",
+            "Доспех",
+            "Доспехи",
+            "Нательные доспехи",
+        ],
+    },
+    ItemClassSpec {
+        id: "Gloves",
+        name_en: "Gloves",
+        name_ru: "Перчатки",
+        trade_category: "armour.gloves",
+        primary_base_tag: "gloves",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.15,
+        clipboard_aliases: &["Gloves", "Перчатки"],
+    },
+    ItemClassSpec {
+        id: "Boots",
+        name_en: "Boots",
+        name_ru: "Сапоги",
+        trade_category: "armour.boots",
+        primary_base_tag: "boots",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.15,
+        clipboard_aliases: &["Boots", "Сапоги", "Обувь"],
+    },
+    ItemClassSpec {
+        id: "Quiver",
+        name_en: "Quivers",
+        name_ru: "Колчаны",
+        trade_category: "armour.quiver",
+        primary_base_tag: "quiver",
+        abyssal_bone_keys: JAWBONE_KEYS,
+        white_base_div_est: 0.2,
+        clipboard_aliases: &["Quiver", "Quivers", "Колчан", "Колчаны"],
+    },
+    ItemClassSpec {
+        id: "Shield",
+        name_en: "Shields",
+        name_ru: "Щиты",
+        trade_category: "armour.shield",
+        primary_base_tag: "shield",
+        abyssal_bone_keys: RIB_KEYS,
+        white_base_div_est: 0.15,
+        clipboard_aliases: &["Shield", "Shields", "Щит", "Щиты"],
+    },
+];
+
+/// Looks up a craftable item class specification by canonical ID, English/Russian name, or alias.
+#[must_use]
+pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ITEM_CLASS_SPECS.iter().find(|s| {
+        s.id.eq_ignore_ascii_case(trimmed)
+            || s.name_en.eq_ignore_ascii_case(trimmed)
+            || s.name_ru.eq_ignore_ascii_case(trimmed)
+            || s.clipboard_aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(trimmed))
+    })
+}
+
+/// Summary of an available craftable item class returned by `GET /api/catalog/classes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemClassSummaryDto {
+    pub id: String,
+    pub name_en: String,
+    pub name_ru: String,
+    pub base_count: usize,
+    pub mod_count: usize,
+    pub trade_category: String,
+}
 
 /// Serialized Wand base item for UI selection and tooltip display.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,15 +322,39 @@ pub struct CatalogCurrencyDto {
     pub price_div: f64,
 }
 
-/// Full Wand catalog payload returned by `GET /api/catalog/wands`.
+fn default_wand_class_id() -> String {
+    "Wand".to_owned()
+}
+fn default_wand_name_en() -> String {
+    "Wands".to_owned()
+}
+fn default_wand_name_ru() -> String {
+    "Жезлы".to_owned()
+}
+fn default_wand_trade_cat() -> String {
+    "weapon.wand".to_owned()
+}
+
+/// Full item-class catalog payload returned by `GET /api/catalog/items` and `GET /api/catalog/wands`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WandCatalogDto {
+    #[serde(default = "default_wand_class_id")]
+    pub item_class_id: String,
+    #[serde(default = "default_wand_name_en")]
+    pub item_class_name_en: String,
+    #[serde(default = "default_wand_name_ru")]
+    pub item_class_name_ru: String,
+    #[serde(default = "default_wand_trade_cat")]
+    pub trade_category: String,
     pub bases: Vec<WandBaseDto>,
     pub families: Vec<WandModFamilyDto>,
     pub currencies: Vec<CatalogCurrencyDto>,
     pub divine_to_exalted: f64,
     pub unknown_weight_tiers: usize,
 }
+
+/// Alias for [`WandCatalogDto`] in multi-class code.
+pub type ItemCatalogDto = WandCatalogDto;
 
 /// Single required or group mod condition from the UI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,6 +395,8 @@ pub struct CustomEntryOfferInput {
 /// Exact Trade2 search filter matching a Break-Even candidate offer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BreakEvenTradeFilterDto {
+    #[serde(default)]
+    pub trade_category: Option<String>,
     pub base_name: Option<String>,
     pub rarity: Option<String>,
     pub min_ilvl: u8,
@@ -187,6 +439,8 @@ pub struct CurrentItemInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolveRequest {
     #[serde(default)]
+    pub item_class: Option<String>,
+    #[serde(default)]
     pub allowed_base_keys: Vec<String>,
     #[serde(default)]
     pub allowed_base_ids: Vec<u16>,
@@ -208,6 +462,8 @@ pub struct SolveRequest {
     pub trade_time_penalty: f64,
     #[serde(default = "default_sensitivity_pct")]
     pub sensitivity_pct: f64,
+    #[serde(default)]
+    pub salvage_good_miss_ex: f64,
     #[serde(default = "default_true")]
     pub allow_homogenising: bool,
     #[serde(default = "default_true")]
@@ -270,6 +526,10 @@ pub struct AmbiguousClipboardMod {
 pub struct ClipboardMatchResponse {
     pub parsed: ParsedClipboardItem,
     pub is_wand: bool,
+    #[serde(default)]
+    pub detected_item_class: Option<String>,
+    #[serde(default)]
+    pub is_craftable_class: bool,
     pub matched_base_id: Option<u16>,
     pub matched_base_name_en: Option<String>,
     pub matched_base_name_ru: Option<String>,
@@ -539,6 +799,51 @@ pub fn stat_series_labels(
                 ))
             }
             "additional_intelligence" => Some(("Intelligence", "Интеллект")),
+            "additional_strength" => Some(("Strength", "Сила")),
+            "additional_dexterity" => Some(("Dexterity", "Ловкость")),
+            "additional_all_attributes" => Some(("All Attributes", "Все характеристики")),
+            "base_maximum_life" => Some(("Maximum Life", "Максимум здоровья")),
+            "base_maximum_energy_shield" | "local_energy_shield" => {
+                Some(("Maximum Energy Shield", "Максимум энергетического щита"))
+            }
+            "local_energy_shield_+%" => Some(("Increased Energy Shield", "Увеличение энерг. щита")),
+            "local_physical_damage_reduction_rating" => Some(("Armour", "Броня")),
+            "local_physical_damage_reduction_rating_+%" => {
+                Some(("Increased Armour", "Увеличение брони"))
+            }
+            "local_evasion_rating" | "base_evasion_rating" => Some(("Evasion Rating", "Уклонение")),
+            "local_evasion_rating_+%" => Some(("Increased Evasion", "Увеличение уклонения")),
+            "base_fire_damage_resistance_%" => Some(("Fire Resistance", "Сопротивление огню")),
+            "base_cold_damage_resistance_%" => Some(("Cold Resistance", "Сопротивление холоду")),
+            "base_lightning_damage_resistance_%" => {
+                Some(("Lightning Resistance", "Сопротивление молнии"))
+            }
+            "base_chaos_damage_resistance_%" => Some(("Chaos Resistance", "Сопротивление хаосу")),
+            "base_resist_all_elements_%" => {
+                Some(("All Elemental Resistances", "Сопротивление всем стихиям"))
+            }
+            "base_movement_velocity_+%" => Some(("Movement Speed", "Скорость передвижения")),
+            "base_spirit" | "local_spirit" => Some(("Spirit", "Дух")),
+            "local_spirit_+%" => Some(("Increased Spirit", "Увеличение духа")),
+            "attack_speed_+%" | "local_attack_speed_+%" => {
+                Some(("Increased Attack Speed", "Скорость атаки"))
+            }
+            "projectile_skill_gem_level_+" => {
+                Some(("+Level of Projectile Skills", "+Уровень умений снарядов"))
+            }
+            "melee_skill_gem_level_+" => {
+                Some(("+Level of Melee Skills", "+Уровень умений ближнего боя"))
+            }
+            "minion_skill_gem_level_+" => {
+                Some(("+Level of Minion Skills", "+Уровень умений приспешников"))
+            }
+            "life_regeneration_rate_per_minute_%" | "base_life_regeneration_rate_per_minute" => {
+                Some(("Life Regeneration", "Регенерация здоровья"))
+            }
+            "item_found_rarity_+%" => Some((
+                "Increased Rarity of Items Found",
+                "Редкость найденных предметов",
+            )),
             "spell_area_of_effect_+%" => {
                 Some(("Increased Spell Area of Effect", "Область действия чар"))
             }
@@ -624,7 +929,6 @@ pub fn stat_series_labels(
             )),
             "light_radius_+%" => Some(("Increased Light Radius", "Радиус обзора")),
             "local_accuracy_rating" => Some(("Accuracy Rating", "Меткость")),
-            "local_attack_speed_+%" => Some(("Increased Attack Speed", "Скорость атаки")),
             "local_attribute_requirements_+%" => Some((
                 "Reduced Attribute Requirements",
                 "Снижение требований к характеристикам",
@@ -698,23 +1002,22 @@ fn format_roll_summary(stats: &[ModStatBound]) -> String {
 /// Returns `true` if `b` is a craftable (non-unique-only) `PoE` 2 Wand base item.
 #[must_use]
 pub fn is_craftable_wand_base(b: &BaseItemRecord) -> bool {
-    if !b.item_class_id.eq_ignore_ascii_case("Wand") {
-        return false;
-    }
-    if b.name_en.trim().is_empty() {
-        return false;
-    }
-    !b.id.to_ascii_lowercase().contains("unique")
+    b.item_class_id.eq_ignore_ascii_case("Wand") && is_craftable_base_item(b)
 }
 
-/// Returns craftable Wand bases sorted deterministically by `(drop_level, id)` and deduplicated
-/// by canonical English base name.
+/// Returns craftable base items for `item_class_id`, sorted deterministically by
+/// `(drop_level, id)` and deduplicated by canonical English base name.
 #[must_use]
-pub fn wand_bases_sorted(catalog: &CatalogData) -> Vec<&BaseItemRecord> {
+pub fn bases_sorted_for_class<'a>(
+    catalog: &'a CatalogData,
+    item_class_id: &str,
+) -> Vec<&'a BaseItemRecord> {
     let mut bases: Vec<&BaseItemRecord> = catalog
         .base_items
         .iter()
-        .filter(|b| is_craftable_wand_base(b))
+        .filter(|b| {
+            b.item_class_id.eq_ignore_ascii_case(item_class_id) && is_craftable_base_item(b)
+        })
         .collect();
     bases.sort_by(|a, b| {
         a.drop_level
@@ -724,6 +1027,57 @@ pub fn wand_bases_sorted(catalog: &CatalogData) -> Vec<&BaseItemRecord> {
     let mut seen_names = HashSet::with_capacity(bases.len());
     bases.retain(|b| seen_names.insert(b.name_en.trim().to_ascii_lowercase()));
     bases
+}
+
+/// Returns craftable Wand bases sorted deterministically by `(drop_level, id)` and deduplicated
+/// by canonical English base name.
+#[must_use]
+pub fn wand_bases_sorted(catalog: &CatalogData) -> Vec<&BaseItemRecord> {
+    bases_sorted_for_class(catalog, "Wand")
+}
+
+/// Lists all available craftable item classes present in `catalog` with base & eligible mod counts.
+#[must_use]
+pub fn list_craftable_classes(
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+) -> Vec<ItemClassSummaryDto> {
+    let mut out = Vec::with_capacity(ITEM_CLASS_SPECS.len());
+    for spec in ITEM_CLASS_SPECS {
+        let bases = bases_sorted_for_class(catalog, spec.id);
+        if bases.is_empty() {
+            continue;
+        }
+        // Fast representative tag union across bases in this class for eligible mod counting.
+        let mut unique_tag_sets: Vec<&[String]> = Vec::new();
+        for b in &bases {
+            if !unique_tag_sets.contains(&b.tags.as_slice()) {
+                unique_tag_sets.push(&b.tags);
+            }
+        }
+        let mod_count = catalog
+            .mods
+            .iter()
+            .filter(|m| {
+                (m.domain == DOMAIN_ITEM || m.domain == DOMAIN_UNVEILED)
+                    && (m.generation_type == GEN_PREFIX || m.generation_type == GEN_SUFFIX)
+                    && !m.is_essence_only
+                    && unique_tag_sets
+                        .iter()
+                        .any(|tags| resolve_effective_weight(m, tags, weights).is_eligible())
+            })
+            .count();
+
+        out.push(ItemClassSummaryDto {
+            id: spec.id.to_owned(),
+            name_en: spec.name_en.to_owned(),
+            name_ru: spec.name_ru.to_owned(),
+            base_count: bases.len(),
+            mod_count,
+            trade_category: spec.trade_category.to_owned(),
+        });
+    }
+    out
 }
 
 fn fallback_wand_implicit_skill(base_id: &str) -> Option<(&'static str, &'static str)> {
@@ -781,14 +1135,19 @@ fn wand_tag_restriction_labels(tags: &[String]) -> (Vec<String>, Vec<String>) {
     (en, ru)
 }
 
-fn is_wand_essence_mod(catalog: &CatalogData, mod_id: &str) -> Option<(String, String)> {
+fn essence_targets_item_class(em: &poe2_data::EssenceModRecord, item_class_id: &str) -> bool {
+    em.target_item_classes
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(item_class_id))
+}
+
+fn is_class_essence_mod(
+    catalog: &CatalogData,
+    item_class_id: &str,
+    mod_id: &str,
+) -> Option<(String, String)> {
     for em in &catalog.essence_mods {
-        let targets_wand = em.target_item_classes.iter().any(|c| {
-            c.eq_ignore_ascii_case("Wand")
-                || c.eq_ignore_ascii_case("OneHand")
-                || c.eq_ignore_ascii_case("Weapon")
-        });
-        if !targets_wand {
+        if !essence_targets_item_class(em, item_class_id) {
             continue;
         }
         let matches = em.mod_id.as_deref() == Some(mod_id)
@@ -808,7 +1167,7 @@ fn is_wand_essence_mod(catalog: &CatalogData, mod_id: &str) -> Option<(String, S
     None
 }
 
-fn resolve_wand_mod_weight(
+fn resolve_item_mod_weight(
     m: &ModRecord,
     base_tags: &[String],
     weights: &[WeightEntry],
@@ -829,16 +1188,32 @@ fn stat_signature_of(m: &ModRecord) -> String {
     ids.join("+")
 }
 
-/// Builds the complete UI Wand catalog DTO from active SQLite snapshot, weights, prices, and icons.
+/// Builds the complete UI Wand catalog DTO (wrapper around [`build_item_catalog_dto`] for `"Wand"`).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_wand_catalog_dto(
     catalog: &CatalogData,
     weights: &[WeightEntry],
     prices: &MarketPrices,
     data_dir: &Path,
 ) -> WandCatalogDto {
-    let raw_bases = wand_bases_sorted(catalog);
+    build_item_catalog_dto("Wand", catalog, weights, prices, data_dir)
+}
+
+/// Builds the complete UI item-class catalog DTO from active SQLite snapshot, weights, prices,
+/// and extracted PNG icons for any craftable `PoE` 2 item class.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_item_catalog_dto(
+    item_class_id: &str,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+) -> WandCatalogDto {
+    let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+    let raw_bases = bases_sorted_for_class(catalog, spec.id);
+    let is_wand_class = spec.id.eq_ignore_ascii_case("Wand");
+
     let bases: Vec<WandBaseDto> = raw_bases
         .iter()
         .enumerate()
@@ -850,7 +1225,7 @@ pub fn build_wand_catalog_dto(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| b.name_en.clone());
             let (implicit_mods_en, implicit_mods_ru) = if b.implicit_mods_en.is_empty() {
-                if let Some((en, ru)) = fallback_wand_implicit_skill(&b.id) {
+                if is_wand_class && let Some((en, ru)) = fallback_wand_implicit_skill(&b.id) {
                     (vec![en.to_owned()], vec![ru.to_owned()])
                 } else {
                     (Vec::new(), Vec::new())
@@ -883,23 +1258,25 @@ pub fn build_wand_catalog_dto(
         })
         .collect();
 
-    // Generic reference wand tags (base without elemental `no_*` bans, fallback to `["wand","onehand","weapon","default"]`).
-    let generic_wand_tags: Vec<String> = raw_bases
+    // Generic reference tags (base without elemental `no_*` bans, fallback to class primary tag).
+    let generic_class_tags: Vec<String> = raw_bases
         .iter()
         .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+        .or_else(|| raw_bases.first())
         .map_or_else(
-            || {
-                vec![
-                    "wand".to_owned(),
-                    "onehand".to_owned(),
-                    "weapon".to_owned(),
-                    "default".to_owned(),
-                ]
-            },
+            || vec![spec.primary_base_tag.to_owned(), "default".to_owned()],
             |b| b.tags.clone(),
         );
 
-    // Group eligible Wand mods into `(slot, primary_family, stat_sig)` series.
+    // Deduplicate unique base tag slices once so multi-base classes check eligibility in O(unique_tag_sets).
+    let mut unique_tag_sets: Vec<&[String]> = Vec::new();
+    for b in &raw_bases {
+        if !unique_tag_sets.contains(&b.tags.as_slice()) {
+            unique_tag_sets.push(&b.tags);
+        }
+    }
+
+    // Group eligible class mods into `(slot, primary_family, stat_sig)` series.
     let mut grouped: BTreeMap<(u8, String, String), Vec<&ModRecord>> = BTreeMap::new();
     for m in &catalog.mods {
         if m.domain != DOMAIN_ITEM && m.domain != DOMAIN_UNVEILED {
@@ -909,19 +1286,19 @@ pub fn build_wand_catalog_dto(
             continue;
         }
 
-        let ess_match = is_wand_essence_mod(catalog, &m.id);
-        let eligible_any_wand = if ess_match.is_some() {
+        let ess_match = is_class_essence_mod(catalog, spec.id, &m.id);
+        let eligible_any_base = if ess_match.is_some() {
             true
         } else if m.is_essence_only {
             false
-        } else if raw_bases.is_empty() {
-            resolve_wand_mod_weight(m, &generic_wand_tags, weights).is_eligible()
+        } else if unique_tag_sets.is_empty() {
+            resolve_item_mod_weight(m, &generic_class_tags, weights).is_eligible()
         } else {
-            raw_bases
+            unique_tag_sets
                 .iter()
-                .any(|b| resolve_wand_mod_weight(m, &b.tags, weights).is_eligible())
+                .any(|tags| resolve_item_mod_weight(m, tags, weights).is_eligible())
         };
-        if !eligible_any_wand {
+        if !eligible_any_base {
             continue;
         }
 
@@ -996,7 +1373,7 @@ pub fn build_wand_catalog_dto(
         let mut tiers = Vec::with_capacity(mods.len());
         for (idx, m) in mods.iter().enumerate() {
             let tier_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
-            let resolved = resolve_wand_mod_weight(m, &generic_wand_tags, weights);
+            let resolved = resolve_item_mod_weight(m, &generic_class_tags, weights);
             let (weight, source, confidence, manual_override, is_unknown) = match resolved {
                 ResolvedWeight::Known {
                     weight,
@@ -1014,27 +1391,27 @@ pub fn build_wand_catalog_dto(
                 ResolvedWeight::EligibleUnknownWeight { matched_tag } => {
                     unknown_weight_tiers += 1;
                     (
-                        DEFAULT_UNKNOWN_WEIGHT,
-                        format!("unknown_default ({matched_tag})"),
+                        calibrated_tier_weight(m, &mods),
+                        format!("calibrated_curve ({matched_tag})"),
                         WeightConfidence::CalibratedEstimate.as_str().to_owned(),
                         false,
                         true,
                     )
                 }
                 ResolvedWeight::Forbidden { .. } | ResolvedWeight::Missing => {
-                    // Eligible on a specific base (e.g. essence-only or restricted wand).
+                    // Eligible on a specific base (e.g. essence-only or restricted base).
                     let w = if m.is_essence_only {
                         0.0
                     } else {
                         unknown_weight_tiers += 1;
-                        DEFAULT_UNKNOWN_WEIGHT
+                        calibrated_tier_weight(m, &mods)
                     };
                     (
                         w,
                         if m.is_essence_only {
                             "essence_only".to_owned()
                         } else {
-                            "unknown_default".to_owned()
+                            "calibrated_curve".to_owned()
                         },
                         WeightConfidence::CalibratedEstimate.as_str().to_owned(),
                         false,
@@ -1042,7 +1419,7 @@ pub fn build_wand_catalog_dto(
                     )
                 }
             };
-            let ess_names = is_wand_essence_mod(catalog, &m.id);
+            let ess_names = is_class_essence_mod(catalog, spec.id, &m.id);
             let ilvl_req = u8::try_from(m.level.clamp(1, i32::from(u8::MAX))).unwrap_or(1);
             tiers.push(WandModTierDto {
                 tier: tier_num,
@@ -1068,7 +1445,7 @@ pub fn build_wand_catalog_dto(
                 essence_name_ru: ess_names
                     .map(|(_, ru)| clean_ggg_ru_text(&ru))
                     .filter(|s| !s.is_empty()),
-                primary_base_tag: "wand".to_owned(),
+                primary_base_tag: spec.primary_base_tag.to_owned(),
             });
         }
 
@@ -1095,6 +1472,10 @@ pub fn build_wand_catalog_dto(
     let currencies = build_currency_dtos(catalog, prices, data_dir);
 
     WandCatalogDto {
+        item_class_id: spec.id.to_owned(),
+        item_class_name_en: spec.name_en.to_owned(),
+        item_class_name_ru: spec.name_ru.to_owned(),
+        trade_category: spec.trade_category.to_owned(),
         bases,
         families,
         currencies,
@@ -1338,15 +1719,19 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
     }
 }
 
-/// Resolves an extracted PNG icon filename for a solver `PlanStep.action_id`.
+/// Resolves an extracted PNG icon filename for a solver `PlanStep.action_id` for `item_class_id`.
 #[must_use]
-pub fn resolve_action_icon<S: std::hash::BuildHasher>(
+pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
     action_id: &str,
+    item_class_id: &str,
     currency_icons: &HashMap<String, String, S>,
     best_base_icon: Option<&str>,
 ) -> Option<String> {
     if action_id.starts_with("buy_")
-        || matches!(action_id, "enter_market" | "continue_current" | "restart")
+        || matches!(
+            action_id,
+            "enter_market" | "continue_current" | "restart" | "sell_and_restart"
+        )
     {
         return best_base_icon.map(str::to_owned);
     }
@@ -1357,6 +1742,9 @@ pub fn resolve_action_icon<S: std::hash::BuildHasher>(
                 .cloned()
         });
     }
+    let bone_slug = find_item_class_spec(item_class_id)
+        .and_then(|s| s.abyssal_bone_keys.first().copied())
+        .unwrap_or("preserved-jawbone");
     let slug = match action_id {
         "transmute" => Some("orb-of-transmutation"),
         "augment" => Some("orb-of-augmentation"),
@@ -1372,7 +1760,7 @@ pub fn resolve_action_icon<S: std::hash::BuildHasher>(
         "dextral_annul" => Some("omen-of-dextral-annulment"),
         "fracturing_orb" => Some("fracturing-orb"),
         "divine" => Some("divine-orb"),
-        "abyssal_desecration" | "resolve_desecration_roll" => Some("preserved-jawbone"),
+        "abyssal_desecration" | "resolve_desecration_roll" => Some(bone_slug),
         id if id.starts_with("sinistral_") => Some("omen-of-sinistral-exaltation"),
         id if id.starts_with("dextral_") => Some("omen-of-dextral-exaltation"),
         id if id.starts_with("greater_omen_") => Some("omen-of-greater-exaltation"),
@@ -1380,6 +1768,16 @@ pub fn resolve_action_icon<S: std::hash::BuildHasher>(
         _ => None,
     };
     slug.and_then(|s| currency_icons.get(s).cloned())
+}
+
+/// Resolves an extracted PNG icon filename for a solver `PlanStep.action_id` (Wand default).
+#[must_use]
+pub fn resolve_action_icon<S: std::hash::BuildHasher>(
+    action_id: &str,
+    currency_icons: &HashMap<String, String, S>,
+    best_base_icon: Option<&str>,
+) -> Option<String> {
+    resolve_action_icon_for_class(action_id, "Wand", currency_icons, best_base_icon)
 }
 
 fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) -> Option<f64> {
@@ -1399,9 +1797,14 @@ fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) ->
         })
 }
 
-/// Converts normalized `MarketPrices` into solver `CurrencyPriceTable` (in Exalted Orbs).
+/// Converts normalized `MarketPrices` into solver `CurrencyPriceTable` (in Exalted Orbs)
+/// using the Abyssal Bone currency matching `item_class_id`.
 #[must_use]
-pub fn market_to_price_table(prices: &MarketPrices) -> CurrencyPriceTable {
+pub fn market_to_price_table_for_class(
+    prices: &MarketPrices,
+    item_class_id: &str,
+) -> CurrencyPriceTable {
+    let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
     let def = CurrencyPriceTable::default();
     let get = |keys: &[&str], fallback: f64| -> f64 {
         for &k in keys {
@@ -1443,11 +1846,14 @@ pub fn market_to_price_table(prices: &MarketPrices) -> CurrencyPriceTable {
         omen_sinistral_annul: get(&["omen-of-sinistral-annulment"], def.omen_sinistral_annul),
         omen_dextral_annul: get(&["omen-of-dextral-annulment"], def.omen_dextral_annul),
         omen_whittling: get(&["omen-of-whittling"], def.omen_whittling),
-        abyssal_bone: get(
-            &["preserved-jawbone", "gnawed-jawbone", "ancient-jawbone"],
-            def.abyssal_bone,
-        ),
+        abyssal_bone: get(spec.abyssal_bone_keys, def.abyssal_bone),
     }
+}
+
+/// Converts normalized `MarketPrices` into solver `CurrencyPriceTable` for Wands.
+#[must_use]
+pub fn market_to_price_table(prices: &MarketPrices) -> CurrencyPriceTable {
+    market_to_price_table_for_class(prices, "Wand")
 }
 
 /// Maps `CraftCurrency` back to its canonical slug used in `wallet` and `CatalogCurrencyDto`.
@@ -1475,7 +1881,22 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::AbyssalBone => "preserved-jawbone",
         CraftCurrency::Essence(_) => "essence",
         CraftCurrency::EntryBase(_) => "entry-base",
+        CraftCurrency::SalvageCredit => "salvage-credit",
     }
+}
+
+/// Maps `CraftCurrency` to its class-appropriate slug (resolving Jawbone / Rib / Collarbone).
+#[must_use]
+pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &'static str {
+    if c == CraftCurrency::AbyssalBone {
+        let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
+        return spec
+            .abyssal_bone_keys
+            .first()
+            .copied()
+            .unwrap_or("preserved-jawbone");
+    }
+    craft_currency_slug(c)
 }
 
 /// Resolves canonical sorted target base IDs for a [`SolveRequest`].
@@ -1553,24 +1974,25 @@ pub fn build_solve_inputs_for_base(
         .unwrap_or(req.ilvl)
         .clamp(1, 100);
 
+    let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
     let selected_base_tags: Vec<String> = dto
         .bases
         .iter()
         .find(|b| b.base_id == selected_base_id)
         .map_or_else(
-            || vec!["wand".to_owned(), "onehand".to_owned(), "weapon".to_owned()],
+            || vec![class_spec.primary_base_tag.to_owned(), "default".to_owned()],
             |b| b.tags.clone(),
         );
     let selected_base_name_en = dto
         .bases
         .iter()
         .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| "Wand".to_owned(), |b| b.name_en.clone());
+        .map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
     let selected_base_name_ru = dto
         .bases
         .iter()
         .find(|b| b.base_id == selected_base_id)
-        .map_or_else(|| "Жезл".to_owned(), |b| b.name_ru.clone());
+        .map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
 
     let mod_by_id: HashMap<&str, &ModRecord> =
         catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -1611,15 +2033,24 @@ pub fn build_solve_inputs_for_base(
         let thresholds = roll_thresholds.get(&fam.mod_group).map(Vec::as_slice);
         let mut any_split = false;
 
+        // Collect all raw ModRecords in this family once so `calibrated_tier_weight` matches DTO identically.
+        let family_raw_mods: Vec<&ModRecord> = fam
+            .tiers
+            .iter()
+            .filter_map(|t| mod_by_id.get(t.mod_id.as_str()).copied())
+            .collect();
+
         for t in &fam.tiers {
             mod_id_to_group_tier.insert(t.mod_id.clone(), (fam.mod_group, t.tier));
             let Some(&raw_mod) = mod_by_id.get(t.mod_id.as_str()) else {
                 continue;
             };
-            let resolved = resolve_wand_mod_weight(raw_mod, &selected_base_tags, weights);
+            let resolved = resolve_item_mod_weight(raw_mod, &selected_base_tags, weights);
             let eff_w = match resolved {
                 ResolvedWeight::Known { weight, .. } => weight,
-                ResolvedWeight::EligibleUnknownWeight { .. } => DEFAULT_UNKNOWN_WEIGHT,
+                ResolvedWeight::EligibleUnknownWeight { .. } => {
+                    calibrated_tier_weight(raw_mod, &family_raw_mods)
+                }
                 ResolvedWeight::Forbidden { .. } | ResolvedWeight::Missing => 0.0,
             };
 
@@ -1667,17 +2098,12 @@ pub fn build_solve_inputs_for_base(
         });
     }
 
-    // Build Essences targeting Wand mods present in our families, inspecting BOTH `mod_id` and
-    // ALL `outcome_mod_ids` so multi-outcome essences (e.g. Essence of the Infinite) keep their Wand mod.
+    // Build Essences targeting mods for this item class, inspecting BOTH `mod_id` and
+    // ALL `outcome_mod_ids` so multi-outcome essences preserve their class-specific mod.
     let mut essences = Vec::new();
     let mut seen_ess_targets: HashSet<(String, u16, u8)> = HashSet::new();
     for em in &catalog.essence_mods {
-        let targets_wand = em.target_item_classes.iter().any(|c| {
-            c.eq_ignore_ascii_case("Wand")
-                || c.eq_ignore_ascii_case("OneHand")
-                || c.eq_ignore_ascii_case("Weapon")
-        });
-        if !targets_wand {
+        if !essence_targets_item_class(em, class_spec.id) {
             continue;
         }
         let Some(ess) = catalog
@@ -1703,42 +2129,52 @@ pub fn build_solve_inputs_for_base(
             .filter(|p| p.is_finite() && *p > 0.0)
             .unwrap_or(if ess.is_perfect { 75.0 } else { 25.0 });
 
+        // Collect ALL eligible outcomes for this Essence on this base into a SINGLE EssenceSpec so
+        // multi-outcome Essences (e.g. `Essence of the Infinite` on Rings -> Str/Dex/Int) roll
+        // uniformly across their valid targets instead of becoming separate guaranteed actions!
+        // Essence applicability checks explicit non-`default` base-tag bans (e.g. `no_lightning_spell_mods`),
+        // NOT `default = 0` (which Essence-only mods like `EssenceGlobalDefences1` have by design).
+        let mut valid_targets: Vec<(u16, u8)> = Vec::new();
         for mid in candidate_mod_ids {
             let Some(&(target_group, target_tier)) = mod_id_to_group_tier.get(mid) else {
                 continue;
             };
-            // Skip essence outcomes explicitly forbidden by the selected Wand base tags.
             if let Some(&raw_mod) = mod_by_id.get(mid)
-                && matches!(
-                    resolve_wand_mod_weight(raw_mod, &selected_base_tags, weights),
-                    ResolvedWeight::Forbidden { .. }
-                )
+                && is_essence_mod_banned_on_base(raw_mod, &selected_base_tags)
             {
                 continue;
             }
-            if !seen_ess_targets.insert((slug.clone(), target_group, target_tier)) {
-                continue;
+            if !valid_targets.contains(&(target_group, target_tier)) {
+                valid_targets.push((target_group, target_tier));
             }
-            essences.push(EssenceSpec {
-                id: slug.clone(),
-                name_en: ess.name_en.clone(),
-                name_ru: ess
-                    .name_ru
-                    .as_deref()
-                    .map(clean_ggg_ru_text)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ess.name_en.clone()),
-                mode: if ess.is_perfect {
-                    EssenceMode::ReplaceOnRare
-                } else {
-                    EssenceMode::UpgradeMagicToRare
-                },
-                target_mod_group: target_group,
-                target_tier,
-                target_roll_class: None,
-                price,
-            });
         }
+        let Some(&(primary_group, primary_tier)) = valid_targets.first() else {
+            continue;
+        };
+        if !seen_ess_targets.insert((slug.clone(), primary_group, primary_tier)) {
+            continue;
+        }
+        let alt_targets = valid_targets[1..].to_vec();
+        essences.push(EssenceSpec {
+            id: slug,
+            name_en: ess.name_en.clone(),
+            name_ru: ess
+                .name_ru
+                .as_deref()
+                .map(clean_ggg_ru_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ess.name_en.clone()),
+            mode: if ess.is_perfect {
+                EssenceMode::ReplaceOnRare
+            } else {
+                EssenceMode::UpgradeMagicToRare
+            },
+            target_mod_group: primary_group,
+            target_tier: primary_tier,
+            alt_targets,
+            target_roll_class: None,
+            price,
+        });
     }
 
     // Validate that every requested required mod can actually roll on this base / ilvl / roll bound
@@ -1788,7 +2224,7 @@ pub fn build_solve_inputs_for_base(
         allowed_bases: vec![selected_base_id],
     };
 
-    let price_table = market_to_price_table(prices);
+    let price_table = market_to_price_table_for_class(prices, class_spec.id);
     let div_rate = price_table.divine_to_exalted.max(1.0);
 
     // Always keep default baseline offers (White Base + reachable Fractured candidates)
@@ -1803,6 +2239,7 @@ pub fn build_solve_inputs_for_base(
         &split_families,
         &roll_thresholds,
         div_rate,
+        class_spec.white_base_div_est,
     );
     for o in &req.entry_offers {
         if let Some(ref bn) = o.base_name
@@ -1883,6 +2320,11 @@ pub fn build_solve_inputs_for_base(
     } else {
         req.budget * div_rate
     };
+    if !req.salvage_good_miss_ex.is_finite() || req.salvage_good_miss_ex < 0.0 {
+        return Err(AppError::BadRequest(
+            "salvage_good_miss_ex must be finite and non-negative".to_owned(),
+        ));
+    }
     let config = CraftSolveConfig {
         budget: budget_ex,
         budget_buckets: 80,
@@ -1891,13 +2333,14 @@ pub fn build_solve_inputs_for_base(
         mc_rollouts: req.mc_rollouts.clamp(500, 30_000),
         mc_seed: 0x5EED_CAFE_1234_5678,
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
+        salvage_good_miss_ex: req.salvage_good_miss_ex.max(0.0),
         ..CraftSolveConfig::default()
     };
 
     Ok((pool, config))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn validate_required_mods_on_base(
     req: &SolveRequest,
     effective_ilvl: u8,
@@ -1953,25 +2396,37 @@ fn validate_required_mods_on_base(
             if let Some(st) = dto_tier.stats.first() {
                 max_possible_roll = Some(max_possible_roll.map_or(st.max, |cur| cur.max(st.max)));
             }
-            if let Some(&raw_mod) = mod_by_id.get(dto_tier.mod_id.as_str())
+            let has_essence_source = essences.iter().any(|e| {
+                (e.target_mod_group == fam.mod_group && e.target_tier == dto_tier.tier)
+                    || e.alt_targets
+                        .iter()
+                        .any(|&(mg, tier)| mg == fam.mod_group && tier == dto_tier.tier)
+            });
+            let is_base_forbidden = if let Some(&raw_mod) = mod_by_id.get(dto_tier.mod_id.as_str())
                 && let ResolvedWeight::Forbidden { matched_tag } =
-                    resolve_wand_mod_weight(raw_mod, base_tags, weights)
+                    resolve_item_mod_weight(raw_mod, base_tags, weights)
             {
                 forbidden_tag = Some(matched_tag);
+                true
+            } else {
+                false
+            };
+            // If an Essence explicitly provides this mod on this base (already checked against
+            // non-`default` base bans), allow it even when natural spawn weight has `default=0`!
+            if is_base_forbidden && !has_essence_source {
                 continue;
             }
             let Some(stier) = solver_fam.tiers.iter().find(|t| t.tier == dto_tier.tier) else {
                 continue;
             };
-            let has_source = stier.weight > 0.0
-                || (req.allow_desecration && stier.desecration_weight > 0.0)
-                || essences
-                    .iter()
-                    .any(|e| e.target_mod_group == fam.mod_group && e.target_tier == dto_tier.tier);
+            let has_source = has_essence_source
+                || (!is_base_forbidden
+                    && (stier.weight > 0.0
+                        || (req.allow_desecration && stier.desecration_weight > 0.0)));
             if !has_source {
                 continue;
             }
-            if stier.ilvl_req > effective_ilvl {
+            if !has_essence_source && stier.ilvl_req > effective_ilvl {
                 min_needed_ilvl =
                     Some(min_needed_ilvl.map_or(stier.ilvl_req, |cur| cur.min(stier.ilvl_req)));
                 continue;
@@ -1988,7 +2443,7 @@ fn validate_required_mods_on_base(
         if !any_rollable {
             if let Some(tag) = forbidden_tag {
                 return Err(AppError::Unreachable(format!(
-                    "Мод «{}» запрещён на базе «{base_name_ru}» (тег {tag}). Выберите другую базу жезла.",
+                    "Мод «{}» запрещён на базе «{base_name_ru}» (тег {tag}). Выберите другую базу.",
                     fam.label_ru
                 )));
             }
@@ -2074,6 +2529,7 @@ pub fn build_break_even_trade_filters(
             map.insert(
                 be.offer_id.clone(),
                 BreakEvenTradeFilterDto {
+                    trade_category: Some(dto.trade_category.clone()),
                     base_name: Some(best_base_name_en.to_owned()),
                     rarity: Some("normal".to_owned()),
                     min_ilvl: effective_ilvl,
@@ -2101,15 +2557,24 @@ pub fn build_break_even_trade_filters(
                 (None, Some(t_min)) => Some(f64::from(t_min)),
                 (None, None) => None,
             };
+            let (fractured_mod, fractured_min_value) =
+                if poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)
+                    .is_some()
+                {
+                    (Some(fam.primary_stat_id.clone()), effective_min)
+                } else {
+                    (None, None)
+                };
             map.insert(
                 be.offer_id.clone(),
                 BreakEvenTradeFilterDto {
+                    trade_category: Some(dto.trade_category.clone()),
                     base_name: Some(best_base_name_en.to_owned()),
                     rarity: None,
                     min_ilvl: effective_ilvl,
                     fractured_only: true,
-                    fractured_mod: Some(fam.primary_stat_id.clone()),
-                    fractured_min_value: effective_min,
+                    fractured_mod,
+                    fractured_min_value,
                     max_price_divine,
                 },
             );
@@ -2117,6 +2582,7 @@ pub fn build_break_even_trade_filters(
             map.insert(
                 be.offer_id.clone(),
                 BreakEvenTradeFilterDto {
+                    trade_category: Some(dto.trade_category.clone()),
                     base_name: Some(best_base_name_en.to_owned()),
                     rarity: None,
                     min_ilvl: effective_ilvl,
@@ -2142,6 +2608,7 @@ fn build_default_entry_offers(
     split_families: &HashSet<u16>,
     roll_thresholds: &HashMap<u16, Vec<i32>>,
     div_rate: f64,
+    white_base_div_est: f64,
 ) -> Vec<EntryBaseOffer> {
     let mut offers = vec![EntryBaseOffer {
         id: "white_base".to_owned(),
@@ -2150,7 +2617,7 @@ fn build_default_entry_offers(
         kind: EntryBaseKind::WhiteBase,
         rarity: Rarity::Normal,
         affixes: Vec::new(),
-        price: (0.25 * div_rate).max(10.0),
+        price: (white_base_div_est * div_rate).max(10.0),
         repeatable: true,
         requires_trade: true,
     }];
@@ -2307,7 +2774,46 @@ fn encode_current_item(
     Ok((Some(key), defs))
 }
 
-/// Parses `PoE` 2 `Ctrl+C` clipboard text and maps recognized Wand mods to catalog `mod_group` + tier.
+fn detect_clipboard_item_class(
+    parsed: &ParsedClipboardItem,
+    catalog: &CatalogData,
+) -> Option<&'static ItemClassSpec> {
+    let raw_class = parsed.item_class.trim();
+    if !raw_class.is_empty()
+        && let Some(spec) = find_item_class_spec(raw_class)
+    {
+        return Some(spec);
+    }
+    // Fallback: match against base item names across all 16 craftable classes.
+    for spec in ITEM_CLASS_SPECS {
+        let bases = bases_sorted_for_class(catalog, spec.id);
+        if bases.is_empty() {
+            continue;
+        }
+        let en_names: Vec<&str> = bases.iter().map(|b| b.name_en.as_str()).collect();
+        if parsed.resolve_base_type(&en_names).is_some() {
+            return Some(spec);
+        }
+        let ru_names: Vec<String> = bases
+            .iter()
+            .filter_map(|b| b.name_ru.as_deref().map(clean_ggg_ru_text))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ru_refs: Vec<&str> = ru_names.iter().map(String::as_str).collect();
+        if !ru_refs.is_empty() && parsed.resolve_base_type(&ru_refs).is_some() {
+            return Some(spec);
+        }
+    }
+    // Last-resort substring check for Russian/English base types when catalog is minimal fallback.
+    let bt_low = parsed.base_type.to_ascii_lowercase();
+    if bt_low.contains("wand") || parsed.base_type.contains("жезл") {
+        return find_item_class_spec("Wand");
+    }
+    None
+}
+
+/// Parses `PoE` 2 `Ctrl+C` clipboard text and maps recognized mods to catalog `mod_group` + tier
+/// for any supported craftable `PoE` 2 item class.
 ///
 /// # Errors
 /// Returns [`AppError::Clipboard`] if the clipboard text is not a valid `PoE` 2 item.
@@ -2320,24 +2826,28 @@ pub fn parse_and_match_clipboard(
     data_dir: &Path,
 ) -> Result<ClipboardMatchResponse, AppError> {
     let parsed = parse_clipboard_item(text)?;
-    let dto = build_wand_catalog_dto(catalog, weights, prices, data_dir);
+    let detected_spec = detect_clipboard_item_class(&parsed, catalog);
+    let detected_item_class = detected_spec.map(|s| s.id.to_owned());
+    let is_craftable_class = detected_spec.is_some();
+    let is_wand = detected_spec.is_some_and(|s| s.id == "Wand");
 
-    let is_wand = parsed.item_class.eq_ignore_ascii_case("Wands")
-        || parsed.item_class.eq_ignore_ascii_case("Wand")
-        || parsed.item_class == "Жезлы"
-        || parsed.base_type.to_ascii_lowercase().contains("wand")
-        || parsed.base_type.contains("жезл");
+    let target_class_id = detected_spec.map_or("Wand", |s| s.id);
+    let dto = build_item_catalog_dto(target_class_id, catalog, weights, prices, data_dir);
 
     let en_names: Vec<&str> = dto.bases.iter().map(|b| b.name_en.as_str()).collect();
     let ru_names: Vec<&str> = dto.bases.iter().map(|b| b.name_ru.as_str()).collect();
-    let matched_base = parsed
-        .resolve_base_type(&en_names)
-        .and_then(|n| dto.bases.iter().find(|b| b.name_en == n))
-        .or_else(|| {
-            parsed
-                .resolve_base_type(&ru_names)
-                .and_then(|n| dto.bases.iter().find(|b| b.name_ru == n))
-        });
+    let matched_base = if is_craftable_class {
+        parsed
+            .resolve_base_type(&en_names)
+            .and_then(|n| dto.bases.iter().find(|b| b.name_en == n))
+            .or_else(|| {
+                parsed
+                    .resolve_base_type(&ru_names)
+                    .and_then(|n| dto.bases.iter().find(|b| b.name_ru == n))
+            })
+    } else {
+        None
+    };
 
     let mut matched_affixes = Vec::new();
     let mut unmatched_mods = Vec::new();
@@ -2357,16 +2867,16 @@ pub fn parse_and_match_clipboard(
             _ => Provenance::Normal,
         };
         let nums = extract_integers(&line.text);
-        let stat_hint = infer_stat_id_from_mod_line(&line.text);
+        let stat_hints = infer_stat_ids_from_mod_line(&line.text);
 
-        let Some(stat_id) = stat_hint else {
+        if stat_hints.is_empty() {
             unmatched_mods.push(line.text.clone());
             continue;
-        };
+        }
 
         let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
         for fam in &dto.families {
-            if fam.primary_stat_id != stat_id {
+            if !stat_hints.contains(&fam.primary_stat_id.as_str()) {
                 continue;
             }
             for tier in &fam.tiers {
@@ -2447,8 +2957,15 @@ pub fn parse_and_match_clipboard(
         }
     }
 
-    let block_reason = if !is_wand {
-        Some("Предмет не является Жезлом (Wand)".to_owned())
+    let block_reason = if !is_craftable_class {
+        Some(format!(
+            "Класс предмета «{}» пока не поддерживается для крафта",
+            if parsed.item_class.trim().is_empty() {
+                "неизвестный"
+            } else {
+                parsed.item_class.trim()
+            }
+        ))
     } else if parsed.corrupted {
         Some("Предмет осквернён (Corrupted) — крафт невозможен".to_owned())
     } else if parsed.mirrored {
@@ -2497,6 +3014,8 @@ pub fn parse_and_match_clipboard(
     Ok(ClipboardMatchResponse {
         parsed,
         is_wand,
+        detected_item_class,
+        is_craftable_class,
         matched_base_id: matched_base.map(|b| b.base_id),
         matched_base_name_en: matched_base.map(|b| b.name_en.clone()),
         matched_base_name_ru: matched_base.map(|b| b.name_ru.clone()),
@@ -2533,99 +3052,191 @@ fn extract_integers(s: &str) -> Vec<i32> {
     out
 }
 
-fn infer_stat_id_from_mod_line(line: &str) -> Option<&'static str> {
+/// Returns `true` iff `m` is explicitly banned on `base_tags` by a non-`default` zero-weight
+/// spawn rule (e.g. `no_lightning_spell_mods = 0` on `Bone Wand`), while allowing Essence-only
+/// mods whose fallback `default` rule is `0` by design (e.g. `EssenceGlobalDefences1`).
+fn is_essence_mod_banned_on_base(m: &ModRecord, base_tags: &[String]) -> bool {
+    for rule in &m.spawn_weights {
+        if rule.tag_id == "default" {
+            break;
+        }
+        if base_tags.iter().any(|t| t == &rule.tag_id) {
+            return rule.weight <= 0;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_lines)]
+fn infer_stat_ids_from_mod_line(line: &str) -> &'static [&'static str] {
     let low = line.to_ascii_lowercase();
     if low.contains("level of all lightning spell")
         || line.contains("уровню всех камней умений чар молнии")
         || line.contains("уровню всех умений чар молнии")
     {
-        return Some("lightning_spell_skill_gem_level_+");
+        return &["lightning_spell_skill_gem_level_+"];
     }
     if low.contains("level of all cold spell")
         || line.contains("уровню всех камней умений чар холода")
         || line.contains("уровню всех умений чар холода")
     {
-        return Some("cold_spell_skill_gem_level_+");
+        return &["cold_spell_skill_gem_level_+"];
     }
     if low.contains("level of all fire spell")
         || line.contains("уровню всех камней умений чар огня")
         || line.contains("уровню всех умений чар огня")
     {
-        return Some("fire_spell_skill_gem_level_+");
+        return &["fire_spell_skill_gem_level_+"];
     }
     if low.contains("level of all chaos spell")
         || line.contains("уровню всех камней умений чар хаоса")
         || line.contains("уровню всех умений чар хаоса")
     {
-        return Some("chaos_spell_skill_gem_level_+");
+        return &["chaos_spell_skill_gem_level_+"];
     }
     if low.contains("level of all physical spell")
         || line.contains("уровню всех камней умений физических чар")
     {
-        return Some("physical_spell_skill_gem_level_+");
+        return &["physical_spell_skill_gem_level_+"];
     }
     if low.contains("level of all spell")
         || line.contains("уровню всех камней умений чар")
         || line.contains("уровню всех умений чар")
     {
-        return Some("spell_skill_gem_level_+");
+        return &["spell_skill_gem_level_+"];
     }
     if low.contains("cast speed") || line.contains("скорости сотворения чар") {
         if low.contains("different spell") || line.contains("разных чар") {
-            return Some("cast_speed_+%_per_num_unique_spells_cast_recently");
+            return &["cast_speed_+%_per_num_unique_spells_cast_recently"];
         }
-        return Some("base_cast_speed_+%");
+        return &["base_cast_speed_+%"];
     }
     if low.contains("critical hit chance for spells")
         || low.contains("critical strike chance for spells")
         || line.contains("шанса критического удара чарами")
     {
-        return Some("spell_critical_strike_chance_+%");
+        return &["spell_critical_strike_chance_+%"];
     }
     if low.contains("critical damage bonus for spells")
         || line.contains("бонусу критического урона чарами")
     {
-        return Some("spell_critical_strike_damage_+%");
+        return &["spell_critical_strike_damage_+%"];
+    }
+    if low.contains("critical hit chance")
+        || low.contains("critical strike chance")
+        || line.contains("шанса критического удара")
+    {
+        return &[
+            "local_critical_strike_chance_+%",
+            "critical_strike_chance_+%",
+        ];
     }
     if low.contains("mana regeneration") || line.contains("регенерации маны") {
-        return Some("mana_regeneration_rate_+%");
+        return &["mana_regeneration_rate_+%"];
     }
     if low.contains("to intelligence") || line.contains("к интеллекту") {
-        return Some("additional_intelligence");
+        return &["additional_intelligence"];
     }
     if low.contains("to maximum mana") || line.contains("к максимуму маны") {
-        return Some("base_maximum_mana");
+        return &["base_maximum_mana"];
     }
     if low.contains("increased spell damage")
         || line.contains("увеличение урона от чар")
         || line.contains("повышение урона от чар")
     {
-        return Some("spell_damage_+%");
+        return &["spell_damage_+%"];
     }
     if low.contains("increased lightning damage") || line.contains("увеличение урона от молнии")
     {
-        return Some("lightning_damage_+%");
+        return &["lightning_damage_+%"];
     }
     if low.contains("increased cold damage") || line.contains("увеличение урона от холода")
     {
-        return Some("cold_damage_+%");
+        return &["cold_damage_+%"];
     }
     if low.contains("increased fire damage") || line.contains("увеличение урона от огня")
     {
-        return Some("fire_damage_+%");
+        return &["fire_damage_+%"];
     }
     if low.contains("increased chaos damage") || line.contains("увеличение урона от хаоса")
     {
-        return Some("chaos_damage_+%");
+        return &["chaos_damage_+%"];
     }
     if low.contains("increased elemental damage") || line.contains("увеличение урона от стихий")
     {
-        return Some("elemental_damage_+%");
+        return &["elemental_damage_+%"];
     }
     if low.contains("area of effect") || line.contains("области действия") {
-        return Some("spell_area_of_effect_+%");
+        return &["spell_area_of_effect_+%"];
     }
-    None
+    if low.contains("level of all projectile") || line.contains("уровню всех умений снарядов")
+    {
+        return &["projectile_skill_gem_level_+"];
+    }
+    if low.contains("level of all melee") || line.contains("уровню всех умений ближнего боя")
+    {
+        return &["melee_skill_gem_level_+"];
+    }
+    if low.contains("level of all minion") || line.contains("уровню всех умений приспешников")
+    {
+        return &["minion_skill_gem_level_+"];
+    }
+    if low.contains("to maximum life") || line.contains("к максимуму здоровья") {
+        return &["base_maximum_life"];
+    }
+    if low.contains("to maximum energy shield") || line.contains("к максимуму энергетического щита")
+    {
+        return &["local_energy_shield", "base_maximum_energy_shield"];
+    }
+    if low.contains("increased energy shield") || line.contains("увеличение энергетического щита")
+    {
+        return &["local_energy_shield_+%", "maximum_energy_shield_+%"];
+    }
+    if low.contains("to spirit") || line.contains("к духу") {
+        return &["base_spirit", "local_spirit"];
+    }
+    if low.contains("increased movement speed") || line.contains("к скорости передвижения")
+    {
+        return &["base_movement_velocity_+%"];
+    }
+    if low.contains("increased attack speed") || line.contains("к скорости атаки") {
+        return &["local_attack_speed_+%", "attack_speed_+%"];
+    }
+    if low.contains("to all elemental resistances") || line.contains("к сопротивлению всем стихиям")
+    {
+        return &["base_resist_all_elements_%"];
+    }
+    if low.contains("to fire resistance") || line.contains("к сопротивлению огню")
+    {
+        return &["base_fire_damage_resistance_%"];
+    }
+    if low.contains("to cold resistance") || line.contains("к сопротивлению холоду")
+    {
+        return &["base_cold_damage_resistance_%"];
+    }
+    if low.contains("to lightning resistance") || line.contains("к сопротивлению молнии")
+    {
+        return &["base_lightning_damage_resistance_%"];
+    }
+    if low.contains("to chaos resistance") || line.contains("к сопротивлению хаосу")
+    {
+        return &["base_chaos_damage_resistance_%"];
+    }
+    if low.contains("to all attributes") || line.contains("ко всем характеристикам")
+    {
+        return &["additional_all_attributes"];
+    }
+    if low.contains("to strength") || line.contains("к силе") {
+        return &["additional_strength"];
+    }
+    if low.contains("to dexterity") || line.contains("к ловкости") {
+        return &["additional_dexterity"];
+    }
+    if low.contains("increased physical damage") || line.contains("увеличение физического урона")
+    {
+        return &["local_physical_damage_+%", "physical_damage_+%"];
+    }
+    &[]
 }
 
 /// Decodes standard RFC 4648 base64 (also stripping optional `data:image/png;base64,` prefix).
@@ -2805,6 +3416,7 @@ mod tests {
             .unwrap();
 
         let req = SolveRequest {
+            item_class: None,
             allowed_base_keys: vec![bone.id.clone()],
             allowed_base_ids: vec![bone.base_id],
             ilvl: 82,
@@ -2819,6 +3431,7 @@ mod tests {
             entry_offers: Vec::new(),
             budget: 25.0,
             budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.2,
             allow_homogenising: true,
@@ -2852,5 +3465,263 @@ mod tests {
         assert_eq!(roll_class_for_value(100, &ts), 2);
         assert_eq!(min_roll_class_for_threshold(Some(80), Some(&ts)), 1);
         assert_eq!(min_roll_class_for_threshold(Some(100), Some(&ts)), 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn essence_applicability_and_multi_class_bow_clipboard_regressions() {
+        use poe2_data::{EssenceModRecord, EssenceRecord, SpawnWeightRule};
+
+        let mut cat = build_fallback_wand_catalog();
+        // Add a Ring base, 3 attribute mods (Strength/Dexterity/Intelligence), and multi-outcome Essence of the Infinite,
+        // plus an Essence-only mod with `default=0` (`EssenceGlobalDefences1`) to verify both P1 #3 fixes!
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Rings/Ring1".to_owned(),
+            item_class_id: "Ring".to_owned(),
+            name_en: "Iron Ring".to_owned(),
+            name_ru: Some("Железное кольцо".to_owned()),
+            inherits_from: "Metadata/Items/Rings/AbstractRing".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        for (mid, stat_id) in [
+            ("Strength1", "additional_strength"),
+            ("Dexterity1", "additional_dexterity"),
+            ("Intelligence1", "additional_intelligence"),
+        ] {
+            cat.mods.push(ModRecord {
+                id: mid.to_owned(),
+                name_en: mid.to_owned(),
+                name_ru: None,
+                domain: 1,
+                generation_type: 2,
+                level: 1,
+                spawn_level_override: 0,
+                families: vec![mid.to_owned()],
+                tags: vec!["attribute".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: stat_id.to_owned(),
+                    min: 10,
+                    max: 20,
+                }],
+                spawn_weights: vec![
+                    SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    },
+                    SpawnWeightRule {
+                        tag_id: "default".to_owned(),
+                        weight: 0,
+                    },
+                ],
+                is_essence_only: false,
+            });
+        }
+        cat.mods.push(ModRecord {
+            id: "EssenceGlobalDefences1".to_owned(),
+            name_en: "Essence Global Defences".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 1,
+            spawn_level_override: 0,
+            families: vec!["GlobalDefences".to_owned()],
+            tags: vec!["defences".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "energy_shield_+%".to_owned(),
+                min: 20,
+                max: 30,
+            }],
+            spawn_weights: vec![SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            }],
+            is_essence_only: true,
+        });
+        cat.essences.push(EssenceRecord {
+            base_item_id: "Metadata/Items/Currency/EssenceInfinite".to_owned(),
+            name_en: "Greater Essence of the Infinite".to_owned(),
+            name_ru: None,
+            tier: 3,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        cat.essences.push(EssenceRecord {
+            base_item_id: "Metadata/Items/Currency/EssenceEnhancement".to_owned(),
+            name_en: "Greater Essence of Enhancement".to_owned(),
+            name_ru: None,
+            tier: 3,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        cat.essence_mods.push(EssenceModRecord {
+            essence_base_item_id: "Metadata/Items/Currency/EssenceInfinite".to_owned(),
+            target_category_id: "Ring".to_owned(),
+            target_item_classes: vec!["Ring".to_owned()],
+            mod_id: Some("Strength1".to_owned()),
+            display_mod_id: None,
+            text_en: "Grants Attribute".to_owned(),
+            text_ru: None,
+            outcome_mod_ids: vec![
+                "Strength1".to_owned(),
+                "Dexterity1".to_owned(),
+                "Intelligence1".to_owned(),
+            ],
+            outcome_mod_weights: None,
+        });
+        cat.essence_mods.push(EssenceModRecord {
+            essence_base_item_id: "Metadata/Items/Currency/EssenceEnhancement".to_owned(),
+            target_category_id: "Ring".to_owned(),
+            target_item_classes: vec!["Ring".to_owned()],
+            mod_id: Some("EssenceGlobalDefences1".to_owned()),
+            display_mod_id: None,
+            text_en: "Global Defences".to_owned(),
+            text_ru: None,
+            outcome_mod_ids: vec!["EssenceGlobalDefences1".to_owned()],
+            outcome_mod_weights: None,
+        });
+
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let ring_dto = build_item_catalog_dto("Ring", &cat, &weights, &prices, Path::new("."));
+        let ring_base = ring_dto.bases.first().unwrap();
+        let str_fam = ring_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "additional_strength")
+            .unwrap();
+        let req = SolveRequest {
+            item_class: Some("Ring".to_owned()),
+            allowed_base_keys: vec![ring_base.id.clone()],
+            allowed_base_ids: vec![ring_base.base_id],
+            ilvl: 82,
+            required: vec![SolveModReqInput {
+                mod_group: str_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            }],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 10.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            mc_rollouts: 100,
+            max_states: 500,
+        };
+        let (pool, _) = build_solve_inputs_for_base(
+            &req,
+            ring_base.base_id,
+            &cat,
+            &weights,
+            &prices,
+            &ring_dto,
+        )
+        .unwrap();
+
+        // Multi-outcome Essence of the Infinite MUST be ONE single EssenceSpec with 2 alt_targets!
+        let inf_specs: Vec<_> = pool
+            .essences
+            .iter()
+            .filter(|e| e.id == "greater-essence-of-the-infinite")
+            .collect();
+        assert_eq!(inf_specs.len(), 1);
+        assert_eq!(inf_specs[0].alt_targets.len(), 2);
+
+        // Essence-only mod with `default=0` (`EssenceGlobalDefences1`) MUST be included AND pass
+        // `validate_required_mods_on_base` when explicitly requested as a required goal mod!
+        assert!(
+            pool.essences
+                .iter()
+                .any(|e| e.id == "greater-essence-of-enhancement")
+        );
+        let ess_def_fam = ring_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "energy_shield_+%")
+            .unwrap();
+        let req_ess_only = SolveRequest {
+            required: vec![SolveModReqInput {
+                mod_group: ess_def_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            }],
+            ..req
+        };
+        assert!(
+            build_solve_inputs_for_base(
+                &req_ess_only,
+                ring_base.base_id,
+                &cat,
+                &weights,
+                &prices,
+                &ring_dto
+            )
+            .is_ok(),
+            "Essence-only mod with default=0 must pass required-mod validation when provided by an Essence"
+        );
+
+        // Bow clipboard with `7% increased Attack Speed` MUST match `local_attack_speed_+%`!
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Weapons/TwoHandWeapons/Bows/Bow1".to_owned(),
+            item_class_id: "Bow".to_owned(),
+            name_en: "Crude Bow".to_owned(),
+            name_ru: Some("Грубый лук".to_owned()),
+            inherits_from: "Metadata/Items/Weapons/TwoHandWeapons/Bows/AbstractBow".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["bow".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        cat.mods.push(ModRecord {
+            id: "LocalIncreasedAttackSpeed1".to_owned(),
+            name_en: "of Skill".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 2,
+            level: 1,
+            spawn_level_override: 0,
+            families: vec!["IncreasedAttackSpeed".to_owned()],
+            tags: vec!["attack".to_owned(), "speed".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_attack_speed_+%".to_owned(),
+                min: 5,
+                max: 10,
+            }],
+            spawn_weights: vec![
+                SpawnWeightRule {
+                    tag_id: "bow".to_owned(),
+                    weight: 1000,
+                },
+                SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+        });
+        let bow_clip = "Item Class: Bows\r\nRarity: Magic\r\nCrude Bow of Skill\r\n--------\r\nItem Level: 12\r\n--------\r\n7% increased Attack Speed\r\n";
+        let matched =
+            parse_and_match_clipboard(bow_clip, &cat, &weights, &prices, Path::new(".")).unwrap();
+        assert_eq!(matched.detected_item_class.as_deref(), Some("Bow"));
+        assert!(
+            matched.can_use_as_start,
+            "block_reason={:?}",
+            matched.block_reason
+        );
+        assert_eq!(matched.matched_affixes.len(), 1);
     }
 }

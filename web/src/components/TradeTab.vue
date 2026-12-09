@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   api,
   formatBreakEvenCeiling,
@@ -9,6 +9,7 @@ import {
 import type {
   CustomEntryOfferInput,
   EntryBreakEven,
+  ItemClassSummaryDto,
   ModLangMode,
   Rarity,
   SolveResponse,
@@ -19,10 +20,13 @@ import type {
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
+  itemClasses: ItemClassSummaryDto[];
+  selectedClassId: string;
   league: string;
   lastSolve: SolveResponse | null;
   modLang: ModLangMode;
   pendingSearch: {
+    tradeCategory?: string;
     baseName?: string;
     rarity?: string;
     fracturedOnly?: boolean;
@@ -34,6 +38,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: 'select-class', classId: string): void;
   (e: 'league-synced'): void;
   (e: 'apply-offer-price', offer: CustomEntryOfferInput): void;
 }>();
@@ -46,12 +51,35 @@ const fracturedMinValue = ref<number | null>(null);
 const minIlvl = ref(82);
 const fracturedOnly = ref(true);
 const maxPriceDiv = ref<number | null>(null);
+const overrideTradeCategory = ref<string | null>(null);
 
 const syncing = ref(false);
 const syncMsg = ref('');
 const searching = ref(false);
 const preview = ref<TradePreviewResponse | null>(null);
 const tradeError = ref('');
+let tradePreviewSeq = 0;
+
+const currentClassTradeCategory = computed(() => {
+  const fromList = props.itemClasses.find((c) => c.id === props.selectedClassId)?.trade_category;
+  if (fromList) return fromList;
+  if (props.catalog?.item_class_id === props.selectedClassId && props.catalog?.trade_category) {
+    return props.catalog.trade_category;
+  }
+  return undefined;
+});
+
+watch(
+  () => props.selectedClassId,
+  () => {
+    tradePreviewSeq += 1;
+    searching.value = false;
+    baseName.value = '';
+    overrideTradeCategory.value = null;
+    preview.value = null;
+    tradeError.value = '';
+  },
+);
 
 watch(
   () => props.league,
@@ -63,7 +91,11 @@ watch(
 watch(
   () => props.pendingSearch,
   (req) => {
-    if (!req) return;
+    if (!req) {
+      overrideTradeCategory.value = null;
+      return;
+    }
+    overrideTradeCategory.value = req.tradeCategory ?? null;
     baseName.value = req.baseName ?? '';
     rarityFilter.value = req.rarity ?? '';
     fracturedModHint.value = req.fracturedMod ?? '';
@@ -117,11 +149,15 @@ async function syncMarket(): Promise<void> {
 }
 
 async function runTradePreview(): Promise<void> {
+  const seq = ++tradePreviewSeq;
+  const reqClass = props.selectedClassId || 'Wand';
   searching.value = true;
   tradeError.value = '';
   try {
-    preview.value = await api.tradePreview({
+    const res = await api.tradePreview({
       league: leagueInput.value.trim() || 'Standard',
+      item_class: reqClass,
+      trade_category: overrideTradeCategory.value || currentClassTradeCategory.value,
       base_name: baseName.value || undefined,
       rarity: rarityFilter.value || undefined,
       fractured_mod: fracturedModHint.value.trim() || undefined,
@@ -133,10 +169,15 @@ async function runTradePreview(): Promise<void> {
       max_lots: 8,
       online_only: true,
     });
+    if (seq !== tradePreviewSeq || (props.selectedClassId || 'Wand') !== reqClass) return;
+    preview.value = res;
   } catch (err) {
+    if (seq !== tradePreviewSeq || (props.selectedClassId || 'Wand') !== reqClass) return;
     tradeError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    searching.value = false;
+    if (seq === tradePreviewSeq) {
+      searching.value = false;
+    }
   }
 }
 
@@ -191,9 +232,9 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
 
   const rarity: Rarity = actualRarity ?? (allMods.length <= 2 && !lot.fractured ? 'Magic' : 'Rare');
   const synthetic = [
-    'Item Class: Wands',
+    `Item Class: ${props.catalog?.item_class_name_en || 'Wands'}`,
     `Rarity: ${rarity}`,
-    lot.item_name || 'Trade Wand',
+    lot.item_name || `Trade ${props.catalog?.item_class_name_en || 'Item'}`,
     lot.base_type,
     '--------',
     `Item Level: ${lot.ilvl}`,
@@ -298,8 +339,18 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       </div>
 
       <div class="row-wrap" style="margin-bottom: 12px">
+        <select
+          v-if="itemClasses.length"
+          :value="selectedClassId"
+          class="select"
+          @change="emit('select-class', ($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+            {{ formatLabel(cls.name_en, cls.name_ru, modLang) }}
+          </option>
+        </select>
         <select v-model="baseName" class="select">
-          <option value="">Любая база Жезла</option>
+          <option value="">Любая база ({{ catalog?.item_class_name_ru || 'Жезлы' }})</option>
           <option v-for="b in catalog?.bases ?? []" :key="b.id" :value="b.name_en">
             {{ formatLabel(b.name_en, b.name_ru, modLang) }}
           </option>

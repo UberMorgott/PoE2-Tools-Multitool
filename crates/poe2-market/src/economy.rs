@@ -526,7 +526,16 @@ pub fn parse_poe2scout_currency_response(
         ));
     }
 
-    let ratio = divine_ex.unwrap_or(DEFAULT_DIVINE_TO_EXALTED);
+    if raw_entries.is_empty() {
+        return Err(MarketError::Parse(
+            "poe2scout response contained no usable priced currency rows".to_owned(),
+        ));
+    }
+    let Some(ratio) = divine_ex.filter(|r| r.is_finite() && *r > 0.0) else {
+        return Err(MarketError::Parse(
+            "poe2scout response missing valid Divine Orb exchange rate".to_owned(),
+        ));
+    };
     let mut items = BTreeMap::new();
     for (id, name, category, ex_val, volume) in raw_entries {
         items.insert(
@@ -636,9 +645,16 @@ impl EconomyClient {
             }
         }
 
-        if batches.is_empty() {
+        let has_provider_rate = batches
+            .iter()
+            .any(|(_, r)| r.is_some_and(|v| v.is_finite() && v > 0.0));
+        let has_entries = batches.iter().any(|(entries, _)| !entries.is_empty());
+        if batches.len() != POE_NINJA_CATEGORIES.len() || !has_provider_rate || !has_entries {
             return Err(last_err.unwrap_or_else(|| {
-                MarketError::Parse("no poe.ninja categories succeeded".to_owned())
+                MarketError::Parse(
+                    "poe.ninja response incomplete or missing valid currency exchange rate"
+                        .to_owned(),
+                )
             }));
         }
         Ok(merge_poe_ninja_categories(league, now_unix_secs(), batches))
@@ -735,5 +751,19 @@ mod tests {
         assert_eq!(fallback.source, PriceSource::BuiltinFallback);
         assert!(fallback.price_in_exalted("Omen of Whittling").is_some());
         assert!(fallback.price_in_exalted("Fracturing Orb").is_some());
+
+        // Missing divine rate or unusable rows must fail rather than return an empty/synthetic rate.
+        assert!(
+            parse_poe2scout_currency_response(
+                r#"{"items":[{"apiId":"chaos","currentPrice":2.0}]}"#,
+                "Standard",
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            parse_poe2scout_currency_response(r#"{"items":[{"apiId":"bad"}]}"#, "Standard", 1)
+                .is_err()
+        );
     }
 }

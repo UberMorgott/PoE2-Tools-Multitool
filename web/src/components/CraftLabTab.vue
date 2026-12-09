@@ -11,6 +11,7 @@ import type {
   ClipboardMatchResponse,
   CustomEntryOfferInput,
   EntryBreakEven,
+  ItemClassSummaryDto,
   ModLangMode,
   SavedGoal,
   SolveGroupReqInput,
@@ -28,6 +29,8 @@ import ItemTooltipCard from './ItemTooltipCard.vue';
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
+  itemClasses: ItemClassSummaryDto[];
+  selectedClassId: string;
   wallet: Record<string, number>;
   savedGoals: SavedGoal[];
   liveClipboard: ClipboardMatchResponse | null;
@@ -38,10 +41,12 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: 'select-class', classId: string): void;
   (e: 'goals-changed'): void;
   (
     e: 'check-trade',
     payload: {
+      tradeCategory?: string;
       baseName?: string;
       rarity?: string;
       fracturedOnly?: boolean;
@@ -73,10 +78,16 @@ const presetName = ref('');
 
 const budget = ref(25);
 const budgetUnit = ref<'div' | 'ex'>('div');
+const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
 const allowDesecration = ref(true);
 const allowFracturing = ref(true);
 const allowHomogenising = ref(true);
+
+const activeClassId = computed(() => props.catalog?.item_class_id || props.selectedClassId || 'Wand');
+const activeClassNameRu = computed(() => props.catalog?.item_class_name_ru || 'Жезлы');
+const activeClassNameEn = computed(() => props.catalog?.item_class_name_en || 'Wands');
+const isWandClass = computed(() => activeClassId.value === 'Wand');
 
 const useClipboardStart = ref(false);
 const manualClipboardText = ref('');
@@ -88,6 +99,7 @@ const solveResult = ref<SolveResponse | null>(null);
 const selectedStrategyKind = ref<StrategyKind>('Cheapest');
 const initializedDefaults = ref(false);
 const openingTradeOfferId = ref<string | null>(null);
+const pendingPresetToLoad = ref<{ goal: SavedGoal; targetClass: string } | null>(null);
 
 // Floating Wand Base hover/focus tooltip state.
 const hoveredBase = ref<WandBaseDto | null>(null);
@@ -230,6 +242,114 @@ function applyStarterPreset(): void {
   void runSolve();
 }
 
+function applyClassPreset(endgame: boolean): void {
+  if (!props.catalog) return;
+  if (isWandClass.value) {
+    if (endgame) applySorceressEndgamePreset();
+    else applyStarterPreset();
+    return;
+  }
+  resetSolveState();
+  const bestBase =
+    [...props.catalog.bases].sort((a, b) => b.drop_level - a.drop_level)[0] ?? props.catalog.bases[0];
+  selectedBaseKeys.value = bestBase ? [bestBase.id] : [];
+  ilvl.value = endgame ? 82 : 78;
+
+  const classId = activeClassId.value;
+  const preferredStats: string[] = (() => {
+    switch (classId) {
+      case 'Staff':
+      case 'Sceptre':
+      case 'Focus':
+        return [
+          'spell_skill_gem_level_+',
+          'lightning_spell_skill_gem_level_+',
+          'minion_skill_gem_level_+',
+          'spell_damage_+%',
+          'base_cast_speed_+%',
+          'base_maximum_energy_shield',
+          'base_spirit',
+          'spell_critical_strike_chance_+%',
+        ];
+      case 'Bow':
+      case 'Crossbow':
+      case 'Warstaff':
+        return [
+          'local_physical_damage_+%',
+          'projectile_skill_gem_level_+',
+          'melee_skill_gem_level_+',
+          'attack_speed_+%',
+          'local_critical_strike_chance_+%',
+          'elemental_damage_+%',
+        ];
+      case 'Quiver':
+        return [
+          'projectile_skill_gem_level_+',
+          'attack_speed_+%',
+          'bow_damage_+%',
+          'base_maximum_life',
+          'critical_strike_chance_+%',
+        ];
+      case 'Boots':
+        return [
+          'base_movement_velocity_+%',
+          'base_maximum_life',
+          'base_maximum_energy_shield',
+          'base_fire_damage_resistance_%',
+          'base_cold_damage_resistance_%',
+          'base_lightning_damage_resistance_%',
+        ];
+      default:
+        return [
+          'base_maximum_life',
+          'base_maximum_energy_shield',
+          'base_spirit',
+          'base_resist_all_elements_%',
+          'base_fire_damage_resistance_%',
+          'base_cold_damage_resistance_%',
+          'base_lightning_damage_resistance_%',
+          'base_chaos_damage_resistance_%',
+          'additional_all_attributes',
+        ];
+    }
+  })();
+
+  const picked: WandModFamilyDto[] = [];
+  const usedExcl = new Set<number>();
+  const tryPick = (fam: WandModFamilyDto | undefined) => {
+    if (!fam || picked.some((p) => p.mod_group === fam.mod_group)) return;
+    if (fam.exclusion_groups.some((eg) => usedExcl.has(eg))) return;
+    const pCount = picked.filter((p) => p.slot === 'Prefix').length;
+    const sCount = picked.filter((p) => p.slot === 'Suffix').length;
+    if (fam.slot === 'Prefix' && pCount >= 3) return;
+    if (fam.slot === 'Suffix' && sCount >= 3) return;
+    picked.push(fam);
+    for (const eg of fam.exclusion_groups) usedExcl.add(eg);
+  };
+
+  const targetCount = endgame ? 3 : 2;
+  for (const st of preferredStats) {
+    if (picked.length >= targetCount) break;
+    tryPick(findFamilyByStat(st));
+  }
+  for (const fam of props.catalog.families) {
+    if (picked.length >= targetCount) break;
+    if (!fam.is_desecrated) tryPick(fam);
+  }
+
+  required.value = picked.map((fam) => ({
+    mod_group: fam.mod_group,
+    min_tier: 1,
+    max_tier: Math.min(endgame ? 2 : 3, fam.tiers.length),
+    min_roll_value: null,
+  }));
+  groups.value = [];
+  budget.value = endgame ? 30 : 10;
+  if (required.value.length) {
+    void runSolve();
+  }
+}
+
 function snapshotCatalogIndex(cat: WandCatalogDto): void {
   const g2k = new Map<number, string>();
   const gt2m = new Map<string, string>();
@@ -250,7 +370,28 @@ watch(
     if (!initializedDefaults.value) {
       initializedDefaults.value = true;
       snapshotCatalogIndex(cat);
-      applyStarterPreset();
+      applyClassPreset(false);
+      return;
+    }
+
+    const classChanged =
+      oldCat !== null &&
+      oldCat !== undefined &&
+      (oldCat.item_class_id ?? 'Wand') !== (cat.item_class_id ?? 'Wand');
+    if (classChanged) {
+      snapshotCatalogIndex(cat);
+      const loadedClass = cat.item_class_id ?? 'Wand';
+      useClipboardStart.value =
+        props.liveClipboard?.can_use_as_start === true &&
+        props.liveClipboard?.detected_item_class === loadedClass;
+      if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
+        const queued = pendingPresetToLoad.value.goal;
+        pendingPresetToLoad.value = null;
+        applyPresetToCurrentCatalog(queued);
+      } else {
+        pendingPresetToLoad.value = null;
+        applyClassPreset(false);
+      }
       return;
     }
 
@@ -465,6 +606,7 @@ async function saveCurrentPreset(): Promise<void> {
     family_key: familyByGroup(r.mod_group)?.family_key ?? null,
   });
   await api.saveGoal(name, {
+    item_class: activeClassId.value,
     base_keys: [...selectedBaseKeys.value],
     ilvl: ilvl.value,
     required: required.value.map(mapReqWithKey),
@@ -480,9 +622,27 @@ async function saveCurrentPreset(): Promise<void> {
 }
 
 function loadPreset(g: SavedGoal): void {
+  try {
+    const parsed = JSON.parse(g.goal_json) as { item_class?: string };
+    const targetClass = parsed.item_class || 'Wand';
+    if (targetClass !== activeClassId.value) {
+      pendingPresetToLoad.value = { goal: g, targetClass };
+      emit('select-class', targetClass);
+      return;
+    }
+  } catch {
+    solveError.value = 'Не удалось прочитать сохранённый пресет';
+    return;
+  }
+  pendingPresetToLoad.value = null;
+  applyPresetToCurrentCatalog(g);
+}
+
+function applyPresetToCurrentCatalog(g: SavedGoal): void {
   resetSolveState();
   try {
     const parsed = JSON.parse(g.goal_json) as {
+      item_class?: string;
       base_keys?: string[];
       allowed_base_ids?: number[];
       ilvl?: number;
@@ -593,7 +753,7 @@ async function parseManualClipboard(): Promise<void> {
 async function runSolve(): Promise<void> {
   if (!required.value.length && !groups.value.length) {
     resetSolveState();
-    solveError.value = 'Выберите хотя бы один целевой мод жезла';
+    solveError.value = 'Выберите хотя бы один целевой мод предмета';
     return;
   }
   activeSolveController?.abort();
@@ -605,6 +765,7 @@ async function runSolve(): Promise<void> {
   solveError.value = '';
   try {
     const req: SolveRequest = {
+      item_class: activeClassId.value,
       allowed_base_keys: [...selectedBaseKeys.value],
       allowed_base_ids: [...selectedBaseIds.value],
       ilvl: ilvl.value,
@@ -617,6 +778,10 @@ async function runSolve(): Promise<void> {
       entry_offers: props.customEntryOffers,
       budget: budget.value,
       budget_unit: budgetUnit.value,
+      salvage_good_miss_ex:
+        Number.isFinite(salvageGoodMissEx.value) && salvageGoodMissEx.value > 0
+          ? salvageGoodMissEx.value
+          : 0,
       trade_time_penalty: (speedPriority.value / 100) * 8.0,
       sensitivity_pct: 0.2,
       allow_homogenising: allowHomogenising.value,
@@ -676,9 +841,16 @@ function strategyTitle(kind: StrategyKind): string {
       return 'Сбалансированный';
     case 'Fastest':
       return 'Быстрый (меньше кликов)';
+    case 'RiskAverse':
+      return 'Мин. риск (Энтроп. хвост)';
     case 'BudgetSafe':
       return 'Макс. шанс в бюджет';
   }
+}
+
+function sameAsLabel(sameAs: string | null | undefined): string {
+  if (!sameAs) return '';
+  return strategyTitle(sameAs as StrategyKind);
 }
 
 function iconForBreakdown(nameEn: string): string | null {
@@ -701,7 +873,13 @@ function iconForAction(actionId: string): string | null {
 }
 
 function iconKindForAction(actionId: string): 'wand' | 'currency' | 'omen' | 'essence' | 'bone' {
-  if (actionId.startsWith('buy_') || actionId === 'enter_market' || actionId === 'continue_current' || actionId === 'restart') {
+  if (
+    actionId.startsWith('buy_') ||
+    actionId === 'enter_market' ||
+    actionId === 'continue_current' ||
+    actionId === 'restart' ||
+    actionId === 'sell_and_restart'
+  ) {
     return 'wand';
   }
   if (actionId.startsWith('essence_')) return 'essence';
@@ -745,6 +923,7 @@ const topBreakEvens = computed(() =>
 );
 
 function breakEvenTradeParams(be: EntryBreakEven): {
+  tradeCategory?: string;
   baseName?: string;
   rarity?: string;
   fracturedOnly?: boolean;
@@ -756,6 +935,7 @@ function breakEvenTradeParams(be: EntryBreakEven): {
   const serverFilter = solveResult.value?.break_even_trade_filters?.[be.offer_id];
   if (serverFilter) {
     return {
+      tradeCategory: serverFilter.trade_category ?? props.catalog?.trade_category,
       baseName: serverFilter.base_name ?? undefined,
       rarity: serverFilter.rarity ?? undefined,
       fracturedOnly: serverFilter.fractured_only,
@@ -773,6 +953,7 @@ function breakEvenTradeParams(be: EntryBreakEven): {
       ? be.one_shot_max_price / divRate.value
       : null;
   return {
+    tradeCategory: props.catalog?.trade_category,
     baseName: bestBase?.name_en,
     rarity: be.offer_id === 'white_base' ? 'normal' : undefined,
     fracturedOnly: be.offer_id.startsWith('fractured_'),
@@ -783,7 +964,7 @@ function breakEvenTradeParams(be: EntryBreakEven): {
 
 async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   const params = breakEvenTradeParams(be);
-  const cacheKey = `${props.league}:${be.offer_id}:${params.baseName ?? ''}:${params.rarity ?? ''}:${params.ilvl}:${params.fracturedMod ?? ''}:${params.fracturedMinValue ?? ''}:${params.breakEvenDiv ?? ''}`;
+  const cacheKey = `${props.league}:${params.tradeCategory ?? ''}:${be.offer_id}:${params.baseName ?? ''}:${params.rarity ?? ''}:${params.ilvl}:${params.fracturedMod ?? ''}:${params.fracturedMinValue ?? ''}:${params.breakEvenDiv ?? ''}`;
   const cached = cachedTradeUrls.get(cacheKey);
   if (cached) {
     window.open(cached, '_blank', 'noopener,noreferrer');
@@ -796,6 +977,8 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   try {
     const res = await api.tradePreview({
       league: props.league || 'Standard',
+      item_class: activeClassId.value,
+      trade_category: params.tradeCategory,
       base_name: params.baseName,
       rarity: params.rarity,
       fractured_mod: params.fracturedMod,
@@ -831,20 +1014,40 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
     <div class="stack-v">
       <section class="panel">
         <div class="panel-header">
-          <h2>Редактор цели (Жезл)</h2>
+          <h2>Редактор цели ({{ activeClassNameRu }})</h2>
           <div class="row-wrap">
-            <button class="btn btn-sm btn-ghost" @click="applySorceressEndgamePreset">
-              +5 Молния Endgame
+            <button class="btn btn-sm btn-ghost" @click="applyClassPreset(true)">
+              {{ isWandClass ? '+5 Молния Endgame' : 'Топ 3-мод Endgame' }}
             </button>
-            <button class="btn btn-sm btn-ghost" @click="applyStarterPreset">
-              Стартовый +3/+4
+            <button class="btn btn-sm btn-ghost" @click="applyClassPreset(false)">
+              {{ isWandClass ? 'Стартовый +3/+4' : 'Быстрый 2-мод Старт' }}
             </button>
           </div>
         </div>
 
-        <!-- Wand Bases -->
+        <!-- PoE 2 Craftable Item Class Switcher -->
+        <div v-if="itemClasses.length" class="field-block">
+          <div class="field-label">Класс предмета PoE 2 ({{ itemClasses.length }} доступно)</div>
+          <select
+            :value="selectedClassId"
+            class="select class-select"
+            style="width: 100%"
+            @change="
+              (ev) => {
+                pendingPresetToLoad = null;
+                emit('select-class', (ev.target as HTMLSelectElement).value);
+              }
+            "
+          >
+            <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+              {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} — {{ cls.base_count }} баз · {{ cls.mod_count }} модов
+            </option>
+          </select>
+        </div>
+
+        <!-- Item Bases -->
         <div class="field-block">
-          <div class="field-label">Базы жезлов (наведите для свойств) &amp; ilvl</div>
+          <div class="field-label">Базы ({{ activeClassNameRu }}, наведите для свойств) &amp; ilvl</div>
           <div class="base-chips">
             <button
               v-for="b in catalog?.bases ?? []"
@@ -1046,6 +1249,8 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
 
       <!-- LIVE PoE 2 TOOLTIP CARD -->
       <ItemTooltipCard
+        :class-name-ru="activeClassNameRu"
+        :class-name-en="activeClassNameEn"
         :bases="catalog?.bases ?? []"
         :selected-base-ids="selectedBaseIds"
         :ilvl="ilvl"
@@ -1134,7 +1339,21 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
             </div>
           </div>
 
-          <div class="ctrl-item" style="min-width: 210px">
+          <div class="ctrl-item">
+            <label class="field-label" title="Оценка перепродажи удачного брака (2+ топовых мода) при рестарте — ограничивается ниже цены входа">
+              Продажа удачного брака (Salvage, Ex)
+            </label>
+            <input
+              v-model.number="salvageGoodMissEx"
+              class="input mono"
+              type="number"
+              min="0"
+              step="10"
+              style="width: 110px"
+            />
+          </div>
+
+          <div class="ctrl-item" style="min-width: 190px">
             <label class="field-label">Приоритет: Дёшево ↔ Быстро ({{ speedPriority }}%)</label>
             <input v-model.number="speedPriority" type="range" min="0" max="100" style="width: 100%" />
           </div>
@@ -1175,20 +1394,34 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </span>
         </div>
 
-        <!-- Pareto Strategy Cards -->
+        <!-- Pareto & Risk-Sensitive Strategy Cards -->
         <section class="strategy-grid">
           <button
             v-for="s in solveResult.report.strategies"
             :key="s.kind"
             class="strategy-card"
-            :class="{ selected: s.kind === activeStrategy.kind }"
+            :class="{ selected: s.kind === activeStrategy.kind, 'is-risk': s.kind === 'RiskAverse' }"
             @click="selectedStrategyKind = s.kind"
           >
-            <div class="title">{{ strategyTitle(s.kind) }}</div>
+            <div class="row-between" style="gap: 4px">
+              <div class="title">{{ strategyTitle(s.kind) }}</div>
+              <span
+                v-if="s.policy_distinct === false && s.same_as"
+                class="same-policy-badge"
+                :title="`Политика совпадает со стратегией «${sameAsLabel(s.same_as)}»`"
+              >
+                = {{ sameAsLabel(s.same_as) }}
+              </span>
+            </div>
             <div class="cost">{{ formatDivShort(s.expected_cost, divRate) }}</div>
             <div class="meta">
-              ~{{ s.expected_steps.toFixed(1) }} шагов · В бюджет:
-              <strong>{{ (s.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
+              ~{{ s.expected_steps.toFixed(1) }} шагов ·
+              <template v-if="s.kind === 'RiskAverse'">
+                CVaR90: <strong>{{ formatDivShort(s.monte_carlo.cvar_90, divRate) }}</strong>
+              </template>
+              <template v-else>
+                В бюджет: <strong>{{ (s.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
+              </template>
             </div>
           </button>
         </section>
@@ -1271,10 +1504,13 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
                 </td>
                 <td class="mono">{{ row.expected_qty.toFixed(2) }}</td>
                 <td class="mono">{{ formatCost(row.expected_cost, divRate) }}</td>
-                <td class="mono">{{ walletHave(row.name_en).toFixed(0) }}</td>
+                <td class="mono">{{ row.expected_cost < 0 ? '—' : walletHave(row.name_en).toFixed(0) }}</td>
                 <td>
+                  <span v-if="row.expected_cost < 0" class="badge badge-ok">
+                    Кредит (продажа)
+                  </span>
                   <span
-                    v-if="walletHave(row.name_en) >= row.expected_qty"
+                    v-else-if="walletHave(row.name_en) >= row.expected_qty"
                     class="badge badge-ok"
                   >
                     Хватает
@@ -1418,7 +1654,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
           </div>
 
           <div class="wand-tooltip-props">
-            <div>Класс: <strong>Жезл (Wand)</strong></div>
+            <div>Класс: <strong>{{ activeClassNameRu }} ({{ activeClassNameEn }})</strong></div>
             <div>Уровень дропа (Drop Level): <strong class="mono">{{ hoveredBase.drop_level }}</strong></div>
           </div>
 
@@ -1687,5 +1923,20 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   flex-wrap: wrap;
   justify-content: center;
   gap: 5px;
+}
+
+.class-select {
+  font-weight: 600;
+  color: var(--text-gold);
+  border-color: var(--border-bronze);
+}
+
+.same-policy-badge {
+  font-size: 0.68rem;
+  padding: 1px 5px;
+  border: 1px solid #4d3e2a;
+  color: var(--text-dim);
+  background: rgba(20, 17, 13, 0.7);
+  white-space: nowrap;
 }
 </style>

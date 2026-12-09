@@ -13,6 +13,7 @@ use crate::desecration::desecration_winner_probs_ranked;
 use crate::graph::{ACTION_NONE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError};
 use crate::monte_carlo::{McScratch, McSummary, run_monte_carlo_ranked};
 use crate::pareto::{ParetoPoint, solve_pareto};
+use crate::risk::solve_risk_sensitive_ssp;
 use crate::scratch::SolverScratch;
 use crate::ssp::{SspConfig, solve_ssp};
 
@@ -45,6 +46,7 @@ pub enum CraftCurrency {
     AbyssalBone,
     Essence(u16),
     EntryBase(u16),
+    SalvageCredit,
 }
 
 impl CraftCurrency {
@@ -91,6 +93,7 @@ impl CraftCurrency {
             Self::AbyssalBone => ("Abyssal Bone (Desecration)", "Кость Бездны (Осквернение)"),
             Self::Essence(_) => ("Essence", "Сущность"),
             Self::EntryBase(_) => ("Market Base / Item", "База / предмет с рынка"),
+            Self::SalvageCredit => ("Salvage Resale Credit", "Выручка от продажи брака"),
         }
     }
 }
@@ -179,6 +182,7 @@ impl CurrencyPriceTable {
                 .entry_bases
                 .get(usize::from(idx))
                 .map_or(f64::INFINITY, |b| b.price),
+            CraftCurrency::SalvageCredit => 0.0,
         }
     }
 }
@@ -233,6 +237,11 @@ pub struct EssenceSpec {
     pub mode: EssenceMode,
     pub target_mod_group: u16,
     pub target_tier: u8,
+    /// Optional additional `(mod_group, tier)` targets when a single Essence rolls uniformly among
+    /// multiple possible mods for this item class (e.g., `Essence of the Infinite` on Rings ->
+    /// 1/3 Strength, 1/3 Dexterity, 1/3 Intelligence). Empty means a single guaranteed target.
+    #[serde(default)]
+    pub alt_targets: Vec<(u16, u8)>,
     /// Optional fixed `roll_class` guaranteed by this essence (`None` = roll using tier weights).
     #[serde(default)]
     pub target_roll_class: Option<u8>,
@@ -340,6 +349,11 @@ pub struct CraftSolveConfig {
     pub mc_seed: u64,
     /// Relative weight perturbation for sensitivity check (e.g., `0.20` for ±20%).
     pub sensitivity_pct: f64,
+    /// Optional resale value (in Ex) recovered when voluntarily selling a non-goal Rare item
+    /// that rolled `>= 2` high-tier target/valuable affixes and restarting from `HUB_MARKET`.
+    /// Clamped strictly below exact `HUB_MARKET -> state` entry+craft cost to prevent negative cycles.
+    #[serde(default)]
+    pub salvage_good_miss_ex: f64,
     /// Inner Bellman SSP tolerances.
     #[serde(skip)]
     pub ssp_config: SspConfig,
@@ -355,6 +369,7 @@ impl Default for CraftSolveConfig {
             mc_rollouts: 10_000,
             mc_seed: 0x5EED_CAFE_1234_5678,
             sensitivity_pct: 0.20,
+            salvage_good_miss_ex: 0.0,
             ssp_config: SspConfig::default(),
         }
     }
@@ -366,6 +381,7 @@ pub enum StrategyKind {
     Cheapest,
     Balanced,
     Fastest,
+    RiskAverse,
     BudgetSafe,
 }
 
@@ -437,7 +453,7 @@ pub struct PlanStep {
     pub branches: Vec<BranchSummary>,
 }
 
-/// Complete report for a single Pareto/Budget strategy.
+/// Complete report for a single Pareto/Budget/Risk strategy.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct StrategyReport {
     pub kind: StrategyKind,
@@ -450,6 +466,18 @@ pub struct StrategyReport {
     /// Discrete-bucket DP probability of finishing within budget (conservative lower bound due
     /// to floor quantization of remaining budget at each step; reported alongside MC probability).
     pub dp_prob_within_budget: f64,
+    /// `true` iff this strategy's reachable policy differs from every earlier strategy in `strategies`.
+    #[serde(default = "default_true")]
+    pub policy_distinct: bool,
+    /// If `policy_distinct == false`, names the earlier [`StrategyKind`] whose policy is identical.
+    #[serde(default)]
+    pub same_as: Option<String>,
+    /// Entropic certainty-equivalent cost `J_theta(start)` when solved by [`solve_risk_sensitive_ssp`].
+    #[serde(default)]
+    pub certainty_equivalent_cost: Option<f64>,
+    /// Risk-aversion parameter `theta > 0` actually used for `RiskAverse`.
+    #[serde(default)]
+    pub risk_theta: Option<f64>,
     pub breakdown: Vec<CurrencyUsage>,
     pub monte_carlo: MonteCarloReport,
     pub plan_steps: Vec<PlanStep>,
@@ -615,6 +643,11 @@ fn validate_pool(pool: &CraftPool, config: &CraftSolveConfig) -> Result<(), Solv
     if !config.trade_time_penalty.is_finite() || config.trade_time_penalty < 0.0 {
         return Err(SolverError::InvalidInput(
             "trade_time_penalty must be finite and non-negative",
+        ));
+    }
+    if !config.salvage_good_miss_ex.is_finite() || config.salvage_good_miss_ex < 0.0 {
+        return Err(SolverError::InvalidInput(
+            "salvage_good_miss_ex must be finite and non-negative",
         ));
     }
     if !config.sensitivity_pct.is_finite()
@@ -1639,29 +1672,30 @@ impl CanonicalCatalog {
         opts
     }
 
-    /// Essence affix variants `(affix_id, prob)` respecting optional `target_roll_class`
-    /// or the tier's `roll_class_weights`.
-    fn essence_affix_variants(
+    /// Essence affix variants `(affix_id, prob)` for a specific `(fam, tier)` respecting optional
+    /// `target_roll_class` or the tier's `roll_class_weights`.
+    fn essence_affix_variants_for_tier(
         &mut self,
         pool: &CraftPool,
         ess: &EssenceSpec,
         fam: &ModFamilySpec,
+        target_tier: u8,
     ) -> Vec<(AffixId, f64)> {
         let ilvl = fam
             .tiers
             .iter()
-            .find(|t| t.tier == ess.target_tier)
+            .find(|t| t.tier == target_tier)
             .map_or(pool.item_ilvl, |t| t.ilvl_req);
 
         if let Some(fixed_rc) = ess.target_roll_class {
             return self
-                .intern_tracked(fam, ess.target_tier, fixed_rc, ilvl, Provenance::Essence)
+                .intern_tracked(fam, target_tier, fixed_rc, ilvl, Provenance::Essence)
                 .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)]);
         }
 
         if let Some(weights) = self
             .roll_weights
-            .get(&(fam.mod_group, ess.target_tier))
+            .get(&(fam.mod_group, target_tier))
             .cloned()
         {
             let total: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
@@ -1671,7 +1705,7 @@ impl CanonicalCatalog {
                     if w > 0.0
                         && let Ok(id) = self.intern_tracked(
                             fam,
-                            ess.target_tier,
+                            target_tier,
                             rc_idx as u8,
                             ilvl,
                             Provenance::Essence,
@@ -1686,7 +1720,7 @@ impl CanonicalCatalog {
             }
         }
 
-        self.intern_tracked(fam, ess.target_tier, 0, ilvl, Provenance::Essence)
+        self.intern_tracked(fam, target_tier, 0, ilvl, Provenance::Essence)
             .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)])
     }
 
@@ -1800,6 +1834,7 @@ fn normalize_dist(map: HashMap<ItemKey, f64>) -> Vec<(ItemKey, f64)> {
 struct CurrencyInterner {
     specs: Vec<CompositeCurrencySpec>,
     lookup: HashMap<(Vec<(CraftCurrency, u32)>, u64), CurrencyId>,
+    salvage_lookup: HashMap<(u64, u64), CurrencyId>,
 }
 
 impl CurrencyInterner {
@@ -1807,7 +1842,24 @@ impl CurrencyInterner {
         Self {
             specs: Vec::new(),
             lookup: HashMap::new(),
+            salvage_lookup: HashMap::new(),
         }
+    }
+
+    fn intern_salvage_credit(&mut self, credit_ex: f64, trade_penalty: f64) -> CurrencyId {
+        let neg_cost = -credit_ex.abs();
+        let key = (neg_cost.to_bits(), trade_penalty.to_bits());
+        if let Some(&cid) = self.salvage_lookup.get(&key) {
+            return cid;
+        }
+        let cid = CurrencyId(self.specs.len() as u16);
+        self.specs.push(CompositeCurrencySpec {
+            monetary_cost: neg_cost,
+            trade_penalty,
+            components: vec![(CraftCurrency::SalvageCredit, 1.0)],
+        });
+        self.salvage_lookup.insert(key, cid);
+        cid
     }
 
     fn intern(
@@ -2098,8 +2150,8 @@ pub fn build_wand_craft_graph(
                 }],
                 meta: ActionMeta {
                     id: "continue_current".to_owned(),
-                    name_en: "Continue crafting current Wand".to_owned(),
-                    name_ru: "Продолжить крафт текущего жезла".to_owned(),
+                    name_en: "Continue crafting current item".to_owned(),
+                    name_ru: "Продолжить крафт текущего предмета".to_owned(),
                 },
             });
         }
@@ -2382,7 +2434,7 @@ pub fn build_wand_craft_graph(
                     );
                 }
 
-                // Essences (0.3/0.4 Lesser/Normal/Greater: Magic -> Rare + guaranteed mod).
+                // Essences (0.3/0.4 Lesser/Normal/Greater: Magic -> Rare + guaranteed or uniform multi-target mod).
                 let rare_key = key.with_flags(key.flags().set_rarity(Rarity::Rare));
                 let (present_groups, pg_len) = cat.present_all_groups(key);
                 let present = &present_groups[..pg_len];
@@ -2390,25 +2442,35 @@ pub fn build_wand_craft_graph(
                     if ess.mode != EssenceMode::UpgradeMagicToRare {
                         continue;
                     }
-                    if cat.conflicts_with_present(present, ess.target_mod_group) {
+                    let mut eligible_targets: Vec<(u16, u8)> =
+                        Vec::with_capacity(1 + ess.alt_targets.len());
+                    for &(mg, tier) in std::iter::once(&(ess.target_mod_group, ess.target_tier))
+                        .chain(ess.alt_targets.iter())
+                    {
+                        if !cat.conflicts_with_present(present, mg)
+                            && pool.families.iter().any(|f| f.mod_group == mg)
+                        {
+                            eligible_targets.push((mg, tier));
+                        }
+                    }
+                    if eligible_targets.is_empty() {
                         continue;
                     }
-                    let Some(fam) = pool
-                        .families
-                        .iter()
-                        .find(|f| f.mod_group == ess.target_mod_group)
-                    else {
-                        continue;
-                    };
-                    let variants = cat.essence_affix_variants(pool, ess, fam);
-                    let dist: Vec<(ItemKey, f64)> = variants
-                        .into_iter()
-                        .filter_map(|(eid, p)| {
-                            rare_key.with_added_affix(fam.slot, eid).map(|nk| (nk, p))
-                        })
-                        .collect();
+                    let p_target = 1.0 / (eligible_targets.len() as f64);
+                    let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                    for (mg, tier) in eligible_targets {
+                        let Some(fam) = pool.families.iter().find(|f| f.mod_group == mg) else {
+                            continue;
+                        };
+                        let variants = cat.essence_affix_variants_for_tier(pool, ess, fam, tier);
+                        for (eid, pv) in variants {
+                            if let Some(nk) = rare_key.with_added_affix(fam.slot, eid) {
+                                *acc.entry(nk).or_insert(0.0) += p_target * pv;
+                            }
+                        }
+                    }
                     push_stochastic(
-                        dist,
+                        normalize_dist(acc),
                         &[(CraftCurrency::Essence(e_idx as u16), 1.0)],
                         format!("essence_{}", ess.id),
                         ess.name_en.clone(),
@@ -2667,47 +2729,61 @@ pub fn build_wand_craft_graph(
                         if ess.mode != EssenceMode::ReplaceOnRare {
                             continue;
                         }
-                        if cat.conflicts_with_present(present, ess.target_mod_group) {
+                        let mut eligible_targets: Vec<(u16, u8)> =
+                            Vec::with_capacity(1 + ess.alt_targets.len());
+                        for &(mg, tier) in std::iter::once(&(ess.target_mod_group, ess.target_tier))
+                            .chain(ess.alt_targets.iter())
+                        {
+                            if !cat.conflicts_with_present(present, mg)
+                                && pool.families.iter().any(|f| f.mod_group == mg)
+                            {
+                                eligible_targets.push((mg, tier));
+                            }
+                        }
+                        if eligible_targets.is_empty() {
                             continue;
                         }
-                        let Some(fam) = pool
-                            .families
-                            .iter()
-                            .find(|f| f.mod_group == ess.target_mod_group)
-                        else {
-                            continue;
-                        };
-                        let variants = cat.essence_affix_variants(pool, ess, fam);
-                        if variants.is_empty() {
-                            continue;
-                        }
-                        // Eligible removable slots that leave space in `fam.slot`.
-                        let target_full = match fam.slot {
-                            AffixSlot::Prefix => p_cnt >= 3,
-                            AffixSlot::Suffix => s_cnt >= 3,
-                        };
-                        let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
-                            rem_all
-                                .iter()
-                                .copied()
-                                .filter(|(sl, _)| *sl == fam.slot)
-                                .collect()
-                        } else {
-                            rem_all.clone()
-                        };
-                        if eligible_rem.is_empty() {
-                            continue;
-                        }
-                        let pr = 1.0 / (eligible_rem.len() as f64);
                         let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                        for (slot, idx) in eligible_rem {
-                            if let Some(after_rm) = key.with_removed_slot(slot, idx) {
-                                for &(eid, pv) in &variants {
-                                    if let Some(nk) = after_rm.with_added_affix(fam.slot, eid) {
-                                        *acc.entry(nk).or_insert(0.0) += pr * pv;
+                        let mut valid_target_count = 0usize;
+                        for (mg, tier) in eligible_targets {
+                            let Some(fam) = pool.families.iter().find(|f| f.mod_group == mg) else {
+                                continue;
+                            };
+                            let variants =
+                                cat.essence_affix_variants_for_tier(pool, ess, fam, tier);
+                            if variants.is_empty() {
+                                continue;
+                            }
+                            let target_full = match fam.slot {
+                                AffixSlot::Prefix => p_cnt >= 3,
+                                AffixSlot::Suffix => s_cnt >= 3,
+                            };
+                            let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
+                                rem_all
+                                    .iter()
+                                    .copied()
+                                    .filter(|(sl, _)| *sl == fam.slot)
+                                    .collect()
+                            } else {
+                                rem_all.clone()
+                            };
+                            if eligible_rem.is_empty() {
+                                continue;
+                            }
+                            valid_target_count += 1;
+                            let pr = 1.0 / (eligible_rem.len() as f64);
+                            for (slot, idx) in eligible_rem {
+                                if let Some(after_rm) = key.with_removed_slot(slot, idx) {
+                                    for &(eid, pv) in &variants {
+                                        if let Some(nk) = after_rm.with_added_affix(fam.slot, eid) {
+                                            *acc.entry(nk).or_insert(0.0) += pr * pv;
+                                        }
                                     }
                                 }
                             }
+                        }
+                        if valid_target_count == 0 {
+                            continue;
                         }
                         push_stochastic(
                             normalize_dist(acc),
@@ -3092,6 +3168,50 @@ pub fn build_wand_craft_graph(
         item_actions[local_idx] = acts;
     }
 
+    // Optional bounded resale credit for good-miss Rare states (>= 2 distinct high-tier target
+    // affixes) upon voluntary sell-and-restart -> HUB_MARKET_STATE, strictly clamped to
+    // <= 0.95 * d_min(HUB -> s) so every cycle has strictly positive monetary cost.
+    if config.salvage_good_miss_ex > 0.0 && !hub_actions.is_empty() {
+        let min_cost_from_hub =
+            compute_min_cost_from_hub(states.len(), &hub_actions, &item_actions, &cur.specs);
+        for (local_idx, acts) in item_actions.iter_mut().enumerate() {
+            let sid = (FIRST_ITEM_STATE as usize) + local_idx;
+            if sid >= states.len() {
+                break;
+            }
+            let d_hub = min_cost_from_hub[sid];
+            if !d_hub.is_finite() || d_hub <= 1e-6 {
+                continue;
+            }
+            let key = states[sid];
+            if !is_good_miss_rare(key, &cat.affix_defs, &pool.goal) {
+                continue;
+            }
+            // Quantize to 0.01 Ex so states sharing the same ceiling share one CurrencyId.
+            let raw_credit = config.salvage_good_miss_ex.min(0.95 * d_hub);
+            let clamped_credit = (raw_credit * 100.0).floor() / 100.0;
+            if clamped_credit <= 0.0 {
+                continue;
+            }
+            let cid = cur.intern_salvage_credit(clamped_credit, config.trade_time_penalty);
+            acts.push(PendingAction {
+                kind: ActionKind::Stochastic,
+                currency_id: cid,
+                outcomes: vec![Outcome {
+                    next_state: HUB_MARKET_STATE,
+                    weight: 1.0,
+                }],
+                meta: ActionMeta {
+                    id: "sell_and_restart".to_owned(),
+                    name_en: format!("Sell good miss (+{clamped_credit:.1} Ex) & buy fresh base"),
+                    name_ru: format!(
+                        "Продать удачный брак (+{clamped_credit:.1} Ex) и купить новую базу"
+                    ),
+                },
+            });
+        }
+    }
+
     // Flatten into CSR CraftGraph.
     let n_states = states.len();
     let mut is_goal = vec![false; n_states];
@@ -3172,18 +3292,29 @@ fn decompose_breakdown(
     composite_totals: &[f64],
 ) -> (Vec<CurrencyUsage>, f64) {
     let mut base_qty: BTreeMap<CraftCurrency, f64> = BTreeMap::new();
+    let mut salvage_qty = 0.0f64;
+    let mut salvage_cost = 0.0f64;
     for (cid, &qty) in composite_totals.iter().enumerate() {
         if qty <= 1e-12 {
             continue;
         }
         if let Some(spec) = built.currency_specs.get(cid) {
+            if spec
+                .components
+                .first()
+                .is_some_and(|&(c, _)| c == CraftCurrency::SalvageCredit)
+            {
+                salvage_qty += qty;
+                salvage_cost += qty * spec.monetary_cost;
+                continue;
+            }
             for &(base_cur, mult) in &spec.components {
                 *base_qty.entry(base_cur).or_insert(0.0) += qty * mult;
             }
         }
     }
 
-    let mut out = Vec::with_capacity(base_qty.len());
+    let mut out = Vec::with_capacity(base_qty.len() + usize::from(salvage_qty > 0.0));
     let mut monetary_sum = 0.0f64;
     for (cur, qty) in base_qty {
         let unit_price = pool.prices.unit_price(cur, pool);
@@ -3216,6 +3347,18 @@ fn decompose_breakdown(
             expected_qty: qty,
             unit_price,
             expected_cost: cost,
+        });
+    }
+    if salvage_qty > 1e-12 {
+        let (en, ru) = CraftCurrency::SalvageCredit.standard_names();
+        monetary_sum += salvage_cost;
+        out.push(CurrencyUsage {
+            currency: CraftCurrency::SalvageCredit,
+            name_en: en.to_owned(),
+            name_ru: ru.to_owned(),
+            expected_qty: salvage_qty,
+            unit_price: salvage_cost / salvage_qty,
+            expected_cost: salvage_cost,
         });
     }
     out.sort_unstable_by(|a, b| b.expected_cost.total_cmp(&a.expected_cost));
@@ -3255,8 +3398,8 @@ fn describe_built_state(built: &BuiltWandGraph, state_id: u32) -> (String, Strin
             }
             if en_mods.is_empty() {
                 (
-                    format!("{rar_en} Wand (0 mods)"),
-                    format!("{rar_ru} жезл (0 модов)"),
+                    format!("{rar_en} Item (0 mods)"),
+                    format!("{rar_ru} предмет (0 модов)"),
                 )
             } else {
                 (
@@ -3363,14 +3506,232 @@ fn extract_plan_steps(
     steps
 }
 
+/// Exact Dijkstra from `HUB_MARKET_STATE` using positive monetary action costs (prior to adding
+/// salvage edges) to compute the minimum monetary cost to reach each state from the market hub.
+fn compute_min_cost_from_hub(
+    num_states: usize,
+    hub_actions: &[PendingAction],
+    item_actions: &[Vec<PendingAction>],
+    currency_specs: &[CompositeCurrencySpec],
+) -> Vec<f64> {
+    let mut dist = vec![f64::INFINITY; num_states];
+    let hub = HUB_MARKET_STATE as usize;
+    if hub >= num_states {
+        return dist;
+    }
+    dist[hub] = 0.0;
+    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+    heap.push(Reverse((0.0f64.to_bits(), HUB_MARKET_STATE)));
+
+    while let Some(Reverse((d_bits, u_u32))) = heap.pop() {
+        let u = u_u32 as usize;
+        let d = f64::from_bits(d_bits);
+        if d > dist[u] {
+            continue;
+        }
+        let actions: &[PendingAction] = if u_u32 == HUB_MARKET_STATE {
+            hub_actions
+        } else if u_u32 >= FIRST_ITEM_STATE {
+            let local = (u_u32 - FIRST_ITEM_STATE) as usize;
+            item_actions.get(local).map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        };
+        for pa in actions {
+            let cost = currency_specs
+                .get(pa.currency_id.as_usize())
+                .map_or(0.0, |s| s.monetary_cost)
+                .max(0.0);
+            for o in &pa.outcomes {
+                if o.weight <= 0.0 {
+                    continue;
+                }
+                let v = o.next_state as usize;
+                let next_dist = d + cost;
+                if next_dist < dist[v] {
+                    dist[v] = next_dist;
+                    heap.push(Reverse((next_dist.to_bits(), o.next_state)));
+                }
+            }
+        }
+    }
+    dist
+}
+
+/// Returns `true` iff `key` is a non-corrupted, non-mirrored Rare item carrying `>= 2` distinct
+/// high-tier (`T1`–`T2` or goal-satisfying) target/valuable affixes suitable for resale salvage.
+fn is_good_miss_rare(key: ItemKey, affix_defs: &[AffixDef], goal: &GoalSpec) -> bool {
+    let flags = key.flags();
+    if flags.rarity() != Rarity::Rare || flags.is_corrupted() || flags.is_mirrored() {
+        return false;
+    }
+    let p = key.prefixes();
+    let s = key.suffixes();
+    let mut seen_groups = [0u16; 6];
+    let mut good_count = 0usize;
+
+    for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+        if id.is_empty() {
+            continue;
+        }
+        let Some(def) = affix_defs.get(id.as_usize()) else {
+            continue;
+        };
+        let is_target_or_high = goal.required.iter().any(|r| {
+            r.mod_group == def.mod_group && def.tier >= r.min_tier && def.tier <= r.max_tier
+        }) || goal.groups.iter().any(|g| {
+            g.requirements.iter().any(|r| {
+                r.mod_group == def.mod_group && def.tier >= r.min_tier && def.tier <= r.max_tier
+            })
+        }) || (def.tier >= 1 && def.tier <= 2 && def.mod_group != 0);
+        if is_target_or_high && !seen_groups[..good_count].contains(&def.mod_group) {
+            seen_groups[good_count] = def.mod_group;
+            good_count += 1;
+            if good_count >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+type PolicySignature = Vec<(u32, u32, u64)>;
+
+fn push_strategy_with_dedup(
+    strategies: &mut Vec<StrategyReport>,
+    strategy_sigs: &mut Vec<(StrategyKind, PolicySignature)>,
+    mut rep: StrategyReport,
+    sig: PolicySignature,
+) {
+    if let Some((orig_kind, _)) = strategy_sigs.iter().find(|(_, s)| *s == sig) {
+        rep.policy_distinct = false;
+        rep.same_as = Some(strategy_kind_key(*orig_kind).to_owned());
+    } else {
+        rep.policy_distinct = true;
+        rep.same_as = None;
+    }
+    strategy_sigs.push((rep.kind, sig));
+    strategies.push(rep);
+}
+
+fn strategy_kind_key(kind: StrategyKind) -> &'static str {
+    match kind {
+        StrategyKind::Cheapest => "Cheapest",
+        StrategyKind::Balanced => "Balanced",
+        StrategyKind::Fastest => "Fastest",
+        StrategyKind::RiskAverse => "RiskAverse",
+        StrategyKind::BudgetSafe => "BudgetSafe",
+    }
+}
+
+/// Canonical signature of a solved policy across ALL non-goal states reachable from `start_state`
+/// under `policy` (including induced `DesecrationChoose3` unveil preference ranking hash so
+/// distinct unveil tie-break / winner orders are never falsely collapsed as identical).
+fn reachable_policy_signature(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    dist: &[u32],
+    scratch: &mut SolverScratch,
+) -> PolicySignature {
+    let n = graph.num_states();
+    let start = graph.start_state as usize;
+    let mut visited = vec![false; n];
+    let mut queue = Vec::new();
+    if start < n {
+        visited[start] = true;
+        queue.push(start);
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        if graph.is_goal[u] {
+            continue;
+        }
+        let act = policy[u];
+        if act == ACTION_NONE {
+            continue;
+        }
+        let action = &graph.actions[act as usize];
+        let outcomes = graph.action_outcomes(action);
+        match action.kind {
+            ActionKind::Stochastic => {
+                for o in outcomes {
+                    if o.weight > 0.0 {
+                        let next = o.next_state as usize;
+                        if !visited[next] {
+                            visited[next] = true;
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+            ActionKind::DesecrationChoose3 => {
+                desecration_winner_probs_ranked(
+                    outcomes,
+                    values,
+                    Some(dist),
+                    false,
+                    &mut scratch.desecration,
+                );
+                let probs = scratch.desecration.probs(outcomes.len());
+                for (i, o) in outcomes.iter().enumerate() {
+                    if probs[i] > 0.0 {
+                        let next = o.next_state as usize;
+                        if !visited[next] {
+                            visited[next] = true;
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sig = Vec::new();
+    for s in 0..n {
+        if !visited[s] || graph.is_goal[s] || policy[s] == ACTION_NONE {
+            continue;
+        }
+        let act = policy[s];
+        let action = &graph.actions[act as usize];
+        let rank_hash = if action.kind == ActionKind::DesecrationChoose3 {
+            let outcomes = graph.action_outcomes(action);
+            let mut order: Vec<usize> = (0..outcomes.len()).collect();
+            order.sort_by(|&a, &b| {
+                let sa = outcomes[a].next_state as usize;
+                let sb = outcomes[b].next_state as usize;
+                values[sa]
+                    .total_cmp(&values[sb])
+                    .then_with(|| dist[sa].cmp(&dist[sb]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for idx in order {
+                h ^= u64::from(outcomes[idx].next_state);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        } else {
+            0
+        };
+        sig.push((s as u32, act, rank_hash));
+    }
+    sig
+}
+
 #[allow(clippy::too_many_arguments)]
-fn evaluate_strategy(
+fn build_strategy_report_from_solved(
     built: &mut BuiltWandGraph,
     pool: &CraftPool,
     config: &CraftSolveConfig,
     kind: StrategyKind,
     lambda_time: f64,
     dp_prob_within_budget: f64,
+    certainty_equivalent_cost: Option<f64>,
+    risk_theta: Option<f64>,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
     rayon_pool: &rayon::ThreadPool,
@@ -3379,24 +3740,15 @@ fn evaluate_strategy(
     dist_buf: &mut [u32],
     visits_buf: &mut [f64],
     totals_buf: &mut [f64],
-) -> Result<StrategyReport, SolverError> {
+) -> Result<(StrategyReport, PolicySignature), SolverError> {
     let n = built.graph.num_states();
-    // Solve SSP with full objective (monetary + trade_time_penalty + lambda_time).
-    for (dst, spec) in built
-        .graph
-        .currency_costs
-        .iter_mut()
-        .zip(built.currency_specs.iter())
-    {
-        *dst = spec.monetary_cost + spec.trade_penalty;
-    }
-    let _sol = solve_ssp(&built.graph, lambda_time, config.ssp_config, scratch)?;
     let br_with_pen = compute_currency_breakdown_from_scratch(&built.graph, scratch, totals_buf)?;
 
     scratch.copy_policy_into(policy_buf);
     scratch.copy_values_into(values_buf);
     scratch.copy_dist_into(dist_buf);
     visits_buf.copy_from_slice(scratch.visits(n));
+    let sig = reachable_policy_signature(&built.graph, policy_buf, values_buf, dist_buf, scratch);
 
     let (breakdown, monetary_cost) = decompose_breakdown(built, pool, totals_buf);
 
@@ -3435,17 +3787,135 @@ fn evaluate_strategy(
         built, policy_buf, values_buf, dist_buf, visits_buf, scratch, 12,
     );
 
-    Ok(StrategyReport {
+    Ok((
+        StrategyReport {
+            kind,
+            lambda_time,
+            expected_cost: monetary_cost,
+            expected_cost_with_trade_penalty: br_with_pen.expected_currency_cost,
+            expected_steps: br_with_pen.expected_steps,
+            dp_prob_within_budget,
+            policy_distinct: true,
+            same_as: None,
+            certainty_equivalent_cost,
+            risk_theta,
+            breakdown,
+            monte_carlo: mc.into(),
+            plan_steps,
+        },
+        sig,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_strategy(
+    built: &mut BuiltWandGraph,
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    kind: StrategyKind,
+    lambda_time: f64,
+    dp_prob_within_budget: f64,
+    scratch: &mut SolverScratch,
+    mc_scratch: &mut McScratch,
+    rayon_pool: &rayon::ThreadPool,
+    policy_buf: &mut [u32],
+    values_buf: &mut [f64],
+    dist_buf: &mut [u32],
+    visits_buf: &mut [f64],
+    totals_buf: &mut [f64],
+) -> Result<(StrategyReport, PolicySignature), SolverError> {
+    // Solve SSP with full objective (monetary + trade_time_penalty + lambda_time).
+    for (dst, spec) in built
+        .graph
+        .currency_costs
+        .iter_mut()
+        .zip(built.currency_specs.iter())
+    {
+        *dst = spec.monetary_cost + spec.trade_penalty;
+    }
+    let _sol = solve_ssp(&built.graph, lambda_time, config.ssp_config, scratch)?;
+    build_strategy_report_from_solved(
+        built,
+        pool,
+        config,
         kind,
         lambda_time,
-        expected_cost: monetary_cost,
-        expected_cost_with_trade_penalty: br_with_pen.expected_currency_cost,
-        expected_steps: br_with_pen.expected_steps,
         dp_prob_within_budget,
-        breakdown,
-        monte_carlo: mc.into(),
-        plan_steps,
-    })
+        None,
+        None,
+        scratch,
+        mc_scratch,
+        rayon_pool,
+        policy_buf,
+        values_buf,
+        dist_buf,
+        visits_buf,
+        totals_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_risk_averse_strategy(
+    built: &mut BuiltWandGraph,
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    baseline_expected_cost: f64,
+    dp_prob_within_budget: f64,
+    scratch: &mut SolverScratch,
+    mc_scratch: &mut McScratch,
+    rayon_pool: &rayon::ThreadPool,
+    policy_buf: &mut [u32],
+    values_buf: &mut [f64],
+    dist_buf: &mut [u32],
+    visits_buf: &mut [f64],
+    totals_buf: &mut [f64],
+) -> Result<Option<(StrategyReport, PolicySignature)>, SolverError> {
+    for (dst, spec) in built
+        .graph
+        .currency_costs
+        .iter_mut()
+        .zip(built.currency_specs.iter())
+    {
+        *dst = spec.monetary_cost + spec.trade_penalty;
+    }
+    let base_scale = baseline_expected_cost.abs().max(1.0);
+    let mut theta = 0.5 / base_scale;
+    let risk_cfg = SspConfig {
+        tolerance: config.ssp_config.tolerance.max(1e-7),
+        max_iters: config.ssp_config.max_iters,
+    };
+
+    for _ in 0..10u32 {
+        match solve_risk_sensitive_ssp(&built.graph, theta, 0.0, risk_cfg, scratch) {
+            Ok(sol) => {
+                let res = build_strategy_report_from_solved(
+                    built,
+                    pool,
+                    config,
+                    StrategyKind::RiskAverse,
+                    0.0,
+                    dp_prob_within_budget,
+                    Some(sol.certainty_equivalent_cost),
+                    Some(sol.theta),
+                    scratch,
+                    mc_scratch,
+                    rayon_pool,
+                    policy_buf,
+                    values_buf,
+                    dist_buf,
+                    visits_buf,
+                    totals_buf,
+                )?;
+                return Ok(Some(res));
+            }
+            Err(SolverError::NonConverged | SolverError::ImproperPolicy) => {
+                // MGF diverged at this theta (spectral radius >= 1 on cyclic retry); halve theta.
+                theta *= 0.5;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3645,7 +4115,7 @@ pub fn solve_wand_craft(
         .map_err(|_| SolverError::InvalidInput("failed to initialize rayon thread pool"))?;
 
     // 1. Pareto frontier sweep (0 heap allocations during solve_pareto!).
-    let lambdas = [0.0, 0.05, 0.25, 1.0, 3.0, 10.0, 35.0, 120.0];
+    let lambdas = [0.0, 0.25, 1.5, 8.0, 40.0, 200.0];
     let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
     solve_pareto(
         &built.graph,
@@ -3710,22 +4180,25 @@ pub fn solve_wand_craft(
     let mut visits_buf = vec![0.0f64; n];
     let mut totals_buf = vec![0.0f64; built.graph.num_currencies()];
 
-    let mut strategies: Vec<StrategyReport> = Vec::with_capacity(4);
+    let mut strategies: Vec<StrategyReport> = Vec::with_capacity(5);
+    let mut strategy_sigs: Vec<(StrategyKind, PolicySignature)> = Vec::with_capacity(5);
+
     for (kind, lam) in [
         (StrategyKind::Cheapest, cheapest_lambda),
         (StrategyKind::Balanced, balanced_lambda),
         (StrategyKind::Fastest, fastest_lambda),
     ] {
-        if let Some(existing) = strategies
+        if let Some((idx, existing)) = strategies
             .iter()
-            .find(|s| (s.lambda_time - lam).abs() <= 1e-12)
-            .cloned()
+            .enumerate()
+            .find(|(_, s)| (s.lambda_time - lam).abs() <= 1e-12)
         {
-            let mut cloned = existing;
+            let mut cloned = existing.clone();
             cloned.kind = kind;
-            strategies.push(cloned);
+            let sig = strategy_sigs[idx].1.clone();
+            push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, cloned, sig);
         } else {
-            let rep = evaluate_strategy(
+            let (rep, sig) = evaluate_strategy(
                 &mut built,
                 pool,
                 config,
@@ -3741,25 +4214,52 @@ pub fn solve_wand_craft(
                 &mut visits_buf,
                 &mut totals_buf,
             )?;
-            strategies.push(rep);
+            push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, rep, sig);
         }
     }
 
-    // BudgetSafe: pick the frontier policy with highest empirical prob_within_budget
-    // (tie-broken by lower p90 and lower expected cost), tagged with exact DP upper bound.
-    let mut budget_safe = strategies
+    // RiskAverse: zero-alloc log-domain Entropic SSP minimizing certainty-equivalent tail risk.
+    let baseline_cost = strategies
+        .first()
+        .map_or(1.0, |s| s.expected_cost_with_trade_penalty);
+    if let Some((risk_rep, risk_sig)) = evaluate_risk_averse_strategy(
+        &mut built,
+        pool,
+        config,
+        baseline_cost,
+        dp_budget.prob_within_budget,
+        &mut scratch,
+        &mut mc_scratch,
+        &rayon_pool,
+        &mut policy_buf,
+        &mut values_buf,
+        &mut dist_buf,
+        &mut visits_buf,
+        &mut totals_buf,
+    )? {
+        push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, risk_rep, risk_sig);
+    }
+
+    // BudgetSafe: pick the candidate policy with highest empirical prob_within_budget
+    // (tie-broken by lower CVaR90, lower p90, and lower expected cost), tagged with DP bound.
+    let (best_idx, mut budget_safe) = strategies
         .iter()
-        .max_by(|a, b| {
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
             a.monte_carlo
                 .prob_within_budget
                 .total_cmp(&b.monte_carlo.prob_within_budget)
+                .then_with(|| b.monte_carlo.cvar_90.total_cmp(&a.monte_carlo.cvar_90))
                 .then_with(|| b.monte_carlo.p90.total_cmp(&a.monte_carlo.p90))
                 .then_with(|| b.expected_cost.total_cmp(&a.expected_cost))
         })
-        .cloned()
+        .map(|(i, s)| (i, s.clone()))
         .ok_or(SolverError::GoalUnreachable)?;
     budget_safe.kind = StrategyKind::BudgetSafe;
-    strategies.push(budget_safe);
+    budget_safe.certainty_equivalent_cost = None;
+    budget_safe.risk_theta = None;
+    let budget_sig = strategy_sigs[best_idx].1.clone();
+    push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, budget_safe, budget_sig);
 
     // Capture base top action & base expected cost at lambda = 0 for sensitivity comparison.
     let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
@@ -4029,6 +4529,7 @@ mod tests {
                 mode: EssenceMode::UpgradeMagicToRare,
                 target_mod_group: 10,
                 target_tier: 1,
+                alt_targets: vec![],
                 target_roll_class: None,
                 price: 25.0,
             }],
@@ -4139,12 +4640,13 @@ mod tests {
             mc_rollouts: 4_000,
             mc_seed: 0xABCD_1234,
             sensitivity_pct: 0.20,
+            salvage_good_miss_ex: 0.0,
             ssp_config: SspConfig::default(),
         };
 
         let report = solve_wand_craft(&pool, &cfg).unwrap();
         assert!(report.explored_states >= 10);
-        assert_eq!(report.strategies.len(), 4);
+        assert_eq!(report.strategies.len(), 5);
 
         let cheapest = report
             .strategies
@@ -4330,6 +4832,7 @@ mod tests {
             mc_rollouts: 2_000,
             mc_seed: 7,
             sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
             ssp_config: SspConfig::default(),
         };
         let report = solve_wand_craft(&pool, &cfg).unwrap();
@@ -4388,6 +4891,7 @@ mod tests {
             mc_rollouts: 2_000,
             mc_seed: 99,
             sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
             ssp_config: SspConfig::default(),
         };
         let built = build_wand_craft_graph(&pool, &cfg).unwrap();
@@ -4735,6 +5239,7 @@ mod tests {
                 mode: EssenceMode::UpgradeMagicToRare,
                 target_mod_group: 100,
                 target_tier: 2,
+                alt_targets: vec![],
                 target_roll_class: None,
                 price: 25.0,
             },
@@ -4745,6 +5250,7 @@ mod tests {
                 mode: EssenceMode::UpgradeMagicToRare,
                 target_mod_group: 102,
                 target_tier: 2,
+                alt_targets: vec![],
                 target_roll_class: None,
                 price: 30.0,
             },
@@ -4762,6 +5268,7 @@ mod tests {
                 },
                 target_mod_group: 200 + i,
                 target_tier: 2,
+                alt_targets: vec![],
                 target_roll_class: None,
                 price: 40.0,
             });
@@ -4885,6 +5392,7 @@ mod tests {
             mc_rollouts: 32,
             mc_seed: 0x5EED_CAFE,
             sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
             ssp_config: SspConfig::default(),
         };
 
@@ -4895,7 +5403,7 @@ mod tests {
         assert!(rep.evaluated_actions > 0);
         assert!(rep.evaluated_outcomes > 0);
         assert_eq!(rep.mc_rollouts, 32);
-        assert_eq!(rep.strategies.len(), 4);
+        assert_eq!(rep.strategies.len(), 5);
         let cheapest = &rep.strategies[0];
         assert!(cheapest.expected_cost.is_finite() && cheapest.expected_cost > 0.0);
         assert_ne!(cheapest.plan_steps.len(), 0);
@@ -4932,6 +5440,53 @@ mod tests {
             (br_white.expected_currency_cost - sol_white.expected_cost).abs()
                 / sol_white.expected_cost
                 < 1e-6
+        );
+    }
+
+    #[test]
+    fn salvage_good_miss_reduces_expected_cost_and_stays_cycle_safe() {
+        // White-base 3-mod craft where bricked 2-target-mod Rare states arise and can be sold.
+        let mut pool = sorceress_wand_pool();
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+        let cfg_no_salvage = CraftSolveConfig {
+            budget: 5_000.0,
+            budget_buckets: 32,
+            trade_time_penalty: 0.0,
+            max_states: 600,
+            mc_rollouts: 500,
+            mc_seed: 1234,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let cfg_with_salvage = CraftSolveConfig {
+            salvage_good_miss_ex: 10_000.0, // Intentionally huge to verify 0.95*d_hub clamping prevents negative cycles!
+            ..cfg_no_salvage
+        };
+
+        let rep_base = solve_wand_craft(&pool, &cfg_no_salvage).unwrap();
+        let rep_salv = solve_wand_craft(&pool, &cfg_with_salvage).unwrap();
+
+        let base_cost = rep_base.strategies[0].expected_cost;
+        let salv_cost = rep_salv.strategies[0].expected_cost;
+        assert!(
+            salv_cost.is_finite() && salv_cost > 0.0,
+            "clamped salvage must stay strictly positive and finite, got {salv_cost}"
+        );
+        assert!(
+            salv_cost < base_cost,
+            "salvage resale credit should reduce expected craft cost: salv={salv_cost} vs base={base_cost}"
+        );
+        // Breakdown must reconcile with expected_cost even with SalvageCredit rows.
+        let sum_bd: f64 = rep_salv.strategies[0]
+            .breakdown
+            .iter()
+            .map(|u| u.expected_cost)
+            .sum();
+        assert!(
+            (sum_bd - salv_cost).abs() < 1e-5,
+            "salvage breakdown mismatch: sum={sum_bd} vs cost={salv_cost}"
         );
     }
 }

@@ -247,6 +247,290 @@ pub fn resolve_effective_weight(
     ResolvedWeight::Missing
 }
 
+pub const WEIGHT_PACK_VERSION: u32 = 1;
+
+const fn default_weight_pack_version() -> u32 {
+    WEIGHT_PACK_VERSION
+}
+
+fn default_community_pack_source() -> String {
+    "community_pack".to_owned()
+}
+
+const fn default_community_confidence() -> WeightConfidence {
+    WeightConfidence::CommunityMeasured
+}
+
+/// Single entry inside a portable JSON [`WeightPackDto`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeightPackEntryDto {
+    pub mod_id: String,
+    pub base_tag: String,
+    pub weight: f64,
+    #[serde(default = "default_community_confidence")]
+    pub confidence: WeightConfidence,
+}
+
+/// Portable JSON weight-pack payload for `GET /api/weights/export` and `POST /api/weights/import`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeightPackDto {
+    #[serde(default = "default_weight_pack_version")]
+    pub version: u32,
+    pub patch: String,
+    #[serde(default = "default_community_pack_source")]
+    pub source: String,
+    pub entries: Vec<WeightPackEntryDto>,
+}
+
+impl WeightPackDto {
+    /// Builds an exportable weight pack from persisted SQLite entries, deduplicating
+    /// `(mod_id, base_tag)` with manual overrides taking precedence over community entries.
+    #[must_use]
+    pub fn from_persisted_entries(patch: &str, entries: &[WeightEntry]) -> Self {
+        let mut by_key: std::collections::BTreeMap<(String, String), WeightPackEntryDto> =
+            std::collections::BTreeMap::new();
+        for e in entries {
+            if !e.manual_override {
+                by_key.insert(
+                    (e.mod_id.clone(), e.base_tag.clone()),
+                    WeightPackEntryDto {
+                        mod_id: e.mod_id.clone(),
+                        base_tag: e.base_tag.clone(),
+                        weight: e.weight,
+                        confidence: e.confidence,
+                    },
+                );
+            }
+        }
+        for e in entries {
+            if e.manual_override {
+                by_key.insert(
+                    (e.mod_id.clone(), e.base_tag.clone()),
+                    WeightPackEntryDto {
+                        mod_id: e.mod_id.clone(),
+                        base_tag: e.base_tag.clone(),
+                        weight: e.weight,
+                        confidence: WeightConfidence::CommunityMeasured,
+                    },
+                );
+            }
+        }
+        Self {
+            version: WEIGHT_PACK_VERSION,
+            patch: patch.to_owned(),
+            source: "community_pack".to_owned(),
+            entries: by_key.into_values().collect(),
+        }
+    }
+
+    /// Validates this imported pack (schema version, finite non-negative weights, no duplicate
+    /// `(mod_id, base_tag)` keys) and converts it into a [`WeightOverlay`] with server-enforced
+    /// `source = "community_pack"` and `manual_override = false`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Validation`] if the pack is malformed, empty, or contains duplicates.
+    pub fn to_community_overlay(&self) -> Result<WeightOverlay> {
+        if self.version != WEIGHT_PACK_VERSION {
+            return Err(DataError::Validation(format!(
+                "unsupported weight pack version {} (expected {WEIGHT_PACK_VERSION})",
+                self.version
+            )));
+        }
+        let patch = self.patch.trim();
+        if patch.is_empty() {
+            return Err(DataError::Validation(
+                "weight pack requires a non-empty patch".to_owned(),
+            ));
+        }
+        if self.entries.is_empty() {
+            return Err(DataError::Validation(
+                "weight pack contains no entries".to_owned(),
+            ));
+        }
+        let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(self.entries.len());
+        let mut out = Vec::with_capacity(self.entries.len());
+        for item in &self.entries {
+            let mod_id = item.mod_id.trim();
+            let base_tag = item.base_tag.trim();
+            if mod_id.is_empty() || base_tag.is_empty() {
+                return Err(DataError::Validation(
+                    "weight pack entry requires non-empty mod_id and base_tag".to_owned(),
+                ));
+            }
+            if !item.weight.is_finite() || item.weight < 0.0 {
+                return Err(DataError::Validation(format!(
+                    "invalid weight {} for ({mod_id}, {base_tag})",
+                    item.weight
+                )));
+            }
+            if !seen.insert((mod_id, base_tag)) {
+                return Err(DataError::Validation(format!(
+                    "duplicate weight pack entry ({mod_id}, {base_tag})"
+                )));
+            }
+            let conf = match item.confidence {
+                WeightConfidence::ManualOverride => WeightConfidence::CommunityMeasured,
+                other => other,
+            };
+            out.push(WeightEntry {
+                mod_id: mod_id.to_owned(),
+                base_tag: base_tag.to_owned(),
+                weight: item.weight,
+                source: "community_pack".to_owned(),
+                patch: patch.to_owned(),
+                confidence: conf,
+                manual_override: false,
+            });
+        }
+        let overlay = WeightOverlay {
+            source: "community_pack".to_owned(),
+            patch: patch.to_owned(),
+            entries: out,
+        };
+        overlay.validate()?;
+        Ok(overlay)
+    }
+}
+
+/// Principled `PoE` 2 family & tier rarity curve estimator used ONLY for mods whose live client
+/// `.datc64` weight was scrubbed to binary availability (`EligibleUnknownWeight`) and which have
+/// neither a manual override nor a community-pack entry.
+///
+/// `all_mods_in_family` is sorted strongest-first (`T1` = index `0`, lowest tier = last index)
+/// so rarer top tiers receive lower spawn weight than common low tiers.
+#[must_use]
+pub fn calibrated_tier_weight(mod_record: &ModRecord, all_mods_in_family: &[&ModRecord]) -> f64 {
+    if mod_record.is_essence_only {
+        return 0.0;
+    }
+
+    let is_desecrated =
+        mod_record.domain == 28 || mod_record.tags.iter().any(|t| t == "desecrated");
+
+    // Classify family rarity bracket `(t1_weight, lowest_tier_weight)` from primary stat IDs / tags.
+    let (t1_w, low_w, single_uses_t1) = classify_family_weight_curve(mod_record, is_desecrated);
+
+    let total = all_mods_in_family.len();
+    if total <= 1 {
+        return if single_uses_t1 {
+            t1_w
+        } else {
+            round_weight_step(f64::midpoint(t1_w, low_w))
+        };
+    }
+
+    // Determine strongest-first rank of `mod_record` within `all_mods_in_family`.
+    let mut rank = 0usize;
+    let target_max = mod_record.stats.first().map_or(0, |s| s.max);
+    for m in all_mods_in_family {
+        if m.id == mod_record.id {
+            continue;
+        }
+        let m_max = m.stats.first().map_or(0, |s| s.max);
+        let stronger = m_max > target_max
+            || (m_max == target_max && m.level > mod_record.level)
+            || (m_max == target_max && m.level == mod_record.level && m.id < mod_record.id);
+        if stronger {
+            rank += 1;
+        }
+    }
+
+    let frac = (rank.min(total - 1) as f64) / ((total - 1) as f64);
+    let raw = t1_w + (low_w - t1_w) * frac.powf(0.85);
+    round_weight_step(raw)
+}
+
+fn round_weight_step(raw: f64) -> f64 {
+    ((raw / 5.0).round() * 5.0).max(25.0)
+}
+
+fn classify_family_weight_curve(mod_record: &ModRecord, is_desecrated: bool) -> (f64, f64, bool) {
+    let first_stat = mod_record
+        .stats
+        .first()
+        .map_or("", |s| s.stat_id.as_str())
+        .to_ascii_lowercase();
+    let has_tag = |needle: &str| mod_record.tags.iter().any(|t| t == needle);
+
+    // +Level of Spell / Projectile / Melee / Minion / All Skills (rarest chase mods in PoE 2).
+    if first_stat.contains("gem_level") || first_stat.contains("skill_level") || has_tag("gem") {
+        return if is_desecrated {
+            (100.0, 200.0, true)
+        } else {
+            (50.0, 150.0, true)
+        };
+    }
+
+    // Gain % of Damage as Extra Elemental / Chaos / Physical.
+    if first_stat.contains("gain_as_")
+        || first_stat.contains("as_extra_")
+        || first_stat.contains("extra_lightning")
+        || first_stat.contains("extra_cold")
+        || first_stat.contains("extra_fire")
+        || first_stat.contains("extra_chaos")
+    {
+        return (200.0, 400.0, true);
+    }
+
+    if is_desecrated {
+        if first_stat.contains("speed")
+            || first_stat.contains("critical")
+            || first_stat.contains("damage")
+            || has_tag("damage")
+            || has_tag("critical")
+            || has_tag("speed")
+        {
+            return (250.0, 420.0, false);
+        }
+        return (300.0, 500.0, false);
+    }
+
+    // Movement Speed & Spirit (high-demand chase mods on Boots / Amulets / Body Armour / Sceptres).
+    if first_stat.contains("movement_velocity") || first_stat.contains("spirit") {
+        return (200.0, 500.0, true);
+    }
+
+    // Cast Speed, Attack Speed, Critical Strike Chance / Bonus.
+    if first_stat.contains("cast_speed")
+        || first_stat.contains("attack_speed")
+        || first_stat.contains("critical_strike")
+        || has_tag("speed")
+        || has_tag("critical")
+    {
+        return (250.0, 600.0, false);
+    }
+
+    // Offensive damage mods (Spell, Physical, Elemental, Chaos, Minion, Flat Added Damage).
+    if first_stat.contains("_damage") || first_stat.contains("damage_+") || has_tag("damage") {
+        return (300.0, 800.0, false);
+    }
+
+    // Core defensive / resource / resistance / attribute pools.
+    if first_stat.contains("maximum_life")
+        || first_stat.contains("maximum_mana")
+        || first_stat.contains("energy_shield")
+        || first_stat.contains("evasion")
+        || first_stat.contains("physical_damage_reduction_rating")
+        || first_stat.contains("armour")
+        || first_stat.contains("resistance")
+        || first_stat.contains("additional_intelligence")
+        || first_stat.contains("additional_strength")
+        || first_stat.contains("additional_dexterity")
+        || first_stat.contains("all_attributes")
+        || first_stat.contains("regeneration")
+        || has_tag("life")
+        || has_tag("mana")
+        || has_tag("defences")
+        || has_tag("elemental")
+        || has_tag("attribute")
+    {
+        return (700.0, 1200.0, false);
+    }
+
+    // General utility (accuracy, stun, leech, light radius, requirements, etc.).
+    (400.0, 900.0, false)
+}
+
 /// Perturbs ONLY the target mod subset's weights by `delta_pct` (e.g. `+15.0` or `-15.0`)
 /// while holding non-target pool weights fixed so normalized hit probabilities actually shift.
 /// Returns a fresh vector without mutating inputs or persisted storage.
@@ -426,5 +710,107 @@ mod tests {
         let p_plus = plus20[0].weight / (plus20[0].weight + plus20[1].weight);
         assert!((p_base - 0.1).abs() < 1e-12);
         assert!(p_plus > p_base);
+    }
+
+    #[test]
+    fn calibrated_tier_weight_curves_differentiate_rarity_and_tiers() {
+        let mut gem_t1 = sample_mod("GlobalLightningSpellGemsLevelWeapon5", vec![("wand", 1)]);
+        gem_t1.level = 81;
+        gem_t1.tags = vec!["caster".to_owned(), "gem".to_owned()];
+        gem_t1.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "lightning_spell_skill_gem_level_+".to_owned(),
+            min: 5,
+            max: 5,
+        }];
+        let mut gem_t5 = sample_mod("GlobalLightningSpellGemsLevelWeapon1", vec![("wand", 1)]);
+        gem_t5.level = 1;
+        gem_t5.tags = vec!["caster".to_owned(), "gem".to_owned()];
+        gem_t5.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "lightning_spell_skill_gem_level_+".to_owned(),
+            min: 1,
+            max: 1,
+        }];
+
+        let mut life_t1 = sample_mod("IncreasedLife10", vec![("ring", 1)]);
+        life_t1.level = 80;
+        life_t1.tags = vec!["life".to_owned()];
+        life_t1.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "base_maximum_life".to_owned(),
+            min: 120,
+            max: 139,
+        }];
+        let mut life_t8 = sample_mod("IncreasedLife1", vec![("ring", 1)]);
+        life_t8.level = 1;
+        life_t8.tags = vec!["life".to_owned()];
+        life_t8.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "base_maximum_life".to_owned(),
+            min: 10,
+            max: 19,
+        }];
+
+        let gem_fam = [&gem_t1, &gem_t5];
+        let life_fam = [&life_t1, &life_t8];
+        let w_gem_t1 = calibrated_tier_weight(&gem_t1, &gem_fam);
+        let w_gem_t5 = calibrated_tier_weight(&gem_t5, &gem_fam);
+        let w_life_t1 = calibrated_tier_weight(&life_t1, &life_fam);
+        let w_life_t8 = calibrated_tier_weight(&life_t8, &life_fam);
+
+        assert!(
+            w_gem_t1 < w_gem_t5,
+            "T1 gem ({w_gem_t1}) < low tier ({w_gem_t5})"
+        );
+        assert!((50.0..=150.0).contains(&w_gem_t1));
+        assert!(
+            w_life_t1 < w_life_t8,
+            "T1 life ({w_life_t1}) < low tier ({w_life_t8})"
+        );
+        assert!(
+            w_life_t1 > w_gem_t1,
+            "life ({w_life_t1}) more common than +skills ({w_gem_t1})"
+        );
+    }
+
+    #[test]
+    fn weight_pack_dto_validates_duplicates_and_enforces_community_pack_source() {
+        let pack = WeightPackDto {
+            version: WEIGHT_PACK_VERSION,
+            patch: "0.4".to_owned(),
+            source: "attacker_spoof".to_owned(),
+            entries: vec![WeightPackEntryDto {
+                mod_id: "SpellDamageOnWeapon8_".to_owned(),
+                base_tag: "wand".to_owned(),
+                weight: 310.0,
+                confidence: WeightConfidence::ManualOverride,
+            }],
+        };
+        let overlay = pack.to_community_overlay().unwrap();
+        assert_eq!(overlay.source, "community_pack");
+        assert_eq!(overlay.entries[0].source, "community_pack");
+        assert!(!overlay.entries[0].manual_override);
+        assert_eq!(
+            overlay.entries[0].confidence,
+            WeightConfidence::CommunityMeasured
+        );
+
+        let dup = WeightPackDto {
+            version: WEIGHT_PACK_VERSION,
+            patch: "0.4".to_owned(),
+            source: "community_pack".to_owned(),
+            entries: vec![
+                WeightPackEntryDto {
+                    mod_id: "M1".to_owned(),
+                    base_tag: "wand".to_owned(),
+                    weight: 100.0,
+                    confidence: WeightConfidence::CommunityMeasured,
+                },
+                WeightPackEntryDto {
+                    mod_id: "M1".to_owned(),
+                    base_tag: "wand".to_owned(),
+                    weight: 200.0,
+                    confidence: WeightConfidence::CommunityMeasured,
+                },
+            ],
+        };
+        assert!(dup.to_community_overlay().is_err());
     }
 }

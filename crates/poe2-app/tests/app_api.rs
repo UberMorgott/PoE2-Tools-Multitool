@@ -230,7 +230,40 @@ async fn full_http_api_workflow_status_catalog_wallet_clipboard_goals_weights_an
     assert_eq!(status["source"], "builtin_wand_fallback");
     assert!(status["counts"]["wands"].as_u64().unwrap() >= 5);
 
-    // 2. GET /api/catalog/wands
+    // 2. GET /api/catalog/classes + /api/catalog/items?class=Wand + /api/catalog/wands alias
+    let classes: Value = client
+        .get(format!("{base}/api/catalog/classes"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        classes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "Wand" && c["trade_category"] == "weapon.wand")
+    );
+
+    let items_wand: Value = client
+        .get(format!("{base}/api/catalog/items?class=Wand"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(items_wand["item_class_id"], "Wand");
+    assert_eq!(items_wand["trade_category"], "weapon.wand");
+
     let catalog: Value = client
         .get(format!("{base}/api/catalog/wands"))
         .header("X-Session-Token", &token)
@@ -300,6 +333,112 @@ async fn full_http_api_workflow_status_catalog_wallet_clipboard_goals_weights_an
         .await
         .unwrap();
     assert_eq!(reset_ov["manual_override"], false);
+
+    // 3b. GET /api/weights/export + POST /api/weights/import (must preserve manual overrides!)
+    client
+        .post(format!("{base}/api/weights/override"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "mod_id": mod_id, "base_tag": "wand", "weight": 888.0 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let exported: Value = client
+        .get(format!("{base}/api/weights/export"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported["version"], 1);
+    assert_ne!(exported["entries"].as_array().unwrap().len(), 0);
+
+    let imported_res: Value = client
+        .post(format!("{base}/api/weights/import"))
+        .header("X-Session-Token", &token)
+        .json(&exported)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported_res["source"], "community_pack");
+    assert!(imported_res["imported"].as_u64().unwrap() > 0);
+
+    // Manual override MUST survive community pack import!
+    let cat_after_import: Value = client
+        .get(format!("{base}/api/catalog/items?class=Wand"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let spell_tier = cat_after_import["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["tiers"].as_array().unwrap())
+        .find(|t| t["mod_id"] == mod_id)
+        .unwrap();
+    assert_eq!(spell_tier["manual_override"], true);
+    assert_eq!(spell_tier["weight"], 888.0);
+
+    // Invalid weight pack with typo mod_id MUST return 400 and preserve existing community weights!
+    let bad_pack = json!({
+        "version": 1,
+        "patch": "0.4.0",
+        "source": "community_pack",
+        "entries": [
+            { "mod_id": "NonExistentTypoModId999", "base_tag": "wand", "weight": 500.0 }
+        ]
+    });
+    let bad_import = client
+        .post(format!("{base}/api/weights/import"))
+        .header("X-Session-Token", &token)
+        .json(&bad_pack)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_import.status().as_u16(), 400);
+    let exported_after_bad: Value = client
+        .get(format!("{base}/api/weights/export"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        exported_after_bad["entries"].as_array().unwrap().len(),
+        exported["entries"].as_array().unwrap().len()
+    );
+
+    // Clean up manual override before solver test.
+    client
+        .post(format!("{base}/api/weights/override"))
+        .header("X-Session-Token", &token)
+        .json(&json!({ "mod_id": mod_id, "base_tag": "wand", "weight": null }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 
     // 4. PUT & GET /api/wallet
     let mut balances = BTreeMap::new();
@@ -428,8 +567,9 @@ Item Level: 82\r\n\
         .unwrap();
     assert_eq!(del.status().as_u16(), 204);
 
-    // 7. POST /api/solve (real SSP + Breakdown + MC + Break-Even + Sensitivity)
+    // 7. POST /api/solve (real SSP + RiskAverse + Salvage + Breakdown + MC + Break-Even + Sensitivity)
     let solve_body = json!({
+        "item_class": "Wand",
         "allowed_base_ids": [catalog["bases"][5]["base_id"]],
         "ilvl": 82,
         "required": [
@@ -439,6 +579,7 @@ Item Level: 82\r\n\
         "groups": [],
         "budget": 20.0,
         "budget_unit": "div",
+        "salvage_good_miss_ex": 15.0,
         "mc_rollouts": 1000,
         "max_states": 3000
     });
@@ -454,7 +595,9 @@ Item Level: 82\r\n\
         .json()
         .await
         .unwrap();
-    assert_ne!(solved["report"]["strategies"].as_array().unwrap().len(), 0);
+    assert_eq!(solved["item_class_id"], "Wand");
+    let strategies = solved["report"]["strategies"].as_array().unwrap();
+    assert!(strategies.iter().any(|s| s["kind"] == "RiskAverse"));
     assert!(solved["report"]["explored_states"].as_u64().unwrap() >= 4);
     assert!(solved["report"]["evaluated_actions"].as_u64().unwrap() > 0);
     assert!(solved["report"]["evaluated_outcomes"].as_u64().unwrap() > 0);

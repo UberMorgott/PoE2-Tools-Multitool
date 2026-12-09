@@ -11,6 +11,8 @@ import type {
 import GameIcon from './GameIcon.vue';
 
 const props = defineProps<{
+  classNameRu?: string;
+  classNameEn?: string;
   bases: WandBaseDto[];
   selectedBaseIds: number[];
   ilvl: number;
@@ -54,7 +56,7 @@ const requiredSuffixes = computed(() =>
 <template>
   <div class="poe-tooltip">
     <div class="poe-tooltip-header poe-tooltip-header--rare">
-      <div class="poe-tooltip-name">Целевой Жезл Волшебницы</div>
+      <div class="poe-tooltip-name">Целевой предмет · {{ classNameRu || 'Жезлы' }}</div>
       <div class="poe-tooltip-base">
         <template v-if="primaryBase">
           {{ formatLabel(primaryBase.name_en, primaryBase.name_ru, modLang) }}
@@ -62,7 +64,7 @@ const requiredSuffixes = computed(() =>
             (+{{ selectedBaseIds.length - 1 }} баз)
           </span>
         </template>
-        <template v-else>Любой Жезл</template>
+        <template v-else>Любая база ({{ classNameRu || 'Жезлы' }})</template>
       </div>
     </div>
 
@@ -70,12 +72,12 @@ const requiredSuffixes = computed(() =>
       <div class="tooltip-icon-row">
         <GameIcon
           :icon-file="primaryBase?.icon_file"
-          :alt="primaryBase?.name_en ?? 'Wand'"
+          :alt="primaryBase?.name_en ?? classNameEn ?? 'Wand'"
           :size="46"
           kind="wand"
         />
         <div class="tooltip-meta">
-          <div>Класс: <strong>Жезл (Wand)</strong></div>
+          <div>Класс: <strong>{{ classNameRu || 'Жезлы' }} ({{ classNameEn || 'Wands' }})</strong></div>
           <div>Уровень предмета (ilvl): <strong>{{ ilvl }}</strong></div>
         </div>
       </div>

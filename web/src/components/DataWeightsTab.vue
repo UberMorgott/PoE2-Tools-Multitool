@@ -1,15 +1,24 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { api, formatLabel } from '../api';
-import type { ModLangMode, StatusResponse, WandCatalogDto } from '../types';
+import type {
+  ItemClassSummaryDto,
+  ModLangMode,
+  StatusResponse,
+  WandCatalogDto,
+  WeightPackDto,
+} from '../types';
 
 const props = defineProps<{
   status: StatusResponse | null;
   catalog: WandCatalogDto | null;
+  itemClasses: ItemClassSummaryDto[];
+  selectedClassId: string;
   modLang: ModLangMode;
 }>();
 
 const emit = defineEmits<{
+  (e: 'select-class', classId: string): void;
   (e: 'dump-imported'): void;
   (e: 'weights-updated'): void;
 }>();
@@ -23,6 +32,10 @@ const importErr = ref('');
 const weightSearch = ref('');
 const editingWeights = reactive<Record<string, string>>({});
 const savingModId = ref<string | null>(null);
+const packBusy = ref(false);
+const packMsg = ref('');
+const packErr = ref('');
+const fileInputEl = ref<HTMLInputElement | null>(null);
 
 watch(
   () => props.status?.game_path,
@@ -119,6 +132,58 @@ async function resetManualWeight(row: FlatWeightRow): Promise<void> {
     savingModId.value = null;
   }
 }
+
+async function exportWeightPack(): Promise<void> {
+  packBusy.value = true;
+  packMsg.value = '';
+  packErr.value = '';
+  try {
+    const pack = await api.exportWeights();
+    const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safePatch = (pack.patch || 'poe2').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    a.download = `poe2-weights-${safePatch}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    packMsg.value = `Экспортировано весов в JSON: ${pack.entries.length} записей (патч: ${pack.patch}).`;
+  } catch (err) {
+    packErr.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    packBusy.value = false;
+  }
+}
+
+function triggerImportWeightPack(): void {
+  packMsg.value = '';
+  packErr.value = '';
+  fileInputEl.value?.click();
+}
+
+async function onWeightPackFileSelected(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+
+  packBusy.value = true;
+  packMsg.value = '';
+  packErr.value = '';
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text) as WeightPackDto;
+    const res = await api.importWeights(parsed);
+    packMsg.value = `Пакет весов импортирован (${res.imported} записей, источник: ${res.source}). Ручные правки сохранены.`;
+    emit('weights-updated');
+  } catch (err) {
+    packErr.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    packBusy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -167,17 +232,47 @@ async function resetManualWeight(row: FlatWeightRow): Promise<void> {
       </div>
     </section>
 
-    <!-- Mod Weights Table with Manual Overrides -->
+    <!-- Mod Weights Table with Manual Overrides & JSON Pack Import/Export -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Таблица весов модов Жезла ({{ flatRows.length }})</h2>
-        <input
-          v-model="weightSearch"
-          class="input"
-          style="width: 280px"
-          placeholder="Фильтр по моду или ID..."
-        />
+        <h2>
+          Таблица весов: {{ catalog?.item_class_name_ru || 'Жезлы' }} ({{ flatRows.length }})
+        </h2>
+        <div class="row-wrap" style="gap: 8px">
+          <select
+            v-if="itemClasses.length"
+            :value="selectedClassId"
+            class="select"
+            @change="emit('select-class', ($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+              {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.mod_count }})
+            </option>
+          </select>
+          <input
+            v-model="weightSearch"
+            class="input"
+            style="width: 220px"
+            placeholder="Фильтр по моду или ID..."
+          />
+          <button class="btn btn-sm" :disabled="packBusy" @click="exportWeightPack">
+            Экспорт весов (JSON)
+          </button>
+          <button class="btn btn-sm btn-primary" :disabled="packBusy" @click="triggerImportWeightPack">
+            Импорт пакета весов (JSON)
+          </button>
+          <input
+            ref="fileInputEl"
+            type="file"
+            accept=".json,application/json"
+            style="display: none"
+            @change="onWeightPackFileSelected"
+          />
+        </div>
       </div>
+
+      <div v-if="packMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ packMsg }}</div>
+      <div v-if="packErr" class="alert alert-error" style="margin-bottom: 10px">{{ packErr }}</div>
 
       <div style="max-height: 520px; overflow-y: auto">
         <table class="gothic-table">

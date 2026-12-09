@@ -2,7 +2,30 @@ export type ModLangMode = 'ru' | 'en' | 'both';
 export type AffixSlot = 'Prefix' | 'Suffix';
 export type Provenance = 'Normal' | 'Essence' | 'Fractured' | 'Desecrated';
 export type Rarity = 'Normal' | 'Magic' | 'Rare' | 'Unique';
-export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'BudgetSafe';
+export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
+
+export interface ItemClassSummaryDto {
+  id: string;
+  name_en: string;
+  name_ru: string;
+  base_count: number;
+  mod_count: number;
+  trade_category: string;
+}
+
+export interface WeightPackEntryDto {
+  mod_id: string;
+  base_tag: string;
+  weight: number;
+  confidence?: string;
+}
+
+export interface WeightPackDto {
+  version: number;
+  patch: string;
+  source: string;
+  entries: WeightPackEntryDto[];
+}
 
 export interface CatalogCounts {
   bases: number;
@@ -114,6 +137,10 @@ export interface CatalogCurrencyDto {
 }
 
 export interface WandCatalogDto {
+  item_class_id?: string;
+  item_class_name_en?: string;
+  item_class_name_ru?: string;
+  trade_category?: string;
   bases: WandBaseDto[];
   families: WandModFamilyDto[];
   currencies: CatalogCurrencyDto[];
@@ -171,6 +198,7 @@ export interface CustomEntryOfferInput {
 }
 
 export interface BreakEvenTradeFilterDto {
+  trade_category?: string;
   base_name: string | null;
   rarity: string | null;
   min_ilvl: number;
@@ -181,6 +209,7 @@ export interface BreakEvenTradeFilterDto {
 }
 
 export interface SolveRequest {
+  item_class?: string;
   allowed_base_keys?: string[];
   allowed_base_ids: number[];
   ilvl: number;
@@ -190,6 +219,7 @@ export interface SolveRequest {
   entry_offers: CustomEntryOfferInput[];
   budget: number;
   budget_unit: 'div' | 'ex';
+  salvage_good_miss_ex?: number;
   trade_time_penalty: number;
   sensitivity_pct: number;
   allow_homogenising: boolean;
@@ -249,6 +279,10 @@ export interface StrategyReport {
   expected_cost_with_trade_penalty: number;
   expected_steps: number;
   dp_prob_within_budget: number;
+  policy_distinct?: boolean;
+  same_as?: string | null;
+  certainty_equivalent_cost?: number | null;
+  risk_theta?: number | null;
   breakdown: CurrencyUsage[];
   monte_carlo: MonteCarloReport;
   plan_steps: PlanStep[];
@@ -290,6 +324,7 @@ export interface CraftReport {
 
 export interface SolveResponse {
   report: CraftReport;
+  item_class_id?: string;
   best_base_id: number;
   best_base_key: string;
   best_base_name_en: string;
@@ -335,6 +370,8 @@ export interface ClipboardMatchResponse {
     unidentified: boolean;
   };
   is_wand: boolean;
+  detected_item_class?: string | null;
+  is_craftable_class?: boolean;
   matched_base_id: number | null;
   matched_base_name_en: string | null;
   matched_base_name_ru: string | null;

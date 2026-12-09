@@ -1632,7 +1632,7 @@ fn solve_scc(
 }
 
 #[inline]
-fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool]) -> bool {
+pub(crate) fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool]) -> bool {
     let outcomes = graph.action_outcomes(action);
     match action.kind {
         ActionKind::Stochastic => {
@@ -1661,7 +1661,12 @@ fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool]) -> bool {
 }
 
 #[inline]
-fn action_min_dist(graph: &CraftGraph, action: &Action, safe: &[bool], dist: &[u32]) -> u32 {
+pub(crate) fn action_min_dist(
+    graph: &CraftGraph,
+    action: &Action,
+    safe: &[bool],
+    dist: &[u32],
+) -> u32 {
     let mut best = u32::MAX;
     for o in graph.action_outcomes(action) {
         if o.weight > 0.0 && safe[o.next_state as usize] {
@@ -1674,7 +1679,10 @@ fn action_min_dist(graph: &CraftGraph, action: &Action, safe: &[bool], dist: &[u
     best
 }
 
-fn compute_safe_region_and_initial_policy(graph: &CraftGraph, scratch: &mut SolverScratch) {
+pub(crate) fn compute_safe_region_and_initial_policy(
+    graph: &CraftGraph,
+    scratch: &mut SolverScratch,
+) {
     let n = graph.num_states();
     let start = graph.start_state as usize;
     scratch.safe[..n].fill(true);
@@ -1734,7 +1742,7 @@ fn compute_safe_region_and_initial_policy(graph: &CraftGraph, scratch: &mut Solv
     }
 }
 
-fn compute_tarjan_sccs(graph: &CraftGraph, scratch: &mut SolverScratch) -> usize {
+pub(crate) fn compute_tarjan_sccs(graph: &CraftGraph, scratch: &mut SolverScratch) -> usize {
     let n = graph.num_states();
     let start = graph.start_state as usize;
 
@@ -2165,7 +2173,7 @@ fn best_action_at_state(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn is_better_q(
+pub(crate) fn is_better_q(
     q: f64,
     d: u32,
     act: u32,
@@ -2329,7 +2337,7 @@ pub(crate) fn check_policy_proper(
     true
 }
 
-fn is_policy_proper_from_start(graph: &CraftGraph, scratch: &mut SolverScratch) -> bool {
+pub(crate) fn is_policy_proper_from_start(graph: &CraftGraph, scratch: &mut SolverScratch) -> bool {
     let policy_buf = core::mem::take(&mut scratch.policy);
     let values_buf = core::mem::take(&mut scratch.values);
     let dist_buf = core::mem::take(&mut scratch.dist);

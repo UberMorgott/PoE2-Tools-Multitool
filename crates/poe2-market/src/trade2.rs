@@ -379,10 +379,13 @@ pub struct TradeStatFilter {
     pub max: Option<f64>,
 }
 
-/// High-level Wand search parameters translated into a `PoE` 2 Trade2 JSON query payload.
+/// High-level item search parameters translated into a `PoE` 2 Trade2 JSON query payload.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct WandTradeFilter {
-    /// Optional specific base type name (e.g., `"Dueling Wand"`).
+    /// Optional Trade2 item category (e.g. `"weapon.wand"`, `"accessory.ring"`, `"armour.helmet"`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Optional specific base type name (e.g., `"Dueling Wand"`, `"Breach Ring"`).
     pub base_type: Option<String>,
     pub min_ilvl: Option<u8>,
     pub max_ilvl: Option<u8>,
@@ -403,10 +406,32 @@ pub struct TradeQuery {
 /// Builds a valid `PoE` 2 Trade2 search JSON query for a Wand base / fractured / partial offer.
 #[must_use]
 pub fn build_wand_trade_query(filter: &WandTradeFilter) -> TradeQuery {
+    let cat = filter
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("weapon.wand");
+    build_item_trade_query(cat, filter)
+}
+
+/// Builds a valid `PoE` 2 Trade2 search JSON query for any craftable item category
+/// (`"weapon.wand"`, `"weapon.staff"`, `"weapon.sceptre"`, `"armour.focus"`, `"accessory.ring"`,
+/// `"accessory.amulet"`, `"accessory.belt"`, `"weapon.bow"`, `"weapon.crossbow"`,
+/// `"weapon.warstaff"`, `"armour.helmet"`, `"armour.chest"`, `"armour.gloves"`,
+/// `"armour.boots"`, `"armour.quiver"`, `"armour.shield"`).
+#[must_use]
+pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) -> TradeQuery {
     let status_opt = if filter.online_only { "online" } else { "any" };
+    let category = trade_category.trim();
+    let category = if category.is_empty() {
+        "weapon.wand"
+    } else {
+        category
+    };
 
     let mut type_filters = serde_json::Map::new();
-    type_filters.insert("category".to_owned(), json!({ "option": "weapon.wand" }));
+    type_filters.insert("category".to_owned(), json!({ "option": category }));
     if let Some(ref rarity) = filter.rarity
         && !rarity.trim().is_empty()
     {
@@ -1183,6 +1208,7 @@ mod tests {
     #[test]
     fn builds_wand_trade_query_and_parses_search_and_fetch_fixtures() {
         let filter = WandTradeFilter {
+            category: None,
             base_type: Some("Dueling Wand".to_owned()),
             min_ilvl: Some(81),
             max_ilvl: None,
@@ -1197,6 +1223,21 @@ mod tests {
             online_only: true,
         };
         let query = build_wand_trade_query(&filter);
+        assert_eq!(
+            query
+                .payload
+                .pointer("/query/filters/type_filters/filters/category/option")
+                .and_then(Value::as_str),
+            Some("weapon.wand")
+        );
+        let ring_query = build_item_trade_query("accessory.ring", &filter);
+        assert_eq!(
+            ring_query
+                .payload
+                .pointer("/query/filters/type_filters/filters/category/option")
+                .and_then(Value::as_str),
+            Some("accessory.ring")
+        );
         assert_eq!(
             query.payload.pointer("/query/type").and_then(Value::as_str),
             Some("Dueling Wand")

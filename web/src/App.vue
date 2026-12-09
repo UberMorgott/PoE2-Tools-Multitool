@@ -16,6 +16,7 @@ import type {
   ClipboardMatchResponse,
   CustomEntryOfferInput,
   HotkeySettingsResponse,
+  ItemClassSummaryDto,
   ModLangMode,
   SavedGoal,
   SolveResponse,
@@ -32,6 +33,8 @@ const bootError = ref('');
 const walletLoadError = ref('');
 
 const status = ref<StatusResponse | null>(null);
+const itemClasses = ref<ItemClassSummaryDto[]>([]);
+const selectedClassId = ref<string>('Wand');
 const catalog = ref<WandCatalogDto | null>(null);
 const wallet = ref<Record<string, number>>({});
 const walletLoaded = ref(false);
@@ -41,6 +44,7 @@ const liveClipboard = ref<ClipboardMatchResponse | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
 const pendingTradeSearch = ref<{
+  tradeCategory?: string;
   baseName?: string;
   rarity?: string;
   fracturedOnly?: boolean;
@@ -128,7 +132,13 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
   const seq = ++catalogSeq;
   const hkSeqAtStart = hotkeySeq;
   try {
-    const [st, cat] = await Promise.all([api.getStatus(), api.getWandCatalog()]);
+    const [st, classes] = await Promise.all([api.getStatus(), api.getItemClasses()]);
+    if (seq !== catalogSeq) return;
+    itemClasses.value = classes;
+    if (classes.length && !classes.some((c) => c.id === selectedClassId.value)) {
+      selectedClassId.value = classes[0].id;
+    }
+    const cat = await api.getItemCatalog(selectedClassId.value);
     if (seq !== catalogSeq) return;
     bootError.value = '';
     catalog.value = cat;
@@ -147,6 +157,18 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
     if (propagateError) throw err;
     // Ignore transient background refresh errors; next SSE event or user action will recover.
   }
+}
+
+async function handleSelectClass(classId: string, preserveClipboard = false): Promise<void> {
+  if (!classId || classId === selectedClassId.value) return;
+  selectedClassId.value = classId;
+  lastSolve.value = null;
+  customEntryOffers.value = [];
+  pendingTradeSearch.value = null;
+  if (!preserveClipboard) {
+    liveClipboard.value = null;
+  }
+  await refreshCatalogOnly();
 }
 
 async function refreshGoals(): Promise<void> {
@@ -171,7 +193,13 @@ function connectEvents(): void {
   es.addEventListener('clipboard_item', (ev) => {
     try {
       const msg = JSON.parse((ev as MessageEvent).data) as { payload: ClipboardMatchResponse };
-      if (msg.payload) liveClipboard.value = msg.payload;
+      if (msg.payload) {
+        liveClipboard.value = msg.payload;
+        const det = msg.payload.detected_item_class;
+        if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
+          void handleSelectClass(det, true);
+        }
+      }
     } catch {
       // ignore malformed SSE frame
     }
@@ -215,6 +243,7 @@ async function handleLeagueSynced(): Promise<void> {
 }
 
 function handleCheckTrade(payload: {
+  tradeCategory?: string;
   baseName?: string;
   rarity?: string;
   fracturedOnly?: boolean;
@@ -229,8 +258,15 @@ function handleCheckTrade(payload: {
 
 function handleCatalogResetState(): void {
   lastSolve.value = null;
-  liveClipboard.value = null;
   customEntryOffers.value = [];
+}
+
+function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
+  liveClipboard.value = parsed;
+  const det = parsed.detected_item_class;
+  if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
+    void handleSelectClass(det, true);
+  }
 }
 
 function handleApplyOfferPrice(offer: CustomEntryOfferInput): void {
@@ -284,7 +320,7 @@ onUnmounted(() => {
         </svg>
         <div>
           <h1>PoE 2 Craft Optimizer</h1>
-          <div class="brand-sub">Оптимизатор крафта Жезлов · Локальный SSP / Desecration / Monte Carlo</div>
+          <div class="brand-sub">Оптимизатор крафта PoE 2 · Все классы · Локальный SSP / Risk-CVaR / Monte Carlo</div>
         </div>
       </div>
 
@@ -338,6 +374,8 @@ onUnmounted(() => {
       <CraftLabTab
         v-show="activeTab === 'craft'"
         :catalog="catalog"
+        :item-classes="itemClasses"
+        :selected-class-id="selectedClassId"
         :wallet="wallet"
         :saved-goals="savedGoals"
         :live-clipboard="liveClipboard"
@@ -345,20 +383,24 @@ onUnmounted(() => {
         :league="status?.league ?? 'Standard'"
         :custom-entry-offers="customEntryOffers"
         :market-revision="marketRevision"
+        @select-class="handleSelectClass"
         @goals-changed="refreshGoals"
         @check-trade="handleCheckTrade"
         @solve-updated="(r) => (lastSolve = r)"
-        @clipboard-updated="(c) => (liveClipboard = c)"
+        @clipboard-updated="handleClipboardUpdated"
         @catalog-remapped="handleCatalogResetState"
       />
 
       <TradeTab
         v-show="activeTab === 'trade'"
         :catalog="catalog"
+        :item-classes="itemClasses"
+        :selected-class-id="selectedClassId"
         :league="status?.league ?? 'Standard'"
         :last-solve="lastSolve"
         :mod-lang="modLang"
         :pending-search="pendingTradeSearch"
+        @select-class="handleSelectClass"
         @league-synced="handleLeagueSynced"
         @apply-offer-price="handleApplyOfferPrice"
       />
@@ -381,7 +423,10 @@ onUnmounted(() => {
         v-show="activeTab === 'data'"
         :status="status"
         :catalog="catalog"
+        :item-classes="itemClasses"
+        :selected-class-id="selectedClassId"
         :mod-lang="modLang"
+        @select-class="handleSelectClass"
         @dump-imported="refreshCatalogOnly"
         @weights-updated="refreshCatalogOnly"
       />

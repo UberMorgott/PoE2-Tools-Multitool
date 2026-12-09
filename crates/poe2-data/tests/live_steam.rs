@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use poe2_data::{
-    CatalogStore, ResolvedWeight, UI_ASSET_SPECS, dds_path_to_png_filename,
+    CRAFTABLE_ITEM_CLASSES, CatalogStore, ResolvedWeight, UI_ASSET_SPECS, dds_path_to_png_filename,
     default_wand_weight_overlay, ensure_catalog_or_fallback, filter_overlay_to_catalog,
-    import_from_steam_client, resolve_effective_weight, steam_import_is_up_to_date,
+    import_from_steam_client, is_craftable_base_item, resolve_effective_weight,
+    steam_import_is_up_to_date,
 };
 
 const DEFAULT_STEAM_GAME_DIR: &str = r"D:\Steam\steamapps\common\Path of Exile 2";
@@ -176,6 +177,43 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
             wand.name_en
         );
     }
+
+    // Milestone C: verify all 16 craftable PoE 2 item classes have live craftable bases
+    // AND extracted PNG icons on disk!
+    let mut multi_class_total_bases = 0usize;
+    let mut multi_class_icons_verified = 0usize;
+    for &cls in CRAFTABLE_ITEM_CLASSES {
+        let class_bases: Vec<_> = loaded
+            .base_items
+            .iter()
+            .filter(|b| b.item_class_id.eq_ignore_ascii_case(cls) && is_craftable_base_item(b))
+            .collect();
+        assert!(
+            !class_bases.is_empty(),
+            "expected live craftable bases for item class `{cls}`"
+        );
+        multi_class_total_bases += class_bases.len();
+        let with_png = class_bases
+            .iter()
+            .filter(|b| {
+                b.dds_icon
+                    .as_deref()
+                    .is_some_and(|dds| icons_dir.join(dds_path_to_png_filename(dds)).is_file())
+            })
+            .count();
+        assert!(
+            with_png > 0,
+            "expected extracted PNG icons for craftable class `{cls}` ({} bases)",
+            class_bases.len()
+        );
+        multi_class_icons_verified += with_png;
+    }
+    println!(
+        "MULTI-CLASS LIVE STATS: classes={} craftable_bases={} png_icons_verified={}",
+        CRAFTABLE_ITEM_CLASSES.len(),
+        multi_class_total_bases,
+        multi_class_icons_verified
+    );
     let ru_mods = loaded.mods.iter().filter(|m| m.name_ru.is_some()).count();
     assert!(ru_wands > 0, "expected Russian Wand base names");
     assert!(ru_mods > 0, "expected Russian Mod names");

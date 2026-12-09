@@ -16,12 +16,12 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use poe2_data::{
-    CatalogData, CatalogStore, SavedGoal, SnapshotMeta, ensure_catalog_or_fallback,
+    CatalogData, CatalogStore, SavedGoal, SnapshotMeta, WeightPackDto, ensure_catalog_or_fallback,
     import_from_steam_client, steam_import_is_up_to_date, verified_ui_assets_for_fingerprint,
 };
 use poe2_market::{
     EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
-    WandTradeFilter, build_browser_url, build_wand_trade_query, default_fallback_prices,
+    WandTradeFilter, build_browser_url, build_item_trade_query, default_fallback_prices,
     map_fractured_mod_to_trade_stat,
 };
 use poe2_solver::{CraftReport, solve_wand_craft};
@@ -33,10 +33,12 @@ use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::catalog_bridge::{
-    BreakEvenTradeFilterDto, ClipboardMatchResponse, SolveRequest, WandCatalogDto,
-    build_break_even_trade_filters, build_solve_inputs_for_base, build_wand_catalog_dto,
-    craft_currency_slug, decode_base64_png, normalize_currency_key, parse_and_match_clipboard,
-    resolve_action_icon, resolve_target_bases, wand_bases_sorted,
+    BreakEvenTradeFilterDto, ClipboardMatchResponse, ItemClassSummaryDto, SolveRequest,
+    WandCatalogDto, build_break_even_trade_filters, build_item_catalog_dto,
+    build_solve_inputs_for_base, build_wand_catalog_dto, craft_currency_slug_for_class,
+    decode_base64_png, find_item_class_spec, list_craftable_classes, normalize_currency_key,
+    parse_and_match_clipboard, resolve_action_icon_for_class, resolve_target_bases,
+    wand_bases_sorted,
 };
 use crate::error::AppError;
 use crate::hotkey::{
@@ -847,8 +849,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_get_hotkey).put(handle_put_hotkey),
         )
         .route("/dump/import", post(handle_dump_import))
+        .route("/catalog/classes", get(handle_catalog_classes))
+        .route("/catalog/items", get(handle_catalog_items))
         .route("/catalog/wands", get(handle_catalog_wands))
         .route("/weights/override", post(handle_weight_override))
+        .route("/weights/export", get(handle_weights_export))
+        .route("/weights/import", post(handle_weights_import))
         .route("/wallet", get(handle_get_wallet).put(handle_put_wallet))
         .route(
             "/wallet/scan-screenshot",
@@ -1281,6 +1287,50 @@ async fn handle_dump_import(
     Ok(Json(status))
 }
 
+async fn handle_catalog_classes(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<ItemClassSummaryDto>>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+    Ok(Json(list_craftable_classes(&catalog, &weights)))
+}
+
+#[derive(Deserialize)]
+struct CatalogItemsQuery {
+    class: Option<String>,
+}
+
+async fn handle_catalog_items(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CatalogItemsQuery>,
+) -> Result<Json<WandCatalogDto>, AppError> {
+    let requested = query.class.as_deref().map_or("Wand", str::trim);
+    let spec = find_item_class_spec(requested).ok_or_else(|| {
+        AppError::BadRequest(format!("unsupported craftable item class `{requested}`"))
+    })?;
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+    Ok(Json(build_item_catalog_dto(
+        spec.id,
+        &catalog,
+        &weights,
+        &prices,
+        &state.data_dir,
+    )))
+}
+
 async fn handle_catalog_wands(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WandCatalogDto>, AppError> {
@@ -1355,6 +1405,84 @@ async fn handle_weight_override(
             manual_override: false,
         }))
     }
+}
+
+async fn handle_weights_export(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WeightPackDto>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let patch = state
+        .snapshot_meta
+        .read()
+        .map_or_else(|_| "poe2".to_owned(), |m| m.patch_hint.clone());
+    Ok(Json(WeightPackDto::from_persisted_entries(
+        &patch, &weights,
+    )))
+}
+
+#[derive(Serialize)]
+struct WeightImportResponse {
+    imported: usize,
+    source: &'static str,
+    patch: String,
+}
+
+async fn handle_weights_import(
+    State(state): State<Arc<AppState>>,
+    Json(pack): Json<WeightPackDto>,
+) -> Result<Json<WeightImportResponse>, AppError> {
+    let overlay = pack
+        .to_community_overlay()
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    // Validate every `(mod_id, base_tag)` against the active catalog BEFORE touching SQLite so
+    // an invalid pack or typo can NEVER wipe an existing working community overlay!
+    {
+        let catalog = state
+            .catalog
+            .read()
+            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+        let valid_mods: std::collections::HashSet<&str> =
+            catalog.mods.iter().map(|m| m.id.as_str()).collect();
+        let mut valid_tags: std::collections::HashSet<&str> =
+            catalog.tags.iter().map(|t| t.id.as_str()).collect();
+        valid_tags.insert("default");
+        for b in &catalog.base_items {
+            for t in &b.tags {
+                valid_tags.insert(t.as_str());
+            }
+        }
+        for m in &catalog.mods {
+            for sw in &m.spawn_weights {
+                valid_tags.insert(sw.tag_id.as_str());
+            }
+        }
+        for entry in &overlay.entries {
+            if !valid_mods.contains(entry.mod_id.as_str()) {
+                return Err(AppError::BadRequest(format!(
+                    "unknown mod_id `{}` in weight pack (import rejected; existing weights preserved)",
+                    entry.mod_id
+                )));
+            }
+            if !valid_tags.contains(entry.base_tag.as_str()) {
+                return Err(AppError::BadRequest(format!(
+                    "unknown base_tag `{}` for mod `{}` in weight pack (import rejected; existing weights preserved)",
+                    entry.base_tag, entry.mod_id
+                )));
+            }
+        }
+    }
+
+    let imported = overlay.entries.len();
+    let patch = overlay.patch.clone();
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    store.replace_weight_overlay(&overlay)?;
+    Ok(Json(WeightImportResponse {
+        imported,
+        source: "community_pack",
+        patch,
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1469,6 +1597,10 @@ async fn handle_market_sync(
 struct TradePreviewRequest {
     #[serde(default = "default_league")]
     league: String,
+    #[serde(default)]
+    item_class: Option<String>,
+    #[serde(default)]
+    trade_category: Option<String>,
     base_name: Option<String>,
     #[serde(default)]
     rarity: Option<String>,
@@ -1526,10 +1658,25 @@ async fn handle_trade_preview(
             stat_filters.push(stat_filter);
         }
     }
+    let resolved_category = req
+        .trade_category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            req.item_class
+                .as_deref()
+                .and_then(find_item_class_spec)
+                .map(|s| s.trade_category.to_owned())
+        })
+        .unwrap_or_else(|| "weapon.wand".to_owned());
+
     let fractured = req
         .fractured_only
         .or_else(|| req.fractured_mod.as_ref().map(|s| !s.trim().is_empty()));
     let filter = WandTradeFilter {
+        category: Some(resolved_category.clone()),
         base_type: req.base_name.clone().filter(|s| !s.trim().is_empty()),
         min_ilvl: req.min_ilvl,
         max_ilvl: None,
@@ -1540,9 +1687,9 @@ async fn handle_trade_preview(
         online_only: req.online_only,
     };
     let max_lots = req.max_lots.clamp(1, 10);
-    let query = build_wand_trade_query(&filter);
+    let query = build_item_trade_query(&resolved_category, &filter);
     let cache_key = format!(
-        "trade2v2:{max_lots}:{}:{}",
+        "trade2v3:{resolved_category}:{max_lots}:{}:{}",
         req.fractured_mod.as_deref().unwrap_or(""),
         query.payload
     );
@@ -1615,6 +1762,7 @@ async fn handle_trade_preview(
 #[derive(Serialize)]
 struct SolveResponse {
     report: CraftReport,
+    item_class_id: String,
     best_base_id: u16,
     best_base_key: String,
     best_base_name_en: String,
@@ -1633,6 +1781,20 @@ async fn handle_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SolveRequest>,
 ) -> Result<Json<SolveResponse>, AppError> {
+    let class_spec = match req
+        .item_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => find_item_class_spec(raw).ok_or_else(|| {
+            AppError::BadRequest(format!("unsupported craftable item class `{raw}`"))
+        })?,
+        None => find_item_class_spec("Wand")
+            .ok_or_else(|| AppError::Internal("default Wand class missing".to_owned()))?,
+    };
+    let item_class_id = class_spec.id;
+
     let store = CatalogStore::open(&state.data_dir)?;
     let weights = store.load_weights(None)?;
     let catalog = state
@@ -1647,7 +1809,7 @@ async fn handle_solve(
         .clone();
     let data_dir = state.data_dir.clone();
 
-    let dto = build_wand_catalog_dto(&catalog, &weights, &prices, &data_dir);
+    let dto = build_item_catalog_dto(item_class_id, &catalog, &weights, &prices, &data_dir);
     let target_bases = resolve_target_bases(&req, &dto);
     let unknown_weight_tiers = dto.unknown_weight_tiers;
 
@@ -1665,9 +1827,10 @@ async fn handle_solve(
     }
     if prepared.is_empty() {
         return Err(first_prep_err.unwrap_or_else(|| {
-            AppError::Unreachable(
-                "Ни одна из выбранных баз жезлов не допускает запрошенные моды.".to_owned(),
-            )
+            AppError::Unreachable(format!(
+                "Ни одна из выбранных баз класса «{}» не допускает запрошенные моды.",
+                class_spec.name_ru
+            ))
         }));
     }
     let div_rate = prepared
@@ -1713,8 +1876,10 @@ async fn handle_solve(
 
     let best_base = dto.bases.iter().find(|b| b.base_id == best_base_id);
     let best_base_key = best_base.map_or_else(String::new, |b| b.id.clone());
-    let best_base_name_en = best_base.map_or_else(|| "Wand".to_owned(), |b| b.name_en.clone());
-    let best_base_name_ru = best_base.map_or_else(|| "Жезл".to_owned(), |b| b.name_ru.clone());
+    let best_base_name_en =
+        best_base.map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
+    let best_base_name_ru =
+        best_base.map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
     let best_base_icon_file = best_base.and_then(|b| b.icon_file.clone());
 
     let mut currency_icons = HashMap::new();
@@ -1725,8 +1890,8 @@ async fn handle_solve(
             currency_icons.insert(c.name_en.clone(), icon.clone());
         }
     }
-    if let Some(ref wand_icon) = best_base_icon_file {
-        currency_icons.insert("entry-base".to_owned(), wand_icon.clone());
+    if let Some(ref base_icon) = best_base_icon_file {
+        currency_icons.insert("entry-base".to_owned(), base_icon.clone());
     }
 
     let mut action_icons = HashMap::new();
@@ -1734,7 +1899,7 @@ async fn handle_solve(
         for item in &strategy.breakdown {
             let slug = match item.currency {
                 poe2_solver::CraftCurrency::Essence(_) => normalize_currency_key(&item.name_en),
-                other => craft_currency_slug(other).to_owned(),
+                other => craft_currency_slug_for_class(other, item_class_id).to_owned(),
             };
             if let Some(icon) = currency_icons.get(&slug).cloned() {
                 currency_icons.insert(item.name_en.clone(), icon);
@@ -1743,8 +1908,9 @@ async fn handle_solve(
         }
         for step in &strategy.plan_steps {
             if !action_icons.contains_key(&step.action_id)
-                && let Some(icon) = resolve_action_icon(
+                && let Some(icon) = resolve_action_icon_for_class(
                     &step.action_id,
+                    item_class_id,
                     &currency_icons,
                     best_base_icon_file.as_deref(),
                 )
@@ -1771,6 +1937,7 @@ async fn handle_solve(
 
     Ok(Json(SolveResponse {
         report,
+        item_class_id: item_class_id.to_owned(),
         best_base_id,
         best_base_key,
         best_base_name_en,

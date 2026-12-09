@@ -14,7 +14,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use assets::{
-    AssetExtractReport, UI_ASSET_SPECS, UiAssetSpec, dds_path_to_png_filename, extract_local_assets,
+    AssetExtractReport, CRAFTABLE_ITEM_CLASSES, UI_ASSET_SPECS, UiAssetSpec,
+    dds_path_to_png_filename, extract_local_assets, is_craftable_base_item,
+    is_craftable_item_class,
 };
 pub use bundles::{BundleIndex, IndexFingerprint};
 pub use dat64::{
@@ -28,12 +30,13 @@ pub use fallback::{
 };
 pub use snapshot::{CatalogStore, MarketCacheEntry, SavedGoal, SnapshotMeta};
 pub use weights::{
-    ResolvedWeight, WeightConfidence, WeightEntry, WeightOverlay, perturb_subset,
+    ResolvedWeight, WEIGHT_PACK_VERSION, WeightConfidence, WeightEntry, WeightOverlay,
+    WeightPackDto, WeightPackEntryDto, calibrated_tier_weight, perturb_subset,
     resolve_effective_weight,
 };
 
 const ASSETS_FINGERPRINT_KEY: &str = "assets_fingerprint";
-const ASSETS_REVISION: &str = "v2-ui-frames";
+const ASSETS_REVISION: &str = "v3-multiclass-icons";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AssetsMarker {

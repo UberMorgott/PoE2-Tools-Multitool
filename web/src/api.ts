@@ -1,6 +1,7 @@
 import type {
   ClipboardMatchResponse,
   HotkeySettingsResponse,
+  ItemClassSummaryDto,
   ModLangMode,
   SavedGoal,
   SolveRequest,
@@ -9,6 +10,7 @@ import type {
   TradePreviewResponse,
   WalletScanResponse,
   WandCatalogDto,
+  WeightPackDto,
 } from './types';
 
 const SESSION_KEY = 'poe2_craft_session_token';
@@ -93,6 +95,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ game_path: gamePath, force }),
     }),
+  getItemClasses: () => apiFetch<ItemClassSummaryDto[]>('/api/catalog/classes'),
+  getItemCatalog: (itemClass: string) =>
+    apiFetch<WandCatalogDto>(`/api/catalog/items?class=${encodeURIComponent(itemClass)}`),
   getWandCatalog: () => apiFetch<WandCatalogDto>('/api/catalog/wands'),
   overrideWeight: (modId: string, baseTag: string, weight: number | null) =>
     apiFetch<{ mod_id: string; weight: number | null; manual_override: boolean }>(
@@ -102,6 +107,12 @@ export const api = {
         body: JSON.stringify({ mod_id: modId, base_tag: baseTag, weight }),
       },
     ),
+  exportWeights: () => apiFetch<WeightPackDto>('/api/weights/export'),
+  importWeights: (pack: WeightPackDto) =>
+    apiFetch<{ imported: number; source: string; patch: string }>('/api/weights/import', {
+      method: 'POST',
+      body: JSON.stringify(pack),
+    }),
   getWallet: () => apiFetch<{ balances: Record<string, number> }>('/api/wallet'),
   putWallet: (balances: Record<string, number>) =>
     apiFetch<{ balances: Record<string, number> }>('/api/wallet', {
@@ -129,6 +140,8 @@ export const api = {
     ),
   tradePreview: (payload: {
     league: string;
+    item_class?: string;
+    trade_category?: string;
     base_name?: string;
     rarity?: string;
     fractured_mod?: string;

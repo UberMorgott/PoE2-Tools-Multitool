@@ -6,6 +6,7 @@ pub mod desecration;
 pub mod graph;
 pub mod monte_carlo;
 pub mod pareto;
+pub mod risk;
 pub mod scratch;
 pub mod ssp;
 pub mod wand_craft;
@@ -25,6 +26,7 @@ pub use graph::{
 };
 pub use monte_carlo::{McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked};
 pub use pareto::{ParetoPoint, solve_pareto};
+pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
 pub use ssp::{SspConfig, SspSolution, solve_ssp};
 pub use wand_craft::{
@@ -1555,5 +1557,756 @@ mod tests {
             }
             Err(other) => panic!("unexpected error on 26-state chain: {other:?}"),
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn risk_sensitive_ssp_prefers_safe_route_avoids_50k_overflow_and_rejects_negative_cycle() {
+        // High-cost craft (50,000+ Ex scale):
+        // - Action 0 (Gamble): cost 5_000 Ex, p=0.10 -> GOAL, p=0.90 -> retry (E[cost] = 50_000 Ex, huge P90 tail!)
+        // - Action 1 (Deterministic Omen/Fracture): cost 55_000 Ex, p=1.0 -> GOAL (higher mean, zero variance!)
+        let high_scale = CraftGraph {
+            states: blank_states(2),
+            is_goal: vec![false, true],
+            salvage_value: vec![NO_SALVAGE; 2],
+            state_action_offsets: vec![0, 2, 2],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 0.10,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 0.90,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![5_000.0, 55_000.0],
+            start_state: 0,
+            goal_state: 1,
+        };
+
+        let mut scratch = SolverScratch::for_graph(&high_scale, 16);
+        let neutral = solve_ssp(&high_scale, 0.0, SspConfig::default(), &mut scratch).unwrap();
+        assert!((neutral.expected_cost - 50_000.0).abs() < 1e-6);
+        assert_eq!(scratch.policy(2)[0], 0, "risk-neutral picks cheaper gamble");
+
+        // As theta -> 0+, certainty equivalent converges to exact E[cost] = 50_000.0!
+        let tiny_theta = 1e-9;
+        let near_neutral = solve_risk_sensitive_ssp(
+            &high_scale,
+            tiny_theta,
+            0.0,
+            SspConfig::default(),
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(
+            (near_neutral.certainty_equivalent_cost - 50_000.0).abs() < 5.0,
+            "tiny theta CE={}",
+            near_neutral.certainty_equivalent_cost
+        );
+        assert_eq!(scratch.policy(2)[0], 0);
+
+        // At theta = 1.0 / 50_000.0 (= 2e-5), gamble has J_theta >> 55_000 (in fact MGF explodes
+        // when p_ss * exp(theta * c) = 0.9 * exp(0.1) = 0.9946 -> CE ~= 157_000 Ex!) while
+        // deterministic route has exact CE = 55_000.0 Ex with ZERO overflow!
+        let risk_theta = 1.0 / 50_000.0;
+        let risk_sol = solve_risk_sensitive_ssp(
+            &high_scale,
+            risk_theta,
+            0.0,
+            SspConfig::default(),
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(risk_sol.certainty_equivalent_cost.is_finite());
+        assert!(
+            (risk_sol.certainty_equivalent_cost - 55_000.0).abs() < 1e-6,
+            "risk-averse should pick deterministic 55_000 route, got {}",
+            risk_sol.certainty_equivalent_cost
+        );
+        assert_eq!(scratch.policy(2)[0], 1);
+
+        // DesecrationChoose3 + cycles under risk-sensitive SSP must stay finite and >= risk-neutral.
+        let toy = build_toy_craft_graph();
+        let mut toy_sc = SolverScratch::for_graph(&toy, 16);
+        let toy_neutral = solve_ssp(&toy, 0.0, SspConfig::default(), &mut toy_sc).unwrap();
+        let toy_risk = solve_risk_sensitive_ssp(
+            &toy,
+            0.25 / toy_neutral.expected_cost,
+            0.0,
+            SspConfig::default(),
+            &mut toy_sc,
+        )
+        .unwrap();
+        assert!(toy_risk.certainty_equivalent_cost >= toy_neutral.expected_cost - 1e-9);
+
+        // Unbounded negative salvage cycle must be rejected by risk-sensitive SSP and budget DP too!
+        let unbounded_salvage = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE, 5.0, NO_SALVAGE],
+            state_action_offsets: vec![0, 1, 2, 2],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![2.0, 1.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc_bad = SolverScratch::for_graph(&unbounded_salvage, 16);
+        assert_eq!(
+            solve_risk_sensitive_ssp(
+                &unbounded_salvage,
+                0.05,
+                0.0,
+                SspConfig::default(),
+                &mut sc_bad
+            ),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+        assert_eq!(
+            solve_budget_risk(&unbounded_salvage, 10.0, 16, &mut sc_bad),
+            Err(SolverError::UnboundedSalvageCycle)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn risk_sensitive_and_budget_dp_codex_adversarial_regressions() {
+        // 1. Divergent 2-state cycle (rho = 1.00000001) with huge 1e9 Ex exit cost MUST be rejected!
+        let theta = 1.0;
+        let c_cycle = (2.0f64 * 1.000_000_01).ln(); // 0.5 * exp(c_cycle) = 1.00000001 > 1
+        let divergent_1e9 = CraftGraph {
+            states: blank_states(4), // 0=A, 1=B, 2=ExitGate (cost 1e9 -> GOAL), 3=GOAL
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 1, 2, 3, 3],
+            actions: vec![
+                // A -> B (cost 0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // B -> 0.5 A + 0.5 ExitGate (cost c_cycle)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+                // ExitGate -> GOAL (cost 1e9)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![0.0, c_cycle, 1e9],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc1 = SolverScratch::for_graph(&divergent_1e9, 4);
+        assert!(
+            solve_risk_sensitive_ssp(&divergent_1e9, theta, 0.0, SspConfig::default(), &mut sc1)
+                .is_err(),
+            "divergent cycle rho=1.00000001 with 1e9 exit must NEVER return finite CE"
+        );
+
+        // 2. Direct 1-Ex path + unreachable divergent branch MUST succeed (CE = 1.0)!
+        let bypass_divergent = CraftGraph {
+            states: blank_states(4), // 0=start, 1=divA, 2=divB, 3=GOAL
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 2, 3, 4, 4],
+            actions: vec![
+                // start -> GOAL (1 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // start -> divA (cost 100 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                // divA -> divB (cost 0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // divB -> 0.5 divA + 0.5 GOAL (cost c_cycle, rho > 1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.5,
+                },
+            ],
+            currency_costs: vec![1.0, c_cycle, 100.0, 0.0],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc2 = SolverScratch::for_graph(&bypass_divergent, 4);
+        let sol2 =
+            solve_risk_sensitive_ssp(&bypass_divergent, 1.0, 0.0, SspConfig::default(), &mut sc2)
+                .unwrap();
+        assert!((sol2.certainty_equivalent_cost - 1.0).abs() < 1e-9);
+
+        // 3. Finite cyclic alternative when cheaper risk-neutral cycle diverges at theta!
+        //    start -> 0: cheap high-variance cycle (E=2.0, p_retry=0.9, c=0.2 -> diverges at theta=1.0: 0.9*exp(0.2)=1.099 > 1)
+        //    start -> 1: safer 2-state cycle (s2 -> s3 -> 0.5 s2 + 0.5 GOAL, c=0.5, E=1.0+3.0=4.0 -> finite at theta=1.0: 0.5*exp(0.5)=0.824 < 1)
+        let cyclic_alt = CraftGraph {
+            states: blank_states(4), // 0=start, 1=safeA, 2=safeB, 3=GOAL
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 2, 3, 4, 4],
+            actions: vec![
+                // action 0: cheap gamble (0.9 self, 0.1 GOAL), cost 0.2 -> E = 2.0, MGF diverges at theta=1.0
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                // action 1: enter safer 2-state cycle safeA (cost 3.0 -> E = 4.0 > 2.0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // safeA -> safeB (cost 0.0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+                // safeB -> 0.5 safeA + 0.5 GOAL (cost 0.5 -> rho = 0.5 * exp(0.5) < 1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 4,
+                    outcome_end: 6,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 0,
+                    weight: 0.9,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.1,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.5,
+                },
+            ],
+            currency_costs: vec![0.2, 3.0, 0.0, 0.5],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc3 = SolverScratch::for_graph(&cyclic_alt, 4);
+        let sol3 = solve_risk_sensitive_ssp(&cyclic_alt, 1.0, 0.0, SspConfig::default(), &mut sc3)
+            .unwrap();
+        assert!(sol3.certainty_equivalent_cost.is_finite());
+        assert_eq!(sc3.policy(4)[0], 1);
+
+        // 4. Single-hub with rho = 0.999999999999995 (< 1.0) MUST succeed!
+        let c_close = (2.0f64 * 0.999_999_999_999_995).ln();
+        let near_boundary = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 1, 2, 2],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.5,
+                },
+            ],
+            currency_costs: vec![0.0, c_close],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc4 = SolverScratch::for_graph(&near_boundary, 4);
+        let sol4 =
+            solve_risk_sensitive_ssp(&near_boundary, 1.0, 0.0, SspConfig::default(), &mut sc4)
+                .unwrap();
+        assert!(sol4.certainty_equivalent_cost.is_finite());
+
+        // 5. SPFA parallel edges on acyclic graph (start -> A with 3 parallel edges 3, 2, 1 Ex; A -> GOAL -1 Ex)
+        //    MUST NOT falsely trigger UnboundedSalvageCycle!
+        let parallel_acyclic = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 3, 4, 4],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![3.0, 2.0, 1.0, -1.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc5 = SolverScratch::for_graph(&parallel_acyclic, 10);
+        let bud5 = solve_budget_risk(&parallel_acyclic, 1.0, 10, &mut sc5).unwrap();
+        assert!((bud5.prob_within_budget - 1.0).abs() < 1e-12);
+
+        // 6. Budget DP preserving salvage proceeds above initial budget:
+        //    budget=1 Ex, start -> A (-5 Ex proceeds -> 6 Ex cash), A -> GOAL (+6 Ex) => prob = 1.0!
+        let salvage_funding = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 1, 2, 2],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![-5.0, 6.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc6 = SolverScratch::for_graph(&salvage_funding, 10);
+        let bud6 = solve_budget_risk(&salvage_funding, 1.0, 10, &mut sc6).unwrap();
+        assert!(
+            (bud6.prob_within_budget - 1.0).abs() < 1e-12,
+            "expected prob 1.0 with salvage proceeds funding next step, got {}",
+            bud6.prob_within_budget
+        );
+
+        // 7. Shift-invariant improvement threshold at 1e9 Ex offset:
+        //    action 0 has CE = 1e9 + 0.105, action 1 has CE = 1e9 + 0.102 -> MUST pick action 1!
+        let offset_1e9 = CraftGraph {
+            states: blank_states(3), // 0=start, 1=gate(1e9->GOAL), 2=GOAL
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 2, 3, 3],
+            actions: vec![
+                // action 0: cheaper in risk-neutral E (0.100 vs 0.102), higher variance (0.5: 0, 0.5: 0.2 -> CE ~= 0.105 at theta=1)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                // action 1: deterministic 0.102 -> gate (CE = 1e9 + 0.102 < 1e9 + 0.105)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // gate -> GOAL (cost 1e9)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 4,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 0,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+            ],
+            // action 0: E = 0.05 / 0.5 = 0.100 < 0.102 (risk-neutral starts here!),
+            //           CE(theta=1) = 0.05 - ln(1 - expm1(0.05)) = 0.10263 > 0.102 (must switch to action 1 despite +1e9!).
+            currency_costs: vec![0.05, 0.102, 1e9],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc7 = SolverScratch::for_graph(&offset_1e9, 4);
+        let sol7 = solve_risk_sensitive_ssp(&offset_1e9, 1.0, 0.0, SspConfig::default(), &mut sc7)
+            .unwrap();
+        assert_eq!(
+            sc7.policy(3)[0],
+            1,
+            "1e9 offset must not suppress 0.0006+ CE improvement; got CE={}",
+            sol7.certainty_equivalent_cost
+        );
+
+        // 8. Unreachable branch whose initial risk-neutral action diverges at theta=2.0, while a
+        //    safer 2-state cycle inside that branch yields strictly lower CE (0.881 < 1.695)!
+        //    - start(0) action0: 0.5 self / 0.5 GOAL, c=0.33 -> E=0.66, CE(2.0)~=1.695 (finite!)
+        //    - start(0) action1: -> 1, c=0.10 -> E=0.10+0.60=0.70 > 0.66 (risk-neutral ignores state 1)
+        //    - state(1) action2: 0.9 self / 0.1 GOAL, c=0.06 -> E=0.60, diverges at theta=2.0
+        //    - state(1) action3 -> state(2) action4 (0.2->1, 0.8->GOAL), c=0.25 each -> E=0.625 > 0.60,
+        //      CE(1)~=0.781 => total start CE ~= 0.881 << 1.695!
+        let hidden_cyclic_better = CraftGraph {
+            states: blank_states(4),
+            is_goal: vec![false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 4],
+            state_action_offsets: vec![0, 2, 4, 5, 5],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 2,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 6,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(4),
+                    currency_qty: 1.0,
+                    outcome_start: 6,
+                    outcome_end: 8,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 0,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.5,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.9,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.1,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 0.2,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 0.8,
+                },
+            ],
+            currency_costs: vec![0.33, 0.10, 0.06, 0.25, 0.25],
+            start_state: 0,
+            goal_state: 3,
+        };
+        let mut sc_hidden = SolverScratch::for_graph(&hidden_cyclic_better, 4);
+        let sol_hidden = solve_risk_sensitive_ssp(
+            &hidden_cyclic_better,
+            2.0,
+            0.0,
+            SspConfig::default(),
+            &mut sc_hidden,
+        )
+        .unwrap();
+        assert_eq!(
+            sc_hidden.policy(4)[0],
+            1,
+            "must repair unreachable +inf cyclic branch and switch from CE=1.695 to CE=0.881; got {}",
+            sol_hidden.certainty_equivalent_cost
+        );
+        assert!(
+            sol_hidden.certainty_equivalent_cost < 1.0,
+            "expected CE ~= 0.881, got {}",
+            sol_hidden.certainty_equivalent_cost
+        );
+
+        // 8. Budget DP free self-loop with rare exit `1e-18` when negative edge enables `has_neg`:
+        //    start -> 1 (-1 Ex), 1 -> (self w=1.0, GOAL w=1e-18) cost 0 => prob MUST be 1.0!
+        let rare_free_loop = CraftGraph {
+            states: blank_states(3),
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 1, 2, 2],
+            actions: vec![
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1e-18,
+                },
+            ],
+            currency_costs: vec![-1.0, 0.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        let mut sc8 = SolverScratch::for_graph(&rare_free_loop, 4);
+        let bud8 = solve_budget_risk(&rare_free_loop, 1.0, 4, &mut sc8).unwrap();
+        assert!(
+            (bud8.prob_within_budget - 1.0).abs() < 1e-12,
+            "free self-loop with 1e-18 exit must not cancel to 0; got {}",
+            bud8.prob_within_budget
+        );
     }
 }

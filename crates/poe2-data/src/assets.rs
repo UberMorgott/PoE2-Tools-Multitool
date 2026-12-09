@@ -18,6 +18,59 @@ use crate::error::{DataError, Result};
 const MAX_ICON_DIMENSION: u32 = 4096;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// All 16 supported craftable `PoE` 2 item class IDs verified against live `ItemClasses.datc64`.
+pub const CRAFTABLE_ITEM_CLASSES: &[&str] = &[
+    "Wand",
+    "Staff",
+    "Sceptre",
+    "Focus",
+    "Ring",
+    "Amulet",
+    "Belt",
+    "Bow",
+    "Crossbow",
+    "Warstaff",
+    "Helmet",
+    "Body Armour",
+    "Gloves",
+    "Boots",
+    "Quiver",
+    "Shield",
+];
+
+/// Returns `true` iff `item_class_id` is one of the 16 supported craftable `PoE` 2 item classes.
+#[must_use]
+pub fn is_craftable_item_class(item_class_id: &str) -> bool {
+    CRAFTABLE_ITEM_CLASSES
+        .iter()
+        .any(|&c| c.eq_ignore_ascii_case(item_class_id))
+}
+
+/// Returns `true` iff `base` is a real craftable (non-unique, non-quest) `PoE` 2 base item
+/// belonging to one of [`CRAFTABLE_ITEM_CLASSES`].
+#[must_use]
+pub fn is_craftable_base_item(base: &crate::dat64::BaseItemRecord) -> bool {
+    if !is_craftable_item_class(&base.item_class_id) {
+        return false;
+    }
+    if base.name_en.trim().is_empty() {
+        return false;
+    }
+    let lower_id = base.id.to_ascii_lowercase();
+    if lower_id.contains("unique")
+        || lower_id.contains("quest")
+        || lower_id.contains("royale")
+        || lower_id.contains("demo")
+        || lower_id.contains("test")
+    {
+        return false;
+    }
+    !base
+        .tags
+        .iter()
+        .any(|t| t == "unmodifiable" || t == "quest_item")
+}
+
 /// Specification of a curated `PoE` 2 UI frame / separator texture extracted from `Bundles2`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct UiAssetSpec {
@@ -469,7 +522,8 @@ pub fn collect_crafting_icon_dds_paths(catalog: &CatalogData) -> Vec<String> {
     }
 
     for b in &catalog.base_items {
-        if (b.item_class_id.eq_ignore_ascii_case("Wand") || b.tags.iter().any(|t| t == "wand"))
+        if (is_craftable_base_item(b) || b.tags.iter().any(|t| t == "wand"))
+            && !b.id.to_ascii_lowercase().contains("unique")
             && let Some(ref dds) = b.dds_icon
             && let Some(norm) = normalize_full_dds_path(dds)
         {

@@ -11,7 +11,8 @@ use poe2_solver::{
     DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
     NO_SALVAGE, Outcome, ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec,
     build_wand_craft_graph, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
-    desecration_expected_min, run_monte_carlo, solve_budget_risk, solve_pareto, solve_ssp,
+    desecration_expected_min, run_monte_carlo, solve_budget_risk, solve_pareto,
+    solve_risk_sensitive_ssp, solve_ssp,
 };
 
 struct CountingAllocator;
@@ -194,6 +195,22 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     });
     assert!(ssp.expected_cost > 0.0 && ssp.expected_cost.is_finite());
 
+    // 2b. solve_risk_sensitive_ssp (log-domain entropic SSP, 0 heap allocations)
+    let risk_theta = 0.25 / ssp.expected_cost.max(1.0);
+    let risk_sol = measure_zero_alloc("solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(&graph, risk_theta, 0.0, SspConfig::default(), &mut scratch)
+            .unwrap()
+    });
+    assert!(
+        risk_sol.certainty_equivalent_cost >= ssp.expected_cost - 1e-8
+            && risk_sol.certainty_equivalent_cost.is_finite()
+    );
+
+    // Re-run solve_ssp so scratch holds the risk-neutral policy for breakdown/MC assertions below.
+    let ssp = measure_zero_alloc("solve_ssp (repeat)", || {
+        solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+
     // 3. compute_currency_breakdown_from_scratch AND compute_currency_breakdown
     let mut totals = [0.0f64; 4];
     let br_scratch = measure_zero_alloc("compute_currency_breakdown_from_scratch", || {
@@ -211,11 +228,20 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     });
     assert!((br_ext.expected_currency_cost - ssp.expected_cost).abs() < 1e-8);
 
-    // 4. solve_budget_risk
+    // 4. solve_budget_risk (both non-negative and negative-cost SPFA potential-shifted paths!)
     let budget_res = measure_zero_alloc("solve_budget_risk", || {
         solve_budget_risk(&graph, 20.0, 64, &mut scratch).unwrap()
     });
     assert!(budget_res.prob_within_budget > 0.0 && budget_res.prob_within_budget <= 1.0);
+
+    let mut neg_graph = graph.clone();
+    // Add bounded salvage credit on state 2 (`salvage = 1.0 < min_cost(0 -> 2) = 2.0`),
+    // exercising SPFA `compute_min_spend_from_start` + potential-shifted Budget DP with 0 allocs.
+    neg_graph.salvage_value[2] = 1.0;
+    let neg_budget_res = measure_zero_alloc("solve_budget_risk_with_spfa_salvage", || {
+        solve_budget_risk(&neg_graph, 20.0, 64, &mut scratch).unwrap()
+    });
+    assert!(neg_budget_res.prob_within_budget > 0.0 && neg_budget_res.prob_within_budget <= 1.0);
 
     // 5. solve_pareto (with pre-allocated output Vec)
     let lambdas = [0.0, 1.0, 5.0, 15.0];
@@ -356,6 +382,21 @@ fn verify_built_wand_graph_zero_alloc() {
         solve_budget_risk(&built.graph, 120.0, 32, &mut scratch).unwrap()
     });
     assert!(budget.prob_within_budget > 0.0);
+
+    let wand_risk = measure_zero_alloc("wand_graph solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(
+            &built.graph,
+            0.25 / sol.expected_cost.max(1.0),
+            0.0,
+            SspConfig::default(),
+            &mut scratch,
+        )
+        .unwrap()
+    });
+    assert!(
+        wand_risk.certainty_equivalent_cost >= sol.expected_cost - 1e-6
+            && wand_risk.certainty_equivalent_cost.is_finite()
+    );
 }
 
 fn verify_rayon_monte_carlo_zero_alloc(
