@@ -114,6 +114,7 @@ export interface WandModTierDto {
   primary_roll_max: number;
   primary_stat_label_ru: string;
   primary_stat_label_en: string;
+  compatible_base_ids?: number[];
 }
 
 export interface WandModFamilyDto {
@@ -126,7 +127,14 @@ export interface WandModFamilyDto {
   tags: string[];
   is_desecrated: boolean;
   primary_stat_id: string;
+  compatible_base_ids?: number[];
   tiers: WandModTierDto[];
+}
+
+export interface ModBlockInfo {
+  kind: 'base' | 'exclusion' | 'slot_full';
+  reasonShort: string;
+  reasonTitle: string;
 }
 
 export interface CatalogCurrencyDto {

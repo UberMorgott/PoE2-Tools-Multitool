@@ -960,7 +960,9 @@ onUnmounted(() => {
             :class="
               liveItem?.rarity === 'Normal'
                 ? 'poe-tooltip-header--normal'
-                : 'poe-tooltip-header--rare'
+                : liveItem?.rarity === 'Magic'
+                  ? 'poe-tooltip-header--magic'
+                  : 'poe-tooltip-header--rare'
             "
           >
             <div class="poe-tooltip-name">Ваш текущий предмет</div>

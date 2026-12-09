@@ -13,6 +13,7 @@ import type {
   CustomEntryOfferInput,
   EntryBreakEven,
   ItemClassSummaryDto,
+  ModBlockInfo,
   ModLangMode,
   PlanStep,
   SavedGoal,
@@ -154,12 +155,168 @@ const suffixFamilies = computed(() =>
 
 const selectedRequiredSet = computed(() => new Set(required.value.map((r) => r.mod_group)));
 
-const kofnGroupSet = computed(() => {
-  const s = new Set<number>(newGroupMods.value);
+const draftKofNGroupSet = computed(() => new Set<number>(newGroupMods.value));
+
+const savedKofNGroupSet = computed(() => {
+  const s = new Set<number>();
   for (const g of groups.value) {
     for (const r of g.requirements) s.add(r.mod_group);
   }
   return s;
+});
+
+const activeConcreteBases = computed<WandBaseDto[]>(() => {
+  const bases = props.catalog?.bases ?? [];
+  if (craftMode.value === 'continue') {
+    const clip = props.liveClipboard;
+    if (
+      clip?.matched_base_id != null &&
+      (!clip.detected_item_class || clip.detected_item_class === activeClassId.value)
+    ) {
+      const matched = bases.find((b) => b.base_id === clip.matched_base_id);
+      if (matched) return [matched];
+    }
+    return [];
+  }
+  if (!autoBase.value && selectedBaseIds.value.length > 0) {
+    const idSet = new Set(selectedBaseIds.value);
+    return bases.filter((b) => idSet.has(b.base_id));
+  }
+  return [];
+});
+
+const activeConcreteBaseIds = computed<number[]>(() =>
+  activeConcreteBases.value.map((b) => b.base_id),
+);
+
+function compatibleTiersForActiveBases(fam: WandModFamilyDto): WandModFamilyDto['tiers'] {
+  const ids = activeConcreteBaseIds.value;
+  if (!ids.length) return fam.tiers;
+  const idSet = new Set(ids);
+  return fam.tiers.filter(
+    (t) => !t.compatible_base_ids || t.compatible_base_ids.some((bid) => idSet.has(bid)),
+  );
+}
+
+function defaultTierRangeForFamily(fam: WandModFamilyDto): { lo: number; hi: number } | null {
+  const compat = compatibleTiersForActiveBases(fam);
+  if (!compat.length) return null;
+  const lo = compat[0].tier;
+  const hi = compat[Math.min(1, compat.length - 1)].tier;
+  return { lo, hi };
+}
+
+const modAvailability = computed<{
+  blockedMap: Record<number, ModBlockInfo>;
+  selectedBaseWarnings: Record<number, string>;
+}>(() => {
+  const blockedMap: Record<number, ModBlockInfo> = {};
+  const selectedBaseWarnings: Record<number, string> = {};
+  const families = props.catalog?.families ?? [];
+  const concreteBases = activeConcreteBases.value;
+  const concreteBaseIdSet = new Set(concreteBases.map((b) => b.base_id));
+  const concreteBaseNames = concreteBases
+    .map((b) => formatLabel(b.name_en, b.name_ru, props.modLang))
+    .join(', ');
+
+  const isBaseBlocked = (fam: WandModFamilyDto): boolean => {
+    if (concreteBaseIdSet.size === 0) return false;
+    if (!fam.compatible_base_ids) return false;
+    return !fam.compatible_base_ids.some((bid) => concreteBaseIdSet.has(bid));
+  };
+
+  const hasCompatibleTierInRange = (
+    fam: WandModFamilyDto,
+    minTier: number,
+    maxTier: number,
+  ): boolean => {
+    if (concreteBaseIdSet.size === 0) return true;
+    return fam.tiers.some(
+      (t) =>
+        t.tier >= minTier &&
+        t.tier <= maxTier &&
+        (!t.compatible_base_ids || t.compatible_base_ids.some((bid) => concreteBaseIdSet.has(bid))),
+    );
+  };
+
+  let reqPrefixCount = 0;
+  let reqSuffixCount = 0;
+  const reqByGroup = new Map<number, SolveModReqInput>();
+  const exclBlocker = new Map<number, { modGroup: number; label: string }>();
+  for (const r of required.value) {
+    reqByGroup.set(r.mod_group, r);
+    const rf = familyByGroup(r.mod_group);
+    if (!rf) continue;
+    if (rf.slot === 'Prefix') reqPrefixCount += 1;
+    else if (rf.slot === 'Suffix') reqSuffixCount += 1;
+    const label = formatLabel(rf.label_en, rf.label_ru, props.modLang);
+    for (const eg of rf.exclusion_groups) {
+      if (!exclBlocker.has(eg)) {
+        exclBlocker.set(eg, { modGroup: rf.mod_group, label });
+      }
+    }
+  }
+
+  const reqSet = selectedRequiredSet.value;
+  for (const fam of families) {
+    const baseBlocked = isBaseBlocked(fam);
+    // Priority: selected -> baseBlocked -> affixBlocked -> available
+    if (reqSet.has(fam.mod_group)) {
+      const req = reqByGroup.get(fam.mod_group);
+      if (baseBlocked) {
+        selectedBaseWarnings[fam.mod_group] =
+          `Недоступно на выбранной базе (${concreteBaseNames}) — уберите аффикс или выберите другую базу`;
+      } else if (req && !hasCompatibleTierInRange(fam, req.min_tier, req.max_tier)) {
+        const rangeTxt =
+          req.min_tier === req.max_tier ? `T${req.min_tier}` : `T${req.min_tier}–T${req.max_tier}`;
+        selectedBaseWarnings[fam.mod_group] =
+          `Выбранный диапазон ${rangeTxt} недоступен на выбранной базе (${concreteBaseNames}) — выберите доступный тир ниже или смените базу`;
+      }
+      continue;
+    }
+
+    if (baseBlocked) {
+      blockedMap[fam.mod_group] = {
+        kind: 'base',
+        reasonShort: 'Недоступно на базе',
+        reasonTitle: `Не может выпасть на выбранной базе: ${concreteBaseNames}`,
+      };
+      continue;
+    }
+
+    let conflictingLabel: string | null = null;
+    for (const eg of fam.exclusion_groups) {
+      const blocker = exclBlocker.get(eg);
+      if (blocker && blocker.modGroup !== fam.mod_group) {
+        conflictingLabel = blocker.label;
+        break;
+      }
+    }
+    if (conflictingLabel !== null) {
+      blockedMap[fam.mod_group] = {
+        kind: 'exclusion',
+        reasonShort: `Блокирует: ${conflictingLabel}`,
+        reasonTitle: `Конфликт группы исключения с выбранным аффиксом «${conflictingLabel}»`,
+      };
+      continue;
+    }
+
+    if (
+      (fam.slot === 'Prefix' && reqPrefixCount >= 3) ||
+      (fam.slot === 'Suffix' && reqSuffixCount >= 3)
+    ) {
+      blockedMap[fam.mod_group] = {
+        kind: 'slot_full',
+        reasonShort: 'Лимит 3/3',
+        reasonTitle:
+          fam.slot === 'Prefix'
+            ? 'Все 3 слота префиксов уже заняты обязательными модами'
+            : 'Все 3 слота суффиксов уже заняты обязательными модами',
+      };
+    }
+  }
+
+  return { blockedMap, selectedBaseWarnings };
 });
 
 const workbenchGridClass = computed(() => ({
@@ -647,9 +804,28 @@ function hideBaseTooltip(): void {
 }
 
 function addRequiredMod(fam: WandModFamilyDto, minTier?: number, maxTier?: number): void {
-  const lo = Math.max(1, Math.min(minTier ?? 1, fam.tiers.length));
-  const hi = Math.max(lo, Math.min(maxTier ?? Math.min(2, fam.tiers.length), fam.tiers.length));
   const existing = required.value.find((r) => r.mod_group === fam.mod_group);
+  if (!existing && modAvailability.value.blockedMap[fam.mod_group]) {
+    return;
+  }
+  let lo: number;
+  let hi: number;
+  if (minTier === undefined && maxTier === undefined) {
+    const def = defaultTierRangeForFamily(fam);
+    if (!def) return;
+    lo = def.lo;
+    hi = def.hi;
+  } else {
+    const rawLo = Math.max(1, Math.min(minTier ?? 1, fam.tiers.length));
+    const rawHi = Math.max(rawLo, Math.min(maxTier ?? rawLo, fam.tiers.length));
+    const compatInRange = compatibleTiersForActiveBases(fam).filter(
+      (t) => t.tier >= rawLo && t.tier <= rawHi,
+    );
+    if (!compatInRange.length) return;
+    // Preserve the user's requested range (e.g. "от T4" keeps T1..T4 rather than collapsing to T4..T4).
+    lo = rawLo;
+    hi = rawHi;
+  }
   if (existing) {
     existing.min_tier = lo;
     existing.max_tier = hi;
@@ -671,22 +847,58 @@ function toggleModForKofN(fam: WandModFamilyDto): void {
   kofnExpanded.value = true;
   if (newGroupMods.value.includes(fam.mod_group)) {
     newGroupMods.value = newGroupMods.value.filter((g) => g !== fam.mod_group);
-  } else {
-    newGroupMods.value = [...newGroupMods.value, fam.mod_group];
+    return;
   }
+  if (modAvailability.value.blockedMap[fam.mod_group]) {
+    return;
+  }
+  newGroupMods.value = [...newGroupMods.value, fam.mod_group];
 }
 
+const draftKofNInvalidSet = computed(() => {
+  const invalid = new Set<number>();
+  for (const mg of newGroupMods.value) {
+    const fam = familyByGroup(mg);
+    if (
+      !fam ||
+      Boolean(modAvailability.value.blockedMap[mg]) ||
+      defaultTierRangeForFamily(fam) === null
+    ) {
+      invalid.add(mg);
+    }
+  }
+  return invalid;
+});
+
+const draftKofNValidCount = computed(
+  () => newGroupMods.value.length - draftKofNInvalidSet.value.size,
+);
+
+const canCommitKofNDraft = computed(
+  () =>
+    draftKofNInvalidSet.value.size === 0 &&
+    newGroupMods.value.length >= 2 &&
+    newGroupK.value >= 1 &&
+    newGroupK.value <= draftKofNValidCount.value,
+);
+
 function addKofNGroup(): void {
-  if (newGroupMods.value.length < 2) return;
-  const reqs: SolveModReqInput[] = newGroupMods.value.map((mg) => {
-    const fam = props.catalog?.families.find((f) => f.mod_group === mg);
-    return {
+  if (!canCommitKofNDraft.value) return;
+  const reqs: SolveModReqInput[] = [];
+  for (const mg of newGroupMods.value) {
+    const fam = familyByGroup(mg);
+    const def = fam ? defaultTierRangeForFamily(fam) : null;
+    if (!fam || !def || modAvailability.value.blockedMap[mg]) {
+      return;
+    }
+    reqs.push({
       mod_group: mg,
-      min_tier: 1,
-      max_tier: Math.min(2, fam?.tiers.length ?? 1),
+      min_tier: def.lo,
+      max_tier: def.hi,
       min_roll_value: null,
-    };
-  });
+    });
+  }
+  if (reqs.length < Math.max(2, newGroupK.value)) return;
   groups.value.push({
     required_count: Math.min(Math.max(1, newGroupK.value), reqs.length),
     requirements: reqs,
@@ -1340,12 +1552,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         slot-kind="Prefix"
         :families="prefixFamilies"
         :selected-groups="selectedRequiredSet"
-        :kof-n-groups="kofnGroupSet"
+        :draft-kof-n-groups="draftKofNGroupSet"
+        :saved-kof-n-groups="savedKofNGroupSet"
+        :active-base-ids="activeConcreteBaseIds"
+        :blocked-map="modAvailability.blockedMap"
+        :selected-base-warnings="modAvailability.selectedBaseWarnings"
         :mod-lang="modLang"
         :collapsed="prefixCollapsed"
         :manual-ilvl="effectiveManualIlvlForHint"
         @update:collapsed="(v) => (prefixCollapsed = v)"
         @add-required="addRequiredMod"
+        @remove-mod="removeRequiredMod"
         @toggle-kofn="toggleModForKofN"
       />
 
@@ -1440,6 +1657,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           :mod-lang="modLang"
           :mode="craftMode"
           :live-clipboard="liveClipboard"
+          @remove-required="removeRequiredMod"
+          @remove-group-mod="removeModFromGroup"
         />
 
         <!-- Center Settings: Auto-Base, Auto-ilvl, Target Mods with Sliders, K-of-N, Solve CTA -->
@@ -1591,7 +1810,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   Нажмите <strong>«+ K/N»</strong> у 2+ модов в колонках Префиксов/Суффиксов, чтобы собрать группу:
                 </div>
                 <div v-if="newGroupMods.length" class="row-wrap" style="margin-bottom: 7px; gap: 5px">
-                  <span v-for="mg in newGroupMods" :key="`draft-${mg}`" class="draft-chip">
+                  <span
+                    v-for="mg in newGroupMods"
+                    :key="`draft-${mg}`"
+                    class="draft-chip"
+                    :class="{ 'draft-chip--invalid': draftKofNInvalidSet.has(mg) }"
+                    :title="modAvailability.blockedMap[mg]?.reasonTitle"
+                  >
                     {{
                       familyByGroup(mg)
                         ? formatLabel(familyByGroup(mg)!.label_en, familyByGroup(mg)!.label_ru, modLang)
@@ -1605,6 +1830,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       ✕
                     </button>
                   </span>
+                </div>
+                <div
+                  v-if="draftKofNInvalidSet.size > 0"
+                  class="muted"
+                  style="font-size: 0.75rem; color: #f39997; margin-bottom: 6px"
+                >
+                  Часть модов в черновике недоступна на текущей базе или конфликтует с целью — уберите их (✕), чтобы создать группу.
                 </div>
                 <div class="row-wrap" style="gap: 8px">
                   <label class="muted" style="font-size: 0.78rem">
@@ -1620,7 +1852,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   </label>
                   <button
                     class="btn btn-sm"
-                    :disabled="newGroupMods.length < 2"
+                    :disabled="!canCommitKofNDraft"
                     @click="addKofNGroup"
                   >
                     + Создать группу ({{ newGroupK }} из {{ newGroupMods.length }})
@@ -1745,12 +1977,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         slot-kind="Suffix"
         :families="suffixFamilies"
         :selected-groups="selectedRequiredSet"
-        :kof-n-groups="kofnGroupSet"
+        :draft-kof-n-groups="draftKofNGroupSet"
+        :saved-kof-n-groups="savedKofNGroupSet"
+        :active-base-ids="activeConcreteBaseIds"
+        :blocked-map="modAvailability.blockedMap"
+        :selected-base-warnings="modAvailability.selectedBaseWarnings"
         :mod-lang="modLang"
         :collapsed="suffixCollapsed"
         :manual-ilvl="effectiveManualIlvlForHint"
         @update:collapsed="(v) => (suffixCollapsed = v)"
         @add-required="addRequiredMod"
+        @remove-mod="removeRequiredMod"
         @toggle-kofn="toggleModForKofN"
       />
     </div>
@@ -2596,6 +2833,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border: 1px solid rgba(121, 152, 248, 0.5);
   color: #cddbff;
   font-size: 0.74rem;
+}
+
+.draft-chip--invalid {
+  background: rgba(140, 36, 36, 0.24);
+  border-color: rgba(196, 78, 78, 0.6);
+  color: #f3b5b5;
 }
 
 .draft-chip-x {

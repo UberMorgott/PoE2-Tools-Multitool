@@ -298,6 +298,8 @@ pub struct WandModTierDto {
     pub primary_roll_max: i32,
     pub primary_stat_label_ru: String,
     pub primary_stat_label_en: String,
+    #[serde(default)]
+    pub compatible_base_ids: Vec<u16>,
 }
 
 /// Serialized targetable Wand mod family (distinct stat series; shares `exclusion_groups`
@@ -313,6 +315,8 @@ pub struct WandModFamilyDto {
     pub tags: Vec<String>,
     pub is_desecrated: bool,
     pub primary_stat_id: String,
+    #[serde(default)]
+    pub compatible_base_ids: Vec<u16>,
     pub tiers: Vec<WandModTierDto>,
 }
 
@@ -1267,6 +1271,20 @@ fn resolve_item_mod_weight(
     resolve_effective_weight(m, base_tags, weights)
 }
 
+/// Returns `true` iff `m` can roll on a craftable base carrying `base_tags`, honoring exact
+/// `.datc64` `SpawnWeight` eligibility and class Essence rules (excluding base-specific tag bans).
+fn is_mod_allowed_on_base(
+    class_essence_mod_ids: &HashSet<&str>,
+    m: &ModRecord,
+    base_tags: &[String],
+    weights: &[WeightEntry],
+) -> bool {
+    if !m.is_essence_only && resolve_item_mod_weight(m, base_tags, weights).is_eligible() {
+        return true;
+    }
+    class_essence_mod_ids.contains(m.id.as_str()) && !is_essence_mod_banned_on_base(m, base_tags)
+}
+
 fn primary_family_of(m: &ModRecord) -> String {
     m.families.first().cloned().unwrap_or_else(|| m.id.clone())
 }
@@ -1360,11 +1378,32 @@ pub fn build_item_catalog_dto(
             |b| b.tags.clone(),
         );
 
-    // Deduplicate unique base tag slices once so multi-base classes check eligibility in O(unique_tag_sets).
-    let mut unique_tag_sets: Vec<&[String]> = Vec::new();
-    for b in &raw_bases {
-        if !unique_tag_sets.contains(&b.tags.as_slice()) {
-            unique_tag_sets.push(&b.tags);
+    // Group craftable bases by identical tag slices once so eligibility & `compatible_base_ids`
+    // checks run in O(unique_tag_sets) instead of O(bases).
+    let mut unique_tag_groups: Vec<(&[String], Vec<u16>)> = Vec::new();
+    for (idx, b) in raw_bases.iter().enumerate() {
+        let base_id = (idx + 1) as u16;
+        if let Some((_, ids)) = unique_tag_groups
+            .iter_mut()
+            .find(|(tags, _)| *tags == b.tags.as_slice())
+        {
+            ids.push(base_id);
+        } else {
+            unique_tag_groups.push((&b.tags, vec![base_id]));
+        }
+    }
+
+    // Index all Essence-granted mod IDs targeting this item class once.
+    let mut class_essence_mod_ids: HashSet<&str> = HashSet::new();
+    for em in &catalog.essence_mods {
+        if !essence_targets_item_class(em, spec.id) {
+            continue;
+        }
+        if let Some(ref mid) = em.mod_id {
+            class_essence_mod_ids.insert(mid.as_str());
+        }
+        for mid in &em.outcome_mod_ids {
+            class_essence_mod_ids.insert(mid.as_str());
         }
     }
 
@@ -1378,17 +1417,12 @@ pub fn build_item_catalog_dto(
             continue;
         }
 
-        let ess_match = is_class_essence_mod(catalog, spec.id, &m.id);
-        let eligible_any_base = if ess_match.is_some() {
-            true
-        } else if m.is_essence_only {
-            false
-        } else if unique_tag_sets.is_empty() {
-            resolve_item_mod_weight(m, &generic_class_tags, weights).is_eligible()
+        let eligible_any_base = if unique_tag_groups.is_empty() {
+            is_mod_allowed_on_base(&class_essence_mod_ids, m, &generic_class_tags, weights)
         } else {
-            unique_tag_sets
+            unique_tag_groups
                 .iter()
-                .any(|tags| resolve_item_mod_weight(m, tags, weights).is_eligible())
+                .any(|(tags, _)| is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights))
         };
         if !eligible_any_base {
             continue;
@@ -1462,9 +1496,19 @@ pub fn build_item_catalog_dto(
         }
         let is_desecrated = mods.iter().all(|m| m.domain == DOMAIN_UNVEILED);
 
+        let mut compatible_base_ids: Vec<u16> = Vec::new();
         let mut tiers = Vec::with_capacity(mods.len());
         for (idx, m) in mods.iter().enumerate() {
             let tier_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
+            let mut tier_compatible_base_ids: Vec<u16> = Vec::new();
+            for (tags, base_ids) in &unique_tag_groups {
+                if is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights) {
+                    tier_compatible_base_ids.extend_from_slice(base_ids);
+                }
+            }
+            tier_compatible_base_ids.sort_unstable();
+            compatible_base_ids.extend_from_slice(&tier_compatible_base_ids);
+
             let resolved = resolve_item_mod_weight(m, &generic_class_tags, weights);
             let (weight, source, confidence, manual_override, is_unknown) = match resolved {
                 ResolvedWeight::Known {
@@ -1554,8 +1598,12 @@ pub fn build_item_catalog_dto(
                 primary_roll_max,
                 primary_stat_label_ru,
                 primary_stat_label_en,
+                compatible_base_ids: tier_compatible_base_ids,
             });
         }
+
+        compatible_base_ids.sort_unstable();
+        compatible_base_ids.dedup();
 
         families.push(WandModFamilyDto {
             mod_group,
@@ -1573,6 +1621,7 @@ pub fn build_item_catalog_dto(
                     .first()
                     .map_or_else(|| rep.id.clone(), |s| s.stat_id.clone())
             },
+            compatible_base_ids,
             tiers,
         });
     }
@@ -6258,5 +6307,174 @@ mod tests {
                 Some("trade_finished_desec_0")
             );
         }
+    }
+
+    #[test]
+    fn compatible_base_ids_excludes_banned_elemental_mods_on_volatile_wand() {
+        let cat = build_fallback_wand_catalog();
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let dto = build_wand_catalog_dto(&cat, &weights, &prices, Path::new("."));
+
+        let volatile = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en.eq_ignore_ascii_case("Volatile Wand"))
+            .unwrap();
+        let attuned = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en.eq_ignore_ascii_case("Attuned Wand"))
+            .unwrap();
+
+        let fam_by_stat = |stat: &str| {
+            dto.families
+                .iter()
+                .find(|f| f.primary_stat_id == stat && !f.is_desecrated)
+                .unwrap_or_else(|| panic!("missing family for stat {stat}"))
+        };
+
+        // Volatile Wand carries `no_cold/no_lightning/no_chaos/no_physical_spell_mods`:
+        // those spell mod families MUST exclude Volatile Wand while keeping Attuned Wand.
+        let mut checked_banned = 0usize;
+        for banned_stat in [
+            "cold_damage_+%",
+            "cold_spell_skill_gem_level_+",
+            "lightning_damage_+%",
+            "lightning_spell_skill_gem_level_+",
+            "chaos_damage_+%",
+            "chaos_spell_skill_gem_level_+",
+            "spell_physical_damage_+%",
+            "physical_spell_skill_gem_level_+",
+        ] {
+            if let Some(fam) = dto
+                .families
+                .iter()
+                .find(|f| f.primary_stat_id == banned_stat && !f.is_desecrated)
+            {
+                checked_banned += 1;
+                assert!(
+                    !fam.compatible_base_ids.contains(&volatile.base_id),
+                    "{banned_stat} must NOT be compatible with Volatile Wand (base_id={})",
+                    volatile.base_id
+                );
+                assert!(
+                    fam.compatible_base_ids.contains(&attuned.base_id),
+                    "{banned_stat} MUST be compatible with Attuned Wand (base_id={})",
+                    attuned.base_id
+                );
+            }
+        }
+        assert!(
+            checked_banned >= 4,
+            "expected at least 4 banned elemental/chaos/phys spell families in fallback catalog, checked {checked_banned}"
+        );
+
+        // Fire, generic Spell Damage, Mana, and Cast Speed MUST remain compatible with Volatile Wand.
+        for allowed_stat in [
+            "fire_damage_+%",
+            "fire_spell_skill_gem_level_+",
+            "spell_damage_+%",
+            "base_maximum_mana",
+            "base_cast_speed_+%",
+        ] {
+            let fam = fam_by_stat(allowed_stat);
+            assert!(
+                fam.compatible_base_ids.contains(&volatile.base_id),
+                "{allowed_stat} MUST be compatible with Volatile Wand (base_id={})",
+                volatile.base_id
+            );
+            assert!(
+                fam.compatible_base_ids.contains(&attuned.base_id),
+                "{allowed_stat} MUST be compatible with Attuned Wand (base_id={})",
+                attuned.base_id
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_base_ids_tracks_per_tier_restrictions_within_a_family() {
+        let mut cat = build_fallback_wand_catalog();
+        // Simulate a family where T1 is restricted away from Volatile Wand (`no_cold_spell_mods = 0`)
+        // while T2 has no such restriction, mirroring Body Armour tier-specific base bans.
+        let t1 = ModRecord {
+            id: "SyntheticTierRestrict2".to_owned(),
+            name_en: "Synthetic High".to_owned(),
+            name_ru: None,
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_PREFIX,
+            level: 80,
+            families: vec!["SyntheticTierRestrict".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "synthetic_tier_restrict_stat".to_owned(),
+                min: 80,
+                max: 100,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "no_cold_spell_mods".to_owned(),
+                    weight: 0,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 100,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        };
+        let t2 = ModRecord {
+            id: "SyntheticTierRestrict1".to_owned(),
+            name_en: "Synthetic Low".to_owned(),
+            name_ru: None,
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_PREFIX,
+            level: 20,
+            families: vec!["SyntheticTierRestrict".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "synthetic_tier_restrict_stat".to_owned(),
+                min: 20,
+                max: 40,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 100,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        };
+        cat.mods.push(t1);
+        cat.mods.push(t2);
+
+        let weights = default_wand_weight_overlay().entries;
+        let prices = default_fallback_prices("Standard");
+        let dto = build_wand_catalog_dto(&cat, &weights, &prices, Path::new("."));
+        let volatile = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en.eq_ignore_ascii_case("Volatile Wand"))
+            .unwrap();
+        let fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "synthetic_tier_restrict_stat")
+            .unwrap();
+
+        assert!(fam.compatible_base_ids.contains(&volatile.base_id));
+        assert_eq!(fam.tiers.len(), 2);
+        assert!(!fam.tiers[0].compatible_base_ids.contains(&volatile.base_id));
+        assert!(fam.tiers[1].compatible_base_ids.contains(&volatile.base_id));
     }
 }

@@ -2,14 +2,18 @@
 import { computed, ref } from 'vue';
 import { formatLabel } from '../api';
 import { matchesModQuery, pluralTiersRu } from '../modSearch';
-import type { ModLangMode, WandModFamilyDto, WandModTierDto } from '../types';
+import type { ModBlockInfo, ModLangMode, WandModFamilyDto, WandModTierDto } from '../types';
 
 const props = defineProps<{
   title: string;
   slotKind: 'Prefix' | 'Suffix';
   families: WandModFamilyDto[];
   selectedGroups: Set<number>;
-  kofNGroups: Set<number>;
+  draftKofNGroups: Set<number>;
+  savedKofNGroups: Set<number>;
+  activeBaseIds: number[];
+  blockedMap: Record<number, ModBlockInfo>;
+  selectedBaseWarnings?: Record<number, string>;
   modLang: ModLangMode;
   collapsed: boolean;
   manualIlvl?: number | null;
@@ -18,6 +22,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:collapsed', value: boolean): void;
   (e: 'add-required', fam: WandModFamilyDto, minTier?: number, maxTier?: number): void;
+  (e: 'remove-mod', modGroup: number): void;
   (e: 'toggle-kofn', fam: WandModFamilyDto): void;
 }>();
 
@@ -52,6 +57,38 @@ function tierWeightLabel(t: WandModTierDto): string {
   if (t.is_essence_only) return 'Эссенц.';
   if (t.weight <= 0) return '—';
   return String(Math.round(t.weight));
+}
+
+function blockInfoOf(modGroup: number): ModBlockInfo | undefined {
+  if (props.selectedGroups.has(modGroup)) return undefined;
+  return props.blockedMap[modGroup];
+}
+
+function selectedBaseWarnOf(modGroup: number): string | undefined {
+  if (!props.selectedGroups.has(modGroup)) return undefined;
+  return props.selectedBaseWarnings?.[modGroup];
+}
+
+const activeBaseIdSet = computed(() => new Set(props.activeBaseIds));
+
+function isTierBaseBlocked(t: WandModTierDto): boolean {
+  if (activeBaseIdSet.value.size === 0) return false;
+  if (!t.compatible_base_ids) return false;
+  return !t.compatible_base_ids.some((bid) => activeBaseIdSet.value.has(bid));
+}
+
+function isTierRangeBaseBlocked(fam: WandModFamilyDto, maxTier: number): boolean {
+  if (activeBaseIdSet.value.size === 0) return false;
+  const inRange = fam.tiers.filter((t) => t.tier >= 1 && t.tier <= maxTier);
+  if (!inRange.length) return true;
+  return inRange.every((t) => isTierBaseBlocked(t));
+}
+
+function isFamilyPickDisabled(modGroup: number): boolean {
+  if (props.selectedGroups.has(modGroup)) {
+    return false;
+  }
+  return Boolean(props.blockedMap[modGroup]);
 }
 </script>
 
@@ -126,7 +163,15 @@ function tierWeightLabel(t: WandModTierDto): string {
           class="fam-card"
           :class="{
             'fam-card--selected': selectedGroups.has(fam.mod_group),
-            'fam-card--kofn': !selectedGroups.has(fam.mod_group) && kofNGroups.has(fam.mod_group),
+            'fam-card--selected-warn': Boolean(selectedBaseWarnOf(fam.mod_group)),
+            'fam-card--base-blocked': blockInfoOf(fam.mod_group)?.kind === 'base',
+            'fam-card--affix-blocked':
+              blockInfoOf(fam.mod_group)?.kind === 'exclusion' ||
+              blockInfoOf(fam.mod_group)?.kind === 'slot_full',
+            'fam-card--kofn':
+              !selectedGroups.has(fam.mod_group) &&
+              !blockInfoOf(fam.mod_group) &&
+              (draftKofNGroups.has(fam.mod_group) || savedKofNGroups.has(fam.mod_group)),
             'fam-card--expanded': isExpanded(fam.mod_group),
           }"
         >
@@ -135,7 +180,11 @@ function tierWeightLabel(t: WandModTierDto): string {
               type="button"
               class="fam-toggle-btn"
               :aria-expanded="isExpanded(fam.mod_group)"
-              :title="`${fam.label_en} (${fam.primary_stat_id})`"
+              :title="
+                selectedBaseWarnOf(fam.mod_group) ??
+                blockInfoOf(fam.mod_group)?.reasonTitle ??
+                `${fam.label_en} (${fam.primary_stat_id})`
+              "
               @click="toggleExpand(fam.mod_group)"
             >
               <span class="fam-chevron" aria-hidden="true">
@@ -157,23 +206,58 @@ function tierWeightLabel(t: WandModTierDto): string {
                   <span v-if="fam.is_desecrated" class="mini-tag mini-tag--desec">Бездна</span>
                   <span v-else-if="isEssenceOnlyFamily(fam)" class="mini-tag mini-tag--ess">Эссенция</span>
                   <span v-else-if="hasEssenceTier(fam)" class="mini-tag mini-tag--ess">+Эссенция</span>
+                  <span
+                    v-if="savedKofNGroups.has(fam.mod_group) && !selectedGroups.has(fam.mod_group)"
+                    class="mini-tag mini-tag--kofn-saved"
+                    title="Используется в сохранённой группе «Любые K из N» (убирается кнопкой × внутри группы)"
+                  >
+                    в K/N
+                  </span>
+                  <span
+                    v-if="selectedBaseWarnOf(fam.mod_group)"
+                    class="mini-tag mini-tag--base-warn"
+                    :title="selectedBaseWarnOf(fam.mod_group)"
+                  >
+                    ⚠ Недоступно на базе
+                  </span>
+                  <span
+                    v-else-if="blockInfoOf(fam.mod_group)?.kind === 'base'"
+                    class="mini-tag mini-tag--base-blocked"
+                    :title="blockInfoOf(fam.mod_group)?.reasonTitle"
+                  >
+                    {{ blockInfoOf(fam.mod_group)?.reasonShort }}
+                  </span>
+                  <span
+                    v-else-if="blockInfoOf(fam.mod_group)"
+                    class="mini-tag mini-tag--affix-blocked"
+                    :title="blockInfoOf(fam.mod_group)?.reasonTitle"
+                  >
+                    {{ blockInfoOf(fam.mod_group)?.reasonShort }}
+                  </span>
                 </div>
               </div>
             </button>
 
             <div class="fam-actions">
-              <span
+              <button
                 v-if="selectedGroups.has(fam.mod_group)"
-                class="selected-pill"
-                title="Мод уже добавлен в целевой предмет"
+                type="button"
+                class="selected-toggle-btn"
+                title="Убрать аффикс из цели"
+                @click="emit('remove-mod', fam.mod_group)"
               >
-                ✓ Выбран
-              </span>
+                <span class="selected-label-default">✓ Выбран</span>
+                <span class="selected-label-hover">✕ Убрать</span>
+              </button>
               <template v-else>
                 <button
                   type="button"
                   class="btn btn-sm fam-add-btn"
-                  title="Добавить мод в обязательную цель (T1–T2)"
+                  :disabled="Boolean(blockInfoOf(fam.mod_group))"
+                  :title="
+                    blockInfoOf(fam.mod_group)?.reasonTitle ??
+                    'Добавить мод в обязательную цель (T1–T2)'
+                  "
                   @click="emit('add-required', fam)"
                 >
                   + В цель
@@ -181,11 +265,17 @@ function tierWeightLabel(t: WandModTierDto): string {
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost fam-kofn-btn"
-                  :class="{ 'fam-kofn-btn--active': kofNGroups.has(fam.mod_group) }"
-                  title="Добавить/убрать в конструктор группы «Любые K из N»"
+                  :class="{ 'fam-kofn-btn--active': draftKofNGroups.has(fam.mod_group) }"
+                  :disabled="!draftKofNGroups.has(fam.mod_group) && Boolean(blockInfoOf(fam.mod_group))"
+                  :title="
+                    draftKofNGroups.has(fam.mod_group)
+                      ? 'Убрать мод из черновика группы «Любые K из N»'
+                      : (blockInfoOf(fam.mod_group)?.reasonTitle ??
+                        'Добавить мод в черновик группы «Любые K из N»')
+                  "
                   @click="emit('toggle-kofn', fam)"
                 >
-                  {{ kofNGroups.has(fam.mod_group) ? '✓ K/N' : '+ K/N' }}
+                  {{ draftKofNGroups.has(fam.mod_group) ? 'K/N · ✕' : '+ K/N' }}
                 </button>
               </template>
             </div>
@@ -206,7 +296,10 @@ function tierWeightLabel(t: WandModTierDto): string {
                 <tr
                   v-for="t in fam.tiers"
                   :key="`${fam.mod_group}-${t.tier}-${t.mod_id}`"
-                  :class="{ 'tier-above-ilvl': manualIlvl != null && t.ilvl_req > manualIlvl }"
+                  :class="{
+                    'tier-above-ilvl': manualIlvl != null && t.ilvl_req > manualIlvl,
+                    'tier-base-blocked': isTierBaseBlocked(t),
+                  }"
                 >
                   <td class="mono tier-num-cell">
                     T{{ t.tier }}
@@ -227,15 +320,31 @@ function tierWeightLabel(t: WandModTierDto): string {
                   <td class="tier-pick-cell">
                     <button
                       v-if="t.tier > 1"
+                      type="button"
                       class="tier-act-btn"
-                      :title="`Выбрать T1–T${t.tier} (от T${t.tier} и выше)`"
+                      :disabled="isFamilyPickDisabled(fam.mod_group) || isTierRangeBaseBlocked(fam, t.tier)"
+                      :title="
+                        blockInfoOf(fam.mod_group)?.reasonTitle ??
+                        selectedBaseWarnOf(fam.mod_group) ??
+                        (isTierRangeBaseBlocked(fam, t.tier)
+                          ? `Тиры T1–T${t.tier} недоступны на выбранной базе`
+                          : `Выбрать T1–T${t.tier} (от T${t.tier} и выше)`)
+                      "
                       @click="emit('add-required', fam, 1, t.tier)"
                     >
                       от T{{ t.tier }}
                     </button>
                     <button
+                      type="button"
                       class="tier-act-btn tier-act-btn--exact"
-                      :title="`Выбрать только T${t.tier} (${t.roll_summary})`"
+                      :disabled="isFamilyPickDisabled(fam.mod_group) || isTierBaseBlocked(t)"
+                      :title="
+                        blockInfoOf(fam.mod_group)?.reasonTitle ??
+                        selectedBaseWarnOf(fam.mod_group) ??
+                        (isTierBaseBlocked(t)
+                          ? `Тир T${t.tier} недоступен на выбранной базе`
+                          : `Выбрать только T${t.tier} (${t.roll_summary})`)
+                      "
                       @click="emit('add-required', fam, t.tier, t.tier)"
                     >
                       Только T{{ t.tier }}
@@ -379,6 +488,67 @@ function tierWeightLabel(t: WandModTierDto): string {
   background: rgba(184, 148, 86, 0.09);
 }
 
+.fam-card--selected-warn {
+  border-color: rgba(217, 134, 62, 0.72);
+  background: rgba(164, 92, 36, 0.14);
+}
+
+.fam-card--base-blocked {
+  background: #141414;
+  border-color: #343434;
+}
+
+.fam-card--base-blocked:hover {
+  border-color: #4a4a4a;
+}
+
+.fam-card--base-blocked .fam-label {
+  color: #8f8f8f;
+}
+
+.fam-card--base-blocked .fam-top-roll,
+.fam-card--base-blocked .fam-chevron,
+.fam-card--base-blocked .fam-ilvl {
+  color: #7c7c7c;
+}
+
+.fam-card--base-blocked .fam-tier-count {
+  border-color: #3a3a3a;
+  background: #1b1b1b;
+  color: #858585;
+}
+
+.fam-card--base-blocked .mini-tag--desec,
+.fam-card--base-blocked .mini-tag--ess {
+  color: #8c8c8c;
+  border-color: #444444;
+  background: #202020;
+}
+
+.fam-card--affix-blocked {
+  background: rgba(140, 36, 36, 0.14);
+  border-color: rgba(182, 66, 66, 0.42);
+}
+
+.fam-card--affix-blocked:hover {
+  border-color: rgba(196, 82, 82, 0.58);
+}
+
+.fam-card--affix-blocked .fam-label {
+  color: #cf9090;
+}
+
+.fam-card--affix-blocked .fam-top-roll,
+.fam-card--affix-blocked .fam-chevron,
+.fam-card--affix-blocked .fam-ilvl {
+  color: #b47878;
+}
+
+.fam-card--affix-blocked .fam-tier-count {
+  border-color: rgba(154, 68, 68, 0.45);
+  color: #b88282;
+}
+
 .fam-card--kofn {
   border-color: rgba(121, 152, 248, 0.55);
   background: rgba(121, 152, 248, 0.06);
@@ -479,6 +649,38 @@ function tierWeightLabel(t: WandModTierDto): string {
   background: rgba(121, 152, 248, 0.1);
 }
 
+.mini-tag--base-blocked {
+  color: #b5b5b5;
+  border-color: #505050;
+  background: #252525;
+  text-transform: none;
+}
+
+.mini-tag--kofn-saved {
+  color: #a8c2ff;
+  border-color: rgba(121, 152, 248, 0.48);
+  background: rgba(121, 152, 248, 0.14);
+  text-transform: none;
+}
+
+.mini-tag--base-warn {
+  color: #f6c478;
+  border-color: rgba(232, 166, 78, 0.6);
+  background: rgba(188, 114, 34, 0.22);
+  text-transform: none;
+}
+
+.mini-tag--affix-blocked {
+  color: #e49b9b;
+  border-color: rgba(196, 78, 78, 0.55);
+  background: rgba(140, 36, 36, 0.28);
+  text-transform: none;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .fam-actions {
   display: flex;
   align-items: center;
@@ -504,9 +706,19 @@ function tierWeightLabel(t: WandModTierDto): string {
   background: rgba(121, 152, 248, 0.16);
 }
 
-.selected-pill {
+.fam-kofn-btn--active:hover,
+.fam-kofn-btn--active:focus-visible {
+  border-color: rgba(217, 83, 79, 0.78);
+  color: #ffd3d2;
+  background: linear-gradient(180deg, rgba(138, 42, 42, 0.65), rgba(86, 24, 24, 0.65));
+}
+
+.selected-toggle-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 78px;
   padding: 3px 8px;
   font-size: 0.72rem;
   font-weight: 700;
@@ -514,6 +726,31 @@ function tierWeightLabel(t: WandModTierDto): string {
   background: linear-gradient(180deg, rgba(164, 126, 59, 0.48), rgba(102, 76, 33, 0.45));
   border: 1px solid var(--border-bright);
   white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.selected-label-hover {
+  display: none;
+}
+
+.selected-toggle-btn:hover,
+.selected-toggle-btn:focus-visible {
+  color: #ffe0df;
+  border-color: #d9534f;
+  background: linear-gradient(180deg, rgba(148, 44, 44, 0.85), rgba(92, 24, 24, 0.88));
+  box-shadow: 0 0 10px rgba(217, 83, 79, 0.32);
+  outline: none;
+}
+
+.selected-toggle-btn:hover .selected-label-default,
+.selected-toggle-btn:focus-visible .selected-label-default {
+  display: none;
+}
+
+.selected-toggle-btn:hover .selected-label-hover,
+.selected-toggle-btn:focus-visible .selected-label-hover {
+  display: inline;
 }
 
 .fam-tiers-wrap {
@@ -553,6 +790,10 @@ function tierWeightLabel(t: WandModTierDto): string {
 
 .tier-above-ilvl td {
   opacity: 0.55;
+}
+
+.tier-base-blocked td {
+  color: #777777;
 }
 
 .tier-num-cell {
@@ -596,9 +837,14 @@ function tierWeightLabel(t: WandModTierDto): string {
   font-weight: 600;
 }
 
-.tier-act-btn:hover {
+.tier-act-btn:hover:not(:disabled) {
   border-color: var(--border-bright);
   background: #2c2217;
+}
+
+.tier-act-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .tier-act-btn--exact {

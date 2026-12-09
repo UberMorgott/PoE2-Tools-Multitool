@@ -641,6 +641,82 @@ pub fn extract_icons_to_png(
     Ok((written, skipped))
 }
 
+/// Trims outer transparent atlas padding (alpha `<= 8`) from `PoE` 2 UI header slices so
+/// `repeat-x` middle strips and left/right caps align seamlessly with zero vertical or bottom gaps.
+/// When `trim_dark_edge_cols` is `true` (used for `*_header_mid` strips), outer columns whose
+/// pixels are all transparent or near-black (`r,g,b <= 8`) are also trimmed so repeating tiles
+/// never produce vertical black seam lines.
+#[must_use]
+pub fn trim_ui_header_padding(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    trim_dark_edge_cols: bool,
+) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let Some(expected) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return (width, height, rgba);
+    };
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return (width, height, rgba);
+    }
+
+    let is_row_empty = |y: usize| -> bool {
+        let row_start = y * w * 4;
+        (0..w).all(|x| rgba[row_start + x * 4 + 3] <= 8)
+    };
+
+    let mut top = 0usize;
+    while top < h && is_row_empty(top) {
+        top += 1;
+    }
+    let mut bottom = h;
+    while bottom > top && is_row_empty(bottom - 1) {
+        bottom -= 1;
+    }
+    if top >= bottom {
+        return (width, height, rgba);
+    }
+
+    let is_col_padding = |x: usize| -> bool {
+        (top..bottom).all(|y| {
+            let idx = (y * w + x) * 4;
+            let a = rgba[idx + 3];
+            if a <= 8 {
+                return true;
+            }
+            trim_dark_edge_cols && rgba[idx] <= 8 && rgba[idx + 1] <= 8 && rgba[idx + 2] <= 8
+        })
+    };
+
+    let mut left = 0usize;
+    while left < w && is_col_padding(left) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > left && is_col_padding(right - 1) {
+        right -= 1;
+    }
+    if left >= right {
+        return (width, height, rgba);
+    }
+
+    if left == 0 && right == w && top == 0 && bottom == h {
+        return (width, height, rgba);
+    }
+
+    let new_w = right - left;
+    let new_h = bottom - top;
+    let mut cropped = Vec::with_capacity(new_w * new_h * 4);
+    for y in top..bottom {
+        let row_start = (y * w + left) * 4;
+        let row_end = (y * w + right) * 4;
+        cropped.extend_from_slice(&rgba[row_start..row_end]);
+    }
+    (new_w as u32, new_h as u32, cropped)
+}
+
 /// Extracts curated `PoE` 2 UI tooltip header and separator `.dds` textures into
 /// `<data_dir>/assets/ui/<role>.png`, returning a map of `role -> filename`.
 ///
@@ -677,8 +753,19 @@ pub fn extract_ui_textures(
             let Some(&spec) = path_to_spec.get(&norm) else {
                 continue;
             };
-            if let Ok(png_bytes) = decode_dds_to_rgba8(&dds_bytes, &vpath)
-                .and_then(|(w, h, srgb, rgba)| encode_rgba8_to_png(w, h, srgb, &rgba, &vpath))
+            let is_header = spec.role.ends_with("_header_left")
+                || spec.role.ends_with("_header_mid")
+                || spec.role.ends_with("_header_right");
+            let is_header_mid = spec.role.ends_with("_header_mid");
+            if let Ok(png_bytes) =
+                decode_dds_to_rgba8(&dds_bytes, &vpath).and_then(|(w, h, srgb, rgba)| {
+                    let (w, h, rgba) = if is_header {
+                        trim_ui_header_padding(w, h, rgba, is_header_mid)
+                    } else {
+                        (w, h, rgba)
+                    };
+                    encode_rgba8_to_png(w, h, srgb, &rgba, &vpath)
+                })
             {
                 let dest = ui_dir.join(spec.filename);
                 write_file_atomic(&dest, &png_bytes)?;
@@ -770,5 +857,43 @@ mod tests {
         ];
         let png_bytes = encode_rgba8_to_png(2, 2, true, &rgba, "synthetic.dds").unwrap();
         assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn trim_ui_header_padding_strips_transparent_and_black_edge_seams_on_header_mid() {
+        // 6x4 synthetic header_mid:
+        // - col 0: pure black opaque seam (0,0,0,255)
+        // - cols 1..=3: gold ornate bar (220,180,80,255) across rows 0..=2
+        // - cols 4..=5: transparent BC7 atlas padding (0,0,0,0)
+        // - row 3: transparent bottom atlas padding (0,0,0,0)
+        let w = 6u32;
+        let h = 4u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..3usize {
+            let black_idx = (y * w as usize) * 4;
+            rgba[black_idx..black_idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            for x in 1..=3usize {
+                let idx = (y * w as usize + x) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[220, 180, 80, 255]);
+            }
+        }
+
+        // For `*_header_mid` (`trim_dark_edge_cols = true`), BOTH the black left seam and the
+        // transparent right/bottom atlas padding are removed, leaving 3x3 with no edge seams.
+        let (tw, th, trimmed) = trim_ui_header_padding(w, h, rgba.clone(), true);
+        assert_eq!((tw, th), (3, 3));
+        for y in 0..3usize {
+            let left_px = &trimmed[(y * 3) * 4..(y * 3) * 4 + 4];
+            let right_px = &trimmed[(y * 3 + 2) * 4..(y * 3 + 2) * 4 + 4];
+            assert_eq!(left_px, &[220, 180, 80, 255]);
+            assert_eq!(right_px, &[220, 180, 80, 255]);
+        }
+
+        // For `*_header_left`/`*_header_right` (`trim_dark_edge_cols = false`), the 1px black
+        // outer frame outline at col 0 is preserved while transparent padding is trimmed -> 4x3.
+        let (cw, ch, cap_trimmed) = trim_ui_header_padding(w, h, rgba, false);
+        assert_eq!((cw, ch), (4, 3));
+        assert_eq!(&cap_trimmed[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&cap_trimmed[12..16], &[220, 180, 80, 255]);
     }
 }

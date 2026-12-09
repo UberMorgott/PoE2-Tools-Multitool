@@ -30,6 +30,11 @@ const props = defineProps<{
   liveClipboard?: ClipboardMatchResponse | null;
 }>();
 
+const emit = defineEmits<{
+  (e: 'remove-required', modGroup: number): void;
+  (e: 'remove-group-mod', groupIdx: number, modGroup: number): void;
+}>();
+
 const artFailed = ref(false);
 
 const primaryBase = computed<WandBaseDto | null>(() => {
@@ -172,17 +177,28 @@ const requiredSuffixes = computed(() =>
         <div
           v-for="item in requiredPrefixes"
           :key="`p-${item.req.mod_group}`"
-          class="poe-mod-line"
+          class="poe-mod-line poe-mod-line--removable"
           :class="{ desecrated: item.fam?.is_desecrated }"
         >
-          {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
-          <span class="mod-tier-note">
-            [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
+          <span class="poe-mod-text">
+            {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
+            <span class="mod-tier-note">
+              [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
+            </span>
+            <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
+              ≥ {{ item.req.min_roll_value }}
+            </span>
+            <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
           </span>
-          <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
-            ≥ {{ item.req.min_roll_value }}
-          </span>
-          <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
+          <button
+            type="button"
+            class="tooltip-mod-remove-btn"
+            :aria-label="`Убрать аффикс ${item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : item.req.mod_group}`"
+            title="Убрать аффикс из цели"
+            @click="emit('remove-required', item.req.mod_group)"
+          >
+            ×
+          </button>
         </div>
       </template>
 
@@ -192,17 +208,28 @@ const requiredSuffixes = computed(() =>
         <div
           v-for="item in requiredSuffixes"
           :key="`s-${item.req.mod_group}`"
-          class="poe-mod-line"
+          class="poe-mod-line poe-mod-line--removable"
           :class="{ desecrated: item.fam?.is_desecrated }"
         >
-          {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
-          <span class="mod-tier-note">
-            [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
+          <span class="poe-mod-text">
+            {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
+            <span class="mod-tier-note">
+              [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
+            </span>
+            <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
+              ≥ {{ item.req.min_roll_value }}
+            </span>
+            <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
           </span>
-          <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
-            ≥ {{ item.req.min_roll_value }}
-          </span>
-          <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
+          <button
+            type="button"
+            class="tooltip-mod-remove-btn"
+            :aria-label="`Убрать аффикс ${item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : item.req.mod_group}`"
+            title="Убрать аффикс из цели"
+            @click="emit('remove-required', item.req.mod_group)"
+          >
+            ×
+          </button>
         </div>
       </template>
 
@@ -215,16 +242,27 @@ const requiredSuffixes = computed(() =>
           <div
             v-for="r in grp.requirements"
             :key="`g-${gi}-${r.mod_group}`"
-            class="poe-mod-line group"
+            class="poe-mod-line poe-mod-line--removable group"
           >
-            •
-            {{
-              familyOf(r.mod_group)
-                ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang)
-                : `#${r.mod_group}`
-            }}
-            <span class="mod-tier-note">[T{{ r.min_tier }}–T{{ r.max_tier }}]</span>
-            <span v-if="r.min_roll_value !== null" class="mod-roll-note">≥ {{ r.min_roll_value }}</span>
+            <span class="poe-mod-text">
+              •
+              {{
+                familyOf(r.mod_group)
+                  ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang)
+                  : `#${r.mod_group}`
+              }}
+              <span class="mod-tier-note">[T{{ r.min_tier }}–T{{ r.max_tier }}]</span>
+              <span v-if="r.min_roll_value !== null" class="mod-roll-note">≥ {{ r.min_roll_value }}</span>
+            </span>
+            <button
+              type="button"
+              class="tooltip-mod-remove-btn"
+              :aria-label="`Убрать аффикс ${familyOf(r.mod_group) ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang) : r.mod_group} из группы K-of-N`"
+              title="Убрать аффикс из группы K-of-N"
+              @click="emit('remove-group-mod', gi, r.mod_group)"
+            >
+              ×
+            </button>
           </div>
         </div>
       </template>
@@ -307,5 +345,48 @@ const requiredSuffixes = computed(() =>
 
 .group-box {
   margin-top: 6px;
+}
+
+.poe-mod-line--removable {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 6px;
+}
+
+.poe-mod-text {
+  min-width: 0;
+}
+
+.tooltip-mod-remove-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 1px solid rgba(158, 142, 116, 0.25);
+  border-radius: 2px;
+  background: rgba(15, 13, 11, 0.55);
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.62;
+  transition: opacity 0.14s ease, color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.poe-mod-line--removable:hover .tooltip-mod-remove-btn,
+.tooltip-mod-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.tooltip-mod-remove-btn:hover,
+.tooltip-mod-remove-btn:focus-visible {
+  color: #ffd3d2;
+  border-color: rgba(217, 83, 79, 0.78);
+  background: rgba(143, 45, 45, 0.42);
+  outline: none;
 }
 </style>

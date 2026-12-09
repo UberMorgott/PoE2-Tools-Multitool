@@ -704,13 +704,16 @@ input[type='range']:disabled {
 
 /* Authentic PoE 2 extracted 3-slice tooltip headers (auto-enabled once Steam dump extracts UI PNG files) */
 :root.poe-ui-rare-header .poe-tooltip-header--rare,
-:root.poe-ui-normal-header .poe-tooltip-header--normal {
+:root.poe-ui-normal-header .poe-tooltip-header--normal,
+:root.poe-ui-magic-header .poe-tooltip-header--magic {
   padding: 6px 52px;
   border-bottom: none;
   background-color: #100d0a;
   background-repeat: repeat-x;
   background-size: auto 100%;
-  background-position: center;
+  background-position: left top;
+  background-origin: border-box;
+  background-clip: border-box;
 }
 
 :root.poe-ui-rare-header .poe-tooltip-header--rare {
@@ -721,10 +724,16 @@ input[type='range']:disabled {
   background-image: var(--poe-ui-normal-header-mid);
 }
 
+:root.poe-ui-magic-header .poe-tooltip-header--magic {
+  background-image: var(--poe-ui-magic-header-mid);
+}
+
 :root.poe-ui-rare-header .poe-tooltip-header--rare::before,
 :root.poe-ui-rare-header .poe-tooltip-header--rare::after,
 :root.poe-ui-normal-header .poe-tooltip-header--normal::before,
-:root.poe-ui-normal-header .poe-tooltip-header--normal::after {
+:root.poe-ui-normal-header .poe-tooltip-header--normal::after,
+:root.poe-ui-magic-header .poe-tooltip-header--magic::before,
+:root.poe-ui-magic-header .poe-tooltip-header--magic::after {
   content: '';
   position: absolute;
   top: 0;
@@ -756,12 +765,23 @@ input[type='range']:disabled {
   background-image: var(--poe-ui-normal-header-right);
 }
 
+:root.poe-ui-magic-header .poe-tooltip-header--magic::before {
+  left: 0;
+  background-image: var(--poe-ui-magic-header-left);
+}
+
+:root.poe-ui-magic-header .poe-tooltip-header--magic::after {
+  right: 0;
+  background-image: var(--poe-ui-magic-header-right);
+}
+
 :root.poe-ui-rare-header .poe-tooltip-header--rare > *,
-:root.poe-ui-normal-header .poe-tooltip-header--normal > * {
+:root.poe-ui-normal-header .poe-tooltip-header--normal > *,
+:root.poe-ui-magic-header .poe-tooltip-header--magic > * {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
 }
 
-/* Compact 310px floating Wand hover tooltip keeps exact 112:128 cap proportions without text overlap */
+/* Compact 310px floating Wand hover tooltip keeps exact trimmed 104:119 cap proportions without text overlap */
 :root.poe-ui-normal-header .wand-hover-tooltip .poe-tooltip-header--normal {
   min-height: 50px;
   padding: 5px 46px;
@@ -782,6 +802,10 @@ input[type='range']:disabled {
 
 .poe-tooltip-header--normal .poe-tooltip-name {
   color: #e6dac3;
+}
+
+.poe-tooltip-header--magic .poe-tooltip-name {
+  color: #9bb5ff;
 }
 
 .poe-tooltip-base {
