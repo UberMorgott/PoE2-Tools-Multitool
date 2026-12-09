@@ -107,7 +107,8 @@ const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
 const allowDesecration = ref(true);
 const allowFracturing = ref(true);
-const allowHomogenising = ref(true);
+const allowHomogenising = ref(false);
+const allowWhittling = ref(false);
 
 const activeClassId = computed(() => props.catalog?.item_class_id || props.selectedClassId || 'Wand');
 const activeClassNameRu = computed(() => props.catalog?.item_class_name_ru || 'Жезлы');
@@ -1135,6 +1136,7 @@ function buildSolveRequest(): SolveRequest {
     trade_time_penalty: (speedPriority.value / 100) * 8.0,
     sensitivity_pct: 0.2,
     allow_homogenising: allowHomogenising.value,
+    allow_whittling: allowWhittling.value,
     allow_fracturing: allowFracturing.value,
     allow_desecration: allowDesecration.value,
     auto_base: !isContinue && autoBase.value,
@@ -1308,16 +1310,18 @@ function iconKindForAction(actionId: string): 'wand' | 'currency' | 'omen' | 'es
     return 'wand';
   }
   if (actionId.startsWith('essence_')) return 'essence';
-  if (actionId.includes('desecration')) return 'bone';
   if (
+    actionId === 'light_annul' ||
+    actionId.startsWith('whittling_') ||
     actionId.startsWith('sinistral_') ||
     actionId.startsWith('dextral_') ||
     actionId.startsWith('greater_omen_') ||
     actionId.startsWith('homogenising_') ||
-    actionId === 'whittling_chaos'
+    actionId.includes('echoes')
   ) {
     return 'omen';
   }
+  if (actionId.includes('desecration')) return 'bone';
   return 'currency';
 }
 
@@ -1953,7 +1957,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <div class="mech-toggles">
               <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
               <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
-              <label><input v-model="allowHomogenising" type="checkbox" /> Homogenising</label>
+              <label
+                title="Предзнаменование стачивания (Chaos удаляет самый низкоуровневый мод). При выключении граф сжимается в 50–200× без потери точности."
+              >
+                <input v-model="allowWhittling" type="checkbox" /> Обтачивание (Whittling)
+              </label>
+              <label
+                title="Предзнаменования однородного возвышения/коронации перестали выпадать в PoE 2 0.4/0.5 (только Legacy / Standard)."
+              >
+                <input v-model="allowHomogenising" type="checkbox" /> Homogenising (Legacy)
+              </label>
             </div>
 
             <button
@@ -2052,6 +2065,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               Калибровка весов: {{ solveResult.unknown_weight_tiers }} тиров
             </span>
           </div>
+        </div>
+
+        <!-- Honest Truncation Upper-Bound Banner -->
+        <div
+          v-if="solveResult.report.truncated"
+          class="alert alert-warn"
+          style="margin-top: 10px; font-size: 0.84rem"
+        >
+          Граф усечён ({{ solveResult.report.explored_states }} состояний) — оценка стоимости является
+          верхней границей, возможен более дешёвый маршрут.
         </div>
 
         <!-- Real Trade2 Buy-vs-Craft Market Checks -->
@@ -2291,7 +2314,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     Открыть на Trade2 ↗
                   </a>
                   <span class="mono muted" style="font-size: 0.78rem">
-                    ×{{ step.expected_visits.toFixed(2) }} · шаг {{ formatDivShort(step.step_cost, divRate) }}
+                    в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
+                    {{ formatDivShort(step.step_cost, divRate) }}
                   </span>
                 </div>
               </div>

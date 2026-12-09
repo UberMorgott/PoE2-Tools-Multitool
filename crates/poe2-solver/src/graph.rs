@@ -19,6 +19,22 @@ pub enum ActionKind {
     /// Desecration unveil: draw 3 distinct outcomes sequentially without replacement
     /// proportional to positive weights, then pick the optimal outcome.
     DesecrationChoose3,
+    /// Desecration unveil with Omen of Abyssal Echoes: draw 3 distinct outcomes without
+    /// replacement; keep if better than or equal to expected second reveal, else reroll once
+    /// from an independent fresh draw of 3 without replacement.
+    DesecrationChoose3Echo,
+}
+
+impl ActionKind {
+    /// Returns `true` for Desecration unveil actions (`Choose3` and `Choose3Echo`).
+    #[inline]
+    #[must_use]
+    pub const fn is_desecration(self) -> bool {
+        matches!(
+            self,
+            Self::DesecrationChoose3 | Self::DesecrationChoose3Echo
+        )
+    }
 }
 
 /// Single weighted transition outcome in flat CSR storage.

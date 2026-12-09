@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { api, formatLabel } from '../api';
 import type {
+  CatalogCurrencyDto,
   HotkeySettingsResponse,
   ModLangMode,
   WalletScanResponse,
@@ -100,6 +101,23 @@ function iconKind(cat: string): 'currency' | 'omen' | 'essence' | 'bone' {
   if (cat === 'Essences') return 'essence';
   if (cat === 'Abyss') return 'bone';
   return 'currency';
+}
+
+function formatWalletPrice(c: CatalogCurrencyDto): string {
+  if (c.price_status === 'unavailable' || !Number.isFinite(c.price_ex) || c.price_ex <= 0) {
+    return 'Нет котировки';
+  }
+  const exStr =
+    c.price_ex < 0.1
+      ? c.price_ex.toFixed(4)
+      : c.price_ex < 10
+        ? c.price_ex.toFixed(2)
+        : c.price_ex.toFixed(1);
+  const divStr = c.price_div < 0.01 && c.price_div > 0 ? '<0.01' : c.price_div.toFixed(2);
+  if (c.price_status === 'estimated') {
+    return `~${exStr} Ex · ${divStr} Div (оценка)`;
+  }
+  return `${exStr} Ex · ${divStr} Div`;
 }
 
 async function saveWallet(): Promise<void> {
@@ -394,7 +412,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
           <div class="wallet-info">
             <div class="wallet-name">{{ formatLabel(c.name_en, c.name_ru, modLang) }}</div>
             <div class="muted mono" style="font-size: 0.75rem">
-              {{ c.price_ex.toFixed(1) }} Ex · {{ c.price_div.toFixed(2) }} Div
+              {{ formatWalletPrice(c) }}
             </div>
           </div>
           <input

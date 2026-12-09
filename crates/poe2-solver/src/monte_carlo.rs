@@ -1,6 +1,9 @@
 use rayon::prelude::*;
 
-use crate::desecration::is_better_min_ranked;
+use crate::desecration::{
+    DesecrationScratch, desecration_echo_entropic_probs_ranked, desecration_winner_probs_ranked,
+    is_better_min_ranked,
+};
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, ActionKind, CraftGraph, Outcome};
 
 /// Pre-allocated Monte Carlo rollout scratch buffer (reusable with **0 heap allocations**).
@@ -10,6 +13,10 @@ pub struct McScratch {
     pub within_budget_flags: Vec<u8>,
     pub hit_step_limit: Vec<u8>,
     pub max_steps_per_rollout: u32,
+    /// Pre-allocated per-state optimal-stopping thresholds for `DesecrationChoose3Echo` (0 allocs).
+    pub echo_thresholds: Vec<f64>,
+    /// Pre-allocated scratch for computing Echo stopping thresholds on the main thread (0 allocs).
+    pub desecration: DesecrationScratch,
 }
 
 impl McScratch {
@@ -21,6 +28,22 @@ impl McScratch {
             within_budget_flags: vec![0; max_rollouts],
             hit_step_limit: vec![0; max_rollouts],
             max_steps_per_rollout: 100_000,
+            echo_thresholds: Vec::new(),
+            desecration: DesecrationScratch::with_capacity(0),
+        }
+    }
+
+    /// Allocates buffers for up to `max_rollouts` simulated crafts AND pre-sizes Echo threshold
+    /// scratch for `graph` so even `DesecrationChoose3Echo` rollouts perform **0 heap allocations**.
+    #[must_use]
+    pub fn for_graph(max_rollouts: usize, graph: &CraftGraph) -> Self {
+        Self {
+            costs: vec![0.0; max_rollouts],
+            within_budget_flags: vec![0; max_rollouts],
+            hit_step_limit: vec![0; max_rollouts],
+            max_steps_per_rollout: 100_000,
+            echo_thresholds: vec![f64::INFINITY; graph.num_states()],
+            desecration: DesecrationScratch::with_capacity(graph.max_outcomes_per_action()),
         }
     }
 
@@ -120,8 +143,8 @@ pub fn run_monte_carlo(
 }
 
 /// Runs `num_rollouts` deterministic parallel Monte Carlo simulations using optional explicit
-/// `tie_ranks` (e.g., `scratch.dist(n)`) so `DesecrationChoose3` tie-breaking matches
-/// [`crate::solve_ssp`] and [`crate::compute_currency_breakdown_from_scratch`] identically.
+/// `tie_ranks` (e.g., `scratch.dist(n)`) so `DesecrationChoose3` / `DesecrationChoose3Echo`
+/// tie-breaking matches [`crate::solve_ssp`] and [`crate::compute_currency_breakdown_from_scratch`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn run_monte_carlo_ranked(
@@ -129,6 +152,38 @@ pub fn run_monte_carlo_ranked(
     policy: &[u32],
     values: &[f64],
     tie_ranks: Option<&[u32]>,
+    num_rollouts: usize,
+    base_seed: u64,
+    budget: f64,
+    pool: &rayon::ThreadPool,
+    mc_scratch: &mut McScratch,
+) -> McSummary {
+    run_monte_carlo_with_theta(
+        graph,
+        policy,
+        values,
+        tie_ranks,
+        None,
+        num_rollouts,
+        base_seed,
+        budget,
+        pool,
+        mc_scratch,
+    )
+}
+
+/// Runs `num_rollouts` deterministic parallel Monte Carlo simulations with optional entropic
+/// risk-aversion `entropic_theta` so `DesecrationChoose3Echo` uses the exact entropic stopping
+/// threshold `J_reroll` when evaluating `RiskAverse` policies (**0 heap allocations** when
+/// `mc_scratch` was constructed via [`McScratch::for_graph`]).
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn run_monte_carlo_with_theta(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    entropic_theta: Option<f64>,
     num_rollouts: usize,
     base_seed: u64,
     budget: f64,
@@ -156,11 +211,70 @@ pub fn run_monte_carlo_ranked(
         };
     }
 
+    // Precompute exact stopping thresholds for any policy state using `DesecrationChoose3Echo`.
+    // Performs 0 heap allocations when `mc_scratch` was pre-sized with `McScratch::for_graph`.
+    let has_echo_in_policy = policy.iter().take(n_states).enumerate().any(|(s, &act)| {
+        !graph.is_goal[s]
+            && act != ACTION_NONE
+            && act != ACTION_SALVAGE
+            && (act as usize) < graph.actions.len()
+            && graph.actions[act as usize].kind == ActionKind::DesecrationChoose3Echo
+    });
+    if has_echo_in_policy {
+        if mc_scratch.echo_thresholds.len() < n_states {
+            mc_scratch.echo_thresholds.resize(n_states, f64::INFINITY);
+        }
+        let max_out = graph.max_outcomes_per_action();
+        if mc_scratch.desecration.capacity() < max_out {
+            mc_scratch.desecration = DesecrationScratch::with_capacity(max_out);
+        }
+        for (s, &act) in policy.iter().take(n_states).enumerate() {
+            mc_scratch.echo_thresholds[s] = f64::INFINITY;
+            if graph.is_goal[s]
+                || act == ACTION_NONE
+                || act == ACTION_SALVAGE
+                || (act as usize) >= graph.actions.len()
+            {
+                continue;
+            }
+            let action = &graph.actions[act as usize];
+            if action.kind == ActionKind::DesecrationChoose3Echo {
+                let outcomes = graph.action_outcomes(action);
+                let thresh =
+                    if let Some(theta) = entropic_theta.filter(|t| t.is_finite() && *t > 0.0) {
+                        desecration_echo_entropic_probs_ranked(
+                            outcomes,
+                            values,
+                            tie_ranks,
+                            theta,
+                            &mut mc_scratch.desecration,
+                        )
+                        .0
+                    } else {
+                        desecration_winner_probs_ranked(
+                            outcomes,
+                            values,
+                            tie_ranks,
+                            false,
+                            &mut mc_scratch.desecration,
+                        )
+                        .0
+                    };
+                mc_scratch.echo_thresholds[s] = thresh;
+            }
+        }
+    }
+
     let n_rollouts = num_rollouts.min(mc_scratch.capacity());
     let max_steps = mc_scratch.max_steps_per_rollout;
     let costs = &mut mc_scratch.costs[..n_rollouts];
     let within_flags = &mut mc_scratch.within_budget_flags[..n_rollouts];
     let truncated = &mut mc_scratch.hit_step_limit[..n_rollouts];
+    let echo_thresholds: &[f64] = if has_echo_in_policy {
+        &mc_scratch.echo_thresholds[..n_states]
+    } else {
+        &[]
+    };
 
     let num_threads = pool.current_num_threads().max(1);
     let chunk_size = n_rollouts.div_ceil(num_threads).max(1);
@@ -180,6 +294,7 @@ pub fn run_monte_carlo_ranked(
                         policy,
                         values,
                         tie_ranks,
+                        echo_thresholds,
                         base_seed,
                         rollout_idx,
                         budget,
@@ -250,6 +365,7 @@ fn simulate_single_rollout(
     policy: &[u32],
     values: &[f64],
     tie_ranks: Option<&[u32]>,
+    echo_thresholds: &[f64],
     base_seed: u64,
     rollout_idx: u64,
     budget: f64,
@@ -295,6 +411,27 @@ fn simulate_single_rollout(
             ActionKind::Stochastic => sample_stochastic(outcomes, &mut rng),
             ActionKind::DesecrationChoose3 => {
                 sample_desecration_choose3(outcomes, values, tie_ranks, &graph.is_goal, &mut rng)
+            }
+            ActionKind::DesecrationChoose3Echo => {
+                let first = sample_desecration_choose3(
+                    outcomes,
+                    values,
+                    tie_ranks,
+                    &graph.is_goal,
+                    &mut rng,
+                );
+                let thresh = echo_thresholds.get(state).copied().unwrap_or(f64::INFINITY);
+                if thresh.is_finite() && values[first] > thresh {
+                    sample_desecration_choose3(
+                        outcomes,
+                        values,
+                        tie_ranks,
+                        &graph.is_goal,
+                        &mut rng,
+                    )
+                } else {
+                    first
+                }
             }
         };
     }

@@ -11,8 +11,10 @@ use poe2_solver::{
     DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
     NO_SALVAGE, Outcome, ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec,
     build_wand_craft_graph, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
-    desecration_expected_min, run_monte_carlo, solve_budget_risk, solve_pareto,
-    solve_risk_sensitive_ssp, solve_ssp,
+    compute_currency_breakdown_from_scratch_with_theta, desecration_echo_entropic_probs_ranked,
+    desecration_echo_winner_probs_ranked, desecration_expected_min, run_monte_carlo,
+    run_monte_carlo_with_theta, solve_budget_risk, solve_pareto, solve_risk_sensitive_ssp,
+    solve_ssp,
 };
 
 struct CountingAllocator;
@@ -79,7 +81,7 @@ fn build_graph() -> CraftGraph {
         states: vec![ItemKey::default(); 4],
         is_goal: vec![false, false, false, true],
         salvage_value: vec![NO_SALVAGE, NO_SALVAGE, -1.5, NO_SALVAGE],
-        state_action_offsets: vec![0, 2, 3, 4, 4],
+        state_action_offsets: vec![0, 2, 3, 5, 5],
         actions: vec![
             Action {
                 kind: ActionKind::Stochastic,
@@ -109,6 +111,13 @@ fn build_graph() -> CraftGraph {
                 outcome_start: 5,
                 outcome_end: 9,
             },
+            Action {
+                kind: ActionKind::DesecrationChoose3Echo,
+                currency_id: CurrencyId(4),
+                currency_qty: 1.0,
+                outcome_start: 9,
+                outcome_end: 13,
+            },
         ],
         outcomes: vec![
             Outcome {
@@ -133,11 +142,11 @@ fn build_graph() -> CraftGraph {
             },
             Outcome {
                 next_state: 0,
-                weight: 15.0,
+                weight: 30.0,
             },
             Outcome {
                 next_state: 1,
-                weight: 25.0,
+                weight: 30.0,
             },
             Outcome {
                 next_state: 2,
@@ -145,16 +154,33 @@ fn build_graph() -> CraftGraph {
             },
             Outcome {
                 next_state: 3,
+                weight: 10.0,
+            },
+            Outcome {
+                next_state: 0,
                 weight: 30.0,
             },
+            Outcome {
+                next_state: 1,
+                weight: 30.0,
+            },
+            Outcome {
+                next_state: 2,
+                weight: 30.0,
+            },
+            Outcome {
+                next_state: 3,
+                weight: 10.0,
+            },
         ],
-        currency_costs: vec![2.0, 8.0, 3.0, 4.0],
+        currency_costs: vec![2.0, 8.0, 3.0, 4.0, 4.5],
         start_state: 0,
         goal_state: 3,
     }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn hot_solver_kernels_perform_zero_heap_allocations() {
     let graph = build_graph();
     let mut scratch = SolverScratch::for_graph(&graph, 64);
@@ -183,11 +209,33 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     ];
     let desec_values = [50.0, 20.0, 12.0, 0.0];
 
-    // 1. desecration_expected_min
+    // 1. desecration_expected_min + DesecrationChoose3Echo (risk-neutral & entropic)
     let desec_val = measure_zero_alloc("desecration_expected_min", || {
         desecration_expected_min(&desec_outcomes, &desec_values, &mut desec_scratch)
     });
     assert!(desec_val.is_finite());
+
+    let (echo_val, _) = measure_zero_alloc("desecration_echo_winner_probs_ranked", || {
+        desecration_echo_winner_probs_ranked(
+            &desec_outcomes,
+            &desec_values,
+            None,
+            false,
+            &mut desec_scratch,
+        )
+    });
+    assert!(echo_val.is_finite() && echo_val <= desec_val + 1e-12);
+
+    let (echo_entropic, _) = measure_zero_alloc("desecration_echo_entropic_probs_ranked", || {
+        desecration_echo_entropic_probs_ranked(
+            &desec_outcomes,
+            &desec_values,
+            None,
+            0.05,
+            &mut desec_scratch,
+        )
+    });
+    assert!(echo_entropic.is_finite() && echo_entropic >= echo_val - 1e-12);
 
     // 2. solve_ssp
     let ssp = measure_zero_alloc("solve_ssp", || {
@@ -195,7 +243,7 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     });
     assert!(ssp.expected_cost > 0.0 && ssp.expected_cost.is_finite());
 
-    // 2b. solve_risk_sensitive_ssp (log-domain entropic SSP, 0 heap allocations)
+    // 2b. solve_risk_sensitive_ssp + entropic Echo breakdown & MC (0 heap allocations!)
     let risk_theta = 0.25 / ssp.expected_cost.max(1.0);
     let risk_sol = measure_zero_alloc("solve_risk_sensitive_ssp", || {
         solve_risk_sensitive_ssp(&graph, risk_theta, 0.0, SspConfig::default(), &mut scratch)
@@ -205,14 +253,39 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
         risk_sol.certainty_equivalent_cost >= ssp.expected_cost - 1e-8
             && risk_sol.certainty_equivalent_cost.is_finite()
     );
+    let mut risk_totals = [0.0f64; 5];
+    let risk_br = measure_zero_alloc("compute_currency_breakdown_from_scratch_with_theta", || {
+        compute_currency_breakdown_from_scratch_with_theta(
+            &graph,
+            Some(risk_theta),
+            &mut scratch,
+            &mut risk_totals,
+        )
+        .unwrap()
+    });
+    assert!(risk_br.expected_currency_cost.is_finite() && risk_br.expected_currency_cost > 0.0);
+    let mut risk_policy = [0u32; 4];
+    let mut risk_values = [0.0f64; 4];
+    scratch.copy_policy_into(&mut risk_policy);
+    scratch.copy_values_into(&mut risk_values);
+    verify_rayon_monte_carlo_zero_alloc(
+        &graph,
+        &risk_policy,
+        &risk_values,
+        Some(risk_theta),
+        risk_br.expected_currency_cost,
+    );
 
     // Re-run solve_ssp so scratch holds the risk-neutral policy for breakdown/MC assertions below.
     let ssp = measure_zero_alloc("solve_ssp (repeat)", || {
         solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
     });
 
+    // Verify state 2 genuinely picks `DesecrationChoose3Echo` (action 4) so all kernels exercise Echo!
+    assert_eq!(scratch.policy(4)[2], 4);
+
     // 3. compute_currency_breakdown_from_scratch AND compute_currency_breakdown
-    let mut totals = [0.0f64; 4];
+    let mut totals = [0.0f64; 5];
     let br_scratch = measure_zero_alloc("compute_currency_breakdown_from_scratch", || {
         compute_currency_breakdown_from_scratch(&graph, &mut scratch, &mut totals).unwrap()
     });
@@ -259,7 +332,13 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     assert_ne!(frontier.len(), 0);
 
     // 6. run_monte_carlo inside pre-warmed rayon worker threads (0 allocs on every worker!)
-    verify_rayon_monte_carlo_zero_alloc(&graph, &policy_copy, &values_copy, ssp.expected_cost);
+    verify_rayon_monte_carlo_zero_alloc(
+        &graph,
+        &policy_copy,
+        &values_copy,
+        None,
+        ssp.expected_cost,
+    );
 
     // 7. Real built PoE 2 Wand CraftGraph solves with 0 heap allocations across all kernels.
     verify_built_wand_graph_zero_alloc();
@@ -358,9 +437,12 @@ fn verify_built_wand_graph_zero_alloc() {
             groups: vec![],
             allowed_bases: vec![1],
         },
+        greater_magic_min_ilvl: 44,
+        perfect_magic_min_ilvl: 70,
         greater_exalt_min_ilvl: 35,
         perfect_exalt_min_ilvl: 50,
         allow_homogenising: true,
+        allow_whittling: false,
         allow_fracturing: true,
         allow_desecration: true,
     };
@@ -440,6 +522,7 @@ fn verify_rayon_monte_carlo_zero_alloc(
     graph: &CraftGraph,
     policy: &[u32],
     values: &[f64],
+    entropic_theta: Option<f64>,
     expected_cost: f64,
 ) {
     let pool = rayon::ThreadPoolBuilder::new()
@@ -447,18 +530,33 @@ fn verify_rayon_monte_carlo_zero_alloc(
         .build()
         .unwrap();
     let num_rollouts = 16_000usize;
-    let mut mc_scratch = McScratch::with_capacity(num_rollouts);
+    let mut mc_scratch = McScratch::for_graph(num_rollouts, graph);
 
-    let warmup = run_monte_carlo(
-        graph,
-        policy,
-        values,
-        1_024,
-        1,
-        20.0,
-        &pool,
-        &mut mc_scratch,
-    );
+    let warmup = if entropic_theta.is_some() {
+        run_monte_carlo_with_theta(
+            graph,
+            policy,
+            values,
+            None,
+            entropic_theta,
+            1_024,
+            1,
+            20.0,
+            &pool,
+            &mut mc_scratch,
+        )
+    } else {
+        run_monte_carlo(
+            graph,
+            policy,
+            values,
+            1_024,
+            1,
+            20.0,
+            &pool,
+            &mut mc_scratch,
+        )
+    };
     assert_eq!(warmup.rollouts_completed, 1_024);
 
     let workers_armed = AtomicUsize::new(0);
@@ -470,16 +568,31 @@ fn verify_rayon_monte_carlo_zero_alloc(
 
     ALLOC_EVENTS.store(0, Ordering::SeqCst);
     set_thread_counting(true);
-    let mc_summary = black_box(run_monte_carlo(
-        graph,
-        policy,
-        values,
-        num_rollouts,
-        99,
-        20.0,
-        &pool,
-        &mut mc_scratch,
-    ));
+    let mc_summary = black_box(if entropic_theta.is_some() {
+        run_monte_carlo_with_theta(
+            graph,
+            policy,
+            values,
+            None,
+            entropic_theta,
+            num_rollouts,
+            99,
+            20.0,
+            &pool,
+            &mut mc_scratch,
+        )
+    } else {
+        run_monte_carlo(
+            graph,
+            policy,
+            values,
+            num_rollouts,
+            99,
+            20.0,
+            &pool,
+            &mut mc_scratch,
+        )
+    });
     set_thread_counting(false);
     let mc_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
 

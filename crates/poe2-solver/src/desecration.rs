@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::graph::Outcome;
+use crate::graph::{ActionKind, Outcome};
 
 /// Pre-allocated zero-allocation workspace for exact `O(M^2)` Plackett-Luce Desecration evaluation.
 #[derive(Clone, Debug, Default)]
@@ -292,6 +292,197 @@ pub fn desecration_expected_max(
     desecration_winner_probs(outcomes, values, true, scratch).0
 }
 
+/// Computes exact `O(M^2)` optimal-stopping winner probabilities for `Omen of Abyssal Echoes`
+/// (`DesecrationChoose3Echo`) with **0 heap allocations**:
+///
+/// Reveal #1 yields best-of-3 `X` with distribution `p_i` and second-reveal expectation `mu2 = E[X]`.
+/// Keep reveal #1 iff it is at least as good as `mu2` (`v <= mu2` for minimize, `v >= mu2` for
+/// maximize); otherwise reroll once independently. The exact total transition probability is:
+/// `p_echo[i] = p_i * (1_keep(i) + q_reroll)`, satisfying `sum p_echo = 1` and
+/// `sum p_echo[i] * v_i = E[min(X, mu2)]` (or `E[max(X, mu2)]` when `maximize == true`).
+pub fn desecration_echo_winner_probs_ranked(
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    maximize: bool,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    let (mu2, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch);
+    if k == 0 || !mu2.is_finite() {
+        return (mu2, k);
+    }
+
+    let m = outcomes.len();
+    let mut q_reroll = 0.0f64;
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        let v = values[o.next_state as usize];
+        let should_reroll = if maximize { v < mu2 } else { v > mu2 };
+        if should_reroll {
+            q_reroll += p;
+        }
+    }
+
+    let mut expected = 0.0f64;
+    let mut saw_pos_inf = false;
+    let mut saw_neg_inf = false;
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        let v = values[o.next_state as usize];
+        let should_reroll = if maximize { v < mu2 } else { v > mu2 };
+        let p_echo = if should_reroll {
+            p * q_reroll
+        } else {
+            p * (1.0 + q_reroll)
+        };
+        scratch.probs[idx] = p_echo;
+        if p_echo > 0.0 {
+            if v.is_nan() {
+                return (f64::NAN, k);
+            }
+            if v == f64::INFINITY {
+                saw_pos_inf = true;
+            } else if v == f64::NEG_INFINITY {
+                saw_neg_inf = true;
+            } else {
+                expected += p_echo * v;
+            }
+        }
+    }
+
+    let out_val = match (saw_pos_inf, saw_neg_inf) {
+        (true, true) => f64::NAN,
+        (true, false) => f64::INFINITY,
+        (false, true) => f64::NEG_INFINITY,
+        (false, false) => expected,
+    };
+    (out_val, k)
+}
+
+/// Computes exact `O(M^2)` entropic optimal-stopping threshold `J_reroll` and effective transition
+/// probabilities `p_echo[i]` for `Omen of Abyssal Echoes` under risk-aversion `theta > 0`
+/// with **0 heap allocations**.
+///
+/// Keep reveal #1 iff `J[s_i] <= J_reroll` where `J_reroll = (1/theta) * ln(E[exp(theta * J(X))])`.
+pub fn desecration_echo_entropic_probs_ranked(
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    theta: f64,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    let (mu2_lin, k) = desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, scratch);
+    if k == 0 || !mu2_lin.is_finite() {
+        return (mu2_lin, k);
+    }
+
+    let m = outcomes.len();
+    let mut m_all = f64::NEG_INFINITY;
+    let mut total_p = 0.0f64;
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        let v = values[o.next_state as usize];
+        if !v.is_finite() {
+            return (v, k);
+        }
+        total_p += p;
+        if v > m_all {
+            m_all = v;
+        }
+    }
+    if total_p <= 0.0 {
+        return (f64::INFINITY, k);
+    }
+
+    let mut delta = 0.0f64;
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p > 0.0 {
+            let z = theta * (values[o.next_state as usize] - m_all);
+            delta += (p / total_p) * z.exp_m1();
+        }
+    }
+    let ln_cond = if delta > -0.5 && delta.is_finite() {
+        delta.ln_1p()
+    } else {
+        let mut cond_sum = 0.0f64;
+        for (idx, o) in outcomes.iter().enumerate().take(m) {
+            let p = scratch.probs[idx];
+            if p > 0.0 {
+                let z = theta * (values[o.next_state as usize] - m_all);
+                cond_sum += (p / total_p) * z.exp();
+            }
+        }
+        cond_sum.ln()
+    };
+    let j_reroll = m_all + ln_cond / theta;
+    if !j_reroll.is_finite() {
+        return (j_reroll, k);
+    }
+
+    let mut q_reroll = 0.0f64;
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p > 0.0 && values[o.next_state as usize] > j_reroll {
+            q_reroll += p;
+        }
+    }
+    for (idx, o) in outcomes.iter().enumerate().take(m) {
+        let p = scratch.probs[idx];
+        if p <= 0.0 {
+            continue;
+        }
+        scratch.probs[idx] = if values[o.next_state as usize] > j_reroll {
+            p * q_reroll
+        } else {
+            p * (1.0 + q_reroll)
+        };
+    }
+
+    (j_reroll, k)
+}
+
+/// Dispatches exact `O(M^2)` winner probabilities for either `DesecrationChoose3` or
+/// `DesecrationChoose3Echo` with **0 heap allocations**.
+pub fn desecration_action_probs_ranked(
+    kind: ActionKind,
+    outcomes: &[Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    maximize: bool,
+    scratch: &mut DesecrationScratch,
+) -> (f64, usize) {
+    match kind {
+        ActionKind::DesecrationChoose3Echo => {
+            desecration_echo_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch)
+        }
+        ActionKind::DesecrationChoose3 | ActionKind::Stochastic => {
+            desecration_winner_probs_ranked(outcomes, values, tie_ranks, maximize, scratch)
+        }
+    }
+}
+
+/// Exact `O(M^2)` expected maximum value for `DesecrationChoose3` or `DesecrationChoose3Echo`
+/// (used by budget-risk DP). Performs **0 heap allocations**.
+#[must_use]
+pub fn desecration_action_expected_max(
+    kind: ActionKind,
+    outcomes: &[Outcome],
+    values: &[f64],
+    scratch: &mut DesecrationScratch,
+) -> f64 {
+    desecration_action_probs_ranked(kind, outcomes, values, None, true, scratch).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +730,104 @@ mod tests {
 
         let max_v = desecration_expected_max(&outcomes, &values, &mut scratch);
         assert!((max_v - 40.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn echo_min_max_and_entropic_match_exact_two_reveal_enumeration() {
+        let mut rng = SplitMix64(0x1357_2468_ABCD_EF01);
+        let mut scratch = DesecrationScratch::with_capacity(16);
+        let mut outcomes = Vec::with_capacity(16);
+        let mut values = Vec::with_capacity(16);
+
+        for case in 0..80 {
+            let m = 4 + (rng.next_u64() as usize % 8);
+            outcomes.clear();
+            values.clear();
+            for i in 0..m {
+                outcomes.push(Outcome {
+                    next_state: i as u32,
+                    weight: 1.0 + (rng.next_f64() * 500.0).floor(),
+                });
+                values.push(rng.next_f64() * 200.0 + 1.0);
+            }
+
+            // 1. Minimization: exact E[min(X, E[X])].
+            let (mu2, _) = desecration_winner_probs(&outcomes, &values, false, &mut scratch);
+            let p_single: Vec<f64> = scratch.probs(m).to_vec();
+            let exact_min: f64 = p_single
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * values[i].min(mu2))
+                .sum();
+            let (echo_min, _) =
+                desecration_echo_winner_probs_ranked(&outcomes, &values, None, false, &mut scratch);
+            let p_echo: Vec<f64> = scratch.probs(m).to_vec();
+            let prob_sum: f64 = p_echo.iter().sum();
+            let check_dot: f64 = p_echo.iter().enumerate().map(|(i, &p)| p * values[i]).sum();
+            assert!(
+                (prob_sum - 1.0).abs() < 1e-12,
+                "case {case} prob_sum={prob_sum}"
+            );
+            assert!(
+                (echo_min - exact_min).abs() < 1e-11,
+                "case {case}: echo_min={echo_min} exact_min={exact_min}"
+            );
+            assert!((check_dot - exact_min).abs() < 1e-11);
+            assert!(echo_min <= mu2 + 1e-11);
+
+            // 2. Maximization (Budget DP): exact E[max(X, E[X])].
+            let (mu2_max, _) = desecration_winner_probs(&outcomes, &values, true, &mut scratch);
+            let p_single_max: Vec<f64> = scratch.probs(m).to_vec();
+            let exact_max: f64 = p_single_max
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * values[i].max(mu2_max))
+                .sum();
+            let (echo_max, _) =
+                desecration_echo_winner_probs_ranked(&outcomes, &values, None, true, &mut scratch);
+            assert!(
+                (echo_max - exact_max).abs() < 1e-11,
+                "case {case}: echo_max={echo_max} exact_max={exact_max}"
+            );
+            assert!(echo_max >= mu2_max - 1e-11);
+
+            // 3. Entropic risk-aversion theta > 0: exact E[min(exp(theta*X), E[exp(theta*X)])].
+            let theta = 0.01;
+            let m_all = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let eu2: f64 = p_single
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * (theta * (values[i] - m_all)).exp())
+                .sum();
+            let exact_j_reroll = m_all + eu2.ln() / theta;
+            let exact_eu_echo: f64 = p_single
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * ((theta * (values[i] - m_all)).exp()).min(eu2))
+                .sum();
+            let exact_j_echo = m_all + exact_eu_echo.ln() / theta;
+            let (j_reroll, _) = desecration_echo_entropic_probs_ranked(
+                &outcomes,
+                &values,
+                None,
+                theta,
+                &mut scratch,
+            );
+            let p_ent = scratch.probs(m);
+            let eu_from_probs: f64 = p_ent
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * (theta * (values[i] - m_all)).exp())
+                .sum();
+            let j_echo = m_all + eu_from_probs.ln() / theta;
+            assert!(
+                (j_reroll - exact_j_reroll).abs() < 1e-10,
+                "case {case}: j_reroll={j_reroll} exact={exact_j_reroll}"
+            );
+            assert!(
+                (j_echo - exact_j_echo).abs() < 1e-10,
+                "case {case}: j_echo={j_echo} exact={exact_j_echo}"
+            );
+        }
     }
 }

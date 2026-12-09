@@ -314,16 +314,18 @@ function iconKindForAction(actionId: string | null): 'wand' | 'currency' | 'omen
     return 'wand';
   }
   if (actionId.startsWith('essence_')) return 'essence';
-  if (actionId.includes('desecration')) return 'bone';
   if (
+    actionId === 'light_annul' ||
+    actionId.startsWith('whittling_') ||
     actionId.startsWith('sinistral_') ||
     actionId.startsWith('dextral_') ||
     actionId.startsWith('greater_omen_') ||
     actionId.startsWith('homogenising_') ||
-    actionId === 'whittling_chaos'
+    actionId.includes('echoes')
   ) {
     return 'omen';
   }
+  if (actionId.includes('desecration')) return 'bone';
   return 'currency';
 }
 

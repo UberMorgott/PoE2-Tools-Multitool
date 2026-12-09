@@ -137,6 +137,8 @@ export interface ModBlockInfo {
   reasonTitle: string;
 }
 
+export type PriceStatus = 'live' | 'estimated' | 'unavailable';
+
 export interface CatalogCurrencyDto {
   id: string;
   base_item_id: string;
@@ -146,6 +148,7 @@ export interface CatalogCurrencyDto {
   icon_file: string | null;
   price_ex: number;
   price_div: number;
+  price_status?: PriceStatus;
 }
 
 export interface WandCatalogDto {
@@ -232,9 +235,11 @@ export interface SolveRequest {
   budget: number;
   budget_unit: 'div' | 'ex';
   salvage_good_miss_ex?: number;
+  white_base_price_ex?: number | null;
   trade_time_penalty: number;
   sensitivity_pct: number;
   allow_homogenising: boolean;
+  allow_whittling?: boolean;
   allow_fracturing: boolean;
   allow_desecration: boolean;
   auto_ilvl?: boolean;

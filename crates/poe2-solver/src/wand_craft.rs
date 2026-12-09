@@ -7,11 +7,13 @@ use poe2_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::breakdown::compute_currency_breakdown_from_scratch;
+use crate::breakdown::{
+    compute_currency_breakdown_from_scratch, compute_currency_breakdown_from_scratch_with_theta,
+};
 use crate::budget::solve_budget_risk;
-use crate::desecration::desecration_winner_probs_ranked;
+use crate::desecration::{desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked};
 use crate::graph::{ACTION_NONE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError};
-use crate::monte_carlo::{McScratch, McSummary, run_monte_carlo_ranked};
+use crate::monte_carlo::{McScratch, McSummary, run_monte_carlo_with_theta};
 use crate::pareto::{ParetoPoint, solve_pareto};
 use crate::risk::solve_risk_sensitive_ssp;
 use crate::scratch::SolverScratch;
@@ -26,23 +28,42 @@ const FIRST_ITEM_STATE: u32 = 3;
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Serialize, Deserialize)]
 pub enum CraftCurrency {
     Transmute,
+    GreaterTransmute,
+    PerfectTransmute,
     Augment,
+    GreaterAugment,
+    PerfectAugment,
     Regal,
+    GreaterRegal,
+    PerfectRegal,
     Alchemy,
     Exalted,
     GreaterExalted,
     PerfectExalted,
     Chaos,
+    GreaterChaos,
+    PerfectChaos,
     Annul,
     Divine,
     Fracturing,
+    OmenSinistralCoronation,
+    OmenDextralCoronation,
+    OmenHomogenisingCoronation,
     OmenSinistralExalt,
     OmenDextralExalt,
     OmenGreaterExalt,
     OmenHomogenisingExalt,
     OmenSinistralAnnul,
     OmenDextralAnnul,
+    OmenLight,
+    OmenSinistralCrystallisation,
+    OmenDextralCrystallisation,
+    OmenSinistralErasure,
+    OmenDextralErasure,
     OmenWhittling,
+    OmenSinistralNecromancy,
+    OmenDextralNecromancy,
+    OmenAbyssalEchoes,
     AbyssalBone,
     Essence(u16),
     EntryBase(u16),
@@ -55,16 +76,39 @@ impl CraftCurrency {
     pub const fn standard_names(self) -> (&'static str, &'static str) {
         match self {
             Self::Transmute => ("Orb of Transmutation", "Сфера превращения"),
+            Self::GreaterTransmute => ("Greater Orb of Transmutation", "Великая сфера превращения"),
+            Self::PerfectTransmute => (
+                "Perfect Orb of Transmutation",
+                "Совершенная сфера превращения",
+            ),
             Self::Augment => ("Orb of Augmentation", "Сфера усиления"),
+            Self::GreaterAugment => ("Greater Orb of Augmentation", "Великая сфера усиления"),
+            Self::PerfectAugment => ("Perfect Orb of Augmentation", "Совершенная сфера усиления"),
             Self::Regal => ("Regal Orb", "Сфера царей"),
+            Self::GreaterRegal => ("Greater Regal Orb", "Великая сфера царей"),
+            Self::PerfectRegal => ("Perfect Regal Orb", "Совершенная сфера царей"),
             Self::Alchemy => ("Orb of Alchemy", "Сфера алхимии"),
             Self::Exalted => ("Exalted Orb", "Сфера возвышения"),
-            Self::GreaterExalted => ("Greater Exalted Orb", "Большая сфера возвышения"),
+            Self::GreaterExalted => ("Greater Exalted Orb", "Великая сфера возвышения"),
             Self::PerfectExalted => ("Perfect Exalted Orb", "Совершенная сфера возвышения"),
             Self::Chaos => ("Chaos Orb", "Сфера хаоса"),
+            Self::GreaterChaos => ("Greater Chaos Orb", "Великая сфера хаоса"),
+            Self::PerfectChaos => ("Perfect Chaos Orb", "Совершенная сфера хаоса"),
             Self::Annul => ("Orb of Annulment", "Сфера отмены"),
             Self::Divine => ("Divine Orb", "Божественная сфера"),
             Self::Fracturing => ("Fracturing Orb", "Раскалывающая сфера"),
+            Self::OmenSinistralCoronation => (
+                "Omen of Sinistral Coronation",
+                "Предзнаменование левой коронации",
+            ),
+            Self::OmenDextralCoronation => (
+                "Omen of Dextral Coronation",
+                "Предзнаменование правой коронации",
+            ),
+            Self::OmenHomogenisingCoronation => (
+                "Omen of Homogenising Coronation",
+                "Предзнаменование однородной коронации",
+            ),
             Self::OmenSinistralExalt => (
                 "Omen of Sinistral Exaltation",
                 "Предзнаменование левого возвышения",
@@ -89,7 +133,33 @@ impl CraftCurrency {
                 "Omen of Dextral Annulment",
                 "Предзнаменование правой отмены",
             ),
+            Self::OmenLight => ("Omen of Light", "Предзнаменование света"),
+            Self::OmenSinistralCrystallisation => (
+                "Omen of Sinistral Crystallisation",
+                "Предзнаменование левой кристаллизации",
+            ),
+            Self::OmenDextralCrystallisation => (
+                "Omen of Dextral Crystallisation",
+                "Предзнаменование правой кристаллизации",
+            ),
+            Self::OmenSinistralErasure => (
+                "Omen of Sinistral Erasure",
+                "Предзнаменование левого стирания",
+            ),
+            Self::OmenDextralErasure => (
+                "Omen of Dextral Erasure",
+                "Предзнаменование правого стирания",
+            ),
             Self::OmenWhittling => ("Omen of Whittling", "Предзнаменование обтачивания"),
+            Self::OmenSinistralNecromancy => (
+                "Omen of Sinistral Necromancy",
+                "Предзнаменование левой некромантии",
+            ),
+            Self::OmenDextralNecromancy => (
+                "Omen of Dextral Necromancy",
+                "Предзнаменование правой некромантии",
+            ),
+            Self::OmenAbyssalEchoes => ("Omen of Abyssal Echoes", "Предзнаменование эха Бездны"),
             Self::AbyssalBone => ("Abyssal Bone (Desecration)", "Кость Бездны (Осквернение)"),
             Self::Essence(_) => ("Essence", "Сущность"),
             Self::EntryBase(_) => ("Market Base / Item", "База / предмет с рынка"),
@@ -104,24 +174,120 @@ pub struct CurrencyPriceTable {
     /// Conversion rate (`1 Divine = divine_to_exalted Exalted`) for display convenience.
     pub divine_to_exalted: f64,
     pub transmute: f64,
+    #[serde(default = "default_greater_transmute_price")]
+    pub greater_transmute: f64,
+    #[serde(default = "default_perfect_transmute_price")]
+    pub perfect_transmute: f64,
     pub augment: f64,
+    #[serde(default = "default_greater_augment_price")]
+    pub greater_augment: f64,
+    #[serde(default = "default_perfect_augment_price")]
+    pub perfect_augment: f64,
     pub regal: f64,
+    #[serde(default = "default_greater_regal_price")]
+    pub greater_regal: f64,
+    #[serde(default = "default_perfect_regal_price")]
+    pub perfect_regal: f64,
     pub alchemy: f64,
     pub exalted: f64,
     pub greater_exalted: f64,
     pub perfect_exalted: f64,
     pub chaos: f64,
+    #[serde(default = "default_greater_chaos_price")]
+    pub greater_chaos: f64,
+    #[serde(default = "default_perfect_chaos_price")]
+    pub perfect_chaos: f64,
     pub annul: f64,
     pub divine: f64,
     pub fracturing: f64,
+    #[serde(default = "default_sinistral_coronation_price")]
+    pub omen_sinistral_coronation: f64,
+    #[serde(default = "default_dextral_coronation_price")]
+    pub omen_dextral_coronation: f64,
+    #[serde(default = "default_homogenising_coronation_price")]
+    pub omen_homogenising_coronation: f64,
     pub omen_sinistral_exalt: f64,
     pub omen_dextral_exalt: f64,
     pub omen_greater_exalt: f64,
     pub omen_homogenising_exalt: f64,
     pub omen_sinistral_annul: f64,
     pub omen_dextral_annul: f64,
+    #[serde(default = "default_omen_light_price")]
+    pub omen_light: f64,
+    #[serde(default = "default_sinistral_crystallisation_price")]
+    pub omen_sinistral_crystallisation: f64,
+    #[serde(default = "default_dextral_crystallisation_price")]
+    pub omen_dextral_crystallisation: f64,
+    #[serde(default = "default_sinistral_erasure_price")]
+    pub omen_sinistral_erasure: f64,
+    #[serde(default = "default_dextral_erasure_price")]
+    pub omen_dextral_erasure: f64,
     pub omen_whittling: f64,
+    #[serde(default = "default_sinistral_necromancy_price")]
+    pub omen_sinistral_necromancy: f64,
+    #[serde(default = "default_dextral_necromancy_price")]
+    pub omen_dextral_necromancy: f64,
+    #[serde(default = "default_abyssal_echoes_price")]
+    pub omen_abyssal_echoes: f64,
     pub abyssal_bone: f64,
+}
+
+const fn default_greater_transmute_price() -> f64 {
+    0.5
+}
+const fn default_perfect_transmute_price() -> f64 {
+    4.0
+}
+const fn default_greater_augment_price() -> f64 {
+    0.5
+}
+const fn default_perfect_augment_price() -> f64 {
+    4.0
+}
+const fn default_greater_regal_price() -> f64 {
+    3.0
+}
+const fn default_perfect_regal_price() -> f64 {
+    25.0
+}
+const fn default_greater_chaos_price() -> f64 {
+    12.0
+}
+const fn default_perfect_chaos_price() -> f64 {
+    75.0
+}
+const fn default_sinistral_coronation_price() -> f64 {
+    15.0
+}
+const fn default_dextral_coronation_price() -> f64 {
+    15.0
+}
+const fn default_homogenising_coronation_price() -> f64 {
+    95.0
+}
+const fn default_omen_light_price() -> f64 {
+    80.0
+}
+const fn default_sinistral_crystallisation_price() -> f64 {
+    45.0
+}
+const fn default_dextral_crystallisation_price() -> f64 {
+    45.0
+}
+const fn default_sinistral_erasure_price() -> f64 {
+    60.0
+}
+const fn default_dextral_erasure_price() -> f64 {
+    60.0
+}
+const fn default_sinistral_necromancy_price() -> f64 {
+    25.0
+}
+const fn default_dextral_necromancy_price() -> f64 {
+    25.0
+}
+const fn default_abyssal_echoes_price() -> f64 {
+    35.0
 }
 
 impl Default for CurrencyPriceTable {
@@ -129,23 +295,42 @@ impl Default for CurrencyPriceTable {
         Self {
             divine_to_exalted: 120.0,
             transmute: 0.05,
+            greater_transmute: default_greater_transmute_price(),
+            perfect_transmute: default_perfect_transmute_price(),
             augment: 0.05,
+            greater_augment: default_greater_augment_price(),
+            perfect_augment: default_perfect_augment_price(),
             regal: 0.35,
+            greater_regal: default_greater_regal_price(),
+            perfect_regal: default_perfect_regal_price(),
             alchemy: 0.4,
             exalted: 1.0,
             greater_exalted: 18.0,
             perfect_exalted: 85.0,
             chaos: 1.5,
+            greater_chaos: default_greater_chaos_price(),
+            perfect_chaos: default_perfect_chaos_price(),
             annul: 12.0,
             divine: 120.0,
             fracturing: 240.0,
+            omen_sinistral_coronation: default_sinistral_coronation_price(),
+            omen_dextral_coronation: default_dextral_coronation_price(),
+            omen_homogenising_coronation: default_homogenising_coronation_price(),
             omen_sinistral_exalt: 35.0,
             omen_dextral_exalt: 35.0,
             omen_greater_exalt: 45.0,
             omen_homogenising_exalt: 95.0,
             omen_sinistral_annul: 55.0,
             omen_dextral_annul: 55.0,
+            omen_light: default_omen_light_price(),
+            omen_sinistral_crystallisation: default_sinistral_crystallisation_price(),
+            omen_dextral_crystallisation: default_dextral_crystallisation_price(),
+            omen_sinistral_erasure: default_sinistral_erasure_price(),
+            omen_dextral_erasure: default_dextral_erasure_price(),
             omen_whittling: 140.0,
+            omen_sinistral_necromancy: default_sinistral_necromancy_price(),
+            omen_dextral_necromancy: default_dextral_necromancy_price(),
+            omen_abyssal_echoes: default_abyssal_echoes_price(),
             abyssal_bone: 15.0,
         }
     }
@@ -156,23 +341,42 @@ impl CurrencyPriceTable {
     pub fn unit_price(&self, currency: CraftCurrency, pool: &CraftPool) -> f64 {
         match currency {
             CraftCurrency::Transmute => self.transmute,
+            CraftCurrency::GreaterTransmute => self.greater_transmute,
+            CraftCurrency::PerfectTransmute => self.perfect_transmute,
             CraftCurrency::Augment => self.augment,
+            CraftCurrency::GreaterAugment => self.greater_augment,
+            CraftCurrency::PerfectAugment => self.perfect_augment,
             CraftCurrency::Regal => self.regal,
+            CraftCurrency::GreaterRegal => self.greater_regal,
+            CraftCurrency::PerfectRegal => self.perfect_regal,
             CraftCurrency::Alchemy => self.alchemy,
             CraftCurrency::Exalted => self.exalted,
             CraftCurrency::GreaterExalted => self.greater_exalted,
             CraftCurrency::PerfectExalted => self.perfect_exalted,
             CraftCurrency::Chaos => self.chaos,
+            CraftCurrency::GreaterChaos => self.greater_chaos,
+            CraftCurrency::PerfectChaos => self.perfect_chaos,
             CraftCurrency::Annul => self.annul,
             CraftCurrency::Divine => self.divine,
             CraftCurrency::Fracturing => self.fracturing,
+            CraftCurrency::OmenSinistralCoronation => self.omen_sinistral_coronation,
+            CraftCurrency::OmenDextralCoronation => self.omen_dextral_coronation,
+            CraftCurrency::OmenHomogenisingCoronation => self.omen_homogenising_coronation,
             CraftCurrency::OmenSinistralExalt => self.omen_sinistral_exalt,
             CraftCurrency::OmenDextralExalt => self.omen_dextral_exalt,
             CraftCurrency::OmenGreaterExalt => self.omen_greater_exalt,
             CraftCurrency::OmenHomogenisingExalt => self.omen_homogenising_exalt,
             CraftCurrency::OmenSinistralAnnul => self.omen_sinistral_annul,
             CraftCurrency::OmenDextralAnnul => self.omen_dextral_annul,
+            CraftCurrency::OmenLight => self.omen_light,
+            CraftCurrency::OmenSinistralCrystallisation => self.omen_sinistral_crystallisation,
+            CraftCurrency::OmenDextralCrystallisation => self.omen_dextral_crystallisation,
+            CraftCurrency::OmenSinistralErasure => self.omen_sinistral_erasure,
+            CraftCurrency::OmenDextralErasure => self.omen_dextral_erasure,
             CraftCurrency::OmenWhittling => self.omen_whittling,
+            CraftCurrency::OmenSinistralNecromancy => self.omen_sinistral_necromancy,
+            CraftCurrency::OmenDextralNecromancy => self.omen_dextral_necromancy,
+            CraftCurrency::OmenAbyssalEchoes => self.omen_abyssal_echoes,
             CraftCurrency::AbyssalBone => self.abyssal_bone,
             CraftCurrency::Essence(idx) => pool
                 .essences
@@ -291,6 +495,7 @@ pub struct EntryBaseOffer {
 
 /// Pure-data input pool for `PoE` 2 Wand crafting optimization (zero I/O).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CraftPool {
     pub item_ilvl: u8,
     pub base_id: u16,
@@ -306,21 +511,38 @@ pub struct CraftPool {
     pub current_item_affixes: Vec<AffixDef>,
     pub entry_bases: Vec<EntryBaseOffer>,
     pub goal: GoalSpec,
-    /// Minimum mod `ilvl_req` enforced by Greater Exalted Orb.
+    /// Minimum mod `ilvl_req` enforced by Greater Transmutation / Augmentation Orbs (`44`).
+    #[serde(default = "default_greater_magic_ilvl")]
+    pub greater_magic_min_ilvl: u8,
+    /// Minimum mod `ilvl_req` enforced by Perfect Transmutation / Augmentation Orbs (`70`).
+    #[serde(default = "default_perfect_magic_ilvl")]
+    pub perfect_magic_min_ilvl: u8,
+    /// Minimum mod `ilvl_req` enforced by Greater Regal / Chaos / Exalted Orbs (`35`).
     #[serde(default = "default_greater_exalt_ilvl")]
     pub greater_exalt_min_ilvl: u8,
-    /// Minimum mod `ilvl_req` enforced by Perfect Exalted Orb.
+    /// Minimum mod `ilvl_req` enforced by Perfect Regal / Chaos / Exalted Orbs (`50`).
     #[serde(default = "default_perfect_exalt_ilvl")]
     pub perfect_exalt_min_ilvl: u8,
-    /// Enables Omen of Homogenising Exaltation (0.3 / legacy 0.4).
-    #[serde(default = "default_true")]
+    /// Enables Omen of Homogenising Exaltation & Coronation (0.3 / legacy Standard only; default `false`).
+    #[serde(default)]
     pub allow_homogenising: bool,
+    /// Enables Omen of Whittling + exact Rare junk `ilvl` tracking (opt-in; default `false`).
+    #[serde(default)]
+    pub allow_whittling: bool,
     /// Enables Fracturing Orb.
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
     /// Enables Abyssal Desecration (Well of Souls).
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+}
+
+const fn default_greater_magic_ilvl() -> u8 {
+    44
+}
+
+const fn default_perfect_magic_ilvl() -> u8 {
+    70
 }
 
 const fn default_greater_exalt_ilvl() -> u8 {
@@ -581,18 +803,21 @@ struct EntryOfferLink {
 }
 
 /// Internal canonical catalog preserving exact `mod_group` mutual exclusion, exact Whittling
-/// `ilvl` ordering/ties, full Homogenising `tag_mask`, Fractured locks, and Desecrated slots.
+/// `ilvl` ordering/ties (on Rare when `allow_whittling == true`), full Homogenising `tag_mask`,
+/// Fractured locks, and Desecrated slots.
 struct CanonicalCatalog {
+    item_ilvl: u8,
+    allow_whittling: bool,
     affix_defs: Vec<AffixDef>,
     affix_labels: Vec<(String, String)>,
     /// Map `(mod_group, tier, roll_class, provenance_code)` -> canonical `AffixId` for tracked mods.
     tracked_lookup: HashMap<(u16, u8, u8, u8), AffixId>,
-    /// Map `(mod_group, slot_code, ilvl, tag_mask, provenance_code)` -> canonical `AffixId` for junk mods.
+    /// Map `(mod_group, slot_code, eff_ilvl, tag_mask, provenance_code)` -> canonical `AffixId` for junk mods.
     junk_lookup: HashMap<(u16, u8, u8, u64, u8), AffixId>,
     /// Standard pool entries (normal provenance).
     std_pool: Vec<PoolEntry>,
     /// Highest available standard-pool `ilvl_req <= item_ilvl` per `mod_group`
-    /// (needed for `PoE` 2 Greater/Perfect Exalted Minimum Modifier Level rule).
+    /// (needed for `PoE` 2 Greater/Perfect `TieredCurrency` Minimum Modifier Level rule).
     max_std_ilvl: HashMap<u16, u8>,
     /// Desecration pool entries: ONE entry per distinct `(mod_group, tier)` (never split by `roll_class`).
     desec_pool: Vec<DesecPoolEntry>,
@@ -602,14 +827,20 @@ struct CanonicalCatalog {
     exclusion_map: HashMap<u16, Vec<u16>>,
     /// Roll-class-constrained mod groups (`(mod_group, tier) -> roll_class_weights`).
     roll_weights: HashMap<(u16, u8), Vec<f64>>,
-    /// Exact lossless tag bitmask for Homogenising Exaltation (bits shared by >= 2 families
-    /// when `allow_homogenising` is enabled, or `0` when disabled).
+    /// Exact lossless tier bisimulation map `(mod_group, raw_tier) -> canonical_tier` when
+    /// `allow_whittling == false` (collapses tiers with identical goal-match & salvage class).
+    canonical_tier_map: HashMap<(u16, u8), u8>,
+    /// Exact lossless tag bitmask for Homogenising Exaltation/Coronation (bits shared by >= 2
+    /// families when `allow_homogenising` is enabled, or `0` when disabled).
     relevant_tag_mask: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
 struct PoolEntry {
+    /// Canonical `AffixId` when rolled onto a Rare item.
     affix_id: AffixId,
+    /// Canonical `AffixId` when rolled onto a Magic item (junk affixes NEVER include `ilvl`).
+    magic_affix_id: AffixId,
     mod_group: u16,
     slot: AffixSlot,
     ilvl_req: u8,
@@ -628,8 +859,8 @@ struct DesecPoolEntry {
 
 fn provenance_code(p: Provenance) -> u8 {
     match p {
-        Provenance::Normal => 0,
-        Provenance::Essence => 1,
+        // Once rolled onto an item, an Essence modifier is mechanically identical to Normal.
+        Provenance::Normal | Provenance::Essence => 0,
         Provenance::Fractured => 2,
         Provenance::Desecrated => 3,
     }
@@ -707,8 +938,13 @@ fn validate_pool(pool: &CraftPool, config: &CraftSolveConfig) -> Result<(), Solv
 }
 
 impl CanonicalCatalog {
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn build(pool: &CraftPool) -> Result<Self, SolverError> {
+        Self::build_with_salvage(pool, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_with_salvage(pool: &CraftPool, salvage_enabled: bool) -> Result<Self, SolverError> {
         let mut tracked_groups: HashMap<u16, bool> = HashMap::new();
         let mut roll_constrained: HashMap<u16, bool> = HashMap::new();
 
@@ -789,7 +1025,49 @@ impl CanonicalCatalog {
             0
         };
 
+        // Build exact lossless tracked-tier bisimulation map when `allow_whittling == false`
+        // (tiers of the same non-roll-constrained tracked family that match the exact same subset
+        // of goal requirements and salvage T1-T2 predicate are 100% indistinguishable).
+        let mut canonical_tier_map: HashMap<(u16, u8), u8> = HashMap::new();
+        if !pool.allow_whittling {
+            let all_reqs: Vec<&poe2_core::ModRequirement> = pool
+                .goal
+                .required
+                .iter()
+                .chain(pool.goal.groups.iter().flat_map(|g| g.requirements.iter()))
+                .collect();
+            if all_reqs.len() <= 64 {
+                for fam in &pool.families {
+                    if !tracked_groups.contains_key(&fam.mod_group)
+                        || roll_constrained.contains_key(&fam.mod_group)
+                    {
+                        continue;
+                    }
+                    let mut rep_by_sig: HashMap<(u64, bool), u8> = HashMap::new();
+                    for t in &fam.tiers {
+                        if t.ilvl_req > pool.item_ilvl {
+                            continue;
+                        }
+                        let mut mask = 0u64;
+                        for (bit, req) in all_reqs.iter().enumerate() {
+                            if req.mod_group == fam.mod_group
+                                && t.tier >= req.min_tier
+                                && t.tier <= req.max_tier
+                            {
+                                mask |= 1u64 << bit;
+                            }
+                        }
+                        let is_salv_hi = salvage_enabled && t.tier >= 1 && t.tier <= 2;
+                        let rep = *rep_by_sig.entry((mask, is_salv_hi)).or_insert(t.tier);
+                        canonical_tier_map.insert((fam.mod_group, t.tier), rep);
+                    }
+                }
+            }
+        }
+
         let mut cat = Self {
+            item_ilvl: pool.item_ilvl,
+            allow_whittling: pool.allow_whittling,
             affix_defs: vec![AffixDef::EMPTY],
             affix_labels: vec![("Empty".to_owned(), "Пусто".to_owned())],
             tracked_lookup: HashMap::new(),
@@ -811,6 +1089,7 @@ impl CanonicalCatalog {
                 })
                 .collect(),
             roll_weights: HashMap::new(),
+            canonical_tier_map,
             relevant_tag_mask,
         };
 
@@ -849,19 +1128,32 @@ impl CanonicalCatalog {
                         }
                         let rc = rc_idx as u8;
                         let frac = rc_w / rc_total;
-                        let aid = if is_tracked {
-                            cat.intern_tracked(fam, t.tier, rc, t.ilvl_req, Provenance::Normal)?
+                        let (aid, magic_aid) = if is_tracked {
+                            let id = cat.intern_tracked(
+                                fam,
+                                t.tier,
+                                rc,
+                                t.ilvl_req,
+                                Provenance::Normal,
+                            )?;
+                            (id, id)
                         } else {
-                            cat.intern_junk(
+                            // Keep exact raw `ilvl` when `allow_whittling == true` (including on
+                            // Magic items so Magic -> Regal/Essence -> Rare preserves legal Whittling);
+                            // drop `ilvl` completely (`0`) on BOTH Magic and Rare when `allow_whittling == false`!
+                            let id = cat.intern_junk(
                                 fam.mod_group,
                                 fam.slot,
                                 t.ilvl_req,
                                 fam.tag_mask,
                                 Provenance::Normal,
-                            )?
+                                true,
+                            )?;
+                            (id, id)
                         };
                         cat.std_pool.push(PoolEntry {
                             affix_id: aid,
+                            magic_affix_id: magic_aid,
                             mod_group: fam.mod_group,
                             slot: fam.slot,
                             ilvl_req: t.ilvl_req,
@@ -871,36 +1163,73 @@ impl CanonicalCatalog {
                     }
                 }
 
-                // Desecration: emit EXACTLY ONE pool option per distinct `(mod_group, tier)`.
-                // Multiple roll classes stay grouped under `roll_variants` so Choose-3-of-N
-                // never inflates unveil probability by treating roll classes as separate mods!
+                // Desecration:
+                // - Tracked families keep 1 distinct option per `(mod_group, tier)` so target tiers
+                //   remain visible before selection and invariant across `allow_whittling`.
+                // - Non-goal (junk) families ALWAYS coalesce into 1 option per `mod_group` (with
+                //   weighted tier `roll_variants` inside that single family), keeping Desecration
+                //   probabilities 100% invariant when `allow_whittling` toggles!
                 if t.desecration_weight > 0.0 {
-                    let mut roll_variants = Vec::with_capacity(rc_weights.len());
-                    for (rc_idx, &rc_w) in rc_weights.iter().enumerate() {
-                        if rc_w <= 0.0 {
-                            continue;
-                        }
-                        let rc = rc_idx as u8;
-                        let aid = if is_tracked {
-                            cat.intern_tracked(fam, t.tier, rc, t.ilvl_req, Provenance::Desecrated)?
-                        } else {
-                            cat.intern_junk(
-                                fam.mod_group,
-                                fam.slot,
+                    if is_tracked {
+                        let mut roll_variants = Vec::with_capacity(rc_weights.len());
+                        for (rc_idx, &rc_w) in rc_weights.iter().enumerate() {
+                            if rc_w <= 0.0 {
+                                continue;
+                            }
+                            let rc = rc_idx as u8;
+                            let aid = cat.intern_tracked(
+                                fam,
+                                t.tier,
+                                rc,
                                 t.ilvl_req,
-                                fam.tag_mask,
                                 Provenance::Desecrated,
-                            )?
-                        };
-                        roll_variants.push((aid, rc_w / rc_total));
-                    }
-                    if !roll_variants.is_empty() {
-                        cat.desec_pool.push(DesecPoolEntry {
-                            mod_group: fam.mod_group,
-                            slot: fam.slot,
-                            weight: t.desecration_weight,
-                            roll_variants,
-                        });
+                            )?;
+                            roll_variants.push((aid, rc_w / rc_total));
+                        }
+                        if !roll_variants.is_empty() {
+                            cat.desec_pool.push(DesecPoolEntry {
+                                mod_group: fam.mod_group,
+                                slot: fam.slot,
+                                weight: t.desecration_weight,
+                                roll_variants,
+                            });
+                        }
+                    } else {
+                        let aid = cat.intern_junk(
+                            fam.mod_group,
+                            fam.slot,
+                            t.ilvl_req,
+                            fam.tag_mask,
+                            Provenance::Desecrated,
+                            true,
+                        )?;
+                        if let Some(existing) = cat
+                            .desec_pool
+                            .iter_mut()
+                            .find(|e| e.mod_group == fam.mod_group && e.slot == fam.slot)
+                        {
+                            let old_w = existing.weight;
+                            let new_w = old_w + t.desecration_weight;
+                            for (_, p) in &mut existing.roll_variants {
+                                *p *= old_w / new_w;
+                            }
+                            let add_p = t.desecration_weight / new_w;
+                            if let Some((_, p)) =
+                                existing.roll_variants.iter_mut().find(|(id, _)| *id == aid)
+                            {
+                                *p += add_p;
+                            } else {
+                                existing.roll_variants.push((aid, add_p));
+                            }
+                            existing.weight = new_w;
+                        } else {
+                            cat.desec_pool.push(DesecPoolEntry {
+                                mod_group: fam.mod_group,
+                                slot: fam.slot,
+                                weight: t.desecration_weight,
+                                roll_variants: vec![(aid, 1.0)],
+                            });
+                        }
                     }
                 }
             }
@@ -918,8 +1247,20 @@ impl CanonicalCatalog {
                     .iter()
                     .find(|t| t.tier == ess.target_tier)
                     .map_or(pool.item_ilvl, |t| t.ilvl_req);
-                let rc = ess.target_roll_class.unwrap_or(0);
-                let _ = cat.intern_tracked(fam, ess.target_tier, rc, ilvl, Provenance::Essence)?;
+                if cat.tracked_groups.contains_key(&fam.mod_group) {
+                    let rc = ess.target_roll_class.unwrap_or(0);
+                    let _ =
+                        cat.intern_tracked(fam, ess.target_tier, rc, ilvl, Provenance::Normal)?;
+                } else {
+                    let _ = cat.intern_junk(
+                        fam.mod_group,
+                        fam.slot,
+                        ilvl,
+                        fam.tag_mask,
+                        Provenance::Normal,
+                        true,
+                    )?;
+                }
             }
         }
 
@@ -938,11 +1279,17 @@ impl CanonicalCatalog {
     fn intern_tracked(
         &mut self,
         fam: &ModFamilySpec,
-        tier: u8,
+        raw_tier: u8,
         roll_class: u8,
         ilvl: u8,
         provenance: Provenance,
     ) -> Result<AffixId, SolverError> {
+        let tier = self
+            .canonical_tier_map
+            .get(&(fam.mod_group, raw_tier))
+            .copied()
+            .unwrap_or(raw_tier);
+        let eff_ilvl = if self.allow_whittling { ilvl } else { 0 };
         let key = (fam.mod_group, tier, roll_class, provenance_code(provenance));
         if let Some(&id) = self.tracked_lookup.get(&key) {
             return Ok(id);
@@ -958,7 +1305,7 @@ impl CanonicalCatalog {
             mod_group: fam.mod_group,
             tier,
             roll_class,
-            ilvl,
+            ilvl: eff_ilvl,
             tag_mask: fam.tag_mask & self.relevant_tag_mask,
             provenance,
             locked: matches!(provenance, Provenance::Fractured),
@@ -995,12 +1342,23 @@ impl CanonicalCatalog {
         raw_ilvl: u8,
         raw_tag_mask: u64,
         provenance: Provenance,
+        is_rare: bool,
     ) -> Result<AffixId, SolverError> {
         let eff_tags = raw_tag_mask & self.relevant_tag_mask;
+        // Exact lossless quotient:
+        // - Magic junk NEVER carries `ilvl` (Whittling only applies to Rare items).
+        // - When `allow_whittling == false`, Rare junk drops `ilvl` too (collapsing all tiers of
+        //   a junk family into 1 canonical key while preserving exact `mod_group` exclusion!).
+        // - When `allow_whittling == true`, Rare junk keeps exact `raw_ilvl >= 1`.
+        let eff_ilvl = if is_rare && self.allow_whittling && raw_ilvl > 0 {
+            raw_ilvl
+        } else {
+            0
+        };
         let key = (
             mod_group,
             slot_code(slot),
-            raw_ilvl,
+            eff_ilvl,
             eff_tags,
             provenance_code(provenance),
         );
@@ -1018,7 +1376,7 @@ impl CanonicalCatalog {
             mod_group,
             tier: 99,
             roll_class: 0,
-            ilvl: raw_ilvl,
+            ilvl: eff_ilvl,
             tag_mask: eff_tags,
             provenance,
             locked: matches!(provenance, Provenance::Fractured),
@@ -1027,8 +1385,26 @@ impl CanonicalCatalog {
             AffixSlot::Prefix => ("Junk Prefix", "Мусорный префикс"),
             AffixSlot::Suffix => ("Junk Suffix", "Мусорный суффикс"),
         };
-        let en = format!("{slot_en} (ilvl {raw_ilvl})");
-        let ru = format!("{slot_ru} (ilvl {raw_ilvl})");
+        let prov_en = match provenance {
+            Provenance::Fractured => " [Fractured]",
+            Provenance::Desecrated => " [Desecrated]",
+            Provenance::Essence => " [Essence]",
+            Provenance::Normal => "",
+        };
+        let prov_ru = match provenance {
+            Provenance::Fractured => " [Расколот]",
+            Provenance::Desecrated => " [Осквернён]",
+            Provenance::Essence => " [Сущность]",
+            Provenance::Normal => "",
+        };
+        let (en, ru) = if eff_ilvl > 0 {
+            (
+                format!("{slot_en} (ilvl {eff_ilvl}){prov_en}"),
+                format!("{slot_ru} (ilvl {eff_ilvl}){prov_ru}"),
+            )
+        } else {
+            (format!("{slot_en}{prov_en}"), format!("{slot_ru}{prov_ru}"))
+        };
         self.affix_defs.push(def);
         self.affix_labels.push((en, ru));
         self.junk_lookup.insert(key, id);
@@ -1079,6 +1455,7 @@ impl CanonicalCatalog {
             def.ilvl,
             def.tag_mask,
             Provenance::Fractured,
+            true,
         )
     }
 
@@ -1124,6 +1501,7 @@ impl CanonicalCatalog {
                     def.ilvl,
                     def.tag_mask,
                     def.provenance,
+                    true,
                 )?
             };
             match def.slot {
@@ -1235,8 +1613,11 @@ impl CanonicalCatalog {
     }
 
     /// Computes normalized weighted outcomes for adding 1 mod to `key` under slot/ilvl/tag filters.
-    /// Honors `PoE` 2's Minimum Modifier Level rule for Greater/Perfect Exalted Orbs: if a family
-    /// has no tiers with `ilvl_req >= min_ilvl`, its highest available tier remains eligible.
+    /// Honors `PoE` 2's Minimum Modifier Level rule for Greater/Perfect `TieredCurrency`:
+    /// - Requires `item_ilvl >= min_ilvl` when `min_ilvl > 0`.
+    /// - Applies side/tag/conflict/weight filters FIRST, then applies the family-exception rule
+    ///   (if a family has no tiers with `ilvl_req >= min_ilvl`, its highest available tier stays).
+    /// - Uses `magic_affix_id` (`ilvl = 0` for junk) whenever `key` is `Rarity::Magic`.
     fn add_one_mod_distribution(
         &self,
         key: ItemKey,
@@ -1245,6 +1626,9 @@ impl CanonicalCatalog {
         required_tag_mask: Option<u64>,
         max_per_side: usize,
     ) -> Vec<(ItemKey, f64)> {
+        if min_ilvl > 0 && self.item_ilvl < min_ilvl {
+            return Vec::new();
+        }
         let p_cnt = key.prefix_count();
         let s_cnt = key.suffix_count();
         let can_p = p_cnt < max_per_side && !matches!(slot_filter, Some(AffixSlot::Suffix));
@@ -1252,6 +1636,7 @@ impl CanonicalCatalog {
         if !can_p && !can_s {
             return Vec::new();
         }
+        let is_magic = key.flags().rarity() == Rarity::Magic;
         let (present_groups, pg_len) = self.present_all_groups(key);
         let present = &present_groups[..pg_len];
 
@@ -1259,16 +1644,6 @@ impl CanonicalCatalog {
         let mut total_w = 0.0f64;
 
         for entry in &self.std_pool {
-            if min_ilvl > 0 && entry.ilvl_req < min_ilvl {
-                let max_fam_ilvl = self
-                    .max_std_ilvl
-                    .get(&entry.mod_group)
-                    .copied()
-                    .unwrap_or(0);
-                if max_fam_ilvl >= min_ilvl || entry.ilvl_req != max_fam_ilvl {
-                    continue;
-                }
-            }
             match entry.slot {
                 AffixSlot::Prefix if !can_p => continue,
                 AffixSlot::Suffix if !can_s => continue,
@@ -1285,7 +1660,22 @@ impl CanonicalCatalog {
             if entry.weight <= 0.0 {
                 continue;
             }
-            if let Some(next_key) = key.with_added_affix(entry.slot, entry.affix_id) {
+            if min_ilvl > 0 && entry.ilvl_req < min_ilvl {
+                let max_fam_ilvl = self
+                    .max_std_ilvl
+                    .get(&entry.mod_group)
+                    .copied()
+                    .unwrap_or(0);
+                if max_fam_ilvl >= min_ilvl || entry.ilvl_req != max_fam_ilvl {
+                    continue;
+                }
+            }
+            let aid = if is_magic {
+                entry.magic_affix_id
+            } else {
+                entry.affix_id
+            };
+            if let Some(next_key) = key.with_added_affix(entry.slot, aid) {
                 *acc.entry(next_key).or_insert(0.0) += entry.weight;
                 total_w += entry.weight;
             }
@@ -1294,15 +1684,20 @@ impl CanonicalCatalog {
         if total_w <= 0.0 {
             return Vec::new();
         }
-        let mut out: Vec<(ItemKey, f64)> = acc.into_iter().map(|(k, w)| (k, w / total_w)).collect();
+        let mut out: Vec<(ItemKey, f64)> = acc
+            .into_iter()
+            .filter_map(|(k, w)| {
+                let p = w / total_w;
+                (p > 0.0).then_some((k, p))
+            })
+            .collect();
         out.sort_unstable_by_key(|(k, _)| k.raw());
         out
     }
 
-    /// Same as [`add_one_mod_distribution`], but aborts immediately with `None` if the number of
-    /// unique unseen non-goal outcomes exceeds `remaining_slots` (0 behavioral change vs atomic
-    /// pre-check, avoids building large dead distributions once `max_states` is reached).
-    #[allow(clippy::too_many_arguments)]
+    /// Same as [`add_one_mod_distribution`], but aborts immediately with `None` if `remaining_slots`
+    /// is finite (`< usize::MAX`) and unique unseen non-goal outcomes exceed `remaining_slots`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn add_one_mod_distribution_bounded(
         &self,
         key: ItemKey,
@@ -1314,6 +1709,18 @@ impl CanonicalCatalog {
         key_to_state: &HashMap<ItemKey, u32>,
         goal: &GoalSpec,
     ) -> Option<Vec<(ItemKey, f64)>> {
+        if remaining_slots == usize::MAX {
+            return Some(self.add_one_mod_distribution(
+                key,
+                slot_filter,
+                min_ilvl,
+                required_tag_mask,
+                max_per_side,
+            ));
+        }
+        if min_ilvl > 0 && self.item_ilvl < min_ilvl {
+            return Some(Vec::new());
+        }
         let p_cnt = key.prefix_count();
         let s_cnt = key.suffix_count();
         let can_p = p_cnt < max_per_side && !matches!(slot_filter, Some(AffixSlot::Suffix));
@@ -1321,23 +1728,12 @@ impl CanonicalCatalog {
         if !can_p && !can_s {
             return Some(Vec::new());
         }
+        let is_magic = key.flags().rarity() == Rarity::Magic;
         let (present_groups, pg_len) = self.present_all_groups(key);
         let present = &present_groups[..pg_len];
 
-        // First compute exact `total_w` (fast flat scan, no HashMap) so outcomes whose normalized
-        // weight underflows to `0.0` (e.g. `1e-250 / 1e100`) are excluded before counting `unseen`.
         let mut total_w = 0.0f64;
         for entry in &self.std_pool {
-            if min_ilvl > 0 && entry.ilvl_req < min_ilvl {
-                let max_fam_ilvl = self
-                    .max_std_ilvl
-                    .get(&entry.mod_group)
-                    .copied()
-                    .unwrap_or(0);
-                if max_fam_ilvl >= min_ilvl || entry.ilvl_req != max_fam_ilvl {
-                    continue;
-                }
-            }
             match entry.slot {
                 AffixSlot::Prefix if !can_p => continue,
                 AffixSlot::Suffix if !can_s => continue,
@@ -1351,16 +1747,6 @@ impl CanonicalCatalog {
             if self.conflicts_with_present(present, entry.mod_group) || entry.weight <= 0.0 {
                 continue;
             }
-            total_w += entry.weight;
-        }
-        if total_w <= 0.0 {
-            return Some(Vec::new());
-        }
-
-        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-        let mut unseen = 0usize;
-
-        for entry in &self.std_pool {
             if min_ilvl > 0 && entry.ilvl_req < min_ilvl {
                 let max_fam_ilvl = self
                     .max_std_ilvl
@@ -1371,6 +1757,16 @@ impl CanonicalCatalog {
                     continue;
                 }
             }
+            total_w += entry.weight;
+        }
+        if total_w <= 0.0 {
+            return Some(Vec::new());
+        }
+
+        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+        let mut unseen = 0usize;
+
+        for entry in &self.std_pool {
             match entry.slot {
                 AffixSlot::Prefix if !can_p => continue,
                 AffixSlot::Suffix if !can_s => continue,
@@ -1387,7 +1783,22 @@ impl CanonicalCatalog {
             if entry.weight <= 0.0 || entry.weight / total_w <= 0.0 {
                 continue;
             }
-            if let Some(next_key) = key.with_added_affix(entry.slot, entry.affix_id) {
+            if min_ilvl > 0 && entry.ilvl_req < min_ilvl {
+                let max_fam_ilvl = self
+                    .max_std_ilvl
+                    .get(&entry.mod_group)
+                    .copied()
+                    .unwrap_or(0);
+                if max_fam_ilvl >= min_ilvl || entry.ilvl_req != max_fam_ilvl {
+                    continue;
+                }
+            }
+            let aid = if is_magic {
+                entry.magic_affix_id
+            } else {
+                entry.affix_id
+            };
+            if let Some(next_key) = key.with_added_affix(entry.slot, aid) {
                 if !acc.contains_key(&next_key)
                     && !key_to_state.contains_key(&next_key)
                     && !goal.is_satisfied(next_key, &self.affix_defs)
@@ -1412,76 +1823,13 @@ impl CanonicalCatalog {
         Some(out)
     }
 
-    /// Removes one mod from each slot in `rem_slots` (uniform) and adds one standard mod,
-    /// aborting immediately with `None` if unique unseen non-goal outcomes exceed `remaining_slots`.
-    fn reroll_slots_distribution_bounded(
-        &self,
-        key: ItemKey,
-        rem_slots: &[(AffixSlot, usize)],
-        remaining_slots: usize,
-        key_to_state: &HashMap<ItemKey, u32>,
-        goal: &GoalSpec,
-    ) -> Option<Vec<(ItemKey, f64)>> {
-        if rem_slots.is_empty() {
-            return Some(Vec::new());
-        }
-        let p_rem = 1.0 / (rem_slots.len() as f64);
-        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-        let mut unseen = 0usize;
-
-        for &(slot, idx) in rem_slots {
-            let Some(after_rm) = key.with_removed_slot(slot, idx) else {
-                continue;
-            };
-            let added = self.add_one_mod_distribution_bounded(
-                after_rm,
-                None,
-                0,
-                None,
-                3,
-                remaining_slots,
-                key_to_state,
-                goal,
-            )?;
-            if added.is_empty() {
-                if !acc.contains_key(&after_rm)
-                    && !key_to_state.contains_key(&after_rm)
-                    && !goal.is_satisfied(after_rm, &self.affix_defs)
-                {
-                    unseen += 1;
-                    if unseen > remaining_slots {
-                        return None;
-                    }
-                }
-                *acc.entry(after_rm).or_insert(0.0) += p_rem;
-            } else {
-                for (nk, p_add) in added {
-                    let contrib = p_rem * p_add;
-                    if contrib <= 0.0 {
-                        continue;
-                    }
-                    if !acc.contains_key(&nk)
-                        && !key_to_state.contains_key(&nk)
-                        && !goal.is_satisfied(nk, &self.affix_defs)
-                    {
-                        unseen += 1;
-                        if unseen > remaining_slots {
-                            return None;
-                        }
-                    }
-                    *acc.entry(nk).or_insert(0.0) += contrib;
-                }
-            }
-        }
-        Some(normalize_dist(acc))
-    }
-
     /// Sequential 2-mod addition (Omen of Greater Exaltation): recomputes eligible pool after step 1.
-    /// Returns `None` immediately if unseen non-goal outcomes exceed `remaining_slots`.
+    /// Returns `None` if `remaining_slots < usize::MAX` and unseen non-goal outcomes exceed cap.
     fn add_two_mods_distribution(
         &self,
         key: ItemKey,
         min_ilvl: u8,
+        max_intermediate_states: usize,
         remaining_slots: usize,
         key_to_state: &HashMap<ItemKey, u32>,
         goal: &GoalSpec,
@@ -1495,7 +1843,8 @@ impl CanonicalCatalog {
         for (mid_key, p1) in step1 {
             let step2 = self.add_one_mod_distribution(mid_key, None, min_ilvl, None, 3);
             if step2.is_empty() {
-                if !acc.contains_key(&mid_key)
+                if remaining_slots < usize::MAX
+                    && !acc.contains_key(&mid_key)
                     && !key_to_state.contains_key(&mid_key)
                     && !goal.is_satisfied(mid_key, &self.affix_defs)
                 {
@@ -1511,7 +1860,8 @@ impl CanonicalCatalog {
                     if contrib <= 0.0 {
                         continue;
                     }
-                    if !acc.contains_key(&end_key)
+                    if remaining_slots < usize::MAX
+                        && !acc.contains_key(&end_key)
                         && !key_to_state.contains_key(&end_key)
                         && !goal.is_satisfied(end_key, &self.affix_defs)
                     {
@@ -1521,6 +1871,9 @@ impl CanonicalCatalog {
                         }
                     }
                     *acc.entry(end_key).or_insert(0.0) += contrib;
+                    if acc.len() > max_intermediate_states {
+                        return None;
+                    }
                 }
             }
         }
@@ -1529,7 +1882,7 @@ impl CanonicalCatalog {
 
     /// Alchemy 4-mod Rare roll (keeping any fractured affix already on the base).
     /// Returns `None` if intermediate distribution exceeds `max_intermediate_states`
-    /// or final unseen non-goal outcomes exceed `remaining_slots`.
+    /// or `remaining_slots < usize::MAX` and final unseen non-goal outcomes exceed `remaining_slots`.
     fn alchemy_distribution(
         &self,
         base_key: ItemKey,
@@ -1568,6 +1921,7 @@ impl CanonicalCatalog {
                 let step = self.add_one_mod_distribution(k, None, 0, None, 3);
                 if step.is_empty() {
                     if is_final
+                        && remaining_slots < usize::MAX
                         && !next_dist.contains_key(&k.raw())
                         && !key_to_state.contains_key(&k)
                         && !goal.is_satisfied(k, &self.affix_defs)
@@ -1585,6 +1939,7 @@ impl CanonicalCatalog {
                             continue;
                         }
                         if is_final
+                            && remaining_slots < usize::MAX
                             && !next_dist.contains_key(&nk.raw())
                             && !key_to_state.contains_key(&nk)
                             && !goal.is_satisfied(nk, &self.affix_defs)
@@ -1629,13 +1984,43 @@ impl CanonicalCatalog {
         out
     }
 
+    /// Returns removable `(slot, index)` of any non-locked Desecrated affix (for `Omen of Light`).
+    fn desecrated_removable_slots(&self, key: ItemKey) -> Vec<(AffixSlot, usize)> {
+        let mut out = Vec::with_capacity(1);
+        for (idx, id) in key.prefixes().into_iter().enumerate() {
+            if !id.is_empty() {
+                let d = self.affix_defs[id.as_usize()];
+                if !d.is_locked() && matches!(d.provenance, Provenance::Desecrated) {
+                    out.push((AffixSlot::Prefix, idx));
+                }
+            }
+        }
+        for (idx, id) in key.suffixes().into_iter().enumerate() {
+            if !id.is_empty() {
+                let d = self.affix_defs[id.as_usize()];
+                if !d.is_locked() && matches!(d.provenance, Provenance::Desecrated) {
+                    out.push((AffixSlot::Suffix, idx));
+                }
+            }
+        }
+        out
+    }
+
     /// Returns removable `(slot, index)` pairs tied for lowest `ilvl` (Omen of Whittling).
+    /// Returns empty when `allow_whittling == false` or when any removable affix carries sentinel
+    /// `ilvl == 0` (quotiented Magic-origin junk), preventing false optimistic Whittling!
     fn whittling_removable_slots(&self, key: ItemKey) -> Vec<(AffixSlot, usize)> {
+        if !self.allow_whittling {
+            return Vec::new();
+        }
         let (cands, count) = key.whittling_candidates(&self.affix_defs);
         if count == 0 {
             return Vec::new();
         }
         let min_ilvl = self.affix_defs[cands[0].as_usize()].ilvl;
+        if min_ilvl == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(count);
         for (idx, id) in key.prefixes().into_iter().enumerate() {
             if !id.is_empty() {
@@ -1658,12 +2043,17 @@ impl CanonicalCatalog {
 
     /// Raw un-coalesced Desecration options: one entry per distinct `(mod_group, tier)` with its
     /// normalized roll variants `(next_key, prob)` and unveil selection `weight`.
-    fn desecration_options(&self, key: ItemKey) -> Vec<(Vec<(ItemKey, f64)>, f64)> {
+    /// Optional `slot_filter` enforces `Omen of Sinistral / Dextral Necromancy`.
+    fn desecration_options(
+        &self,
+        key: ItemKey,
+        slot_filter: Option<AffixSlot>,
+    ) -> Vec<(Vec<(ItemKey, f64)>, f64)> {
         if self.has_desecrated(key) {
             return Vec::new();
         }
-        let can_p = key.prefix_count() < 3;
-        let can_s = key.suffix_count() < 3;
+        let can_p = key.prefix_count() < 3 && !matches!(slot_filter, Some(AffixSlot::Suffix));
+        let can_s = key.suffix_count() < 3 && !matches!(slot_filter, Some(AffixSlot::Prefix));
         if !can_p && !can_s {
             return Vec::new();
         }
@@ -1712,9 +2102,22 @@ impl CanonicalCatalog {
             .find(|t| t.tier == target_tier)
             .map_or(pool.item_ilvl, |t| t.ilvl_req);
 
+        if !self.tracked_groups.contains_key(&fam.mod_group) {
+            return self
+                .intern_junk(
+                    fam.mod_group,
+                    fam.slot,
+                    ilvl,
+                    fam.tag_mask,
+                    Provenance::Normal,
+                    true,
+                )
+                .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)]);
+        }
+
         if let Some(fixed_rc) = ess.target_roll_class {
             return self
-                .intern_tracked(fam, target_tier, fixed_rc, ilvl, Provenance::Essence)
+                .intern_tracked(fam, target_tier, fixed_rc, ilvl, Provenance::Normal)
                 .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)]);
         }
 
@@ -1733,7 +2136,7 @@ impl CanonicalCatalog {
                             target_tier,
                             rc_idx as u8,
                             ilvl,
-                            Provenance::Essence,
+                            Provenance::Normal,
                         )
                     {
                         out.push((id, w / total));
@@ -1745,7 +2148,7 @@ impl CanonicalCatalog {
             }
         }
 
-        self.intern_tracked(fam, target_tier, 0, ilvl, Provenance::Essence)
+        self.intern_tracked(fam, target_tier, 0, ilvl, Provenance::Normal)
             .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)])
     }
 
@@ -2103,7 +2506,7 @@ fn build_wand_craft_graph_with_desec_evals(
     desecration_eval_choices: &[CopilotDesecrationChoice],
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
-    let mut cat = CanonicalCatalog::build(pool)?;
+    let mut cat = CanonicalCatalog::build_with_salvage(pool, config.salvage_good_miss_ex > 0.0)?;
     let mut cur = CurrencyInterner::new();
     let zero_cid = cur.intern(pool, &[], 0.0);
 
@@ -2269,7 +2672,12 @@ fn build_wand_craft_graph_with_desec_evals(
                     extra_eval_states.push(Vec::new());
                     continue;
                 }
+                let has_repeatable_hub = pool
+                    .entry_bases
+                    .iter()
+                    .any(|o| !o.symbolic_only && o.repeatable);
                 let mut variants = Vec::with_capacity(rc_dist.len());
+                let mut incomplete = false;
                 for (rc, prob) in rc_dist {
                     let spec = StartingAffixSpec {
                         mod_group: choice.mod_group,
@@ -2278,22 +2686,36 @@ fn build_wand_craft_graph_with_desec_evals(
                         provenance: Provenance::Desecrated,
                     };
                     let Ok(aid) = cat.intern_starting_affix(pool, spec) else {
-                        continue;
+                        incomplete = true;
+                        break;
                     };
-                    if let Some(next_key) = curr_key.with_added_affix(fam.slot, aid)
-                        && let Some(next_sid) = register_root_state(
-                            next_key,
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        )
-                    {
+                    let Some(next_key) = curr_key.with_added_affix(fam.slot, aid) else {
+                        incomplete = true;
+                        break;
+                    };
+                    if let Some(next_sid) = register_root_state(
+                        next_key,
+                        &mut states,
+                        &mut key_to_state,
+                        &mut heaps,
+                        &mut truncated,
+                        &cat.affix_defs,
+                    ) {
                         variants.push((next_sid, prob));
+                    } else if has_repeatable_hub {
+                        // Preserve full probability mass conservatively via HUB_MARKET_STATE so a
+                        // truncated miss roll NEVER renormalizes a partial hit into `is_goal = true`!
+                        variants.push((HUB_MARKET_STATE, prob));
+                    } else {
+                        incomplete = true;
+                        break;
                     }
                 }
-                extra_eval_states.push(variants);
+                if incomplete {
+                    extra_eval_states.push(Vec::new());
+                } else {
+                    extra_eval_states.push(variants);
+                }
             }
         }
     }
@@ -2412,6 +2834,7 @@ fn build_wand_craft_graph_with_desec_evals(
     // Goal-guided best-first expansion (round-robin across entry roots).
     let mut item_actions: Vec<Vec<PendingAction>> = Vec::new();
     let max_alchemy_intermediate = config.max_states.max(256);
+    let has_hub = !hub_actions.is_empty();
     let mut next_root = 0usize;
     while let Some((root_idx, sid)) = pop_next_best(&mut heaps, &mut next_root) {
         let local_idx = (sid - FIRST_ITEM_STATE) as usize;
@@ -2422,7 +2845,7 @@ fn build_wand_craft_graph_with_desec_evals(
         let mut acts: Vec<PendingAction> = Vec::new();
 
         // Explicit Restart -> HUB_MARKET (never back to START!).
-        if !hub_actions.is_empty() {
+        if has_hub {
             acts.push(PendingAction {
                 kind: ActionKind::Stochastic,
                 currency_id: zero_cid,
@@ -2459,39 +2882,49 @@ fn build_wand_craft_graph_with_desec_evals(
             if dist.is_empty() {
                 return;
             }
-            // Atomic capacity pre-check: never partially allocate state slots for an action
-            // that cannot fit completely within `config.max_states`!
-            let mut unseen_count = 0usize;
-            for (nk, w) in &dist {
-                if *w <= 0.0 {
-                    continue;
-                }
-                if !pool.goal.is_satisfied(*nk, affix_defs) && !key_to_state.contains_key(nk) {
-                    unseen_count += 1;
+            // Aggregate probability by canonical `ItemKey` before classifying known vs unseen.
+            let mut merged: BTreeMap<u128, (ItemKey, f64)> = BTreeMap::new();
+            for (nk, w) in dist {
+                if w > 0.0 {
+                    merged.entry(nk.raw()).or_insert((nk, 0.0)).1 += w;
                 }
             }
-            if states.len().saturating_add(unseen_count) > config.max_states {
-                *truncated = true;
+            if merged.is_empty() {
                 return;
             }
 
-            let mut outcomes: Vec<Outcome> = Vec::with_capacity(dist.len());
-            let mut sum_w = 0.0f64;
-            for (nk, w) in dist {
-                if w <= 0.0 {
-                    continue;
+            let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
+            let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+            for (_, (nk, w)) in merged {
+                if pool.goal.is_satisfied(nk, affix_defs) {
+                    known_or_goal.push((GOAL_STATE, w));
+                } else if let Some(&existing_sid) = key_to_state.get(&nk) {
+                    known_or_goal.push((existing_sid, w));
+                } else {
+                    let prio = goal_progress_priority(&pool.goal, nk, affix_defs);
+                    unseen.push((nk, w, prio));
                 }
-                let Some(next_sid) = register_item_state(
-                    nk,
-                    root_idx,
-                    states,
-                    key_to_state,
-                    heaps,
-                    truncated,
-                    affix_defs,
-                ) else {
+            }
+
+            let rem_slots = config.max_states.saturating_sub(states.len());
+            if unseen.len() > rem_slots {
+                *truncated = true;
+                if !has_hub {
+                    // Without a repeatable market hub, HUB_MARKET is a dead end; drop atomically.
                     return;
-                };
+                }
+                // Keep goal-closest & highest-probability unseen outcomes first; collapse the
+                // unexpanded tail cleanly into HUB_MARKET_STATE (conservative upper bound!).
+                unseen.sort_unstable_by(|a, b| {
+                    a.2.cmp(&b.2)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| a.0.raw().cmp(&b.0.raw()))
+                });
+            }
+
+            let mut outcomes: Vec<Outcome> = Vec::with_capacity(known_or_goal.len() + unseen.len());
+            let mut sum_w = 0.0f64;
+            let mut add_outcome = |next_sid: u32, w: f64| {
                 if let Some(existing) = outcomes.iter_mut().find(|o| o.next_state == next_sid) {
                     existing.weight += w;
                 } else {
@@ -2501,8 +2934,31 @@ fn build_wand_craft_graph_with_desec_evals(
                     });
                 }
                 sum_w += w;
+            };
+
+            for (ns, w) in known_or_goal {
+                add_outcome(ns, w);
             }
+            for (nk, w, _) in unseen {
+                let next_sid = register_item_state(
+                    nk,
+                    root_idx,
+                    states,
+                    key_to_state,
+                    heaps,
+                    truncated,
+                    affix_defs,
+                )
+                .unwrap_or(HUB_MARKET_STATE);
+                add_outcome(next_sid, w);
+            }
+
             if sum_w <= 0.0 || outcomes.is_empty() {
+                return;
+            }
+            // Paying positive currency to land 100% on HUB_MARKET_STATE is strictly dominated
+            // by the 0-cost `restart -> HUB_MARKET_STATE` edge.
+            if has_hub && outcomes.len() == 1 && outcomes[0].next_state == HUB_MARKET_STATE {
                 return;
             }
             for o in &mut outcomes {
@@ -2527,52 +2983,88 @@ fn build_wand_craft_graph_with_desec_evals(
         let p_cnt = key.prefix_count();
         let s_cnt = key.suffix_count();
         let open_slots = 6usize.saturating_sub(total_mods);
+        let dist_cap = |st_len: usize| -> usize {
+            if has_hub {
+                usize::MAX
+            } else {
+                config.max_states.saturating_sub(st_len)
+            }
+        };
 
         match rarity {
             Rarity::Normal => {
-                // Transmute: Normal -> Magic 1 mod.
+                // Transmute family (Perfect 70 -> Greater 44 -> Standard 0): Normal -> Magic 1 mod.
                 let magic_base = key.with_flags(key.flags().set_rarity(Rarity::Magic));
-                let transmute_dist = cat.add_one_mod_distribution(magic_base, None, 0, None, 1);
-                push_stochastic(
-                    transmute_dist,
-                    &[(CraftCurrency::Transmute, 1.0)],
-                    "transmute".to_owned(),
-                    "Orb of Transmutation".to_owned(),
-                    "Сфера превращения".to_owned(),
-                    &mut states,
-                    &mut key_to_state,
-                    &mut heaps,
-                    &mut truncated,
-                    &cat.affix_defs,
-                );
-
-                // Alchemy: Normal -> Rare 4 mods (broadest; placed after Transmute).
-                let rem_cap = config.max_states.saturating_sub(states.len());
-                if let Some(alch_dist) = cat.alchemy_distribution(
-                    key,
-                    max_alchemy_intermediate,
-                    rem_cap,
-                    &key_to_state,
-                    &pool.goal,
-                ) {
+                let transmute_tiers = [
+                    (
+                        CraftCurrency::PerfectTransmute,
+                        pool.perfect_magic_min_ilvl,
+                        "perfect_transmute",
+                        "Perfect Orb of Transmutation",
+                        "Совершенная сфера превращения",
+                    ),
+                    (
+                        CraftCurrency::GreaterTransmute,
+                        pool.greater_magic_min_ilvl,
+                        "greater_transmute",
+                        "Greater Orb of Transmutation",
+                        "Великая сфера превращения",
+                    ),
+                    (
+                        CraftCurrency::Transmute,
+                        0u8,
+                        "transmute",
+                        "Orb of Transmutation",
+                        "Сфера превращения",
+                    ),
+                ];
+                for (orb, min_ilvl, slug, en, ru) in transmute_tiers {
+                    let dist = cat.add_one_mod_distribution(magic_base, None, min_ilvl, None, 1);
                     push_stochastic(
-                        alch_dist,
-                        &[(CraftCurrency::Alchemy, 1.0)],
-                        "alchemy".to_owned(),
-                        "Orb of Alchemy".to_owned(),
-                        "Сфера алхимии".to_owned(),
+                        dist,
+                        &[(orb, 1.0)],
+                        slug.to_owned(),
+                        en.to_owned(),
+                        ru.to_owned(),
                         &mut states,
                         &mut key_to_state,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
                     );
+                }
+
+                // Alchemy: Normal -> Rare 4 mods (broadest; placed after Transmute).
+                let rem_cap = config.max_states.saturating_sub(states.len());
+                if rem_cap > 0 {
+                    if let Some(alch_dist) = cat.alchemy_distribution(
+                        key,
+                        max_alchemy_intermediate,
+                        rem_cap,
+                        &key_to_state,
+                        &pool.goal,
+                    ) {
+                        push_stochastic(
+                            alch_dist,
+                            &[(CraftCurrency::Alchemy, 1.0)],
+                            "alchemy".to_owned(),
+                            "Orb of Alchemy".to_owned(),
+                            "Сфера алхимии".to_owned(),
+                            &mut states,
+                            &mut key_to_state,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        );
+                    } else {
+                        truncated = true;
+                    }
                 } else {
                     truncated = true;
                 }
             }
             Rarity::Magic => {
-                // Narrowest Magic actions first: Annul -> Essences -> Augment -> Regal -> Alchemy.
+                // Narrowest Magic actions first: Annul -> Essences -> Augment -> Regal/Coronation -> Alchemy.
                 let rem = cat.removable_slots(key, None);
                 if !rem.is_empty() {
                     let p_rem = 1.0 / (rem.len() as f64);
@@ -2596,7 +3088,7 @@ fn build_wand_craft_graph_with_desec_evals(
                     );
                 }
 
-                // Essences (0.3/0.4 Lesser/Normal/Greater: Magic -> Rare + guaranteed or uniform multi-target mod).
+                // Essences (0.3–0.5 Lesser/Normal/Greater: Magic -> Rare + guaranteed mod).
                 let rare_key = key.with_flags(key.flags().set_rarity(Rarity::Rare));
                 let (present_groups, pg_len) = cat.present_all_groups(key);
                 let present = &present_groups[..pg_len];
@@ -2645,25 +3137,191 @@ fn build_wand_craft_graph_with_desec_evals(
                     );
                 }
 
-                // Augment (when 1 mod on Magic -> 2 mods: 1P + 1S).
+                // Augment family (Perfect 70 -> Greater 44 -> Standard 0): Magic < 2 mods -> +1 mod.
                 if total_mods < 2 {
-                    let rem_cap = config.max_states.saturating_sub(states.len());
-                    if let Some(aug_dist) = cat.add_one_mod_distribution_bounded(
-                        key,
+                    let augment_tiers = [
+                        (
+                            CraftCurrency::PerfectAugment,
+                            pool.perfect_magic_min_ilvl,
+                            "perfect_augment",
+                            "Perfect Orb of Augmentation",
+                            "Совершенная сфера усиления",
+                        ),
+                        (
+                            CraftCurrency::GreaterAugment,
+                            pool.greater_magic_min_ilvl,
+                            "greater_augment",
+                            "Greater Orb of Augmentation",
+                            "Великая сфера усиления",
+                        ),
+                        (
+                            CraftCurrency::Augment,
+                            0u8,
+                            "augment",
+                            "Orb of Augmentation",
+                            "Сфера усиления",
+                        ),
+                    ];
+                    for (orb, min_ilvl, slug, en, ru) in augment_tiers {
+                        let rem_cap = dist_cap(states.len());
+                        if let Some(aug_dist) = cat.add_one_mod_distribution_bounded(
+                            key,
+                            None,
+                            min_ilvl,
+                            None,
+                            1,
+                            rem_cap,
+                            &key_to_state,
+                            &pool.goal,
+                        ) {
+                            push_stochastic(
+                                aug_dist,
+                                &[(orb, 1.0)],
+                                slug.to_owned(),
+                                en.to_owned(),
+                                ru.to_owned(),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+
+                // Regal & Coronation family (Perfect 50 -> Greater 35 -> Standard 0): Magic -> Rare + 1 mod.
+                let regal_tiers = [
+                    (
+                        CraftCurrency::PerfectRegal,
+                        pool.perfect_exalt_min_ilvl,
+                        "perfect_regal",
+                        "Perfect Regal Orb",
+                        "Совершенная сфера царей",
+                    ),
+                    (
+                        CraftCurrency::GreaterRegal,
+                        pool.greater_exalt_min_ilvl,
+                        "greater_regal",
+                        "Greater Regal Orb",
+                        "Великая сфера царей",
+                    ),
+                    (
+                        CraftCurrency::Regal,
+                        0u8,
+                        "regal",
+                        "Regal Orb",
+                        "Сфера царей",
+                    ),
+                ];
+                let active_tags = key.combined_tag_mask(&cat.affix_defs);
+                for (orb, min_ilvl, slug, en, ru) in regal_tiers {
+                    // Omen of Homogenising Coronation (legacy; gated by `allow_homogenising`).
+                    if pool.allow_homogenising && active_tags != 0 {
+                        let rem_cap = dist_cap(states.len());
+                        if let Some(dist_hc) = cat.add_one_mod_distribution_bounded(
+                            rare_key,
+                            None,
+                            min_ilvl,
+                            Some(active_tags),
+                            3,
+                            rem_cap,
+                            &key_to_state,
+                            &pool.goal,
+                        ) {
+                            push_stochastic(
+                                dist_hc,
+                                &[(CraftCurrency::OmenHomogenisingCoronation, 1.0), (orb, 1.0)],
+                                format!("homogenising_coronation_{slug}"),
+                                format!("Omen of Homogenising Coronation + {en}"),
+                                format!("Предзн. однородной коронации + {ru}"),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                        } else {
+                            truncated = true;
+                        }
+                    }
+
+                    // Omen of Sinistral Coronation (Regal adds strictly Prefix on Rare).
+                    let rem_cap = dist_cap(states.len());
+                    if let Some(dist_sc) = cat.add_one_mod_distribution_bounded(
+                        rare_key,
+                        Some(AffixSlot::Prefix),
+                        min_ilvl,
                         None,
-                        0,
-                        None,
-                        1,
+                        3,
                         rem_cap,
                         &key_to_state,
                         &pool.goal,
                     ) {
                         push_stochastic(
-                            aug_dist,
-                            &[(CraftCurrency::Augment, 1.0)],
-                            "augment".to_owned(),
-                            "Orb of Augmentation".to_owned(),
-                            "Сфера усиления".to_owned(),
+                            dist_sc,
+                            &[(CraftCurrency::OmenSinistralCoronation, 1.0), (orb, 1.0)],
+                            format!("sinistral_coronation_{slug}"),
+                            format!("Omen of Sinistral Coronation + {en}"),
+                            format!("Предзн. левой коронации + {ru}"),
+                            &mut states,
+                            &mut key_to_state,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        );
+                    } else {
+                        truncated = true;
+                    }
+
+                    // Omen of Dextral Coronation (Regal adds strictly Suffix on Rare).
+                    let rem_cap = dist_cap(states.len());
+                    if let Some(dist_dc) = cat.add_one_mod_distribution_bounded(
+                        rare_key,
+                        Some(AffixSlot::Suffix),
+                        min_ilvl,
+                        None,
+                        3,
+                        rem_cap,
+                        &key_to_state,
+                        &pool.goal,
+                    ) {
+                        push_stochastic(
+                            dist_dc,
+                            &[(CraftCurrency::OmenDextralCoronation, 1.0), (orb, 1.0)],
+                            format!("dextral_coronation_{slug}"),
+                            format!("Omen of Dextral Coronation + {en}"),
+                            format!("Предзн. правой коронации + {ru}"),
+                            &mut states,
+                            &mut key_to_state,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        );
+                    } else {
+                        truncated = true;
+                    }
+
+                    // Plain Regal.
+                    let rem_cap = dist_cap(states.len());
+                    if let Some(regal_dist) = cat.add_one_mod_distribution_bounded(
+                        rare_key,
+                        None,
+                        min_ilvl,
+                        None,
+                        3,
+                        rem_cap,
+                        &key_to_state,
+                        &pool.goal,
+                    ) {
+                        push_stochastic(
+                            regal_dist,
+                            &[(orb, 1.0)],
+                            slug.to_owned(),
+                            en.to_owned(),
+                            ru.to_owned(),
                             &mut states,
                             &mut key_to_state,
                             &mut heaps,
@@ -2675,55 +3333,31 @@ fn build_wand_craft_graph_with_desec_evals(
                     }
                 }
 
-                // Regal: Magic -> Rare + 1 mod.
-                let rem_cap = config.max_states.saturating_sub(states.len());
-                if let Some(regal_dist) = cat.add_one_mod_distribution_bounded(
-                    rare_key,
-                    None,
-                    0,
-                    None,
-                    3,
-                    rem_cap,
-                    &key_to_state,
-                    &pool.goal,
-                ) {
-                    push_stochastic(
-                        regal_dist,
-                        &[(CraftCurrency::Regal, 1.0)],
-                        "regal".to_owned(),
-                        "Regal Orb".to_owned(),
-                        "Сфера царей".to_owned(),
-                        &mut states,
-                        &mut key_to_state,
-                        &mut heaps,
-                        &mut truncated,
-                        &cat.affix_defs,
-                    );
-                } else {
-                    truncated = true;
-                }
-
                 // Alchemy (0.3.1+): Magic -> Rare 4 mods (discards non-fractured magic mods).
                 let rem_cap = config.max_states.saturating_sub(states.len());
-                if let Some(alch_dist) = cat.alchemy_distribution(
-                    key,
-                    max_alchemy_intermediate,
-                    rem_cap,
-                    &key_to_state,
-                    &pool.goal,
-                ) {
-                    push_stochastic(
-                        alch_dist,
-                        &[(CraftCurrency::Alchemy, 1.0)],
-                        "alchemy_magic".to_owned(),
-                        "Orb of Alchemy (reroll Magic -> Rare)".to_owned(),
-                        "Сфера алхимии (переролл в редкий)".to_owned(),
-                        &mut states,
-                        &mut key_to_state,
-                        &mut heaps,
-                        &mut truncated,
-                        &cat.affix_defs,
-                    );
+                if rem_cap > 0 {
+                    if let Some(alch_dist) = cat.alchemy_distribution(
+                        key,
+                        max_alchemy_intermediate,
+                        rem_cap,
+                        &key_to_state,
+                        &pool.goal,
+                    ) {
+                        push_stochastic(
+                            alch_dist,
+                            &[(CraftCurrency::Alchemy, 1.0)],
+                            "alchemy_magic".to_owned(),
+                            "Orb of Alchemy (reroll Magic -> Rare)".to_owned(),
+                            "Сфера алхимии (переролл в редкий)".to_owned(),
+                            &mut states,
+                            &mut key_to_state,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        );
+                    } else {
+                        truncated = true;
+                    }
                 } else {
                     truncated = true;
                 }
@@ -2731,9 +3365,11 @@ fn build_wand_craft_graph_with_desec_evals(
             Rarity::Rare => {
                 // Narrowest Rare actions first so targeted/high-ilvl routes always fit before
                 // broad Chaos / 2-mod Exalt actions near `max_states`:
-                // 1) Divine, 2) Annul family, 3) Fracturing, 4) Perfect Essences,
+                // 1) Divine, 2) Annul & Omen of Light, 3) Fracturing, 4) Perfect Essences (+Crystallisation),
                 // 5) Exalt (Perfect -> Greater -> Standard; Homogenising/Sinistral/Dextral -> Plain),
-                // 6) Desecration, 7) Whittling & Chaos, 8) Omen of Greater Exaltation (2-mod).
+                // 6) Desecration (+Sinistral/Dextral Necromancy & Abyssal Echoes),
+                // 7) Chaos (+Whittling & Sinistral/Dextral Erasure, Perfect -> Greater -> Standard),
+                // 8) Omen of Greater Exaltation (2-mod).
 
                 // 1. Divine Orb (only when non-locked constrained roll_class mods exist on item).
                 let divine_dist = cat.divine_distribution(pool, key);
@@ -2752,8 +3388,34 @@ fn build_wand_craft_graph_with_desec_evals(
                     );
                 }
 
-                // 2. Annul family (<= 6 outcomes each).
+                // 2. Annul family & Omen of Light (<= 6 outcomes each).
                 let rem_all = cat.removable_slots(key, None);
+                let rem_p = cat.removable_slots(key, Some(AffixSlot::Prefix));
+                let rem_s = cat.removable_slots(key, Some(AffixSlot::Suffix));
+                let rem_desec = cat.desecrated_removable_slots(key);
+
+                if !rem_desec.is_empty() && rem_all.len() > rem_desec.len() {
+                    let pd = 1.0 / (rem_desec.len() as f64);
+                    let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                    for &(slot, idx) in &rem_desec {
+                        if let Some(nk) = key.with_removed_slot(slot, idx) {
+                            *acc.entry(nk).or_insert(0.0) += pd;
+                        }
+                    }
+                    push_stochastic(
+                        normalize_dist(acc),
+                        &[(CraftCurrency::OmenLight, 1.0), (CraftCurrency::Annul, 1.0)],
+                        "light_annul".to_owned(),
+                        "Omen of Light + Orb of Annulment".to_owned(),
+                        "Предзн. света + Сфера отмены".to_owned(),
+                        &mut states,
+                        &mut key_to_state,
+                        &mut heaps,
+                        &mut truncated,
+                        &cat.affix_defs,
+                    );
+                }
+
                 if !rem_all.is_empty() {
                     let p_rem = 1.0 / (rem_all.len() as f64);
                     let mut annul_acc: HashMap<ItemKey, f64> = HashMap::new();
@@ -2776,12 +3438,11 @@ fn build_wand_craft_graph_with_desec_evals(
                     );
                 }
 
-                // Omen of Sinistral Annulment (remove random non-fractured prefix).
-                let rem_p = cat.removable_slots(key, Some(AffixSlot::Prefix));
-                if !rem_p.is_empty() {
+                // Omen of Sinistral Annulment (remove random non-fractured prefix; only needed if suffixes also exist).
+                if !rem_p.is_empty() && !rem_s.is_empty() {
                     let pp = 1.0 / (rem_p.len() as f64);
                     let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                    for (slot, idx) in rem_p {
+                    for &(slot, idx) in &rem_p {
                         if let Some(nk) = key.with_removed_slot(slot, idx) {
                             *acc.entry(nk).or_insert(0.0) += pp;
                         }
@@ -2803,12 +3464,11 @@ fn build_wand_craft_graph_with_desec_evals(
                     );
                 }
 
-                // Omen of Dextral Annulment (remove random non-fractured suffix).
-                let rem_s = cat.removable_slots(key, Some(AffixSlot::Suffix));
-                if !rem_s.is_empty() {
+                // Omen of Dextral Annulment (remove random non-fractured suffix; only needed if prefixes also exist).
+                if !rem_s.is_empty() && !rem_p.is_empty() {
                     let ps = 1.0 / (rem_s.len() as f64);
                     let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                    for (slot, idx) in rem_s {
+                    for &(slot, idx) in &rem_s {
                         if let Some(nk) = key.with_removed_slot(slot, idx) {
                             *acc.entry(nk).or_insert(0.0) += ps;
                         }
@@ -2883,10 +3543,33 @@ fn build_wand_craft_graph_with_desec_evals(
                     }
                 }
 
-                // 4. Perfect / Corrupted Essences (replace 1 random non-fractured mod on Rare).
+                // 4. Perfect / Corrupted Essences (plain + Omen of Sinistral/Dextral Crystallisation).
                 if !rem_all.is_empty() {
                     let (present_groups, pg_len) = cat.present_all_groups(key);
                     let present = &present_groups[..pg_len];
+                    let crystallisation_modes = [
+                        (
+                            Some((
+                                CraftCurrency::OmenSinistralCrystallisation,
+                                AffixSlot::Prefix,
+                                "sinistral_crystallisation",
+                                "Omen of Sinistral Crystallisation",
+                                "Предзн. левой кристаллизации",
+                            )),
+                            rem_p.as_slice(),
+                        ),
+                        (
+                            Some((
+                                CraftCurrency::OmenDextralCrystallisation,
+                                AffixSlot::Suffix,
+                                "dextral_crystallisation",
+                                "Omen of Dextral Crystallisation",
+                                "Предзн. правой кристаллизации",
+                            )),
+                            rem_s.as_slice(),
+                        ),
+                        (None, rem_all.as_slice()),
+                    ];
                     for (e_idx, ess) in pool.essences.iter().enumerate() {
                         if ess.mode != EssenceMode::ReplaceOnRare {
                             continue;
@@ -2905,64 +3588,94 @@ fn build_wand_craft_graph_with_desec_evals(
                         if eligible_targets.is_empty() {
                             continue;
                         }
-                        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                        let mut valid_target_count = 0usize;
-                        for (mg, tier) in eligible_targets {
-                            let Some(fam) = pool.families.iter().find(|f| f.mod_group == mg) else {
-                                continue;
-                            };
-                            let variants =
-                                cat.essence_affix_variants_for_tier(pool, ess, fam, tier);
-                            if variants.is_empty() {
+                        for &(omen_opt, base_rem_slots) in &crystallisation_modes {
+                            if base_rem_slots.is_empty() {
                                 continue;
                             }
-                            let target_full = match fam.slot {
-                                AffixSlot::Prefix => p_cnt >= 3,
-                                AffixSlot::Suffix => s_cnt >= 3,
-                            };
-                            let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
-                                rem_all
-                                    .iter()
-                                    .copied()
-                                    .filter(|(sl, _)| *sl == fam.slot)
-                                    .collect()
-                            } else {
-                                rem_all.clone()
-                            };
-                            if eligible_rem.is_empty() {
+                            // Sinistral/Dextral Crystallisation is strictly dominated by plain Perfect Essence
+                            // when all removable mods already belong to that single side.
+                            if omen_opt.is_some() && base_rem_slots.len() == rem_all.len() {
                                 continue;
                             }
-                            valid_target_count += 1;
-                            let pr = 1.0 / (eligible_rem.len() as f64);
-                            for (slot, idx) in eligible_rem {
-                                if let Some(after_rm) = key.with_removed_slot(slot, idx) {
-                                    for &(eid, pv) in &variants {
-                                        if let Some(nk) = after_rm.with_added_affix(fam.slot, eid) {
-                                            *acc.entry(nk).or_insert(0.0) += pr * pv;
+                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                            let mut valid_target_count = 0usize;
+                            for &(mg, tier) in &eligible_targets {
+                                let Some(fam) = pool.families.iter().find(|f| f.mod_group == mg)
+                                else {
+                                    continue;
+                                };
+                                let variants =
+                                    cat.essence_affix_variants_for_tier(pool, ess, fam, tier);
+                                if variants.is_empty() {
+                                    continue;
+                                }
+                                let target_full = match fam.slot {
+                                    AffixSlot::Prefix => p_cnt >= 3,
+                                    AffixSlot::Suffix => s_cnt >= 3,
+                                };
+                                // If target side is full (3/3), removal MUST free a slot on that
+                                // exact side (e.g. Dextral Crystallisation cannot free a Prefix!).
+                                let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
+                                    base_rem_slots
+                                        .iter()
+                                        .copied()
+                                        .filter(|(sl, _)| *sl == fam.slot)
+                                        .collect()
+                                } else {
+                                    base_rem_slots.to_vec()
+                                };
+                                if eligible_rem.is_empty() {
+                                    continue;
+                                }
+                                valid_target_count += 1;
+                                let pr = 1.0 / (eligible_rem.len() as f64);
+                                for (slot, idx) in eligible_rem {
+                                    if let Some(after_rm) = key.with_removed_slot(slot, idx) {
+                                        for &(eid, pv) in &variants {
+                                            if let Some(nk) =
+                                                after_rm.with_added_affix(fam.slot, eid)
+                                            {
+                                                *acc.entry(nk).or_insert(0.0) += pr * pv;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            if valid_target_count == 0 {
+                                continue;
+                            }
+                            if let Some((omen_cur, _, o_slug, o_en, o_ru)) = omen_opt {
+                                push_stochastic(
+                                    normalize_dist(acc),
+                                    &[(omen_cur, 1.0), (CraftCurrency::Essence(e_idx as u16), 1.0)],
+                                    format!("{o_slug}_essence_{}", ess.id),
+                                    format!("{o_en} + {}", ess.name_en),
+                                    format!("{o_ru} + {}", ess.name_ru),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            } else {
+                                push_stochastic(
+                                    normalize_dist(acc),
+                                    &[(CraftCurrency::Essence(e_idx as u16), 1.0)],
+                                    format!("essence_{}", ess.id),
+                                    ess.name_en.clone(),
+                                    ess.name_ru.clone(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            }
                         }
-                        if valid_target_count == 0 {
-                            continue;
-                        }
-                        push_stochastic(
-                            normalize_dist(acc),
-                            &[(CraftCurrency::Essence(e_idx as u16), 1.0)],
-                            format!("essence_{}", ess.id),
-                            ess.name_en.clone(),
-                            ess.name_ru.clone(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
                     }
                 }
 
-                // 5. Exalt family (Perfect -> Greater -> Standard; targeted Omens before Plain).
+                // 5. Exalt family (Perfect 50 -> Greater 35 -> Standard 0; targeted Omens before Plain).
                 let exalt_tiers = [
                     (
                         CraftCurrency::PerfectExalted,
@@ -2976,7 +3689,7 @@ fn build_wand_craft_graph_with_desec_evals(
                         pool.greater_exalt_min_ilvl,
                         "greater_exalt",
                         "Greater Exalted Orb",
-                        "Большая сфера возвышения",
+                        "Великая сфера возвышения",
                     ),
                     (
                         CraftCurrency::Exalted,
@@ -2990,9 +3703,9 @@ fn build_wand_craft_graph_with_desec_evals(
                 if open_slots > 0 {
                     let active_tags = key.combined_tag_mask(&cat.affix_defs);
                     for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
-                        // Omen of Homogenising Exaltation (narrowest pool: shared tags).
+                        // Omen of Homogenising Exaltation (legacy; gated by `allow_homogenising`).
                         if pool.allow_homogenising && active_tags != 0 {
-                            let rem_cap = config.max_states.saturating_sub(states.len());
+                            let rem_cap = dist_cap(states.len());
                             if let Some(dist_h) = cat.add_one_mod_distribution_bounded(
                                 key,
                                 None,
@@ -3020,9 +3733,9 @@ fn build_wand_craft_graph_with_desec_evals(
                             }
                         }
 
-                        // Omen of Sinistral Exaltation (Prefix only).
-                        if p_cnt < 3 {
-                            let rem_cap = config.max_states.saturating_sub(states.len());
+                        // Omen of Sinistral Exaltation (Prefix only; only non-dominated when suffixes are also open).
+                        if p_cnt < 3 && s_cnt < 3 {
+                            let rem_cap = dist_cap(states.len());
                             if let Some(dist_p) = cat.add_one_mod_distribution_bounded(
                                 key,
                                 Some(AffixSlot::Prefix),
@@ -3050,9 +3763,9 @@ fn build_wand_craft_graph_with_desec_evals(
                             }
                         }
 
-                        // Omen of Dextral Exaltation (Suffix only).
-                        if s_cnt < 3 {
-                            let rem_cap = config.max_states.saturating_sub(states.len());
+                        // Omen of Dextral Exaltation (Suffix only; only non-dominated when prefixes are also open).
+                        if s_cnt < 3 && p_cnt < 3 {
+                            let rem_cap = dist_cap(states.len());
                             if let Some(dist_s) = cat.add_one_mod_distribution_bounded(
                                 key,
                                 Some(AffixSlot::Suffix),
@@ -3081,7 +3794,7 @@ fn build_wand_craft_graph_with_desec_evals(
                         }
 
                         // Plain Exalt.
-                        let rem_cap = config.max_states.saturating_sub(states.len());
+                        let rem_cap = dist_cap(states.len());
                         if let Some(dist) = cat.add_one_mod_distribution_bounded(
                             key,
                             None,
@@ -3110,220 +3823,490 @@ fn build_wand_craft_graph_with_desec_evals(
                     }
                 }
 
-                // 6. Abyssal Desecration (Well of Souls): exact ActionKind::DesecrationChoose3!
+                // 6. Abyssal Desecration (Well of Souls):
+                //    - Omen of Sinistral / Dextral Necromancy (Prefix-only / Suffix-only)
+                //    - Plain Abyssal Bone (any open slot)
+                //    - Omen of Abyssal Echoes combined with each of the above (`DesecrationChoose3Echo`)!
                 // CRITICAL: ONE outcome per distinct `(mod_group, tier)`. Multi-roll-class options
                 // transition through a dedicated 0-cost roll-resolution state so Choose-3-of-N
-                // never inflates unveil probabilities.
-                let mut pending_desecration: Option<Vec<Outcome>> = None;
+                // never inflates unveil probabilities; unadmitted options redirect individually
+                // to `HUB_MARKET_STATE` (never merged!) to preserve exact Plackett-Luce draws.
+                let mut pending_desecrations: Vec<(Option<AffixSlot>, Vec<Outcome>)> = Vec::new();
                 if pool.allow_desecration && open_slots > 0 && !cat.has_desecrated(key) {
-                    let opts = cat.desecration_options(key);
-                    if !opts.is_empty() {
-                        // Atomic capacity pre-check (including any ResolveRoll intermediate states).
-                        let mut unseen_keys: std::collections::HashSet<ItemKey> =
-                            std::collections::HashSet::new();
-                        let mut resolve_states_needed = 0usize;
-                        for (variants, _) in &opts {
-                            if variants.len() > 1 {
-                                resolve_states_needed += 1;
-                            }
-                            for &(nk, _) in variants {
-                                if !pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                    && !key_to_state.contains_key(&nk)
-                                {
-                                    unseen_keys.insert(nk);
+                    let mut slot_modes: Vec<Option<AffixSlot>> = Vec::with_capacity(3);
+                    // Sinistral/Dextral Necromancy only differ from plain Desecration when BOTH sides are open.
+                    if p_cnt < 3 && s_cnt < 3 {
+                        slot_modes.push(Some(AffixSlot::Prefix));
+                        slot_modes.push(Some(AffixSlot::Suffix));
+                    }
+                    slot_modes.push(None);
+
+                    for slot_filter in slot_modes {
+                        let opts = cat.desecration_options(key, slot_filter);
+                        if opts.is_empty() {
+                            continue;
+                        }
+                        if !has_hub {
+                            let mut unseen_keys: std::collections::HashSet<ItemKey> =
+                                std::collections::HashSet::new();
+                            let mut resolve_states_needed = 0usize;
+                            for (variants, _) in &opts {
+                                if variants.len() > 1 {
+                                    resolve_states_needed += 1;
+                                }
+                                for &(nk, _) in variants {
+                                    if !pool.goal.is_satisfied(nk, &cat.affix_defs)
+                                        && !key_to_state.contains_key(&nk)
+                                    {
+                                        unseen_keys.insert(nk);
+                                    }
                                 }
                             }
+                            if states
+                                .len()
+                                .saturating_add(unseen_keys.len())
+                                .saturating_add(resolve_states_needed)
+                                > config.max_states
+                            {
+                                truncated = true;
+                                continue;
+                            }
                         }
-                        if states
-                            .len()
-                            .saturating_add(unseen_keys.len())
-                            .saturating_add(resolve_states_needed)
-                            > config.max_states
-                        {
-                            truncated = true;
-                        } else {
-                            let mut outcomes = Vec::with_capacity(opts.len());
-                            for (variants, w) in opts {
-                                if variants.len() == 1 {
-                                    if let Some(next_sid) = register_item_state(
-                                        variants[0].0,
+
+                        // Rank unveil options so goal-closest options are admitted first when near cap.
+                        let mut indexed_opts: Vec<(usize, (u8, u8), f64)> = opts
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (variants, w))| {
+                                let best_prio = variants
+                                    .iter()
+                                    .map(|(nk, _)| {
+                                        goal_progress_priority(&pool.goal, *nk, &cat.affix_defs)
+                                    })
+                                    .min()
+                                    .unwrap_or((u8::MAX, u8::MAX));
+                                (i, best_prio, *w)
+                            })
+                            .collect();
+                        indexed_opts.sort_unstable_by(|a, b| {
+                            a.1.cmp(&b.1)
+                                .then_with(|| b.2.total_cmp(&a.2))
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+
+                        let mut outcomes = Vec::with_capacity(opts.len());
+                        for (opt_idx, _, _) in indexed_opts {
+                            let (ref variants, w) = opts[opt_idx];
+                            if variants.len() == 1 {
+                                let next_sid = register_item_state(
+                                    variants[0].0,
+                                    root_idx,
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                )
+                                .unwrap_or(HUB_MARKET_STATE);
+                                outcomes.push(Outcome {
+                                    next_state: next_sid,
+                                    weight: w,
+                                });
+                            } else if states.len() < config.max_states {
+                                // Reserve the ResolveRoll state slot first, then admit variants.
+                                let resolve_sid = states.len() as u32;
+                                states.push(ItemKey::default());
+                                let mut var_outcomes: Vec<Outcome> =
+                                    Vec::with_capacity(variants.len());
+                                let mut sum_p = 0.0f64;
+                                for &(nk, p) in variants {
+                                    let ns = register_item_state(
+                                        nk,
                                         root_idx,
                                         &mut states,
                                         &mut key_to_state,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
-                                    ) {
-                                        outcomes.push(Outcome {
-                                            next_state: next_sid,
-                                            weight: w,
+                                    )
+                                    .unwrap_or(HUB_MARKET_STATE);
+                                    if let Some(ex) =
+                                        var_outcomes.iter_mut().find(|o| o.next_state == ns)
+                                    {
+                                        ex.weight += p;
+                                    } else {
+                                        var_outcomes.push(Outcome {
+                                            next_state: ns,
+                                            weight: p,
                                         });
                                     }
-                                } else {
-                                    // Allocate intermediate ResolveRoll state with 0-cost transition.
-                                    let mut var_outcomes: Vec<Outcome> =
-                                        Vec::with_capacity(variants.len());
-                                    let mut sum_p = 0.0f64;
-                                    for (nk, p) in variants {
-                                        if let Some(ns) = register_item_state(
-                                            nk,
-                                            root_idx,
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        ) {
-                                            if let Some(ex) =
-                                                var_outcomes.iter_mut().find(|o| o.next_state == ns)
-                                            {
-                                                ex.weight += p;
-                                            } else {
-                                                var_outcomes.push(Outcome {
-                                                    next_state: ns,
-                                                    weight: p,
-                                                });
-                                            }
-                                            sum_p += p;
-                                        }
-                                    }
-                                    if sum_p > 0.0 && !var_outcomes.is_empty() {
-                                        for o in &mut var_outcomes {
-                                            o.weight /= sum_p;
-                                        }
-                                        let resolve_sid = states.len() as u32;
-                                        states.push(ItemKey::default());
-                                        let r_local = (resolve_sid - FIRST_ITEM_STATE) as usize;
-                                        if item_actions.len() <= r_local {
-                                            item_actions.resize_with(r_local + 1, Vec::new);
-                                        }
-                                        item_actions[r_local] = vec![PendingAction {
-                                            kind: ActionKind::Stochastic,
-                                            currency_id: zero_cid,
-                                            outcomes: var_outcomes,
-                                            meta: ActionMeta {
-                                                id: "resolve_desecration_roll".to_owned(),
-                                                name_en: "Resolve Desecration mod roll".to_owned(),
-                                                name_ru: "Определение ролла осквернённого мода"
-                                                    .to_owned(),
-                                                entry_offer_id: None,
-                                            },
-                                        }];
-                                        outcomes.push(Outcome {
-                                            next_state: resolve_sid,
-                                            weight: w,
-                                        });
-                                    }
+                                    sum_p += p;
                                 }
+                                if sum_p > 0.0 && !var_outcomes.is_empty() {
+                                    for o in &mut var_outcomes {
+                                        o.weight /= sum_p;
+                                    }
+                                    let r_local = (resolve_sid - FIRST_ITEM_STATE) as usize;
+                                    if item_actions.len() <= r_local {
+                                        item_actions.resize_with(r_local + 1, Vec::new);
+                                    }
+                                    item_actions[r_local] = vec![PendingAction {
+                                        kind: ActionKind::Stochastic,
+                                        currency_id: zero_cid,
+                                        outcomes: var_outcomes,
+                                        meta: ActionMeta {
+                                            id: "resolve_desecration_roll".to_owned(),
+                                            name_en: "Resolve Desecration mod roll".to_owned(),
+                                            name_ru: "Определение ролла осквернённого мода"
+                                                .to_owned(),
+                                            entry_offer_id: None,
+                                        },
+                                    }];
+                                    outcomes.push(Outcome {
+                                        next_state: resolve_sid,
+                                        weight: w,
+                                    });
+                                } else {
+                                    outcomes.push(Outcome {
+                                        next_state: HUB_MARKET_STATE,
+                                        weight: w,
+                                    });
+                                }
+                            } else {
+                                truncated = true;
+                                outcomes.push(Outcome {
+                                    next_state: HUB_MARKET_STATE,
+                                    weight: w,
+                                });
                             }
-                            if !outcomes.is_empty() {
-                                pending_desecration = Some(outcomes);
-                            }
+                        }
+                        let has_non_hub = outcomes.iter().any(|o| o.next_state != HUB_MARKET_STATE);
+                        if !outcomes.is_empty() && (!has_hub || has_non_hub) {
+                            pending_desecrations.push((slot_filter, outcomes));
                         }
                     }
                 }
 
-                // 7. Omen of Whittling + Chaos & plain Chaos.
+                // 7. Chaos family (Perfect 50 -> Greater 35 -> Standard 0):
+                //    Precompute per-slot removal->add distributions ONCE per tier, then combine
+                //    exact subsets for Whittling, Sinistral/Dextral Erasure, and Plain Chaos.
                 if !rem_all.is_empty() {
-                    // Omen of Whittling + Chaos (removes lowest-ilvl non-fractured mod, uniform on ties).
+                    let chaos_tiers = [
+                        (
+                            CraftCurrency::PerfectChaos,
+                            pool.perfect_exalt_min_ilvl,
+                            "perfect_chaos",
+                            "Perfect Chaos Orb",
+                            "Совершенная сфера хаоса",
+                        ),
+                        (
+                            CraftCurrency::GreaterChaos,
+                            pool.greater_exalt_min_ilvl,
+                            "greater_chaos",
+                            "Greater Chaos Orb",
+                            "Великая сфера хаоса",
+                        ),
+                        (
+                            CraftCurrency::Chaos,
+                            0u8,
+                            "chaos",
+                            "Chaos Orb",
+                            "Сфера хаоса",
+                        ),
+                    ];
                     let whit_slots = cat.whittling_removable_slots(key);
-                    if !whit_slots.is_empty() {
-                        let rem_cap = config.max_states.saturating_sub(states.len());
-                        if let Some(whit_dist) = cat.reroll_slots_distribution_bounded(
-                            key,
-                            &whit_slots,
-                            rem_cap,
-                            &key_to_state,
-                            &pool.goal,
-                        ) {
+                    let use_whit = !whit_slots.is_empty() && whit_slots.len() < rem_all.len();
+                    let use_side_erasure = !rem_p.is_empty() && !rem_s.is_empty();
+
+                    for (orb, min_ilvl, slug, en, ru) in chaos_tiers {
+                        if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
+                            continue;
+                        }
+                        let rem_cap = dist_cap(states.len());
+                        let mut per_slot = Vec::with_capacity(rem_all.len());
+                        let mut any_aborted = false;
+                        for &(slot, idx) in &rem_all {
+                            let Some(after_rm) = key.with_removed_slot(slot, idx) else {
+                                continue;
+                            };
+                            if let Some(added) = cat.add_one_mod_distribution_bounded(
+                                after_rm,
+                                None,
+                                min_ilvl,
+                                None,
+                                3,
+                                rem_cap,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                let dist_slot = if added.is_empty() {
+                                    vec![(after_rm, 1.0)]
+                                } else {
+                                    added
+                                };
+                                per_slot.push((slot, idx, dist_slot));
+                            } else {
+                                any_aborted = true;
+                                truncated = true;
+                                break;
+                            }
+                        }
+                        if any_aborted || per_slot.is_empty() {
+                            continue;
+                        }
+
+                        let combine_subset =
+                            |pred: &dyn Fn(AffixSlot, usize) -> bool| -> Vec<(ItemKey, f64)> {
+                                let mut count = 0usize;
+                                for &(sl, ix, _) in &per_slot {
+                                    if pred(sl, ix) {
+                                        count += 1;
+                                    }
+                                }
+                                if count == 0 {
+                                    return Vec::new();
+                                }
+                                let p_rem = 1.0 / (count as f64);
+                                let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                                for (sl, ix, dist_slot) in &per_slot {
+                                    if !pred(*sl, *ix) {
+                                        continue;
+                                    }
+                                    for &(nk, p_add) in dist_slot {
+                                        let contrib = p_rem * p_add;
+                                        if contrib > 0.0 {
+                                            *acc.entry(nk).or_insert(0.0) += contrib;
+                                        }
+                                    }
+                                }
+                                normalize_dist(acc)
+                            };
+
+                        // Omen of Whittling + Chaos tier (only when `allow_whittling == true` and strict subset).
+                        if use_whit {
+                            let whit_dist =
+                                combine_subset(&|sl, ix| whit_slots.contains(&(sl, ix)));
                             push_stochastic(
                                 whit_dist,
-                                &[
-                                    (CraftCurrency::OmenWhittling, 1.0),
-                                    (CraftCurrency::Chaos, 1.0),
-                                ],
-                                "whittling_chaos".to_owned(),
-                                "Omen of Whittling + Chaos Orb".to_owned(),
-                                "Предзнаменование обтачивания + Сфера хаоса".to_owned(),
+                                &[(CraftCurrency::OmenWhittling, 1.0), (orb, 1.0)],
+                                format!("whittling_{slug}"),
+                                format!("Omen of Whittling + {en}"),
+                                format!("Предзнаменование обтачивания + {ru}"),
                                 &mut states,
                                 &mut key_to_state,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
                             );
-                        } else {
-                            truncated = true;
                         }
-                    }
 
-                    let rem_cap = config.max_states.saturating_sub(states.len());
-                    if let Some(chaos_dist) = cat.reroll_slots_distribution_bounded(
-                        key,
-                        &rem_all,
-                        rem_cap,
-                        &key_to_state,
-                        &pool.goal,
-                    ) {
+                        // Omen of Sinistral / Dextral Erasure + Chaos tier (only when both sides have removable mods).
+                        if use_side_erasure {
+                            let se_dist = combine_subset(&|sl, _| sl == AffixSlot::Prefix);
+                            push_stochastic(
+                                se_dist,
+                                &[(CraftCurrency::OmenSinistralErasure, 1.0), (orb, 1.0)],
+                                format!("sinistral_erasure_{slug}"),
+                                format!("Omen of Sinistral Erasure + {en}"),
+                                format!("Предзн. левого стирания + {ru}"),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                            let de_dist = combine_subset(&|sl, _| sl == AffixSlot::Suffix);
+                            push_stochastic(
+                                de_dist,
+                                &[(CraftCurrency::OmenDextralErasure, 1.0), (orb, 1.0)],
+                                format!("dextral_erasure_{slug}"),
+                                format!("Omen of Dextral Erasure + {en}"),
+                                format!("Предзн. правого стирания + {ru}"),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                        }
+
+                        // Plain Chaos tier.
+                        let chaos_dist = combine_subset(&|_, _| true);
                         push_stochastic(
                             chaos_dist,
-                            &[(CraftCurrency::Chaos, 1.0)],
-                            "chaos".to_owned(),
-                            "Chaos Orb".to_owned(),
-                            "Сфера хаоса".to_owned(),
+                            &[(orb, 1.0)],
+                            slug.to_owned(),
+                            en.to_owned(),
+                            ru.to_owned(),
                             &mut states,
                             &mut key_to_state,
                             &mut heaps,
                             &mut truncated,
                             &cat.affix_defs,
                         );
+                    }
+                }
+
+                // 8. Omen of Greater Exaltation (broadest: adds 2 mods sequentially; skip once at state cap
+                //    since single-step Exalt is always preserved and 2-mod O(M^2) expansion is redundant).
+                if open_slots >= 2 {
+                    let rem_cap = config.max_states.saturating_sub(states.len());
+                    if rem_cap > 0 {
+                        let two_mod_cap = rem_cap.min(256);
+                        for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
+                            if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
+                                continue;
+                            }
+                            if let Some(dist2) = cat.add_two_mods_distribution(
+                                key,
+                                min_ilvl,
+                                two_mod_cap,
+                                rem_cap,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                push_stochastic(
+                                    dist2,
+                                    &[(CraftCurrency::OmenGreaterExalt, 1.0), (orb, 1.0)],
+                                    format!("greater_omen_{slug}"),
+                                    format!("Omen of Greater Exaltation + {en}"),
+                                    format!("Предзн. великого возвышения + {ru}"),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            } else {
+                                truncated = true;
+                            }
+                        }
                     } else {
                         truncated = true;
                     }
                 }
 
-                // 8. Omen of Greater Exaltation (broadest: adds 2 mods sequentially).
-                if open_slots >= 2 {
-                    for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
-                        let rem_cap = config.max_states.saturating_sub(states.len());
-                        if let Some(dist2) = cat.add_two_mods_distribution(
-                            key,
-                            min_ilvl,
-                            rem_cap,
-                            &key_to_state,
-                            &pool.goal,
-                        ) {
-                            push_stochastic(
-                                dist2,
-                                &[(CraftCurrency::OmenGreaterExalt, 1.0), (orb, 1.0)],
-                                format!("greater_omen_{slug}"),
-                                format!("Omen of Greater Exaltation + {en}"),
-                                format!("Предзн. великого возвышения + {ru}"),
-                                &mut states,
-                                &mut key_to_state,
-                                &mut heaps,
-                                &mut truncated,
-                                &cat.affix_defs,
+                // Emit all pending Desecration (+ Necromancy + Abyssal Echoes) actions.
+                for (slot_filter, outcomes) in pending_desecrations {
+                    match slot_filter {
+                        Some(AffixSlot::Prefix) => {
+                            let cid = cur.intern(
+                                pool,
+                                &[
+                                    (CraftCurrency::OmenSinistralNecromancy, 1.0),
+                                    (CraftCurrency::AbyssalBone, 1.0),
+                                ],
+                                0.0,
                             );
-                        } else {
-                            truncated = true;
+                            let cid_echo = cur.intern(
+                                pool,
+                                &[
+                                    (CraftCurrency::OmenSinistralNecromancy, 1.0),
+                                    (CraftCurrency::OmenAbyssalEchoes, 1.0),
+                                    (CraftCurrency::AbyssalBone, 1.0),
+                                ],
+                                0.0,
+                            );
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3,
+                                currency_id: cid,
+                                outcomes: outcomes.clone(),
+                                meta: ActionMeta {
+                                    id: "sinistral_necromancy_desecration".to_owned(),
+                                    name_en: "Omen of Sinistral Necromancy + Abyssal Desecration (Prefix, 1 of 3)".to_owned(),
+                                    name_ru: "Предзн. левой некромантии + Осквернение Бездны (Префикс, 1 из 3)".to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3Echo,
+                                currency_id: cid_echo,
+                                outcomes,
+                                meta: ActionMeta {
+                                    id: "sinistral_necromancy_echoes_desecration".to_owned(),
+                                    name_en: "Omen of Sinistral Necromancy + Omen of Abyssal Echoes + Desecration".to_owned(),
+                                    name_ru: "Предзн. левой некромантии + Эхо Бездны + Осквернение".to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
+                        }
+                        Some(AffixSlot::Suffix) => {
+                            let cid = cur.intern(
+                                pool,
+                                &[
+                                    (CraftCurrency::OmenDextralNecromancy, 1.0),
+                                    (CraftCurrency::AbyssalBone, 1.0),
+                                ],
+                                0.0,
+                            );
+                            let cid_echo = cur.intern(
+                                pool,
+                                &[
+                                    (CraftCurrency::OmenDextralNecromancy, 1.0),
+                                    (CraftCurrency::OmenAbyssalEchoes, 1.0),
+                                    (CraftCurrency::AbyssalBone, 1.0),
+                                ],
+                                0.0,
+                            );
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3,
+                                currency_id: cid,
+                                outcomes: outcomes.clone(),
+                                meta: ActionMeta {
+                                    id: "dextral_necromancy_desecration".to_owned(),
+                                    name_en: "Omen of Dextral Necromancy + Abyssal Desecration (Suffix, 1 of 3)".to_owned(),
+                                    name_ru: "Предзн. правой некромантии + Осквернение Бездны (Суффикс, 1 из 3)".to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3Echo,
+                                currency_id: cid_echo,
+                                outcomes,
+                                meta: ActionMeta {
+                                    id: "dextral_necromancy_echoes_desecration".to_owned(),
+                                    name_en: "Omen of Dextral Necromancy + Omen of Abyssal Echoes + Desecration".to_owned(),
+                                    name_ru: "Предзн. правой некромантии + Эхо Бездны + Осквернение".to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
+                        }
+                        None => {
+                            let cid = cur.intern(pool, &[(CraftCurrency::AbyssalBone, 1.0)], 0.0);
+                            let cid_echo = cur.intern(
+                                pool,
+                                &[
+                                    (CraftCurrency::OmenAbyssalEchoes, 1.0),
+                                    (CraftCurrency::AbyssalBone, 1.0),
+                                ],
+                                0.0,
+                            );
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3,
+                                currency_id: cid,
+                                outcomes: outcomes.clone(),
+                                meta: ActionMeta {
+                                    id: "abyssal_desecration".to_owned(),
+                                    name_en: "Abyssal Desecration (Well of Souls, Choose 1 of 3)"
+                                        .to_owned(),
+                                    name_ru: "Осквернение Бездны (Колодец Душ, выбор 1 из 3)"
+                                        .to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
+                            acts.push(PendingAction {
+                                kind: ActionKind::DesecrationChoose3Echo,
+                                currency_id: cid_echo,
+                                outcomes,
+                                meta: ActionMeta {
+                                    id: "abyssal_echoes_desecration".to_owned(),
+                                    name_en: "Omen of Abyssal Echoes + Abyssal Desecration (Reroll 1 of 3)".to_owned(),
+                                    name_ru: "Предзн. эха Бездны + Осквернение Бездны (переролл 1 из 3)".to_owned(),
+                                    entry_offer_id: None,
+                                },
+                            });
                         }
                     }
-                }
-
-                if let Some(outcomes) = pending_desecration {
-                    let cid = cur.intern(pool, &[(CraftCurrency::AbyssalBone, 1.0)], 0.0);
-                    acts.push(PendingAction {
-                        kind: ActionKind::DesecrationChoose3,
-                        currency_id: cid,
-                        outcomes,
-                        meta: ActionMeta {
-                            id: "abyssal_desecration".to_owned(),
-                            name_en: "Abyssal Desecration (Well of Souls, Choose 1 of 3)"
-                                .to_owned(),
-                            name_ru: "Осквернение Бездны (Колодец Душ, выбор 1 из 3)".to_owned(),
-                            entry_offer_id: None,
-                        },
-                    });
                 }
             }
             Rarity::Unique => {}
@@ -3580,12 +4563,14 @@ fn describe_built_state(built: &BuiltWandGraph, state_id: u32) -> (String, Strin
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn extract_plan_steps(
     built: &BuiltWandGraph,
     policy: &[u32],
     values: &[f64],
     dist: &[u32],
     visits: &[f64],
+    entropic_theta: Option<f64>,
     scratch: &mut SolverScratch,
     max_steps: usize,
 ) -> Vec<PlanStep> {
@@ -3643,14 +4628,28 @@ fn extract_plan_steps(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
-                let _ = desecration_winner_probs_ranked(
-                    outcomes,
-                    values,
-                    Some(dist),
-                    false,
-                    &mut scratch.desecration,
-                );
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                if action.kind == ActionKind::DesecrationChoose3Echo
+                    && let Some(theta) = entropic_theta
+                    && theta > 0.0
+                {
+                    let _ = desecration_echo_entropic_probs_ranked(
+                        outcomes,
+                        values,
+                        Some(dist),
+                        theta,
+                        &mut scratch.desecration,
+                    );
+                } else {
+                    let _ = desecration_action_probs_ranked(
+                        action.kind,
+                        outcomes,
+                        values,
+                        Some(dist),
+                        false,
+                        &mut scratch.desecration,
+                    );
+                }
                 let win_probs = scratch.desecration.probs(outcomes.len());
                 for (o, &p) in outcomes.iter().zip(win_probs.iter()) {
                     if p > 1e-9 {
@@ -3820,11 +4819,13 @@ fn strategy_kind_key(kind: StrategyKind) -> &'static str {
 /// Canonical signature of a solved policy across ALL non-goal states reachable from `start_state`
 /// under `policy` (including induced `DesecrationChoose3` unveil preference ranking hash so
 /// distinct unveil tie-break / winner orders are never falsely collapsed as identical).
+#[allow(clippy::too_many_lines)]
 fn reachable_policy_signature(
     graph: &CraftGraph,
     policy: &[u32],
     values: &[f64],
     dist: &[u32],
+    entropic_theta: Option<f64>,
     scratch: &mut SolverScratch,
 ) -> PolicySignature {
     let n = graph.num_states();
@@ -3861,14 +4862,28 @@ fn reachable_policy_signature(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
-                desecration_winner_probs_ranked(
-                    outcomes,
-                    values,
-                    Some(dist),
-                    false,
-                    &mut scratch.desecration,
-                );
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                if action.kind == ActionKind::DesecrationChoose3Echo
+                    && let Some(theta) = entropic_theta
+                    && theta > 0.0
+                {
+                    desecration_echo_entropic_probs_ranked(
+                        outcomes,
+                        values,
+                        Some(dist),
+                        theta,
+                        &mut scratch.desecration,
+                    );
+                } else {
+                    desecration_action_probs_ranked(
+                        action.kind,
+                        outcomes,
+                        values,
+                        Some(dist),
+                        false,
+                        &mut scratch.desecration,
+                    );
+                }
                 let probs = scratch.desecration.probs(outcomes.len());
                 for (i, o) in outcomes.iter().enumerate() {
                     if probs[i] > 0.0 {
@@ -3890,7 +4905,7 @@ fn reachable_policy_signature(
         }
         let act = policy[s];
         let action = &graph.actions[act as usize];
-        let rank_hash = if action.kind == ActionKind::DesecrationChoose3 {
+        let rank_hash = if action.kind.is_desecration() {
             let outcomes = graph.action_outcomes(action);
             let mut order: Vec<usize> = (0..outcomes.len()).collect();
             order.sort_by(|&a, &b| {
@@ -3902,6 +4917,35 @@ fn reachable_policy_signature(
                     .then_with(|| a.cmp(&b))
             });
             let mut h = 0xcbf2_9ce4_8422_2325u64;
+            if action.kind == ActionKind::DesecrationChoose3Echo {
+                // Hash the exact keep/reroll decision mask with a SINGLE canonical seed across both
+                // risk-neutral and entropic modes so identical Echo policies deduplicate cleanly!
+                let (thresh, _) = if let Some(theta) = entropic_theta
+                    && theta > 0.0
+                {
+                    desecration_echo_entropic_probs_ranked(
+                        outcomes,
+                        values,
+                        Some(dist),
+                        theta,
+                        &mut scratch.desecration,
+                    )
+                } else {
+                    crate::desecration::desecration_winner_probs_ranked(
+                        outcomes,
+                        values,
+                        Some(dist),
+                        false,
+                        &mut scratch.desecration,
+                    )
+                };
+                for &idx in &order {
+                    let v = values[outcomes[idx].next_state as usize];
+                    let reroll_bit = u64::from(thresh.is_finite() && v > thresh);
+                    h ^= reroll_bit;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
             for idx in order {
                 h ^= u64::from(outcomes[idx].next_state);
                 h = h.wrapping_mul(0x0100_0000_01b3);
@@ -3935,13 +4979,25 @@ fn build_strategy_report_from_solved(
     totals_buf: &mut [f64],
 ) -> Result<(StrategyReport, PolicySignature), SolverError> {
     let n = built.graph.num_states();
-    let br_with_pen = compute_currency_breakdown_from_scratch(&built.graph, scratch, totals_buf)?;
+    let br_with_pen = compute_currency_breakdown_from_scratch_with_theta(
+        &built.graph,
+        risk_theta,
+        scratch,
+        totals_buf,
+    )?;
 
     scratch.copy_policy_into(policy_buf);
     scratch.copy_values_into(values_buf);
     scratch.copy_dist_into(dist_buf);
     visits_buf.copy_from_slice(scratch.visits(n));
-    let sig = reachable_policy_signature(&built.graph, policy_buf, values_buf, dist_buf, scratch);
+    let sig = reachable_policy_signature(
+        &built.graph,
+        policy_buf,
+        values_buf,
+        dist_buf,
+        risk_theta,
+        scratch,
+    );
 
     let (breakdown, monetary_cost) = decompose_breakdown(built, pool, totals_buf);
 
@@ -3954,11 +5010,12 @@ fn build_strategy_report_from_solved(
     {
         *dst = spec.monetary_cost;
     }
-    let mc = run_monte_carlo_ranked(
+    let mc = run_monte_carlo_with_theta(
         &built.graph,
         policy_buf,
         values_buf,
         Some(dist_buf),
+        risk_theta,
         config.mc_rollouts,
         config.mc_seed,
         config.budget,
@@ -3977,7 +5034,7 @@ fn build_strategy_report_from_solved(
     }
 
     let plan_steps = extract_plan_steps(
-        built, policy_buf, values_buf, dist_buf, visits_buf, scratch, 12,
+        built, policy_buf, values_buf, dist_buf, visits_buf, risk_theta, scratch, 12,
     );
 
     Ok((
@@ -4403,7 +5460,7 @@ pub fn solve_wand_craft(
     let n = built.graph.num_states();
     let buckets = config.budget_buckets.max(1);
     let mut scratch = SolverScratch::for_graph(&built.graph, buckets);
-    let mut mc_scratch = McScratch::with_capacity(config.mc_rollouts.max(1));
+    let mut mc_scratch = McScratch::for_graph(config.mc_rollouts.max(1), &built.graph);
     let rayon_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(
             std::thread::available_parallelism()
@@ -4802,8 +5859,9 @@ pub fn solve_copilot_recommendation(
                 }
             }
         }
-        ActionKind::DesecrationChoose3 => {
-            let _ = desecration_winner_probs_ranked(
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            let _ = desecration_action_probs_ranked(
+                action.kind,
                 raw_outcomes,
                 &values_copy,
                 Some(&dist_copy),
@@ -4922,7 +5980,7 @@ pub fn solve_copilot_recommendation(
                     sum_pv += p * v;
                 }
             }
-            if all_finite && sum_p > 0.0 {
+            if all_finite && sum_p >= 1.0 - 1e-6 {
                 (Some(sum_pv / sum_p), all_goal)
             } else {
                 (None, false)
@@ -5271,9 +6329,12 @@ mod tests {
                 }],
                 allowed_bases: vec![1],
             },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
             greater_exalt_min_ilvl: 35,
             perfect_exalt_min_ilvl: 50,
             allow_homogenising: true,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
         }
@@ -5467,9 +6528,12 @@ mod tests {
                 groups: vec![],
                 allowed_bases: vec![1],
             },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
             greater_exalt_min_ilvl: 35,
             perfect_exalt_min_ilvl: 50,
             allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
         };
@@ -5643,9 +6707,12 @@ mod tests {
                 groups: vec![],
                 allowed_bases: vec![1],
             },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
             greater_exalt_min_ilvl: 35,
             perfect_exalt_min_ilvl: 50,
             allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
         };
@@ -5741,9 +6808,12 @@ mod tests {
                 groups: vec![],
                 allowed_bases: vec![1],
             },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
             greater_exalt_min_ilvl: 35,
             perfect_exalt_min_ilvl: 50,
             allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
         };
@@ -6031,9 +7101,12 @@ mod tests {
                 }],
                 allowed_bases: vec![6],
             },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
             greater_exalt_min_ilvl: 35,
             perfect_exalt_min_ilvl: 50,
             allow_homogenising: true,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
         }
@@ -6382,5 +7455,970 @@ mod tests {
         assert!(be.base_reachable);
         assert!(!be.profitable_at_offer_price);
         assert!(be.one_shot_max_price.is_some_and(|p| p > 0.0));
+    }
+
+    #[test]
+    fn poe2_new_mechanics_coronation_echoes_light_crystallisation_erasure_work_and_match_mc() {
+        // 1. Verify Omen of Abyssal Echoes + Omen of Light + Omen of Sinistral Necromancy:
+        //    Rare item already has a valuable Prefix (mod_group 10). We need Desecrated Prefix
+        //    (mod_group 11, weight 100) among 4 Prefix unveil families (100 vs 3x100 = p1 = 0.75).
+        //    - Plain Sinistral Necromancy hit prob = 0.75.
+        //    - With Omen of Abyssal Echoes (cheap 2.0 Ex): reroll on miss => hit prob = 1 - 0.25^2 = 15/16 = 0.9375!
+        //    - On the rare 1/16 miss, Omen of Light (5.0 Ex) + Annul (5.0 Ex) deterministically
+        //      removes ONLY the Desecrated junk prefix without risking mod_group 10 or buying a huge base!
+        let mut pool = CraftPool {
+            item_ilvl: 81,
+            base_id: 1,
+            families: vec![
+                ModFamilySpec {
+                    mod_group: 10,
+                    exclusion_groups: vec![],
+                    name_en: "Existing Prefix".to_owned(),
+                    name_ru: "Исходный префикс".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: TAG_CASTER,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 80,
+                        weight: 0.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 11,
+                    exclusion_groups: vec![],
+                    name_en: "Target Desecrated Prefix".to_owned(),
+                    name_ru: "Целевой осквернённый префикс".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: TAG_DAMAGE,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 75,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 12,
+                    exclusion_groups: vec![],
+                    name_en: "Junk Prefix A".to_owned(),
+                    name_ru: "Мусорный префикс A".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 40,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 13,
+                    exclusion_groups: vec![],
+                    name_en: "Junk Prefix B".to_owned(),
+                    name_ru: "Мусорный префикс B".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 40,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 14,
+                    exclusion_groups: vec![],
+                    name_en: "Junk Prefix C".to_owned(),
+                    name_ru: "Мусорный префикс C".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 40,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 20,
+                    exclusion_groups: vec![],
+                    name_en: "Junk Suffix Huge".to_owned(),
+                    name_ru: "Мусорный суффикс".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 40,
+                        weight: 0.0,
+                        desecration_weight: 10_000.0,
+                        roll_class_weights: vec![],
+                    }],
+                },
+            ],
+            essences: vec![],
+            prices: CurrencyPriceTable {
+                abyssal_bone: 20.0,
+                omen_sinistral_necromancy: 5.0,
+                omen_abyssal_echoes: 2.0,
+                omen_light: 5.0,
+                annul: 5.0,
+                chaos: 1_000.0,
+                greater_chaos: 1_000.0,
+                perfect_chaos: 1_000.0,
+                omen_sinistral_annul: 500.0,
+                omen_dextral_annul: 500.0,
+                ..CurrencyPriceTable::default()
+            },
+            current_item: None,
+            current_item_affixes: vec![],
+            entry_bases: vec![EntryBaseOffer {
+                id: "rare_with_mod10".to_owned(),
+                name_en: "Rare with Mod 10".to_owned(),
+                name_ru: "Редкий с модом 10".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                }],
+                price: 500.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+            }],
+            goal: GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 11,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+        };
+        let cfg = CraftSolveConfig {
+            budget: 1_000.0,
+            budget_buckets: 40,
+            trade_time_penalty: 0.0,
+            max_states: 500,
+            mc_rollouts: 4_000,
+            mc_seed: 0xECE0_1234,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let rep = solve_wand_craft(&pool, &cfg).unwrap();
+        let cheapest = &rep.strategies[0];
+        // Exact analytical cost:
+        // Base = 500.0 (bought once, never lost thanks to Omen of Light!)
+        // Attempt = Sinistral Necromancy (5) + Abyssal Echoes (2) + Bone (20) = 27.0
+        // Hit prob = 1 - (1/4)^2 = 15/16; on miss (1/16), Omen of Light (5) + Annul (5) = 10.0 to retry!
+        // V(start) = 500 + (27 + (1/16) * 10) / (15/16) = 500 + (27 * 16 + 10) / 15 = 500 + 442/15 = 529.4666667!
+        let exact = 500.0 + (27.0 * 16.0 + 10.0) / 15.0;
+        assert!(
+            (cheapest.expected_cost - exact).abs() < 1e-6,
+            "Echoes + Sinistral Necromancy + Omen of Light mismatch: got {}, expected {exact}",
+            cheapest.expected_cost
+        );
+        assert!(
+            cheapest
+                .plan_steps
+                .iter()
+                .any(|s| s.action_id == "sinistral_necromancy_echoes_desecration"),
+            "expected sinistral_necromancy_echoes_desecration in plan_steps"
+        );
+        assert!(
+            cheapest
+                .plan_steps
+                .iter()
+                .any(|s| s.action_id == "light_annul"),
+            "expected light_annul in plan_steps"
+        );
+        // Monte Carlo must agree with exact SSP on Echoes!
+        assert!(
+            (cheapest.monte_carlo.mean - exact).abs() / exact < 0.015,
+            "Echoes MC mean={} vs exact={exact}",
+            cheapest.monte_carlo.mean
+        );
+
+        // 2. Verify Sinistral Crystallisation (Perfect Essence removes strictly Prefix, never Suffix)
+        //    and Sinistral Coronation / Greater Transmute / Sinistral Erasure are emitted cleanly.
+        pool.families[0].tiers[0].weight = 100.0;
+        pool.families[1].tiers[0].weight = 100.0;
+        pool.families[2].tiers[0].weight = 100.0;
+        pool.families[5].tiers[0].weight = 100.0;
+        pool.essences.push(EssenceSpec {
+            id: "perfect-test".to_owned(),
+            name_en: "Perfect Essence of Test".to_owned(),
+            name_ru: "Совершенная сущность теста".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 11,
+            target_tier: 1,
+            alt_targets: vec![],
+            target_roll_class: None,
+            price: 10.0,
+        });
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "white_base".to_owned(),
+            name_en: "White Base".to_owned(),
+            name_ru: "Белая база".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 2.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+        // Add a Rare base with 1 junk Prefix (12) + 1 required Suffix (20) so Sinistral Crystallisation
+        // removes Prefix 12 deterministically and adds Prefix 11, preserving Suffix 20!
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_p12_s20".to_owned(),
+            name_en: "Rare P12 S20".to_owned(),
+            name_ru: "Редкий P12 S20".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 12,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                },
+            ],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let ids: std::collections::HashSet<&str> =
+            built.action_meta.iter().map(|m| m.id.as_str()).collect();
+        for expected_id in [
+            "greater_transmute",
+            "perfect_transmute",
+            "greater_augment",
+            "perfect_augment",
+            "greater_regal",
+            "perfect_regal",
+            "sinistral_coronation_regal",
+            "dextral_coronation_regal",
+            "greater_chaos",
+            "perfect_chaos",
+            "sinistral_erasure_chaos",
+            "dextral_erasure_chaos",
+            "sinistral_crystallisation_essence_perfect-test",
+            "dextral_crystallisation_essence_perfect-test",
+            "sinistral_necromancy_desecration",
+            "dextral_necromancy_desecration",
+            "abyssal_echoes_desecration",
+            "light_annul",
+        ] {
+            assert!(
+                ids.contains(expected_id),
+                "missing expected PoE 2 action_id `{expected_id}` in built graph"
+            );
+        }
+    }
+
+    #[test]
+    fn truncation_fallback_preserves_core_actions_and_gives_conservative_upper_bound() {
+        let mut pool = sorceress_wand_pool();
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+        pool.allow_homogenising = false;
+        pool.allow_whittling = false;
+        let cfg_exact = CraftSolveConfig {
+            budget: 5_000.0,
+            budget_buckets: 16,
+            trade_time_penalty: 0.0,
+            max_states: 4_000,
+            mc_rollouts: 200,
+            mc_seed: 42,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let rep_exact = solve_wand_craft(&pool, &cfg_exact).unwrap();
+        let exact_cost = rep_exact.strategies[0].expected_cost;
+
+        // Severely tighten `max_states` so truncation MUST trigger, yet core actions stay intact
+        // via conservative fallback to HUB_MARKET_STATE and expected_cost >= exact_cost!
+        let cfg_trunc = CraftSolveConfig {
+            max_states: 40,
+            ..cfg_exact
+        };
+        let rep_trunc = solve_wand_craft(&pool, &cfg_trunc).unwrap();
+        assert!(rep_trunc.truncated);
+        let trunc_cost = rep_trunc.strategies[0].expected_cost;
+        assert!(
+            trunc_cost.is_finite() && trunc_cost + 1e-6 >= exact_cost,
+            "truncated cost {trunc_cost} must be finite conservative upper bound >= exact {exact_cost}"
+        );
+    }
+
+    #[test]
+    fn withered_wand_ilvl81_3mod_exact_analytical_benchmark() {
+        // Replicates the user's exact 3-mod Withered Wand ilvl 81 craft:
+        //   Required Prefixes:
+        //     - Increased Spell Damage T1-T3 (ilvl 60/70/80, weights 750/500/300; total 1550)
+        //     - Increased Chaos Damage T1-T2 (ilvl 70/81, weights 500/300; total 800)
+        //   Required Suffix:
+        //     - +Level of all Spell Skills T1 (ilvl 78, weight 100)
+        //   Realistic Withered Wand ilvl 81 non-goal pool (no fire/cold/lightning/phys mods!):
+        //     - Prefixes: SpellDamage+Mana (hybrid, 5 tiers), Max Mana (7 tiers), Gain Extra Chaos (3 tiers)
+        //     - Suffixes: Cast Speed (5 tiers), Spell Crit Chance (5 tiers), Crit Damage (5 tiers),
+        //                 Mana Regen (6 tiers), Intelligence (6 tiers), Mana on Kill (5 tiers),
+        //                 +Chaos Spell Skills (mutually exclusive with +All Spell Skills! 4 tiers)
+        const TAG_CHAOS: u64 = 1 << 7;
+        let mk_junk_tiers = |ilvls: &[u8], w: f64| -> Vec<ModTierSpec> {
+            ilvls
+                .iter()
+                .enumerate()
+                .map(|(i, &lv)| ModTierSpec {
+                    tier: (i + 1) as u8,
+                    ilvl_req: lv,
+                    weight: w,
+                    desecration_weight: w * 0.25,
+                    roll_class_weights: vec![],
+                })
+                .collect()
+        };
+
+        let families = vec![
+            // Required Prefix 1: Increased Spell Damage (T1-T3 wanted, plus T4-T6 low tiers)
+            ModFamilySpec {
+                mod_group: 100,
+                exclusion_groups: vec![10],
+                name_en: "Increased Spell Damage".to_owned(),
+                name_ru: "Увеличение урона от чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_CASTER | TAG_DAMAGE,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 80,
+                        weight: 300.0,
+                        desecration_weight: 75.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 70,
+                        weight: 500.0,
+                        desecration_weight: 125.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 3,
+                        ilvl_req: 60,
+                        weight: 750.0,
+                        desecration_weight: 187.5,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 4,
+                        ilvl_req: 46,
+                        weight: 1_000.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 5,
+                        ilvl_req: 33,
+                        weight: 1_000.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 6,
+                        ilvl_req: 18,
+                        weight: 1_000.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                    },
+                ],
+            },
+            // Required Prefix 2: Increased Chaos Damage (T1-T2 wanted, plus T3-T5 low tiers)
+            ModFamilySpec {
+                mod_group: 101,
+                exclusion_groups: vec![11],
+                name_en: "Increased Chaos Damage".to_owned(),
+                name_ru: "Увеличение урона от хаоса".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_DAMAGE | TAG_CHAOS,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 81,
+                        weight: 300.0,
+                        desecration_weight: 75.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 70,
+                        weight: 500.0,
+                        desecration_weight: 125.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 3,
+                        ilvl_req: 55,
+                        weight: 800.0,
+                        desecration_weight: 200.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 4,
+                        ilvl_req: 38,
+                        weight: 1_000.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 5,
+                        ilvl_req: 20,
+                        weight: 1_000.0,
+                        desecration_weight: 250.0,
+                        roll_class_weights: vec![],
+                    },
+                ],
+            },
+            // Required Suffix: +Level of all Spell Skills (T1 wanted, plus T2-T4)
+            ModFamilySpec {
+                mod_group: 200,
+                exclusion_groups: vec![20],
+                name_en: "+Level of all Spell Skills".to_owned(),
+                name_ru: "+Уровень всех умений чар".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_CASTER | TAG_GEM,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 78,
+                        weight: 100.0,
+                        desecration_weight: 25.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 55,
+                        weight: 250.0,
+                        desecration_weight: 62.5,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 3,
+                        ilvl_req: 36,
+                        weight: 400.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                    },
+                    ModTierSpec {
+                        tier: 4,
+                        ilvl_req: 15,
+                        weight: 600.0,
+                        desecration_weight: 150.0,
+                        roll_class_weights: vec![],
+                    },
+                ],
+            },
+            // Junk Prefixes on Withered Wand
+            ModFamilySpec {
+                mod_group: 102,
+                exclusion_groups: vec![12],
+                name_en: "Spell Damage and Mana".to_owned(),
+                name_ru: "Урон от чар и мана".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_CASTER | TAG_DAMAGE | TAG_MANA,
+                tiers: mk_junk_tiers(&[80, 68, 52, 36, 18], 600.0),
+            },
+            ModFamilySpec {
+                mod_group: 103,
+                exclusion_groups: vec![13],
+                name_en: "Maximum Mana".to_owned(),
+                name_ru: "Максимум маны".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_MANA,
+                tiers: mk_junk_tiers(&[78, 65, 50, 38, 26, 14], 800.0),
+            },
+            ModFamilySpec {
+                mod_group: 104,
+                exclusion_groups: vec![14],
+                name_en: "Gain % Damage as Extra Chaos".to_owned(),
+                name_ru: "Доп. урон хаосом".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_DAMAGE | TAG_CHAOS,
+                tiers: mk_junk_tiers(&[75, 55, 30], 450.0),
+            },
+            // Junk Suffixes on Withered Wand
+            ModFamilySpec {
+                mod_group: 201,
+                exclusion_groups: vec![20], // Shares exclusion group with +All Spell Skills!
+                name_en: "+Level of all Chaos Spell Skills".to_owned(),
+                name_ru: "+Уровень умений чар хаоса".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_CASTER | TAG_CHAOS | TAG_GEM,
+                tiers: mk_junk_tiers(&[81, 60, 40, 20], 150.0),
+            },
+            ModFamilySpec {
+                mod_group: 202,
+                exclusion_groups: vec![22],
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость сотворения чар".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_CASTER | TAG_SPEED,
+                tiers: mk_junk_tiers(&[75, 60, 45, 30, 15], 500.0),
+            },
+            ModFamilySpec {
+                mod_group: 203,
+                exclusion_groups: vec![23],
+                name_en: "Spell Crit Chance".to_owned(),
+                name_ru: "Шанс крита чарами".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_CASTER | TAG_CRIT,
+                tiers: mk_junk_tiers(&[72, 56, 40, 24], 500.0),
+            },
+            ModFamilySpec {
+                mod_group: 204,
+                exclusion_groups: vec![24],
+                name_en: "Mana Regeneration".to_owned(),
+                name_ru: "Регенерация маны".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: TAG_MANA,
+                tiers: mk_junk_tiers(&[79, 64, 48, 32, 16], 700.0),
+            },
+            ModFamilySpec {
+                mod_group: 205,
+                exclusion_groups: vec![25],
+                name_en: "Intelligence".to_owned(),
+                name_ru: "Интеллект".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0,
+                tiers: mk_junk_tiers(&[74, 58, 42, 26, 12], 650.0),
+            },
+        ];
+
+        // Realistic live-like prices (1 Div = 1200 Ex; white ilvl 81 Withered Wand = 15 Ex).
+        let prices = CurrencyPriceTable {
+            divine_to_exalted: 1_200.0,
+            transmute: 0.05,
+            greater_transmute: 0.5,
+            perfect_transmute: 2.5,
+            augment: 0.05,
+            greater_augment: 0.5,
+            perfect_augment: 2.5,
+            regal: 0.5,
+            greater_regal: 3.0,
+            perfect_regal: 12.0,
+            alchemy: 0.5,
+            exalted: 1.0,
+            greater_exalted: 18.0,
+            perfect_exalted: 85.0,
+            chaos: 12.0,
+            greater_chaos: 50.0,
+            perfect_chaos: 200.0,
+            annul: 80.0,
+            divine: 1_200.0,
+            fracturing: 2_400.0,
+            omen_sinistral_exalt: 180.0,
+            omen_dextral_exalt: 180.0,
+            omen_greater_exalt: 240.0,
+            omen_homogenising_exalt: 500.0,
+            omen_sinistral_coronation: 10.0,
+            omen_dextral_coronation: 10.0,
+            omen_homogenising_coronation: 80.0,
+            omen_sinistral_annul: 300.0,
+            omen_dextral_annul: 300.0,
+            omen_light: 90.0,
+            omen_sinistral_crystallisation: 40.0,
+            omen_dextral_crystallisation: 40.0,
+            omen_sinistral_necromancy: 25.0,
+            omen_dextral_necromancy: 25.0,
+            omen_abyssal_echoes: 30.0,
+            omen_sinistral_erasure: 150.0,
+            omen_dextral_erasure: 150.0,
+            omen_whittling: 900.0,
+            abyssal_bone: 15.0,
+        };
+
+        let pool = CraftPool {
+            item_ilvl: 81,
+            base_id: 1,
+            families,
+            essences: vec![],
+            prices,
+            current_item: None,
+            current_item_affixes: vec![],
+            entry_bases: vec![EntryBaseOffer {
+                id: "white_withered_wand_81".to_owned(),
+                name_en: "Normal Withered Wand (ilvl 81)".to_owned(),
+                name_ru: "Обычный Увядший жезл (ilvl 81)".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: vec![],
+                price: 15.0,
+                repeatable: true,
+                requires_trade: true,
+                symbolic_only: false,
+            }],
+            goal: GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 100,
+                        min_tier: 1,
+                        max_tier: 3,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 101,
+                        min_tier: 1,
+                        max_tier: 2,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 200,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: true,
+        };
+
+        // Compute EXACT analytical closed-form upper bound for a clean PoE 2 route:
+        //   Step 1: Buy white base (15 Ex) + Perfect Transmute (2.5 Ex, min_ilvl 70)
+        //   Step 2: Keep ONLY if hit +All Spell Skills T1 (mod 200) OR Spell Dmg T1-T2 (mod 100) OR Chaos Dmg T1-T2 (mod 101)
+        //           -> Perfect Augment (2.5 Ex, min_ilvl 70) for the missing side (Prefix or Suffix)
+        //   Step 3: If Magic item has (+All Spell Skills T1 AND one of {Spell Dmg T1-T2, Chaos Dmg T1-T2}),
+        //           apply Omen of Sinistral Coronation (10 Ex) + Perfect Regal (12 Ex, min_ilvl 50) -> hit the 2nd required Prefix!
+        //           Otherwise restart!
+        let cat = CanonicalCatalog::build(&pool).unwrap();
+        let white_magic = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Magic),
+        );
+        let d_trans = cat.add_one_mod_distribution(white_magic, None, 70, None, 1);
+        let is_target_p = |k: ItemKey| -> Option<u16> {
+            for id in k.prefixes() {
+                if !id.is_empty() {
+                    let d = cat.affix_defs[id.as_usize()];
+                    if (d.mod_group == 100 && d.tier <= 3) || (d.mod_group == 101 && d.tier <= 2) {
+                        return Some(d.mod_group);
+                    }
+                }
+            }
+            None
+        };
+        let is_target_s = |k: ItemKey| -> bool {
+            k.suffixes().into_iter().any(|id| {
+                !id.is_empty()
+                    && cat.affix_defs[id.as_usize()].mod_group == 200
+                    && cat.affix_defs[id.as_usize()].tier == 1
+            })
+        };
+
+        let mut e_attempt = 15.0 + 2.5; // white base + Perfect Transmute
+        let mut p_success = 0.0f64;
+        for (k1, p1) in d_trans {
+            if is_target_p(k1).is_some() || is_target_s(k1) {
+                e_attempt += p1 * 2.5; // Perfect Augment
+                let d_aug = cat.add_one_mod_distribution(k1, None, 70, None, 1);
+                for (k2, p2) in d_aug {
+                    if is_target_p(k2).is_some() && is_target_s(k2) {
+                        e_attempt += p1 * p2 * (10.0 + 12.0); // Sinistral Coronation + Perfect Regal
+                        let rare2 = k2.with_flags(k2.flags().set_rarity(Rarity::Rare));
+                        let d_reg = cat.add_one_mod_distribution(
+                            rare2,
+                            Some(AffixSlot::Prefix),
+                            50,
+                            None,
+                            3,
+                        );
+                        for (k3, p3) in d_reg {
+                            if pool.goal.is_satisfied(k3, &cat.affix_defs) {
+                                p_success += p1 * p2 * p3;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(p_success > 0.0);
+        let analytical_upper_bound = e_attempt / p_success;
+
+        let cfg = CraftSolveConfig {
+            budget: 20_000.0,
+            budget_buckets: 32,
+            trade_time_penalty: 0.0,
+            max_states: 6_000,
+            mc_rollouts: 3_000,
+            mc_seed: 0x0081_CAFE,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            ssp_config: SspConfig::default(),
+        };
+        let report = solve_wand_craft(&pool, &cfg).unwrap();
+        let cheapest = &report.strategies[0];
+        eprintln!(
+            "WITHERED_WAND_81: states={} truncated={} cost={:.2} Ex ({:.3} Div) analytical_ub={:.2} Ex ({:.3} Div) mc_mean={:.2} Ex",
+            report.explored_states,
+            report.truncated,
+            cheapest.expected_cost,
+            cheapest.expected_cost / 1_200.0,
+            analytical_upper_bound,
+            analytical_upper_bound / 1_200.0,
+            cheapest.monte_carlo.mean
+        );
+        for (i, st) in cheapest.plan_steps.iter().take(6).enumerate() {
+            eprintln!(
+                "  step {}: {} | visits={:.2} | step_cost={:.2} Ex | state={}",
+                i + 1,
+                st.action_id,
+                st.expected_visits,
+                st.step_cost,
+                st.state_summary_en
+            );
+        }
+
+        // Exact solver MUST beat or equal the clean analytical closed-form route!
+        assert!(
+            cheapest.expected_cost <= analytical_upper_bound + 1e-6,
+            "solver cost {:.2} Ex exceeded analytical upper bound {:.2} Ex!",
+            cheapest.expected_cost,
+            analytical_upper_bound
+        );
+        // Must NEVER explode into 38,392 Div or ×42,543 Augment nonsense!
+        assert!(
+            cheapest.expected_cost < 10_000.0,
+            "expected realistic cost < 10,000 Ex (~8 Div), got {:.2} Ex",
+            cheapest.expected_cost
+        );
+        let aug_visits: f64 = cheapest
+            .plan_steps
+            .iter()
+            .filter(|s| s.action_id.contains("augment"))
+            .map(|s| s.expected_visits)
+            .sum();
+        assert!(
+            aug_visits < 200.0,
+            "Augment spam regression: aug_visits={aug_visits}"
+        );
+        // Exact breakdown & Monte Carlo agreement.
+        let sum_bd: f64 = cheapest.breakdown.iter().map(|u| u.expected_cost).sum();
+        assert!((sum_bd - cheapest.expected_cost).abs() / cheapest.expected_cost < 1e-6);
+        let mc_err =
+            (cheapest.monte_carlo.mean - cheapest.expected_cost).abs() / cheapest.expected_cost;
+        assert!(
+            mc_err < 0.08,
+            "MC mean={:.2} vs exact={:.2} (rel_err={mc_err:.4})",
+            cheapest.monte_carlo.mean,
+            cheapest.expected_cost
+        );
+    }
+
+    #[test]
+    fn codex_regressions_copilot_truncation_and_whittling_regal_desecration_invariance() {
+        // 1. Copilot partially truncated roll_class MUST NEVER return fake `is_goal = true` / cost = 0!
+        let mut pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "Life".to_owned(),
+                name_ru: "Здоровье".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: TAG_CASTER,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 75,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![0.5, 0.5],
+                }],
+            }],
+            essences: vec![],
+            prices: CurrencyPriceTable::default(),
+            current_item: Some(ItemKey::new(
+                [AffixId::EMPTY; 3],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            )),
+            current_item_affixes: vec![AffixDef::EMPTY],
+            entry_bases: vec![EntryBaseOffer {
+                id: "finished".to_owned(),
+                name_en: "Finished".to_owned(),
+                name_ru: "Готовый".to_owned(),
+                kind: EntryBaseKind::FinishedItem,
+                rarity: Rarity::Rare,
+                affixes: vec![],
+                price: 500.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+            }],
+            goal: GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+        };
+        let trunc_cfg = CraftSolveConfig {
+            max_states: 4, // Only room for START, HUB, GOAL, and current_item -> miss roll_class redirects to HUB!
+            ..CraftSolveConfig::default()
+        };
+        let choice = [CopilotDesecrationChoice {
+            mod_group: 10,
+            tier: 1,
+            known_roll_class: None,
+        }];
+        let eval = solve_copilot_recommendation(&pool, &trunc_cfg, &choice).unwrap();
+        assert_eq!(eval.desecration_evals.len(), 1);
+        assert!(
+            !eval.desecration_evals[0].is_goal
+                && eval.desecration_evals[0]
+                    .remaining_expected_cost
+                    .is_some_and(|c| (c - 250.0).abs() < 1e-6),
+            "partially truncated roll_class must preserve 50% miss mass via HUB (cost=250, is_goal=false): {:?}",
+            eval.desecration_evals[0]
+        );
+
+        // 2. When `allow_whittling == true`, Magic -> Regal -> Rare preserves junk `ilvl` so
+        //    Whittling remains legal, AND toggling `allow_whittling` never changes Desecration family count!
+        pool.current_item = None;
+        pool.current_item_affixes.clear();
+        pool.families.push(ModFamilySpec {
+            mod_group: 20,
+            exclusion_groups: vec![],
+            name_en: "Junk Multi-Tier".to_owned(),
+            name_ru: "Мусор".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            tiers: vec![
+                ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 70,
+                    weight: 100.0,
+                    desecration_weight: 50.0,
+                    roll_class_weights: vec![],
+                },
+                ModTierSpec {
+                    tier: 2,
+                    ilvl_req: 10,
+                    weight: 100.0,
+                    desecration_weight: 50.0,
+                    roll_class_weights: vec![],
+                },
+            ],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 21,
+            exclusion_groups: vec![],
+            name_en: "Junk Mid-Ilvl".to_owned(),
+            name_ru: "Мусор средний".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 45,
+                weight: 100.0,
+                desecration_weight: 50.0,
+                roll_class_weights: vec![],
+            }],
+        });
+        pool.families[0].tiers[0].roll_class_weights.clear();
+        pool.goal.required[0].min_roll_class = 0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "white_base".to_owned(),
+            name_en: "White".to_owned(),
+            name_ru: "Белый".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+        });
+        pool.allow_whittling = false;
+        let cat_off = CanonicalCatalog::build(&pool).unwrap();
+        pool.allow_whittling = true;
+        let cat_on = CanonicalCatalog::build(&pool).unwrap();
+        assert_eq!(
+            cat_off.desec_pool.len(),
+            cat_on.desec_pool.len(),
+            "toggling allow_whittling must NOT change Desecration pool entry count"
+        );
+        let built_whit = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
+        assert!(
+            built_whit
+                .action_meta
+                .iter()
+                .any(|m| m.id == "whittling_chaos"),
+            "Whittling after Magic -> Regal must remain legal when allow_whittling == true"
+        );
     }
 }

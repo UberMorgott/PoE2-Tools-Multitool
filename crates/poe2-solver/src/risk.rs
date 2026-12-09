@@ -1,4 +1,32 @@
-use crate::desecration::{DesecrationScratch, desecration_winner_probs_ranked};
+use crate::desecration::{
+    DesecrationScratch, desecration_echo_entropic_probs_ranked, desecration_winner_probs_ranked,
+};
+
+#[inline]
+fn risk_desecration_probs_ranked(
+    kind: ActionKind,
+    outcomes: &[crate::graph::Outcome],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    theta: f64,
+    desecration: &mut DesecrationScratch,
+) {
+    match kind {
+        ActionKind::DesecrationChoose3Echo => {
+            let _ = desecration_echo_entropic_probs_ranked(
+                outcomes,
+                values,
+                tie_ranks,
+                theta,
+                desecration,
+            );
+        }
+        ActionKind::DesecrationChoose3 | ActionKind::Stochastic => {
+            let _ =
+                desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, desecration);
+        }
+    }
+}
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, SolverError};
 use crate::scratch::SolverScratch;
 use crate::ssp::{
@@ -130,7 +158,7 @@ pub fn solve_risk_sensitive_ssp(
 
     // 2. Howard Policy Iteration in shifted log-domain:
     //    Monotonically decreases `J_theta` from the finite-MGF initial policy until exact fixed point.
-    let pi_cap = cfg.max_iters.min(32);
+    let pi_cap = cfg.max_iters.min(64);
     let mut total_iters = 0u32;
     let mut converged = false;
 
@@ -178,18 +206,50 @@ pub fn solve_risk_sensitive_ssp(
                 continue;
             }
             if prev_v.is_finite() {
-                if is_reach {
-                    let scaled_gap = theta * (best_q - prev_v).abs();
-                    if scaled_gap > max_scaled_gap {
-                        max_scaled_gap = scaled_gap;
-                    }
+                // Check Bellman residual across ALL finite safe states (not only currently reachable
+                // states!) because an internal keep/reroll improvement in a temporarily unreachable
+                // Echo state can lower its J enough to become a winner in a reachable Desecration!
+                let scaled_gap = theta * (best_q - prev_v).abs();
+                if scaled_gap > max_scaled_gap {
+                    max_scaled_gap = scaled_gap;
                 }
+                // Shift-invariant improvement threshold: immune to huge additive offsets (e.g. `1e9 Ex`)
+                // while still filtering pure IEEE-754 rounding jitter (`4 * eps * |v|`).
+                let tol_improve = (1e-12 / theta).max(4.0 * f64::EPSILON * prev_v.abs());
                 if best_act != prev_act {
-                    // Shift-invariant improvement threshold: immune to huge additive offsets (e.g. `1e9 Ex`)
-                    // while still filtering pure IEEE-754 rounding jitter (`4 * eps * |v|`).
-                    let tol_improve = (1e-12 / theta).max(4.0 * f64::EPSILON * prev_v.abs());
                     if best_q + tol_improve < prev_v {
                         scratch.policy[s] = best_act;
+                        policy_changed = true;
+                    }
+                } else if prev_act != ACTION_NONE
+                    && prev_act != ACTION_SALVAGE
+                    && graph.actions[prev_act as usize].kind.is_desecration()
+                {
+                    let action = &graph.actions[prev_act as usize];
+                    let outcomes = graph.action_outcomes(action);
+                    let off = scratch.policy_desec_offsets[s];
+                    let mut internal_changed = best_q + tol_improve < prev_v;
+                    if !internal_changed && off != u32::MAX {
+                        risk_desecration_probs_ranked(
+                            action.kind,
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            theta,
+                            &mut scratch.desecration,
+                        );
+                        let new_probs = scratch.desecration.probs(outcomes.len());
+                        let cached = &scratch.policy_desec_probs
+                            [off as usize..off as usize + outcomes.len()];
+                        if new_probs
+                            .iter()
+                            .zip(cached.iter())
+                            .any(|(&a, &b)| (a - b).abs() > 1e-15)
+                        {
+                            internal_changed = true;
+                        }
+                    }
+                    if internal_changed {
                         policy_changed = true;
                     }
                 }
@@ -220,14 +280,20 @@ pub fn solve_risk_sensitive_ssp(
         // Re-evaluate exact `J_theta` for the improved proper policy.
         if let Ok(sc) = evaluate_risk_policy(graph, safe_len, theta, lambda_time, scratch) {
             last_scc_count = sc;
-            // Check shift-invariant value convergence on reachable states (even if Desecration shifted).
+            // Check shift-invariant value convergence across ALL finite safe states.
             let mut max_scaled_diff = 0.0f64;
             for pos in 0..safe_len {
                 let s = scratch.scc_nodes[pos] as usize;
-                if !scratch.tarjan_on_stack[s] {
+                let v_new = scratch.values[s];
+                let v_old = scratch.prev_values[s];
+                if !v_new.is_finite() && !v_old.is_finite() {
                     continue;
                 }
-                let d = theta * (scratch.values[s] - scratch.prev_values[s]).abs();
+                if !v_new.is_finite() || !v_old.is_finite() {
+                    max_scaled_diff = f64::INFINITY;
+                    break;
+                }
+                let d = theta * (v_new - v_old).abs();
                 if d > max_scaled_diff {
                     max_scaled_diff = d;
                 }
@@ -501,8 +567,8 @@ fn evaluate_risk_policy(
 ) -> Result<usize, ()> {
     let start = graph.start_state as usize;
 
-    // Cache `DesecrationChoose3` probs for current fixed policy using current `values` ranking.
-    cache_risk_policy_desec_probs(graph, safe_len, scratch);
+    // Cache `DesecrationChoose3` / `DesecrationChoose3Echo` probs for current fixed policy.
+    cache_risk_policy_desec_probs(graph, safe_len, theta, scratch);
 
     // Compute policy SCCs in reverse topological order (sink SCCs first).
     let subset_buf = core::mem::take(&mut scratch.scc_nodes);
@@ -525,7 +591,7 @@ fn evaluate_risk_policy(
     // Mark states actually reachable from `start_state` under `scratch.policy` into
     // `scratch.tarjan_on_stack` (preserved across SCC solves, which use `scratch.reachable`).
     // Unreachable divergent branches get `values[s] = +inf` instead of rejecting a valid finite policy!
-    mark_policy_reachable_into_on_stack(graph, scratch);
+    mark_policy_reachable_into_on_stack(graph, theta, scratch);
 
     for ps_idx in 0..pscc_count {
         let ps_start = scratch.policy_scc_offsets[ps_idx] as usize;
@@ -592,7 +658,11 @@ fn evaluate_risk_policy(
 
 /// Zero-alloc BFS marking states reachable from `start_state` under `scratch.policy`
 /// (using cached `policy_desec_probs`) into `scratch.tarjan_on_stack[..n]`.
-fn mark_policy_reachable_into_on_stack(graph: &CraftGraph, scratch: &mut SolverScratch) {
+fn mark_policy_reachable_into_on_stack(
+    graph: &CraftGraph,
+    theta: f64,
+    scratch: &mut SolverScratch,
+) {
     let n = graph.num_states();
     let start = graph.start_state as usize;
     scratch.tarjan_on_stack[..n].fill(false);
@@ -637,14 +707,15 @@ fn mark_policy_reachable_into_on_stack(graph: &CraftGraph, scratch: &mut SolverS
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = scratch.policy_desec_offsets[u];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    risk_desecration_probs_ranked(
+                        action.kind,
                         outcomes,
                         &scratch.values,
                         Some(&scratch.dist),
-                        false,
+                        theta,
                         &mut scratch.desecration,
                     );
                     scratch.desecration.probs(outcomes.len())
@@ -667,7 +738,12 @@ fn mark_policy_reachable_into_on_stack(graph: &CraftGraph, scratch: &mut SolverS
     }
 }
 
-fn cache_risk_policy_desec_probs(graph: &CraftGraph, safe_len: usize, scratch: &mut SolverScratch) {
+fn cache_risk_policy_desec_probs(
+    graph: &CraftGraph,
+    safe_len: usize,
+    theta: f64,
+    scratch: &mut SolverScratch,
+) {
     let n = graph.num_states();
     scratch.policy_desec_offsets[..n].fill(u32::MAX);
     let mut cursor = 0usize;
@@ -683,18 +759,19 @@ fn cache_risk_policy_desec_probs(graph: &CraftGraph, safe_len: usize, scratch: &
             continue;
         }
         let action = &graph.actions[act as usize];
-        if action.kind != ActionKind::DesecrationChoose3 {
+        if !action.kind.is_desecration() {
             continue;
         }
         let outcomes = graph.action_outcomes(action);
         if cursor + outcomes.len() > cap {
             continue;
         }
-        desecration_winner_probs_ranked(
+        risk_desecration_probs_ranked(
+            action.kind,
             outcomes,
             &scratch.values,
             Some(&scratch.dist),
-            false,
+            theta,
             &mut scratch.desecration,
         );
         let probs = scratch.desecration.probs(outcomes.len());
@@ -786,14 +863,15 @@ fn solve_risk_policy_scc_bicgstab(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    risk_desecration_probs_ranked(
+                        action.kind,
                         outcomes,
                         &scratch.values,
                         Some(&scratch.dist),
-                        false,
+                        theta,
                         &mut scratch.desecration,
                     );
                     scratch.desecration.probs(outcomes.len())
@@ -886,14 +964,15 @@ fn solve_risk_policy_scc_bicgstab(
                     let scale = e_c / denom;
                     (scale, scale * (out_sum / total_w))
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[s];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        risk_desecration_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.values,
                             Some(&scratch.dist),
-                            false,
+                            theta,
                             &mut scratch.desecration,
                         );
                         scratch.desecration.probs(outcomes.len())
@@ -971,6 +1050,7 @@ fn solve_risk_policy_scc_bicgstab(
             &scratch.visits,
             &scratch.values,
             &scratch.dist,
+            theta,
             &scratch.policy_desec_offsets,
             &scratch.policy_desec_probs,
             &scratch.bicg_x,
@@ -1037,6 +1117,7 @@ fn solve_risk_policy_scc_bicgstab(
                 &scratch.visits,
                 &scratch.values,
                 &scratch.dist,
+                theta,
                 &scratch.policy_desec_offsets,
                 &scratch.policy_desec_probs,
                 &scratch.bicg_p,
@@ -1087,6 +1168,7 @@ fn solve_risk_policy_scc_bicgstab(
                 &scratch.visits,
                 &scratch.values,
                 &scratch.dist,
+                theta,
                 &scratch.policy_desec_offsets,
                 &scratch.policy_desec_probs,
                 &scratch.next_residual,
@@ -1149,6 +1231,7 @@ fn solve_risk_policy_scc_bicgstab(
         &scratch.visits,
         &scratch.values,
         &scratch.dist,
+        theta,
         &scratch.policy_desec_offsets,
         &scratch.policy_desec_probs,
         &scratch.bicg_x,
@@ -1233,14 +1316,15 @@ fn try_solve_risk_policy_scc_single_hub(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    risk_desecration_probs_ranked(
+                        action.kind,
                         outcomes,
                         &scratch.values,
                         Some(&scratch.dist),
-                        false,
+                        theta,
                         &mut scratch.desecration,
                     );
                     scratch.desecration.probs(outcomes.len())
@@ -1290,7 +1374,7 @@ fn try_solve_risk_policy_scc_single_hub(
             if s == hub || graph.is_goal[s] {
                 continue;
             }
-            let (a_new, b_new) = eval_ab_step(graph, s, start, scratch)?;
+            let (a_new, b_new) = eval_ab_step(graph, s, start, theta, scratch)?;
             if !a_new.is_finite() || !b_new.is_finite() {
                 return Some(false);
             }
@@ -1321,7 +1405,7 @@ fn try_solve_risk_policy_scc_single_hub(
     }
 
     // 4. Close the loop at `hub`: `u(hub) = a_hub + b_hub * u(hub)`.
-    let (a_hub, b_hub) = eval_ab_step(graph, hub, start, scratch)?;
+    let (a_hub, b_hub) = eval_ab_step(graph, hub, start, theta, scratch)?;
     if !a_hub.is_finite() || !b_hub.is_finite() || b_hub >= 1.0 || a_hub <= 0.0 {
         // Provable spectral radius >= 1 (MGF diverges)!
         return Some(false);
@@ -1356,6 +1440,7 @@ fn eval_ab_step(
     graph: &CraftGraph,
     s: usize,
     start: usize,
+    theta: f64,
     scratch: &mut SolverScratch,
 ) -> Option<(f64, f64)> {
     let scale_s = scratch.visits[s];
@@ -1402,14 +1487,15 @@ fn eval_ab_step(
                 scale_s * (sum_b / total_w),
             ))
         }
-        ActionKind::DesecrationChoose3 => {
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
             let off = scratch.policy_desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
-                desecration_winner_probs_ranked(
+                risk_desecration_probs_ranked(
+                    action.kind,
                     outcomes,
                     &scratch.values,
                     Some(&scratch.dist),
-                    false,
+                    theta,
                     &mut scratch.desecration,
                 );
                 scratch.desecration.probs(outcomes.len())
@@ -1444,6 +1530,7 @@ fn apply_risk_policy_operator(
     scales: &[f64],
     rank_vals: &[f64],
     dist: &[u32],
+    theta: f64,
     desec_offsets: &[u32],
     desec_probs: &[f64],
     x: &[f64],
@@ -1493,14 +1580,15 @@ fn apply_risk_policy_operator(
                 }
                 out_y[s] = x[s] - factor * (sum_in / total_w);
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    risk_desecration_probs_ranked(
+                        action.kind,
                         outcomes,
                         rank_vals,
                         Some(dist),
-                        false,
+                        theta,
                         desecration,
                     );
                     desecration.probs(outcomes.len())
@@ -1647,14 +1735,15 @@ fn solve_risk_policy_scc_log_gs(
                         }
                     }
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[s];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        risk_desecration_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.values,
                             Some(&scratch.dist),
-                            false,
+                            theta,
                             &mut scratch.desecration,
                         );
                         scratch.desecration.probs(outcomes.len())
@@ -1923,10 +2012,18 @@ pub(crate) fn eval_risk_action_q(
                 step_cost + m_all + ln_cond / theta
             }
         }
-        ActionKind::DesecrationChoose3 => {
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
             // Since x -> exp(theta * x) is strictly increasing for theta > 0, minimizing J_theta
-            // selects the exact same unveil winner order as minimizing values directly.
-            desecration_winner_probs_ranked(outcomes, values, Some(dist), false, desecration);
+            // selects the exact same unveil winner order as minimizing values directly; for Echo,
+            // entropic optimal stopping compares J[s_i] against J_reroll = (1/theta)*ln(E[exp(theta*J(X))]).
+            risk_desecration_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                Some(dist),
+                theta,
+                desecration,
+            );
             let probs = desecration.probs(outcomes.len());
             if eliminate_self_loop {
                 let mut self_p = 0.0f64;
@@ -2101,6 +2198,7 @@ fn extract_proper_optimal_risk_policy(
                     && action_can_hit_marked(
                         graph,
                         action,
+                        theta,
                         &scratch.values,
                         &scratch.dist,
                         &scratch.can_hit_goal,
@@ -2133,6 +2231,7 @@ fn extract_proper_optimal_risk_policy(
 fn action_can_hit_marked(
     graph: &CraftGraph,
     action: &Action,
+    theta: f64,
     values: &[f64],
     dist: &[u32],
     marked: &[bool],
@@ -2143,8 +2242,15 @@ fn action_can_hit_marked(
         ActionKind::Stochastic => outcomes
             .iter()
             .any(|o| o.weight > 0.0 && marked[o.next_state as usize]),
-        ActionKind::DesecrationChoose3 => {
-            desecration_winner_probs_ranked(outcomes, values, Some(dist), false, desecration);
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            risk_desecration_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                Some(dist),
+                theta,
+                desecration,
+            );
             let probs = desecration.probs(outcomes.len());
             outcomes
                 .iter()

@@ -11,7 +11,7 @@ use poe2_data::{
     is_craftable_base_item, resolve_effective_weight,
 };
 use poe2_market::{
-    MarketPrices, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
+    MarketPrices, PriceSource, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
 };
 use poe2_solver::{
     CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
@@ -36,8 +36,19 @@ pub struct ItemClassSpec {
     pub trade_category: &'static str,
     pub primary_base_tag: &'static str,
     pub abyssal_bone_keys: &'static [&'static str],
-    pub white_base_div_est: f64,
     pub clipboard_aliases: &'static [&'static str],
+}
+
+/// Realistic ilvl-tiered Exalted white-base defaults when the user did not supply a custom price.
+#[must_use]
+pub const fn default_white_base_price_ex(ilvl: u8) -> f64 {
+    if ilvl <= 78 {
+        2.0
+    } else if ilvl <= 80 {
+        5.0
+    } else {
+        15.0
+    }
 }
 
 const JAWBONE_KEYS: &[&str] = &["preserved-jawbone", "gnawed-jawbone", "ancient-jawbone"];
@@ -58,7 +69,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.wand",
         primary_base_tag: "wand",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.25,
         clipboard_aliases: &["Wand", "Wands", "Жезл", "Жезлы"],
     },
     ItemClassSpec {
@@ -68,7 +78,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.staff",
         primary_base_tag: "staff",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &["Staff", "Staves", "Посох", "Посохи"],
     },
     ItemClassSpec {
@@ -78,7 +87,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.sceptre",
         primary_base_tag: "sceptre",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &["Sceptre", "Sceptres", "Скипетр", "Скипетры"],
     },
     ItemClassSpec {
@@ -88,7 +96,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.focus",
         primary_base_tag: "focus",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &["Focus", "Foci", "Фокус", "Фокусы"],
     },
     ItemClassSpec {
@@ -98,7 +105,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "accessory.ring",
         primary_base_tag: "ring",
         abyssal_bone_keys: COLLARBONE_KEYS,
-        white_base_div_est: 0.25,
         clipboard_aliases: &["Ring", "Rings", "Кольцо", "Кольца"],
     },
     ItemClassSpec {
@@ -108,7 +114,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "accessory.amulet",
         primary_base_tag: "amulet",
         abyssal_bone_keys: COLLARBONE_KEYS,
-        white_base_div_est: 0.25,
         clipboard_aliases: &["Amulet", "Amulets", "Амулет", "Амулеты"],
     },
     ItemClassSpec {
@@ -118,7 +123,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "accessory.belt",
         primary_base_tag: "belt",
         abyssal_bone_keys: COLLARBONE_KEYS,
-        white_base_div_est: 0.15,
         clipboard_aliases: &["Belt", "Belts", "Пояс", "Пояса"],
     },
     ItemClassSpec {
@@ -128,7 +132,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.bow",
         primary_base_tag: "bow",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.25,
         clipboard_aliases: &["Bow", "Bows", "Лук", "Луки"],
     },
     ItemClassSpec {
@@ -138,7 +141,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.crossbow",
         primary_base_tag: "crossbow",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &["Crossbow", "Crossbows", "Арбалет", "Арбалеты"],
     },
     ItemClassSpec {
@@ -148,7 +150,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "weapon.warstaff",
         primary_base_tag: "warstaff",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &[
             "Warstaff",
             "Quarterstaff",
@@ -164,7 +165,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.helmet",
         primary_base_tag: "helmet",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.15,
         clipboard_aliases: &["Helmet", "Helmets", "Шлем", "Шлемы"],
     },
     ItemClassSpec {
@@ -174,7 +174,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.chest",
         primary_base_tag: "body_armour",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.25,
         clipboard_aliases: &[
             "Body Armour",
             "Body Armours",
@@ -190,7 +189,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.gloves",
         primary_base_tag: "gloves",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.15,
         clipboard_aliases: &["Gloves", "Перчатки"],
     },
     ItemClassSpec {
@@ -200,7 +198,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.boots",
         primary_base_tag: "boots",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.15,
         clipboard_aliases: &["Boots", "Сапоги", "Обувь"],
     },
     ItemClassSpec {
@@ -210,7 +207,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.quiver",
         primary_base_tag: "quiver",
         abyssal_bone_keys: JAWBONE_KEYS,
-        white_base_div_est: 0.2,
         clipboard_aliases: &["Quiver", "Quivers", "Колчан", "Колчаны"],
     },
     ItemClassSpec {
@@ -220,7 +216,6 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         trade_category: "armour.shield",
         primary_base_tag: "shield",
         abyssal_bone_keys: RIB_KEYS,
-        white_base_div_est: 0.15,
         clipboard_aliases: &["Shield", "Shields", "Щит", "Щиты"],
     },
 ];
@@ -320,6 +315,15 @@ pub struct WandModFamilyDto {
     pub tiers: Vec<WandModTierDto>,
 }
 
+/// Provenance of a currency/omen/essence quote shared between Wallet and Solver.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceStatus {
+    Live,
+    Estimated,
+    Unavailable,
+}
+
 /// Serialized crafting currency / omen / essence / bone with current market price & icon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CatalogCurrencyDto {
@@ -331,6 +335,7 @@ pub struct CatalogCurrencyDto {
     pub icon_file: Option<String>,
     pub price_ex: f64,
     pub price_div: f64,
+    pub price_status: PriceStatus,
 }
 
 fn default_wand_class_id() -> String {
@@ -476,8 +481,15 @@ pub struct SolveRequest {
     pub sensitivity_pct: f64,
     #[serde(default)]
     pub salvage_good_miss_ex: f64,
-    #[serde(default = "default_true")]
+    /// Optional explicit Exalted price override for Normal white bases (defaults to ilvl-tiered 2/5/15 Ex).
+    #[serde(default)]
+    pub white_base_price_ex: Option<f64>,
+    /// Legacy 0.3 Homogenising Omens (stopped dropping in `PoE` 2 0.4; default `false`).
+    #[serde(default)]
     pub allow_homogenising: bool,
+    /// Opt-in Omen of Whittling (default `false` so Rare junk `ilvl` can be quotiented losslessly).
+    #[serde(default)]
+    pub allow_whittling: bool,
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
@@ -1641,6 +1653,7 @@ pub fn build_item_catalog_dto(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_currency_dtos(
     catalog: &CatalogData,
     prices: &MarketPrices,
@@ -1650,6 +1663,26 @@ fn build_currency_dtos(
     let mut seen_ids = HashSet::new();
     let div_rate = prices.divine_to_exalted.max(1.0);
 
+    // Shared common-orb fallback (`0.05 Ex`) used identically by Wallet DTO (`estimated`) and
+    // Solver price table ONLY when `poe.ninja` has no quote for Transmute / Augment.
+    let resolve_quote = |slug: &str, name_en: &str| -> (f64, f64, PriceStatus) {
+        if let Some(v) = lookup_currency_price_ex(prices, slug, name_en)
+            && v.is_finite()
+            && v > 0.0
+        {
+            let status = if prices.source == PriceSource::BuiltinFallback {
+                PriceStatus::Estimated
+            } else {
+                PriceStatus::Live
+            };
+            (v, v / div_rate, status)
+        } else if let Some(est) = common_orb_estimated_fallback_ex(slug) {
+            (est, est / div_rate, PriceStatus::Estimated)
+        } else {
+            (0.0, 0.0, PriceStatus::Unavailable)
+        }
+    };
+
     for c in &catalog.currencies {
         if c.is_gold || !is_relevant_crafting_currency(&c.name_en, &c.base_item_id) {
             continue;
@@ -1658,7 +1691,7 @@ fn build_currency_dtos(
         if !seen_ids.insert(slug.clone()) {
             continue;
         }
-        let price_ex = lookup_currency_price_ex(prices, &slug, &c.name_en).unwrap_or(0.0);
+        let (price_ex, price_div, price_status) = resolve_quote(&slug, &c.name_en);
         let category = if c.base_item_id.contains("AbyssalBenchTicket")
             || c.name_en.contains("Jawbone")
             || c.name_en.contains("Collarbone")
@@ -1682,7 +1715,8 @@ fn build_currency_dtos(
             category: category.to_owned(),
             icon_file: existing_icon_filename(data_dir, c.dds_icon.as_deref()),
             price_ex,
-            price_div: price_ex / div_rate,
+            price_div,
+            price_status,
         });
     }
 
@@ -1694,7 +1728,7 @@ fn build_currency_dtos(
         if !seen_ids.insert(slug.clone()) {
             continue;
         }
-        let price_ex = lookup_currency_price_ex(prices, &slug, &o.name_en).unwrap_or(0.0);
+        let (price_ex, price_div, price_status) = resolve_quote(&slug, &o.name_en);
         let name_ru = o
             .name_ru
             .as_deref()
@@ -1709,7 +1743,8 @@ fn build_currency_dtos(
             category: "Omens".to_owned(),
             icon_file: existing_icon_filename(data_dir, o.dds_icon.as_deref()),
             price_ex,
-            price_div: price_ex / div_rate,
+            price_div,
+            price_status,
         });
     }
 
@@ -1718,7 +1753,7 @@ fn build_currency_dtos(
         if !seen_ids.insert(slug.clone()) {
             continue;
         }
-        let price_ex = lookup_currency_price_ex(prices, &slug, &e.name_en).unwrap_or(0.0);
+        let (price_ex, price_div, price_status) = resolve_quote(&slug, &e.name_en);
         let name_ru = e
             .name_ru
             .as_deref()
@@ -1733,7 +1768,8 @@ fn build_currency_dtos(
             category: "Essences".to_owned(),
             icon_file: existing_icon_filename(data_dir, e.dds_icon.as_deref()),
             price_ex,
-            price_div: price_ex / div_rate,
+            price_div,
+            price_status,
         });
     }
 
@@ -1847,16 +1883,25 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
         "perfect-orb-of-augmentation" => (0, 19),
         "vaal-orb" => (0, 20),
         "orb-of-chance" => (0, 21),
-        "omen-of-homogenising-exaltation" => (1, 1),
-        "omen-of-sinistral-exaltation" => (1, 2),
-        "omen-of-dextral-exaltation" => (1, 3),
-        "omen-of-greater-exaltation" => (1, 4),
-        "omen-of-whittling" => (1, 5),
-        "omen-of-sinistral-annulment" => (1, 6),
-        "omen-of-dextral-annulment" => (1, 7),
-        "omen-of-greater-annulment" => (1, 8),
-        "omen-of-abyssal-echoes" => (1, 9),
-        "omen-of-light" => (1, 10),
+        "omen-of-sinistral-exaltation" => (1, 1),
+        "omen-of-dextral-exaltation" => (1, 2),
+        "omen-of-greater-exaltation" => (1, 3),
+        "omen-of-sinistral-coronation" => (1, 4),
+        "omen-of-dextral-coronation" => (1, 5),
+        "omen-of-sinistral-necromancy" => (1, 6),
+        "omen-of-dextral-necromancy" => (1, 7),
+        "omen-of-abyssal-echoes" => (1, 8),
+        "omen-of-light" => (1, 9),
+        "omen-of-sinistral-crystallisation" => (1, 10),
+        "omen-of-dextral-crystallisation" => (1, 11),
+        "omen-of-sinistral-annulment" => (1, 12),
+        "omen-of-dextral-annulment" => (1, 13),
+        "omen-of-greater-annulment" => (1, 14),
+        "omen-of-sinistral-erasure" => (1, 15),
+        "omen-of-dextral-erasure" => (1, 16),
+        "omen-of-whittling" => (1, 17),
+        "omen-of-homogenising-exaltation" => (1, 18),
+        "omen-of-homogenising-coronation" => (1, 19),
         "preserved-jawbone" => (2, 1),
         "ancient-jawbone" => (2, 2),
         "gnawed-jawbone" => (2, 3),
@@ -1904,20 +1949,45 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
         .unwrap_or("preserved-jawbone");
     let slug = match action_id {
         "transmute" => Some("orb-of-transmutation"),
+        "greater_transmute" => Some("greater-orb-of-transmutation"),
+        "perfect_transmute" => Some("perfect-orb-of-transmutation"),
         "augment" => Some("orb-of-augmentation"),
+        "greater_augment" => Some("greater-orb-of-augmentation"),
+        "perfect_augment" => Some("perfect-orb-of-augmentation"),
         "regal" => Some("regal-orb"),
+        "greater_regal" => Some("greater-regal-orb"),
+        "perfect_regal" => Some("perfect-regal-orb"),
         "alchemy" | "alchemy_magic" => Some("orb-of-alchemy"),
         "exalt" => Some("exalted-orb"),
         "greater_exalt" => Some("greater-exalted-orb"),
         "perfect_exalt" => Some("perfect-exalted-orb"),
         "chaos" => Some("chaos-orb"),
-        "whittling_chaos" => Some("omen-of-whittling"),
+        "greater_chaos" => Some("greater-chaos-orb"),
+        "perfect_chaos" => Some("perfect-chaos-orb"),
         "annul" => Some("orb-of-annulment"),
+        "light_annul" => Some("omen-of-light"),
         "sinistral_annul" => Some("omen-of-sinistral-annulment"),
         "dextral_annul" => Some("omen-of-dextral-annulment"),
         "fracturing_orb" => Some("fracturing-orb"),
         "divine" => Some("divine-orb"),
         "abyssal_desecration" | "resolve_desecration_roll" => Some(bone_slug),
+        "abyssal_echoes_desecration" => Some("omen-of-abyssal-echoes"),
+        "sinistral_necromancy_desecration" | "sinistral_necromancy_echoes_desecration" => {
+            Some("omen-of-sinistral-necromancy")
+        }
+        "dextral_necromancy_desecration" | "dextral_necromancy_echoes_desecration" => {
+            Some("omen-of-dextral-necromancy")
+        }
+        id if id.starts_with("whittling_") => Some("omen-of-whittling"),
+        id if id.starts_with("sinistral_coronation_") => Some("omen-of-sinistral-coronation"),
+        id if id.starts_with("dextral_coronation_") => Some("omen-of-dextral-coronation"),
+        id if id.starts_with("homogenising_coronation_") => Some("omen-of-homogenising-coronation"),
+        id if id.starts_with("sinistral_crystallisation_") => {
+            Some("omen-of-sinistral-crystallisation")
+        }
+        id if id.starts_with("dextral_crystallisation_") => Some("omen-of-dextral-crystallisation"),
+        id if id.starts_with("sinistral_erasure_") => Some("omen-of-sinistral-erasure"),
+        id if id.starts_with("dextral_erasure_") => Some("omen-of-dextral-erasure"),
         id if id.starts_with("sinistral_") => Some("omen-of-sinistral-exaltation"),
         id if id.starts_with("dextral_") => Some("omen-of-dextral-exaltation"),
         id if id.starts_with("greater_omen_") => Some("omen-of-greater-exaltation"),
@@ -1935,6 +2005,15 @@ pub fn resolve_action_icon<S: std::hash::BuildHasher>(
     best_base_icon: Option<&str>,
 ) -> Option<String> {
     resolve_action_icon_for_class(action_id, "Wand", currency_icons, best_base_icon)
+}
+
+/// Labeled fallback estimate (`0.05 Ex`) shared identically by Wallet (`PriceStatus::Estimated`)
+/// and Solver ONLY when common Magic orbs have no live quote on `poe.ninja`.
+fn common_orb_estimated_fallback_ex(slug: &str) -> Option<f64> {
+    match slug {
+        "orb-of-transmutation" | "transmute" | "orb-of-augmentation" | "augment" => Some(0.05),
+        _ => None,
+    }
 }
 
 fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) -> Option<f64> {
@@ -1983,13 +2062,33 @@ pub fn market_to_price_table_for_class(
     CurrencyPriceTable {
         divine_to_exalted: div_rate,
         transmute: get(&["transmute", "orb-of-transmutation"], def.transmute),
+        greater_transmute: get(
+            &["greater-orb-of-transmutation", "greater-transmute"],
+            def.greater_transmute,
+        ),
+        perfect_transmute: get(
+            &["perfect-orb-of-transmutation", "perfect-transmute"],
+            def.perfect_transmute,
+        ),
         augment: get(&["augment", "orb-of-augmentation"], def.augment),
+        greater_augment: get(
+            &["greater-orb-of-augmentation", "greater-augment"],
+            def.greater_augment,
+        ),
+        perfect_augment: get(
+            &["perfect-orb-of-augmentation", "perfect-augment"],
+            def.perfect_augment,
+        ),
         regal: get(&["regal", "regal-orb"], def.regal),
+        greater_regal: get(&["greater-regal-orb", "greater-regal"], def.greater_regal),
+        perfect_regal: get(&["perfect-regal-orb", "perfect-regal"], def.perfect_regal),
         alchemy: get(&["alchemy", "orb-of-alchemy"], def.alchemy),
         exalted: get(&["exalted", "exalted-orb"], def.exalted),
         greater_exalted: get(&["greater-exalted-orb"], def.greater_exalted),
         perfect_exalted: get(&["perfect-exalted-orb"], def.perfect_exalted),
         chaos: get(&["chaos", "chaos-orb"], def.chaos),
+        greater_chaos: get(&["greater-chaos-orb", "greater-chaos"], def.greater_chaos),
+        perfect_chaos: get(&["perfect-chaos-orb", "perfect-chaos"], def.perfect_chaos),
         annul: get(&["annul", "orb-of-annulment"], def.annul),
         divine: get(&["divine", "divine-orb"], div_rate),
         fracturing: get(&["fracturing-orb"], def.fracturing),
@@ -2000,8 +2099,34 @@ pub fn market_to_price_table_for_class(
             &["omen-of-homogenising-exaltation"],
             def.omen_homogenising_exalt,
         ),
+        omen_sinistral_coronation: get(
+            &["omen-of-sinistral-coronation"],
+            def.omen_sinistral_coronation,
+        ),
+        omen_dextral_coronation: get(&["omen-of-dextral-coronation"], def.omen_dextral_coronation),
+        omen_homogenising_coronation: get(
+            &["omen-of-homogenising-coronation"],
+            def.omen_homogenising_coronation,
+        ),
         omen_sinistral_annul: get(&["omen-of-sinistral-annulment"], def.omen_sinistral_annul),
         omen_dextral_annul: get(&["omen-of-dextral-annulment"], def.omen_dextral_annul),
+        omen_light: get(&["omen-of-light"], def.omen_light),
+        omen_sinistral_crystallisation: get(
+            &["omen-of-sinistral-crystallisation"],
+            def.omen_sinistral_crystallisation,
+        ),
+        omen_dextral_crystallisation: get(
+            &["omen-of-dextral-crystallisation"],
+            def.omen_dextral_crystallisation,
+        ),
+        omen_sinistral_necromancy: get(
+            &["omen-of-sinistral-necromancy"],
+            def.omen_sinistral_necromancy,
+        ),
+        omen_dextral_necromancy: get(&["omen-of-dextral-necromancy"], def.omen_dextral_necromancy),
+        omen_abyssal_echoes: get(&["omen-of-abyssal-echoes"], def.omen_abyssal_echoes),
+        omen_sinistral_erasure: get(&["omen-of-sinistral-erasure"], def.omen_sinistral_erasure),
+        omen_dextral_erasure: get(&["omen-of-dextral-erasure"], def.omen_dextral_erasure),
         omen_whittling: get(&["omen-of-whittling"], def.omen_whittling),
         abyssal_bone: get(spec.abyssal_bone_keys, def.abyssal_bone),
     }
@@ -2018,13 +2143,21 @@ pub fn market_to_price_table(prices: &MarketPrices) -> CurrencyPriceTable {
 pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
     match c {
         CraftCurrency::Transmute => "orb-of-transmutation",
+        CraftCurrency::GreaterTransmute => "greater-orb-of-transmutation",
+        CraftCurrency::PerfectTransmute => "perfect-orb-of-transmutation",
         CraftCurrency::Augment => "orb-of-augmentation",
+        CraftCurrency::GreaterAugment => "greater-orb-of-augmentation",
+        CraftCurrency::PerfectAugment => "perfect-orb-of-augmentation",
         CraftCurrency::Regal => "regal-orb",
+        CraftCurrency::GreaterRegal => "greater-regal-orb",
+        CraftCurrency::PerfectRegal => "perfect-regal-orb",
         CraftCurrency::Alchemy => "orb-of-alchemy",
         CraftCurrency::Exalted => "exalted-orb",
         CraftCurrency::GreaterExalted => "greater-exalted-orb",
         CraftCurrency::PerfectExalted => "perfect-exalted-orb",
         CraftCurrency::Chaos => "chaos-orb",
+        CraftCurrency::GreaterChaos => "greater-chaos-orb",
+        CraftCurrency::PerfectChaos => "perfect-chaos-orb",
         CraftCurrency::Annul => "orb-of-annulment",
         CraftCurrency::Divine => "divine-orb",
         CraftCurrency::Fracturing => "fracturing-orb",
@@ -2032,8 +2165,19 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::OmenDextralExalt => "omen-of-dextral-exaltation",
         CraftCurrency::OmenGreaterExalt => "omen-of-greater-exaltation",
         CraftCurrency::OmenHomogenisingExalt => "omen-of-homogenising-exaltation",
+        CraftCurrency::OmenSinistralCoronation => "omen-of-sinistral-coronation",
+        CraftCurrency::OmenDextralCoronation => "omen-of-dextral-coronation",
+        CraftCurrency::OmenHomogenisingCoronation => "omen-of-homogenising-coronation",
         CraftCurrency::OmenSinistralAnnul => "omen-of-sinistral-annulment",
         CraftCurrency::OmenDextralAnnul => "omen-of-dextral-annulment",
+        CraftCurrency::OmenLight => "omen-of-light",
+        CraftCurrency::OmenSinistralCrystallisation => "omen-of-sinistral-crystallisation",
+        CraftCurrency::OmenDextralCrystallisation => "omen-of-dextral-crystallisation",
+        CraftCurrency::OmenSinistralNecromancy => "omen-of-sinistral-necromancy",
+        CraftCurrency::OmenDextralNecromancy => "omen-of-dextral-necromancy",
+        CraftCurrency::OmenAbyssalEchoes => "omen-of-abyssal-echoes",
+        CraftCurrency::OmenSinistralErasure => "omen-of-sinistral-erasure",
+        CraftCurrency::OmenDextralErasure => "omen-of-dextral-erasure",
         CraftCurrency::OmenWhittling => "omen-of-whittling",
         CraftCurrency::AbyssalBone => "preserved-jawbone",
         CraftCurrency::Essence(_) => "essence",
@@ -2340,6 +2484,13 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             "budget must be positive and finite".to_owned(),
         ));
     }
+    if let Some(wbp) = req.white_base_price_ex
+        && (!wbp.is_finite() || wbp < 0.0)
+    {
+        return Err(AppError::BadRequest(
+            "white_base_price_ex must be finite and non-negative".to_owned(),
+        ));
+    }
     let _ = validate_global_required_structure(req, dto)?;
 
     // In Continue Craft mode (`current_item`), ALWAYS lock ilvl to the pasted item's actual ilvl.
@@ -2463,6 +2614,9 @@ pub fn build_solve_inputs_for_base_at_ilvl(
 
     let price_table = market_to_price_table_for_class(prices, class_spec.id);
     let div_rate = price_table.divine_to_exalted.max(1.0);
+    let white_base_price_ex = req
+        .white_base_price_ex
+        .unwrap_or_else(|| default_white_base_price_ex(effective_ilvl));
 
     // Pure craft-from-scratch baseline (White Base) + symbolic-only fractured break-even targets
     // (NEVER injecting fake hardcoded 12 Div / 6 Div purchasable offers!).
@@ -2475,8 +2629,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         req,
         &split_families,
         &roll_thresholds,
-        div_rate,
-        class_spec.white_base_div_est,
+        white_base_price_ex,
     );
     for (offer_idx, o) in req.entry_offers.iter().enumerate() {
         if !verified_entry_offer[offer_idx] {
@@ -2550,9 +2703,12 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         current_item_affixes,
         entry_bases,
         goal,
+        greater_magic_min_ilvl: 44,
+        perfect_magic_min_ilvl: 70,
         greater_exalt_min_ilvl: 35,
         perfect_exalt_min_ilvl: 50,
         allow_homogenising: req.allow_homogenising,
+        allow_whittling: req.allow_whittling,
         allow_fracturing: req.allow_fracturing,
         allow_desecration: req.allow_desecration,
     };
@@ -3315,8 +3471,7 @@ fn build_default_entry_offers(
     req: &SolveRequest,
     split_families: &HashSet<u16>,
     roll_thresholds: &HashMap<u16, Vec<i32>>,
-    div_rate: f64,
-    white_base_div_est: f64,
+    white_base_price_ex: f64,
 ) -> Vec<EntryBaseOffer> {
     let mut offers = vec![EntryBaseOffer {
         id: "white_base".to_owned(),
@@ -3325,7 +3480,7 @@ fn build_default_entry_offers(
         kind: EntryBaseKind::WhiteBase,
         rarity: Rarity::Normal,
         affixes: Vec::new(),
-        price: (white_base_div_est * div_rate).max(10.0),
+        price: white_base_price_ex.max(0.0),
         repeatable: true,
         requires_trade: true,
         symbolic_only: false,
@@ -3465,8 +3620,42 @@ fn compute_base_archetype_signature(
     h
 }
 
-fn compute_ilvl_pool_signature(solver_families: &[ModFamilySpec], ilvl: u8) -> u64 {
+fn compute_ilvl_pool_signature(
+    req: &SolveRequest,
+    base: &WandBaseDto,
+    solver_families: &[ModFamilySpec],
+    ilvl: u8,
+) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
+    // Include effective white-base price bucket (2 Ex <=78, 5 Ex 79-80, 15 Ex >=81) so auto_ilvl
+    // never deduplicates across a white-base price jump!
+    let wbp = req
+        .white_base_price_ex
+        .unwrap_or_else(|| default_white_base_price_ex(ilvl));
+    h = fnv1a_step(h, &wbp.to_bits().to_le_bytes());
+
+    // Include tiered-orb item_ilvl eligibility flags (35/44/50/70) and custom entry offer lot_ilvl.
+    let orb_flags = u8::from(ilvl >= 35)
+        | (u8::from(ilvl >= 44) << 1)
+        | (u8::from(ilvl >= 50) << 2)
+        | (u8::from(ilvl >= 70) << 3);
+    h = fnv1a_step(h, &[orb_flags]);
+
+    for offer in &req.entry_offers {
+        if offer.kind == EntryBaseKind::FinishedItem {
+            continue;
+        }
+        let base_ok = offer.base_name.as_deref().map(str::trim).is_none_or(|bn| {
+            bn.is_empty()
+                || bn.eq_ignore_ascii_case(&base.name_en)
+                || bn.eq_ignore_ascii_case(&base.name_ru)
+        });
+        if base_ok {
+            let eligible = offer.ilvl.is_none_or(|lot_lv| lot_lv >= ilvl);
+            h = fnv1a_step(h, &[u8::from(eligible)]);
+        }
+    }
+
     for fam in solver_families {
         let mut max_std = 0u8;
         let mut active_cnt = 0u16;
@@ -3491,10 +3680,21 @@ fn compute_ilvl_pool_signature(solver_families: &[ModFamilySpec], ilvl: u8) -> u
             }
         }
         if active_cnt > 0 {
-            // Encode Greater (35) and Perfect (50) Exalt minimum-modifier-level effective shifts.
-            let ge_flag = u8::from(max_std >= 35);
-            let pe_flag = u8::from(max_std >= 50);
-            h = fnv1a_step(h, &[max_std, ge_flag, pe_flag]);
+            // Encode Greater (35/44) and Perfect (50/70) minimum-modifier-level effective shifts.
+            let rare_greater_flag = u8::from(max_std >= 35);
+            let magic_greater_flag = u8::from(max_std >= 44);
+            let rare_perfect_flag = u8::from(max_std >= 50);
+            let magic_perfect_flag = u8::from(max_std >= 70);
+            h = fnv1a_step(
+                h,
+                &[
+                    max_std,
+                    rare_greater_flag,
+                    magic_greater_flag,
+                    rare_perfect_flag,
+                    magic_perfect_flag,
+                ],
+            );
         }
     }
     h
@@ -3613,7 +3813,7 @@ pub fn compute_candidate_ilvl_breakpoints<S: std::hash::BuildHasher>(
     let mut distinct_changes: Vec<u8> = Vec::new();
     let mut prev_sig: Option<u64> = None;
     for lv in min_lv..=scan_max {
-        let sig = compute_ilvl_pool_signature(solver_families, lv);
+        let sig = compute_ilvl_pool_signature(req, base, solver_families, lv);
         if prev_sig != Some(sig) {
             distinct_changes.push(lv);
             prev_sig = Some(sig);
@@ -3652,6 +3852,13 @@ pub fn select_optimal_base_and_ilvl(
     if !req.budget.is_finite() || req.budget <= 0.0 {
         return Err(AppError::BadRequest(
             "budget must be positive and finite".to_owned(),
+        ));
+    }
+    if let Some(wbp) = req.white_base_price_ex
+        && (!wbp.is_finite() || wbp < 0.0)
+    {
+        return Err(AppError::BadRequest(
+            "white_base_price_ex must be finite and non-negative".to_owned(),
         ));
     }
     let _ = validate_global_required_structure(req, dto)?;
@@ -5444,9 +5651,11 @@ mod tests {
             budget: 25.0,
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.2,
-            allow_homogenising: true,
+            allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             auto_ilvl: false,
@@ -5626,9 +5835,11 @@ mod tests {
             budget: 10.0,
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
-            allow_homogenising: true,
+            allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             auto_ilvl: false,
@@ -5786,9 +5997,11 @@ mod tests {
             budget: 25.0,
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
-            allow_homogenising: true,
+            allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             auto_ilvl: true,
@@ -5904,9 +6117,11 @@ mod tests {
             budget: 25.0,
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
-            allow_homogenising: true,
+            allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             auto_ilvl: true,
@@ -6079,9 +6294,11 @@ mod tests {
             budget: 25.0,
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
-            allow_homogenising: true,
+            allow_homogenising: false,
+            allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             auto_ilvl: false,
@@ -6476,5 +6693,343 @@ mod tests {
         assert_eq!(fam.tiers.len(), 2);
         assert!(!fam.tiers[0].compatible_base_ids.contains(&volatile.base_id));
         assert!(fam.tiers[1].compatible_base_ids.contains(&volatile.base_id));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn withered_wand_ilvl81_3mod_app_benchmark_and_price_status() {
+        // 1. Verify realistic ilvl-tiered white base prices and legacy/whittling serde defaults.
+        assert!((default_white_base_price_ex(78) - 2.0).abs() < 1e-9);
+        assert!((default_white_base_price_ex(79) - 5.0).abs() < 1e-9);
+        assert!((default_white_base_price_ex(80) - 5.0).abs() < 1e-9);
+        assert!((default_white_base_price_ex(81) - 15.0).abs() < 1e-9);
+        let default_req: SolveRequest = serde_json::from_str("{}").unwrap();
+        assert!(!default_req.allow_homogenising);
+        assert!(!default_req.allow_whittling);
+        assert!(default_req.white_base_price_ex.is_none());
+
+        // 2. Verify unified price_status ("live" / "estimated" / "unavailable") and exact tiny
+        //    live quote preservation (0.0017 Ex MUST NOT be inflated to 0.05 Ex!).
+        let cat = build_fallback_wand_catalog();
+        let weights = default_wand_weight_overlay().entries;
+        let mut live_prices = default_fallback_prices("Fate of the Vaal");
+        live_prices.source = PriceSource::PoeNinja;
+        live_prices.divine_to_exalted = 1_307.0;
+        live_prices.items.insert(
+            "augment".to_owned(),
+            poe2_market::CurrencyPriceEntry {
+                id: "augment".to_owned(),
+                name: "Orb of Augmentation".to_owned(),
+                category: "Currency".to_owned(),
+                exalted_value: 0.0017,
+                divine_value: 0.0017 / 1_307.0,
+                volume: 50_000.0,
+            },
+        );
+        live_prices.items.remove("transmute");
+        live_prices.items.remove("orb-of-transmutation");
+        live_prices.items.remove("omen-of-light");
+        let dto_live = build_wand_catalog_dto(&cat, &weights, &live_prices, Path::new("."));
+        let aug_dto = dto_live
+            .currencies
+            .iter()
+            .find(|c| c.id == "orb-of-augmentation")
+            .unwrap();
+        assert_eq!(aug_dto.price_status, PriceStatus::Live);
+        assert!((aug_dto.price_ex - 0.0017).abs() < 1e-9);
+        // Common orb (Transmute) missing live quote uses unified `0.05 Ex` (`Estimated`) in BOTH Wallet & Solver!
+        let trans_dto = dto_live
+            .currencies
+            .iter()
+            .find(|c| c.id == "orb-of-transmutation")
+            .unwrap();
+        assert_eq!(trans_dto.price_status, PriceStatus::Estimated);
+        assert!((trans_dto.price_ex - 0.05).abs() < 1e-9);
+        // Non-common unquoted item (e.g. Omen of Light removed) reports `Unavailable` (`Нет котировки`)!
+        let light_dto = dto_live
+            .currencies
+            .iter()
+            .find(|c| c.id == "omen-of-light")
+            .unwrap();
+        assert_eq!(light_dto.price_status, PriceStatus::Unavailable);
+        assert_eq!(light_dto.price_ex, 0.0);
+
+        let pt = market_to_price_table_for_class(&live_prices, "Wand");
+        assert!(
+            (pt.augment - 0.0017).abs() < 1e-9,
+            "tiny live quote 0.0017 Ex must NOT be inflated, got {}",
+            pt.augment
+        );
+        assert!(
+            (pt.transmute - 0.05).abs() < 1e-9,
+            "missing Transmute quote must fall back cleanly to 0.05 Ex, got {}",
+            pt.transmute
+        );
+
+        // Fallback prices must report `Estimated` status.
+        let est_prices = default_fallback_prices("Standard");
+        let dto_est = build_wand_catalog_dto(&cat, &weights, &est_prices, Path::new("."));
+        let ex_dto = dto_est
+            .currencies
+            .iter()
+            .find(|c| c.id == "exalted-orb")
+            .unwrap();
+        assert_eq!(ex_dto.price_status, PriceStatus::Estimated);
+
+        // 3. Calibrated Withered Wand ilvl 81 3-mod craft (Spell Damage T1-T3 + Chaos Damage T1-T2 + +All Spell Skills T1):
+        //    Must use 15 Ex white base (NOT 326.8 Ex!), fit without truncating, and stay realistically cheap.
+        let withered = dto_est
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Withered Wand")
+            .unwrap();
+        let spell = dto_est
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let chaos = dto_est
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "chaos_damage_+%")
+            .unwrap();
+        let all_spell = dto_est
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_skill_gem_level_+")
+            .unwrap();
+
+        let req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: vec![withered.id.clone()],
+            allowed_base_ids: vec![withered.base_id],
+            ilvl: 81,
+            required: vec![
+                SolveModReqInput {
+                    mod_group: spell.mod_group,
+                    min_tier: 1,
+                    max_tier: 3,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: chaos.mod_group,
+                    min_tier: 1,
+                    max_tier: 2,
+                    min_roll_value: None,
+                },
+                SolveModReqInput {
+                    mod_group: all_spell.mod_group,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                },
+            ],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 25.0,
+            budget_unit: "div".to_owned(),
+            salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: 1_500,
+            max_states: 6_000,
+        };
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            withered.base_id,
+            Some(81),
+            &cat,
+            &weights,
+            &live_prices,
+            &dto_est,
+        )
+        .unwrap();
+        assert!(
+            (pool.entry_bases[0].price - 15.0).abs() < 1e-9,
+            "ilvl 81 white base must default to 15.0 Ex, got {}",
+            pool.entry_bases[0].price
+        );
+        let rep = poe2_solver::solve_wand_craft(&pool, &cfg).unwrap();
+        let cheapest = &rep.strategies[0];
+        eprintln!(
+            "CALIBRATED WITHERED_WAND_81 (no-frac): states={} truncated={} cost={:.2} Ex ({:.3} Div)",
+            rep.explored_states,
+            rep.truncated,
+            cheapest.expected_cost,
+            cheapest.expected_cost / live_prices.divine_to_exalted
+        );
+        assert!(
+            !rep.truncated,
+            "calibrated Withered Wand ilvl 81 3-mod (no-frac, allow_whittling=false) must fit without truncation (states={})",
+            rep.explored_states
+        );
+        assert!(
+            cheapest.expected_cost < 5_000.0,
+            "calibrated Withered Wand ilvl 81 cost must be realistic (<5000 Ex), got {:.2}",
+            cheapest.expected_cost
+        );
+        let aug_visits: f64 = cheapest
+            .plan_steps
+            .iter()
+            .filter(|s| s.action_id.contains("augment"))
+            .map(|s| s.expected_visits)
+            .sum();
+        assert!(aug_visits < 200.0, "Augment spam regression: {aug_visits}");
+
+        // Also verify default UI settings (`allow_fracturing: true, allow_desecration: true, allow_whittling: false`).
+        let mut req_full = req;
+        req_full.allow_fracturing = true;
+        let (pool_full, cfg_full) = build_solve_inputs_for_base_at_ilvl(
+            &req_full,
+            withered.base_id,
+            Some(81),
+            &cat,
+            &weights,
+            &live_prices,
+            &dto_est,
+        )
+        .unwrap();
+        let report_full = poe2_solver::solve_wand_craft(&pool_full, &cfg_full).unwrap();
+        let cheapest_full = &report_full.strategies[0];
+        assert!(
+            cheapest_full.expected_cost <= cheapest.expected_cost + 50.0,
+            "full route cost {:.2} Ex should stay realistic vs no-frac {:.2} Ex",
+            cheapest_full.expected_cost,
+            cheapest.expected_cost
+        );
+        assert!(cheapest_full.expected_cost < 5_000.0);
+
+        // 4. If the live Steam SQLite DB exists in `target/release/data/poe2-craft.db`, benchmark
+        //    the exact user-reported Withered Wand ilvl 81 3-mod craft against REAL Steam data!
+        let live_db_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join("data")
+            .join("poe2-craft.db");
+        if live_db_path.is_file()
+            && let Ok(mut store) = poe2_data::CatalogStore::open(&live_db_path)
+            && let Ok(Some((_meta, live_catalog))) = store.load_active_catalog()
+            && let Ok(live_weights) = store.load_weights(None)
+        {
+            let live_dto = build_wand_catalog_dto(
+                &live_catalog,
+                &live_weights,
+                &live_prices,
+                live_db_path.parent().unwrap_or_else(|| Path::new(".")),
+            );
+            if let (Some(ww), Some(sp), Some(ch), Some(asg)) = (
+                live_dto.bases.iter().find(|b| b.name_en == "Withered Wand"),
+                live_dto
+                    .families
+                    .iter()
+                    .find(|f| f.primary_stat_id == "spell_damage_+%"),
+                live_dto
+                    .families
+                    .iter()
+                    .find(|f| f.primary_stat_id == "chaos_damage_+%"),
+                live_dto
+                    .families
+                    .iter()
+                    .find(|f| f.primary_stat_id == "spell_skill_gem_level_+"),
+            ) {
+                let live_req = SolveRequest {
+                    item_class: Some("Wand".to_owned()),
+                    allowed_base_keys: vec![ww.id.clone()],
+                    allowed_base_ids: vec![ww.base_id],
+                    ilvl: 81,
+                    required: vec![
+                        SolveModReqInput {
+                            mod_group: sp.mod_group,
+                            min_tier: 1,
+                            max_tier: 3,
+                            min_roll_value: None,
+                        },
+                        SolveModReqInput {
+                            mod_group: ch.mod_group,
+                            min_tier: 1,
+                            max_tier: 2,
+                            min_roll_value: None,
+                        },
+                        SolveModReqInput {
+                            mod_group: asg.mod_group,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_value: None,
+                        },
+                    ],
+                    groups: Vec::new(),
+                    current_item: None,
+                    entry_offers: Vec::new(),
+                    budget: 25.0,
+                    budget_unit: "div".to_owned(),
+                    salvage_good_miss_ex: 0.0,
+                    white_base_price_ex: None,
+                    trade_time_penalty: 0.0,
+                    sensitivity_pct: 0.0,
+                    allow_homogenising: false,
+                    allow_whittling: false,
+                    allow_fracturing: true,
+                    allow_desecration: true,
+                    auto_ilvl: false,
+                    auto_base: false,
+                    check_trade_bases: false,
+                    mc_rollouts: 1_500,
+                    max_states: 6_000,
+                };
+                let (lp, lcfg) = build_solve_inputs_for_base_at_ilvl(
+                    &live_req,
+                    ww.base_id,
+                    Some(81),
+                    &live_catalog,
+                    &live_weights,
+                    &live_prices,
+                    &live_dto,
+                )
+                .unwrap();
+                let lrep = poe2_solver::solve_wand_craft(&lp, &lcfg).unwrap();
+                let lc = &lrep.strategies[0];
+                eprintln!(
+                    "LIVE STEAM WITHERED_WAND_81: states={} truncated={} cost={:.2} Ex ({:.3} Div) mc_mean={:.2} Ex",
+                    lrep.explored_states,
+                    lrep.truncated,
+                    lc.expected_cost,
+                    lc.expected_cost / live_prices.divine_to_exalted,
+                    lc.monte_carlo.mean
+                );
+                for (i, st) in lc.plan_steps.iter().take(5).enumerate() {
+                    eprintln!(
+                        "  live step {}: {} | visits={:.2} | step_cost={:.2} Ex | state={}",
+                        i + 1,
+                        st.action_id,
+                        st.expected_visits,
+                        st.step_cost,
+                        st.state_summary_en
+                    );
+                }
+                assert!(
+                    lc.expected_cost < 15_000.0,
+                    "live Steam Withered Wand ilvl 81 cost must be realistic (NOT 38,392 Div!), got {:.2} Ex",
+                    lc.expected_cost
+                );
+                let live_aug: f64 = lc
+                    .plan_steps
+                    .iter()
+                    .filter(|s| s.action_id.contains("augment"))
+                    .map(|s| s.expected_visits)
+                    .sum();
+                assert!(live_aug < 500.0, "live Augment spam regression: {live_aug}");
+            }
+        }
     }
 }

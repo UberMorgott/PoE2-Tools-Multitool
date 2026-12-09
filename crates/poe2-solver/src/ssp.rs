@@ -1,4 +1,6 @@
-use crate::desecration::{DesecrationScratch, desecration_winner_probs_ranked};
+use crate::desecration::{
+    DesecrationScratch, desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
+};
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, SolverError};
 use crate::scratch::{SolverScratch, TarjanFrame};
 
@@ -327,10 +329,17 @@ fn next_policy_tarjan_neighbor(
             }
             None
         }
-        ActionKind::DesecrationChoose3 => {
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
             let off = desec_offsets[u];
             let probs: &[f64] = if off == u32::MAX {
-                desecration_winner_probs_ranked(outcomes, rank_vals, tie_ranks, false, desecration);
+                desecration_action_probs_ranked(
+                    action.kind,
+                    outcomes,
+                    rank_vals,
+                    tie_ranks,
+                    false,
+                    desecration,
+                );
                 desecration.probs(outcomes.len())
             } else {
                 let start_i = off as usize;
@@ -435,6 +444,31 @@ pub(crate) fn cache_policy_desec_probs(
     probs_buf: &mut [f64],
     desecration: &mut DesecrationScratch,
 ) {
+    cache_policy_desec_probs_with_theta(
+        graph,
+        states,
+        policy,
+        rank_vals,
+        tie_ranks,
+        None,
+        offsets,
+        probs_buf,
+        desecration,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cache_policy_desec_probs_with_theta(
+    graph: &CraftGraph,
+    states: &[u32],
+    policy: &[u32],
+    rank_vals: &[f64],
+    tie_ranks: Option<&[u32]>,
+    entropic_theta: Option<f64>,
+    offsets: &mut [u32],
+    probs_buf: &mut [f64],
+    desecration: &mut DesecrationScratch,
+) {
     let mut cursor = 0usize;
     for &u_u32 in states {
         let s = u_u32 as usize;
@@ -447,7 +481,7 @@ pub(crate) fn cache_policy_desec_probs(
             continue;
         }
         let action = &graph.actions[act as usize];
-        if action.kind != ActionKind::DesecrationChoose3 {
+        if !action.kind.is_desecration() {
             continue;
         }
         let outcomes = graph.action_outcomes(action);
@@ -455,7 +489,27 @@ pub(crate) fn cache_policy_desec_probs(
         if cursor.saturating_add(len) > probs_buf.len() {
             continue;
         }
-        desecration_winner_probs_ranked(outcomes, rank_vals, tie_ranks, false, desecration);
+        if action.kind == ActionKind::DesecrationChoose3Echo
+            && let Some(theta) = entropic_theta
+            && theta > 0.0
+        {
+            desecration_echo_entropic_probs_ranked(
+                outcomes,
+                rank_vals,
+                tie_ranks,
+                theta,
+                desecration,
+            );
+        } else {
+            desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                rank_vals,
+                tie_ranks,
+                false,
+                desecration,
+            );
+        }
         probs_buf[cursor..cursor + len].copy_from_slice(desecration.probs(len));
         offsets[s] = cursor as u32;
         cursor += len;
@@ -566,10 +620,11 @@ fn evaluate_policy_hub_cut(
                             sum_b / exit_w,
                         )
                     }
-                    ActionKind::DesecrationChoose3 => {
+                    ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                         let off = scratch.policy_desec_offsets[s];
                         let probs: &[f64] = if off == u32::MAX {
-                            desecration_winner_probs_ranked(
+                            desecration_action_probs_ranked(
+                                action.kind,
                                 outcomes,
                                 &scratch.prev_values,
                                 Some(&scratch.dist),
@@ -696,10 +751,11 @@ fn evaluate_policy_hub_cut(
                 }
                 (step_cost + sum_a / sum_w, sum_p / sum_w, sum_b / sum_w)
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = scratch.policy_desec_offsets[hub];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    desecration_action_probs_ranked(
+                        action.kind,
                         outcomes,
                         &scratch.prev_values,
                         Some(&scratch.dist),
@@ -827,10 +883,11 @@ fn apply_policy_operator(
                 }
                 out_y[s] = x[s] - sum_in / exit_w;
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    desecration_action_probs_ranked(
+                        action.kind,
                         outcomes,
                         rank_vals,
                         Some(dist),
@@ -941,10 +998,11 @@ fn evaluate_policy_bicgstab(
                     }
                     step_cost * (1.0 + self_w / exit_w) + out_val / exit_w
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[s];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.prev_values,
                             Some(&scratch.dist),
@@ -1268,10 +1326,11 @@ fn policy_scc_has_exit(
                     }
                 }
             }
-            ActionKind::DesecrationChoose3 => {
+            ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                 let off = scratch.policy_desec_offsets[s];
                 let probs: &[f64] = if off == u32::MAX {
-                    desecration_winner_probs_ranked(
+                    desecration_action_probs_ranked(
+                        action.kind,
                         outcomes,
                         &scratch.prev_values,
                         Some(&scratch.dist),
@@ -1385,10 +1444,11 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                     }
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.prev_values,
                             Some(&scratch.dist),
@@ -1497,10 +1557,11 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                     }
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.prev_values,
                             Some(&scratch.dist),
@@ -1593,10 +1654,11 @@ fn is_closed_policy_scc_strictly_negative(
                         }
                         (acc_sum + acc_comp) / exit_w
                     }
-                    ActionKind::DesecrationChoose3 => {
+                    ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                         let off = scratch.policy_desec_offsets[u];
                         let probs: &[f64] = if off == u32::MAX {
-                            desecration_winner_probs_ranked(
+                            desecration_action_probs_ranked(
+                                action.kind,
                                 outcomes,
                                 &scratch.prev_values,
                                 Some(&scratch.dist),
@@ -1720,10 +1782,11 @@ fn apply_grounded_poisson_operator(
                     }
                     (acc_sum + acc_comp) / exit_w
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            action.kind,
                             outcomes,
                             rank_vals,
                             Some(dist),
@@ -1993,10 +2056,11 @@ fn certify_negative_gain_via_grounded_poisson(
                     }
                     ((acc_sum + acc_comp) / exit_w, max_h)
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let off = scratch.policy_desec_offsets[u];
                     let probs: &[f64] = if off == u32::MAX {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            action.kind,
                             outcomes,
                             &scratch.prev_values,
                             Some(&scratch.dist),
@@ -2233,10 +2297,11 @@ fn eval_action_q_cached_proper(
                 SingletonEval::Fallback
             }
         }
-        ActionKind::DesecrationChoose3 => {
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
             let off = scratch.policy_desec_offsets[s];
             let probs: &[f64] = if off == u32::MAX {
-                desecration_winner_probs_ranked(
+                desecration_action_probs_ranked(
+                    action.kind,
                     outcomes,
                     &scratch.prev_values,
                     Some(&scratch.dist),
@@ -2311,8 +2376,15 @@ fn is_pure_negative_self_loop(
         ActionKind::Stochastic => !outcomes
             .iter()
             .any(|o| o.weight > 0.0 && o.next_state as usize != s),
-        ActionKind::DesecrationChoose3 => {
-            desecration_winner_probs_ranked(outcomes, rank_vals, Some(dist), false, desecration);
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                rank_vals,
+                Some(dist),
+                false,
+                desecration,
+            );
             let probs = desecration.probs(outcomes.len());
             !outcomes
                 .iter()
@@ -2412,9 +2484,10 @@ fn solve_scc(
                 if best_act == old_act
                     && old_act != ACTION_NONE
                     && old_act != ACTION_SALVAGE
-                    && graph.actions[old_act as usize].kind == ActionKind::DesecrationChoose3
+                    && graph.actions[old_act as usize].kind.is_desecration()
                 {
-                    let outcomes = graph.action_outcomes(&graph.actions[old_act as usize]);
+                    let old_action = &graph.actions[old_act as usize];
+                    let outcomes = graph.action_outcomes(old_action);
                     let off = if desec_cache_valid {
                         scratch.policy_desec_offsets[s]
                     } else {
@@ -2426,7 +2499,8 @@ fn solve_scc(
                         // ranking to catch even sub-`8*eps` winner switches (e.g. `1e16 -> 1e16 - 8`).
                         desec_winner_changed = !desec_cache_valid || best_q < old_v;
                     } else {
-                        desecration_winner_probs_ranked(
+                        desecration_action_probs_ranked(
+                            old_action.kind,
                             outcomes,
                             &scratch.prev_values,
                             Some(&scratch.dist),
@@ -2636,7 +2710,7 @@ pub(crate) fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool])
             }
             true
         }
-        ActionKind::DesecrationChoose3 => {
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
             let mut pos_safe = 0usize;
             let mut pos_unsafe = 0usize;
             for o in outcomes {
@@ -2938,8 +3012,15 @@ pub(crate) fn eval_action_q(
             // => V[s] = step_cost * (1 + self_w / exit_w) + exit_val / exit_w
             step_cost * (1.0 + self_w / exit_w) + (exit_val / exit_w)
         }
-        ActionKind::DesecrationChoose3 => {
-            desecration_winner_probs_ranked(outcomes, values, Some(dist), false, desecration);
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                Some(dist),
+                false,
+                desecration,
+            );
             let probs = desecration.probs(outcomes.len());
             let mut self_p = 0.0f64;
             let mut exit_p = 0.0f64;
@@ -3221,9 +3302,15 @@ pub(crate) fn for_each_policy_successor<F: FnMut(usize)>(
                 }
             }
         }
-        ActionKind::DesecrationChoose3 => {
-            let (_, k) =
-                desecration_winner_probs_ranked(outcomes, values, tie_ranks, false, desecration);
+        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+            let (_, k) = desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                tie_ranks,
+                false,
+                desecration,
+            );
             if k == 0 {
                 return;
             }

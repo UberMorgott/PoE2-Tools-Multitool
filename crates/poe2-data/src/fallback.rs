@@ -959,6 +959,48 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
             "Предзнаменование света",
             "Next Orb of Annulment removes only a Desecrated modifier",
         ),
+        (
+            "Metadata/Items/Currency/OmenSinistralCoronation",
+            "Omen of Sinistral Coronation",
+            "Предзнаменование левой коронации",
+            "Next Regal Orb adds only a Prefix modifier",
+        ),
+        (
+            "Metadata/Items/Currency/OmenDextralCoronation",
+            "Omen of Dextral Coronation",
+            "Предзнаменование правой коронации",
+            "Next Regal Orb adds only a Suffix modifier",
+        ),
+        (
+            "Metadata/Items/Currency/OmenHomogenisingCoronation",
+            "Omen of Homogenising Coronation",
+            "Предзнаменование однородной коронации",
+            "Next Regal Orb adds a modifier matching an existing modifier tag",
+        ),
+        (
+            "Metadata/Items/Currency/OmenSinistralCrystallisation",
+            "Omen of Sinistral Crystallisation",
+            "Предзнаменование левой кристаллизации",
+            "Next Perfect Essence removes only a Prefix modifier",
+        ),
+        (
+            "Metadata/Items/Currency/OmenDextralCrystallisation",
+            "Omen of Dextral Crystallisation",
+            "Предзнаменование правой кристаллизации",
+            "Next Perfect Essence removes only a Suffix modifier",
+        ),
+        (
+            "Metadata/Items/Currency/OmenSinistralAnnulment",
+            "Omen of Sinistral Annulment",
+            "Предзнаменование левой отмены",
+            "Next Orb of Annulment removes only a Prefix modifier",
+        ),
+        (
+            "Metadata/Items/Currency/OmenDextralAnnulment",
+            "Omen of Dextral Annulment",
+            "Предзнаменование правой отмены",
+            "Next Orb of Annulment removes only a Suffix modifier",
+        ),
     ];
 
     let mut omens = Vec::with_capacity(omen_specs.len());

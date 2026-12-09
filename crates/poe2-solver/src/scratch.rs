@@ -79,7 +79,7 @@ impl SolverScratch {
         for s in 0..n {
             let mut max_s_desec = 0usize;
             for a in graph.state_actions(s) {
-                if a.kind == crate::graph::ActionKind::DesecrationChoose3 {
+                if a.kind.is_desecration() {
                     let len = (a.outcome_end.saturating_sub(a.outcome_start)) as usize;
                     if len > max_s_desec {
                         max_s_desec = len;

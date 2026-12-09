@@ -13,18 +13,21 @@ pub mod wand_craft;
 
 pub use breakdown::{
     BreakdownSummary, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
-    compute_currency_breakdown_with_values,
+    compute_currency_breakdown_from_scratch_with_theta, compute_currency_breakdown_with_values,
 };
 pub use budget::{BudgetRiskResult, solve_budget_risk};
 pub use desecration::{
-    DesecrationScratch, desecration_expected_max, desecration_expected_min,
-    desecration_winner_probs, desecration_winner_probs_ranked, is_better_max, is_better_min,
-    is_better_min_ranked,
+    DesecrationScratch, desecration_action_expected_max, desecration_action_probs_ranked,
+    desecration_echo_entropic_probs_ranked, desecration_echo_winner_probs_ranked,
+    desecration_expected_max, desecration_expected_min, desecration_winner_probs,
+    desecration_winner_probs_ranked, is_better_max, is_better_min, is_better_min_ranked,
 };
 pub use graph::{
     ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
 };
-pub use monte_carlo::{McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked};
+pub use monte_carlo::{
+    McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked, run_monte_carlo_with_theta,
+};
 pub use pareto::{ParetoPoint, solve_pareto};
 pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
@@ -2864,6 +2867,176 @@ mod tests {
         assert_eq!(
             solve_ssp(&stoch_neg_cycle, 0.0, SspConfig::default(), &mut sc_neg),
             Err(SolverError::UnboundedSalvageCycle)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn entropic_howard_pi_echo_matches_exact_bellman_vi_across_unreachable_states() {
+        // Codex P1 #1 regression: state 0 chooses between a safe direct route and an Echo
+        // Desecration whose best outcome depends on an initially-unreachable Echo state (state 1)
+        // improving its own internal keep/reroll threshold!
+        let graph = CraftGraph {
+            states: vec![ItemKey::default(); 5],
+            is_goal: vec![false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 5],
+            state_action_offsets: vec![0, 2, 3, 4, 5, 5],
+            actions: vec![
+                // State 0, act 0: Direct safe path -> GOAL at cost 7.3
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // State 0, act 1: Echo Desecration over {S1, S2, S3, GOAL} at cost 1.5
+                Action {
+                    kind: ActionKind::DesecrationChoose3Echo,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 5,
+                },
+                // State 1, act 2: Echo Desecration over {S2, S3, S0, GOAL} at cost 1.0
+                Action {
+                    kind: ActionKind::DesecrationChoose3Echo,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 9,
+                },
+                // State 2, act 3: Direct to GOAL at cost 4.0
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 9,
+                    outcome_end: 10,
+                },
+                // State 3, act 4: Direct to GOAL at cost 9.0
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(4),
+                    currency_qty: 1.0,
+                    outcome_start: 10,
+                    outcome_end: 11,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 25.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 25.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 40.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 10.0,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 30.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 35.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 20.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 15.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![7.3, 1.5, 1.0, 4.0, 9.0],
+            start_state: 0,
+            goal_state: 4,
+        };
+        let theta = 0.42;
+        let mut scratch = SolverScratch::for_graph(&graph, 8);
+        let sol = solve_risk_sensitive_ssp(&graph, theta, 0.0, SspConfig::default(), &mut scratch)
+            .unwrap();
+
+        // Independent exact entropic Bellman Value Iteration reference.
+        let mut j = [10.0, 10.0, 4.0, 9.0, 0.0];
+        let mut dsc = DesecrationScratch::with_capacity(8);
+        for _ in 0..400 {
+            let mut next_j = j;
+            for (s, slot) in next_j.iter_mut().enumerate().take(4) {
+                let mut best = f64::INFINITY;
+                for act in graph.state_actions(s) {
+                    let c = graph.action_cost(act);
+                    let outs = graph.action_outcomes(act);
+                    let q = match act.kind {
+                        ActionKind::Stochastic => {
+                            let mut tot = 0.0;
+                            let mut m = f64::NEG_INFINITY;
+                            for o in outs {
+                                tot += o.weight;
+                                m = m.max(j[o.next_state as usize]);
+                            }
+                            let mut s_exp = 0.0;
+                            for o in outs {
+                                s_exp += (o.weight / tot)
+                                    * (theta * (j[o.next_state as usize] - m)).exp();
+                            }
+                            c + m + s_exp.ln() / theta
+                        }
+                        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
+                            let _ = desecration_echo_entropic_probs_ranked(
+                                outs, &j, None, theta, &mut dsc,
+                            );
+                            let ps = dsc.probs(outs.len());
+                            let mut m = f64::NEG_INFINITY;
+                            for (i, o) in outs.iter().enumerate() {
+                                if ps[i] > 0.0 {
+                                    m = m.max(j[o.next_state as usize]);
+                                }
+                            }
+                            let mut s_exp = 0.0;
+                            for (i, o) in outs.iter().enumerate() {
+                                if ps[i] > 0.0 {
+                                    s_exp += ps[i] * (theta * (j[o.next_state as usize] - m)).exp();
+                                }
+                            }
+                            c + m + s_exp.ln() / theta
+                        }
+                    };
+                    if q < best {
+                        best = q;
+                    }
+                }
+                *slot = best;
+            }
+            j = next_j;
+        }
+
+        assert!(
+            (sol.certainty_equivalent_cost - j[0]).abs() < 1e-6,
+            "entropic Howard PI ({:.8}) diverged from exact Bellman VI ({:.8})",
+            sol.certainty_equivalent_cost,
+            j[0]
         );
     }
 }

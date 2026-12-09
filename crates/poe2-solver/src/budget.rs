@@ -1,4 +1,4 @@
-use crate::desecration::desecration_expected_max;
+use crate::desecration::desecration_action_expected_max;
 use crate::graph::{ActionKind, CraftGraph, SolverError};
 use crate::scratch::SolverScratch;
 
@@ -340,7 +340,7 @@ fn best_prob_at_bucket(
                     }
                     if exit_w > 0.0 { acc / exit_w } else { 0.0 }
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     // Stage per-outcome probabilities in pre-allocated `scratch.visits` (0 allocs).
                     for o in outcomes {
                         let next = o.next_state as usize;
@@ -348,7 +348,12 @@ fn best_prob_at_bucket(
                         scratch.visits[next] = next_shifted_bucket(b, cost, ds, d_next, db, true)
                             .map_or(0.0, |b_next| scratch.budget_dp[b_next * n + next]);
                     }
-                    desecration_expected_max(outcomes, &scratch.visits, &mut scratch.desecration)
+                    desecration_action_expected_max(
+                        action.kind,
+                        outcomes,
+                        &scratch.visits,
+                        &mut scratch.desecration,
+                    )
                 }
             }
         } else {
@@ -382,9 +387,14 @@ fn best_prob_at_bucket(
                         acc / sum_w
                     }
                 }
-                ActionKind::DesecrationChoose3 => {
+                ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
                     let row = &scratch.budget_dp[row_offset..row_offset + n];
-                    desecration_expected_max(outcomes, row, &mut scratch.desecration)
+                    desecration_action_expected_max(
+                        action.kind,
+                        outcomes,
+                        row,
+                        &mut scratch.desecration,
+                    )
                 }
             }
         };
