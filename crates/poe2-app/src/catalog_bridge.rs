@@ -1652,11 +1652,23 @@ pub fn build_item_catalog_dto(
         for (idx, m) in mods.iter().enumerate() {
             let tier_num = (idx + 1).min(usize::from(u8::MAX)) as u8;
             let mut tier_compatible_base_ids: Vec<u16> = Vec::new();
+            let mut has_non_essence_spawn_on_any_base = false;
             for (tags, base_ids) in &unique_tag_groups {
+                if !m.is_essence_only && resolve_item_mod_weight(m, tags, weights).is_eligible() {
+                    has_non_essence_spawn_on_any_base = true;
+                }
                 if is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights) {
                     tier_compatible_base_ids.extend_from_slice(base_ids);
                 }
             }
+            // In PoE 2 `.datc64`, Verisium Alloys and Corrupted Essences often leave the legacy
+            // `IsEssenceOnly` column `false` while having zero natural spawn weights on every base
+            // of this class and appearing strictly in `EssenceMods.datc64`. Treat any such mod
+            // as effectively crafted-only so the UI badges it and enforces the 1-crafted-mod cap!
+            let effective_essence_only = m.is_essence_only
+                || (m.domain != DOMAIN_UNVEILED
+                    && !has_non_essence_spawn_on_any_base
+                    && class_essence_mod_ids.contains(m.id.as_str()));
             tier_compatible_base_ids.sort_unstable();
             compatible_base_ids.extend_from_slice(&tier_compatible_base_ids);
 
@@ -1687,7 +1699,7 @@ pub fn build_item_catalog_dto(
                 }
                 ResolvedWeight::Forbidden { .. } | ResolvedWeight::Missing => {
                     // Eligible on a specific base (e.g. essence-only or restricted base).
-                    let w = if m.is_essence_only {
+                    let w = if effective_essence_only {
                         0.0
                     } else {
                         unknown_weight_tiers += 1;
@@ -1695,14 +1707,14 @@ pub fn build_item_catalog_dto(
                     };
                     (
                         w,
-                        if m.is_essence_only {
+                        if effective_essence_only {
                             "essence_only".to_owned()
                         } else {
                             "calibrated_curve".to_owned()
                         },
                         WeightConfidence::CalibratedEstimate.as_str().to_owned(),
                         false,
-                        !m.is_essence_only,
+                        !effective_essence_only,
                     )
                 }
             };
@@ -1744,7 +1756,7 @@ pub fn build_item_catalog_dto(
                 manual_override,
                 is_unknown_weight: is_unknown,
                 is_desecrated: m.domain == DOMAIN_UNVEILED,
-                is_essence_only: m.is_essence_only,
+                is_essence_only: effective_essence_only,
                 essence_name_en: ess_names.as_ref().map(|(en, _)| en.clone()),
                 essence_name_ru: ess_names
                     .map(|(_, ru)| clean_ggg_ru_text(&ru))
@@ -7955,16 +7967,26 @@ mod tests {
             panic!("Mana Cost Efficiency Suffix missing in live Steam DB");
         };
 
-        let hybrid_tier = spell_mana_hybrid
-            .tiers
-            .iter()
-            .find(|t| t.mod_id == "AlloySpellLevelManaHybrid1")
-            .map_or(1, |t| t.tier);
-        let eff_tier = mana_eff
+        let Some(eff_tier_dto) = mana_eff
             .tiers
             .iter()
             .find(|t| t.mod_id == "EssenceManaCostReduction")
-            .map_or(1, |t| t.tier);
+        else {
+            panic!("EssenceManaCostReduction tier missing in live Steam DB");
+        };
+        let Some(hybrid_tier_dto) = spell_mana_hybrid
+            .tiers
+            .iter()
+            .find(|t| t.mod_id == "AlloySpellLevelManaHybrid1")
+        else {
+            panic!("AlloySpellLevelManaHybrid1 tier missing in live Steam DB");
+        };
+        assert!(
+            hybrid_tier_dto.is_essence_only && eff_tier_dto.is_essence_only,
+            "live Steam Alloy/Corrupted Essence mods must be marked is_essence_only=true in DTO"
+        );
+        let hybrid_tier = hybrid_tier_dto.tier;
+        let eff_tier = eff_tier_dto.tier;
 
         let req = SolveRequest {
             item_class: Some("Wand".to_owned()),
@@ -8692,7 +8714,9 @@ mod tests {
                     max: 1,
                 }],
                 spawn_weights: Vec::new(),
-                is_essence_only: true,
+                // Simulate real PoE 2 `.datc64` Alloys & Corrupted Essences where legacy
+                // `IsEssenceOnly` is `false` yet natural spawn weights are empty.
+                is_essence_only: false,
                 spawn_level_override: 0,
             },
             ModRecord {
@@ -8710,7 +8734,7 @@ mod tests {
                     max: 20,
                 }],
                 spawn_weights: Vec::new(),
-                is_essence_only: true,
+                is_essence_only: false,
                 spawn_level_override: 0,
             },
         ]);
@@ -8772,18 +8796,26 @@ mod tests {
             .find(|f| f.primary_stat_id == "fire_spell_skill_gem_level_+")
             .unwrap()
             .mod_group;
-        let alloy_mg = dto
+        let alloy_fam = dto
             .families
             .iter()
             .find(|f| f.primary_stat_id == "spell_level_and_mana")
-            .unwrap()
-            .mod_group;
-        let ess_mg = dto
+            .unwrap();
+        let alloy_mg = alloy_fam.mod_group;
+        let ess_fam = dto
             .families
             .iter()
             .find(|f| f.primary_stat_id == "mana_cost_efficiency_+%")
-            .unwrap()
-            .mod_group;
+            .unwrap();
+        let ess_mg = ess_fam.mod_group;
+        assert!(
+            alloy_fam.tiers.iter().all(|t| t.is_essence_only),
+            "Alloy mod with empty spawn_weights MUST be flagged is_essence_only in DTO for UI blocking"
+        );
+        assert!(
+            ess_fam.tiers.iter().all(|t| t.is_essence_only),
+            "Corrupted Essence mod with empty spawn_weights MUST be flagged is_essence_only in DTO for UI blocking"
+        );
 
         // Case 1: Withered Wand is valid for Chaos + Alloy + Essence, while Bone Wand is skipped.
         // Solver hits Patch 0.5 single crafted cap -> MUST report crafted cap, NEVER Bone Wand!
