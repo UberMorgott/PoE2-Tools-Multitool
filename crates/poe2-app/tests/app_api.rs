@@ -1339,3 +1339,613 @@ async fn ux_solver_upgrade_auto_base_ilvl_hidden_hub_roll_bounds_and_copilot_wiz
     let _ = server.join_handle.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_and_craft_history_endpoints_support_f5_resume_conflict_and_delete() {
+    let dir = fresh_temp_dir("session_history_api");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://{}", server.addr);
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // 1. Fresh DB has no workspace session yet.
+    let empty: Value = client
+        .get(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty["exists"], false);
+    assert_eq!(empty["revision"], 0);
+
+    // 2. Save workspace session (rev 0 -> 1); stale rev 0 returns 409 with latest server state.
+    let saved1: Value = client
+        .put(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "expected_revision": 0,
+            "active_history_id": null,
+            "state": { "activeTab": "craft", "modLang": "ru", "selectedClassId": "Wand" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved1["exists"], true);
+    assert_eq!(saved1["revision"], 1);
+
+    let conflict_resp = client
+        .put(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "expected_revision": 0,
+            "active_history_id": null,
+            "state": { "activeTab": "stale" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status().as_u16(), 409);
+    let conflict_body: Value = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict_body["latest"]["revision"], 1);
+
+    // 3. Create craft history entry atomically with workspace state (rev 1 -> 2).
+    let created: Value = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "title": "Увядший жезл · ilvl 81",
+            "item_class": "Wand",
+            "base_name_ru": "Увядший жезл",
+            "base_name_en": "Withered Wand",
+            "ilvl": 81,
+            "rule_profile": "Patch05",
+            "status": "planned",
+            "expected_cost_ex": 1200.0,
+            "expected_cost_div": 1.0,
+            "spent_ex": 0.0,
+            "steps_completed": 0,
+            "snapshot_id": 1,
+            "catalog_sig": "wand-sig-1",
+            "plan": { "solve_request": { "ilvl": 81 }, "solve_response": { "ok": true } },
+            "progress": { "phase": "buy_base", "stepCount": 0, "spentEx": 0 },
+            "workspace": {
+                "expected_revision": 1,
+                "state": { "activeTab": "craft", "selectedClassId": "Wand" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hid = created["summary"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["workspace_revision"], 2);
+    assert_eq!(created["active_history_id"], hid);
+
+    // 4. Advance wizard progress via PATCH (rev 2 -> 3) and verify GET /api/session joins active_history.
+    let patched: Value = client
+        .patch(format!("{base}/api/history/{hid}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 68.5,
+            "steps_completed": 3,
+            "progress": { "phase": "crafting", "stepCount": 3, "spentEx": 68.5 },
+            "workspace": {
+                "expected_revision": 2,
+                "state": { "activeTab": "craft", "selectedClassId": "Wand", "resultsTab": "wizard" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["summary"]["status"], "in_progress");
+    assert_eq!(patched["summary"]["steps_completed"], 3);
+    assert_eq!(patched["workspace_revision"], 3);
+
+    // Simulate F5 / restart: GET /api/session restores BOTH workspace state and active_history in 1 call!
+    let reloaded: Value = client
+        .get(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reloaded["revision"], 3);
+    assert_eq!(reloaded["state"]["resultsTab"], "wizard");
+    assert_eq!(reloaded["active_history"]["id"], hid);
+    assert_eq!(reloaded["active_history"]["progress"]["stepCount"], 3);
+
+    // List endpoint returns lightweight summary (no plan/progress blobs).
+    let list: Value = client
+        .get(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(list[0].get("plan").is_none());
+
+    // 5. Deleting active history clears active_history_id (rev 3 -> 4), and late PATCH gets 404.
+    let del_res: Value = client
+        .delete(format!("{base}/api/history/{hid}"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["deleted"], true);
+    assert_eq!(del_res["workspace_revision"], 4);
+    assert!(del_res["active_history_id"].is_null());
+
+    let late_patch = client
+        .patch(format!("{base}/api/history/{hid}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "completed",
+            "spent_ex": 100.0,
+            "steps_completed": 4,
+            "progress": { "phase": "done" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_patch.status().as_u16(), 404);
+
+    // 6. Causal op_id / parent_op_id + per-history progress_revision:
+    //    (a) PUT followed by queued PATCH never drops the PATCH (independent op chains).
+    //    (b) PATCH without workspace enforces expected_progress_revision (stale Tab A -> 409).
+    //    (c) Same-op duplicate (op_id already in applied_client_ops) returns idempotent 200 OK.
+    //    (d) Causal chain (step2.parent_op_id == step1.op_id with stale expected_revision) succeeds,
+    //        while another tab (missing/different parent_op_id & stale revision) gets strict 409.
+    let created2: Value = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "title": "F5 Causal Wand",
+            "item_class": "Wand",
+            "base_name_ru": "Жезл",
+            "base_name_en": "Wand",
+            "ilvl": 82,
+            "rule_profile": "Patch05",
+            "status": "planned",
+            "expected_cost_ex": 500.0,
+            "expected_cost_div": 4.0,
+            "spent_ex": 0.0,
+            "steps_completed": 0,
+            "snapshot_id": 1,
+            "catalog_sig": "wand-sig-1",
+            "plan": { "solve_request": { "ilvl": 82 }, "solve_response": { "ok": true } },
+            "progress": { "phase": "crafting", "stepCount": 0, "spentEx": 0 },
+            "workspace": {
+                "expected_revision": 4,
+                "state": { "activeTab": "craft", "step": 0 },
+                "op_id": "ws-create-2"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hid2 = created2["summary"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created2["workspace_revision"], 5);
+    assert_eq!(created2["progress_revision"], 1);
+    assert_eq!(created2["summary"]["progress_revision"], 1);
+
+    // Verify GET /api/history and GET /api/history/{id} expose progress_revision=1.
+    let hist_list2: Value = client
+        .get(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist_list2[0]["progress_revision"], 1);
+    let hist_one2: Value = client
+        .get(format!("{base}/api/history/{hid2}"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist_one2["progress_revision"], 1);
+
+    // (a) Independent workspace PUT (rev 5 -> 6, op ws-switch-tab) followed by detached queued
+    //     PATCH for hid2 (no workspace, expected_progress_revision=1) MUST NOT drop the PATCH!
+    let ws_put_res: Value = client
+        .put(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "expected_revision": 5,
+            "active_history_id": hid2,
+            "state": { "activeTab": "trade", "step": 0 },
+            "op_id": "ws-switch-tab",
+            "parent_op_id": "ws-create-2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_put_res["revision"], 6);
+
+    let step1_detached: Value = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 15.0,
+            "steps_completed": 1,
+            "progress": { "phase": "crafting", "stepCount": 1, "spentEx": 15.0 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "prog-step-1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step1_detached["progress_revision"], 2);
+    assert_eq!(step1_detached["summary"]["steps_completed"], 1);
+    assert!(step1_detached["workspace_revision"].is_null());
+
+    // (b) PATCH without workspace enforces expected_progress_revision: stale Tab A (rev 1) -> 409!
+    let stale_detached = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 999.0,
+            "steps_completed": 9,
+            "progress": { "phase": "crafting", "stepCount": 9 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "prog-tab-a-stale"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_detached.status().as_u16(), 409);
+    let stale_detached_body: Value = stale_detached.json().await.unwrap();
+    assert_eq!(stale_detached_body["current_progress_revision"], 2);
+
+    // (c) Same-op duplicate (prog-step-1 already in applied_client_ops) -> idempotent 200 OK!
+    let replay_dup_prog: Value = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 777.0,
+            "steps_completed": 77,
+            "progress": { "phase": "crafting", "stepCount": 77 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "prog-step-1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_dup_prog["progress_revision"], 2);
+    assert_eq!(replay_dup_prog["summary"]["steps_completed"], 1);
+
+    // (d) Causal chain: step2 arrives with stale expected_progress_revision=1 & stale
+    //     workspace expected_revision=5, but parent_progress_op_id == prog-step-1 and
+    //     workspace.parent_op_id == ws-switch-tab -> advances cleanly to prog_rev=3, ws_rev=7!
+    let step2_res: Value = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 32.0,
+            "steps_completed": 2,
+            "progress": { "phase": "crafting", "stepCount": 2, "spentEx": 32.0 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "prog-step-2",
+            "parent_progress_op_id": "prog-step-1",
+            "workspace": {
+                "expected_revision": 5,
+                "state": { "activeTab": "craft", "step": 2 },
+                "op_id": "ws-step-2",
+                "parent_op_id": "ws-switch-tab"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step2_res["progress_revision"], 3);
+    assert_eq!(step2_res["workspace_revision"], 7);
+    assert_eq!(step2_res["summary"]["steps_completed"], 2);
+
+    // Duplicate replay of bundled step2 returns idempotent 200 OK without bumping revisions.
+    let step2_dup: Value = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 32.0,
+            "steps_completed": 2,
+            "progress": { "phase": "crafting", "stepCount": 2, "spentEx": 32.0 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "prog-step-2",
+            "parent_progress_op_id": "prog-step-1",
+            "workspace": {
+                "expected_revision": 5,
+                "state": { "activeTab": "craft", "step": 2 },
+                "op_id": "ws-step-2",
+                "parent_op_id": "ws-switch-tab"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step2_dup["progress_revision"], 3);
+    assert_eq!(step2_dup["workspace_revision"], 7);
+
+    // Another tab with missing/different parent_op_id & stale revisions gets strict 409 Conflict!
+    let cross_tab_put = client
+        .put(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "expected_revision": 5,
+            "active_history_id": hid2,
+            "state": { "activeTab": "trade" },
+            "op_id": "ws-tab-beta-1",
+            "parent_op_id": "ws-unrelated-parent"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_tab_put.status().as_u16(), 409);
+
+    let cross_tab_patch = client
+        .patch(format!("{base}/api/history/{hid2}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 50.0,
+            "steps_completed": 3,
+            "progress": { "phase": "crafting", "stepCount": 3 },
+            "expected_progress_revision": 2,
+            "progress_op_id": "prog-tab-beta-1",
+            "parent_progress_op_id": "prog-unrelated-parent",
+            "workspace": {
+                "expected_revision": 6,
+                "state": { "activeTab": "craft", "step": 3 },
+                "op_id": "ws-tab-beta-2",
+                "parent_op_id": "ws-unrelated-parent"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_tab_patch.status().as_u16(), 409);
+
+    // Verify GET /api/session still has step 2 intact at revision 7 and progress_revision 3!
+    let final_session: Value = client
+        .get(format!("{base}/api/session"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_session["revision"], 7);
+    assert_eq!(final_session["state"]["step"], 2);
+    assert_eq!(final_session["active_history"]["progress_revision"], 3);
+    assert_eq!(final_session["active_history"]["progress"]["stepCount"], 2);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_supplied_history_id_idempotent_create_replay_and_patch() {
+    let dir = fresh_temp_dir("history_client_id");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://{}", server.addr);
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let make_create_body = |id: &str, op_id: &str, ws_expected: i64, ws_op: &str| {
+        json!({
+            "id": id,
+            "op_id": op_id,
+            "title": "Client-ID Wand",
+            "item_class": "Wand",
+            "base_name_ru": "Жезл",
+            "base_name_en": "Wand",
+            "ilvl": 82,
+            "rule_profile": "Patch05",
+            "status": "planned",
+            "expected_cost_ex": 250.0,
+            "expected_cost_div": 2.0,
+            "spent_ex": 0.0,
+            "steps_completed": 0,
+            "snapshot_id": 1,
+            "catalog_sig": "wand-sig-1",
+            "plan": { "solve_request": { "ilvl": 82 }, "solve_response": { "ok": true } },
+            "progress": { "phase": "crafting", "stepCount": 0, "spentEx": 0 },
+            "workspace": {
+                "expected_revision": ws_expected,
+                "state": { "activeTab": "craft", "step": 0 },
+                "op_id": ws_op
+            }
+        })
+    };
+
+    // 1. Invalid client-supplied IDs MUST be rejected with 400 Bad Request.
+    for bad_id in ["", "bad/id", "has space", &"a".repeat(65)] {
+        let bad = client
+            .post(format!("{base}/api/history"))
+            .header("X-Session-Token", &token)
+            .json(&make_create_body(bad_id, "create-bad", 0, "ws-bad"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad.status().as_u16(),
+            400,
+            "expected 400 for invalid id `{bad_id}`"
+        );
+    }
+
+    // 2. Valid client-supplied ID + op_id creates entry (201 Created, progress_revision=1).
+    let client_id = "craft_client-123e4567-e89b-12d3-a456-426614174000";
+    let create_op = "op-create-client-1";
+    let ws_create_op = "ws-create-client-1";
+    let create_resp = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&make_create_body(client_id, create_op, 0, ws_create_op))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+    let created: Value = create_resp.json().await.unwrap();
+    assert_eq!(created["summary"]["id"], client_id);
+    assert_eq!(created["progress_revision"], 1);
+    assert_eq!(created["workspace_revision"], 1);
+    assert_eq!(created["active_history_id"], client_id);
+
+    // 3. Replaying POST /api/history with the SAME (id, op_id) returns idempotent 200 OK!
+    let replay_resp = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&make_create_body(client_id, create_op, 0, ws_create_op))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status().as_u16(), 200);
+    let replayed: Value = replay_resp.json().await.unwrap();
+    assert_eq!(replayed["summary"]["id"], client_id);
+    assert_eq!(replayed["progress_revision"], 1);
+    assert_eq!(replayed["workspace_revision"], 1);
+
+    // 4. Colliding POST /api/history with SAME id but DIFFERENT op_id returns 409 Conflict!
+    let collide_resp = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&make_create_body(client_id, "different-op", 1, "ws-other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(collide_resp.status().as_u16(), 409);
+
+    // 5. Follow immediately with PATCH /api/history/{id}/progress chained onto create_op + ws_create_op
+    //    (simulating step 1 clicked while POST was still in flight and replayed after F5!).
+    let patched: Value = client
+        .patch(format!("{base}/api/history/{client_id}/progress"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "status": "in_progress",
+            "spent_ex": 12.5,
+            "steps_completed": 1,
+            "progress": { "phase": "crafting", "stepCount": 1, "spentEx": 12.5 },
+            "expected_progress_revision": 1,
+            "progress_op_id": "op-prog-step-1",
+            "parent_progress_op_id": create_op,
+            "workspace": {
+                "expected_revision": 0,
+                "state": { "activeTab": "craft", "step": 1 },
+                "op_id": "ws-step-1",
+                "parent_op_id": ws_create_op
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["summary"]["id"], client_id);
+    assert_eq!(patched["progress_revision"], 2);
+    assert_eq!(patched["summary"]["steps_completed"], 1);
+    assert_eq!(patched["workspace_revision"], 2);
+
+    // 6. Replaying POST /api/history AFTER step 1 was committed MUST still return idempotent 200 OK
+    //    without clobbering step 1!
+    let late_replay = client
+        .post(format!("{base}/api/history"))
+        .header("X-Session-Token", &token)
+        .json(&make_create_body(client_id, create_op, 0, ws_create_op))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_replay.status().as_u16(), 200);
+    let late_body: Value = late_replay.json().await.unwrap();
+    assert_eq!(late_body["progress_revision"], 2);
+    assert_eq!(late_body["summary"]["steps_completed"], 1);
+    assert_eq!(late_body["workspace_revision"], 2);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}

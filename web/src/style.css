@@ -247,6 +247,22 @@ textarea {
   box-shadow: inset 0 1px 0 rgba(228, 197, 128, 0.25), 0 0 14px rgba(184, 148, 86, 0.18);
 }
 
+.tab-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 0 6px;
+  min-width: 20px;
+  height: 18px;
+  font-size: 0.72rem;
+  line-height: 1;
+  background: rgba(184, 148, 86, 0.2);
+  border: 1px solid var(--border-bronze);
+  color: var(--text-gold);
+  vertical-align: middle;
+}
+
 /* Panels & Cards */
 .panel {
   background: linear-gradient(180deg, #191512 0%, #120f0d 100%);
@@ -553,6 +569,12 @@ input[type='range']:disabled {
   border-color: #367855;
   background: var(--emerald-bg);
   color: #a9f0c8;
+}
+
+.alert-warn {
+  border-color: rgba(243, 193, 105, 0.55);
+  background: rgba(243, 193, 105, 0.12);
+  color: #f6d58f;
 }
 
 /* Layouts */

@@ -8,10 +8,25 @@ import {
   formatLabel,
 } from '../api';
 import { requiredIlvlForMod } from '../modSearch';
+import {
+  buildHistoryTitle,
+  buildInitialWizardProgress,
+  computeCatalogSig,
+  deriveHistoryStatus,
+  encodePersistedModRef,
+  remapPersistedGoal,
+} from '../sessionPersistence';
 import type {
+  BranchSummary,
   ClipboardMatchResponse,
+  CraftEditorDraft,
+  CraftHistoryEntryDto,
+  CraftHistoryProgressPayload,
+  CraftHistoryStatus,
+  CreateHistoryRequest,
   CustomEntryOfferInput,
   EntryBreakEven,
+  InitialCraftRestoreState,
   ItemClassSummaryDto,
   ModBlockInfo,
   ModLangMode,
@@ -20,6 +35,7 @@ import type {
   SavedGoal,
   SolveGroupReqInput,
   SolveModReqInput,
+  SolveProgressDto,
   SolveRequest,
   SolveResponse,
   StrategyKind,
@@ -45,14 +61,18 @@ const props = defineProps<{
   modLang: ModLangMode;
   league: string;
   customEntryOffers: CustomEntryOfferInput[];
+  customOffersVersion: number;
   marketRevision: number;
+  sessionReady: boolean;
+  initialCraftState: InitialCraftRestoreState | null;
+  activeHistoryId: string | null;
+  solveProgress?: SolveProgressDto | null;
 }>();
 
 const emit = defineEmits<{
-  (e: 'select-class', classId: string): void;
-  (e: 'goals-changed'): void;
-  (
-    e: 'check-trade',
+  'select-class': [classId: string];
+  'goals-changed': [];
+  'check-trade': [
     payload: {
       tradeCategory?: string;
       baseName?: string;
@@ -63,10 +83,20 @@ const emit = defineEmits<{
       ilvl: number;
       breakEvenDiv: number | null;
     },
-  ): void;
-  (e: 'solve-updated', resp: SolveResponse | null): void;
-  (e: 'clipboard-updated', parsed: ClipboardMatchResponse): void;
-  (e: 'catalog-remapped'): void;
+  ];
+  'solve-updated': [resp: SolveResponse | null];
+  'clipboard-updated': [parsed: ClipboardMatchResponse];
+  'catalog-remapped': [];
+  'craft-draft-changed': [draft: CraftEditorDraft, immediate?: boolean];
+  'history-create': [payload: Omit<CreateHistoryRequest, 'workspace' | 'snapshot_id'>];
+  'wizard-progress-changed': [
+    progress: CraftHistoryProgressPayload,
+    status: CraftHistoryStatus,
+    historyId: string | null,
+  ];
+  'active-history-cleared': [];
+  'history-resumed': [historyId: string | null, draft: CraftEditorDraft];
+  'solve-id-changed': [solveId: string | null];
 }>();
 
 // Mode & Workbench layout state
@@ -133,10 +163,16 @@ const solveError = ref('');
 const solveResult = ref<SolveResponse | null>(null);
 const lastSolvedRequest = ref<SolveRequest | null>(null);
 const solveRunId = ref(0);
+const activeSolveId = ref<string | null>(null);
 const selectedStrategyKind = ref<StrategyKind>('Cheapest');
 const initializedDefaults = ref(false);
 const openingTradeOfferId = ref<string | null>(null);
 const pendingPresetToLoad = ref<{ goal: SavedGoal; targetClass: string } | null>(null);
+const persistenceNotice = ref('');
+const restoredWizardProgress = ref<CraftHistoryProgressPayload | null>(null);
+const restoredWizardHistoryId = ref<string | null>(null);
+const wizardRestoreSeq = ref(0);
+const wizardRef = ref<InstanceType<typeof CraftMasterWizard> | null>(null);
 
 // Floating Base hover/focus tooltip state
 const hoveredBase = ref<WandBaseDto | null>(null);
@@ -149,6 +185,14 @@ let activeSolveController: AbortController | null = null;
 const cachedTradeUrls = new Map<string, string>();
 let prevGroupToFamilyKey = new Map<number, string>();
 let prevGroupTierToModId = new Map<string, string>();
+let hydrateDepth = 0;
+let suppressNextClassPreset = false;
+
+function endHydrateOnNextTick(): void {
+  void nextTick(() => {
+    hydrateDepth = Math.max(0, hydrateDepth - 1);
+  });
+}
 
 const divRate = computed(
   () => solveResult.value?.divine_to_exalted ?? props.catalog?.divine_to_exalted ?? 120,
@@ -389,16 +433,36 @@ const continueModeItemValid = computed(
   () => craftMode.value === 'continue' && Boolean(props.liveClipboard?.can_use_as_start && props.liveClipboard.starting_item),
 );
 
-function resetSolveState(): void {
+function setActiveSolveId(id: string | null): void {
+  if (activeSolveId.value === id) return;
+  activeSolveId.value = id;
+  emit('solve-id-changed', id);
+}
+
+function makeSolveId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `solve-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function resetSolveState(clearActiveHistory = true): void {
   activeSolveController?.abort();
   activeSolveController = null;
+  wizardRef.value?.cancelInFlight();
   solveRequestId += 1;
   solving.value = false;
+  setActiveSolveId(null);
   solveError.value = '';
   solveResult.value = null;
   lastSolvedRequest.value = null;
+  restoredWizardProgress.value = null;
+  restoredWizardHistoryId.value = null;
   cachedTradeUrls.clear();
   emit('solve-updated', null);
+  if (clearActiveHistory && props.activeHistoryId !== null) {
+    emit('active-history-cleared');
+  }
 }
 
 function findFamilyByStat(statId: string): WandModFamilyDto | undefined {
@@ -643,14 +707,238 @@ function snapshotCatalogIndex(cat: WandCatalogDto): void {
   prevGroupTierToModId = gt2m;
 }
 
+function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEditorDraft {
+  return {
+    item_class: cat?.item_class_id || activeClassId.value,
+    catalog_sig: computeCatalogSig(cat),
+    craft_mode: craftMode.value,
+    auto_base: autoBase.value,
+    auto_ilvl: autoIlvl.value,
+    selected_base_keys: [...selectedBaseKeys.value],
+    ilvl: ilvl.value,
+    required: required.value.map((r) => encodePersistedModRef(r, cat)),
+    groups: groups.value.map((g) => ({
+      required_count: g.required_count,
+      requirements: g.requirements.map((r) => encodePersistedModRef(r, cat)),
+    })),
+    check_trade_bases: checkTradeBases.value,
+    budget: budget.value,
+    budget_unit: budgetUnit.value,
+    salvage_good_miss_ex: salvageGoodMissEx.value,
+    speed_priority: speedPriority.value,
+    allow_desecration: allowDesecration.value,
+    allow_fracturing: allowFracturing.value,
+    allow_hinekora_lock: allowHinekoraLock.value,
+    allow_catalysing: allowCatalysing.value,
+    allow_whittling: allowWhittling.value,
+    allow_legacy: allowLegacy.value,
+    rule_profile: ruleProfile.value,
+    max_states_depth: maxStatesDepth.value,
+    results_tab: resultsTab.value,
+    selected_strategy_kind: selectedStrategyKind.value,
+    manual_clipboard_text: manualClipboardText.value,
+  };
+}
+
+function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
+  const remapped = remapPersistedGoal(draft, cat);
+  craftMode.value = draft.craft_mode === 'continue' ? 'continue' : 'scratch';
+  autoBase.value = typeof draft.auto_base === 'boolean' ? draft.auto_base : true;
+  autoIlvl.value = typeof draft.auto_ilvl === 'boolean' ? draft.auto_ilvl : true;
+  selectedBaseKeys.value = remapped.selectedBaseKeys;
+  ilvl.value = Number.isFinite(draft.ilvl) ? Math.max(1, Math.min(100, Math.round(draft.ilvl))) : 82;
+  required.value = remapped.required;
+  groups.value = remapped.groups;
+  if (groups.value.length) kofnExpanded.value = true;
+  checkTradeBases.value = Boolean(draft.check_trade_bases);
+  budget.value = Number.isFinite(draft.budget) && draft.budget > 0 ? draft.budget : 25;
+  budgetUnit.value = draft.budget_unit === 'ex' ? 'ex' : 'div';
+  salvageGoodMissEx.value =
+    Number.isFinite(draft.salvage_good_miss_ex) && draft.salvage_good_miss_ex >= 0
+      ? draft.salvage_good_miss_ex
+      : 0;
+  speedPriority.value = Number.isFinite(draft.speed_priority)
+    ? Math.max(0, Math.min(100, draft.speed_priority))
+    : 35;
+  allowDesecration.value =
+    typeof draft.allow_desecration === 'boolean' ? draft.allow_desecration : true;
+  allowFracturing.value =
+    typeof draft.allow_fracturing === 'boolean' ? draft.allow_fracturing : true;
+  allowHinekoraLock.value =
+    typeof draft.allow_hinekora_lock === 'boolean' ? draft.allow_hinekora_lock : true;
+  allowCatalysing.value =
+    typeof draft.allow_catalysing === 'boolean' ? draft.allow_catalysing : true;
+  allowWhittling.value = Boolean(draft.allow_whittling);
+  allowLegacy.value = Boolean(draft.allow_legacy);
+  ruleProfile.value = draft.rule_profile === 'Patch10' ? 'Patch10' : 'Patch05';
+  maxStatesDepth.value =
+    Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
+      ? draft.max_states_depth
+      : 4000;
+  resultsTab.value = draft.results_tab === 'plan' ? 'plan' : 'wizard';
+  selectedStrategyKind.value = draft.selected_strategy_kind ?? 'Cheapest';
+  manualClipboardText.value = typeof draft.manual_clipboard_text === 'string' ? draft.manual_clipboard_text : '';
+  return remapped;
+}
+
+function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatalogDto): void {
+  const loadedClass = cat.item_class_id ?? 'Wand';
+  const draft = state.draft ?? state.activeHistory?.plan?.goal_draft ?? null;
+  if (!draft || (draft.item_class && draft.item_class !== loadedClass)) {
+    applyClassPreset(false, true);
+    return;
+  }
+
+  hydrateDepth += 1;
+  try {
+    persistenceNotice.value = '';
+    const remapped = applyEditorDraft(draft, cat);
+    const currentSig = computeCatalogSig(cat);
+    const hist = state.activeHistory;
+
+    if (
+      hist &&
+      hist.catalog_sig === currentSig &&
+      hist.item_class === loadedClass &&
+      hist.plan?.solve_response &&
+      hist.plan?.solve_request
+    ) {
+      solveResult.value = hist.plan.solve_response;
+      lastSolvedRequest.value = hist.plan.solve_request;
+      restoredWizardProgress.value = hist.progress ?? null;
+      restoredWizardHistoryId.value = hist.id;
+      wizardRestoreSeq.value += 1;
+      solveRunId.value += 1;
+      emit('solve-updated', solveResult.value);
+    } else if (!remapped.exactMatch) {
+      persistenceNotice.value = remapped.notice;
+      resetSolveState(Boolean(state.activeHistoryId));
+    } else if (hist && hist.catalog_sig !== currentSig) {
+      persistenceNotice.value =
+        'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».';
+      resetSolveState(Boolean(state.activeHistoryId));
+    }
+  } finally {
+    endHydrateOnNextTick();
+  }
+}
+
+function prepareHistoryResume(): void {
+  activeSolveController?.abort();
+  activeSolveController = null;
+  wizardRef.value?.cancelInFlight();
+  solveRequestId += 1;
+  solving.value = false;
+  setActiveSolveId(null);
+  suppressNextClassPreset = true;
+}
+
+function applyServerSession(state: InitialCraftRestoreState): void {
+  suppressNextClassPreset = false;
+  const cat = props.catalog;
+  if (!cat) return;
+  const loadedClass = cat.item_class_id ?? 'Wand';
+  const draft = state.draft ?? state.activeHistory?.plan?.goal_draft ?? null;
+  if (!draft || (draft.item_class && draft.item_class !== loadedClass)) {
+    resetSolveState(false);
+    applyClassPreset(false, false);
+    return;
+  }
+
+  hydrateDepth += 1;
+  try {
+    solveError.value = '';
+    persistenceNotice.value = '';
+    const remapped = applyEditorDraft(draft, cat);
+    const currentSig = computeCatalogSig(cat);
+    const hist = state.activeHistory;
+
+    if (
+      hist &&
+      hist.catalog_sig === currentSig &&
+      hist.item_class === loadedClass &&
+      hist.plan?.solve_response &&
+      hist.plan?.solve_request
+    ) {
+      solveResult.value = hist.plan.solve_response;
+      lastSolvedRequest.value = hist.plan.solve_request;
+      restoredWizardProgress.value = hist.progress ?? null;
+      restoredWizardHistoryId.value = hist.id;
+      wizardRestoreSeq.value += 1;
+      solveRunId.value += 1;
+      emit('solve-updated', solveResult.value);
+    } else {
+      resetSolveState(false);
+      if (!remapped.exactMatch) {
+        persistenceNotice.value = remapped.notice;
+      } else if (hist && hist.catalog_sig !== currentSig) {
+        persistenceNotice.value =
+          'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».';
+      }
+    }
+  } finally {
+    endHydrateOnNextTick();
+  }
+}
+
+function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
+  suppressNextClassPreset = false;
+  const cat = props.catalog;
+  if (!cat) return;
+
+  const loadedClass = cat.item_class_id ?? 'Wand';
+  hydrateDepth += 1;
+  let resumedId: string | null = null;
+  try {
+    solveError.value = '';
+    persistenceNotice.value = '';
+    const draft = entry.plan?.goal_draft;
+    const remapped = draft ? applyEditorDraft(draft, cat) : null;
+    const currentSig = computeCatalogSig(cat);
+
+    if (
+      remapped?.exactMatch &&
+      entry.catalog_sig === currentSig &&
+      entry.item_class === loadedClass &&
+      entry.plan?.solve_response &&
+      entry.plan?.solve_request
+    ) {
+      solveResult.value = entry.plan.solve_response;
+      lastSolvedRequest.value = entry.plan.solve_request;
+      restoredWizardProgress.value = entry.progress ?? null;
+      restoredWizardHistoryId.value = entry.id;
+      wizardRestoreSeq.value += 1;
+      solveRunId.value += 1;
+      resultsTab.value = 'wizard';
+      emit('solve-updated', solveResult.value);
+      resumedId = entry.id;
+    } else {
+      resetSolveState(false);
+      persistenceNotice.value =
+        remapped?.notice ||
+        'Каталог изменился с момента создания этой записи истории. Целевые моды перенесены, а устаревший кэш плана и шаги Мастера сброшены (запись в истории сохранена без изменений).';
+      resumedId = null;
+    }
+  } finally {
+    endHydrateOnNextTick();
+  }
+
+  emit('history-resumed', resumedId, buildEditorDraft(cat));
+}
+
 watch(
-  () => props.catalog,
-  (cat, oldCat) => {
-    if (!cat) return;
+  () => [props.sessionReady, props.catalog] as const,
+  ([ready, cat], oldVal) => {
+    const oldCat = oldVal?.[1] ?? null;
+    if (!ready || !cat) return;
     if (!initializedDefaults.value) {
       initializedDefaults.value = true;
       snapshotCatalogIndex(cat);
-      applyClassPreset(false, true);
+      if (props.initialCraftState && (props.initialCraftState.draft || props.initialCraftState.activeHistory)) {
+        hydrateFromInitialState(props.initialCraftState, cat);
+      } else {
+        applyClassPreset(false, true);
+      }
       return;
     }
 
@@ -660,6 +948,9 @@ watch(
       (oldCat.item_class_id ?? 'Wand') !== (cat.item_class_id ?? 'Wand');
     if (classChanged) {
       snapshotCatalogIndex(cat);
+      if (suppressNextClassPreset) {
+        return;
+      }
       const loadedClass = cat.item_class_id ?? 'Wand';
       if (
         props.liveClipboard?.can_use_as_start === true &&
@@ -670,6 +961,7 @@ watch(
         craftMode.value = 'scratch';
       }
       newGroupMods.value = [];
+      persistenceNotice.value = '';
       if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
         const queued = pendingPresetToLoad.value.goal;
         pendingPresetToLoad.value = null;
@@ -681,17 +973,10 @@ watch(
       return;
     }
 
-    const familyMappingChanged =
+    const catalogSigChanged =
       oldCat !== null &&
       oldCat !== undefined &&
-      (oldCat.families.length !== cat.families.length ||
-        oldCat.families.some(
-          (f, i) =>
-            cat.families[i]?.mod_group !== f.mod_group ||
-            cat.families[i]?.family_key !== f.family_key ||
-            cat.families[i]?.tiers.length !== f.tiers.length ||
-            f.tiers.some((t, ti) => cat.families[i]?.tiers[ti]?.mod_id !== t.mod_id),
-        ));
+      computeCatalogSig(oldCat) !== computeCatalogSig(cat);
 
     const valid = selectedBaseKeys.value.filter((k) => cat.bases.some((b) => b.id === k));
     if (valid.length) {
@@ -702,7 +987,8 @@ watch(
       selectedBaseKeys.value = [neutral.id];
     }
 
-    if (familyMappingChanged) {
+    if (catalogSigChanged) {
+      const hadActivePlan = solveResult.value !== null || lastSolvedRequest.value !== null;
       const remapReq = (r: SolveModReqInput): SolveModReqInput | null => {
         const fKey = prevGroupToFamilyKey.get(r.mod_group);
         if (!fKey) return null;
@@ -724,7 +1010,7 @@ watch(
         };
       };
 
-      resetSolveState();
+      resetSolveState(false);
       craftMode.value = 'scratch';
       newGroupMods.value = [];
       emit('catalog-remapped');
@@ -756,7 +1042,11 @@ watch(
 
       if (dropped > 0) {
         solveError.value = `Каталог обновлён: часть выбранных модов (${dropped}) отсутствует в новом снимке и была снята.`;
+      } else if (hadActivePlan) {
+        persistenceNotice.value =
+          'Каталог игры обновлён (изменились ID баз или модов) — прежний расчёт и шаги Мастера сброшены. Нажмите «Рассчитать оптимальный крафт».';
       }
+      emit('craft-draft-changed', buildEditorDraft(cat), false);
     }
 
     snapshotCatalogIndex(cat);
@@ -765,13 +1055,62 @@ watch(
 );
 
 watch(
-  () => props.customEntryOffers,
+  [
+    craftMode,
+    autoBase,
+    autoIlvl,
+    selectedBaseKeys,
+    ilvl,
+    required,
+    groups,
+    checkTradeBases,
+    budget,
+    budgetUnit,
+    salvageGoodMissEx,
+    speedPriority,
+    allowDesecration,
+    allowFracturing,
+    allowHinekoraLock,
+    allowCatalysing,
+    allowWhittling,
+    allowLegacy,
+    ruleProfile,
+    maxStatesDepth,
+    resultsTab,
+    selectedStrategyKind,
+    manualClipboardText,
+  ],
   () => {
-    if (initializedDefaults.value && (required.value.length || groups.value.length)) {
+    if (!props.sessionReady || !initializedDefaults.value || hydrateDepth > 0 || !props.catalog) {
+      return;
+    }
+    emit('craft-draft-changed', buildEditorDraft(props.catalog), false);
+  },
+  { deep: true },
+);
+
+watch(
+  () => props.activeHistoryId,
+  (id) => {
+    if (id === null) {
+      restoredWizardHistoryId.value = null;
+    }
+  },
+);
+
+watch(
+  () => props.customOffersVersion,
+  (ver) => {
+    if (
+      ver > 0 &&
+      hydrateDepth === 0 &&
+      !suppressNextClassPreset &&
+      initializedDefaults.value &&
+      (required.value.length || groups.value.length)
+    ) {
       void runSolve(false);
     }
   },
-  { deep: true },
 );
 
 watch(
@@ -1199,16 +1538,21 @@ async function runSolve(
   const controller = new AbortController();
   activeSolveController = controller;
   const reqId = ++solveRequestId;
+  const solveId = makeSolveId();
+  setActiveSolveId(solveId);
 
   solving.value = true;
   solveError.value = '';
   try {
     const req = explicitRequest ?? buildSolveRequest();
-    const res = await api.solve(req, controller.signal);
+    const res = await api.solve(req, controller.signal, solveId);
     if (reqId !== solveRequestId) return;
     cachedTradeUrls.clear();
     lastSolvedRequest.value = req;
     if (!isBackgroundRefresh) {
+      restoredWizardProgress.value = null;
+      restoredWizardHistoryId.value = null;
+      persistenceNotice.value = '';
       solveRunId.value += 1;
     }
     solveResult.value = res;
@@ -1223,6 +1567,37 @@ async function runSolve(
       selectedStrategyKind.value = 'Balanced';
     } else if (kinds.length) {
       selectedStrategyKind.value = kinds[0];
+    }
+
+    if (!isBackgroundRefresh && props.catalog) {
+      const goalDraft = buildEditorDraft(props.catalog);
+      const initialProgress = buildInitialWizardProgress(req, res, craftMode.value, props.catalog);
+      const cheapest =
+        res.report.strategies.find((s) => s.kind === 'Cheapest') ?? res.report.strategies[0];
+      const expectedEx = Number.isFinite(cheapest?.expected_cost)
+        ? Math.max(0, cheapest!.expected_cost)
+        : 0;
+      const rate = res.divine_to_exalted > 0 ? res.divine_to_exalted : 120;
+      emit('history-create', {
+        title: buildHistoryTitle(req.required, req.groups, res, props.catalog, props.modLang),
+        item_class: activeClassId.value,
+        base_name_ru: res.best_base_name_ru || res.best_base_name_en,
+        base_name_en: res.best_base_name_en,
+        ilvl: res.auto_ilvl_chosen ?? req.ilvl,
+        rule_profile: req.rule_profile ?? ruleProfile.value,
+        status: deriveHistoryStatus(initialProgress.phase, initialProgress.step_count),
+        expected_cost_ex: expectedEx,
+        expected_cost_div: expectedEx / rate,
+        spent_ex: 0,
+        steps_completed: 0,
+        catalog_sig: computeCatalogSig(props.catalog),
+        plan: {
+          goal_draft: goalDraft,
+          solve_request: req,
+          solve_response: res,
+        },
+        progress: initialProgress,
+      });
     }
 
     if (scrollToResults) {
@@ -1241,6 +1616,7 @@ async function runSolve(
   } finally {
     if (reqId === solveRequestId) {
       solving.value = false;
+      setActiveSolveId(null);
       if (activeSolveController === controller) {
         activeSolveController = null;
       }
@@ -1250,7 +1626,26 @@ async function runSolve(
 
 onUnmounted(() => {
   activeSolveController?.abort();
+  setActiveSolveId(null);
   hoveredBase.value = null;
+});
+
+defineExpose({
+  prepareHistoryResume,
+  applyPreparedHistoryResume,
+  applyServerSession,
+  getCurrentDraft: () => buildEditorDraft(props.catalog),
+  flushPendingProgress: () => {
+    wizardRef.value?.flushPendingProgress();
+  },
+  cancelInFlight: () => {
+    activeSolveController?.abort();
+    wizardRef.value?.cancelInFlight();
+    solveRequestId += 1;
+    solving.value = false;
+    suppressNextClassPreset = false;
+    setActiveSolveId(null);
+  },
 });
 
 const activeStrategy = computed<StrategyReport | null>(() => {
@@ -1270,6 +1665,142 @@ const goldenPlanSteps = computed<PlanStep[]>(() =>
 const recoveryPlanSteps = computed<PlanStep[]>(() =>
   concretePlanSteps.value.filter((s) => Boolean(s.is_recovery)),
 );
+
+const solveProgressView = computed(() => {
+  const p = props.solveProgress;
+  const matchesActive =
+    Boolean(activeSolveId.value) && Boolean(p) && p?.solve_id === activeSolveId.value;
+  const active = matchesActive && p && p.active ? p : null;
+  const pct = active ? Math.max(0, Math.min(100, Number(active.pct) || 0)) : 0;
+  const current = active ? Math.max(0, Math.round(active.current || 0)) : 0;
+  const total = active ? Math.max(0, Math.round(active.total || 0)) : 0;
+  const elapsedSec = active ? Math.max(0, (active.elapsed_ms || 0) / 1000).toFixed(1) : '0.0';
+  return {
+    stageLabel: active?.stage_ru || 'Подготовка графа расчёта…',
+    pct,
+    current,
+    total,
+    elapsedSec,
+    indeterminate: !active || (pct <= 0 && total <= 0),
+  };
+});
+
+const GOAL_BRANCH_RE = /готово|цель достигнута|goal reached/i;
+const MISS_BRANCH_RE =
+  /сброс|новая база|мусор|ниже цели|промах|неподходящ|restart|trash|junk|below goal|brick/i;
+const RESTART_BRANCH_RE = /сброс|новая база|restart/i;
+
+interface ClassifiedBranch {
+  branch: BranchSummary;
+  hint: string;
+  isGoalText: boolean;
+}
+
+const goldenStepIndexByState = computed(() => {
+  const map = new Map<number, { num: number; actionName: string }>();
+  goldenPlanSteps.value.forEach((step, idx) => {
+    if (!map.has(step.state_id)) {
+      map.set(step.state_id, {
+        num: idx + 1,
+        actionName: formatLabel(step.action_name_en, step.action_name_ru, props.modLang),
+      });
+    }
+  });
+  return map;
+});
+
+const recoveryStepByState = computed(() => {
+  const map = new Map<number, { actionName: string }>();
+  for (const step of recoveryPlanSteps.value) {
+    if (!map.has(step.state_id)) {
+      map.set(step.state_id, {
+        actionName: formatLabel(step.action_name_en, step.action_name_ru, props.modLang),
+      });
+    }
+  }
+  return map;
+});
+
+function groupGoldenStepBranches(
+  step: PlanStep,
+  idx: number,
+): { hits: ClassifiedBranch[]; misses: ClassifiedBranch[] } {
+  const hits: ClassifiedBranch[] = [];
+  const misses: ClassifiedBranch[] = [];
+  const goldenMap = goldenStepIndexByState.value;
+  const recoveryMap = recoveryStepByState.value;
+
+  for (const br of step.branches.slice(0, 6)) {
+    const combined = `${br.summary_ru} ${br.summary_en}`;
+    const isGoalText = br.is_goal || GOAL_BRANCH_RE.test(combined);
+    const targetGolden = goldenMap.get(br.next_state_id);
+    const targetRecovery = recoveryMap.get(br.next_state_id);
+
+    let isMiss = false;
+    if (isGoalText) {
+      isMiss = false;
+    } else if (br.is_restart) {
+      isMiss = true;
+    } else if (targetGolden && targetGolden.num > idx + 1) {
+      isMiss = false;
+    } else if (targetRecovery) {
+      isMiss = true;
+    } else if (MISS_BRANCH_RE.test(combined)) {
+      isMiss = true;
+    } else if (targetGolden && targetGolden.num <= idx + 1) {
+      isMiss = true;
+    }
+
+    if (isMiss) {
+      let hint = '→ ветка восстановления / см. Пошаговый мастер';
+      if (br.is_restart || RESTART_BRANCH_RE.test(combined)) {
+        hint = '→ Сброс и новая база';
+      } else if (targetRecovery) {
+        hint = `→ Восстановление: ${targetRecovery.actionName}`;
+      } else if (targetGolden) {
+        hint = `→ Повтор: Шаг ${targetGolden.num} (${targetGolden.actionName})`;
+      }
+      misses.push({ branch: br, hint, isGoalText: false });
+    } else {
+      let hint = '';
+      if (isGoalText) {
+        hint = '→ ЦЕЛЬ достигнута!';
+      } else if (targetGolden && targetGolden.num > idx + 1) {
+        hint = `→ далее: Шаг ${targetGolden.num} (${targetGolden.actionName})`;
+      } else {
+        hint = '→ ветка восстановления / см. Пошаговый мастер';
+      }
+      hits.push({ branch: br, hint, isGoalText });
+    }
+  }
+
+  return { hits, misses };
+}
+
+const goldenStepCards = computed(() =>
+  goldenPlanSteps.value.map((step, idx) => ({
+    step,
+    idx,
+    ...groupGoldenStepBranches(step, idx),
+  })),
+);
+
+function formatExpectedQty(qty: number): string {
+  if (!Number.isFinite(qty)) return '—';
+  if (Math.abs(qty) >= 100) return Math.round(qty).toLocaleString('ru-RU');
+  return qty.toFixed(2);
+}
+
+const highBaseAttemptRow = computed(() => {
+  const rows = activeStrategy.value?.breakdown ?? [];
+  return (
+    rows.find((row) => {
+      if (row.expected_qty <= 500) return false;
+      const slug = solveResult.value?.currency_slugs?.[row.name_en] ?? '';
+      return slug === 'entry-base' || /\bbase\b|баз/i.test(`${row.name_en} ${row.name_ru}`);
+    }) ?? null
+  );
+});
 
 const tradeChecks = computed<TradeCandidateCheckDto[]>(
   () => solveResult.value?.trade_market_checks ?? [],
@@ -1508,6 +2039,7 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
         params.breakEvenDiv !== null && params.breakEvenDiv > 0 ? params.breakEvenDiv : undefined,
       max_lots: 6,
       online_only: true,
+      status_option: 'available',
     });
     const url = res.browser_url;
     if (res.search_id && url) {
@@ -1542,6 +2074,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 <template>
   <div class="workbench-shell">
     <!-- 1. TOP MODE & CLASS STRIP -->
+    <div v-if="persistenceNotice" class="alert alert-warn row-between" style="gap: 10px">
+      <span>{{ persistenceNotice }}</span>
+      <button type="button" class="btn btn-sm btn-ghost" @click="persistenceNotice = ''">
+        Понятно
+      </button>
+    </div>
+
     <section class="panel mode-strip">
       <div class="mode-strip-left">
         <div class="segmented-mode" role="tablist" aria-label="Режим крафта">
@@ -2102,6 +2641,38 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               {{ solving ? 'РАССЧИТЫВАЕМ ОПТИМАЛЬНЫЙ ГРАФ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
             </button>
 
+            <div
+              v-if="solving"
+              class="solve-progress-box"
+              role="progressbar"
+              :aria-valuenow="Math.round(solveProgressView.pct)"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <div class="solve-progress-meta">
+                <span class="solve-progress-stage">{{ solveProgressView.stageLabel }}</span>
+                <span class="solve-progress-nums mono">
+                  <template v-if="solveProgressView.total > 0">
+                    {{ solveProgressView.current.toLocaleString('ru-RU') }} /
+                    {{ solveProgressView.total.toLocaleString('ru-RU') }} ·
+                  </template>
+                  <strong>{{ Math.round(solveProgressView.pct) }}%</strong>
+                  · {{ solveProgressView.elapsedSec }} с
+                </span>
+              </div>
+              <div class="solve-progress-track">
+                <div
+                  class="solve-progress-fill"
+                  :class="{ 'solve-progress-fill--indeterminate': solveProgressView.indeterminate }"
+                  :style="
+                    solveProgressView.indeterminate
+                      ? undefined
+                      : { width: `${solveProgressView.pct.toFixed(1)}%` }
+                  "
+                />
+              </div>
+            </div>
+
             <div v-if="solveError" class="alert alert-error" style="margin-top: 8px">
               {{ solveError }}
             </div>
@@ -2415,6 +2986,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
       <!-- TAB A: INTERACTIVE STEP-BY-STEP CRAFTING MASTER (v-show preserves live session & Undo!) -->
       <section v-if="lastSolvedRequest && catalog" v-show="resultsTab === 'wizard'" class="panel">
         <CraftMasterWizard
+          ref="wizardRef"
           :solve-request="lastSolvedRequest"
           :solve-response="solveResult"
           :solve-run-id="solveRunId"
@@ -2422,7 +2994,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           :mod-lang="modLang"
           :mode="craftMode"
           :live-clipboard="liveClipboard"
+          :restored-progress="restoredWizardProgress"
+          :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
+          :restore-seq="wizardRestoreSeq"
           @clipboard-updated="(p) => emit('clipboard-updated', p)"
+          @progress-changed="
+            (prog, st) => emit('wizard-progress-changed', prog, st, restoredWizardHistoryId)
+          "
         />
       </section>
 
@@ -2476,35 +3054,52 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
         <!-- Concrete Step-by-Step Decision Tree -->
         <section class="panel">
-          <div class="panel-header">
-            <h3>Пошаговое дерево действий — {{ strategyTitle(activeStrategy.kind) }}</h3>
-            <span class="muted" style="font-size: 0.8rem">
-              Ожидаемая стоимость: <strong>{{ formatCost(activeStrategy.expected_cost, divRate) }}</strong>
-            </span>
+          <div class="panel-header" style="flex-wrap: wrap">
+            <div>
+              <h3>Пошаговое дерево действий — {{ strategyTitle(activeStrategy.kind) }}</h3>
+              <div class="muted" style="font-size: 0.8rem; margin-top: 2px">
+                Ожидаемая стоимость: <strong>{{ formatCost(activeStrategy.expected_cost, divRate) }}</strong>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="resultsTab = 'wizard'"
+            >
+              Перейти к пошаговому мастеру →
+            </button>
           </div>
 
           <div class="plan-list">
-            <div v-for="(step, idx) in goldenPlanSteps" :key="`g-${step.state_id}-${idx}`" class="plan-step">
-              <div class="row-between" style="flex-wrap: wrap; gap: 8px">
-                <div class="row-wrap" style="gap: 7px">
-                  <span class="step-num">{{ idx + 1 }}</span>
-                  <GameIcon
-                    :icon-file="iconForAction(step.action_id)"
-                    :alt="step.action_name_en"
-                    :size="22"
-                    :kind="iconKindForAction(step.action_id)"
-                  />
-                  <strong class="step-action">
-                    {{ formatLabel(step.action_name_en, step.action_name_ru, modLang) }}
-                  </strong>
-                  <span class="muted" style="font-size: 0.8rem">
-                    Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
-                  </span>
+            <div
+              v-for="card in goldenStepCards"
+              :key="`g-${card.step.state_id}-${card.idx}`"
+              class="plan-step plan-step--card"
+            >
+              <div class="plan-step-head">
+                <div class="plan-step-title-col">
+                  <div class="row-wrap" style="gap: 7px">
+                    <span class="step-badge mono">Шаг {{ card.idx + 1 }}</span>
+                    <span class="step-field-label">Что применить:</span>
+                    <GameIcon
+                      :icon-file="iconForAction(card.step.action_id)"
+                      :alt="card.step.action_name_en"
+                      :size="22"
+                      :kind="iconKindForAction(card.step.action_id)"
+                    />
+                    <strong class="step-action">
+                      {{ formatLabel(card.step.action_name_en, card.step.action_name_ru, modLang) }}
+                    </strong>
+                  </div>
+                  <div class="step-state-line">
+                    <span class="step-field-label">Когда предмет в состоянии:</span>
+                    <span>{{ formatLabel(card.step.state_summary_en, card.step.state_summary_ru, modLang) }}</span>
+                  </div>
                 </div>
                 <div class="row-wrap" style="gap: 8px">
                   <a
-                    v-if="step.trade_browser_url"
-                    :href="step.trade_browser_url"
+                    v-if="card.step.trade_browser_url"
+                    :href="card.step.trade_browser_url"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="btn btn-sm"
@@ -2512,25 +3107,54 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     Открыть на Trade2 ↗
                   </a>
                   <span class="mono muted" style="font-size: 0.78rem">
-                    в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
-                    {{ formatDivShort(step.step_cost, divRate) }}
+                    в среднем {{ card.step.expected_visits.toFixed(2) }} применений · шаг
+                    {{ formatDivShort(card.step.step_cost, divRate) }}
                   </span>
                 </div>
               </div>
-              <div v-if="step.branches.length" class="branch-list">
-                <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
-                  <span class="mono" style="color: var(--text-gold); min-width: 48px">
-                    {{ (br.probability * 100).toFixed(1) }}%
-                  </span>
-                  <span>
-                    <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                    <span v-else-if="br.is_restart" style="color: #f39997">
-                      {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+
+              <div v-if="card.hits.length || card.misses.length" class="if-else-grid">
+                <div v-if="card.hits.length" class="branch-group branch-group--hit">
+                  <div class="branch-group-title branch-group-title--hit">
+                    ✓ Если поймали — идём дальше
+                  </div>
+                  <div
+                    v-for="(item, bi) in card.hits"
+                    :key="`h-${bi}`"
+                    class="branch-item branch-item--hit"
+                  >
+                    <span class="mono branch-prob branch-prob--hit">
+                      {{ (item.branch.probability * 100).toFixed(1) }}%
                     </span>
-                    <template v-else>
-                      {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
-                    </template>
-                  </span>
+                    <span class="branch-text">
+                      <strong v-if="item.isGoalText" style="color: var(--text-desecrated)">ГОТОВО! </strong>
+                      {{ formatLabel(item.branch.summary_en, item.branch.summary_ru, modLang) }}
+                      <strong v-if="item.hint" class="branch-next-hint branch-next-hint--hit">
+                        {{ item.hint }}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="card.misses.length" class="branch-group branch-group--miss">
+                  <div class="branch-group-title branch-group-title--miss">
+                    ✗ Если промах — что делать
+                  </div>
+                  <div
+                    v-for="(item, bi) in card.misses"
+                    :key="`m-${bi}`"
+                    class="branch-item branch-item--miss"
+                  >
+                    <span class="mono branch-prob branch-prob--miss">
+                      {{ (item.branch.probability * 100).toFixed(1) }}%
+                    </span>
+                    <span class="branch-text">
+                      {{ formatLabel(item.branch.summary_en, item.branch.summary_ru, modLang) }}
+                      <strong v-if="item.hint" class="branch-next-hint branch-next-hint--miss">
+                        {{ item.hint }}
+                      </strong>
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2596,44 +3220,62 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <h3>Точный расход валют (сравнение с кошельком)</h3>
               <span class="muted" style="font-size: 0.78rem">(I − Pᵀ)v = e₀</span>
             </div>
-            <table class="gothic-table">
-              <thead>
-                <tr>
-                  <th>Валюта / Заготовка</th>
-                  <th>Ожид.</th>
-                  <th>Стоимость</th>
-                  <th>Кошелёк</th>
-                  <th>Статус</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="row in activeStrategy.breakdown" :key="row.name_en">
-                  <td>
-                    <div class="row-wrap" style="gap: 8px">
-                      <GameIcon
-                        :icon-file="iconForBreakdown(row.name_en)"
-                        :alt="row.name_en"
-                        :size="22"
-                        :kind="iconKindForBreakdown(row.name_en)"
-                      />
-                      <span>{{ formatLabel(row.name_en, row.name_ru, modLang) }}</span>
-                    </div>
-                  </td>
-                  <td class="mono">{{ row.expected_qty.toFixed(2) }}</td>
-                  <td class="mono">{{ formatCost(row.expected_cost, divRate) }}</td>
-                  <td class="mono">{{ row.expected_cost < 0 ? '—' : walletHave(row.name_en).toFixed(0) }}</td>
-                  <td>
-                    <span v-if="row.expected_cost < 0" class="badge badge-ok">Кредит</span>
-                    <span v-else-if="walletHave(row.name_en) >= row.expected_qty" class="badge badge-ok">
-                      Хватает
-                    </span>
-                    <span v-else class="badge badge-warn">
-                      Докупить {{ Math.ceil(row.expected_qty - walletHave(row.name_en)) }}
-                    </span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="gothic-table">
+                <thead>
+                  <tr>
+                    <th>Валюта / Заготовка</th>
+                    <th>Цена / шт.</th>
+                    <th>Ожид. шт.</th>
+                    <th>Стоимость</th>
+                    <th>Кошелёк</th>
+                    <th>Статус</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in activeStrategy.breakdown" :key="row.name_en">
+                    <td>
+                      <div class="row-wrap" style="gap: 8px">
+                        <GameIcon
+                          :icon-file="iconForBreakdown(row.name_en)"
+                          :alt="row.name_en"
+                          :size="22"
+                          :kind="iconKindForBreakdown(row.name_en)"
+                        />
+                        <span>{{ formatLabel(row.name_en, row.name_ru, modLang) }}</span>
+                      </div>
+                    </td>
+                    <td class="mono muted">
+                      {{
+                        row.expected_qty > 0
+                          ? formatCost(row.expected_cost / row.expected_qty, divRate)
+                          : '—'
+                      }}
+                    </td>
+                    <td class="mono">{{ formatExpectedQty(row.expected_qty) }}</td>
+                    <td class="mono">{{ formatCost(row.expected_cost, divRate) }}</td>
+                    <td class="mono">{{ row.expected_cost < 0 ? '—' : walletHave(row.name_en).toFixed(0) }}</td>
+                    <td>
+                      <span v-if="row.expected_cost < 0" class="badge badge-ok">Кредит</span>
+                      <span v-else-if="walletHave(row.name_en) >= row.expected_qty" class="badge badge-ok">
+                        Хватает
+                      </span>
+                      <span v-else class="badge badge-warn">
+                        Докупить {{ Math.ceil(row.expected_qty - walletHave(row.name_en)) }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="highBaseAttemptRow" class="alert alert-warn high-attempts-tip">
+              <strong>Почему так много заготовок ({{ formatExpectedQty(highBaseAttemptRow.expected_qty) }} шт.)?</strong>
+              При крафте строгих 5–6×T1 с чистой 0-мод базы (особенно при ценах оменов в Standard) требуется множество попыток входа.
+              Чтобы резко снизить стоимость и число заготовок: включите
+              <strong>«Проверить реальные заготовки на PoE2 Trade»</strong>, проверьте блок
+              <strong>«Скрытые выгодные заготовки (2–3 мода)»</strong>, расширьте диапазоны тиров (напр. T1–T2) или углубите
+              <strong>LAO*</strong> до <span class="mono">16k / 48k</span>.
+            </div>
           </section>
 
           <div class="stack-v">
@@ -3332,6 +3974,66 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   box-shadow: 0 4px 18px rgba(184, 148, 86, 0.22), inset 0 1px 0 rgba(255, 242, 209, 0.25);
 }
 
+.solve-progress-box {
+  padding: 8px 10px;
+  background: linear-gradient(180deg, #15110d 0%, #0d0b09 100%);
+  border: 1px solid var(--border-gold);
+  box-shadow: inset 0 1px 0 rgba(228, 197, 128, 0.12);
+}
+
+.solve-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 0.78rem;
+}
+
+.solve-progress-stage {
+  color: var(--text-gold);
+  font-weight: 600;
+}
+
+.solve-progress-nums {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.solve-progress-nums strong {
+  color: #fff2d1;
+}
+
+.solve-progress-track {
+  position: relative;
+  height: 7px;
+  background: #0a0807;
+  border: 1px solid #4c3b25;
+  overflow: hidden;
+}
+
+.solve-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #7d5b27 0%, #c8a464 60%, #f3d796 100%);
+  box-shadow: 0 0 10px rgba(228, 197, 128, 0.45);
+  transition: width 0.18s ease-out;
+}
+
+.solve-progress-fill--indeterminate {
+  width: 34%;
+  animation: solve-progress-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes solve-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
 .copilot-mode-panel {
   border-color: var(--border-gold);
 }
@@ -3506,6 +4208,54 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border-left: 3px solid var(--border-gold);
 }
 
+.plan-step--card {
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.plan-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.plan-step-title-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.step-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--border-gold);
+  background: rgba(184, 148, 86, 0.16);
+  color: var(--text-gold);
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.step-field-label {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.step-state-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.81rem;
+  color: var(--text-main);
+}
+
 .step-num {
   display: inline-flex;
   align-items: center;
@@ -3522,6 +4272,47 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   color: var(--text-rare);
 }
 
+.if-else-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.branch-group {
+  padding: 7px 10px;
+  border: 1px solid #3b2f20;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.branch-group--hit {
+  background: rgba(31, 82, 56, 0.18);
+  border-color: rgba(79, 209, 139, 0.35);
+  border-left: 3px solid var(--text-desecrated);
+}
+
+.branch-group--miss {
+  background: rgba(128, 48, 36, 0.16);
+  border-color: rgba(217, 132, 79, 0.35);
+  border-left: 3px solid #d97b59;
+}
+
+.branch-group-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.branch-group-title--hit {
+  color: #7ee8ae;
+}
+
+.branch-group-title--miss {
+  color: #f3b589;
+}
+
 .branch-list {
   margin-top: 6px;
   padding-left: 28px;
@@ -3532,9 +4323,59 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 .branch-item {
   display: flex;
+  align-items: baseline;
   gap: 8px;
   font-size: 0.81rem;
   color: var(--text-muted);
+}
+
+.branch-item--hit {
+  color: #d9f3e4;
+}
+
+.branch-item--miss {
+  color: #f0d0c5;
+}
+
+.branch-prob {
+  min-width: 48px;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.branch-prob--hit {
+  color: var(--text-desecrated);
+}
+
+.branch-prob--miss {
+  color: #f3b589;
+}
+
+.branch-text {
+  line-height: 1.35;
+}
+
+.branch-next-hint {
+  margin-left: 6px;
+  font-weight: 600;
+}
+
+.branch-next-hint--hit {
+  color: #8bf0b8;
+}
+
+.branch-next-hint--miss {
+  color: #f5b97d;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.high-attempts-tip {
+  margin-top: 10px;
+  font-size: 0.8rem;
+  line-height: 1.45;
 }
 
 .be-row {

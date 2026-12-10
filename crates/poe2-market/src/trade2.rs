@@ -404,6 +404,12 @@ pub struct WandTradeFilter {
     pub count_groups: Vec<TradeStatCountGroup>,
     pub max_price_divine: Option<f64>,
     pub online_only: bool,
+    /// Optional explicit `PoE` 2 Trade2 listing status (`"available"` = Instant Buyout + Online,
+    /// `"securable"` = Instant Buyout only, `"online"` = Online whisper only, `"any"` = All).
+    /// When `None`, defaults to `"available"` if `online_only` is `true` (matching `PoE` 2's
+    /// native trade default for async Merchant Tab buyouts) and `"any"` otherwise.
+    #[serde(default)]
+    pub status_option: Option<String>,
 }
 
 /// Serialized `PoE` 2 Trade2 JSON query payload.
@@ -431,7 +437,19 @@ pub fn build_wand_trade_query(filter: &WandTradeFilter) -> TradeQuery {
 /// `"armour.boots"`, `"armour.quiver"`, `"armour.shield"`).
 #[must_use]
 pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) -> TradeQuery {
-    let status_opt = if filter.online_only { "online" } else { "any" };
+    let status_opt = match filter.status_option.as_deref().map(str::trim) {
+        Some("available") => "available",
+        Some("securable") => "securable",
+        Some("online") => "online",
+        Some("any") => "any",
+        _ => {
+            if filter.online_only {
+                "available"
+            } else {
+                "any"
+            }
+        }
+    };
     let category = trade_category.trim();
     let category = if category.is_empty() {
         "weapon.wand"
@@ -1312,8 +1330,16 @@ mod tests {
             count_groups: Vec::new(),
             max_price_divine: Some(25.0),
             online_only: true,
+            status_option: None,
         };
         let query = build_wand_trade_query(&filter);
+        assert_eq!(
+            query
+                .payload
+                .pointer("/query/status/option")
+                .and_then(Value::as_str),
+            Some("available")
+        );
         assert_eq!(
             query
                 .payload

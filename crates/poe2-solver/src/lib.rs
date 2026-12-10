@@ -38,10 +38,10 @@ pub use wand_craft::{
     CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation, CraftCurrency, CraftPool,
     CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, DiscoveredTechnique,
     EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, HiddenSnipeBase,
-    MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, StartingAffixSpec,
-    StrategyKind, StrategyReport, WeightSensitivityReport, build_wand_craft_graph,
-    solve_copilot_recommendation, solve_wand_craft, solve_wand_craft_min_cost,
-    solve_wand_craft_min_cost_info,
+    MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, SolveProgressShared,
+    StartingAffixSpec, StrategyKind, StrategyReport, WeightSensitivityReport,
+    build_wand_craft_graph, solve_copilot_recommendation, solve_wand_craft,
+    solve_wand_craft_min_cost, solve_wand_craft_min_cost_info, solve_wand_craft_with_progress,
 };
 
 #[cfg(test)]

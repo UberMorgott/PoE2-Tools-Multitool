@@ -9,28 +9,49 @@ import {
 } from './api';
 import CraftLabTab from './components/CraftLabTab.vue';
 import DataWeightsTab from './components/DataWeightsTab.vue';
+import HistoryTab from './components/HistoryTab.vue';
 import TradeTab from './components/TradeTab.vue';
 import WalletTab from './components/WalletTab.vue';
+import {
+  WORKSPACE_STATE_VERSION,
+  WorkspaceSyncController,
+  replayPendingSyncOpOnBoot,
+} from './sessionPersistence';
 import type {
   BackgroundActivity,
   ClipboardMatchResponse,
+  CraftEditorDraft,
+  CraftHistoryEntryDto,
+  CraftHistoryProgressPayload,
+  CraftHistoryStatus,
+  CraftHistorySummary,
+  CreateHistoryRequest,
   CustomEntryOfferInput,
   HotkeySettingsResponse,
+  InitialCraftRestoreState,
   ItemClassSummaryDto,
   ModLangMode,
   SavedGoal,
+  SolveProgressDto,
   SolveResponse,
   StatusResponse,
+  TabId,
+  TradeFilterDraft,
   WalletScanResponse,
   WandCatalogDto,
+  WorkspaceSessionResponse,
+  WorkspaceStatePayload,
 } from './types';
 
-type TabId = 'craft' | 'trade' | 'wallet' | 'data';
+const VALID_TABS: readonly TabId[] = ['craft', 'history', 'trade', 'wallet', 'data'];
+const VALID_LANGS: readonly ModLangMode[] = ['ru', 'en', 'both'];
 
 const activeTab = ref<TabId>('craft');
 const modLang = ref<ModLangMode>('ru');
 const bootError = ref('');
 const walletLoadError = ref('');
+const sessionLoadError = ref('');
+const sessionNotice = ref('');
 
 const status = ref<StatusResponse | null>(null);
 const itemClasses = ref<ItemClassSummaryDto[]>([]);
@@ -40,9 +61,12 @@ const wallet = ref<Record<string, number>>({});
 const walletLoaded = ref(false);
 const savedGoals = ref<SavedGoal[]>([]);
 const lastSolve = ref<SolveResponse | null>(null);
+const activeSolveId = ref<string | null>(null);
+const solveProgress = ref<SolveProgressDto | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
+const customOffersVersion = ref(0);
 const pendingTradeSearch = ref<{
   tradeCategory?: string;
   baseName?: string;
@@ -61,6 +85,35 @@ const backgroundActivity = ref<BackgroundActivity>({
   market_sync_in_progress: false,
 });
 
+// Session persistence & Craft History state
+const sessionReady = ref(false);
+const initialCraftState = ref<InitialCraftRestoreState | null>(null);
+const latestCraftDraft = ref<CraftEditorDraft | null>(null);
+const tradeFilterDraft = ref<TradeFilterDraft | null>(null);
+const activeHistoryId = ref<string | null>(null);
+const craftHistory = ref<CraftHistorySummary[]>([]);
+const historyLoading = ref(false);
+const historyError = ref('');
+const resumingHistoryId = ref<string | null>(null);
+const conflictBanner = ref<{
+  latest: WorkspaceSessionResponse;
+  message: string;
+} | null>(null);
+const resolvingConflict = ref(false);
+
+const craftLabRef = ref<{
+  prepareHistoryResume: () => void;
+  applyPreparedHistoryResume: (entry: CraftHistoryEntryDto) => void;
+  applyServerSession: (state: InitialCraftRestoreState) => void;
+  getCurrentDraft: () => CraftEditorDraft;
+  flushPendingProgress: () => void;
+  cancelInFlight: () => void;
+} | null>(null);
+const tradeTabRef = ref<{
+  getFilterDraft: () => TradeFilterDraft;
+  applyFilterDraft: (draft: TradeFilterDraft | null) => void;
+} | null>(null);
+
 const backgroundLabel = computed(() => {
   const { dump_in_progress, market_sync_in_progress } = backgroundActivity.value;
   if (dump_in_progress && market_sync_in_progress) return 'Импорт Steam и синхронизация цен…';
@@ -70,9 +123,51 @@ const backgroundLabel = computed(() => {
 });
 
 let eventSource: EventSource | null = null;
+let sseOpenedOnce = false;
 let catalogSeq = 0;
 let hotkeySeq = 0;
+let resumeSeq = 0;
 let lastMarketSig: string | null = null;
+
+function buildWorkspaceState(): WorkspaceStatePayload {
+  const liveDraft = craftLabRef.value?.getCurrentDraft?.() ?? latestCraftDraft.value;
+  const liveTrade = tradeTabRef.value?.getFilterDraft?.() ?? tradeFilterDraft.value;
+  return {
+    version: WORKSPACE_STATE_VERSION,
+    active_tab: activeTab.value,
+    mod_lang: modLang.value,
+    selected_class_id: selectedClassId.value,
+    custom_entry_offers: customEntryOffers.value,
+    trade_filter: liveTrade,
+    live_clipboard: liveClipboard.value,
+    craft: liveDraft,
+  };
+}
+
+const syncCtrl = new WorkspaceSyncController({
+  getWorkspaceState: buildWorkspaceState,
+  onConflictDetected: (latest, message) => {
+    conflictBanner.value = { latest, message };
+  },
+  onConflictCleared: () => {
+    conflictBanner.value = null;
+  },
+  onErrorNotice: (msg) => {
+    sessionNotice.value = msg;
+  },
+  onActiveHistoryChanged: (id) => {
+    activeHistoryId.value = id;
+  },
+  onHistorySummaryUpserted: (summary) => {
+    craftHistory.value = [summary, ...craftHistory.value.filter((h) => h.id !== summary.id)];
+  },
+  onHistoryRemoved: (id) => {
+    craftHistory.value = craftHistory.value.filter((h) => h.id !== id);
+  },
+  onHistoryCleared: () => {
+    craftHistory.value = [];
+  },
+});
 
 function marketSignature(st: StatusResponse): string {
   return `${st.league}:${st.price_source}:${st.last_market_sync}:${st.divine_to_exalted}`;
@@ -117,15 +212,152 @@ async function loadGoals(): Promise<void> {
   }
 }
 
-async function refreshAll(): Promise<void> {
+async function loadHistory(): Promise<void> {
+  historyLoading.value = true;
+  try {
+    const items = await api.listHistory();
+    craftHistory.value = items;
+    historyError.value = '';
+  } catch (err) {
+    historyError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+async function bootApp(): Promise<void> {
   bootError.value = '';
-  await Promise.all([
-    refreshCatalogOnly(true).catch((err) => {
-      bootError.value = err instanceof Error ? err.message : String(err);
-    }),
+  sessionLoadError.value = '';
+
+  // Replay any compact unacknowledged op captured right before F5 before reading session.
+  const replay = await replayPendingSyncOpOnBoot();
+  if (replay.warning) {
+    sessionNotice.value = replay.warning;
+  }
+
+  const [sessionResult, statusResult, classesResult] = await Promise.allSettled([
+    api.getSession(),
+    api.getStatus(),
+    api.getItemClasses(),
+  ]);
+
+  if (classesResult.status === 'fulfilled') {
+    itemClasses.value = classesResult.value;
+  } else {
+    bootError.value =
+      classesResult.reason instanceof Error
+        ? classesResult.reason.message
+        : String(classesResult.reason);
+  }
+
+  if (statusResult.status !== 'fulfilled' && !bootError.value) {
+    bootError.value =
+      statusResult.reason instanceof Error
+        ? statusResult.reason.message
+        : String(statusResult.reason);
+  }
+
+  if (sessionResult.status === 'fulfilled') {
+    const session = sessionResult.value;
+    syncCtrl.hydrateFromServer(session, !replay.failedTransient);
+    const conflictWs = syncCtrl.getRestoredConflictWorkspace();
+    const effectiveState = conflictWs?.state ?? (session.exists ? session.state : null);
+    const effectiveActiveHistoryId = conflictWs
+      ? conflictWs.activeHistoryId
+      : (session.active_history_id ?? null);
+
+    let effectiveActiveHistory: CraftHistoryEntryDto | null =
+      session.active_history && session.active_history.id === effectiveActiveHistoryId
+        ? session.active_history
+        : syncCtrl.getLocalHistoryEntryFallback(effectiveActiveHistoryId);
+    if (effectiveActiveHistory) {
+      const localOverride = syncCtrl.getLocalProgressOverride(effectiveActiveHistory.id);
+      if (localOverride) {
+        effectiveActiveHistory = {
+          ...effectiveActiveHistory,
+          status: localOverride.status,
+          spent_ex: localOverride.spent_ex,
+          steps_completed: localOverride.steps_completed,
+          progress: localOverride.progress,
+        };
+      }
+    }
+
+    if (effectiveState) {
+      const s = effectiveState;
+      if (VALID_TABS.includes(s.active_tab)) {
+        activeTab.value = s.active_tab;
+      }
+      if (VALID_LANGS.includes(s.mod_lang)) {
+        modLang.value = s.mod_lang;
+      }
+      if (
+        s.selected_class_id &&
+        itemClasses.value.some((c) => c.id === s.selected_class_id)
+      ) {
+        selectedClassId.value = s.selected_class_id;
+      }
+      if (Array.isArray(s.custom_entry_offers)) {
+        customEntryOffers.value = s.custom_entry_offers;
+      }
+      if (s.trade_filter) {
+        tradeFilterDraft.value = s.trade_filter;
+      }
+      if (s.live_clipboard) {
+        liveClipboard.value = s.live_clipboard;
+      }
+      latestCraftDraft.value = s.craft ?? null;
+      if (s.craft || effectiveActiveHistory) {
+        initialCraftState.value = {
+          draft: s.craft ?? null,
+          activeHistory: effectiveActiveHistory,
+          activeHistoryId: effectiveActiveHistoryId,
+        };
+      }
+    } else if (effectiveActiveHistory) {
+      initialCraftState.value = {
+        draft: effectiveActiveHistory.plan?.goal_draft ?? null,
+        activeHistory: effectiveActiveHistory,
+        activeHistoryId: effectiveActiveHistoryId,
+      };
+    }
+  } else {
+    syncCtrl.markLoadFailed();
+    sessionLoadError.value =
+      sessionResult.reason instanceof Error
+        ? sessionResult.reason.message
+        : String(sessionResult.reason);
+  }
+
+  if (
+    itemClasses.value.length &&
+    !itemClasses.value.some((c) => c.id === selectedClassId.value)
+  ) {
+    selectedClassId.value = itemClasses.value[0].id;
+  }
+
+  const seq = ++catalogSeq;
+  const [catResult] = await Promise.allSettled([
+    api.getItemCatalog(selectedClassId.value),
     loadWallet(),
     loadGoals(),
+    loadHistory(),
   ]);
+
+  if (seq === catalogSeq) {
+    if (catResult.status === 'fulfilled') {
+      catalog.value = catResult.value;
+    } else if (!bootError.value) {
+      bootError.value =
+        catResult.reason instanceof Error ? catResult.reason.message : String(catResult.reason);
+    }
+    if (statusResult.status === 'fulfilled') {
+      applyStatus(statusResult.value);
+    }
+  }
+
+  sessionReady.value = true;
+  connectEvents();
 }
 
 async function refreshCatalogOnly(propagateError = false): Promise<void> {
@@ -159,6 +391,21 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
   }
 }
 
+function setActiveTab(tab: TabId): void {
+  if (activeTab.value === tab) return;
+  activeTab.value = tab;
+  if (tab === 'history') {
+    void loadHistory();
+  }
+  syncCtrl.scheduleWorkspaceSave(true);
+}
+
+function setModLang(lang: ModLangMode): void {
+  if (modLang.value === lang) return;
+  modLang.value = lang;
+  syncCtrl.scheduleWorkspaceSave(true);
+}
+
 async function handleSelectClass(classId: string, preserveClipboard = false): Promise<void> {
   if (!classId || classId === selectedClassId.value) return;
   selectedClassId.value = classId;
@@ -168,6 +415,7 @@ async function handleSelectClass(classId: string, preserveClipboard = false): Pr
   if (!preserveClipboard) {
     liveClipboard.value = null;
   }
+  syncCtrl.detachActiveHistory(true);
   await refreshCatalogOnly();
 }
 
@@ -180,11 +428,15 @@ function connectEvents(): void {
   if (!token) return;
   eventSource?.close();
   sseBgSynced.value = false;
+  sseOpenedOnce = false;
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   es.onopen = () => {
     sseConnected.value = true;
-    // Always reconcile status/catalog on open (first connect & reconnects) so no event is missed.
-    void refreshCatalogOnly();
+    // Reconcile status/catalog on reconnects so no background event is missed while disconnected.
+    if (sseOpenedOnce) {
+      void refreshCatalogOnly();
+    }
+    sseOpenedOnce = true;
   };
   es.onerror = () => {
     sseConnected.value = false;
@@ -198,6 +450,8 @@ function connectEvents(): void {
         const det = msg.payload.detected_item_class;
         if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
           void handleSelectClass(det, true);
+        } else {
+          syncCtrl.scheduleWorkspaceSave(true);
         }
       }
     } catch {
@@ -209,7 +463,7 @@ function connectEvents(): void {
       const msg = JSON.parse((ev as MessageEvent).data) as { payload: WalletScanResponse };
       if (msg.payload) {
         liveScan.value = msg.payload;
-        activeTab.value = 'wallet';
+        setActiveTab('wallet');
       }
     } catch {
       // ignore malformed SSE frame
@@ -235,6 +489,26 @@ function connectEvents(): void {
   es.addEventListener('market_updated', () => {
     void refreshCatalogOnly();
   });
+  es.addEventListener('solve_progress', (ev) => {
+    try {
+      const raw = JSON.parse((ev as MessageEvent).data) as
+        | { payload?: SolveProgressDto }
+        | SolveProgressDto;
+      const payload =
+        raw && typeof raw === 'object' && 'payload' in raw && raw.payload
+          ? raw.payload
+          : (raw as SolveProgressDto);
+      if (payload && typeof payload.active === 'boolean') {
+        const currentId = activeSolveId.value;
+        if (!currentId || payload.solve_id !== currentId) {
+          return;
+        }
+        solveProgress.value = payload.active ? payload : null;
+      }
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
   eventSource = es;
 }
 
@@ -253,12 +527,20 @@ function handleCheckTrade(payload: {
   breakEvenDiv: number | null;
 }): void {
   pendingTradeSearch.value = { ...payload };
-  activeTab.value = 'trade';
+  setActiveTab('trade');
+}
+
+function handleSolveIdChanged(id: string | null): void {
+  activeSolveId.value = id;
+  if (solveProgress.value && solveProgress.value.solve_id !== id) {
+    solveProgress.value = null;
+  }
 }
 
 function handleCatalogResetState(): void {
   lastSolve.value = null;
   customEntryOffers.value = [];
+  syncCtrl.detachActiveHistory(true);
 }
 
 function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
@@ -266,6 +548,8 @@ function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
   const det = parsed.detected_item_class;
   if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
     void handleSelectClass(det, true);
+  } else {
+    syncCtrl.scheduleWorkspaceSave(true);
   }
 }
 
@@ -274,7 +558,8 @@ function handleApplyOfferPrice(offer: CustomEntryOfferInput): void {
     ...customEntryOffers.value.filter((o) => o.id !== offer.id),
     offer,
   ];
-  activeTab.value = 'craft';
+  customOffersVersion.value += 1;
+  setActiveTab('craft');
 }
 
 function handleHotkeyUpdated(res: HotkeySettingsResponse): void {
@@ -289,6 +574,181 @@ function handleHotkeyUpdated(res: HotkeySettingsResponse): void {
   }
 }
 
+function handleCraftDraftChanged(draft: CraftEditorDraft, immediate = false): void {
+  latestCraftDraft.value = draft;
+  syncCtrl.scheduleWorkspaceSave(immediate);
+}
+
+function handleTradeFilterDraftChanged(draft: TradeFilterDraft): void {
+  tradeFilterDraft.value = draft;
+  syncCtrl.scheduleWorkspaceSave(false);
+}
+
+function handleHistoryCreate(payload: Omit<CreateHistoryRequest, 'workspace' | 'snapshot_id'>): void {
+  latestCraftDraft.value = payload.plan.goal_draft;
+  syncCtrl.createHistory({
+    ...payload,
+    snapshot_id: status.value?.snapshot_id ?? 0,
+  });
+}
+
+function handleWizardProgressChanged(
+  progress: CraftHistoryProgressPayload,
+  st: CraftHistoryStatus,
+  historyId: string | null,
+): void {
+  syncCtrl.patchActiveHistoryProgress(progress, st, historyId);
+}
+
+function handleActiveHistoryCleared(): void {
+  syncCtrl.detachActiveHistory(true);
+}
+
+function handleHistoryResumed(historyId: string | null, draft: CraftEditorDraft): void {
+  latestCraftDraft.value = draft;
+  syncCtrl.selectActiveHistory(historyId, true);
+}
+
+async function handleConflictReloadFromServer(): Promise<void> {
+  if (resolvingConflict.value) return;
+  resolvingConflict.value = true;
+  try {
+    const session = await api.getSession();
+    craftLabRef.value?.prepareHistoryResume();
+    syncCtrl.resolveConflictLoadServer(session);
+    conflictBanner.value = null;
+    sessionNotice.value = '';
+
+    if (session.exists && session.state) {
+      const s = session.state;
+      if (VALID_TABS.includes(s.active_tab)) {
+        activeTab.value = s.active_tab;
+      }
+      if (VALID_LANGS.includes(s.mod_lang)) {
+        modLang.value = s.mod_lang;
+      }
+      const nextClass =
+        s.selected_class_id && itemClasses.value.some((c) => c.id === s.selected_class_id)
+          ? s.selected_class_id
+          : selectedClassId.value;
+      customEntryOffers.value = Array.isArray(s.custom_entry_offers) ? s.custom_entry_offers : [];
+      liveClipboard.value = s.live_clipboard ?? null;
+      latestCraftDraft.value = s.craft ?? null;
+      tradeFilterDraft.value = s.trade_filter ?? null;
+
+      if (nextClass !== selectedClassId.value) {
+        selectedClassId.value = nextClass;
+        lastSolve.value = null;
+        pendingTradeSearch.value = null;
+        await refreshCatalogOnly(true);
+      }
+
+      tradeTabRef.value?.applyFilterDraft(tradeFilterDraft.value);
+      const nextCraftState: InitialCraftRestoreState = {
+        draft: s.craft ?? null,
+        activeHistory: session.active_history ?? null,
+        activeHistoryId: session.active_history_id ?? null,
+      };
+      initialCraftState.value = nextCraftState;
+      craftLabRef.value?.applyServerSession(nextCraftState);
+    } else {
+      lastSolve.value = null;
+      customEntryOffers.value = [];
+      liveClipboard.value = null;
+      latestCraftDraft.value = null;
+      tradeFilterDraft.value = null;
+      tradeTabRef.value?.applyFilterDraft(null);
+      craftLabRef.value?.applyServerSession({
+        draft: null,
+        activeHistory: null,
+        activeHistoryId: null,
+      });
+    }
+
+    void loadHistory();
+  } catch (err) {
+    craftLabRef.value?.cancelInFlight();
+    sessionNotice.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    resolvingConflict.value = false;
+  }
+}
+
+async function handleConflictKeepLocal(): Promise<void> {
+  if (resolvingConflict.value) return;
+  resolvingConflict.value = true;
+  try {
+    await syncCtrl.resolveConflictKeepLocal();
+  } finally {
+    resolvingConflict.value = false;
+  }
+}
+
+async function handleResumeHistory(summary: CraftHistorySummary): Promise<void> {
+  const mySeq = ++resumeSeq;
+  historyError.value = '';
+  resumingHistoryId.value = summary.id;
+  try {
+    craftLabRef.value?.flushPendingProgress();
+    await syncCtrl.flushHistory(summary.id);
+    if (mySeq !== resumeSeq) return;
+
+    const fetched = await api.getHistory(summary.id);
+    if (mySeq !== resumeSeq) return;
+    syncCtrl.recordHistoryEntry(fetched);
+
+    const localOverride = syncCtrl.getLocalProgressOverride(summary.id);
+    const entry: CraftHistoryEntryDto = localOverride
+      ? {
+          ...fetched,
+          status: localOverride.status,
+          spent_ex: localOverride.spent_ex,
+          steps_completed: localOverride.steps_completed,
+          progress: localOverride.progress,
+        }
+      : fetched;
+
+    craftLabRef.value?.prepareHistoryResume();
+
+    const targetClass =
+      entry.item_class && itemClasses.value.some((c) => c.id === entry.item_class)
+        ? entry.item_class
+        : selectedClassId.value;
+    if (targetClass !== selectedClassId.value) {
+      selectedClassId.value = targetClass;
+      lastSolve.value = null;
+      pendingTradeSearch.value = null;
+      await refreshCatalogOnly(true);
+      if (mySeq !== resumeSeq) return;
+    }
+
+    craftLabRef.value?.applyPreparedHistoryResume(entry);
+    activeTab.value = 'craft';
+  } catch (err) {
+    if (mySeq !== resumeSeq) return;
+    historyError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (mySeq === resumeSeq) {
+      resumingHistoryId.value = null;
+    }
+  }
+}
+
+async function handleDeleteHistory(id: string): Promise<void> {
+  historyError.value = '';
+  await syncCtrl.deleteHistory(id);
+}
+
+async function handleClearHistory(): Promise<void> {
+  historyError.value = '';
+  await syncCtrl.clearHistory();
+}
+
+function handlePageHide(): void {
+  craftLabRef.value?.flushPendingProgress();
+  syncCtrl.flushOnPageHide();
+}
+
 function fmtInt(n: number): string {
   return Number.isFinite(n) ? Math.round(n).toLocaleString('ru-RU') : '0';
 }
@@ -300,11 +760,13 @@ function fmtSolveTime(ms: number): string {
 
 onMounted(async () => {
   initSessionToken();
-  connectEvents();
-  await refreshAll();
+  window.addEventListener('pagehide', handlePageHide);
+  await bootApp();
 });
 
 onUnmounted(() => {
+  window.removeEventListener('pagehide', handlePageHide);
+  syncCtrl.dispose();
   eventSource?.close();
 });
 </script>
@@ -340,24 +802,28 @@ onUnmounted(() => {
           Дамп: <strong>{{ status.source === 'steam_bundles2' ? 'Steam Live' : 'Fallback' }}</strong>
         </span>
         <div class="lang-toggle" title="Язык названий модов и валюты">
-          <button :class="{ active: modLang === 'ru' }" @click="modLang = 'ru'">RU</button>
-          <button :class="{ active: modLang === 'en' }" @click="modLang = 'en'">EN</button>
-          <button :class="{ active: modLang === 'both' }" @click="modLang = 'both'">RU+EN</button>
+          <button :class="{ active: modLang === 'ru' }" @click="setModLang('ru')">RU</button>
+          <button :class="{ active: modLang === 'en' }" @click="setModLang('en')">EN</button>
+          <button :class="{ active: modLang === 'both' }" @click="setModLang('both')">RU+EN</button>
         </div>
       </div>
     </header>
 
     <nav class="tab-bar" role="tablist">
-      <button class="tab-btn" :class="{ active: activeTab === 'craft' }" @click="activeTab = 'craft'">
+      <button class="tab-btn" :class="{ active: activeTab === 'craft' }" @click="setActiveTab('craft')">
         Кузница и Решатель
       </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'trade' }" @click="activeTab = 'trade'">
+      <button class="tab-btn" :class="{ active: activeTab === 'history' }" @click="setActiveTab('history')">
+        История крафтов
+        <span v-if="craftHistory.length" class="tab-count-pill mono">{{ craftHistory.length }}</span>
+      </button>
+      <button class="tab-btn" :class="{ active: activeTab === 'trade' }" @click="setActiveTab('trade')">
         Рынок и Заготовки (Trade2)
       </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'wallet' }" @click="activeTab = 'wallet'">
+      <button class="tab-btn" :class="{ active: activeTab === 'wallet' }" @click="setActiveTab('wallet')">
         Кошелёк и Скриншот
       </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'data' }" @click="activeTab = 'data'">
+      <button class="tab-btn" :class="{ active: activeTab === 'data' }" @click="setActiveTab('data')">
         База игры и Веса
       </button>
     </nav>
@@ -365,13 +831,51 @@ onUnmounted(() => {
     <div v-if="bootError" class="alert alert-error" style="margin-top: 12px">
       Ошибка подключения к локальному серверу: {{ bootError }}
     </div>
+    <div v-if="sessionLoadError" class="alert alert-error" style="margin-top: 8px">
+      Не удалось загрузить сессию из SQLite (автосохранение заблокировано для защиты данных):
+      {{ sessionLoadError }}
+    </div>
     <div v-if="walletLoadError" class="alert alert-error" style="margin-top: 8px">
       Не удалось загрузить кошелёк из SQLite (сохранение заблокировано для защиты данных):
       {{ walletLoadError }}
     </div>
+    <div
+      v-if="conflictBanner"
+      class="alert alert-warn row-between"
+      role="alert"
+      style="margin-top: 8px; gap: 10px; flex-wrap: wrap"
+    >
+      <span>
+        <strong>Конфликт версий (ревизия #{{ conflictBanner.latest.revision }}):</strong>
+        {{ conflictBanner.message }}
+      </span>
+      <div class="row-wrap" style="gap: 8px">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="resolvingConflict"
+          @click="handleConflictReloadFromServer"
+        >
+          {{ resolvingConflict ? 'Загружаем…' : 'Загрузить актуальное с сервера' }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="resolvingConflict"
+          @click="handleConflictKeepLocal"
+        >
+          {{ resolvingConflict ? 'Сохраняем…' : 'Сохранить мою версию' }}
+        </button>
+      </div>
+    </div>
+    <div v-if="sessionNotice" class="alert alert-warn row-between" style="margin-top: 8px; gap: 10px">
+      <span>{{ sessionNotice }}</span>
+      <button type="button" class="btn btn-sm btn-ghost" @click="sessionNotice = ''">✕</button>
+    </div>
 
     <main>
       <CraftLabTab
+        ref="craftLabRef"
         v-show="activeTab === 'craft'"
         :catalog="catalog"
         :item-classes="itemClasses"
@@ -382,16 +886,44 @@ onUnmounted(() => {
         :mod-lang="modLang"
         :league="status?.league ?? 'Standard'"
         :custom-entry-offers="customEntryOffers"
+        :custom-offers-version="customOffersVersion"
         :market-revision="marketRevision"
+        :session-ready="sessionReady"
+        :initial-craft-state="initialCraftState"
+        :active-history-id="activeHistoryId"
+        :solve-progress="solveProgress"
         @select-class="handleSelectClass"
         @goals-changed="refreshGoals"
         @check-trade="handleCheckTrade"
         @solve-updated="(r) => (lastSolve = r)"
         @clipboard-updated="handleClipboardUpdated"
         @catalog-remapped="handleCatalogResetState"
+        @craft-draft-changed="handleCraftDraftChanged"
+        @history-create="handleHistoryCreate"
+        @wizard-progress-changed="handleWizardProgressChanged"
+        @active-history-cleared="handleActiveHistoryCleared"
+        @history-resumed="handleHistoryResumed"
+        @solve-id-changed="handleSolveIdChanged"
+      />
+
+      <HistoryTab
+        v-show="activeTab === 'history'"
+        :entries="craftHistory"
+        :active-history-id="activeHistoryId"
+        :item-classes="itemClasses"
+        :mod-lang="modLang"
+        :divine-to-exalted="status?.divine_to_exalted ?? catalog?.divine_to_exalted ?? 120"
+        :loading="historyLoading"
+        :resuming-id="resumingHistoryId"
+        :error-msg="historyError"
+        @resume="handleResumeHistory"
+        @delete="handleDeleteHistory"
+        @clear-all="handleClearHistory"
+        @refresh="loadHistory"
       />
 
       <TradeTab
+        ref="tradeTabRef"
         v-show="activeTab === 'trade'"
         :catalog="catalog"
         :item-classes="itemClasses"
@@ -399,10 +931,13 @@ onUnmounted(() => {
         :league="status?.league ?? 'Standard'"
         :last-solve="lastSolve"
         :mod-lang="modLang"
+        :session-ready="sessionReady"
+        :initial-filter-draft="tradeFilterDraft"
         :pending-search="pendingTradeSearch"
         @select-class="handleSelectClass"
         @league-synced="handleLeagueSynced"
         @apply-offer-price="handleApplyOfferPrice"
+        @filter-draft-changed="handleTradeFilterDraftChanged"
       />
 
       <WalletTab

@@ -1,0 +1,2774 @@
+import { ApiError, SessionConflictError, api, getSessionToken } from './api';
+import type {
+  CraftEditorDraft,
+  CraftHistoryEntryDto,
+  CraftHistoryProgressPayload,
+  CraftHistoryStatus,
+  CraftHistorySummary,
+  CreateHistoryRequest,
+  CurrentItemInput,
+  ModLangMode,
+  PersistedModRef,
+  SolveGroupReqInput,
+  SolveModReqInput,
+  SolveRequest,
+  SolveResponse,
+  WandCatalogDto,
+  WizardDesecSlotDraft,
+  WizardPhase,
+  WorkspaceSessionResponse,
+  WorkspaceStatePayload,
+} from './types';
+
+export const WORKSPACE_STATE_VERSION = 1;
+export const PENDING_SYNC_STORAGE_KEY = 'poe2_pending_sync_v1';
+export const PENDING_CONFLICT_STORAGE_KEY = 'poe2craft.pending_conflict.v1';
+const PAGEHIDE_MAX_BYTES = 56 * 1024;
+const PENDING_SYNC_MAX_BYTES = 3 * 1024 * 1024;
+const MAX_PENDING_OPS = 32;
+const AUTOSAVE_DEBOUNCE_MS = 400;
+
+/**
+ * Generates a globally unique client operation identifier per logical mutation
+ * (uses `crypto.randomUUID()` with a safe fallback).
+ */
+export function generateOpId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Dual 32-bit FNV-1a hash producing a 16-hex-char deterministic fingerprint without BigInt overhead.
+ */
+function fnv1aDualHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Computes a deterministic catalog fingerprint covering bases (`base_id:id`) and
+ * `(slot, family_key, mod_group, tier:mod_id)` for every family so ANY dump/weight change
+ * that renumbers `base_id`, `mod_group`, or alters tiers is detected even within the same `snapshot_id`.
+ */
+export function computeCatalogSig(catalog: WandCatalogDto | null | undefined): string {
+  if (!catalog) return '';
+  const cls = catalog.item_class_id ?? 'Wand';
+  const basesSig = catalog.bases.map((b) => `${b.base_id}:${b.id}`).join('|');
+  const parts: string[] = [cls, basesSig];
+  let tierTotal = 0;
+  for (const fam of catalog.families) {
+    const tierStr = fam.tiers.map((t) => `${t.tier}:${t.mod_id}`).join(',');
+    tierTotal += fam.tiers.length;
+    parts.push(`${fam.slot}|${fam.family_key}|${fam.mod_group}|${tierStr}`);
+  }
+  const digest = fnv1aDualHex(parts.join('\n'));
+  return `v2:${cls}:${catalog.bases.length}:${catalog.families.length}:${tierTotal}:${digest}`;
+}
+
+/**
+ * Deterministic fingerprint of the 3 Well of Souls Desecration input slots so restored
+ * `desecration_rankings` are only clickable when they match the exact restored form values.
+ */
+export function computeDesecFormSig(slots: readonly WizardDesecSlotDraft[]): string {
+  return slots.map((s) => `${s.mod_group}:${s.tier}:${s.rollText.trim()}`).join('|');
+}
+
+/**
+ * Deterministic signature of a live Wizard item used to verify whether a restored `step_resp`
+ * still matches `live_item` (or if F5 occurred mid-`fetchStep` and a fresh step fetch is needed).
+ */
+export function computeLiveItemSig(item: CurrentItemInput | null | undefined): string {
+  if (!item) return 'null';
+  const affs = item.affixes
+    .map((a) => {
+      const spec =
+        typeof a.special === 'object' && a.special !== null
+          ? JSON.stringify(a.special)
+          : (a.special ?? 'None');
+      return `${a.mod_group}:${a.tier}:${a.roll_class}:${a.provenance}:${a.rolled_value ?? ''}:${a.is_crafted ? 1 : 0}:${spec}:${a.slot ?? ''}`;
+    })
+    .join(';');
+  return `${item.rarity}|${item.base_id ?? ''}|${item.ilvl ?? ''}|${item.corrupted ? 1 : 0}|${item.mirrored ? 1 : 0}|${affs}`;
+}
+
+export function encodePersistedModRef(
+  req: SolveModReqInput,
+  catalog: WandCatalogDto | null,
+): PersistedModRef {
+  const fam = catalog?.families.find((f) => f.mod_group === req.mod_group);
+  const minTierObj = fam?.tiers.find((t) => t.tier === req.min_tier);
+  const maxTierObj = fam?.tiers.find((t) => t.tier === req.max_tier);
+  return {
+    mod_group: req.mod_group,
+    slot: fam?.slot ?? 'Prefix',
+    family_key: fam?.family_key ?? '',
+    min_tier: req.min_tier,
+    max_tier: req.max_tier,
+    min_tier_mod_id: minTierObj?.mod_id ?? null,
+    max_tier_mod_id: maxTierObj?.mod_id ?? null,
+    min_roll_value: req.min_roll_value ?? null,
+  };
+}
+
+export interface RemappedGoalResult {
+  exactMatch: boolean;
+  required: SolveModReqInput[];
+  groups: SolveGroupReqInput[];
+  selectedBaseKeys: string[];
+  droppedMods: number;
+  adjustedTiers: number;
+  notice: string;
+}
+
+export function remapPersistedGoal(
+  draft: CraftEditorDraft,
+  catalog: WandCatalogDto,
+): RemappedGoalResult {
+  const currentSig = computeCatalogSig(catalog);
+  const validBases = (draft.selected_base_keys ?? [])
+    .map(
+      (k) =>
+        catalog.bases.find((b) => b.id === k || b.name_en.toLowerCase() === k.toLowerCase())?.id,
+    )
+    .filter((id): id is string => Boolean(id));
+  const selectedBaseKeys =
+    validBases.length > 0
+      ? validBases
+      : catalog.bases.length > 0
+        ? [
+            (
+              catalog.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ??
+              catalog.bases[0]
+            ).id,
+          ]
+        : [];
+
+  if (draft.catalog_sig && draft.catalog_sig === currentSig) {
+    return {
+      exactMatch: true,
+      required: (draft.required ?? []).map((r) => ({
+        mod_group: r.mod_group,
+        min_tier: r.min_tier,
+        max_tier: r.max_tier,
+        min_roll_value: r.min_roll_value ?? null,
+      })),
+      groups: (draft.groups ?? []).map((g) => ({
+        required_count: g.required_count,
+        requirements: (g.requirements ?? []).map((r) => ({
+          mod_group: r.mod_group,
+          min_tier: r.min_tier,
+          max_tier: r.max_tier,
+          min_roll_value: r.min_roll_value ?? null,
+        })),
+      })),
+      selectedBaseKeys,
+      droppedMods: 0,
+      adjustedTiers: 0,
+      notice: '',
+    };
+  }
+
+  let droppedMods = 0;
+  let adjustedTiers = 0;
+
+  const remapOne = (ref: PersistedModRef): SolveModReqInput | null => {
+    let fam =
+      (ref.family_key
+        ? catalog.families.find((f) => f.slot === ref.slot && f.family_key === ref.family_key)
+        : undefined) ??
+      (ref.family_key
+        ? catalog.families.find((f) => f.family_key === ref.family_key)
+        : undefined);
+    if (!fam && (ref.min_tier_mod_id || ref.max_tier_mod_id)) {
+      fam = catalog.families.find(
+        (f) =>
+          f.slot === ref.slot &&
+          f.tiers.some(
+            (t) =>
+              (ref.min_tier_mod_id !== null && t.mod_id === ref.min_tier_mod_id) ||
+              (ref.max_tier_mod_id !== null && t.mod_id === ref.max_tier_mod_id),
+          ),
+      );
+    }
+    if (!fam || !fam.tiers.length) {
+      droppedMods += 1;
+      return null;
+    }
+
+    let nextMin = ref.min_tier;
+    if (ref.min_tier_mod_id) {
+      const m = fam.tiers.find((t) => t.mod_id === ref.min_tier_mod_id);
+      if (m) {
+        if (m.tier !== ref.min_tier) adjustedTiers += 1;
+        nextMin = m.tier;
+      } else {
+        nextMin = Math.max(1, Math.min(ref.min_tier, fam.tiers.length));
+        adjustedTiers += 1;
+      }
+    } else if (nextMin > fam.tiers.length || nextMin < 1) {
+      nextMin = Math.max(1, Math.min(ref.min_tier, fam.tiers.length));
+      adjustedTiers += 1;
+    }
+
+    let nextMax = ref.max_tier;
+    if (ref.max_tier_mod_id) {
+      const m = fam.tiers.find((t) => t.mod_id === ref.max_tier_mod_id);
+      if (m) {
+        if (m.tier !== ref.max_tier) adjustedTiers += 1;
+        nextMax = m.tier;
+      } else {
+        nextMax = Math.max(1, Math.min(ref.max_tier, fam.tiers.length));
+        adjustedTiers += 1;
+      }
+    } else if (nextMax > fam.tiers.length || nextMax < 1) {
+      nextMax = Math.max(1, Math.min(ref.max_tier, fam.tiers.length));
+      adjustedTiers += 1;
+    }
+
+    const lo = Math.max(1, Math.min(nextMin, nextMax));
+    const hi = Math.max(lo, Math.max(nextMin, nextMax));
+    return {
+      mod_group: fam.mod_group,
+      min_tier: lo,
+      max_tier: hi,
+      min_roll_value: ref.min_roll_value ?? null,
+    };
+  };
+
+  const required: SolveModReqInput[] = [];
+  for (const r of draft.required ?? []) {
+    const mapped = remapOne(r);
+    if (mapped) required.push(mapped);
+  }
+
+  const groups: SolveGroupReqInput[] = [];
+  for (const g of draft.groups ?? []) {
+    const mappedReqs: SolveModReqInput[] = [];
+    for (const r of g.requirements ?? []) {
+      const mapped = remapOne(r);
+      if (mapped) mappedReqs.push(mapped);
+    }
+    if (mappedReqs.length > 0 && g.required_count > 0) {
+      groups.push({
+        required_count: Math.min(g.required_count, mappedReqs.length),
+        requirements: mappedReqs,
+      });
+    }
+  }
+
+  const details: string[] = [];
+  if (droppedMods > 0) details.push(`снято отсутствующих модов: ${droppedMods}`);
+  if (adjustedTiers > 0) details.push(`скорректировано тиров: ${adjustedTiers}`);
+  const detailSuffix = details.length ? ` (${details.join(', ')})` : '';
+  const notice =
+    `Каталог игры или весов изменился со времени сохранения сессии${detailSuffix}. ` +
+    'Целевые моды перенесены на новый каталог, а устаревший кэш расчёта и шаги Мастера сброшены (запись в истории сохранена без изменений). Нажмите «Рассчитать оптимальный крафт».';
+
+  return {
+    exactMatch: false,
+    required,
+    groups,
+    selectedBaseKeys,
+    droppedMods,
+    adjustedTiers,
+    notice,
+  };
+}
+
+export function deriveHistoryStatus(phase: WizardPhase, stepCount: number): CraftHistoryStatus {
+  if (phase === 'done') return 'completed';
+  if (stepCount > 0 || phase === 'crafting') return 'in_progress';
+  return 'planned';
+}
+
+export function defaultDesecSlots(): WizardDesecSlotDraft[] {
+  return [
+    { search: '', mod_group: 0, tier: 1, rollText: '' },
+    { search: '', mod_group: 0, tier: 1, rollText: '' },
+    { search: '', mod_group: 0, tier: 1, rollText: '' },
+  ];
+}
+
+export function buildInitialWizardProgress(
+  solveRequest: SolveRequest,
+  solveResponse: SolveResponse,
+  mode: 'scratch' | 'continue',
+  catalog: WandCatalogDto,
+): CraftHistoryProgressPayload {
+  const master =
+    solveResponse.report.strategies.find((s) => s.kind === 'Cheapest') ??
+    solveResponse.report.strategies[0] ??
+    null;
+  const primaryStep1 = master?.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
+  const matchedOffer = primaryStep1?.entry_offer_id
+    ? (solveRequest.entry_offers.find((o) => o.id === primaryStep1.entry_offer_id) ?? null)
+    : null;
+
+  let knownWhitePrice: number | null = null;
+  for (const strategy of solveResponse.report.strategies) {
+    const stepWhite = strategy.plan_steps.find((s) => s.entry_offer_id === 'white_base');
+    if (stepWhite && Number.isFinite(stepWhite.step_cost) && stepWhite.step_cost >= 0) {
+      knownWhitePrice = stepWhite.step_cost;
+      break;
+    }
+  }
+
+  const step1IsMarketBuy =
+    !(mode === 'continue' && solveRequest.current_item) &&
+    Boolean(
+      primaryStep1 &&
+        (primaryStep1.entry_offer_id ||
+          primaryStep1.action_id.startsWith('buy_') ||
+          solveResponse.step1_trade_browser_url),
+    );
+
+  const makeWhiteBase = (): CurrentItemInput => ({
+    rarity: 'Normal',
+    base_id: solveResponse.best_base_id,
+    ilvl: solveResponse.auto_ilvl_chosen ?? solveRequest.ilvl,
+    affixes: [],
+    corrupted: false,
+    mirrored: false,
+  });
+
+  let phase: WizardPhase = 'crafting';
+  let liveItem: CurrentItemInput | null = makeWhiteBase();
+
+  if (mode === 'continue' && solveRequest.current_item) {
+    phase = 'crafting';
+    liveItem = {
+      ...solveRequest.current_item,
+      affixes: solveRequest.current_item.affixes.map((a) => ({ ...a })),
+    };
+  } else if (step1IsMarketBuy) {
+    phase = 'buy_base';
+    if (matchedOffer) {
+      const matchedBase = matchedOffer.base_name
+        ? catalog.bases.find(
+            (b) =>
+              b.name_en.toLowerCase() === matchedOffer.base_name!.toLowerCase() ||
+              b.name_ru.toLowerCase() === matchedOffer.base_name!.toLowerCase() ||
+              b.id === matchedOffer.base_name,
+          )
+        : undefined;
+      liveItem = {
+        rarity: matchedOffer.rarity,
+        base_id: matchedBase?.base_id ?? solveResponse.best_base_id,
+        ilvl: matchedOffer.ilvl ?? solveResponse.auto_ilvl_chosen ?? solveRequest.ilvl,
+        affixes: matchedOffer.affixes.map((a) => ({ ...a })),
+        corrupted: false,
+        mirrored: false,
+      };
+    }
+  }
+
+  return {
+    phase,
+    is_restart_buy: false,
+    live_item: liveItem,
+    live_item_sig: computeLiveItemSig(liveItem),
+    step_resp: null,
+    step_resp_item_sig: '',
+    spent_ex: 0,
+    step_count: 0,
+    history: [],
+    auto_sync_clipboard: true,
+    restart_base_price_input: knownWhitePrice,
+    desec_slots: defaultDesecSlots(),
+    desec_evaluated_sig: null,
+    force_show_desecration: false,
+    pending_clipboard_item: null,
+    session_mode: mode,
+  };
+}
+
+export function buildHistoryTitle(
+  required: SolveModReqInput[],
+  groups: SolveGroupReqInput[],
+  solveResponse: SolveResponse,
+  catalog: WandCatalogDto | null,
+  modLang: ModLangMode,
+): string {
+  const labels: string[] = [];
+  for (const r of required.slice(0, 3)) {
+    const fam = catalog?.families.find((f) => f.mod_group === r.mod_group);
+    if (fam) {
+      const name = modLang === 'en' ? fam.label_en : fam.label_ru || fam.label_en;
+      const tierTag = r.min_tier === r.max_tier ? `T${r.min_tier}` : `T${r.min_tier}–${r.max_tier}`;
+      labels.push(`${tierTag} ${name}`);
+    }
+  }
+  if (!labels.length && groups.length) {
+    labels.push(`Группа ${groups[0].required_count}-из-${groups[0].requirements.length}`);
+  }
+  const baseName =
+    modLang === 'en'
+      ? solveResponse.best_base_name_en
+      : solveResponse.best_base_name_ru || solveResponse.best_base_name_en;
+  const suffix =
+    required.length > 3 ? ` +${required.length - 3}` : groups.length && required.length ? ` +K/N` : '';
+  const headline = labels.length ? `${labels.join(' · ')}${suffix}` : `${baseName} (ilvl ${solveResponse.auto_ilvl_chosen ?? 82})`;
+  return headline.slice(0, 140);
+}
+
+export interface PendingWorkspacePayload {
+  state: WorkspaceStatePayload;
+  expectedRevision: number | null;
+  opId: string;
+  parentOpId: string | null;
+}
+
+export type PendingSyncOp =
+  | {
+      kind: 'history_create';
+      historyId: string;
+      opId: string;
+      payload: Omit<CreateHistoryRequest, 'workspace'>;
+      workspace: PendingWorkspacePayload | null;
+    }
+  | {
+      kind: 'history_patch';
+      historyId: string;
+      status: CraftHistoryStatus;
+      spent_ex: number;
+      steps_completed: number;
+      progress: CraftHistoryProgressPayload;
+      expectedProgressRevision: number | null;
+      progressOpId: string;
+      parentProgressOpId: string | null;
+      workspace: PendingWorkspacePayload | null;
+    }
+  | {
+      kind: 'workspace_put';
+      activeHistoryId: string | null;
+      state: WorkspaceStatePayload;
+      expectedRevision: number | null;
+      opId: string;
+      parentOpId: string | null;
+    };
+
+export interface PendingCreateOp {
+  epoch: number;
+  historyId: string;
+  opId: string;
+  payload: Omit<CreateHistoryRequest, 'workspace'>;
+  workspace: PendingWorkspacePayload | null;
+}
+
+export interface PendingProgressOp {
+  epoch: number;
+  historyId: string;
+  status: CraftHistoryStatus;
+  spentEx: number;
+  stepsCompleted: number;
+  progress: CraftHistoryProgressPayload;
+}
+
+export interface PendingConflictDraft {
+  creates: PendingCreateOp[];
+  patches: PendingProgressOp[];
+  workspace: WorkspaceStatePayload | null;
+  activeHistoryId?: string | null;
+  message?: string;
+}
+
+export interface LocalProgressOverride {
+  status: CraftHistoryStatus;
+  spent_ex: number;
+  steps_completed: number;
+  progress: CraftHistoryProgressPayload;
+}
+
+export interface BootReplayResult {
+  failedTransient: boolean;
+  warning: string | null;
+}
+
+const DEFAULT_CONFLICT_RESTORE_MESSAGE =
+  'Обнаружены несохранённые локальные изменения после конфликта с другой вкладкой. Загрузите актуальное состояние с сервера или явно сохраните свою версию.';
+
+function isValidPendingCreateOp(raw: unknown): raw is PendingCreateOp {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.historyId === 'string' &&
+    obj.historyId.length > 0 &&
+    typeof obj.opId === 'string' &&
+    obj.opId.length > 0 &&
+    typeof obj.payload === 'object' &&
+    obj.payload !== null
+  );
+}
+
+function isValidPendingProgressOp(raw: unknown): raw is PendingProgressOp {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.historyId === 'string' &&
+    obj.historyId.length > 0 &&
+    typeof obj.progress === 'object' &&
+    obj.progress !== null
+  );
+}
+
+function readPendingConflict(): PendingConflictDraft | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_CONFLICT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as Record<string, unknown>;
+    const creates = Array.isArray(obj.creates) ? obj.creates.filter(isValidPendingCreateOp) : [];
+    const patches = Array.isArray(obj.patches) ? obj.patches.filter(isValidPendingProgressOp) : [];
+    const workspace =
+      obj.workspace && typeof obj.workspace === 'object'
+        ? (obj.workspace as WorkspaceStatePayload)
+        : null;
+    if (creates.length === 0 && patches.length === 0 && workspace === null) {
+      return null;
+    }
+    return {
+      creates,
+      patches,
+      workspace,
+      activeHistoryId: typeof obj.activeHistoryId === 'string' ? obj.activeHistoryId : null,
+      message: typeof obj.message === 'string' && obj.message.length > 0 ? obj.message : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingConflict(draft: PendingConflictDraft | null): void {
+  try {
+    if (
+      !draft ||
+      (draft.creates.length === 0 && draft.patches.length === 0 && draft.workspace === null)
+    ) {
+      window.sessionStorage.removeItem(PENDING_CONFLICT_STORAGE_KEY);
+      return;
+    }
+    const serialized = JSON.stringify(draft);
+    const enc = new TextEncoder();
+    if (enc.encode(serialized).byteLength <= PENDING_SYNC_MAX_BYTES) {
+      window.sessionStorage.setItem(PENDING_CONFLICT_STORAGE_KEY, serialized);
+      return;
+    }
+    // If oversized with workspace payload, keep creates & patches within sessionStorage budget.
+    const compact: PendingConflictDraft = {
+      ...draft,
+      workspace: null,
+    };
+    const compactSerialized = JSON.stringify(compact);
+    if (enc.encode(compactSerialized).byteLength <= PENDING_SYNC_MAX_BYTES) {
+      window.sessionStorage.setItem(PENDING_CONFLICT_STORAGE_KEY, compactSerialized);
+    }
+  } catch {
+    // Ignore restricted/full sessionStorage contexts.
+  }
+}
+
+export function clearPendingConflict(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_CONFLICT_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
+
+function recordBootConflictOp(op: PendingSyncOp): void {
+  const existing = readPendingConflict();
+  const createsById = new Map<string, PendingCreateOp>();
+  for (const c of existing?.creates ?? []) {
+    createsById.set(c.historyId, c);
+  }
+  const patchesById = new Map<string, PendingProgressOp>();
+  for (const p of existing?.patches ?? []) {
+    patchesById.set(p.historyId, p);
+  }
+  let workspace: WorkspaceStatePayload | null = existing?.workspace ?? null;
+  let activeHistoryId: string | null = existing?.activeHistoryId ?? null;
+
+  if (op.kind === 'history_create') {
+    createsById.set(op.historyId, {
+      epoch: 0,
+      historyId: op.historyId,
+      opId: op.opId,
+      payload: op.payload,
+      workspace: op.workspace,
+    });
+    if (op.workspace) {
+      workspace = op.workspace.state;
+      activeHistoryId = op.historyId;
+    }
+  } else if (op.kind === 'history_patch') {
+    patchesById.set(op.historyId, {
+      epoch: 0,
+      historyId: op.historyId,
+      status: op.status,
+      spentEx: op.spent_ex,
+      stepsCompleted: op.steps_completed,
+      progress: op.progress,
+    });
+    if (op.workspace) {
+      workspace = op.workspace.state;
+      activeHistoryId = op.historyId;
+    }
+  } else if (op.kind === 'workspace_put') {
+    workspace = op.state;
+    activeHistoryId = op.activeHistoryId;
+  }
+
+  writePendingConflict({
+    creates: Array.from(createsById.values()),
+    patches: Array.from(patchesById.values()),
+    workspace,
+    activeHistoryId,
+    message: existing?.message ?? DEFAULT_CONFLICT_RESTORE_MESSAGE,
+  });
+}
+
+function pendingOpPrimaryId(op: PendingSyncOp): string {
+  return op.kind === 'history_patch' ? op.progressOpId : op.opId;
+}
+
+function isValidPendingSyncOp(raw: unknown): raw is PendingSyncOp {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind === 'history_create') {
+    return (
+      typeof obj.historyId === 'string' &&
+      obj.historyId.length > 0 &&
+      typeof obj.opId === 'string' &&
+      obj.opId.length > 0 &&
+      typeof obj.payload === 'object' &&
+      obj.payload !== null
+    );
+  }
+  if (obj.kind === 'history_patch') {
+    return (
+      typeof obj.historyId === 'string' &&
+      obj.historyId.length > 0 &&
+      typeof obj.progressOpId === 'string' &&
+      obj.progressOpId.length > 0 &&
+      typeof obj.progress === 'object' &&
+      obj.progress !== null
+    );
+  }
+  if (obj.kind === 'workspace_put') {
+    return (
+      typeof obj.opId === 'string' &&
+      obj.opId.length > 0 &&
+      typeof obj.state === 'object' &&
+      obj.state !== null
+    );
+  }
+  return false;
+}
+
+function readPendingSyncOps(): PendingSyncOp[] {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_SYNC_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          'pending_ops' in parsed &&
+          Array.isArray((parsed as { pending_ops: unknown }).pending_ops)
+        ? (parsed as { pending_ops: unknown[] }).pending_ops
+        : [];
+    return list.filter(isValidPendingSyncOp);
+  } catch {
+    return [];
+  }
+}
+
+function writePendingSyncOps(ops: PendingSyncOp[]): void {
+  try {
+    if (ops.length === 0) {
+      window.sessionStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+      return;
+    }
+    const trimmed = ops.length > MAX_PENDING_OPS ? ops.slice(ops.length - MAX_PENDING_OPS) : [...ops];
+    const enc = new TextEncoder();
+    while (trimmed.length > 0) {
+      const serialized = JSON.stringify({ pending_ops: trimmed });
+      if (enc.encode(serialized).byteLength <= PENDING_SYNC_MAX_BYTES) {
+        try {
+          window.sessionStorage.setItem(PENDING_SYNC_STORAGE_KEY, serialized);
+          return;
+        } catch {
+          // QuotaExceededError: drop oldest entry and retry until it fits.
+        }
+      }
+      trimmed.shift();
+    }
+    window.sessionStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+  } catch {
+    // Ignore restricted sessionStorage contexts.
+  }
+}
+
+export function clearPendingSyncOp(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
+
+/**
+ * Drains the tab-scoped FIFO `pending_ops` queue captured in `sessionStorage` immediately before
+ * F5/reload. Uses causal `(op_id, parent_op_id)` + per-history `expected_progress_revision` so
+ * duplicates are idempotent and uncommitted chains advance cleanly while cross-tab edits still 409.
+ *
+ * Removes an item ONLY after confirmed `2xx`, true `409 Conflict`, or `404 Not Found`.
+ * Transient `5xx` / network errors stop draining immediately, keep that item and all subsequent
+ * items in `pending_ops`, and return `failedTransient: true`.
+ */
+export async function replayPendingSyncOpOnBoot(): Promise<BootReplayResult> {
+  const ops = readPendingSyncOps();
+  if (!ops.length) return { failedTransient: false, warning: null };
+
+  const remaining: PendingSyncOp[] = [...ops];
+  const conflictedHistoryIds = new Set<string>(
+    (readPendingConflict()?.creates ?? []).map((c) => c.historyId),
+  );
+  let hadConflict = false;
+
+  while (remaining.length > 0) {
+    const op = remaining[0];
+    if (op.kind === 'history_patch' && conflictedHistoryIds.has(op.historyId)) {
+      recordBootConflictOp(op);
+      remaining.shift();
+      writePendingSyncOps(remaining);
+      hadConflict = true;
+      continue;
+    }
+    try {
+      if (op.kind === 'history_create') {
+        const wsPayload =
+          op.workspace && op.workspace.expectedRevision !== null
+            ? {
+                expected_revision: op.workspace.expectedRevision,
+                state: op.workspace.state,
+                op_id: op.workspace.opId,
+                parent_op_id: op.workspace.parentOpId,
+              }
+            : undefined;
+        await api.createHistory({
+          ...op.payload,
+          id: op.historyId,
+          op_id: op.opId,
+          workspace: wsPayload,
+        });
+      } else if (op.kind === 'history_patch') {
+        const wsPayload =
+          op.workspace && op.workspace.expectedRevision !== null
+            ? {
+                expected_revision: op.workspace.expectedRevision,
+                state: op.workspace.state,
+                op_id: op.workspace.opId,
+                parent_op_id: op.workspace.parentOpId,
+              }
+            : undefined;
+        await api.patchHistoryProgress(op.historyId, {
+          status: op.status,
+          spent_ex: op.spent_ex,
+          steps_completed: op.steps_completed,
+          progress: op.progress,
+          expected_progress_revision: op.expectedProgressRevision,
+          progress_op_id: op.progressOpId,
+          parent_progress_op_id: op.parentProgressOpId,
+          workspace: wsPayload,
+        });
+      } else if (op.kind === 'workspace_put') {
+        if (op.expectedRevision !== null) {
+          await api.putSession({
+            expected_revision: op.expectedRevision,
+            active_history_id: op.activeHistoryId,
+            state: op.state,
+            op_id: op.opId,
+            parent_op_id: op.parentOpId,
+          });
+        }
+      }
+      remaining.shift();
+      writePendingSyncOps(remaining);
+    } catch (err) {
+      if (err instanceof SessionConflictError) {
+        if (op.kind === 'history_create') {
+          conflictedHistoryIds.add(op.historyId);
+        }
+        recordBootConflictOp(op);
+        remaining.shift();
+        writePendingSyncOps(remaining);
+        hadConflict = true;
+        continue;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        remaining.shift();
+        writePendingSyncOps(remaining);
+        continue;
+      }
+      // Keep this item and all subsequent items queued on 5xx / network errors.
+      writePendingSyncOps(remaining);
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        failedTransient: true,
+        warning: `Не удалось завершить сохранение перед перезагрузкой (${detail}). Изменения сохранены в очереди вкладки и будут повторены при следующем обновлении.`,
+      };
+    }
+  }
+
+  return {
+    failedTransient: false,
+    warning: hadConflict
+      ? 'Часть несохранённых изменений перед перезагрузкой вызвала конфликт с другой вкладкой и перенесена в черновик восстановления.'
+      : null,
+  };
+}
+
+export interface WorkspaceSyncCallbacks {
+  getWorkspaceState: () => WorkspaceStatePayload;
+  onConflictDetected: (latest: WorkspaceSessionResponse, message: string) => void;
+  onConflictCleared: () => void;
+  onErrorNotice: (msg: string) => void;
+  onActiveHistoryChanged: (id: string | null) => void;
+  onHistorySummaryUpserted: (summary: CraftHistorySummary) => void;
+  onHistoryRemoved: (id: string) => void;
+  onHistoryCleared: () => void;
+}
+
+type PendingCreateHistory = PendingCreateOp;
+
+interface PendingProgressPatch {
+  epoch: number;
+  historyId: string;
+  status: CraftHistoryStatus;
+  spentEx: number;
+  stepsCompleted: number;
+  progress: CraftHistoryProgressPayload;
+  progressOpId: string;
+}
+
+type ConflictedProgressOp = PendingProgressOp;
+
+interface InFlightWorkspacePut {
+  activeHistoryId: string | null;
+  state: WorkspaceStatePayload;
+  expectedRevision: number | null;
+  opId: string;
+  parentOpId: string | null;
+}
+
+interface InFlightProgressPatch {
+  epoch: number;
+  historyId: string;
+  status: CraftHistoryStatus;
+  spentEx: number;
+  stepsCompleted: number;
+  progress: CraftHistoryProgressPayload;
+  expectedProgressRevision: number | null;
+  progressOpId: string;
+  parentProgressOpId: string | null;
+  workspace: PendingWorkspacePayload | null;
+}
+
+/**
+ * Single serialized async write queue per browser tab for portable SQLite session & craft history
+ * persistence with optimistic workspace & per-history progress revisions, causal `(op_id, parent_op_id)`
+ * chains, strict epoch binding, explicit conflict resolution on HTTP 409, and FIFO `sessionStorage`
+ * + `pagehide` F5 durability.
+ */
+export class WorkspaceSyncController {
+  private serverRevision = 0;
+  private sessionLoadOk = false;
+  private activeHistoryId: string | null = null;
+  private sessionEpoch = 0;
+  private conflictPaused = false;
+  private conflictLatest: WorkspaceSessionResponse | null = null;
+  private dirtyWorkspace = false;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private queueChain: Promise<void> = Promise.resolve();
+  private workspaceSaveQueued = false;
+  private workspaceLastSentOpId: string | null = null;
+  private historyLastSentOpId = new Map<string, string>();
+  private progressRevisionByHistory = new Map<string, number>();
+  private stagedWorkspaceOpId: string | null = null;
+  private inFlightWorkspacePut: InFlightWorkspacePut | null = null;
+  private pendingCreatesByHistory = new Map<string, PendingCreateHistory>();
+  private inFlightCreateHistory: PendingCreateHistory | null = null;
+  private conflictedCreateOps = new Map<string, PendingCreateHistory>();
+  private uncreatedHistoryIds = new Set<string>();
+  private pendingProgressByHistory = new Map<string, PendingProgressPatch>();
+  private conflictedProgressOps = new Map<string, ConflictedProgressOp>();
+  private failedProgressByHistory = new Map<string, LocalProgressOverride>();
+  private inFlightProgressPatch: InFlightProgressPatch | null = null;
+  private progressPatchQueued = false;
+  private conflictedWorkspaceState: WorkspaceStatePayload | null = null;
+  private conflictedActiveHistoryId: string | null = null;
+  private conflictRestoredFromStorage = false;
+  private conflictMessage = '';
+  private conflictResolveSeq = 0;
+  private activeResolveToken: number | null = null;
+  // Primary op IDs created by this controller instance so preserved boot-replay ops are never clobbered.
+  private ownPendingOpIds = new Set<string>();
+  private readonly cb: WorkspaceSyncCallbacks;
+
+  constructor(cb: WorkspaceSyncCallbacks) {
+    this.cb = cb;
+  }
+
+  get revision(): number {
+    return this.serverRevision;
+  }
+
+  get isLoaded(): boolean {
+    return this.sessionLoadOk;
+  }
+
+  get isConflictPaused(): boolean {
+    return this.conflictPaused;
+  }
+
+  get currentHistoryId(): string | null {
+    return this.activeHistoryId;
+  }
+
+  get currentEpoch(): number {
+    return this.sessionEpoch;
+  }
+
+  private hasPendingOpForHistory(historyId: string): boolean {
+    return readPendingSyncOps().some(
+      (op) =>
+        (op.kind === 'history_create' || op.kind === 'history_patch') &&
+        op.historyId === historyId,
+    );
+  }
+
+  private hasActiveOrPendingProgressFor(historyId: string): boolean {
+    return (
+      this.pendingProgressByHistory.has(historyId) ||
+      this.inFlightProgressPatch?.historyId === historyId ||
+      this.conflictedProgressOps.has(historyId) ||
+      this.failedProgressByHistory.has(historyId) ||
+      this.pendingCreatesByHistory.has(historyId) ||
+      this.inFlightCreateHistory?.historyId === historyId ||
+      this.conflictedCreateOps.has(historyId) ||
+      this.uncreatedHistoryIds.has(historyId) ||
+      this.hasPendingOpForHistory(historyId)
+    );
+  }
+
+  /**
+   * Returns the newest uncommitted/in-flight/conflicted local progress snapshot for `historyId`,
+   * if any, so resuming a craft from History never rolls back a step.
+   */
+  getLocalProgressOverride(historyId: string): LocalProgressOverride | null {
+    const pending = this.pendingProgressByHistory.get(historyId);
+    if (pending) {
+      return {
+        status: pending.status,
+        spent_ex: pending.spentEx,
+        steps_completed: pending.stepsCompleted,
+        progress: pending.progress,
+      };
+    }
+    if (this.inFlightProgressPatch && this.inFlightProgressPatch.historyId === historyId) {
+      return {
+        status: this.inFlightProgressPatch.status,
+        spent_ex: this.inFlightProgressPatch.spentEx,
+        steps_completed: this.inFlightProgressPatch.stepsCompleted,
+        progress: this.inFlightProgressPatch.progress,
+      };
+    }
+    const conflicted = this.conflictedProgressOps.get(historyId);
+    if (conflicted) {
+      return {
+        status: conflicted.status,
+        spent_ex: conflicted.spentEx,
+        steps_completed: conflicted.stepsCompleted,
+        progress: conflicted.progress,
+      };
+    }
+    const failed = this.failedProgressByHistory.get(historyId);
+    if (failed) {
+      return failed;
+    }
+    const ops = readPendingSyncOps();
+    for (let i = ops.length - 1; i >= 0; i -= 1) {
+      const op = ops[i];
+      if (op.kind === 'history_patch' && op.historyId === historyId) {
+        return {
+          status: op.status,
+          spent_ex: op.spent_ex,
+          steps_completed: op.steps_completed,
+          progress: op.progress,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the restored local workspace state & activeHistoryId when a persisted 409 conflict
+   * draft was reloaded across F5.
+   */
+  getRestoredConflictWorkspace(): {
+    state: WorkspaceStatePayload;
+    activeHistoryId: string | null;
+  } | null {
+    if (!this.conflictPaused || !this.conflictedWorkspaceState) return null;
+    return {
+      state: this.conflictedWorkspaceState,
+      activeHistoryId: this.conflictedActiveHistoryId,
+    };
+  }
+
+  /**
+   * Synthesizes a local `CraftHistoryEntryDto` from an uncommitted/conflicted `POST /api/history`
+   * op (overlaid with any newer local progress) so F5 during a conflict preserves the Wizard too.
+   */
+  getLocalHistoryEntryFallback(historyId: string | null): CraftHistoryEntryDto | null {
+    if (!historyId) return null;
+    const createOp =
+      this.conflictedCreateOps.get(historyId) ??
+      this.pendingCreatesByHistory.get(historyId) ??
+      (this.inFlightCreateHistory?.historyId === historyId ? this.inFlightCreateHistory : null);
+    if (!createOp) return null;
+    const override = this.getLocalProgressOverride(historyId);
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      id: historyId,
+      created_at: nowSec,
+      updated_at: nowSec,
+      title: createOp.payload.title,
+      item_class: createOp.payload.item_class,
+      base_name_ru: createOp.payload.base_name_ru,
+      base_name_en: createOp.payload.base_name_en,
+      ilvl: createOp.payload.ilvl,
+      rule_profile: createOp.payload.rule_profile,
+      status: override?.status ?? createOp.payload.status,
+      expected_cost_ex: createOp.payload.expected_cost_ex,
+      expected_cost_div: createOp.payload.expected_cost_div,
+      spent_ex: override?.spent_ex ?? createOp.payload.spent_ex,
+      steps_completed: override?.steps_completed ?? createOp.payload.steps_completed,
+      snapshot_id: createOp.payload.snapshot_id,
+      catalog_sig: createOp.payload.catalog_sig,
+      progress_revision: this.progressRevisionByHistory.get(historyId) ?? 1,
+      plan: createOp.payload.plan,
+      progress: override?.progress ?? createOp.payload.progress,
+    };
+  }
+
+  /**
+   * Waits for any in-flight or flushable queued `POST`/`PATCH` for `historyId` to settle before
+   * reading `GET /api/history/{id}` on History resume.
+   */
+  async flushHistory(historyId: string): Promise<void> {
+    if (!historyId) return;
+    for (let pass = 0; pass < 4; pass += 1) {
+      if (
+        !this.conflictPaused &&
+        this.pendingProgressByHistory.has(historyId) &&
+        !this.uncreatedHistoryIds.has(historyId) &&
+        !this.progressPatchQueued
+      ) {
+        this.progressPatchQueued = true;
+        this.enqueue(async () => {
+          this.progressPatchQueued = false;
+          await this.flushPendingProgressPatches();
+        });
+      }
+      const pendingChain = this.queueChain;
+      await pendingChain;
+      const stillFlushable =
+        this.inFlightCreateHistory?.historyId === historyId ||
+        this.inFlightProgressPatch?.historyId === historyId ||
+        (!this.conflictPaused &&
+          (this.pendingCreatesByHistory.has(historyId) ||
+            (this.pendingProgressByHistory.has(historyId) &&
+              !this.uncreatedHistoryIds.has(historyId))));
+      if (!stillFlushable && pendingChain === this.queueChain) {
+        break;
+      }
+    }
+  }
+
+  /**
+   * Initializes/updates per-history `progress_revision` from `GET /api/history/{id}` when opening
+   * or resuming a full craft snapshot. Never called from `GET /api/history` list summaries so an
+   * older Wizard snapshot can never silently adopt another tab's newer revision.
+   */
+  recordHistoryEntry(entry: CraftHistoryEntryDto): void {
+    if (!Number.isFinite(entry.progress_revision)) return;
+    const existingRev = this.progressRevisionByHistory.get(entry.id);
+    if (this.hasActiveOrPendingProgressFor(entry.id)) {
+      if (existingRev === undefined) {
+        this.progressRevisionByHistory.set(entry.id, entry.progress_revision);
+      }
+      return;
+    }
+    if (existingRev !== undefined && entry.progress_revision < existingRev) {
+      return;
+    }
+    this.progressRevisionByHistory.set(entry.id, entry.progress_revision);
+    this.historyLastSentOpId.delete(entry.id);
+  }
+
+  /**
+   * Explicitly discards any local conflicted draft (`poe2craft.pending_conflict.v1`) and hydrates
+   * the authoritative server state when the user chooses «Загрузить актуальное с сервера».
+   */
+  resolveConflictLoadServer(session: WorkspaceSessionResponse): void {
+    clearPendingConflict();
+    this.conflictedWorkspaceState = null;
+    this.conflictedActiveHistoryId = null;
+    this.conflictRestoredFromStorage = false;
+    this.conflictMessage = '';
+    this.hydrateFromServer(session, true);
+  }
+
+  hydrateFromServer(session: WorkspaceSessionResponse, clearPending = true): void {
+    this.sessionLoadOk = true;
+    this.serverRevision = session.revision;
+    this.activeHistoryId = session.active_history_id;
+    this.sessionEpoch += 1;
+    this.conflictPaused = false;
+    this.conflictLatest = null;
+    this.conflictResolveSeq += 1;
+    this.activeResolveToken = null;
+    this.conflictedWorkspaceState = null;
+    this.conflictedActiveHistoryId = null;
+    this.conflictRestoredFromStorage = false;
+    this.conflictMessage = '';
+    this.dirtyWorkspace = false;
+    this.pendingCreatesByHistory.clear();
+    this.inFlightCreateHistory = null;
+    this.conflictedCreateOps.clear();
+    this.uncreatedHistoryIds.clear();
+    this.pendingProgressByHistory.clear();
+    this.conflictedProgressOps.clear();
+    this.failedProgressByHistory.clear();
+    this.inFlightProgressPatch = null;
+    this.inFlightWorkspacePut = null;
+    this.stagedWorkspaceOpId = null;
+    this.ownPendingOpIds.clear();
+    if (session.active_history && Number.isFinite(session.active_history.progress_revision)) {
+      this.progressRevisionByHistory.set(
+        session.active_history.id,
+        session.active_history.progress_revision,
+      );
+    }
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (clearPending) {
+      clearPendingSyncOp();
+      this.workspaceLastSentOpId = null;
+      this.historyLastSentOpId.clear();
+    } else {
+      // Preserve queued boot ops after transient failure and chain subsequent mutations onto them.
+      this.workspaceLastSentOpId = null;
+      this.historyLastSentOpId.clear();
+      for (const op of readPendingSyncOps()) {
+        if (op.kind === 'workspace_put') {
+          this.workspaceLastSentOpId = op.opId;
+        } else if (op.kind === 'history_create') {
+          this.uncreatedHistoryIds.add(op.historyId);
+          this.historyLastSentOpId.set(op.historyId, op.opId);
+          if (op.workspace) {
+            this.workspaceLastSentOpId = op.workspace.opId;
+          }
+        } else if (op.kind === 'history_patch') {
+          this.historyLastSentOpId.set(op.historyId, op.progressOpId);
+          if (op.workspace) {
+            this.workspaceLastSentOpId = op.workspace.opId;
+          }
+        }
+      }
+    }
+
+    const persistedConflict = readPendingConflict();
+    if (persistedConflict) {
+      for (const c of persistedConflict.creates) {
+        this.conflictedCreateOps.set(c.historyId, c);
+        this.uncreatedHistoryIds.add(c.historyId);
+      }
+      for (const p of persistedConflict.patches) {
+        this.conflictedProgressOps.set(p.historyId, p);
+      }
+      this.conflictedWorkspaceState = persistedConflict.workspace;
+      this.conflictedActiveHistoryId =
+        persistedConflict.activeHistoryId ?? session.active_history_id;
+      this.conflictRestoredFromStorage = true;
+      this.conflictPaused = true;
+      this.conflictLatest = session;
+      this.conflictMessage = persistedConflict.message ?? DEFAULT_CONFLICT_RESTORE_MESSAGE;
+      if (this.conflictedWorkspaceState !== null) {
+        this.activeHistoryId = this.conflictedActiveHistoryId;
+      }
+      this.cb.onConflictDetected(session, this.conflictMessage);
+      this.cb.onActiveHistoryChanged(this.activeHistoryId);
+      return;
+    }
+
+    this.cb.onConflictCleared();
+    this.cb.onActiveHistoryChanged(this.activeHistoryId);
+  }
+
+  markLoadFailed(): void {
+    this.sessionLoadOk = false;
+  }
+
+  private upsertOwnPendingOp(op: PendingSyncOp): void {
+    const ops = readPendingSyncOps();
+    const next: PendingSyncOp[] = [];
+    const inFlightPatchId = this.inFlightProgressPatch?.progressOpId ?? null;
+    const inFlightWsId = this.inFlightWorkspacePut?.opId ?? null;
+
+    if (op.kind === 'history_create') {
+      let replacedInPlace = false;
+      for (const existing of ops) {
+        const pid = pendingOpPrimaryId(existing);
+        if (!this.ownPendingOpIds.has(pid)) {
+          next.push(existing);
+          continue;
+        }
+        if (
+          existing.kind === 'history_create' &&
+          (existing.opId === op.opId || existing.historyId === op.historyId)
+        ) {
+          this.ownPendingOpIds.delete(pid);
+          if (!replacedInPlace) {
+            next.push(op);
+            replacedInPlace = true;
+          }
+          continue;
+        }
+        next.push(existing);
+      }
+      if (!replacedInPlace) {
+        next.push(op);
+      }
+      this.ownPendingOpIds.add(op.opId);
+      writePendingSyncOps(next);
+      return;
+    }
+
+    if (op.kind === 'workspace_put') {
+      let replacedInPlace = false;
+      for (const existing of ops) {
+        const pid = pendingOpPrimaryId(existing);
+        if (!this.ownPendingOpIds.has(pid)) {
+          next.push(existing);
+          continue;
+        }
+        if (existing.kind === 'workspace_put') {
+          if (existing.opId === op.opId) {
+            this.ownPendingOpIds.delete(pid);
+            if (!replacedInPlace) {
+              next.push(op);
+              replacedInPlace = true;
+            }
+            continue;
+          }
+          if (inFlightWsId !== null && existing.opId === inFlightWsId) {
+            // Keep in-flight workspace_put intact so causal chain [inFlight, newer] replays in order.
+            next.push(existing);
+            continue;
+          }
+          this.ownPendingOpIds.delete(pid);
+          continue;
+        }
+        if (existing.kind === 'history_patch') {
+          if (inFlightPatchId !== null && existing.progressOpId === inFlightPatchId) {
+            next.push(existing);
+            continue;
+          }
+          // Strip staged (unsent) workspace bundle from earlier non-in-flight history_patch.
+          next.push(existing.workspace ? { ...existing, workspace: null } : existing);
+          continue;
+        }
+        // Keep history_create intact with its chained workspace payload.
+        next.push(existing);
+      }
+      if (!replacedInPlace) {
+        next.push(op);
+      }
+      this.ownPendingOpIds.add(op.opId);
+      writePendingSyncOps(next);
+      return;
+    }
+
+    // op.kind === 'history_patch'
+    let replacedInPlace = false;
+    for (const existing of ops) {
+      const pid = pendingOpPrimaryId(existing);
+      if (!this.ownPendingOpIds.has(pid)) {
+        next.push(existing);
+        continue;
+      }
+      if (existing.kind === 'history_patch' && existing.historyId === op.historyId) {
+        if (existing.progressOpId === op.progressOpId) {
+          this.ownPendingOpIds.delete(pid);
+          if (!replacedInPlace) {
+            next.push(op);
+            replacedInPlace = true;
+          }
+          continue;
+        }
+        if (inFlightPatchId !== null && existing.progressOpId === inFlightPatchId) {
+          // Keep in-flight step intact so [step 1, step 2] replays in causal FIFO order.
+          next.push(existing);
+          continue;
+        }
+        this.ownPendingOpIds.delete(pid);
+        if (!replacedInPlace) {
+          next.push(op);
+          replacedInPlace = true;
+        }
+        continue;
+      }
+      if (op.workspace !== null) {
+        if (existing.kind === 'workspace_put') {
+          if (inFlightWsId !== null && existing.opId === inFlightWsId) {
+            next.push(existing);
+            continue;
+          }
+          this.ownPendingOpIds.delete(pid);
+          continue;
+        }
+        if (existing.kind === 'history_patch' && existing.workspace !== null) {
+          if (inFlightPatchId !== null && existing.progressOpId === inFlightPatchId) {
+            next.push(existing);
+            continue;
+          }
+          next.push({ ...existing, workspace: null });
+          continue;
+        }
+      }
+      next.push(existing);
+    }
+    if (!replacedInPlace) {
+      next.push(op);
+    }
+    this.ownPendingOpIds.add(op.progressOpId);
+    writePendingSyncOps(next);
+  }
+
+  private removeOwnPendingOp(primaryId: string): void {
+    this.ownPendingOpIds.delete(primaryId);
+    const ops = readPendingSyncOps();
+    const filtered = ops.filter((o) => pendingOpPrimaryId(o) !== primaryId);
+    if (filtered.length !== ops.length) {
+      writePendingSyncOps(filtered);
+    }
+  }
+
+  private removeOwnPendingHistoryOps(historyId: string | null): void {
+    const ops = readPendingSyncOps();
+    const next: PendingSyncOp[] = [];
+    for (const existing of ops) {
+      const pid = pendingOpPrimaryId(existing);
+      if (
+        this.ownPendingOpIds.has(pid) &&
+        (existing.kind === 'history_patch' || existing.kind === 'history_create') &&
+        (historyId === null || existing.historyId === historyId)
+      ) {
+        this.ownPendingOpIds.delete(pid);
+        continue;
+      }
+      next.push(existing);
+    }
+    if (next.length !== ops.length) {
+      writePendingSyncOps(next);
+    }
+  }
+
+  private removeAllOwnPendingOps(): void {
+    if (this.ownPendingOpIds.size === 0) return;
+    const ops = readPendingSyncOps();
+    const next = ops.filter((o) => !this.ownPendingOpIds.has(pendingOpPrimaryId(o)));
+    this.ownPendingOpIds.clear();
+    if (next.length !== ops.length) {
+      writePendingSyncOps(next);
+    }
+  }
+
+  private persistPendingConflict(): void {
+    const createsById = new Map<string, PendingCreateOp>(this.conflictedCreateOps);
+    for (const [hid, pendingCreate] of this.pendingCreatesByHistory.entries()) {
+      createsById.set(hid, pendingCreate);
+    }
+    const patchesById = new Map<string, PendingProgressOp>(this.conflictedProgressOps);
+    for (const [hid, pendingPatch] of this.pendingProgressByHistory.entries()) {
+      patchesById.set(hid, {
+        epoch: pendingPatch.epoch,
+        historyId: hid,
+        status: pendingPatch.status,
+        spentEx: pendingPatch.spentEx,
+        stepsCompleted: pendingPatch.stepsCompleted,
+        progress: pendingPatch.progress,
+      });
+    }
+    writePendingConflict({
+      creates: Array.from(createsById.values()),
+      patches: Array.from(patchesById.values()),
+      workspace: this.conflictedWorkspaceState,
+      activeHistoryId: this.conflictedActiveHistoryId,
+      message: this.conflictMessage || DEFAULT_CONFLICT_RESTORE_MESSAGE,
+    });
+  }
+
+  private enterConflict(latest: WorkspaceSessionResponse, message: string): void {
+    this.conflictPaused = true;
+    this.conflictLatest = latest;
+    this.conflictMessage = message;
+    this.conflictResolveSeq += 1;
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.stagedWorkspaceOpId = null;
+
+    // Fold any still-queued creates and progress patches into the persisted conflict draft so
+    // clearing non-conflict pending_ops never loses local work across F5.
+    for (const [hid, pendingCreate] of this.pendingCreatesByHistory.entries()) {
+      this.conflictedCreateOps.set(hid, pendingCreate);
+    }
+    this.pendingCreatesByHistory.clear();
+    for (const [hid, pendingPatch] of this.pendingProgressByHistory.entries()) {
+      this.conflictedProgressOps.set(hid, {
+        epoch: pendingPatch.epoch,
+        historyId: hid,
+        status: pendingPatch.status,
+        spentEx: pendingPatch.spentEx,
+        stepsCompleted: pendingPatch.stepsCompleted,
+        progress: pendingPatch.progress,
+      });
+    }
+    this.pendingProgressByHistory.clear();
+
+    // Absorb any prior-5xx / boot-preserved creates & patches sitting in pending_ops BEFORE
+    // clearing pending_ops so an unconfirmed POST/PATCH is never dropped on 409.
+    const existingInMemoryPatchIds = new Set<string>(this.conflictedProgressOps.keys());
+    for (const op of readPendingSyncOps()) {
+      if (op.kind === 'history_create') {
+        if (!this.conflictedCreateOps.has(op.historyId)) {
+          this.conflictedCreateOps.set(op.historyId, {
+            epoch: 0,
+            historyId: op.historyId,
+            opId: op.opId,
+            payload: op.payload,
+            workspace: op.workspace,
+          });
+        }
+        this.uncreatedHistoryIds.add(op.historyId);
+        this.ownPendingOpIds.add(op.opId);
+      } else if (op.kind === 'history_patch') {
+        if (!existingInMemoryPatchIds.has(op.historyId)) {
+          this.conflictedProgressOps.set(op.historyId, {
+            epoch: 0,
+            historyId: op.historyId,
+            status: op.status,
+            spentEx: op.spent_ex,
+            stepsCompleted: op.steps_completed,
+            progress: op.progress,
+          });
+        }
+        this.ownPendingOpIds.add(op.progressOpId);
+      }
+    }
+
+    if (this.sessionLoadOk && (!this.conflictRestoredFromStorage || this.dirtyWorkspace || !this.conflictedWorkspaceState)) {
+      this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+      this.conflictedActiveHistoryId = this.activeHistoryId;
+      this.conflictRestoredFromStorage = false;
+    }
+
+    this.removeAllOwnPendingOps();
+    this.persistPendingConflict();
+    this.cb.onConflictDetected(latest, message);
+  }
+
+  /**
+   * Explicitly adopts the server's latest revision after a 409 Conflict and force-flushes all
+   * conflicted craft creates & progress ops (including detached crafts) plus the active workspace
+   * state. Keeps conflict mode active (blocking normal writes and keeping the banner open) until
+   * EVERY conflicted create, patch, and workspace save succeeds cleanly.
+   */
+  resolveConflictKeepLocal(): Promise<void> {
+    if (!this.conflictLatest || this.activeResolveToken !== null) {
+      return Promise.resolve();
+    }
+    const latest = this.conflictLatest;
+    const myToken = ++this.conflictResolveSeq;
+    this.activeResolveToken = myToken;
+
+    const run = async (): Promise<void> => {
+      try {
+        if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+        this.serverRevision = latest.revision;
+        this.workspaceLastSentOpId = null;
+        this.historyLastSentOpId.clear();
+
+        let allCreatesOk = true;
+        let allPatchesOk = true;
+
+        // 1. Force-flush any conflicted craft creations first so dependent progress PATCHes succeed.
+        for (const [hid, pendingCreate] of Array.from(this.conflictedCreateOps.entries())) {
+          if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+          try {
+            const res = await api.createHistory({
+              ...pendingCreate.payload,
+              id: pendingCreate.historyId,
+              op_id: pendingCreate.opId,
+              workspace: undefined,
+            });
+            if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+            this.conflictedCreateOps.delete(hid);
+            this.uncreatedHistoryIds.delete(hid);
+            this.persistPendingConflict();
+            const nextProgRev = Number.isFinite(res.progress_revision)
+              ? res.progress_revision
+              : res.summary.progress_revision;
+            this.progressRevisionByHistory.set(hid, nextProgRev);
+            this.historyLastSentOpId.set(hid, pendingCreate.opId);
+            this.cb.onHistorySummaryUpserted(res.summary);
+          } catch (err) {
+            if (err instanceof SessionConflictError) {
+              this.enterConflict(
+                err.latest,
+                'Не удалось принудительно создать запись истории из-за конфликта на сервере.',
+              );
+              return;
+            }
+            allCreatesOk = false;
+            this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+          }
+        }
+
+        // 2. Force-flush ALL conflicted progress PATCHes (active AND detached) with
+        //    `expected_progress_revision: undefined`, clearing each entry ONLY after `2xx` (or `404`).
+        for (const [hid, conflicted] of Array.from(this.conflictedProgressOps.entries())) {
+          if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+          if (this.uncreatedHistoryIds.has(hid)) {
+            allPatchesOk = false;
+            continue;
+          }
+          const op: ConflictedProgressOp = this.conflictedProgressOps.get(hid) ?? conflicted;
+          const progressOpId = generateOpId();
+          try {
+            const res = await api.patchHistoryProgress(hid, {
+              status: op.status,
+              spent_ex: op.spentEx,
+              steps_completed: op.stepsCompleted,
+              progress: op.progress,
+              expected_progress_revision: undefined,
+              progress_op_id: progressOpId,
+              parent_progress_op_id: null,
+              workspace: undefined,
+            });
+            if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+            if (this.conflictedProgressOps.get(hid) === op) {
+              this.conflictedProgressOps.delete(hid);
+            }
+            this.failedProgressByHistory.delete(hid);
+            this.persistPendingConflict();
+            const nextProgRev = Number.isFinite(res.progress_revision)
+              ? res.progress_revision
+              : res.summary.progress_revision;
+            this.progressRevisionByHistory.set(hid, nextProgRev);
+            this.historyLastSentOpId.set(hid, progressOpId);
+            this.cb.onHistorySummaryUpserted(res.summary);
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 404) {
+              if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+              if (this.conflictedProgressOps.get(hid) === op) {
+                this.conflictedProgressOps.delete(hid);
+              }
+              this.failedProgressByHistory.delete(hid);
+              this.progressRevisionByHistory.delete(hid);
+              this.historyLastSentOpId.delete(hid);
+              this.persistPendingConflict();
+              if (this.activeHistoryId === hid && this.sessionEpoch === op.epoch) {
+                this.activeHistoryId = null;
+                this.cb.onActiveHistoryChanged(null);
+              }
+              continue;
+            }
+            if (err instanceof SessionConflictError) {
+              this.enterConflict(
+                err.latest,
+                'Сессия была изменена в другой вкладке во время принудительного сохранения шага Мастера.',
+              );
+              return;
+            }
+            allPatchesOk = false;
+            this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+          }
+        }
+
+        // 3. Force-save active workspace state ONLY once all conflicted creates & patches succeeded.
+        let wsOk = false;
+        if (
+          allCreatesOk &&
+          allPatchesOk &&
+          this.conflictedCreateOps.size === 0 &&
+          this.conflictedProgressOps.size === 0
+        ) {
+          const wsOverride =
+            this.conflictRestoredFromStorage && !this.dirtyWorkspace && this.conflictedWorkspaceState
+              ? {
+                  state: this.conflictedWorkspaceState,
+                  activeHistoryId: this.conflictedActiveHistoryId,
+                }
+              : undefined;
+          wsOk = await this.performWorkspacePut(true, wsOverride);
+          if (!this.conflictPaused || this.conflictResolveSeq !== myToken) return;
+        }
+
+        if (
+          allCreatesOk &&
+          allPatchesOk &&
+          wsOk &&
+          this.conflictedCreateOps.size === 0 &&
+          this.conflictedProgressOps.size === 0
+        ) {
+          const hadEditsDuringPut = this.dirtyWorkspace;
+          this.conflictLatest = null;
+          this.conflictPaused = false;
+          this.conflictedWorkspaceState = null;
+          this.conflictedActiveHistoryId = null;
+          this.conflictRestoredFromStorage = false;
+          this.conflictMessage = '';
+          clearPendingConflict();
+          this.cb.onConflictCleared();
+          if (hadEditsDuringPut) {
+            this.scheduleWorkspaceSave(true);
+          }
+        } else {
+          if (this.sessionLoadOk && !this.conflictedWorkspaceState) {
+            this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+            this.conflictedActiveHistoryId = this.activeHistoryId;
+          }
+          this.persistPendingConflict();
+          if (allCreatesOk && allPatchesOk && wsOk) {
+            this.cb.onErrorNotice(
+              'Во время сохранения появились новые локальные изменения — повторите «Сохранить мою версию».',
+            );
+          }
+        }
+      } finally {
+        if (this.activeResolveToken === myToken) {
+          this.activeResolveToken = null;
+        }
+      }
+    };
+    const p = this.queueChain.then(run, run);
+    this.queueChain = p;
+    return p;
+  }
+
+  /**
+   * Updates active history pointer (e.g. on history resume or clearing active craft) and persists.
+   * Never drops queued creates or progress PATCHes bound to the previous craft: they drain cleanly
+   * against their own `historyId` without overwriting `workspace_state.active_history_id`.
+   */
+  selectActiveHistory(id: string | null, persistImmediately = true): number {
+    this.activeHistoryId = id;
+    this.sessionEpoch += 1;
+    this.cb.onActiveHistoryChanged(id);
+    if (persistImmediately) {
+      this.scheduleWorkspaceSave(true);
+    }
+    return this.sessionEpoch;
+  }
+
+  detachActiveHistory(persistImmediately = true): number {
+    return this.selectActiveHistory(null, persistImmediately);
+  }
+
+  scheduleWorkspaceSave(immediate = false): void {
+    if (!this.sessionLoadOk) return;
+    this.dirtyWorkspace = true;
+    if (this.conflictPaused) {
+      this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+      this.conflictedActiveHistoryId = this.activeHistoryId;
+      this.conflictRestoredFromStorage = false;
+      this.persistPendingConflict();
+      return;
+    }
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    const hasActivePendingProgress =
+      (this.activeHistoryId !== null && this.pendingProgressByHistory.has(this.activeHistoryId)) ||
+      (this.inFlightProgressPatch !== null &&
+        this.inFlightProgressPatch.epoch === this.sessionEpoch &&
+        this.inFlightProgressPatch.historyId === this.activeHistoryId);
+    if (!hasActivePendingProgress) {
+      const stagedOpId = generateOpId();
+      this.stagedWorkspaceOpId = stagedOpId;
+      this.upsertOwnPendingOp({
+        kind: 'workspace_put',
+        activeHistoryId: this.activeHistoryId,
+        state: this.cb.getWorkspaceState(),
+        expectedRevision: this.serverRevision,
+        opId: stagedOpId,
+        parentOpId: this.workspaceLastSentOpId,
+      });
+    }
+    if (immediate) {
+      this.enqueueWorkspaceSave();
+    } else {
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        this.enqueueWorkspaceSave();
+      }, AUTOSAVE_DEBOUNCE_MS);
+    }
+  }
+
+  private enqueue(task: () => Promise<void>): void {
+    this.queueChain = this.queueChain.then(task, task);
+  }
+
+  private enqueueWorkspaceSave(): void {
+    if (!this.sessionLoadOk || this.conflictPaused || this.workspaceSaveQueued) return;
+    this.workspaceSaveQueued = true;
+    this.enqueue(async () => {
+      this.workspaceSaveQueued = false;
+      if (!this.sessionLoadOk || this.conflictPaused) return;
+      await this.performWorkspacePut();
+    });
+  }
+
+  private async performWorkspacePut(
+    force = false,
+    override?: { state: WorkspaceStatePayload; activeHistoryId: string | null },
+  ): Promise<boolean> {
+    if (!this.sessionLoadOk || (!force && this.conflictPaused)) return false;
+    // Never let a normal workspace PUT overtake an unconfirmed history_create (in-flight or
+    // awaiting retry after 5xx): keep dirtyWorkspace & pending_ops staged behind the POST.
+    if (!force && (this.uncreatedHistoryIds.size > 0 || this.inFlightCreateHistory !== null)) {
+      return false;
+    }
+    this.dirtyWorkspace = false;
+    const state = override ? override.state : this.cb.getWorkspaceState();
+    const targetActiveId = override ? override.activeHistoryId : this.activeHistoryId;
+    const putEpoch = this.sessionEpoch;
+    const expectedRev = force ? null : this.serverRevision;
+    const opId = force ? generateOpId() : (this.stagedWorkspaceOpId ?? generateOpId());
+    if (!force) {
+      this.stagedWorkspaceOpId = null;
+    }
+    const parentOpId = force ? null : this.workspaceLastSentOpId;
+    this.workspaceLastSentOpId = opId;
+
+    if (!force) {
+      this.upsertOwnPendingOp({
+        kind: 'workspace_put',
+        activeHistoryId: targetActiveId,
+        state,
+        expectedRevision: expectedRev,
+        opId,
+        parentOpId,
+      });
+    }
+    this.inFlightWorkspacePut = {
+      activeHistoryId: targetActiveId,
+      state,
+      expectedRevision: expectedRev,
+      opId,
+      parentOpId,
+    };
+
+    try {
+      const resp = await api.putSession({
+        expected_revision: expectedRev,
+        active_history_id: targetActiveId,
+        state,
+        op_id: opId,
+        parent_op_id: parentOpId,
+      });
+      if (!force) {
+        this.removeOwnPendingOp(opId);
+      }
+      this.serverRevision = resp.revision;
+      if (putEpoch === this.sessionEpoch && resp.active_history_id !== this.activeHistoryId) {
+        this.activeHistoryId = resp.active_history_id;
+        this.cb.onActiveHistoryChanged(this.activeHistoryId);
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof SessionConflictError) {
+        if (!force) {
+          this.removeOwnPendingOp(opId);
+        }
+        if (!override) {
+          this.dirtyWorkspace = true;
+        }
+        this.enterConflict(
+          err.latest,
+          'Рабочая область была обновлена в другой вкладке. Загрузите актуальное состояние с сервера или явно сохраните свою версию.',
+        );
+      } else {
+        if (force) {
+          this.conflictedWorkspaceState = state;
+          this.conflictedActiveHistoryId = targetActiveId;
+          if (!override) {
+            this.dirtyWorkspace = true;
+          }
+        }
+        this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      if (this.inFlightWorkspacePut?.opId === opId) {
+        this.inFlightWorkspacePut = null;
+      }
+    }
+  }
+
+  /**
+   * Immediately generates a client-side `historyId` + `op_id`, binds `activeHistoryId` and
+   * `progressRevisionByHistory[historyId] = 1`, persists `history_create` in `pending_ops`, and
+   * enqueues `POST /api/history`. Any Wizard click while `POST` is in flight binds directly to
+   * `historyId` and queues a normal `PATCH /api/history/{historyId}/progress` right behind it.
+   */
+  createHistory(payload: Omit<CreateHistoryRequest, 'workspace'>): number {
+    this.sessionEpoch += 1;
+    const myEpoch = this.sessionEpoch;
+    const historyId = payload.id?.trim() || generateOpId();
+    const createOpId = payload.op_id?.trim() || generateOpId();
+    const boundPayload: Omit<CreateHistoryRequest, 'workspace'> = {
+      ...payload,
+      id: historyId,
+      op_id: createOpId,
+    };
+
+    this.activeHistoryId = historyId;
+    this.uncreatedHistoryIds.add(historyId);
+    this.progressRevisionByHistory.set(historyId, 1);
+    this.historyLastSentOpId.set(historyId, createOpId);
+    this.cb.onActiveHistoryChanged(historyId);
+
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    const hasOtherUnconfirmedCreate = Array.from(this.uncreatedHistoryIds).some(
+      (id) => id !== historyId,
+    );
+    let wsBundle: PendingWorkspacePayload | null = null;
+    if (this.sessionLoadOk && !this.conflictPaused && !hasOtherUnconfirmedCreate) {
+      const wsOpId = generateOpId();
+      const wsParentOpId = this.workspaceLastSentOpId;
+      this.workspaceLastSentOpId = wsOpId;
+      this.stagedWorkspaceOpId = null;
+      this.dirtyWorkspace = false;
+      wsBundle = {
+        state: this.cb.getWorkspaceState(),
+        expectedRevision: this.serverRevision,
+        opId: wsOpId,
+        parentOpId: wsParentOpId,
+      };
+    } else if (this.sessionLoadOk && !this.conflictPaused) {
+      this.dirtyWorkspace = true;
+    }
+
+    const pending: PendingCreateHistory = {
+      epoch: myEpoch,
+      historyId,
+      opId: createOpId,
+      payload: boundPayload,
+      workspace: wsBundle,
+    };
+
+    if (this.conflictPaused) {
+      this.conflictedCreateOps.set(historyId, pending);
+      if (this.sessionLoadOk) {
+        this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+        this.conflictedActiveHistoryId = this.activeHistoryId;
+        this.conflictRestoredFromStorage = false;
+        this.dirtyWorkspace = true;
+      }
+      this.persistPendingConflict();
+      return myEpoch;
+    }
+
+    this.pendingCreatesByHistory.set(historyId, pending);
+
+    this.upsertOwnPendingOp({
+      kind: 'history_create',
+      historyId,
+      opId: createOpId,
+      payload: boundPayload,
+      workspace: wsBundle,
+    });
+
+    this.enqueue(async () => {
+      await this.executeCreateHistory(historyId);
+    });
+
+    return myEpoch;
+  }
+
+  private async executeCreateHistory(historyId: string): Promise<boolean> {
+    const pending = this.pendingCreatesByHistory.get(historyId);
+    if (!pending || this.conflictPaused) return false;
+    this.pendingCreatesByHistory.delete(historyId);
+
+    const hasOtherUnconfirmedCreate = Array.from(this.uncreatedHistoryIds).some(
+      (id) => id !== historyId,
+    );
+    let wsToSend: PendingWorkspacePayload | null = hasOtherUnconfirmedCreate
+      ? null
+      : pending.workspace;
+    if (wsToSend) {
+      wsToSend = {
+        ...wsToSend,
+        expectedRevision: this.serverRevision,
+      };
+    } else if (
+      this.sessionLoadOk &&
+      pending.epoch === this.sessionEpoch &&
+      !hasOtherUnconfirmedCreate
+    ) {
+      const wsOpId = generateOpId();
+      const wsParentOpId = this.workspaceLastSentOpId;
+      this.workspaceLastSentOpId = wsOpId;
+      this.stagedWorkspaceOpId = null;
+      wsToSend = {
+        state: this.cb.getWorkspaceState(),
+        expectedRevision: this.serverRevision,
+        opId: wsOpId,
+        parentOpId: wsParentOpId,
+      };
+    } else if (hasOtherUnconfirmedCreate && this.sessionLoadOk && pending.epoch === this.sessionEpoch) {
+      this.dirtyWorkspace = true;
+    }
+
+    const inFlight: PendingCreateHistory = {
+      ...pending,
+      workspace: wsToSend,
+    };
+    this.inFlightCreateHistory = inFlight;
+    this.upsertOwnPendingOp({
+      kind: 'history_create',
+      historyId: inFlight.historyId,
+      opId: inFlight.opId,
+      payload: inFlight.payload,
+      workspace: wsToSend,
+    });
+
+    const req: CreateHistoryRequest = {
+      ...inFlight.payload,
+      id: inFlight.historyId,
+      op_id: inFlight.opId,
+      workspace: wsToSend
+        ? {
+            expected_revision: wsToSend.expectedRevision,
+            state: wsToSend.state,
+            op_id: wsToSend.opId,
+            parent_op_id: wsToSend.parentOpId,
+          }
+        : undefined,
+    };
+
+    try {
+      if (wsToSend) {
+        this.dirtyWorkspace = false;
+      }
+      const res = await api.createHistory(req);
+      this.removeOwnPendingOp(inFlight.opId);
+      this.uncreatedHistoryIds.delete(historyId);
+      if (res.workspace_revision !== null) {
+        this.serverRevision = res.workspace_revision;
+      }
+      const nextProgRev = Number.isFinite(res.progress_revision)
+        ? res.progress_revision
+        : res.summary.progress_revision;
+      if (this.inFlightProgressPatch?.historyId !== historyId) {
+        this.progressRevisionByHistory.set(res.summary.id, nextProgRev);
+      }
+      if (
+        this.sessionEpoch === inFlight.epoch &&
+        res.active_history_id !== null &&
+        res.active_history_id !== this.activeHistoryId
+      ) {
+        this.activeHistoryId = res.active_history_id;
+        this.cb.onActiveHistoryChanged(this.activeHistoryId);
+      }
+      this.cb.onHistorySummaryUpserted(res.summary);
+      if (
+        this.pendingProgressByHistory.has(historyId) &&
+        !this.conflictPaused &&
+        !this.progressPatchQueued
+      ) {
+        this.progressPatchQueued = true;
+        this.enqueue(async () => {
+          this.progressPatchQueued = false;
+          await this.flushPendingProgressPatches();
+        });
+      }
+      if (this.uncreatedHistoryIds.size === 0 && this.dirtyWorkspace && !this.conflictPaused) {
+        this.enqueueWorkspaceSave();
+      }
+      return res.workspace_revision !== null;
+    } catch (err) {
+      if (err instanceof SessionConflictError) {
+        this.removeOwnPendingOp(inFlight.opId);
+        this.conflictedCreateOps.set(historyId, inFlight);
+        this.enterConflict(
+          err.latest,
+          'Рабочая область изменилась в другой вкладке при сохранении расчёта. Загрузите актуальное состояние с сервера или явно сохраните свою версию.',
+        );
+      } else {
+        if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          this.removeOwnPendingOp(inFlight.opId);
+          this.uncreatedHistoryIds.delete(historyId);
+          this.pendingProgressByHistory.delete(historyId);
+          this.failedProgressByHistory.delete(historyId);
+          this.removeOwnPendingHistoryOps(historyId);
+          if (this.sessionEpoch === inFlight.epoch && this.activeHistoryId === historyId) {
+            this.activeHistoryId = null;
+            this.cb.onActiveHistoryChanged(null);
+          }
+          if (this.uncreatedHistoryIds.size === 0 && this.dirtyWorkspace && !this.conflictPaused) {
+            this.enqueueWorkspaceSave();
+          }
+        }
+        // On 5xx / network error: keep historyId in uncreatedHistoryIds and keep history_create
+        // (and any queued history_patch) in pending_ops so boot replay retries POST before PATCH.
+        this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      if (this.inFlightCreateHistory?.opId === inFlight.opId) {
+        this.inFlightCreateHistory = null;
+      }
+    }
+  }
+
+  /**
+   * Queues a serialized progress patch bound to its captured `historyId` at enqueue time,
+   * coalescing rapid bursts per craft without dropping patches when switching crafts `A -> B`.
+   */
+  patchActiveHistoryProgress(
+    progress: CraftHistoryProgressPayload,
+    status: CraftHistoryStatus,
+    explicitHistoryId: string | null = null,
+    epoch = this.sessionEpoch,
+  ): void {
+    const boundHistoryId = explicitHistoryId ?? this.activeHistoryId;
+    if (!boundHistoryId) {
+      if (epoch === this.sessionEpoch) {
+        this.scheduleWorkspaceSave(true);
+      }
+      return;
+    }
+    const progressOpId = generateOpId();
+    const patch: PendingProgressPatch = {
+      epoch,
+      historyId: boundHistoryId,
+      status,
+      spentEx: Number.isFinite(progress.spent_ex) ? Math.max(0, progress.spent_ex) : 0,
+      stepsCompleted: Math.max(0, Math.round(progress.step_count)),
+      progress,
+      progressOpId,
+    };
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.conflictPaused) {
+      this.conflictedProgressOps.set(boundHistoryId, {
+        epoch,
+        historyId: boundHistoryId,
+        status: patch.status,
+        spentEx: patch.spentEx,
+        stepsCompleted: patch.stepsCompleted,
+        progress: patch.progress,
+      });
+      this.pendingProgressByHistory.delete(boundHistoryId);
+      if (this.sessionLoadOk) {
+        this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+        this.conflictedActiveHistoryId = this.activeHistoryId;
+        this.conflictRestoredFromStorage = false;
+        this.dirtyWorkspace = true;
+      }
+      this.persistPendingConflict();
+      return;
+    }
+
+    this.pendingProgressByHistory.set(boundHistoryId, patch);
+
+    if (this.sessionLoadOk) {
+      const isActive = epoch === this.sessionEpoch && boundHistoryId === this.activeHistoryId;
+      const hasUnconfirmedCreate =
+        this.uncreatedHistoryIds.size > 0 || this.inFlightCreateHistory !== null;
+      this.upsertOwnPendingOp({
+        kind: 'history_patch',
+        historyId: boundHistoryId,
+        status: patch.status,
+        spent_ex: patch.spentEx,
+        steps_completed: patch.stepsCompleted,
+        progress: patch.progress,
+        expectedProgressRevision: this.progressRevisionByHistory.get(boundHistoryId) ?? null,
+        progressOpId,
+        parentProgressOpId: this.historyLastSentOpId.get(boundHistoryId) ?? null,
+        workspace:
+          isActive && !hasUnconfirmedCreate
+            ? {
+                state: this.cb.getWorkspaceState(),
+                expectedRevision: this.serverRevision,
+                opId: generateOpId(),
+                parentOpId: this.workspaceLastSentOpId,
+              }
+            : null,
+      });
+    }
+
+    if (this.progressPatchQueued) return;
+    this.progressPatchQueued = true;
+
+    this.enqueue(async () => {
+      this.progressPatchQueued = false;
+      await this.flushPendingProgressPatches();
+    });
+  }
+
+  private async flushPendingProgressPatches(): Promise<boolean> {
+    let savedWorkspace = false;
+
+    while (!this.conflictPaused) {
+      // Never dispatch PATCH for a historyId whose POST /api/history has not yet returned 2xx.
+      let readyEntry: [string, PendingProgressPatch] | null = null;
+      for (const entry of this.pendingProgressByHistory.entries()) {
+        if (!this.uncreatedHistoryIds.has(entry[0])) {
+          readyEntry = entry;
+          break;
+        }
+      }
+      if (!readyEntry) break;
+      const [targetId, patch] = readyEntry;
+      this.pendingProgressByHistory.delete(targetId);
+
+      const isActiveCraft =
+        patch.epoch === this.sessionEpoch && targetId === this.activeHistoryId;
+      const expectedProgRev = this.progressRevisionByHistory.get(targetId) ?? null;
+      const progressOpId = patch.progressOpId;
+      const parentProgressOpId = this.historyLastSentOpId.get(targetId) ?? null;
+      this.historyLastSentOpId.set(targetId, progressOpId);
+
+      const hasUnconfirmedCreate =
+        this.uncreatedHistoryIds.size > 0 || this.inFlightCreateHistory !== null;
+      let wsBundle: PendingWorkspacePayload | null = null;
+      if (isActiveCraft && this.sessionLoadOk && !hasUnconfirmedCreate) {
+        const wsOpId = generateOpId();
+        const wsParentOpId = this.workspaceLastSentOpId;
+        this.workspaceLastSentOpId = wsOpId;
+        this.stagedWorkspaceOpId = null;
+        wsBundle = {
+          state: this.cb.getWorkspaceState(),
+          expectedRevision: this.serverRevision,
+          opId: wsOpId,
+          parentOpId: wsParentOpId,
+        };
+      }
+
+      this.upsertOwnPendingOp({
+        kind: 'history_patch',
+        historyId: targetId,
+        status: patch.status,
+        spent_ex: patch.spentEx,
+        steps_completed: patch.stepsCompleted,
+        progress: patch.progress,
+        expectedProgressRevision: expectedProgRev,
+        progressOpId,
+        parentProgressOpId,
+        workspace: wsBundle,
+      });
+
+      this.inFlightProgressPatch = {
+        epoch: patch.epoch,
+        historyId: targetId,
+        status: patch.status,
+        spentEx: patch.spentEx,
+        stepsCompleted: patch.stepsCompleted,
+        progress: patch.progress,
+        expectedProgressRevision: expectedProgRev,
+        progressOpId,
+        parentProgressOpId,
+        workspace: wsBundle,
+      };
+
+      try {
+        if (wsBundle) {
+          this.dirtyWorkspace = false;
+        }
+        const res = await api.patchHistoryProgress(targetId, {
+          status: patch.status,
+          spent_ex: patch.spentEx,
+          steps_completed: patch.stepsCompleted,
+          progress: patch.progress,
+          expected_progress_revision: expectedProgRev,
+          progress_op_id: progressOpId,
+          parent_progress_op_id: parentProgressOpId,
+          workspace: wsBundle
+            ? {
+                expected_revision: wsBundle.expectedRevision,
+                state: wsBundle.state,
+                op_id: wsBundle.opId,
+                parent_op_id: wsBundle.parentOpId,
+              }
+            : undefined,
+        });
+        this.removeOwnPendingOp(progressOpId);
+        this.failedProgressByHistory.delete(targetId);
+        const nextProgRev = Number.isFinite(res.progress_revision)
+          ? res.progress_revision
+          : res.summary.progress_revision;
+        this.progressRevisionByHistory.set(targetId, nextProgRev);
+        if (res.workspace_revision !== null) {
+          this.serverRevision = res.workspace_revision;
+          savedWorkspace = true;
+        }
+        if (
+          isActiveCraft &&
+          res.active_history_id !== null &&
+          this.sessionEpoch === patch.epoch
+        ) {
+          this.activeHistoryId = res.active_history_id;
+          this.cb.onActiveHistoryChanged(this.activeHistoryId);
+        }
+        this.cb.onHistorySummaryUpserted(res.summary);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          this.removeOwnPendingOp(progressOpId);
+          this.failedProgressByHistory.delete(targetId);
+          this.progressRevisionByHistory.delete(targetId);
+          this.historyLastSentOpId.delete(targetId);
+          this.conflictedProgressOps.delete(targetId);
+          if (this.activeHistoryId === targetId && this.sessionEpoch === patch.epoch) {
+            this.activeHistoryId = null;
+            this.cb.onActiveHistoryChanged(null);
+          }
+          continue;
+        }
+        if (err instanceof SessionConflictError) {
+          this.removeOwnPendingOp(progressOpId);
+          this.failedProgressByHistory.delete(targetId);
+          // Preserve conflicted op for ANY craft (active OR detached) until user resolves.
+          const newerQueued = this.pendingProgressByHistory.get(targetId);
+          if (newerQueued) {
+            this.pendingProgressByHistory.delete(targetId);
+            this.conflictedProgressOps.set(targetId, {
+              epoch: newerQueued.epoch,
+              historyId: targetId,
+              status: newerQueued.status,
+              spentEx: newerQueued.spentEx,
+              stepsCompleted: newerQueued.stepsCompleted,
+              progress: newerQueued.progress,
+            });
+          } else {
+            this.conflictedProgressOps.set(targetId, {
+              epoch: patch.epoch,
+              historyId: targetId,
+              status: patch.status,
+              spentEx: patch.spentEx,
+              stepsCompleted: patch.stepsCompleted,
+              progress: patch.progress,
+            });
+          }
+          this.enterConflict(
+            err.latest,
+            'Сессия была изменена в другой вкладке во время сохранения шага Мастера. Загрузите актуальное состояние с сервера или явно сохраните свою версию.',
+          );
+          return savedWorkspace;
+        }
+        this.failedProgressByHistory.set(targetId, {
+          status: patch.status,
+          spent_ex: patch.spentEx,
+          steps_completed: patch.stepsCompleted,
+          progress: patch.progress,
+        });
+        this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (this.inFlightProgressPatch?.progressOpId === progressOpId) {
+          this.inFlightProgressPatch = null;
+        }
+      }
+    }
+
+    return savedWorkspace;
+  }
+
+  deleteHistory(id: string): Promise<void> {
+    this.pendingCreatesByHistory.delete(id);
+    this.conflictedCreateOps.delete(id);
+    this.uncreatedHistoryIds.delete(id);
+    this.pendingProgressByHistory.delete(id);
+    this.conflictedProgressOps.delete(id);
+    this.failedProgressByHistory.delete(id);
+    this.progressRevisionByHistory.delete(id);
+    this.historyLastSentOpId.delete(id);
+    this.removeOwnPendingHistoryOps(id);
+    if (this.conflictPaused) {
+      if (this.conflictedActiveHistoryId === id) {
+        this.conflictedActiveHistoryId = null;
+      }
+      this.persistPendingConflict();
+    }
+    return new Promise((resolve) => {
+      this.enqueue(async () => {
+        const epoch = this.sessionEpoch;
+        try {
+          const res = await api.deleteHistory(id);
+          if (res.workspace_revision !== null) {
+            this.serverRevision = res.workspace_revision;
+            this.workspaceLastSentOpId = null;
+          }
+          // Only clear active state if the user did NOT already switch to another craft while
+          // DELETE was in flight (checked via captured `epoch` AND `activeHistoryId === id`).
+          if (this.sessionEpoch === epoch && this.activeHistoryId === id) {
+            this.activeHistoryId = null;
+            this.sessionEpoch += 1;
+            this.cb.onActiveHistoryChanged(null);
+          }
+          this.cb.onHistoryRemoved(id);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            if (this.sessionEpoch === epoch && this.activeHistoryId === id) {
+              this.activeHistoryId = null;
+              this.sessionEpoch += 1;
+              this.cb.onActiveHistoryChanged(null);
+            }
+            this.cb.onHistoryRemoved(id);
+          } else {
+            this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          resolve();
+        }
+      });
+    });
+  }
+
+  clearHistory(): Promise<void> {
+    this.pendingCreatesByHistory.clear();
+    this.conflictedCreateOps.clear();
+    this.uncreatedHistoryIds.clear();
+    this.pendingProgressByHistory.clear();
+    this.conflictedProgressOps.clear();
+    this.failedProgressByHistory.clear();
+    this.progressRevisionByHistory.clear();
+    this.historyLastSentOpId.clear();
+    this.conflictedWorkspaceState = null;
+    this.conflictedActiveHistoryId = null;
+    this.conflictRestoredFromStorage = false;
+    this.conflictMessage = '';
+    this.removeOwnPendingHistoryOps(null);
+    clearPendingConflict();
+    return new Promise((resolve) => {
+      this.enqueue(async () => {
+        const epoch = this.sessionEpoch;
+        try {
+          const res = await api.clearHistory();
+          if (res.workspace_revision !== null) {
+            this.serverRevision = res.workspace_revision;
+            this.workspaceLastSentOpId = null;
+          }
+          if (
+            this.sessionEpoch === epoch &&
+            (this.activeHistoryId !== null || res.active_history_id !== this.activeHistoryId)
+          ) {
+            this.activeHistoryId = res.active_history_id;
+            this.sessionEpoch += 1;
+            this.cb.onActiveHistoryChanged(this.activeHistoryId);
+          }
+          this.cb.onHistoryCleared();
+        } catch (err) {
+          this.cb.onErrorNotice(err instanceof Error ? err.message : String(err));
+        } finally {
+          resolve();
+        }
+      });
+    });
+  }
+
+  /**
+   * Flushes pending craft creations (`POST /api/history`), Wizard progress `PATCH`es, AND/OR
+   * dirty workspace `PUT` on `pagehide` via `fetch(..., { keepalive: true })` (when <= 56 KiB)
+   * while preserving ALL unacknowledged ops — including BOTH `[inFlight, queued]` causal pairs
+   * for the same craft or workspace — in FIFO order inside `sessionStorage` (`pending_ops`).
+   */
+  flushOnPageHide(): void {
+    const hadDebounce = this.debounceTimer !== null;
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    if (this.conflictPaused) {
+      if (
+        this.sessionLoadOk &&
+        (!this.conflictRestoredFromStorage || this.dirtyWorkspace || !this.conflictedWorkspaceState)
+      ) {
+        this.conflictedWorkspaceState = this.cb.getWorkspaceState();
+        this.conflictedActiveHistoryId = this.activeHistoryId;
+      }
+      this.persistPendingConflict();
+      return;
+    }
+
+    if (!this.sessionLoadOk) return;
+
+    const token = getSessionToken();
+    const enc = new TextEncoder();
+    let wsChainHead = this.workspaceLastSentOpId;
+    let blockedWorkspaceKeepalive = false;
+    const blockedHistoryKeepalive = new Set<string>();
+
+    // Identify prior unconfirmed ops already sitting in pending_ops (e.g. after a 5xx or failed
+    // boot replay) BEFORE upserting live ops, so no newer keepalive can leapfrog an unconfirmed
+    // predecessor in the same history or workspace causal chain.
+    const liveOpIds = new Set<string>();
+    if (this.inFlightCreateHistory) liveOpIds.add(this.inFlightCreateHistory.opId);
+    for (const c of this.pendingCreatesByHistory.values()) liveOpIds.add(c.opId);
+    if (this.inFlightProgressPatch) liveOpIds.add(this.inFlightProgressPatch.progressOpId);
+    for (const p of this.pendingProgressByHistory.values()) liveOpIds.add(p.progressOpId);
+    if (this.inFlightWorkspacePut) liveOpIds.add(this.inFlightWorkspacePut.opId);
+    if (this.stagedWorkspaceOpId) liveOpIds.add(this.stagedWorkspaceOpId);
+
+    for (const existing of readPendingSyncOps()) {
+      if (liveOpIds.has(pendingOpPrimaryId(existing))) continue;
+      if (existing.kind === 'history_create') {
+        blockedHistoryKeepalive.add(existing.historyId);
+        if (existing.workspace !== null) {
+          blockedWorkspaceKeepalive = true;
+        }
+      } else if (existing.kind === 'history_patch') {
+        blockedHistoryKeepalive.add(existing.historyId);
+        if (existing.workspace !== null) {
+          blockedWorkspaceKeepalive = true;
+        }
+      } else if (existing.kind === 'workspace_put') {
+        blockedWorkspaceKeepalive = true;
+      }
+    }
+
+    // At most ONE head keepalive per causal chain (per historyId and for workspace): whether a
+    // head op is sent via keepalive, skipped, or oversized (> 56 KiB), it is still unconfirmed on
+    // the server and MUST block all dependent successors so they replay sequentially on boot.
+    const sendKeepaliveCreate = (
+      op: Extract<PendingSyncOp, { kind: 'history_create' }>,
+    ): boolean => {
+      const canSend =
+        Boolean(token) &&
+        !blockedHistoryKeepalive.has(op.historyId) &&
+        !(op.workspace !== null && blockedWorkspaceKeepalive);
+      blockedHistoryKeepalive.add(op.historyId);
+      if (op.workspace !== null) {
+        blockedWorkspaceKeepalive = true;
+      }
+      if (!canSend || !token) return false;
+      const body = JSON.stringify({
+        ...op.payload,
+        id: op.historyId,
+        op_id: op.opId,
+        workspace: op.workspace
+          ? {
+              expected_revision: op.workspace.expectedRevision,
+              state: op.workspace.state,
+              op_id: op.workspace.opId,
+              parent_op_id: op.workspace.parentOpId,
+            }
+          : undefined,
+      });
+      if (enc.encode(body).byteLength > PAGEHIDE_MAX_BYTES) return false;
+      try {
+        void fetch('/api/history', {
+          method: 'POST',
+          keepalive: true,
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': token,
+          },
+          body,
+        });
+        return true;
+      } catch {
+        // Best-effort unload flush; boot replay handles recovery.
+        return false;
+      }
+    };
+
+    const sendKeepalivePatch = (
+      op: Extract<PendingSyncOp, { kind: 'history_patch' }>,
+    ): boolean => {
+      const canSend =
+        Boolean(token) &&
+        !blockedHistoryKeepalive.has(op.historyId) &&
+        !(op.workspace !== null && blockedWorkspaceKeepalive);
+      blockedHistoryKeepalive.add(op.historyId);
+      if (op.workspace !== null) {
+        blockedWorkspaceKeepalive = true;
+      }
+      if (!canSend || !token) return false;
+      const body = JSON.stringify({
+        status: op.status,
+        spent_ex: op.spent_ex,
+        steps_completed: op.steps_completed,
+        progress: op.progress,
+        expected_progress_revision: op.expectedProgressRevision,
+        progress_op_id: op.progressOpId,
+        parent_progress_op_id: op.parentProgressOpId,
+        workspace: op.workspace
+          ? {
+              expected_revision: op.workspace.expectedRevision,
+              state: op.workspace.state,
+              op_id: op.workspace.opId,
+              parent_op_id: op.workspace.parentOpId,
+            }
+          : undefined,
+      });
+      if (enc.encode(body).byteLength > PAGEHIDE_MAX_BYTES) return false;
+      try {
+        void fetch(`/api/history/${encodeURIComponent(op.historyId)}/progress`, {
+          method: 'PATCH',
+          keepalive: true,
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': token,
+          },
+          body,
+        });
+        return true;
+      } catch {
+        // Best-effort unload flush; boot replay handles recovery.
+        return false;
+      }
+    };
+
+    const sendKeepaliveWorkspacePut = (
+      op: Extract<PendingSyncOp, { kind: 'workspace_put' }>,
+    ): boolean => {
+      const canSend =
+        Boolean(token) &&
+        !blockedWorkspaceKeepalive &&
+        !(op.activeHistoryId !== null && this.uncreatedHistoryIds.has(op.activeHistoryId));
+      blockedWorkspaceKeepalive = true;
+      if (!canSend || !token) return false;
+      const body = JSON.stringify({
+        expected_revision: op.expectedRevision,
+        active_history_id: op.activeHistoryId,
+        state: op.state,
+        op_id: op.opId,
+        parent_op_id: op.parentOpId,
+      });
+      if (enc.encode(body).byteLength > PAGEHIDE_MAX_BYTES) return false;
+      try {
+        void fetch('/api/session', {
+          method: 'PUT',
+          keepalive: true,
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': token,
+          },
+          body,
+        });
+        return true;
+      } catch {
+        // Best-effort unload flush; boot replay handles recovery.
+        return false;
+      }
+    };
+
+    // 0. Process the single active in-flight op FIRST (queueChain serializes all writes so at most
+    //    one in-flight op exists, and it precedes every queued op in its causal chain).
+    if (this.inFlightCreateHistory) {
+      const c = this.inFlightCreateHistory;
+      const createOp: Extract<PendingSyncOp, { kind: 'history_create' }> = {
+        kind: 'history_create',
+        historyId: c.historyId,
+        opId: c.opId,
+        payload: c.payload,
+        workspace: c.workspace,
+      };
+      this.upsertOwnPendingOp(createOp);
+      sendKeepaliveCreate(createOp);
+    }
+
+    if (this.inFlightProgressPatch) {
+      const inflight = this.inFlightProgressPatch;
+      const inflightPatchOp: Extract<PendingSyncOp, { kind: 'history_patch' }> = {
+        kind: 'history_patch',
+        historyId: inflight.historyId,
+        status: inflight.status,
+        spent_ex: inflight.spentEx,
+        steps_completed: inflight.stepsCompleted,
+        progress: inflight.progress,
+        expectedProgressRevision: inflight.expectedProgressRevision,
+        progressOpId: inflight.progressOpId,
+        parentProgressOpId: inflight.parentProgressOpId,
+        workspace: inflight.workspace,
+      };
+      this.upsertOwnPendingOp(inflightPatchOp);
+      sendKeepalivePatch(inflightPatchOp);
+    }
+
+    if (this.inFlightWorkspacePut) {
+      const inflightWs = this.inFlightWorkspacePut;
+      const inflightWsOp: Extract<PendingSyncOp, { kind: 'workspace_put' }> = {
+        kind: 'workspace_put',
+        activeHistoryId: inflightWs.activeHistoryId,
+        state: inflightWs.state,
+        expectedRevision: inflightWs.expectedRevision,
+        opId: inflightWs.opId,
+        parentOpId: inflightWs.parentOpId,
+      };
+      this.upsertOwnPendingOp(inflightWsOp);
+      sendKeepaliveWorkspacePut(inflightWsOp);
+    }
+
+    // 1. Queued craft history creations (must precede any PATCH for the same craft).
+    for (const c of this.pendingCreatesByHistory.values()) {
+      if (this.inFlightCreateHistory?.opId === c.opId) continue;
+      const createOp: Extract<PendingSyncOp, { kind: 'history_create' }> = {
+        kind: 'history_create',
+        historyId: c.historyId,
+        opId: c.opId,
+        payload: c.payload,
+        workspace: c.workspace,
+      };
+      this.upsertOwnPendingOp(createOp);
+      sendKeepaliveCreate(createOp);
+    }
+    for (const hid of this.uncreatedHistoryIds) {
+      blockedHistoryKeepalive.add(hid);
+    }
+
+    // 2. Queued detached progress PATCHes (e.g. craft A after switching A -> B): preserve causal
+    //    FIFO order `[inFlight, queued]` in pending_ops; keepalive fires only if unblocked.
+    for (const [hid, detached] of this.pendingProgressByHistory.entries()) {
+      if (hid === this.activeHistoryId && detached.epoch === this.sessionEpoch) continue;
+      const parentProgOpId =
+        this.inFlightProgressPatch?.historyId === hid
+          ? this.inFlightProgressPatch.progressOpId
+          : (this.historyLastSentOpId.get(hid) ?? null);
+      const detachedQueuedOp: Extract<PendingSyncOp, { kind: 'history_patch' }> = {
+        kind: 'history_patch',
+        historyId: hid,
+        status: detached.status,
+        spent_ex: detached.spentEx,
+        steps_completed: detached.stepsCompleted,
+        progress: detached.progress,
+        expectedProgressRevision: this.progressRevisionByHistory.get(hid) ?? null,
+        progressOpId: detached.progressOpId,
+        parentProgressOpId: parentProgOpId,
+        workspace: null,
+      };
+      this.upsertOwnPendingOp(detachedQueuedOp);
+      sendKeepalivePatch(detachedQueuedOp);
+    }
+
+    // 3. Queued active craft progress PATCH: preserve `[activeInFlight, activeQueued]` in
+    //    pending_ops FIFO; keepalive fires only if no predecessor is unconfirmed.
+    const activeQueued =
+      this.activeHistoryId !== null
+        ? (this.pendingProgressByHistory.get(this.activeHistoryId) ?? null)
+        : null;
+    const activeInFlight =
+      this.inFlightProgressPatch &&
+      this.inFlightProgressPatch.epoch === this.sessionEpoch &&
+      this.inFlightProgressPatch.historyId === this.activeHistoryId
+        ? this.inFlightProgressPatch
+        : null;
+
+    if (activeQueued && activeQueued.epoch === this.sessionEpoch && this.activeHistoryId) {
+      const targetId = this.activeHistoryId;
+      const parentProgOpId = activeInFlight
+        ? activeInFlight.progressOpId
+        : (this.historyLastSentOpId.get(targetId) ?? null);
+      const wsOpId = generateOpId();
+      const wsParentOpId = wsChainHead;
+      wsChainHead = wsOpId;
+      const activeQueuedOp: Extract<PendingSyncOp, { kind: 'history_patch' }> = {
+        kind: 'history_patch',
+        historyId: targetId,
+        status: activeQueued.status,
+        spent_ex: activeQueued.spentEx,
+        steps_completed: activeQueued.stepsCompleted,
+        progress: activeQueued.progress,
+        expectedProgressRevision: this.progressRevisionByHistory.get(targetId) ?? null,
+        progressOpId: activeQueued.progressOpId,
+        parentProgressOpId: parentProgOpId,
+        workspace: {
+          state: this.cb.getWorkspaceState(),
+          expectedRevision: this.serverRevision,
+          opId: wsOpId,
+          parentOpId: wsParentOpId,
+        },
+      };
+      this.upsertOwnPendingOp(activeQueuedOp);
+      this.dirtyWorkspace = false;
+      sendKeepalivePatch(activeQueuedOp);
+      return;
+    }
+
+    const hasNewerDirty = this.dirtyWorkspace || hadDebounce;
+    if (activeInFlight && !hasNewerDirty) {
+      return;
+    }
+
+    // 4. Queued newer workspace PUT: preserved in pending_ops behind any in-flight PUT/create/patch;
+    //    keepalive fires only if no workspace predecessor is unconfirmed.
+    if (!hasNewerDirty) return;
+    this.dirtyWorkspace = false;
+
+    const opId = this.stagedWorkspaceOpId ?? generateOpId();
+    this.stagedWorkspaceOpId = null;
+    const parentOpId = wsChainHead;
+    wsChainHead = opId;
+    const newerWsOp: Extract<PendingSyncOp, { kind: 'workspace_put' }> = {
+      kind: 'workspace_put',
+      activeHistoryId: this.activeHistoryId,
+      state: this.cb.getWorkspaceState(),
+      expectedRevision: this.serverRevision,
+      opId,
+      parentOpId,
+    };
+    this.upsertOwnPendingOp(newerWsOp);
+    sendKeepaliveWorkspacePut(newerWsOp);
+  }
+
+  dispose(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+  }
+}

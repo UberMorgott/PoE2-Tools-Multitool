@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 use poe2_core::{
@@ -4652,6 +4653,70 @@ pub struct CopilotDesecrationChoice {
     pub known_roll_class: Option<u8>,
 }
 
+/// Zero-allocation lock-free shared progress tracker polled by the app's SSE ticker during
+/// multi-second solves (never allocates on solver hot paths).
+#[derive(Debug, Default)]
+pub struct SolveProgressShared {
+    stage: AtomicU8,
+    current: AtomicU32,
+    total: AtomicU32,
+    pct: AtomicU8,
+}
+
+impl SolveProgressShared {
+    pub const STAGE_IDLE: u8 = 0;
+    pub const STAGE_SCREENING: u8 = 1;
+    pub const STAGE_TRADE: u8 = 2;
+    pub const STAGE_GRAPH: u8 = 3;
+    pub const STAGE_STRATEGIES: u8 = 4;
+    pub const STAGE_SENSITIVITY: u8 = 5;
+    pub const STAGE_DONE: u8 = 6;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            stage: AtomicU8::new(Self::STAGE_IDLE),
+            current: AtomicU32::new(0),
+            total: AtomicU32::new(0),
+            pct: AtomicU8::new(0),
+        }
+    }
+
+    pub fn set(&self, stage: u8, current: u32, total: u32, pct: u8) {
+        self.stage.store(stage, Ordering::Relaxed);
+        self.current.store(current, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.pct.store(pct.min(100), Ordering::Relaxed);
+    }
+
+    pub fn bump_screening(&self, total: u32) {
+        let done = self
+            .current
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+            .min(total);
+        self.stage.store(Self::STAGE_SCREENING, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        let pct = if total == 0 {
+            24
+        } else {
+            let scaled = (u64::from(done) * 22) / u64::from(total);
+            u8::try_from(2 + scaled).unwrap_or(24).min(24)
+        };
+        self.pct.store(pct, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> (u8, u32, u32, u8) {
+        (
+            self.stage.load(Ordering::Relaxed),
+            self.current.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+            self.pct.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Builds the bounded canonical `PoE` 2 Wand crafting MDP graph from `pool` and `config`.
 ///
 /// All heap allocations happen here during setup; solving the returned [`BuiltWandGraph::graph`]
@@ -4665,7 +4730,7 @@ pub fn build_wand_craft_graph(
     pool: &CraftPool,
     config: &CraftSolveConfig,
 ) -> Result<BuiltWandGraph, SolverError> {
-    build_wand_craft_graph_internal(pool, config, &[], true)
+    build_wand_craft_graph_internal(pool, config, &[], true, None)
 }
 
 fn build_wand_craft_graph_with_desec_evals(
@@ -4673,7 +4738,7 @@ fn build_wand_craft_graph_with_desec_evals(
     config: &CraftSolveConfig,
     desecration_eval_choices: &[CopilotDesecrationChoice],
 ) -> Result<BuiltWandGraph, SolverError> {
-    build_wand_craft_graph_internal(pool, config, desecration_eval_choices, true)
+    build_wand_craft_graph_internal(pool, config, desecration_eval_choices, true, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4682,6 +4747,7 @@ fn build_wand_craft_graph_internal(
     config: &CraftSolveConfig,
     desecration_eval_choices: &[CopilotDesecrationChoice],
     enable_symmetry_merging: bool,
+    progress: Option<&SolveProgressShared>,
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
     let build_started = Instant::now();
@@ -5206,6 +5272,22 @@ fn build_wand_craft_graph_internal(
                 break;
             }
             state_expanded[sid as usize] = true;
+            if let Some(prog) = progress
+                && states.len().trailing_zeros() >= 6
+            {
+                let cur = u32::try_from(states.len()).unwrap_or(u32::MAX);
+                let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
+                let state_ratio = (states.len() as f64 / config.max_states.max(1) as f64).min(1.0);
+                let time_ratio = if config.max_build_ms > 0 {
+                    (build_started.elapsed().as_millis() as f64 / config.max_build_ms as f64)
+                        .min(1.0)
+                } else {
+                    0.0
+                };
+                let ratio = state_ratio.max(time_ratio);
+                let pct = (25.0 + ratio * 45.0).round().clamp(25.0, 70.0) as u8;
+                prog.set(SolveProgressShared::STAGE_GRAPH, cur, tot, pct);
+            }
             if !seed_done {
                 seed_expanded += 1;
             }
@@ -11134,13 +11216,32 @@ fn extract_hidden_snipe_bases(
 ///
 /// # Errors
 /// Returns [`SolverError`] if validation fails, the goal is unreachable, or numerical solving fails.
-#[allow(clippy::too_many_lines)]
 pub fn solve_wand_craft(
     pool: &CraftPool,
     config: &CraftSolveConfig,
 ) -> Result<CraftReport, SolverError> {
+    solve_wand_craft_with_progress(pool, config, None)
+}
+
+/// Full crafting solver with optional zero-allocation atomic progress reporting for UI streaming.
+///
+/// # Errors
+/// Returns [`SolverError`] if validation fails, the goal is unreachable, or numerical solving fails.
+#[allow(clippy::too_many_lines)]
+pub fn solve_wand_craft_with_progress(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    progress: Option<&SolveProgressShared>,
+) -> Result<CraftReport, SolverError> {
     let started = Instant::now();
-    let mut built = build_wand_craft_graph(pool, config)?;
+    if let Some(prog) = progress {
+        let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
+        prog.set(SolveProgressShared::STAGE_GRAPH, 0, tot, 25);
+    }
+    let mut built = build_wand_craft_graph_internal(pool, config, &[], true, progress)?;
+    if let Some(prog) = progress {
+        prog.set(SolveProgressShared::STAGE_STRATEGIES, 1, 4, 72);
+    }
     let n = built.graph.num_states();
     let buckets = config.budget_buckets.max(1);
     let mut scratch = SolverScratch::for_graph(&built.graph, buckets);
@@ -11366,6 +11467,9 @@ pub fn solve_wand_craft(
     // do not triple total latency; whenever capped below `config.max_states`, compare `-pct / 0% / +pct`
     // at the same screening depth to prevent depth-induced false `route_changed` alerts, and degrade
     // cleanly to `perturbation_pct = 0.0` if a deep goal cannot be reached within the screening budget.
+    if let Some(prog) = progress {
+        prog.set(SolveProgressShared::STAGE_SENSITIVITY, 0, 3, 90);
+    }
     let pct = config.sensitivity_pct;
     let sensitivity = if pct > 0.0 {
         let low_pool = perturb_goal_weights(pool, 1.0 - pct);
@@ -11451,6 +11555,9 @@ pub fn solve_wand_craft(
         }
     };
 
+    if let Some(prog) = progress {
+        prog.set(SolveProgressShared::STAGE_DONE, 1, 1, 100);
+    }
     let solve_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(CraftReport {
         explored_states: built.explored_states,
@@ -14681,8 +14788,8 @@ mod tests {
             ..CraftSolveConfig::default()
         };
 
-        let merged = build_wand_craft_graph_internal(&pool, &cfg, &[], true).unwrap();
-        let unmerged = build_wand_craft_graph_internal(&pool, &cfg, &[], false).unwrap();
+        let merged = build_wand_craft_graph_internal(&pool, &cfg, &[], true, None).unwrap();
+        let unmerged = build_wand_craft_graph_internal(&pool, &cfg, &[], false, None).unwrap();
         assert!(!merged.truncated, "merged graph must not truncate");
         assert!(!unmerged.truncated, "unmerged graph must not truncate");
         assert!(
@@ -14723,8 +14830,8 @@ mod tests {
         pool.allow_whittling = true;
         pool.families
             .retain(|f| f.mod_group != 202 && f.mod_group != 302);
-        let merged_w = build_wand_craft_graph_internal(&pool, &cfg, &[], true).unwrap();
-        let unmerged_w = build_wand_craft_graph_internal(&pool, &cfg, &[], false).unwrap();
+        let merged_w = build_wand_craft_graph_internal(&pool, &cfg, &[], true, None).unwrap();
+        let unmerged_w = build_wand_craft_graph_internal(&pool, &cfg, &[], false, None).unwrap();
         assert!(!merged_w.truncated && !unmerged_w.truncated);
         assert!(merged_w.explored_states < unmerged_w.explored_states);
         let mut scratch_merged_w = SolverScratch::for_graph(&merged_w.graph, 1);

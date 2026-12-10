@@ -2,18 +2,54 @@ import type {
   ClipboardMatchResponse,
   CopilotStepRequest,
   CopilotStepResponse,
+  CraftHistoryEntryDto,
+  CraftHistorySummary,
+  CreateHistoryRequest,
+  HistoryClearResponse,
+  HistoryDeleteResponse,
+  HistoryMutationResponse,
   HotkeySettingsResponse,
   ItemClassSummaryDto,
   ModLangMode,
+  PatchHistoryProgressRequest,
+  PutSessionRequest,
   SavedGoal,
   SolveRequest,
   SolveResponse,
   StatusResponse,
   TradePreviewResponse,
+  TradeStatusOption,
   WalletScanResponse,
   WandCatalogDto,
   WeightPackDto,
+  WorkspaceSessionResponse,
 } from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export class SessionConflictError extends ApiError {
+  readonly latest: WorkspaceSessionResponse;
+  readonly currentProgressRevision: number | null;
+
+  constructor(
+    message: string,
+    latest: WorkspaceSessionResponse,
+    currentProgressRevision: number | null = null,
+  ) {
+    super(message, 409);
+    this.name = 'SessionConflictError';
+    this.latest = latest;
+    this.currentProgressRevision = currentProgressRevision;
+  }
+}
 
 const SESSION_KEY = 'poe2_craft_session_token';
 let inMemoryToken = '';
@@ -75,11 +111,36 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
   if (!resp.ok) {
+    if (resp.status === 413) {
+      throw new ApiError(
+        'Снимок сессии или истории слишком велик (лимит сервера 8 МБ). Очистите старые шаги или историю и попробуйте снова.',
+        413,
+      );
+    }
     const errMsg =
       typeof parsed === 'object' && parsed !== null && 'error' in parsed
         ? String((parsed as { error: unknown }).error)
         : `HTTP ${resp.status}`;
-    throw new Error(errMsg);
+    if (
+      resp.status === 409 &&
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'latest' in parsed &&
+      typeof (parsed as { latest: unknown }).latest === 'object' &&
+      (parsed as { latest: unknown }).latest !== null
+    ) {
+      const conflictObj = parsed as {
+        latest: WorkspaceSessionResponse;
+        current_progress_revision?: unknown;
+      };
+      const progRev =
+        typeof conflictObj.current_progress_revision === 'number' &&
+        Number.isFinite(conflictObj.current_progress_revision)
+          ? conflictObj.current_progress_revision
+          : null;
+      throw new SessionConflictError(errMsg, conflictObj.latest, progRev);
+    }
+    throw new ApiError(errMsg, resp.status);
   }
   return parsed as T;
 }
@@ -153,14 +214,16 @@ export const api = {
     max_price_divine?: number;
     max_lots?: number;
     online_only?: boolean;
+    status_option?: TradeStatusOption;
   }) =>
     apiFetch<TradePreviewResponse>('/api/trade/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  solve: (req: SolveRequest, signal?: AbortSignal) =>
+  solve: (req: SolveRequest, signal?: AbortSignal, solveId?: string) =>
     apiFetch<SolveResponse>('/api/solve', {
       method: 'POST',
+      headers: solveId ? { 'X-Solve-Id': solveId } : undefined,
       body: JSON.stringify(req),
       signal,
     }),
@@ -178,6 +241,30 @@ export const api = {
     }),
   deleteGoal: (id: string) =>
     apiFetch<void>(`/api/goals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getSession: () => apiFetch<WorkspaceSessionResponse>('/api/session'),
+  putSession: (req: PutSessionRequest) =>
+    apiFetch<WorkspaceSessionResponse>('/api/session', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    }),
+  listHistory: () => apiFetch<CraftHistorySummary[]>('/api/history'),
+  getHistory: (id: string) =>
+    apiFetch<CraftHistoryEntryDto>(`/api/history/${encodeURIComponent(id)}`),
+  createHistory: (req: CreateHistoryRequest) =>
+    apiFetch<HistoryMutationResponse>('/api/history', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  patchHistoryProgress: (id: string, req: PatchHistoryProgressRequest) =>
+    apiFetch<HistoryMutationResponse>(`/api/history/${encodeURIComponent(id)}/progress`, {
+      method: 'PATCH',
+      body: JSON.stringify(req),
+    }),
+  deleteHistory: (id: string) =>
+    apiFetch<HistoryDeleteResponse>(`/api/history/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  clearHistory: () => apiFetch<HistoryClearResponse>('/api/history', { method: 'DELETE' }),
 };
 
 /**

@@ -28,7 +28,11 @@ pub use error::{DataError, Result};
 pub use fallback::{
     build_fallback_wand_catalog, default_wand_weight_overlay, filter_overlay_to_catalog,
 };
-pub use snapshot::{CatalogStore, MarketCacheEntry, SavedGoal, SnapshotMeta};
+pub use snapshot::{
+    CatalogStore, ClientOpMeta, CraftHistoryEntry, CraftHistoryProgressInput, CraftHistorySummary,
+    HistoryCreateOutcome, HistoryProgressOutcome, MarketCacheEntry, NewCraftHistoryInput,
+    SavedGoal, SnapshotMeta, WorkspaceSaveOutcome, WorkspaceState, WorkspaceUpdateInput,
+};
 pub use weights::{
     ResolvedWeight, WEIGHT_PACK_VERSION, WeightConfidence, WeightEntry, WeightOverlay,
     WeightPackDto, WeightPackEntryDto, calibrated_tier_weight, perturb_subset,

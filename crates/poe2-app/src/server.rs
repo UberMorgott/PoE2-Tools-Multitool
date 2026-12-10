@@ -13,18 +13,24 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use poe2_data::{
-    CatalogData, CatalogStore, SavedGoal, SnapshotMeta, WeightPackDto, ensure_catalog_or_fallback,
-    import_from_steam_client, steam_import_is_up_to_date, verified_ui_assets_for_fingerprint,
+    CatalogData, CatalogStore, ClientOpMeta, CraftHistoryEntry, CraftHistoryProgressInput,
+    CraftHistorySummary, HistoryCreateOutcome, HistoryProgressOutcome, NewCraftHistoryInput,
+    SavedGoal, SnapshotMeta, WeightPackDto, WorkspaceSaveOutcome, WorkspaceState,
+    WorkspaceUpdateInput, ensure_catalog_or_fallback, import_from_steam_client,
+    steam_import_is_up_to_date, verified_ui_assets_for_fingerprint,
 };
 use poe2_market::{
     EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
     TradeStatCountGroup, WandTradeFilter, build_browser_url, build_item_trade_query,
     default_fallback_prices, map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat,
 };
-use poe2_solver::{CraftReport, EntryBaseKind, solve_wand_craft, solve_wand_craft_min_cost_info};
+use poe2_solver::{
+    CraftReport, EntryBaseKind, SolveProgressShared, solve_wand_craft_min_cost_info,
+    solve_wand_craft_with_progress,
+};
 use poe2_vision::{IconLibrary, scan_stash_png};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -39,7 +45,7 @@ use crate::catalog_bridge::{
     build_wand_catalog_dto, craft_currency_slug_for_class, decode_base64_png,
     evaluate_copilot_step, find_item_class_spec, list_craftable_classes, normalize_currency_key,
     parse_and_match_clipboard, parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
-    resolve_action_icon_for_class, select_optimal_base_and_ilvl,
+    resolve_action_icon_for_class, select_optimal_base_and_ilvl_with_progress,
     validate_global_required_structure, wand_bases_sorted,
 };
 use crate::error::AppError;
@@ -56,8 +62,11 @@ const DEFAULT_LEAGUE: &str = "Standard";
 const TRADE_CACHE_TTL_SECS: i64 = 300;
 const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SESSION_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HISTORY_ENTRIES: usize = 100;
 const PAGE_GATE_COOKIE_NAME: &str = "poe2_page_gate";
 static GOAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static HISTORY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -68,6 +77,19 @@ struct WebAssets;
 pub struct BackgroundActivity {
     pub dump_in_progress: bool,
     pub market_sync_in_progress: bool,
+}
+
+/// Real-time solve progress payload broadcast over SSE (`solve_progress`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SolveProgressDto {
+    pub active: bool,
+    pub solve_id: Option<String>,
+    pub stage: String,
+    pub stage_ru: String,
+    pub current: u32,
+    pub total: u32,
+    pub pct: u8,
+    pub elapsed_ms: u64,
 }
 
 /// Real-time Server-Sent Event broadcast to the SPA.
@@ -84,6 +106,8 @@ pub enum SseMessage {
     MarketUpdated(Box<StatusResponse>),
     #[serde(rename = "background_state")]
     BackgroundState(BackgroundActivity),
+    #[serde(rename = "solve_progress")]
+    SolveProgress(SolveProgressDto),
 }
 
 /// Shared application state across HTTP routes, SSE subscribers, and Windows passive hooks.
@@ -110,6 +134,30 @@ pub struct AppState {
     dump_lock: Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
     solve_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+struct ProgressTickerGuard {
+    handle: tokio::task::JoinHandle<()>,
+    tx: broadcast::Sender<SseMessage>,
+    solve_id: Option<String>,
+    started: std::time::Instant,
+}
+
+impl Drop for ProgressTickerGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = self.tx.send(SseMessage::SolveProgress(SolveProgressDto {
+            active: false,
+            solve_id: self.solve_id.clone(),
+            stage: "done".to_owned(),
+            stage_ru: String::new(),
+            current: 0,
+            total: 0,
+            pct: 100,
+            elapsed_ms,
+        }));
+    }
 }
 
 struct ActivityGuard<'a> {
@@ -876,6 +924,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/copilot/step", post(handle_copilot_step))
         .route("/goals", get(handle_list_goals).post(handle_save_goal))
         .route("/goals/{id}", delete(handle_delete_goal))
+        .route(
+            "/session",
+            get(handle_get_session)
+                .put(handle_put_session)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_HISTORY_BYTES)),
+        )
+        .route(
+            "/history",
+            get(handle_list_history)
+                .post(handle_create_history)
+                .delete(handle_clear_history)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_HISTORY_BYTES)),
+        )
+        .route(
+            "/history/{id}",
+            get(handle_get_history).delete(handle_delete_history),
+        )
+        .route(
+            "/history/{id}/progress",
+            patch(handle_patch_history_progress)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_HISTORY_BYTES)),
+        )
         .route("/events", get(handle_sse_events))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1625,6 +1695,8 @@ struct TradePreviewRequest {
     max_lots: usize,
     #[serde(default = "default_true_flag")]
     online_only: bool,
+    #[serde(default)]
+    status_option: Option<String>,
 }
 
 const fn default_max_lots() -> usize {
@@ -1696,11 +1768,12 @@ async fn handle_trade_preview(
         count_groups: Vec::new(),
         max_price_divine: req.max_price_divine,
         online_only: req.online_only,
+        status_option: req.status_option.clone(),
     };
     let max_lots = req.max_lots.clamp(1, 10);
     let query = build_item_trade_query(&resolved_category, &filter);
     let cache_key = format!(
-        "trade2v3:{resolved_category}:{max_lots}:{}:{}",
+        "trade2v4:{resolved_category}:{max_lots}:{}:{}",
         req.fractured_mod.as_deref().unwrap_or(""),
         query.payload
     );
@@ -1728,8 +1801,19 @@ async fn handle_trade_preview(
                     "Поиск Trade2 создан (найдено: {}), но загрузка карточек лотов временно ограничена ({warn}). Кнопка «Купить на Trade2» ведёт прямо на отфильтрованный поиск.",
                     preview.total_matches
                 )
+            } else if preview.total_matches == 0 {
+                "По заданным фильтрам найдено 0 лотов. Попробуйте выбрать статус «Все (вкл. оффлайн)», снять конкретную базу или увеличить макс. цену.".to_owned()
+            } else if preview.listings.is_empty() {
+                format!(
+                    "Найдено {} лотов на Trade2, но карточки уже исчезли или временно недоступны — откройте поиск напрямую на Trade2 ↗.",
+                    preview.total_matches
+                )
             } else {
-                "Реальные лоты загружены (Read-Only)".to_owned()
+                format!(
+                    "Найдено {} лотов на Trade2 (показано {}, Read-Only)",
+                    preview.total_matches,
+                    preview.listings.len()
+                )
             };
             let resp = TradePreviewResponse {
                 ok: !has_warn,
@@ -1836,7 +1920,7 @@ async fn execute_cached_trade2_query(
 ) -> Result<TradePreviewResponse, poe2_market::MarketError> {
     let query = build_item_trade_query(trade_category, filter);
     let cache_key = format!(
-        "trade2solvev1:{trade_category}:{max_lots}:{}",
+        "trade2solvev2:{trade_category}:{max_lots}:{}",
         query.payload
     );
     let now = unix_now_secs();
@@ -1877,8 +1961,15 @@ async fn execute_cached_trade2_query(
 #[allow(clippy::too_many_lines)]
 async fn handle_solve(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<SolveRequest>,
 ) -> Result<Json<SolveResponse>, AppError> {
+    let solve_id = headers
+        .get("x-solve-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_owned);
     let _solve_permit = state
         .solve_semaphore
         .acquire()
@@ -1928,6 +2019,72 @@ async fn handle_solve(
     }
     let _ = validate_global_required_structure(&req, &dto)?;
 
+    // Spawn a lightweight 200ms SSE progress ticker backed by lock-free relaxed atomics so the
+    // UI displays live stage/percentage progress without any hot-path solver allocations.
+    let solve_progress = Arc::new(SolveProgressShared::new());
+    let progress_ticker = {
+        let tx = state.events_tx.clone();
+        let prog = Arc::clone(&solve_progress);
+        let sid = solve_id.clone();
+        let started_tick = total_started;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
+            loop {
+                interval.tick().await;
+                let (st_code, cur, tot, pct) = prog.snapshot();
+                let (phase_key, stage_ru) = match st_code {
+                    SolveProgressShared::STAGE_SCREENING => (
+                        "screening",
+                        if tot > 0 {
+                            format!("Подбор лучшей базы и ilvl: {cur} / {tot}")
+                        } else {
+                            "Подбор лучшей базы и ilvl…".to_owned()
+                        },
+                    ),
+                    SolveProgressShared::STAGE_TRADE => (
+                        "trade",
+                        "Проверка реальных заготовок на PoE2 Trade…".to_owned(),
+                    ),
+                    SolveProgressShared::STAGE_GRAPH => (
+                        "graph",
+                        if tot > 0 {
+                            format!("Построение графа LAO*: {cur} / {tot} состояний")
+                        } else {
+                            "Построение графа LAO*…".to_owned()
+                        },
+                    ),
+                    SolveProgressShared::STAGE_STRATEGIES => (
+                        "strategies",
+                        "Оптимизация стратегий (SSP / Pareto / Монте-Карло)…".to_owned(),
+                    ),
+                    SolveProgressShared::STAGE_SENSITIVITY => {
+                        ("sensitivity", "Проверка устойчивости к весам…".to_owned())
+                    }
+                    SolveProgressShared::STAGE_DONE => ("done", "Готово".to_owned()),
+                    _ => ("screening", "Подготовка графа расчёта…".to_owned()),
+                };
+                let elapsed_ms =
+                    u64::try_from(started_tick.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = tx.send(SseMessage::SolveProgress(SolveProgressDto {
+                    active: true,
+                    solve_id: sid.clone(),
+                    stage: phase_key.to_owned(),
+                    stage_ru,
+                    current: cur,
+                    total: tot,
+                    pct,
+                    elapsed_ms,
+                }));
+            }
+        })
+    };
+    let _progress_guard = ProgressTickerGuard {
+        handle: progress_ticker,
+        tx: state.events_tx.clone(),
+        solve_id,
+        started: total_started,
+    };
+
     // Phase 1: Joint feasibility + Auto-Best Base + Auto-Optimal ilvl selection.
     // When `check_trade_bases == true`, do not abort before checking FinishedItem on Trade2
     // if crafting from scratch / continuing `current_item` failed.
@@ -1937,8 +2094,16 @@ async fn handle_solve(
         let w_p1 = weights.clone();
         let p_p1 = prices.clone();
         let dto_p1 = dto.clone();
+        let prog_p1 = Arc::clone(&solve_progress);
         tokio::task::spawn_blocking(move || {
-            select_optimal_base_and_ilvl(&req_p1, &cat_p1, &w_p1, &p_p1, &dto_p1)
+            select_optimal_base_and_ilvl_with_progress(
+                &req_p1,
+                &cat_p1,
+                &w_p1,
+                &p_p1,
+                &dto_p1,
+                Some(&prog_p1),
+            )
         })
         .await
         .map_err(|e| AppError::Internal(format!("base/ilvl selection task failed: {e}")))?
@@ -2049,6 +2214,7 @@ async fn handle_solve(
         };
 
     if req.check_trade_bases {
+        solve_progress.set(SolveProgressShared::STAGE_TRADE, 0, 1, 22);
         let league = if prices.league.trim().is_empty() {
             DEFAULT_LEAGUE.to_owned()
         } else {
@@ -2141,6 +2307,7 @@ async fn handle_solve(
                         count_groups: Vec::new(),
                         max_price_divine: None,
                         online_only: true,
+                        status_option: Some("available".to_owned()),
                     };
                     let label_en =
                         format!("Fractured T{} {} ({target_en})", cand.tier, cand.label_en);
@@ -2343,6 +2510,7 @@ async fn handle_solve(
                         count_groups: count_groups.clone(),
                         max_price_divine: None,
                         online_only: true,
+                        status_option: Some("available".to_owned()),
                     };
                     let label_en = format!("Finished {target_en} (target mods)");
                     let label_ru = if base_type.is_none() {
@@ -2649,9 +2817,12 @@ async fn handle_solve(
     let pool_for_diag_fams = pool.families.clone();
     let pool_for_diag_ess = pool.essences.clone();
 
-    let mut report = match tokio::task::spawn_blocking(move || solve_wand_craft(&pool, &cfg))
-        .await
-        .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))?
+    let prog_p2 = Arc::clone(&solve_progress);
+    let mut report = match tokio::task::spawn_blocking(move || {
+        solve_wand_craft_with_progress(&pool, &cfg, Some(&prog_p2))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))?
     {
         Ok(rep) => rep,
         Err(poe2_solver::SolverError::GoalUnreachable) => {
@@ -2858,6 +3029,482 @@ async fn handle_delete_goal(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Portable Workspace Session & Craft History API
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct CraftHistoryEntryDto {
+    #[serde(flatten)]
+    summary: CraftHistorySummary,
+    plan: serde_json::Value,
+    progress: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct WorkspaceSessionResponse {
+    exists: bool,
+    revision: i64,
+    active_history_id: Option<String>,
+    state: Option<serde_json::Value>,
+    updated_at: i64,
+    active_history: Option<CraftHistoryEntryDto>,
+}
+
+#[derive(Serialize)]
+struct SessionConflictBody {
+    error: String,
+    latest: WorkspaceSessionResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_progress_revision: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct PutSessionRequest {
+    expected_revision: Option<i64>,
+    active_history_id: Option<String>,
+    state: serde_json::Value,
+    #[serde(default)]
+    op_id: Option<String>,
+    #[serde(default)]
+    parent_op_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceInlineUpdate {
+    expected_revision: Option<i64>,
+    state: serde_json::Value,
+    #[serde(default)]
+    op_id: Option<String>,
+    #[serde(default)]
+    parent_op_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateHistoryRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    op_id: Option<String>,
+    title: String,
+    item_class: String,
+    base_name_ru: String,
+    base_name_en: String,
+    ilvl: u8,
+    rule_profile: String,
+    status: String,
+    expected_cost_ex: f64,
+    expected_cost_div: f64,
+    spent_ex: f64,
+    steps_completed: u32,
+    snapshot_id: i64,
+    catalog_sig: String,
+    plan: serde_json::Value,
+    progress: serde_json::Value,
+    workspace: Option<WorkspaceInlineUpdate>,
+}
+
+#[derive(Deserialize)]
+struct PatchHistoryProgressRequest {
+    status: String,
+    spent_ex: f64,
+    steps_completed: u32,
+    progress: serde_json::Value,
+    #[serde(default)]
+    expected_progress_revision: Option<i64>,
+    #[serde(default)]
+    progress_op_id: Option<String>,
+    #[serde(default)]
+    parent_progress_op_id: Option<String>,
+    workspace: Option<WorkspaceInlineUpdate>,
+}
+
+#[derive(Serialize)]
+struct HistoryMutationResponse {
+    summary: CraftHistorySummary,
+    progress_revision: i64,
+    workspace_revision: Option<i64>,
+    active_history_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HistoryDeleteResponse {
+    deleted: bool,
+    workspace_revision: Option<i64>,
+    active_history_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HistoryClearResponse {
+    deleted_count: usize,
+    workspace_revision: Option<i64>,
+    active_history_id: Option<String>,
+}
+
+fn validate_history_status(status: &str) -> Result<&str, AppError> {
+    let trimmed = status.trim();
+    match trimmed {
+        "planned" | "in_progress" | "completed" | "abandoned" => Ok(trimmed),
+        _ => Err(AppError::BadRequest(format!(
+            "unsupported craft history status `{trimmed}`"
+        ))),
+    }
+}
+
+fn validate_client_history_id(raw: &str) -> Result<&str, AppError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::BadRequest(
+            "history id must be 1..=64 ASCII alphanumeric, hyphen, or underscore characters"
+                .to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
+fn entry_to_dto(entry: CraftHistoryEntry) -> Result<CraftHistoryEntryDto, AppError> {
+    let plan = serde_json::from_str(&entry.plan_json)?;
+    let progress = serde_json::from_str(&entry.progress_json)?;
+    Ok(CraftHistoryEntryDto {
+        summary: entry.summary,
+        plan,
+        progress,
+    })
+}
+
+fn build_session_response(
+    store: &CatalogStore,
+    ws: Option<WorkspaceState>,
+    include_active_history: bool,
+) -> Result<WorkspaceSessionResponse, AppError> {
+    let Some(w) = ws else {
+        return Ok(WorkspaceSessionResponse {
+            exists: false,
+            revision: 0,
+            active_history_id: None,
+            state: None,
+            updated_at: 0,
+            active_history: None,
+        });
+    };
+    let parsed_state = serde_json::from_str(&w.state_json)?;
+    let active_history = if include_active_history
+        && let Some(ref hid) = w.active_history_id
+        && let Some(entry) = store.get_craft_history(hid)?
+    {
+        Some(entry_to_dto(entry)?)
+    } else {
+        None
+    };
+    Ok(WorkspaceSessionResponse {
+        exists: true,
+        revision: w.revision,
+        active_history_id: w.active_history_id,
+        state: Some(parsed_state),
+        updated_at: w.updated_at,
+        active_history,
+    })
+}
+
+struct OwnedWorkspaceUpdate {
+    expected_revision: Option<i64>,
+    state_json: String,
+    client_op: Option<ClientOpMeta>,
+}
+
+impl OwnedWorkspaceUpdate {
+    fn as_input(&self) -> WorkspaceUpdateInput<'_> {
+        WorkspaceUpdateInput {
+            expected_revision: self.expected_revision,
+            state_json: self.state_json.as_str(),
+            client_op: self.client_op.as_ref(),
+        }
+    }
+}
+
+fn prepare_inline_workspace_update(
+    ws: Option<&WorkspaceInlineUpdate>,
+    distinct_from_op: Option<&str>,
+    conflict_msg: &str,
+) -> Result<Option<OwnedWorkspaceUpdate>, AppError> {
+    let Some(ws) = ws else {
+        return Ok(None);
+    };
+    let ws_op = build_client_op(ws.op_id.as_deref(), ws.parent_op_id.as_deref());
+    if let (Some(other_op), Some(w_op)) = (distinct_from_op, ws_op.as_ref())
+        && !other_op.is_empty()
+        && !w_op.op_id.is_empty()
+        && other_op == w_op.op_id
+    {
+        return Err(AppError::BadRequest(conflict_msg.to_owned()));
+    }
+    Ok(Some(OwnedWorkspaceUpdate {
+        expected_revision: ws.expected_revision,
+        state_json: serde_json::to_string(&ws.state)?,
+        client_op: ws_op,
+    }))
+}
+
+fn build_client_op(op_id: Option<&str>, parent_op_id: Option<&str>) -> Option<ClientOpMeta> {
+    let op = op_id.map(str::trim).filter(|s| !s.is_empty());
+    let parent = parent_op_id.map(str::trim).filter(|s| !s.is_empty());
+    if op.is_none() && parent.is_none() {
+        return None;
+    }
+    Some(ClientOpMeta {
+        op_id: op.unwrap_or_default().to_owned(),
+        parent_op_id: parent.map(str::to_owned),
+    })
+}
+
+fn session_conflict_response(
+    store: &CatalogStore,
+    latest: Option<WorkspaceState>,
+    current_progress_revision: Option<i64>,
+) -> Result<Response, AppError> {
+    let snap = build_session_response(store, latest, false)?;
+    Ok((
+        StatusCode::CONFLICT,
+        Json(SessionConflictBody {
+            error: "Состояние рабочей области было обновлено в другой вкладке или запросе."
+                .to_owned(),
+            latest: snap,
+            current_progress_revision,
+        }),
+    )
+        .into_response())
+}
+
+async fn handle_get_session(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WorkspaceSessionResponse>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let ws = store.load_workspace_state()?;
+    Ok(Json(build_session_response(&store, ws, true)?))
+}
+
+async fn handle_put_session(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PutSessionRequest>,
+) -> Result<Response, AppError> {
+    let state_json = serde_json::to_string(&req.state)?;
+    let client_op = build_client_op(req.op_id.as_deref(), req.parent_op_id.as_deref());
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    match store.save_workspace_state(
+        req.expected_revision,
+        req.active_history_id.as_deref(),
+        &state_json,
+        client_op.as_ref(),
+    )? {
+        WorkspaceSaveOutcome::Saved(saved) => {
+            let resp = build_session_response(&store, Some(saved), false)?;
+            Ok(Json(resp).into_response())
+        }
+        WorkspaceSaveOutcome::Conflict(latest) => {
+            session_conflict_response(&store, Some(latest), None)
+        }
+    }
+}
+
+async fn handle_list_history(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<CraftHistorySummary>>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    Ok(Json(store.list_craft_history(MAX_HISTORY_ENTRIES)?))
+}
+
+async fn handle_get_history(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CraftHistoryEntryDto>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let entry = store
+        .get_craft_history(&id)?
+        .ok_or_else(|| AppError::NotFound(format!("craft history `{id}` not found")))?;
+    Ok(Json(entry_to_dto(entry)?))
+}
+
+async fn handle_create_history(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateHistoryRequest>,
+) -> Result<Response, AppError> {
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(AppError::BadRequest(
+            "history title must not be empty".to_owned(),
+        ));
+    }
+    let status = validate_history_status(&req.status)?;
+    if !req.expected_cost_ex.is_finite()
+        || req.expected_cost_ex < 0.0
+        || !req.expected_cost_div.is_finite()
+        || req.expected_cost_div < 0.0
+        || !req.spent_ex.is_finite()
+        || req.spent_ex < 0.0
+    {
+        return Err(AppError::BadRequest(
+            "history cost metrics must be finite and non-negative".to_owned(),
+        ));
+    }
+
+    let id = if let Some(raw) = req.id.as_deref() {
+        validate_client_history_id(raw)?.to_owned()
+    } else {
+        let seq = HISTORY_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("craft-{}-{seq}", unix_now_secs())
+    };
+    let create_op_id = req
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plan_json = serde_json::to_string(&req.plan)?;
+    let progress_json = serde_json::to_string(&req.progress)?;
+    let ws_owned = prepare_inline_workspace_update(
+        req.workspace.as_ref(),
+        create_op_id,
+        "op_id and workspace.op_id must be distinct",
+    )?;
+    let ws_arg = ws_owned.as_ref().map(OwnedWorkspaceUpdate::as_input);
+
+    let input = NewCraftHistoryInput {
+        id: &id,
+        op_id: create_op_id,
+        title,
+        item_class: req.item_class.trim(),
+        base_name_ru: req.base_name_ru.trim(),
+        base_name_en: req.base_name_en.trim(),
+        ilvl: req.ilvl,
+        rule_profile: req.rule_profile.trim(),
+        status,
+        expected_cost_ex: req.expected_cost_ex,
+        expected_cost_div: req.expected_cost_div,
+        spent_ex: req.spent_ex,
+        steps_completed: req.steps_completed,
+        snapshot_id: req.snapshot_id,
+        catalog_sig: req.catalog_sig.trim(),
+        plan_json: &plan_json,
+        progress_json: &progress_json,
+    };
+
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    let (status_code, summary, workspace) =
+        match store.create_craft_history(&input, ws_arg, MAX_HISTORY_ENTRIES)? {
+            HistoryCreateOutcome::Created { summary, workspace } => {
+                (StatusCode::CREATED, summary, workspace)
+            }
+            HistoryCreateOutcome::AlreadyExists { summary, workspace } => {
+                (StatusCode::OK, summary, workspace)
+            }
+            HistoryCreateOutcome::Conflict(latest) => {
+                return session_conflict_response(&store, Some(latest), None);
+            }
+        };
+    let progress_revision = summary.progress_revision;
+    Ok((
+        status_code,
+        Json(HistoryMutationResponse {
+            summary: *summary,
+            progress_revision,
+            workspace_revision: workspace.as_ref().map(|w| w.revision),
+            active_history_id: workspace.and_then(|w| w.active_history_id),
+        }),
+    )
+        .into_response())
+}
+
+async fn handle_patch_history_progress(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PatchHistoryProgressRequest>,
+) -> Result<Response, AppError> {
+    let status = validate_history_status(&req.status)?;
+    if !req.spent_ex.is_finite() || req.spent_ex < 0.0 {
+        return Err(AppError::BadRequest(
+            "spent_ex must be finite and non-negative".to_owned(),
+        ));
+    }
+    let progress_op = build_client_op(
+        req.progress_op_id.as_deref(),
+        req.parent_progress_op_id.as_deref(),
+    );
+    let ws_owned = prepare_inline_workspace_update(
+        req.workspace.as_ref(),
+        progress_op.as_ref().map(|p| p.op_id.as_str()),
+        "progress_op_id and workspace.op_id must be distinct",
+    )?;
+    let ws_arg = ws_owned.as_ref().map(OwnedWorkspaceUpdate::as_input);
+
+    let progress_json = serde_json::to_string(&req.progress)?;
+    let input = CraftHistoryProgressInput {
+        status,
+        spent_ex: req.spent_ex,
+        steps_completed: req.steps_completed,
+        progress_json: &progress_json,
+    };
+
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    match store.update_craft_history_progress(
+        &id,
+        &input,
+        req.expected_progress_revision,
+        progress_op.as_ref(),
+        ws_arg,
+    )? {
+        HistoryProgressOutcome::Updated { summary, workspace } => {
+            let progress_revision = summary.progress_revision;
+            Ok(Json(HistoryMutationResponse {
+                summary: *summary,
+                progress_revision,
+                workspace_revision: workspace.as_ref().map(|w| w.revision),
+                active_history_id: workspace.and_then(|w| w.active_history_id),
+            })
+            .into_response())
+        }
+        HistoryProgressOutcome::NotFound => Err(AppError::NotFound(format!(
+            "craft history `{id}` not found"
+        ))),
+        HistoryProgressOutcome::Conflict {
+            workspace,
+            current_progress_revision,
+        } => session_conflict_response(&store, workspace, Some(current_progress_revision)),
+    }
+}
+
+async fn handle_delete_history(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<HistoryDeleteResponse>, AppError> {
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    let (deleted, ws) = store.delete_craft_history(&id)?;
+    if !deleted {
+        return Err(AppError::NotFound(format!(
+            "craft history `{id}` not found"
+        )));
+    }
+    Ok(Json(HistoryDeleteResponse {
+        deleted: true,
+        workspace_revision: ws.as_ref().map(|w| w.revision),
+        active_history_id: ws.and_then(|w| w.active_history_id),
+    }))
+}
+
+async fn handle_clear_history(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<HistoryClearResponse>, AppError> {
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    let (deleted_count, ws) = store.clear_craft_history()?;
+    Ok(Json(HistoryClearResponse {
+        deleted_count,
+        workspace_revision: ws.as_ref().map(|w| w.revision),
+        active_history_id: ws.and_then(|w| w.active_history_id),
+    }))
+}
+
 async fn handle_sse_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -2910,6 +3557,7 @@ async fn handle_sse_events(
                 SseMessage::DumpUpdated(_) => "dump_updated",
                 SseMessage::MarketUpdated(_) => "market_updated",
                 SseMessage::BackgroundState(_) => "background_state",
+                SseMessage::SolveProgress(_) => "solve_progress",
             };
             let Ok(data) = serde_json::to_string(&ev) else {
                 continue;

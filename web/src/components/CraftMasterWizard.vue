@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, toRaw, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel } from '../api';
 import { matchesModQuery, tierRollMax, tierRollMin } from '../modSearch';
+import {
+  computeCatalogSig,
+  computeDesecFormSig,
+  computeLiveItemSig,
+  defaultDesecSlots,
+  deriveHistoryStatus,
+} from '../sessionPersistence';
 import type {
   ClipboardMatchResponse,
   CopilotDesecrationRank,
   CopilotOutcomeOption,
   CopilotStepResponse,
+  CraftHistoryProgressPayload,
+  CraftHistoryStatus,
   CurrentAffixInput,
   CurrentItemInput,
   CustomEntryOfferInput,
@@ -20,6 +29,9 @@ import type {
   StrategyReport,
   WandCatalogDto,
   WandModFamilyDto,
+  WizardDesecSlotDraft,
+  WizardPhase,
+  WizardUndoEntry,
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
@@ -31,29 +43,18 @@ const props = defineProps<{
   modLang: ModLangMode;
   mode: 'scratch' | 'continue';
   liveClipboard: ClipboardMatchResponse | null;
+  restoredProgress?: CraftHistoryProgressPayload | null;
+  restoredHistoryId?: string | null;
+  restoreSeq?: number;
 }>();
 
 const emit = defineEmits<{
   (e: 'clipboard-updated', parsed: ClipboardMatchResponse): void;
+  (e: 'progress-changed', progress: CraftHistoryProgressPayload, status: CraftHistoryStatus): void;
 }>();
 
-type WizardPhase = 'buy_base' | 'crafting' | 'done';
-
-interface HistoryEntry {
-  phase: WizardPhase;
-  isRestartBuy: boolean;
-  item: CurrentItemInput | null;
-  spentEx: number;
-  stepCount: number;
-  note: string;
-}
-
-interface DesecSlotDraft {
-  search: string;
-  mod_group: number;
-  tier: number;
-  rollText: string;
-}
+type HistoryEntry = WizardUndoEntry;
+type DesecSlotDraft = WizardDesecSlotDraft;
 
 const phase = ref<WizardPhase>('crafting');
 const isRestartBuy = ref(false);
@@ -109,6 +110,11 @@ let pasteSeq = 0;
 let activeController: AbortController | null = null;
 let lastAppliedClipboardObj: ClipboardMatchResponse | null = null;
 let lastInitializedRunId = -1;
+let lastAppliedRestoreSeq = -1;
+let hasRestoredSession = false;
+let restoreDepth = 0;
+let progressDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let sessionCatalogSig = computeCatalogSig(props.catalog);
 
 function cloneSolveRequest(req: SolveRequest): SolveRequest {
   return {
@@ -361,17 +367,178 @@ function onDesecFamilyChange(slot: DesecSlotDraft): void {
   slot.rollText = '';
   desecFormVersion.value += 1;
   desecEvaluatedVersion.value = -1;
+  emitProgressChanged(false);
 }
 
 function onDesecTierChange(slot: DesecSlotDraft): void {
   slot.rollText = '';
   desecFormVersion.value += 1;
   desecEvaluatedVersion.value = -1;
+  emitProgressChanged(false);
 }
 
 function onDesecRollChange(): void {
   desecFormVersion.value += 1;
   desecEvaluatedVersion.value = -1;
+  emitProgressChanged(true);
+}
+
+function buildProgressSnapshot(): CraftHistoryProgressPayload {
+  const curItem = cloneItem(liveItem.value);
+  const curSig = computeLiveItemSig(curItem);
+  const freshStep = isStepRespFresh.value ? stepResp.value : null;
+  const isDesecEvaluated = desecEvaluatedVersion.value === desecFormVersion.value;
+  const desecEvaluatedSig = isDesecEvaluated ? computeDesecFormSig(desecSlots.value) : null;
+  const savedStepResp: CopilotStepResponse | null = freshStep
+    ? isDesecEvaluated
+      ? freshStep
+      : { ...freshStep, desecration_rankings: [] }
+    : null;
+  return {
+    phase: phase.value,
+    is_restart_buy: isRestartBuy.value,
+    live_item: curItem,
+    live_item_sig: curSig,
+    step_resp: savedStepResp,
+    step_resp_item_sig: savedStepResp ? curSig : '',
+    spent_ex: spentEx.value,
+    step_count: stepCount.value,
+    history: history.value.map((h) => ({ ...h, item: cloneItem(h.item) })),
+    auto_sync_clipboard: autoSyncClipboard.value,
+    restart_base_price_input: restartBasePriceInput.value,
+    desec_slots: desecSlots.value.map((s) => ({ ...s })),
+    desec_evaluated_sig: desecEvaluatedSig,
+    force_show_desecration: forceShowDesecration.value,
+    pending_clipboard_item: pendingClipboardItem.value,
+    session_mode: sessionMode.value,
+  };
+}
+
+function flushPendingProgress(): void {
+  if (progressDebounceTimer === null) return;
+  clearTimeout(progressDebounceTimer);
+  progressDebounceTimer = null;
+  if (restoreDepth > 0) return;
+  const snap = buildProgressSnapshot();
+  const status = deriveHistoryStatus(snap.phase, snap.step_count);
+  emit('progress-changed', snap, status);
+}
+
+function emitProgressChanged(debounced = false): void {
+  if (restoreDepth > 0) return;
+  if (progressDebounceTimer !== null) {
+    clearTimeout(progressDebounceTimer);
+    progressDebounceTimer = null;
+  }
+  const dispatch = () => {
+    const snap = buildProgressSnapshot();
+    const status = deriveHistoryStatus(snap.phase, snap.step_count);
+    emit('progress-changed', snap, status);
+  };
+  if (debounced) {
+    progressDebounceTimer = setTimeout(() => {
+      progressDebounceTimer = null;
+      dispatch();
+    }, 250);
+  } else {
+    dispatch();
+  }
+}
+
+function beginRestoreGuard(): void {
+  restoreDepth += 1;
+}
+
+function releaseRestoreGuardOnNextTick(): void {
+  void nextTick().then(() => {
+    restoreDepth = Math.max(0, restoreDepth - 1);
+  });
+}
+
+function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
+  activeController?.abort();
+  if (progressDebounceTimer !== null) {
+    clearTimeout(progressDebounceTimer);
+    progressDebounceTimer = null;
+  }
+  sessionVersion += 1;
+  copilotSeq += 1;
+  pasteSeq += 1;
+  activePasteId.value = 0;
+  sessionCatalogSig = computeCatalogSig(props.catalog);
+
+  beginRestoreGuard();
+  try {
+    sessionSolveRequest.value = cloneSolveRequest(props.solveRequest);
+    sessionSolveResponse.value = props.solveResponse;
+    sessionMode.value = prog.session_mode ?? props.mode;
+
+    phase.value = prog.phase ?? 'crafting';
+    isRestartBuy.value = Boolean(prog.is_restart_buy);
+    liveItem.value = cloneItem(prog.live_item);
+    spentEx.value = Number.isFinite(prog.spent_ex) ? prog.spent_ex : 0;
+    stepCount.value = Number.isFinite(prog.step_count) ? prog.step_count : 0;
+    history.value = Array.isArray(prog.history)
+      ? prog.history.map((h) => ({ ...h, item: cloneItem(h.item) }))
+      : [];
+    autoSyncClipboard.value =
+      typeof prog.auto_sync_clipboard === 'boolean' ? prog.auto_sync_clipboard : true;
+    restartBasePriceInput.value =
+      prog.restart_base_price_input !== undefined
+        ? prog.restart_base_price_input
+        : knownWhiteBaseUnitPriceEx.value;
+    forceShowDesecration.value = Boolean(prog.force_show_desecration);
+    desecSlots.value =
+      Array.isArray(prog.desec_slots) && prog.desec_slots.length === 3
+        ? prog.desec_slots.map((s) => ({ ...s }))
+        : defaultDesecSlots();
+    desecFormVersion.value += 1;
+    desecEvaluatedVersion.value = -1;
+
+    pendingClipboardItem.value = prog.pending_clipboard_item ?? null;
+    pendingClipboardNotice.value = prog.pending_clipboard_item
+      ? prog.pending_clipboard_item.parsed.name ||
+        prog.pending_clipboard_item.matched_base_name_ru ||
+        prog.pending_clipboard_item.parsed.base_type
+      : '';
+    // Prevent already-hydrated clipboard on F5 from firing a duplicate liveClipboard transition.
+    lastAppliedClipboardObj = props.liveClipboard ? toRaw(props.liveClipboard) : null;
+
+    errorMsg.value = '';
+    marketRefreshPending.value = false;
+    showManualOverride.value = false;
+    pasteText.value = '';
+    pasteError.value = '';
+
+    itemVersion.value += 1;
+    const restoredSig = computeLiveItemSig(liveItem.value);
+    if (prog.step_resp && prog.step_resp_item_sig === restoredSig) {
+      stepResp.value = prog.step_resp;
+      stepRespVersion.value = itemVersion.value;
+      const expectedDesecSig = computeDesecFormSig(desecSlots.value);
+      if (
+        typeof prog.desec_evaluated_sig === 'string' &&
+        prog.desec_evaluated_sig.length > 0 &&
+        prog.desec_evaluated_sig === expectedDesecSig &&
+        prog.step_resp.desecration_rankings?.length
+      ) {
+        desecEvaluatedVersion.value = desecFormVersion.value;
+      } else {
+        desecEvaluatedVersion.value = -1;
+      }
+    } else {
+      stepResp.value = null;
+      stepRespVersion.value = -1;
+      desecEvaluatedVersion.value = -1;
+    }
+  } finally {
+    releaseRestoreGuardOnNextTick();
+  }
+
+  // If F5 happened mid-`fetchStep` (or cached stepResp didn't match restored liveItem), re-fetch immediately.
+  if (phase.value === 'crafting' && liveItem.value && !isStepRespFresh.value) {
+    void fetchStep();
+  }
 }
 
 function setLiveItemAndBump(next: CurrentItemInput | null): void {
@@ -385,6 +552,11 @@ function setLiveItemAndBump(next: CurrentItemInput | null): void {
 
 async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<void> {
   if (!liveItem.value) return;
+  if (computeCatalogSig(props.catalog) !== sessionCatalogSig) {
+    errorMsg.value =
+      'Каталог игры обновился (ID баз или модов изменились). Пересчитайте оптимальный крафт перед продолжением.';
+    return;
+  }
   activeController?.abort();
   const ctrl = new AbortController();
   activeController = ctrl;
@@ -435,6 +607,7 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
     if (resp.done) {
       phase.value = 'done';
     }
+    emitProgressChanged(false);
   } catch (err) {
     if (seq !== copilotSeq) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -451,50 +624,67 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
   }
 }
 
-function initSession(): void {
+function initSession(emitChange = false): void {
   activeController?.abort();
   sessionVersion += 1;
   copilotSeq += 1;
   pasteSeq += 1;
   activePasteId.value = 0;
   lastInitializedRunId = props.solveRunId;
+  hasRestoredSession = false;
+  sessionCatalogSig = computeCatalogSig(props.catalog);
 
-  // Snapshot the solved request/response/mode for this crafting session so background market
-  // refreshes cannot change goals or wipe progress mid-craft.
-  sessionSolveRequest.value = cloneSolveRequest(props.solveRequest);
-  sessionSolveResponse.value = props.solveResponse;
-  sessionMode.value = props.mode;
+  // Guard watcher emissions (e.g. `forceShowDesecration`) when initializing without emitChange.
+  if (!emitChange) beginRestoreGuard();
+  try {
+    // Snapshot the solved request/response/mode for this crafting session so background market
+    // refreshes cannot change goals or wipe progress mid-craft.
+    sessionSolveRequest.value = cloneSolveRequest(props.solveRequest);
+    sessionSolveResponse.value = props.solveResponse;
+    sessionMode.value = props.mode;
 
-  history.value = [];
-  spentEx.value = 0;
-  stepCount.value = 0;
-  isRestartBuy.value = false;
-  restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
-  errorMsg.value = '';
-  pendingClipboardNotice.value = '';
-  pendingClipboardItem.value = null;
-  marketRefreshPending.value = false;
-  showManualOverride.value = false;
-  resetDesecSlots();
+    history.value = [];
+    spentEx.value = 0;
+    stepCount.value = 0;
+    isRestartBuy.value = false;
+    restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
+    errorMsg.value = '';
+    pendingClipboardNotice.value = '';
+    pendingClipboardItem.value = null;
+    marketRefreshPending.value = false;
+    showManualOverride.value = false;
+    resetDesecSlots();
 
-  if (sessionMode.value === 'continue' && sessionSolveRequest.value.current_item) {
+    if (sessionMode.value === 'continue' && sessionSolveRequest.value.current_item) {
+      phase.value = 'crafting';
+      setLiveItemAndBump(sessionSolveRequest.value.current_item);
+      if (emitChange) emitProgressChanged(false);
+      void fetchStep();
+      return;
+    }
+
+    if (step1IsMarketBuy.value) {
+      phase.value = 'buy_base';
+      setLiveItemAndBump(
+        matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : makeFreshWhiteBase(),
+      );
+      if (emitChange) emitProgressChanged(false);
+      return;
+    }
+
     phase.value = 'crafting';
-    setLiveItemAndBump(sessionSolveRequest.value.current_item);
+    setLiveItemAndBump(makeFreshWhiteBase());
+    if (emitChange) emitProgressChanged(false);
     void fetchStep();
-    return;
+  } finally {
+    if (!emitChange) releaseRestoreGuardOnNextTick();
   }
+}
 
-  if (step1IsMarketBuy.value) {
-    phase.value = 'buy_base';
-    setLiveItemAndBump(
-      matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : makeFreshWhiteBase(),
-    );
-    return;
-  }
-
-  phase.value = 'crafting';
-  setLiveItemAndBump(makeFreshWhiteBase());
-  void fetchStep();
+function switchToWhiteBaseRestart(): void {
+  isRestartBuy.value = true;
+  restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
+  emitProgressChanged(false);
 }
 
 function confirmBoughtBase(asWhiteBase = false): void {
@@ -535,6 +725,7 @@ function confirmBoughtBase(asWhiteBase = false): void {
       divine_to_exalted: divRate.value,
     };
     stepRespVersion.value = itemVersion.value;
+    emitProgressChanged(false);
     return;
   }
 
@@ -545,6 +736,7 @@ function confirmBoughtBase(asWhiteBase = false): void {
   isRestartBuy.value = false;
   phase.value = 'crafting';
   setLiveItemAndBump(nextItem);
+  emitProgressChanged(false);
   void fetchStep();
 }
 
@@ -570,6 +762,7 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
       desecration_rankings: [],
     };
     stepRespVersion.value = itemVersion.value;
+    emitProgressChanged(false);
     return;
   }
 
@@ -579,12 +772,14 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
     restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
     phase.value = 'buy_base';
     setLiveItemAndBump(makeFreshWhiteBase());
+    emitProgressChanged(false);
     return;
   }
 
   if (outcome.next_item) {
     phase.value = 'crafting';
     setLiveItemAndBump(outcome.next_item);
+    emitProgressChanged(false);
     void fetchStep();
   }
 }
@@ -660,12 +855,14 @@ function applyDesecrationRank(rank: CopilotDesecrationRank): void {
       desecration_rankings: [],
     };
     stepRespVersion.value = itemVersion.value;
+    emitProgressChanged(false);
     return;
   }
 
   if (rank.next_item) {
     phase.value = 'crafting';
     setLiveItemAndBump(rank.next_item);
+    emitProgressChanged(false);
     void fetchStep();
   }
 }
@@ -675,6 +872,7 @@ function recordCurrentStepCostManually(): void {
   pushUndo('Учёт расхода текущего шага');
   spentEx.value += Math.max(0, stepResp.value.step_cost_ex);
   stepCount.value += 1;
+  emitProgressChanged(false);
 }
 
 function undoStep(): void {
@@ -687,6 +885,7 @@ function undoStep(): void {
   errorMsg.value = '';
   resetDesecSlots();
   setLiveItemAndBump(prev.item);
+  emitProgressChanged(false);
   if (phase.value === 'crafting' && liveItem.value) {
     void fetchStep();
   }
@@ -701,6 +900,7 @@ function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
     pendingClipboardNotice.value =
       rawClip.parsed.name || rawClip.matched_base_name_ru || rawClip.parsed.base_type;
     pendingClipboardItem.value = rawClip;
+    emitProgressChanged(false);
     return false;
   }
   lastAppliedClipboardObj = rawClip;
@@ -723,6 +923,7 @@ function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
   errorMsg.value = '';
   resetDesecSlots();
   setLiveItemAndBump(rawClip.starting_item);
+  emitProgressChanged(false);
   void fetchStep();
   return true;
 }
@@ -820,6 +1021,7 @@ function addManualAffixToLiveItem(): void {
   manualModRollText.value = '';
   phase.value = 'crafting';
   setLiveItemAndBump(next);
+  emitProgressChanged(false);
   void fetchStep();
 }
 
@@ -831,6 +1033,7 @@ function removeAffixFromLiveItem(idx: number): void {
   if (next.affixes.length === 0) next.rarity = 'Normal';
   phase.value = 'crafting';
   setLiveItemAndBump(next);
+  emitProgressChanged(false);
   void fetchStep();
 }
 
@@ -842,6 +1045,7 @@ function setLiveRarity(rarity: Rarity): void {
   if (rarity === 'Normal') next.affixes = [];
   phase.value = 'crafting';
   setLiveItemAndBump(next);
+  emitProgressChanged(false);
   void fetchStep();
 }
 
@@ -853,19 +1057,36 @@ function formatAffixLine(a: CurrentAffixInput): string {
 }
 
 watch(
-  () => [props.solveResponse, props.solveRunId] as const,
-  ([, runId]) => {
+  () => [props.solveResponse, props.solveRunId, props.restoreSeq] as const,
+  ([, runId, restoreSeq]) => {
+    const seqNum = restoreSeq ?? 0;
+    if (props.restoredProgress && seqNum !== lastAppliedRestoreSeq) {
+      lastAppliedRestoreSeq = seqNum;
+      lastInitializedRunId = runId;
+      hasRestoredSession = true;
+      restoreFromProgress(props.restoredProgress);
+      return;
+    }
     const isExplicitRun = runId !== lastInitializedRunId;
-    const hasActiveProgress = stepCount.value > 0 || history.value.length > 0;
+    const hasActiveProgress =
+      stepCount.value > 0 || history.value.length > 0 || hasRestoredSession;
     if (isExplicitRun || !hasActiveProgress) {
-      initSession();
+      initSession(false);
     } else {
-      // Preserve active in-progress craft (including Ctrl+C-synced items) across background market refreshes.
+      // Preserve active in-progress or restored craft across background market refreshes.
       marketRefreshPending.value = true;
     }
   },
   { immediate: true },
 );
+
+watch(autoSyncClipboard, () => {
+  emitProgressChanged(false);
+});
+
+watch(forceShowDesecration, () => {
+  emitProgressChanged(false);
+});
 
 watch(
   () => props.liveClipboard,
@@ -886,17 +1107,37 @@ watch(
       pendingClipboardNotice.value =
         rawNext.parsed.name || rawNext.matched_base_name_ru || rawNext.parsed.base_type;
       pendingClipboardItem.value = rawNext;
+      emitProgressChanged(false);
     }
   },
 );
 
 onUnmounted(() => {
   activeController?.abort();
+  if (progressDebounceTimer !== null) {
+    clearTimeout(progressDebounceTimer);
+    progressDebounceTimer = null;
+  }
+});
+
+defineExpose({
+  cancelInFlight: () => {
+    activeController?.abort();
+    copilotSeq += 1;
+  },
+  flushPendingProgress,
 });
 </script>
 
 <template>
   <div class="wizard-shell">
+    <!-- 1-Line Orientation Banner -->
+    <div class="wizard-guide-banner">
+      <strong>Как крафтить:</strong>
+      выполните шаг ниже в игре → нажмите на выпавший результат (или скопируйте предмет в игре через
+      <kbd>Ctrl+C</kbd> — мастер сам обновит следующий шаг)
+    </div>
+
     <!-- Top Session Strip -->
     <div class="wizard-topbar">
       <div class="row-wrap" style="gap: 8px">
@@ -926,7 +1167,7 @@ onUnmounted(() => {
         >
           ↶ Назад (Undo{{ history.length ? ` · ${history.length}` : '' }})
         </button>
-        <button class="btn btn-sm btn-crimson" :disabled="loading" @click="initSession">
+        <button class="btn btn-sm btn-crimson" :disabled="loading" @click="initSession(true)">
           ↺ Сбросить сессию
         </button>
       </div>
@@ -934,7 +1175,7 @@ onUnmounted(() => {
 
     <div v-if="marketRefreshPending" class="alert row-between">
       <span>Цены рынка обновились в фоне. Текущий прогресс крафта сохранён.</span>
-      <button class="btn btn-sm" @click="initSession">Перезапустить сессию с новыми ценами</button>
+      <button class="btn btn-sm" @click="initSession(true)">Перезапустить сессию с новыми ценами</button>
     </div>
 
     <div v-if="pendingClipboardNotice && pendingClipboardItem?.can_use_as_start" class="alert alert-ok row-between">
@@ -1069,6 +1310,7 @@ onUnmounted(() => {
                         (ev) => {
                           const raw = (ev.target as HTMLInputElement).value.trim();
                           restartBasePriceInput = raw === '' ? null : Math.max(0, Number(raw));
+                          emitProgressChanged(true);
                         }
                       "
                     />
@@ -1150,10 +1392,7 @@ onUnmounted(() => {
               </button>
               <button
                 class="btn btn-ghost"
-                @click="
-                  isRestartBuy = true;
-                  restartBasePriceInput = knownWhiteBaseUnitPriceEx;
-                "
+                @click="switchToWhiteBaseRestart"
               >
                 Начать с чистой белой базы (с нуля)
               </button>
@@ -1181,7 +1420,7 @@ onUnmounted(() => {
             Всего потрачено: <strong class="mono" style="color: var(--text-gold)">{{ formatCost(spentEx, divRate) }}</strong>
           </div>
           <div class="row-wrap" style="margin-top: 12px">
-            <button class="btn" @click="initSession">Начать новую сессию крафта</button>
+            <button class="btn" @click="initSession(true)">Начать новую сессию крафта</button>
           </div>
         </div>
 
@@ -1256,6 +1495,7 @@ onUnmounted(() => {
                     v-model="slot.search"
                     class="input desec-search"
                     placeholder="Фильтр мода..."
+                    @input="emitProgressChanged(true)"
                   />
                   <select
                     v-model.number="slot.mod_group"
@@ -1520,6 +1760,28 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.wizard-guide-banner {
+  padding: 7px 12px;
+  background: linear-gradient(90deg, rgba(184, 148, 86, 0.14) 0%, rgba(20, 16, 12, 0.85) 100%);
+  border: 1px solid rgba(184, 148, 86, 0.45);
+  border-left: 3px solid var(--border-bright);
+  font-size: 0.81rem;
+  color: var(--text-main);
+}
+
+.wizard-guide-banner strong {
+  color: var(--text-gold);
+}
+
+.wizard-guide-banner kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-input);
+  color: var(--text-gold);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
 }
 
 .wizard-topbar {

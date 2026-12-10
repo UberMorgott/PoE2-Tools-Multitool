@@ -4,6 +4,18 @@ export type Provenance = 'Normal' | 'Essence' | 'Fractured' | 'Desecrated';
 export type Rarity = 'Normal' | 'Magic' | 'Rare' | 'Unique';
 export type RuleProfile = 'Patch05' | 'Patch10';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
+export type TradeStatusOption = 'available' | 'securable' | 'online' | 'any';
+
+export interface SolveProgressDto {
+  solve_id?: string | null;
+  active: boolean;
+  stage: string;
+  stage_ru: string;
+  current: number;
+  total: number;
+  pct: number;
+  elapsed_ms: number;
+}
 
 export interface ItemClassSummaryDto {
   id: string;
@@ -578,4 +590,222 @@ export interface SavedGoal {
   name: string;
   goal_json: string;
   updated_at: number;
+}
+
+export type TabId = 'craft' | 'history' | 'trade' | 'wallet' | 'data';
+export type CraftHistoryStatus = 'planned' | 'in_progress' | 'completed' | 'abandoned';
+export type WizardPhase = 'buy_base' | 'crafting' | 'done';
+
+export interface PersistedModRef {
+  mod_group: number;
+  slot: AffixSlot;
+  family_key: string;
+  min_tier: number;
+  max_tier: number;
+  min_tier_mod_id: string | null;
+  max_tier_mod_id: string | null;
+  min_roll_value: number | null;
+}
+
+export interface PersistedGroupRef {
+  required_count: number;
+  requirements: PersistedModRef[];
+}
+
+export interface CraftEditorDraft {
+  item_class: string;
+  catalog_sig: string;
+  craft_mode: 'scratch' | 'continue';
+  auto_base: boolean;
+  auto_ilvl: boolean;
+  selected_base_keys: string[];
+  ilvl: number;
+  required: PersistedModRef[];
+  groups: PersistedGroupRef[];
+  check_trade_bases: boolean;
+  budget: number;
+  budget_unit: 'div' | 'ex';
+  salvage_good_miss_ex: number;
+  speed_priority: number;
+  allow_desecration: boolean;
+  allow_fracturing: boolean;
+  allow_hinekora_lock: boolean;
+  allow_catalysing: boolean;
+  allow_whittling: boolean;
+  allow_legacy: boolean;
+  rule_profile: RuleProfile;
+  max_states_depth: number;
+  results_tab: 'wizard' | 'plan';
+  selected_strategy_kind: StrategyKind;
+  manual_clipboard_text: string;
+}
+
+export interface TradeFilterDraft {
+  base_name: string;
+  rarity: string;
+  fractured_mod: string;
+  fractured_min_value: number | null;
+  min_ilvl: number;
+  fractured_only: boolean;
+  max_price_div: number | null;
+  override_trade_category: string | null;
+  status_option?: TradeStatusOption;
+}
+
+export interface WorkspaceStatePayload {
+  version: number;
+  active_tab: TabId;
+  mod_lang: ModLangMode;
+  selected_class_id: string;
+  custom_entry_offers: CustomEntryOfferInput[];
+  trade_filter: TradeFilterDraft | null;
+  live_clipboard: ClipboardMatchResponse | null;
+  craft: CraftEditorDraft | null;
+}
+
+export interface WizardUndoEntry {
+  phase: WizardPhase;
+  isRestartBuy: boolean;
+  item: CurrentItemInput | null;
+  spentEx: number;
+  stepCount: number;
+  note: string;
+}
+
+export interface WizardDesecSlotDraft {
+  search: string;
+  mod_group: number;
+  tier: number;
+  rollText: string;
+}
+
+export interface CraftHistoryPlanPayload {
+  goal_draft: CraftEditorDraft;
+  solve_request: SolveRequest;
+  solve_response: SolveResponse;
+}
+
+export interface CraftHistoryProgressPayload {
+  phase: WizardPhase;
+  is_restart_buy: boolean;
+  live_item: CurrentItemInput | null;
+  live_item_sig: string;
+  step_resp: CopilotStepResponse | null;
+  step_resp_item_sig: string;
+  spent_ex: number;
+  step_count: number;
+  history: WizardUndoEntry[];
+  auto_sync_clipboard: boolean;
+  restart_base_price_input: number | null;
+  desec_slots: WizardDesecSlotDraft[];
+  desec_evaluated_sig?: string | null;
+  force_show_desecration: boolean;
+  pending_clipboard_item: ClipboardMatchResponse | null;
+  session_mode: 'scratch' | 'continue';
+}
+
+export interface CraftHistorySummary {
+  id: string;
+  created_at: number;
+  updated_at: number;
+  title: string;
+  item_class: string;
+  base_name_ru: string;
+  base_name_en: string;
+  ilvl: number;
+  rule_profile: string;
+  status: CraftHistoryStatus;
+  expected_cost_ex: number;
+  expected_cost_div: number;
+  spent_ex: number;
+  steps_completed: number;
+  snapshot_id: number;
+  catalog_sig: string;
+  progress_revision: number;
+}
+
+export interface CraftHistoryEntryDto extends CraftHistorySummary {
+  plan: CraftHistoryPlanPayload;
+  progress: CraftHistoryProgressPayload;
+}
+
+export interface WorkspaceSessionResponse {
+  exists: boolean;
+  revision: number;
+  active_history_id: string | null;
+  state: WorkspaceStatePayload | null;
+  updated_at: number;
+  active_history: CraftHistoryEntryDto | null;
+}
+
+export interface WorkspaceInlineUpdateInput {
+  expected_revision: number | null;
+  state: WorkspaceStatePayload;
+  op_id?: string;
+  parent_op_id?: string | null;
+}
+
+export interface PutSessionRequest {
+  expected_revision: number | null;
+  active_history_id: string | null;
+  state: WorkspaceStatePayload;
+  op_id?: string;
+  parent_op_id?: string | null;
+}
+
+export interface CreateHistoryRequest {
+  id?: string;
+  op_id?: string;
+  title: string;
+  item_class: string;
+  base_name_ru: string;
+  base_name_en: string;
+  ilvl: number;
+  rule_profile: string;
+  status: CraftHistoryStatus;
+  expected_cost_ex: number;
+  expected_cost_div: number;
+  spent_ex: number;
+  steps_completed: number;
+  snapshot_id: number;
+  catalog_sig: string;
+  plan: CraftHistoryPlanPayload;
+  progress: CraftHistoryProgressPayload;
+  workspace?: WorkspaceInlineUpdateInput;
+}
+
+export interface PatchHistoryProgressRequest {
+  status: CraftHistoryStatus;
+  spent_ex: number;
+  steps_completed: number;
+  progress: CraftHistoryProgressPayload;
+  expected_progress_revision?: number | null;
+  progress_op_id?: string;
+  parent_progress_op_id?: string | null;
+  workspace?: WorkspaceInlineUpdateInput;
+}
+
+export interface HistoryMutationResponse {
+  summary: CraftHistorySummary;
+  progress_revision: number;
+  workspace_revision: number | null;
+  active_history_id: string | null;
+}
+
+export interface HistoryDeleteResponse {
+  deleted: boolean;
+  workspace_revision: number | null;
+  active_history_id: string | null;
+}
+
+export interface HistoryClearResponse {
+  deleted_count: number;
+  workspace_revision: number | null;
+  active_history_id: string | null;
+}
+
+export interface InitialCraftRestoreState {
+  draft: CraftEditorDraft | null;
+  activeHistory: CraftHistoryEntryDto | null;
+  activeHistoryId: string | null;
 }

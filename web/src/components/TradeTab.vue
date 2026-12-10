@@ -13,8 +13,10 @@ import type {
   ModLangMode,
   Rarity,
   SolveResponse,
+  TradeFilterDraft,
   TradeListingPreview,
   TradePreviewResponse,
+  TradeStatusOption,
   WandCatalogDto,
 } from '../types';
 
@@ -25,6 +27,8 @@ const props = defineProps<{
   league: string;
   lastSolve: SolveResponse | null;
   modLang: ModLangMode;
+  sessionReady: boolean;
+  initialFilterDraft: TradeFilterDraft | null;
   pendingSearch: {
     tradeCategory?: string;
     baseName?: string;
@@ -41,7 +45,15 @@ const emit = defineEmits<{
   (e: 'select-class', classId: string): void;
   (e: 'league-synced'): void;
   (e: 'apply-offer-price', offer: CustomEntryOfferInput): void;
+  (e: 'filter-draft-changed', draft: TradeFilterDraft): void;
 }>();
+
+const VALID_STATUS_OPTIONS: readonly TradeStatusOption[] = [
+  'available',
+  'securable',
+  'online',
+  'any',
+];
 
 const leagueInput = ref(props.league || 'Standard');
 const baseName = ref('');
@@ -52,6 +64,7 @@ const minIlvl = ref(82);
 const fracturedOnly = ref(true);
 const maxPriceDiv = ref<number | null>(null);
 const overrideTradeCategory = ref<string | null>(null);
+const statusOption = ref<TradeStatusOption>('available');
 
 const syncing = ref(false);
 const syncMsg = ref('');
@@ -59,6 +72,82 @@ const searching = ref(false);
 const preview = ref<TradePreviewResponse | null>(null);
 const tradeError = ref('');
 let tradePreviewSeq = 0;
+let hydratedFilters = false;
+let hydratingFilters = false;
+
+function buildFilterDraft(): TradeFilterDraft {
+  return {
+    base_name: baseName.value,
+    rarity: rarityFilter.value,
+    fractured_mod: fracturedModHint.value,
+    fractured_min_value: fracturedMinValue.value,
+    min_ilvl: minIlvl.value,
+    fractured_only: fracturedOnly.value,
+    max_price_div: maxPriceDiv.value,
+    override_trade_category: overrideTradeCategory.value,
+    status_option: statusOption.value,
+  };
+}
+
+function applyFilterDraft(d: TradeFilterDraft | null): void {
+  hydratingFilters = true;
+  try {
+    baseName.value = d && typeof d.base_name === 'string' ? d.base_name : '';
+    rarityFilter.value = d && typeof d.rarity === 'string' ? d.rarity : '';
+    fracturedModHint.value = d && typeof d.fractured_mod === 'string' ? d.fractured_mod : '';
+    fracturedMinValue.value =
+      d && typeof d.fractured_min_value === 'number' && Number.isFinite(d.fractured_min_value)
+        ? d.fractured_min_value
+        : null;
+    minIlvl.value =
+      d && typeof d.min_ilvl === 'number' && Number.isFinite(d.min_ilvl)
+        ? Math.max(1, Math.min(100, Math.round(d.min_ilvl)))
+        : 82;
+    fracturedOnly.value = d && typeof d.fractured_only === 'boolean' ? d.fractured_only : true;
+    maxPriceDiv.value =
+      d && typeof d.max_price_div === 'number' && Number.isFinite(d.max_price_div)
+        ? d.max_price_div
+        : null;
+    overrideTradeCategory.value =
+      d && typeof d.override_trade_category === 'string' ? d.override_trade_category : null;
+    statusOption.value =
+      d?.status_option && VALID_STATUS_OPTIONS.includes(d.status_option)
+        ? d.status_option
+        : 'available';
+  } finally {
+    hydratingFilters = false;
+  }
+}
+
+watch(
+  () => props.sessionReady,
+  (ready) => {
+    if (!ready || hydratedFilters) return;
+    hydratedFilters = true;
+    const d = props.initialFilterDraft;
+    if (!d) return;
+    applyFilterDraft(d);
+  },
+  { immediate: true },
+);
+
+watch(
+  [
+    baseName,
+    rarityFilter,
+    fracturedModHint,
+    fracturedMinValue,
+    minIlvl,
+    fracturedOnly,
+    maxPriceDiv,
+    overrideTradeCategory,
+    statusOption,
+  ],
+  () => {
+    if (!props.sessionReady || !hydratedFilters || hydratingFilters) return;
+    emit('filter-draft-changed', buildFilterDraft());
+  },
+);
 
 const currentClassTradeCategory = computed(() => {
   const fromList = props.itemClasses.find((c) => c.id === props.selectedClassId)?.trade_category;
@@ -74,12 +163,19 @@ watch(
   () => {
     tradePreviewSeq += 1;
     searching.value = false;
-    baseName.value = '';
-    overrideTradeCategory.value = null;
+    if (props.sessionReady && hydratedFilters) {
+      baseName.value = '';
+      overrideTradeCategory.value = null;
+    }
     preview.value = null;
     tradeError.value = '';
   },
 );
+
+defineExpose({
+  getFilterDraft: buildFilterDraft,
+  applyFilterDraft,
+});
 
 watch(
   () => props.league,
@@ -167,7 +263,8 @@ async function runTradePreview(): Promise<void> {
       max_price_divine:
         maxPriceDiv.value !== null && maxPriceDiv.value > 0 ? maxPriceDiv.value : undefined,
       max_lots: 8,
-      online_only: true,
+      online_only: statusOption.value !== 'any',
+      status_option: statusOption.value,
     });
     if (seq !== tradePreviewSeq || (props.selectedClassId || 'Wand') !== reqClass) return;
     preview.value = res;
@@ -179,6 +276,16 @@ async function runTradePreview(): Promise<void> {
       searching.value = false;
     }
   }
+}
+
+function searchAllIncludingOffline(): void {
+  statusOption.value = 'any';
+  void runTradePreview();
+}
+
+function clearBaseFilterAndSearch(): void {
+  baseName.value = '';
+  void runTradePreview();
 }
 
 async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
@@ -380,6 +487,12 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           <input v-model="fracturedOnly" type="checkbox" />
           <span>Только Fractured</span>
         </label>
+        <select v-model="statusOption" class="select" title="Статус продавцов на PoE2 Trade">
+          <option value="available">Мгновенный выкуп + Онлайн</option>
+          <option value="securable">Только мгновенный выкуп</option>
+          <option value="online">Только онлайн</option>
+          <option value="any">Все (вкл. оффлайн)</option>
+        </select>
         <input
           v-model="fracturedModHint"
           class="input"
@@ -394,10 +507,65 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       <div v-if="tradeError" class="alert alert-error">{{ tradeError }}</div>
 
       <div v-if="preview" class="stack-v">
-        <div class="alert" :class="preview.ok ? 'alert-ok' : ''">
+        <div
+          class="alert"
+          :class="
+            !preview.ok
+              ? 'alert-error'
+              : preview.listings.length > 0
+                ? 'alert-ok'
+                : 'alert-warn'
+          "
+        >
           {{ preview.status_message }}
           <span v-if="preview.total_matches"> · Найдено лотов: <strong>{{ preview.total_matches }}</strong></span>
           <span v-if="preview.cached" class="muted"> (из локального кэша SQLite)</span>
+        </div>
+
+        <div v-if="!preview.listings.length" class="trade-empty-panel">
+          <div class="trade-empty-title">
+            {{
+              !preview.ok
+                ? 'Не удалось загрузить список лотов с PoE2 Trade'
+                : preview.total_matches > 0
+                  ? `Найдено ${preview.total_matches} лотов, но карточки временно недоступны — откройте поиск на Trade2 ↗`
+                  : 'По текущим фильтрам лоты не найдены'
+            }}
+          </div>
+          <div class="muted" style="font-size: 0.82rem">
+            {{
+              preview.ok && preview.total_matches > 0
+                ? 'Карточки лотов могли временно исчезнуть или быть ограничены API PoE2 Trade. Откройте отфильтрованный поиск напрямую на Trade2.'
+                : 'Попробуйте расширить статус до всех продавцов (включая оффлайн), снять фильтр конкретной базы или открыть этот запрос напрямую на Trade2.'
+            }}
+          </div>
+          <div class="row-wrap" style="margin-top: 8px; gap: 8px">
+            <button
+              v-if="statusOption !== 'any'"
+              class="btn btn-sm"
+              :disabled="searching"
+              @click="searchAllIncludingOffline"
+            >
+              Искать среди всех (вкл. оффлайн)
+            </button>
+            <button
+              v-if="baseName"
+              class="btn btn-sm"
+              :disabled="searching"
+              @click="clearBaseFilterAndSearch"
+            >
+              Снять фильтр базы
+            </button>
+            <a
+              v-if="preview.browser_url"
+              :href="preview.browser_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm btn-ghost"
+            >
+              Открыть поиск на Trade2 ↗
+            </a>
+          </div>
         </div>
 
         <table v-if="preview.listings.length" class="gothic-table">
@@ -503,3 +671,20 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
     </section>
   </div>
 </template>
+
+<style scoped>
+.trade-empty-panel {
+  padding: 14px 16px;
+  border: 1px solid rgba(243, 193, 105, 0.5);
+  background: linear-gradient(180deg, rgba(64, 46, 18, 0.32) 0%, rgba(20, 16, 12, 0.92) 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.trade-empty-title {
+  font-family: var(--font-display);
+  font-size: 0.95rem;
+  color: #f6d58f;
+}
+</style>

@@ -4235,13 +4235,29 @@ type CandidateEvalRow = (usize, u8, u16, bool, Result<MinCostSolveInfo, AppError
 
 /// # Errors
 /// Returns [`AppError`] if no candidate base/ilvl can jointly satisfy the requested goal.
-#[allow(clippy::too_many_lines)]
 pub fn select_optimal_base_and_ilvl(
     req: &SolveRequest,
     catalog: &CatalogData,
     weights: &[WeightEntry],
     prices: &MarketPrices,
     dto: &WandCatalogDto,
+) -> Result<AutoSelectionResult, AppError> {
+    select_optimal_base_and_ilvl_with_progress(req, catalog, weights, prices, dto, None)
+}
+
+/// Evaluates feasible base archetypes and `ilvl` breakpoints while optionally reporting screening
+/// progress via `progress`.
+///
+/// # Errors
+/// Returns [`AppError`] if no candidate base/ilvl can jointly satisfy the requested goal.
+#[allow(clippy::too_many_lines)]
+pub fn select_optimal_base_and_ilvl_with_progress(
+    req: &SolveRequest,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+    progress: Option<&poe2_solver::SolveProgressShared>,
 ) -> Result<AutoSelectionResult, AppError> {
     if req.required.is_empty() && req.groups.is_empty() {
         return Err(AppError::BadRequest(
@@ -4502,10 +4518,19 @@ pub fn select_optimal_base_and_ilvl(
     }
 
     let evaluated_ilvl_points = eval_jobs.len();
+    let total_jobs_u32 = u32::try_from(evaluated_ilvl_points).unwrap_or(u32::MAX);
     let rank_threads = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
         .clamp(1, 6);
     let run_eval_pass = |budget_states: usize, budget_ms: Option<u64>| -> Vec<CandidateEvalRow> {
+        if let Some(prog) = progress {
+            prog.set(
+                poe2_solver::SolveProgressShared::STAGE_SCREENING,
+                0,
+                total_jobs_u32,
+                2,
+            );
+        }
         let eval_one = |&(a_idx, lv, base_id, is_generic): &(usize, u8, u16, bool)| {
             let res = build_solve_inputs_for_base_at_ilvl(
                 req,
@@ -4526,6 +4551,9 @@ pub fn select_optimal_base_and_ilvl(
                 cfg.salvage_good_miss_ex = 0.0;
                 solve_wand_craft_min_cost_info(&p, &cfg).map_err(AppError::Solver)
             });
+            if let Some(prog) = progress {
+                prog.bump_screening(total_jobs_u32);
+            }
             (a_idx, lv, base_id, is_generic, res)
         };
         match rayon::ThreadPoolBuilder::new()

@@ -193,6 +193,52 @@ CREATE TABLE IF NOT EXISTS market_cache (
     fetched_at INTEGER NOT NULL,
     PRIMARY KEY (league, item_key)
 );
+
+CREATE TABLE IF NOT EXISTS workspace_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL,
+    active_history_id TEXT,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_op_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS craft_history (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    item_class TEXT NOT NULL,
+    base_name_ru TEXT NOT NULL,
+    base_name_en TEXT NOT NULL,
+    ilvl INTEGER NOT NULL,
+    rule_profile TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expected_cost_ex REAL NOT NULL,
+    expected_cost_div REAL NOT NULL,
+    spent_ex REAL NOT NULL,
+    steps_completed INTEGER NOT NULL,
+    snapshot_id INTEGER NOT NULL,
+    catalog_sig TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    progress_json TEXT NOT NULL,
+    progress_revision INTEGER NOT NULL DEFAULT 1,
+    last_progress_op_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_craft_history_order
+    ON craft_history(updated_at DESC, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS applied_client_ops (
+    op_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    resulting_revision INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_applied_client_ops_created
+    ON applied_client_ops(created_at_ms ASC, op_id ASC);
 ";
 
 /// Metadata describing an imported or fallback catalog snapshot in SQLite.
@@ -225,6 +271,127 @@ pub struct MarketCacheEntry {
     pub fetched_at: i64,
 }
 
+/// Persisted portable workspace session state (`id = 1`) with optimistic concurrency revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceState {
+    pub revision: i64,
+    pub active_history_id: Option<String>,
+    pub state_json: String,
+    pub updated_at: i64,
+}
+
+/// Causal client mutation identity for idempotent replay and conflict-free advancement within
+/// the same record's uncommitted chain without relying on tab IDs.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClientOpMeta {
+    pub op_id: String,
+    pub parent_op_id: Option<String>,
+}
+
+/// Optional bundled workspace update performed atomically alongside a craft history mutation.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceUpdateInput<'a> {
+    pub expected_revision: Option<i64>,
+    pub state_json: &'a str,
+    pub client_op: Option<&'a ClientOpMeta>,
+}
+
+/// Result of saving [`WorkspaceState`] with an optimistic `expected_revision` check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkspaceSaveOutcome {
+    Saved(WorkspaceState),
+    Conflict(WorkspaceState),
+}
+
+/// Lightweight summary row for the craft history list (excludes large `plan_json` / `progress_json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CraftHistorySummary {
+    pub id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub title: String,
+    pub item_class: String,
+    pub base_name_ru: String,
+    pub base_name_en: String,
+    pub ilvl: u8,
+    pub rule_profile: String,
+    pub status: String,
+    pub expected_cost_ex: f64,
+    pub expected_cost_div: f64,
+    pub spent_ex: f64,
+    pub steps_completed: u32,
+    pub snapshot_id: i64,
+    pub catalog_sig: String,
+    pub progress_revision: i64,
+}
+
+/// Full persisted craft history entry including immutable `plan_json` and mutable `progress_json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CraftHistoryEntry {
+    pub summary: CraftHistorySummary,
+    pub plan_json: String,
+    pub progress_json: String,
+}
+
+/// Input parameters for creating a new [`CraftHistoryEntry`] atomically.
+#[derive(Clone, Copy, Debug)]
+pub struct NewCraftHistoryInput<'a> {
+    pub id: &'a str,
+    pub op_id: Option<&'a str>,
+    pub title: &'a str,
+    pub item_class: &'a str,
+    pub base_name_ru: &'a str,
+    pub base_name_en: &'a str,
+    pub ilvl: u8,
+    pub rule_profile: &'a str,
+    pub status: &'a str,
+    pub expected_cost_ex: f64,
+    pub expected_cost_div: f64,
+    pub spent_ex: f64,
+    pub steps_completed: u32,
+    pub snapshot_id: i64,
+    pub catalog_sig: &'a str,
+    pub plan_json: &'a str,
+    pub progress_json: &'a str,
+}
+
+/// Compact progress update parameters for an existing [`CraftHistoryEntry`].
+#[derive(Clone, Copy, Debug)]
+pub struct CraftHistoryProgressInput<'a> {
+    pub status: &'a str,
+    pub spent_ex: f64,
+    pub steps_completed: u32,
+    pub progress_json: &'a str,
+}
+
+/// Outcome of atomically creating a craft history entry (with optional workspace revision update).
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryCreateOutcome {
+    Created {
+        summary: Box<CraftHistorySummary>,
+        workspace: Option<WorkspaceState>,
+    },
+    AlreadyExists {
+        summary: Box<CraftHistorySummary>,
+        workspace: Option<WorkspaceState>,
+    },
+    Conflict(WorkspaceState),
+}
+
+/// Outcome of atomically updating progress on an existing craft history entry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryProgressOutcome {
+    Updated {
+        summary: Box<CraftHistorySummary>,
+        workspace: Option<WorkspaceState>,
+    },
+    NotFound,
+    Conflict {
+        workspace: Option<WorkspaceState>,
+        current_progress_revision: i64,
+    },
+}
+
 /// Portable SQLite catalog, weights, and application state store located under `<data_dir>/poe2-craft.db`.
 pub struct CatalogStore {
     db_path: PathBuf,
@@ -246,6 +413,7 @@ impl CatalogStore {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_base_items_implicit_columns(&mut conn)?;
+        migrate_session_causal_op_columns(&mut conn)?;
         Ok(Self { db_path, conn })
     }
 
@@ -906,6 +1074,404 @@ impl CatalogStore {
         Ok(n > 0)
     }
 
+    /// Loads the persisted portable workspace session snapshot (`id = 1`), if present.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on query failure.
+    pub fn load_workspace_state(&self) -> Result<Option<WorkspaceState>> {
+        load_workspace_state_conn(&self.conn)
+    }
+
+    /// Atomically saves the portable workspace session snapshot with optimistic `expected_revision`
+    /// and causal [`ClientOpMeta`] (`op_id` / `parent_op_id`) concurrency control. If
+    /// `active_history_id` references a row that no longer exists in `craft_history`, it is cleared
+    /// to `None` so deleted history entries cannot leave dangling IDs.
+    ///
+    /// Inside `BEGIN IMMEDIATE`:
+    /// - If `op_id` already exists in `applied_client_ops` for `("workspace", "singleton")`,
+    ///   returns `Saved` with the current row without modifying the database.
+    /// - Concurrency succeeds iff `expected_revision.is_none()`, `expected_revision == Some(cur.revision)`,
+    ///   or `parent_op_id` matches `cur.last_op_id`.
+    /// - Otherwise returns `Conflict` with the current row.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on transaction or write failure.
+    pub fn save_workspace_state(
+        &mut self,
+        expected_revision: Option<i64>,
+        active_history_id: Option<&str>,
+        state_json: &str,
+        client_op: Option<&ClientOpMeta>,
+    ) -> Result<WorkspaceSaveOutcome> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur = load_workspace_row_conn(&tx)?;
+        let (op_id, parent_op_id) = normalize_client_op(client_op);
+        if let Some(oid) = op_id
+            && is_client_op_applied(&tx, oid, SCOPE_WORKSPACE, WORKSPACE_RECORD_KEY)?
+            && let Some(existing) = cur
+        {
+            return Ok(WorkspaceSaveOutcome::Saved(existing.state));
+        }
+
+        let cur_rev = cur.as_ref().map_or(0, |r| r.state.revision);
+        let cur_last_op = cur.as_ref().and_then(|r| r.last_op_id.as_deref());
+        if !is_causal_write_allowed(expected_revision, cur_rev, parent_op_id, cur_last_op) {
+            return Ok(WorkspaceSaveOutcome::Conflict(
+                cur.map_or_else(empty_workspace_state, |r| r.state),
+            ));
+        }
+
+        let verified_active = verify_active_history_id(&tx, active_history_id)?;
+        let next_rev = cur_rev.saturating_add(1);
+        let saved = upsert_workspace_state_tx(
+            &tx,
+            next_rev,
+            verified_active.as_deref(),
+            state_json,
+            op_id,
+        )?;
+        if let Some(oid) = op_id {
+            record_applied_client_op(&tx, oid, SCOPE_WORKSPACE, WORKSPACE_RECORD_KEY, next_rev)?;
+        }
+        tx.commit()?;
+        Ok(WorkspaceSaveOutcome::Saved(saved))
+    }
+
+    /// Atomically inserts a new [`CraftHistoryEntry`] (starting at `progress_revision = 1`),
+    /// optionally updates [`WorkspaceState`] to point at the new entry (checking optimistic
+    /// `expected_revision` / `parent_op_id`), and prunes oldest rows beyond `max_entries` while
+    /// protecting the active entry from eviction.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on insert, constraint, or transaction failure.
+    pub fn create_craft_history(
+        &mut self,
+        input: &NewCraftHistoryInput<'_>,
+        workspace_update: Option<WorkspaceUpdateInput<'_>>,
+        max_entries: usize,
+    ) -> Result<HistoryCreateOutcome> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cur_ws = load_workspace_row_conn(&tx)?;
+        let cur_ws_rev = cur_ws.as_ref().map_or(0, |r| r.state.revision);
+        let cur_ws_last_op = cur_ws.as_ref().and_then(|r| r.last_op_id.as_deref());
+
+        let create_op_id = input.op_id.map(str::trim).filter(|s| !s.is_empty());
+        let existing_row = get_craft_history_summary_and_op_conn(&tx, input.id)?;
+
+        if let Some(oid) = create_op_id {
+            let op_recorded = is_client_op_applied(&tx, oid, SCOPE_HISTORY_CREATE, input.id)?;
+            if let Some((existing_summary, existing_last_op)) = existing_row {
+                if op_recorded || existing_last_op.as_deref() == Some(oid) {
+                    return Ok(HistoryCreateOutcome::AlreadyExists {
+                        summary: Box::new(existing_summary),
+                        workspace: workspace_update.and_then(|_| cur_ws.map(|w| w.state)),
+                    });
+                }
+                return Ok(HistoryCreateOutcome::Conflict(
+                    cur_ws.map_or_else(empty_workspace_state, |r| r.state),
+                ));
+            }
+            if op_recorded {
+                // This create op already committed earlier and the entry was later deleted; do not resurrect.
+                return Ok(HistoryCreateOutcome::Conflict(
+                    cur_ws.map_or_else(empty_workspace_state, |r| r.state),
+                ));
+            }
+        } else if existing_row.is_some() {
+            return Ok(HistoryCreateOutcome::Conflict(
+                cur_ws.map_or_else(empty_workspace_state, |r| r.state),
+            ));
+        }
+
+        let ws_plan = if let Some(ws_upd) = workspace_update {
+            let (ws_op_id, ws_parent) = normalize_client_op(ws_upd.client_op);
+            let ws_already_applied = match ws_op_id {
+                Some(oid) => is_client_op_applied(&tx, oid, SCOPE_WORKSPACE, WORKSPACE_RECORD_KEY)?,
+                None => false,
+            };
+            if !ws_already_applied
+                && !is_causal_write_allowed(
+                    ws_upd.expected_revision,
+                    cur_ws_rev,
+                    ws_parent,
+                    cur_ws_last_op,
+                )
+            {
+                return Ok(HistoryCreateOutcome::Conflict(
+                    cur_ws.map_or_else(empty_workspace_state, |r| r.state),
+                ));
+            }
+            Some((ws_upd.state_json, ws_upd.client_op, ws_already_applied))
+        } else {
+            None
+        };
+
+        let now = unix_timestamp_secs();
+        let summary = insert_craft_history_row_tx(&tx, input, create_op_id, now)?;
+        if let Some(oid) = create_op_id {
+            record_applied_client_op(&tx, oid, SCOPE_HISTORY_CREATE, input.id, 1)?;
+        }
+
+        let next_ws = match ws_plan {
+            Some((_, _, true)) => cur_ws.as_ref().map(|w| w.state.clone()),
+            Some((state_json, ws_op, false)) => Some(commit_workspace_update_tx(
+                &tx,
+                cur_ws_rev,
+                Some(input.id),
+                state_json,
+                ws_op,
+            )?),
+            None => None,
+        };
+
+        let protected_id = next_ws
+            .as_ref()
+            .and_then(|w| w.active_history_id.as_deref())
+            .or_else(|| {
+                cur_ws
+                    .as_ref()
+                    .and_then(|w| w.state.active_history_id.as_deref())
+            })
+            .unwrap_or(input.id);
+        prune_craft_history_tx(&tx, max_entries.max(1), protected_id)?;
+
+        tx.commit()?;
+        Ok(HistoryCreateOutcome::Created {
+            summary: Box::new(summary),
+            workspace: next_ws,
+        })
+    }
+
+    /// Atomically updates progress (`status`, `spent_ex`, `steps_completed`, `progress_json`) on
+    /// an EXISTING [`CraftHistoryEntry`] (returns [`HistoryProgressOutcome::NotFound`] if deleted,
+    /// never resurrecting a deleted craft), ALWAYS enforcing per-history `progress_revision` /
+    /// causal `progress_op` concurrency even when `workspace_update` is `None`.
+    ///
+    /// When `workspace_update` is also bundled, both history and workspace concurrency checks run
+    /// atomically inside the same `BEGIN IMMEDIATE` transaction before either table is modified.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on SQLite query or write failure.
+    pub fn update_craft_history_progress(
+        &mut self,
+        id: &str,
+        input: &CraftHistoryProgressInput<'_>,
+        expected_progress_revision: Option<i64>,
+        progress_op: Option<&ClientOpMeta>,
+        workspace_update: Option<WorkspaceUpdateInput<'_>>,
+    ) -> Result<HistoryProgressOutcome> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let hist_row: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT progress_revision, last_progress_op_id FROM craft_history WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_prog_rev, cur_last_prog_op)) = hist_row else {
+            return Ok(HistoryProgressOutcome::NotFound);
+        };
+
+        let cur_ws = load_workspace_row_conn(&tx)?;
+        let cur_ws_rev = cur_ws.as_ref().map_or(0, |r| r.state.revision);
+        let cur_ws_last_op = cur_ws.as_ref().and_then(|r| r.last_op_id.as_deref());
+
+        let (prog_op_id, prog_parent_op_id) = normalize_client_op(progress_op);
+        let prog_already_applied = match prog_op_id {
+            Some(oid) => is_client_op_applied(&tx, oid, SCOPE_HISTORY_PROGRESS, id)?,
+            None => false,
+        };
+        if !prog_already_applied
+            && !is_causal_write_allowed(
+                expected_progress_revision,
+                cur_prog_rev,
+                prog_parent_op_id,
+                cur_last_prog_op.as_deref(),
+            )
+        {
+            return Ok(HistoryProgressOutcome::Conflict {
+                workspace: cur_ws.map(|w| w.state),
+                current_progress_revision: cur_prog_rev,
+            });
+        }
+
+        let ws_plan = if let Some(ws_upd) = workspace_update {
+            let (ws_op_id, ws_parent_op_id) = normalize_client_op(ws_upd.client_op);
+            let ws_already_applied = match ws_op_id {
+                Some(oid) => is_client_op_applied(&tx, oid, SCOPE_WORKSPACE, WORKSPACE_RECORD_KEY)?,
+                None => false,
+            };
+            if !ws_already_applied
+                && !is_causal_write_allowed(
+                    ws_upd.expected_revision,
+                    cur_ws_rev,
+                    ws_parent_op_id,
+                    cur_ws_last_op,
+                )
+            {
+                return Ok(HistoryProgressOutcome::Conflict {
+                    workspace: cur_ws.map(|w| w.state),
+                    current_progress_revision: cur_prog_rev,
+                });
+            }
+            Some((ws_upd.state_json, ws_upd.client_op, ws_already_applied))
+        } else {
+            None
+        };
+
+        if !prog_already_applied {
+            let now = unix_timestamp_secs();
+            let next_prog_rev = cur_prog_rev.saturating_add(1);
+            tx.execute(
+                "UPDATE craft_history
+                 SET status = ?1, spent_ex = ?2, steps_completed = ?3, progress_json = ?4,
+                     updated_at = ?5, progress_revision = ?6, last_progress_op_id = ?7
+                 WHERE id = ?8",
+                params![
+                    input.status,
+                    input.spent_ex,
+                    i64::from(input.steps_completed),
+                    input.progress_json,
+                    now,
+                    next_prog_rev,
+                    prog_op_id,
+                    id,
+                ],
+            )?;
+            if let Some(oid) = prog_op_id {
+                record_applied_client_op(&tx, oid, SCOPE_HISTORY_PROGRESS, id, next_prog_rev)?;
+            }
+        }
+
+        let next_ws = match ws_plan {
+            Some((_, _, true)) => cur_ws.map(|w| w.state),
+            Some((state_json, ws_op, false)) => Some(commit_workspace_update_tx(
+                &tx,
+                cur_ws_rev,
+                Some(id),
+                state_json,
+                ws_op,
+            )?),
+            None => None,
+        };
+
+        let summary = get_craft_history_summary_conn(&tx, id)?.ok_or_else(|| {
+            DataError::Validation(format!("craft_history row {id} disappeared mid-tx"))
+        })?;
+        tx.commit()?;
+        Ok(HistoryProgressOutcome::Updated {
+            summary: Box::new(summary),
+            workspace: next_ws,
+        })
+    }
+
+    /// Lists lightweight craft history summaries ordered by `(updated_at DESC, created_at DESC, id DESC)`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on query failure.
+    pub fn list_craft_history(&self, limit: usize) -> Result<Vec<CraftHistorySummary>> {
+        let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+                    ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+                    spent_ex, steps_completed, snapshot_id, catalog_sig, progress_revision
+             FROM craft_history
+             ORDER BY updated_at DESC, created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![lim], row_to_history_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Loads a full [`CraftHistoryEntry`] (including `plan_json` and `progress_json`) by `id`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on query failure.
+    pub fn get_craft_history(&self, id: &str) -> Result<Option<CraftHistoryEntry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+                        ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+                        spent_ex, steps_completed, snapshot_id, catalog_sig, progress_revision,
+                        plan_json, progress_json
+                 FROM craft_history
+                 WHERE id = ?1",
+                params![id],
+                |r| {
+                    let summary = row_to_history_summary(r)?;
+                    Ok(CraftHistoryEntry {
+                        summary,
+                        plan_json: r.get(17)?,
+                        progress_json: r.get(18)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Atomically deletes a craft history entry by `id`, clearing `workspace_state.active_history_id`
+    /// and bumping `revision` if the deleted entry was active.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on delete or transaction failure.
+    pub fn delete_craft_history(&mut self, id: &str) -> Result<(bool, Option<WorkspaceState>)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM craft_history WHERE id = ?1", params![id])?;
+        let mut updated_ws = None;
+        if let Some(cur) = load_workspace_state_conn(&tx)?
+            && cur.active_history_id.as_deref() == Some(id)
+        {
+            updated_ws = Some(upsert_workspace_state_tx(
+                &tx,
+                cur.revision.saturating_add(1),
+                None,
+                &cur.state_json,
+                None,
+            )?);
+        }
+        tx.commit()?;
+        Ok((n > 0, updated_ws))
+    }
+
+    /// Atomically deletes ALL craft history entries, clearing `workspace_state.active_history_id`
+    /// and bumping `revision` if an active history entry was set.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on delete or transaction failure.
+    pub fn clear_craft_history(&mut self) -> Result<(usize, Option<WorkspaceState>)> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM craft_history", [])?;
+        let mut updated_ws = None;
+        if let Some(cur) = load_workspace_state_conn(&tx)?
+            && cur.active_history_id.is_some()
+        {
+            updated_ws = Some(upsert_workspace_state_tx(
+                &tx,
+                cur.revision.saturating_add(1),
+                None,
+                &cur.state_json,
+                None,
+            )?);
+        }
+        tx.commit()?;
+        Ok((n, updated_ws))
+    }
+
     /// Upserts a cached market payload for `(league, item_key)`.
     ///
     /// # Errors
@@ -969,6 +1535,38 @@ fn migrate_base_items_implicit_columns(conn: &mut Connection) -> Result<()> {
     if !cols.contains("implicit_mods_ru_json") {
         tx.execute(
             "ALTER TABLE base_items ADD COLUMN implicit_mods_ru_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_session_causal_op_columns(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ws_cols: HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(workspace_state)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    if !ws_cols.contains("last_op_id") {
+        tx.execute("ALTER TABLE workspace_state ADD COLUMN last_op_id TEXT", [])?;
+    }
+
+    let hist_cols: HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(craft_history)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    if !hist_cols.contains("progress_revision") {
+        tx.execute(
+            "ALTER TABLE craft_history ADD COLUMN progress_revision INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    if !hist_cols.contains("last_progress_op_id") {
+        tx.execute(
+            "ALTER TABLE craft_history ADD COLUMN last_progress_op_id TEXT",
             [],
         )?;
     }
@@ -1304,14 +1902,328 @@ fn replace_community_weights_in_tx(tx: &Transaction<'_>, overlay: &WeightOverlay
     Ok(count)
 }
 
+const SCOPE_WORKSPACE: &str = "workspace";
+const WORKSPACE_RECORD_KEY: &str = "singleton";
+const SCOPE_HISTORY_CREATE: &str = "history_create";
+const SCOPE_HISTORY_PROGRESS: &str = "history_progress";
+const MAX_APPLIED_CLIENT_OPS: i64 = 512;
+
+struct WorkspaceRow {
+    state: WorkspaceState,
+    last_op_id: Option<String>,
+}
+
+fn empty_workspace_state() -> WorkspaceState {
+    WorkspaceState {
+        revision: 0,
+        active_history_id: None,
+        state_json: "{}".to_owned(),
+        updated_at: 0,
+    }
+}
+
+fn normalize_client_op(client_op: Option<&ClientOpMeta>) -> (Option<&str>, Option<&str>) {
+    let Some(meta) = client_op else {
+        return (None, None);
+    };
+    let op_id = Some(meta.op_id.trim()).filter(|s| !s.is_empty());
+    let parent_op_id = meta
+        .parent_op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    (op_id, parent_op_id)
+}
+
+fn is_causal_write_allowed(
+    expected_revision: Option<i64>,
+    current_revision: i64,
+    parent_op_id: Option<&str>,
+    current_last_op_id: Option<&str>,
+) -> bool {
+    expected_revision.is_none()
+        || expected_revision == Some(current_revision)
+        || (parent_op_id.is_some() && current_last_op_id == parent_op_id)
+}
+
+fn is_client_op_applied(
+    conn: &Connection,
+    op_id: &str,
+    scope: &str,
+    record_key: &str,
+) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM applied_client_ops
+             WHERE op_id = ?1 AND scope = ?2 AND record_key = ?3",
+            params![op_id, scope, record_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn record_applied_client_op(
+    conn: &Connection,
+    op_id: &str,
+    scope: &str,
+    record_key: &str,
+    resulting_revision: i64,
+) -> Result<()> {
+    let now_ms = unix_timestamp_ms();
+    conn.execute(
+        "INSERT OR IGNORE INTO applied_client_ops
+         (op_id, scope, record_key, resulting_revision, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![op_id, scope, record_key, resulting_revision, now_ms],
+    )?;
+    conn.execute(
+        "DELETE FROM applied_client_ops
+         WHERE op_id NOT IN (
+             SELECT op_id FROM applied_client_ops
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?1
+         )",
+        params![MAX_APPLIED_CLIENT_OPS],
+    )?;
+    Ok(())
+}
+
+fn load_workspace_row_conn(conn: &Connection) -> Result<Option<WorkspaceRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT revision, active_history_id, state_json, updated_at, last_op_id
+             FROM workspace_state WHERE id = 1",
+            [],
+            |r| {
+                Ok(WorkspaceRow {
+                    state: WorkspaceState {
+                        revision: r.get(0)?,
+                        active_history_id: r.get(1)?,
+                        state_json: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    },
+                    last_op_id: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn load_workspace_state_conn(conn: &Connection) -> Result<Option<WorkspaceState>> {
+    Ok(load_workspace_row_conn(conn)?.map(|row| row.state))
+}
+
+fn verify_active_history_id(
+    conn: &Connection,
+    active_history_id: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(id) = active_history_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM craft_history WHERE id = ?1",
+            params![id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(exists.then(|| id.to_owned()))
+}
+
+fn commit_workspace_update_tx(
+    conn: &Connection,
+    cur_rev: i64,
+    active_history_id: Option<&str>,
+    state_json: &str,
+    client_op: Option<&ClientOpMeta>,
+) -> Result<WorkspaceState> {
+    let (op_id, _) = normalize_client_op(client_op);
+    let next_rev = cur_rev.saturating_add(1);
+    let saved = upsert_workspace_state_tx(conn, next_rev, active_history_id, state_json, op_id)?;
+    if let Some(oid) = op_id {
+        record_applied_client_op(conn, oid, SCOPE_WORKSPACE, WORKSPACE_RECORD_KEY, next_rev)?;
+    }
+    Ok(saved)
+}
+
+fn upsert_workspace_state_tx(
+    conn: &Connection,
+    revision: i64,
+    active_history_id: Option<&str>,
+    state_json: &str,
+    last_op_id: Option<&str>,
+) -> Result<WorkspaceState> {
+    let now = unix_timestamp_secs();
+    conn.execute(
+        "INSERT INTO workspace_state
+         (id, revision, active_history_id, state_json, updated_at, last_op_id)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+             revision = excluded.revision,
+             active_history_id = excluded.active_history_id,
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at,
+             last_op_id = excluded.last_op_id",
+        params![revision, active_history_id, state_json, now, last_op_id],
+    )?;
+    Ok(WorkspaceState {
+        revision,
+        active_history_id: active_history_id.map(str::to_owned),
+        state_json: state_json.to_owned(),
+        updated_at: now,
+    })
+}
+
+fn row_to_history_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<CraftHistorySummary> {
+    let ilvl_i64: i64 = r.get(7)?;
+    let steps_i64: i64 = r.get(13)?;
+    Ok(CraftHistorySummary {
+        id: r.get(0)?,
+        created_at: r.get(1)?,
+        updated_at: r.get(2)?,
+        title: r.get(3)?,
+        item_class: r.get(4)?,
+        base_name_ru: r.get(5)?,
+        base_name_en: r.get(6)?,
+        ilvl: u8::try_from(ilvl_i64.clamp(0, i64::from(u8::MAX))).unwrap_or(0),
+        rule_profile: r.get(8)?,
+        status: r.get(9)?,
+        expected_cost_ex: r.get(10)?,
+        expected_cost_div: r.get(11)?,
+        spent_ex: r.get(12)?,
+        steps_completed: u32::try_from(steps_i64.clamp(0, i64::from(u32::MAX))).unwrap_or(0),
+        snapshot_id: r.get(14)?,
+        catalog_sig: r.get(15)?,
+        progress_revision: r.get(16)?,
+    })
+}
+
+fn get_craft_history_summary_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<CraftHistorySummary>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+                    ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+                    spent_ex, steps_completed, snapshot_id, catalog_sig, progress_revision
+             FROM craft_history
+             WHERE id = ?1",
+            params![id],
+            row_to_history_summary,
+        )
+        .optional()?)
+}
+
+fn get_craft_history_summary_and_op_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(CraftHistorySummary, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+                    ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+                    spent_ex, steps_completed, snapshot_id, catalog_sig, progress_revision,
+                    last_progress_op_id
+             FROM craft_history
+             WHERE id = ?1",
+            params![id],
+            |r| Ok((row_to_history_summary(r)?, r.get(17)?)),
+        )
+        .optional()?)
+}
+
+fn insert_craft_history_row_tx(
+    conn: &Connection,
+    input: &NewCraftHistoryInput<'_>,
+    create_op_id: Option<&str>,
+    now: i64,
+) -> Result<CraftHistorySummary> {
+    conn.execute(
+        "INSERT INTO craft_history (
+             id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+             ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+             spent_ex, steps_completed, snapshot_id, catalog_sig, plan_json, progress_json,
+             progress_revision, last_progress_op_id
+         ) VALUES (
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+             1, ?19
+         )",
+        params![
+            input.id,
+            now,
+            now,
+            input.title,
+            input.item_class,
+            input.base_name_ru,
+            input.base_name_en,
+            i64::from(input.ilvl),
+            input.rule_profile,
+            input.status,
+            input.expected_cost_ex,
+            input.expected_cost_div,
+            input.spent_ex,
+            i64::from(input.steps_completed),
+            input.snapshot_id,
+            input.catalog_sig,
+            input.plan_json,
+            input.progress_json,
+            create_op_id,
+        ],
+    )?;
+    Ok(CraftHistorySummary {
+        id: input.id.to_owned(),
+        created_at: now,
+        updated_at: now,
+        title: input.title.to_owned(),
+        item_class: input.item_class.to_owned(),
+        base_name_ru: input.base_name_ru.to_owned(),
+        base_name_en: input.base_name_en.to_owned(),
+        ilvl: input.ilvl,
+        rule_profile: input.rule_profile.to_owned(),
+        status: input.status.to_owned(),
+        expected_cost_ex: input.expected_cost_ex,
+        expected_cost_div: input.expected_cost_div,
+        spent_ex: input.spent_ex,
+        steps_completed: input.steps_completed,
+        snapshot_id: input.snapshot_id,
+        catalog_sig: input.catalog_sig.to_owned(),
+        progress_revision: 1,
+    })
+}
+
+fn prune_craft_history_tx(conn: &Connection, max_entries: usize, protected_id: &str) -> Result<()> {
+    let keep_other = i64::try_from(max_entries.saturating_sub(1)).unwrap_or(99);
+    conn.execute(
+        "DELETE FROM craft_history
+         WHERE id != ?1
+           AND id NOT IN (
+               SELECT id FROM craft_history
+               WHERE id != ?1
+               ORDER BY updated_at DESC, created_at DESC, id DESC
+               LIMIT ?2
+           )",
+        params![protected_id, keep_other],
+    )?;
+    Ok(())
+}
+
 fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs().cast_signed())
 }
 
+fn unix_timestamp_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
     use super::*;
     use crate::fallback::{build_fallback_wand_catalog, default_wand_weight_overlay};
@@ -1477,5 +2389,413 @@ mod tests {
             reopened.get_app_setting("locale").unwrap().as_deref(),
             Some(r#""ru""#)
         );
+    }
+
+    #[test]
+    fn workspace_revision_and_craft_history_atomicity_and_prune_protection() {
+        let dir = TempDirGuard::new("ws_history");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+        assert!(store.load_workspace_state().unwrap().is_none());
+
+        // 1. Initial save bumps revision to 1; stale revision 0 returns Conflict without overwriting.
+        let WorkspaceSaveOutcome::Saved(ws1) = store
+            .save_workspace_state(Some(0), None, r#"{"activeTab":"craft"}"#, None)
+            .unwrap()
+        else {
+            panic!("expected initial save");
+        };
+        assert_eq!(ws1.revision, 1);
+
+        let WorkspaceSaveOutcome::Conflict(latest) = store
+            .save_workspace_state(Some(0), None, r#"{"activeTab":"stale"}"#, None)
+            .unwrap()
+        else {
+            panic!("expected conflict on stale revision");
+        };
+        assert_eq!(latest.revision, 1);
+        assert_eq!(latest.state_json, r#"{"activeTab":"craft"}"#);
+
+        // 2. Create craft history atomically with workspace update; update progress cleanly.
+        let make_input = |id: &'static str, title: &'static str| NewCraftHistoryInput {
+            id,
+            op_id: None,
+            title,
+            item_class: "Wand",
+            base_name_ru: "Увядший жезл",
+            base_name_en: "Withered Wand",
+            ilvl: 81,
+            rule_profile: "Patch05",
+            status: "planned",
+            expected_cost_ex: 1500.0,
+            expected_cost_div: 1.5,
+            spent_ex: 0.0,
+            steps_completed: 0,
+            snapshot_id: 2,
+            catalog_sig: "sig-v1",
+            plan_json: r#"{"plan":1}"#,
+            progress_json: r#"{"step":0}"#,
+        };
+
+        let HistoryCreateOutcome::Created {
+            summary: s1,
+            workspace: Some(ws2),
+        } = store
+            .create_craft_history(
+                &make_input("h1", "Wand 1"),
+                Some(WorkspaceUpdateInput {
+                    expected_revision: Some(1),
+                    state_json: r#"{"activeTab":"craft","v":2}"#,
+                    client_op: None,
+                }),
+                2,
+            )
+            .unwrap()
+        else {
+            panic!("expected created h1");
+        };
+        assert_eq!(s1.id, "h1");
+        assert_eq!(s1.progress_revision, 1);
+        assert_eq!(ws2.revision, 2);
+        assert_eq!(ws2.active_history_id.as_deref(), Some("h1"));
+
+        // Progress update with stale workspace revision returns Conflict; with revision 2 succeeds.
+        let prog = CraftHistoryProgressInput {
+            status: "in_progress",
+            spent_ex: 45.0,
+            steps_completed: 2,
+            progress_json: r#"{"step":2}"#,
+        };
+        assert!(matches!(
+            store
+                .update_craft_history_progress(
+                    "h1",
+                    &prog,
+                    Some(1),
+                    None,
+                    Some(WorkspaceUpdateInput {
+                        expected_revision: Some(1),
+                        state_json: r#"{"stale":true}"#,
+                        client_op: None,
+                    }),
+                )
+                .unwrap(),
+            HistoryProgressOutcome::Conflict {
+                workspace: Some(w),
+                current_progress_revision: 1,
+            } if w.revision == 2
+        ));
+        let HistoryProgressOutcome::Updated {
+            summary: s1_upd,
+            workspace: Some(ws3),
+        } = store
+            .update_craft_history_progress(
+                "h1",
+                &prog,
+                Some(1),
+                None,
+                Some(WorkspaceUpdateInput {
+                    expected_revision: Some(2),
+                    state_json: r#"{"step":2}"#,
+                    client_op: None,
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected updated h1");
+        };
+        assert_eq!(s1_upd.status, "in_progress");
+        assert_eq!(s1_upd.steps_completed, 2);
+        assert_eq!(s1_upd.progress_revision, 2);
+        assert_eq!(ws3.revision, 3);
+
+        // 3. Prune beyond max_entries = 2 protects the active `h1` row even when older!
+        let _ = store
+            .create_craft_history(&make_input("h2", "Wand 2"), None, 2)
+            .unwrap();
+        let _ = store
+            .create_craft_history(&make_input("h3", "Wand 3"), None, 2)
+            .unwrap();
+        let list = store.list_craft_history(10).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(
+            list.iter().any(|r| r.id == "h1"),
+            "active_history_id h1 must be protected from pruning"
+        );
+
+        // 4. Deleting active `h1` clears `workspace_state.active_history_id` atomically & bumps rev,
+        //    and a late progress update NEVER resurrects `h1` (returns NotFound).
+        let (deleted, ws_after_del) = store.delete_craft_history("h1").unwrap();
+        assert!(deleted);
+        let ws_after_del = ws_after_del.unwrap();
+        assert_eq!(ws_after_del.active_history_id, None);
+        assert_eq!(ws_after_del.revision, 4);
+
+        assert!(matches!(
+            store
+                .update_craft_history_progress("h1", &prog, Some(2), None, None)
+                .unwrap(),
+            HistoryProgressOutcome::NotFound
+        ));
+    }
+
+    #[test]
+    fn causal_op_id_idempotency_progress_revision_and_cross_tab_conflict() {
+        let dir = TempDirGuard::new("ws_causal_ops");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+
+        let op = |id: &str, parent: Option<&str>| ClientOpMeta {
+            op_id: id.to_owned(),
+            parent_op_id: parent.map(str::to_owned),
+        };
+
+        // Initial workspace save (rev 0 -> 1, op ws-1).
+        let ws1_op = op("ws-1", None);
+        let WorkspaceSaveOutcome::Saved(ws1) = store
+            .save_workspace_state(Some(0), None, r#"{"step":0}"#, Some(&ws1_op))
+            .unwrap()
+        else {
+            panic!("expected initial save");
+        };
+        assert_eq!(ws1.revision, 1);
+
+        // Create history h1 (progress_revision = 1) atomically with workspace (rev 1 -> 2, op ws-2).
+        let h1_input = NewCraftHistoryInput {
+            id: "h1",
+            op_id: None,
+            title: "Wand A",
+            item_class: "Wand",
+            base_name_ru: "Жезл",
+            base_name_en: "Wand",
+            ilvl: 82,
+            rule_profile: "Patch05",
+            status: "planned",
+            expected_cost_ex: 100.0,
+            expected_cost_div: 1.0,
+            spent_ex: 0.0,
+            steps_completed: 0,
+            snapshot_id: 1,
+            catalog_sig: "sig-1",
+            plan_json: r#"{"p":1}"#,
+            progress_json: r#"{"step":0}"#,
+        };
+        let ws2_op = op("ws-2", Some("ws-1"));
+        let HistoryCreateOutcome::Created {
+            summary: h1_sum,
+            workspace: Some(ws2),
+        } = store
+            .create_craft_history(
+                &h1_input,
+                Some(WorkspaceUpdateInput {
+                    expected_revision: Some(1),
+                    state_json: r#"{"v":2}"#,
+                    client_op: Some(&ws2_op),
+                }),
+                10,
+            )
+            .unwrap()
+        else {
+            panic!("expected created h1");
+        };
+        assert_eq!(h1_sum.progress_revision, 1);
+        assert_eq!(ws2.revision, 2);
+
+        // (a) Independent workspace PUT advances workspace (rev 2 -> 3, op ws-3), then a queued
+        //     detached history PATCH (workspace=None, expected_progress_revision=1) MUST still commit!
+        let ws3_op = op("ws-3", Some("ws-2"));
+        let WorkspaceSaveOutcome::Saved(ws3) = store
+            .save_workspace_state(Some(2), Some("h1"), r#"{"tab":"trade"}"#, Some(&ws3_op))
+            .unwrap()
+        else {
+            panic!("expected workspace put");
+        };
+        assert_eq!(ws3.revision, 3);
+
+        let step1 = CraftHistoryProgressInput {
+            status: "in_progress",
+            spent_ex: 10.0,
+            steps_completed: 1,
+            progress_json: r#"{"step":1}"#,
+        };
+        let p1_op = op("prog-1", None);
+        let HistoryProgressOutcome::Updated {
+            summary: s1_sum,
+            workspace: None,
+        } = store
+            .update_craft_history_progress("h1", &step1, Some(1), Some(&p1_op), None)
+            .unwrap()
+        else {
+            panic!("expected detached progress patch after workspace PUT");
+        };
+        assert_eq!(s1_sum.progress_revision, 2);
+        assert_eq!(s1_sum.steps_completed, 1);
+
+        // (b) PATCH without workspace MUST enforce expected_progress_revision!
+        //     Stale expected_progress_revision=1 with missing/different parent_op_id -> Conflict!
+        let stale_tab_b_op = op("prog-tab-b-stale", None);
+        assert!(matches!(
+            store
+                .update_craft_history_progress("h1", &step1, Some(1), Some(&stale_tab_b_op), None)
+                .unwrap(),
+            HistoryProgressOutcome::Conflict {
+                current_progress_revision: 2,
+                ..
+            }
+        ));
+
+        // (c) Same-op duplicate (prog-1 already in applied_client_ops) -> idempotent OK without clobbering.
+        let clobber_step = CraftHistoryProgressInput {
+            status: "in_progress",
+            spent_ex: 999.0,
+            steps_completed: 99,
+            progress_json: r#"{"clobber":true}"#,
+        };
+        let HistoryProgressOutcome::Updated {
+            summary: dup_sum,
+            workspace: None,
+        } = store
+            .update_craft_history_progress("h1", &clobber_step, Some(1), Some(&p1_op), None)
+            .unwrap()
+        else {
+            panic!("expected idempotent OK for duplicate progress op_id");
+        };
+        assert_eq!(dup_sum.progress_revision, 2);
+        assert_eq!(dup_sum.steps_completed, 1);
+
+        // (d) Causal chain: step2 has parent_op_id == prog-1 (and ws parent == ws-3) with stale
+        //     expected revisions -> advances cleanly when step1 already committed!
+        let step2 = CraftHistoryProgressInput {
+            status: "in_progress",
+            spent_ex: 25.0,
+            steps_completed: 2,
+            progress_json: r#"{"step":2}"#,
+        };
+        let p2_op = op("prog-2", Some("prog-1"));
+        let ws4_op = op("ws-4", Some("ws-3"));
+        let HistoryProgressOutcome::Updated {
+            summary: s2_sum,
+            workspace: Some(ws4),
+        } = store
+            .update_craft_history_progress(
+                "h1",
+                &step2,
+                Some(1), // stale! allowed because parent_op_id == prog-1
+                Some(&p2_op),
+                Some(WorkspaceUpdateInput {
+                    expected_revision: Some(2), // stale! allowed because parent_op_id == ws-3
+                    state_json: r#"{"s":2}"#,
+                    client_op: Some(&ws4_op),
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("expected causal chain advancement for step2");
+        };
+        assert_eq!(s2_sum.progress_revision, 3);
+        assert_eq!(s2_sum.steps_completed, 2);
+        assert_eq!(ws4.revision, 4);
+
+        // Another tab with different parent_op_id & stale revisions gets strict Conflict!
+        let tab_b_prog = op("prog-tab-b-2", Some("other-parent"));
+        let tab_b_ws = op("ws-tab-b-2", Some("other-ws-parent"));
+        assert!(matches!(
+            store
+                .update_craft_history_progress(
+                    "h1",
+                    &step1,
+                    Some(2),
+                    Some(&tab_b_prog),
+                    Some(WorkspaceUpdateInput {
+                        expected_revision: Some(3),
+                        state_json: r#"{"from":"tab-b"}"#,
+                        client_op: Some(&tab_b_ws),
+                    }),
+                )
+                .unwrap(),
+            HistoryProgressOutcome::Conflict {
+                workspace: Some(w),
+                current_progress_revision: 3,
+            } if w.revision == 4
+        ));
+
+        // Duplicate replay of ws-4 returns idempotent Saved without modifying DB.
+        let WorkspaceSaveOutcome::Saved(ws4_dup) = store
+            .save_workspace_state(Some(2), Some("h1"), r#"{"clobber":true}"#, Some(&ws4_op))
+            .unwrap()
+        else {
+            panic!("expected idempotent workspace replay");
+        };
+        assert_eq!(ws4_dup.revision, 4);
+        assert_eq!(ws4_dup.state_json, r#"{"s":2}"#);
+    }
+
+    #[test]
+    fn additive_migration_adds_causal_op_columns_to_legacy_db() {
+        let dir = TempDirGuard::new("ws_legacy_migrate");
+        let db_path = dir.0.join("poe2-craft.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspace_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     revision INTEGER NOT NULL,
+                     active_history_id TEXT,
+                     state_json TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO workspace_state (id, revision, active_history_id, state_json, updated_at)
+                 VALUES (1, 7, NULL, '{\"legacy\":true}', 100);
+                 CREATE TABLE craft_history (
+                     id TEXT PRIMARY KEY,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     title TEXT NOT NULL,
+                     item_class TEXT NOT NULL,
+                     base_name_ru TEXT NOT NULL,
+                     base_name_en TEXT NOT NULL,
+                     ilvl INTEGER NOT NULL,
+                     rule_profile TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     expected_cost_ex REAL NOT NULL,
+                     expected_cost_div REAL NOT NULL,
+                     spent_ex REAL NOT NULL,
+                     steps_completed INTEGER NOT NULL,
+                     snapshot_id INTEGER NOT NULL,
+                     catalog_sig TEXT NOT NULL,
+                     plan_json TEXT NOT NULL,
+                     progress_json TEXT NOT NULL
+                 );
+                 INSERT INTO craft_history (
+                     id, created_at, updated_at, title, item_class, base_name_ru, base_name_en,
+                     ilvl, rule_profile, status, expected_cost_ex, expected_cost_div,
+                     spent_ex, steps_completed, snapshot_id, catalog_sig, plan_json, progress_json
+                 ) VALUES (
+                     'legacy-h1', 100, 100, 'Legacy', 'Wand', 'Жезл', 'Wand',
+                     82, 'Patch05', 'planned', 10.0, 1.0, 0.0, 0, 1, 'sig', '{}', '{}'
+                 );",
+            )
+            .unwrap();
+        }
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+        let loaded = store.load_workspace_state().unwrap().unwrap();
+        assert_eq!(loaded.revision, 7);
+        let hist = store.get_craft_history("legacy-h1").unwrap().unwrap();
+        assert_eq!(hist.summary.progress_revision, 1);
+
+        let mig_op = ClientOpMeta {
+            op_id: "mig-ws-1".to_owned(),
+            parent_op_id: None,
+        };
+        let WorkspaceSaveOutcome::Saved(ws8) = store
+            .save_workspace_state(
+                Some(7),
+                Some("legacy-h1"),
+                r#"{"migrated":true}"#,
+                Some(&mig_op),
+            )
+            .unwrap()
+        else {
+            panic!("expected save after legacy migration");
+        };
+        assert_eq!(ws8.revision, 8);
     }
 }
