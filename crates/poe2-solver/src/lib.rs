@@ -5,6 +5,7 @@ pub mod budget;
 pub mod desecration;
 pub mod graph;
 pub mod monte_carlo;
+pub mod neural;
 pub mod pareto;
 pub mod risk;
 pub mod scratch;
@@ -29,6 +30,12 @@ pub use graph::{
 pub use monte_carlo::{
     McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked, run_monte_carlo_with_theta,
 };
+pub use neural::{
+    CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_HIDDEN_DIM, CRAFT_NET_INPUT_DIM, CRAFT_NET_MAGIC,
+    CRAFT_NET_PARAM_COUNT, CRAFT_NET_VERSION, CraftNet, CraftNetOutput, CraftNetTrainer,
+    NeuralActionFamily, TrainConfig, TrainMetrics, TrainingSample, classify_action_id,
+    evaluate_samples, train_adamw,
+};
 pub use pareto::{ParetoPoint, solve_pareto};
 pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
@@ -38,10 +45,12 @@ pub use wand_craft::{
     CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation, CraftCurrency, CraftPool,
     CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage, DiscoveredTechnique,
     EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec, HiddenSnipeBase,
-    MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, PlanStep, SolveProgressShared,
-    StartingAffixSpec, StrategyKind, StrategyReport, WeightSensitivityReport,
-    build_wand_craft_graph, solve_copilot_recommendation, solve_wand_craft,
-    solve_wand_craft_min_cost, solve_wand_craft_min_cost_info, solve_wand_craft_with_progress,
+    MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, NeuralFeatureContext,
+    NeuralGuideStats, PlanStep, SolveProgressShared, StartingAffixSpec, StrategyKind,
+    StrategyReport, WeightSensitivityReport, build_wand_craft_graph, extract_neural_features,
+    extract_training_samples, rerank_fringe_zero_alloc, solve_copilot_recommendation,
+    solve_wand_craft, solve_wand_craft_min_cost, solve_wand_craft_min_cost_info,
+    solve_wand_craft_with_progress,
 };
 
 #[cfg(test)]

@@ -279,6 +279,7 @@ export interface SolveRequest {
   auto_ilvl?: boolean;
   auto_base?: boolean;
   check_trade_bases?: boolean;
+  use_neural_guide?: boolean;
   mc_rollouts: number;
   max_states: number;
 }
@@ -389,6 +390,14 @@ export interface HiddenSnipeBase {
   is_fractured: boolean;
 }
 
+export interface NeuralGuideStats {
+  enabled: boolean;
+  model_version: number;
+  states_scored: number;
+  fringe_reranks: number;
+  neural_warm_start_used: boolean;
+}
+
 export interface CraftReport {
   explored_states: number;
   evaluated_actions: number;
@@ -399,6 +408,7 @@ export interface CraftReport {
   certified_optimal?: boolean;
   lower_bound_cost?: number | null;
   optimality_gap_pct?: number | null;
+  neural_stats?: NeuralGuideStats;
   strategies: StrategyReport[];
   entry_break_evens: EntryBreakEven[];
   discovered_techniques?: DiscoveredTechnique[];
@@ -426,6 +436,7 @@ export interface TradeCandidateCheckDto {
 
 export interface SolveResponse {
   report: CraftReport;
+  neural_stats?: NeuralGuideStats;
   item_class_id?: string;
   best_base_id: number;
   best_base_key: string;
@@ -650,6 +661,7 @@ export interface CraftEditorDraft {
   allow_whittling: boolean;
   allow_legacy: boolean;
   allow_astrids_creativity?: boolean;
+  use_neural_guide?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
   results_tab: 'wizard' | 'plan';

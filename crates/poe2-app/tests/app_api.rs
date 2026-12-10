@@ -609,6 +609,31 @@ Item Level: 82\r\n\
             .unwrap()
             > 0.0
     );
+    assert_eq!(solved["neural_stats"], solved["report"]["neural_stats"]);
+    assert!(solved["neural_stats"]["enabled"].is_boolean());
+    assert!(solved["neural_stats"]["model_version"].is_u64());
+
+    // 7b. Explicit use_neural_guide=false disables CraftNet guidance while returning valid solve.
+    let mut solve_no_neural = solve_body.clone();
+    solve_no_neural["use_neural_guide"] = json!(false);
+    let solved_off: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_no_neural)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(solved_off["neural_stats"]["enabled"], json!(false));
+    assert_eq!(solved_off["neural_stats"]["states_scored"], json!(0));
+    assert_eq!(
+        solved_off["neural_stats"],
+        solved_off["report"]["neural_stats"]
+    );
 
     // 8. Impossible fixed-roll min_roll_value (e.g. >= 6 on fixed +5 Lightning) -> 422 localized Russian error.
     let impossible_resp = client
@@ -1944,6 +1969,29 @@ async fn client_supplied_history_id_idempotent_create_replay_and_patch() {
     assert_eq!(late_body["progress_revision"], 2);
     assert_eq!(late_body["summary"]["steps_completed"], 1);
     assert_eq!(late_body["workspace_revision"], 2);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_portable_craft_net_falls_back_cleanly_on_startup() {
+    let dir = fresh_temp_dir("invalid_craft_net");
+    let models_dir = dir.join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+    fs::write(models_dir.join("craft_net.bin"), b"corrupt-model-bytes").unwrap();
+
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+    let status = client
+        .get(format!("{base}/api/status"))
+        .header("X-Session-Token", &server.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status().as_u16(), 200);
 
     server.state.request_shutdown();
     let _ = server.join_handle.await;

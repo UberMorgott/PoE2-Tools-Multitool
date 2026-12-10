@@ -17,8 +17,14 @@ use crate::desecration::{
     desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
     desecration_lich_winner_probs_ranked,
 };
-use crate::graph::{ACTION_NONE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError};
+use crate::graph::{
+    ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
+};
 use crate::monte_carlo::{McScratch, McSummary, run_monte_carlo_with_theta};
+use crate::neural::{
+    CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION, CraftNet,
+    NeuralActionFamily, TrainingSample, classify_action_id,
+};
 use crate::pareto::{ParetoPoint, solve_pareto};
 use crate::risk::solve_risk_sensitive_ssp;
 use crate::scratch::SolverScratch;
@@ -881,6 +887,10 @@ pub struct CraftSolveConfig {
     /// Relative optimality gap for LAO* early stopping when `U - L <= max(1e-4, convergence_rel_gap * U)`.
     #[serde(default = "default_convergence_rel_gap")]
     pub convergence_rel_gap: f64,
+    /// Enables zero-hallucination [`CraftNet`] LAO* frontier & deferred-action ordering.
+    /// Never modifies admissible `h(s)`, lower bound `L`, or optimality certification.
+    #[serde(default = "default_true")]
+    pub use_neural_guide: bool,
     /// Inner Bellman SSP tolerances.
     #[serde(skip)]
     pub ssp_config: SspConfig,
@@ -919,6 +929,7 @@ impl Default for CraftSolveConfig {
             max_build_ms: default_max_build_ms(),
             max_memory_bytes: default_max_memory_bytes(),
             convergence_rel_gap: default_convergence_rel_gap(),
+            use_neural_guide: true,
             ssp_config: SspConfig::default(),
         }
     }
@@ -1100,6 +1111,16 @@ pub struct HiddenSnipeBase {
     pub is_fractured: bool,
 }
 
+/// Diagnostics for zero-hallucination neural LAO\* guidance.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct NeuralGuideStats {
+    pub enabled: bool,
+    pub model_version: u32,
+    pub states_scored: u64,
+    pub fringe_reranks: u64,
+    pub neural_warm_start_used: bool,
+}
+
 /// Full result returned by [`solve_wand_craft`].
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CraftReport {
@@ -1119,6 +1140,9 @@ pub struct CraftReport {
     /// Relative optimality gap `((V_upper - V_lower) / V_upper.max(1e-9)) * 100.0`.
     #[serde(default)]
     pub optimality_gap_pct: Option<f64>,
+    /// Zero-hallucination [`CraftNet`] LAO\* guidance telemetry.
+    #[serde(default)]
+    pub neural_stats: NeuralGuideStats,
     pub strategies: Vec<StrategyReport>,
     pub entry_break_evens: Vec<EntryBreakEven>,
     /// Automated insight badges for crafting techniques genuinely used by the solved optimal policy.
@@ -1159,6 +1183,7 @@ pub struct BuiltWandGraph {
     pub truncated: bool,
     pub certified_optimal: bool,
     pub lower_bound_cost: Option<f64>,
+    pub neural_stats: NeuralGuideStats,
     pub affix_defs: Vec<AffixDef>,
     affix_labels: Vec<(String, String)>,
     action_meta: Vec<ActionMeta>,
@@ -6916,6 +6941,782 @@ const fn mem_ok(num_states: usize, num_outcomes: usize, max_memory_bytes: usize)
         || estimated_graph_memory_bytes(num_states, num_outcomes) <= max_memory_bytes
 }
 
+#[derive(Copy, Clone, Default, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct AffixFeatureEntry {
+    slot_is_suffix: bool,
+    is_goal_match: bool,
+    is_goal_tier_match: bool,
+    is_goal_group_low_tier: bool,
+    is_locked: bool,
+    is_desecrated: bool,
+    is_pending_desecrate: bool,
+    is_pending_ancient: bool,
+    is_crafted: bool,
+    is_mark: bool,
+    ilvl_norm: f32,
+    req_mask: u16,
+    group_req_mask: u16,
+}
+
+/// Precomputed per-solve context enabling zero-allocation 64-feature extraction from `ItemKey`.
+#[derive(Clone, Debug)]
+pub struct NeuralFeatureContext {
+    pub price_scale: f64,
+    rule_profile: RuleProfile,
+    required_prefix_mask: u16,
+    required_suffix_mask: u16,
+    group_need_total: u8,
+    group_prefix_need: u8,
+    group_suffix_need: u8,
+    total_goal_units: u8,
+    affix_entries: Vec<AffixFeatureEntry>,
+    static_features: [f32; 32],
+}
+
+impl NeuralFeatureContext {
+    /// Builds a [`NeuralFeatureContext`] directly from a [`CraftPool`] (allocates once during setup).
+    ///
+    /// # Errors
+    /// Returns [`SolverError`] if the crafting pool is malformed.
+    pub fn from_pool(pool: &CraftPool) -> Result<Self, SolverError> {
+        validate_pool(pool, &CraftSolveConfig::default())?;
+        let cat = CanonicalCatalog::build_internal(pool, false, true)?;
+        Ok(Self::from_catalog(&cat, pool))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn from_catalog(cat: &CanonicalCatalog, pool: &CraftPool) -> Self {
+        let price_scale = pool
+            .prices
+            .divine_to_exalted
+            .max(pool.prices.divine)
+            .max(pool.prices.exalted)
+            .clamp(1.0, 1e9);
+
+        let mut family_slot_by_group: HashMap<u16, AffixSlot> =
+            HashMap::with_capacity(pool.families.len());
+        for fam in &pool.families {
+            family_slot_by_group.insert(fam.mod_group, fam.slot);
+        }
+
+        let required_count = pool.goal.required.len().min(16) as u8;
+        let mut required_prefix_mask = 0u16;
+        let mut required_suffix_mask = 0u16;
+        for (idx, req) in pool.goal.required.iter().take(16).enumerate() {
+            match family_slot_by_group.get(&req.mod_group).copied() {
+                Some(AffixSlot::Suffix) => required_suffix_mask |= 1u16 << idx,
+                _ => required_prefix_mask |= 1u16 << idx,
+            }
+        }
+
+        let mut group_need_total = 0u8;
+        let mut group_prefix_need = 0u8;
+        let mut group_suffix_need = 0u8;
+        for grp in &pool.goal.groups {
+            let need = grp.required_count;
+            group_need_total = group_need_total.saturating_add(need);
+            let all_prefix = !grp.requirements.is_empty()
+                && grp.requirements.iter().all(|r| {
+                    family_slot_by_group.get(&r.mod_group).copied() == Some(AffixSlot::Prefix)
+                });
+            let all_suffix = !grp.requirements.is_empty()
+                && grp.requirements.iter().all(|r| {
+                    family_slot_by_group.get(&r.mod_group).copied() == Some(AffixSlot::Suffix)
+                });
+            if all_prefix {
+                group_prefix_need = group_prefix_need.saturating_add(need);
+            } else if all_suffix {
+                group_suffix_need = group_suffix_need.saturating_add(need);
+            }
+        }
+        let total_goal_units = required_count.saturating_add(group_need_total).max(1);
+
+        // Pre-size with headroom for lazily interned affixes (pending desecration, marks,
+        // fractured/crafted variants) so LAO* rounds never reallocate `affix_entries`.
+        let pool_affix_cap = (cat.affix_defs.len().saturating_mul(3) + 64).max(256);
+        let mut ctx = Self {
+            price_scale,
+            rule_profile: pool.rule_profile,
+            required_prefix_mask,
+            required_suffix_mask,
+            group_need_total,
+            group_prefix_need,
+            group_suffix_need,
+            total_goal_units,
+            affix_entries: Vec::with_capacity(pool_affix_cap),
+            static_features: [0.0f32; 32],
+        };
+        ctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+
+        // Compute standard & desecration goal hit-mass ratios once from the catalog.
+        let mut pref_total = 0.0f64;
+        let mut pref_goal = 0.0f64;
+        let mut suff_total = 0.0f64;
+        let mut suff_goal = 0.0f64;
+        for e in &cat.std_pool {
+            if e.weight <= 0.0 {
+                continue;
+            }
+            let mult = cat
+                .symmetry_classes
+                .get(&e.mod_group)
+                .map_or(1.0, |sc| sc.members.len() as f64);
+            let w = e.weight * mult;
+            let is_g = ctx
+                .affix_entries
+                .get(e.affix_id.as_usize())
+                .is_some_and(|ae| ae.is_goal_tier_match);
+            match e.slot {
+                AffixSlot::Prefix => {
+                    pref_total += w;
+                    if is_g {
+                        pref_goal += w;
+                    }
+                }
+                AffixSlot::Suffix => {
+                    suff_total += w;
+                    if is_g {
+                        suff_goal += w;
+                    }
+                }
+            }
+        }
+
+        let mut d_pref_total = 0.0f64;
+        let mut d_pref_goal = 0.0f64;
+        let mut d_suff_total = 0.0f64;
+        let mut d_suff_goal = 0.0f64;
+        for e in &cat.desec_pool {
+            for &(_, w, _, ref variants) in &e.tiers {
+                if w <= 0.0 {
+                    continue;
+                }
+                let is_g = variants.iter().any(|&(aid, _)| {
+                    ctx.affix_entries
+                        .get(aid.as_usize())
+                        .is_some_and(|ae| ae.is_goal_tier_match)
+                });
+                match e.slot {
+                    AffixSlot::Prefix => {
+                        d_pref_total += w;
+                        if is_g {
+                            d_pref_goal += w;
+                        }
+                    }
+                    AffixSlot::Suffix => {
+                        d_suff_total += w;
+                        if is_g {
+                            d_suff_goal += w;
+                        }
+                    }
+                }
+            }
+        }
+
+        let p_pref = if pref_total > 0.0 {
+            (pref_goal / pref_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p_suff = if suff_total > 0.0 {
+            (suff_goal / suff_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dp_pref = if d_pref_total > 0.0 {
+            (d_pref_goal / d_pref_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dp_suff = if d_suff_total > 0.0 {
+            (d_suff_goal / d_suff_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let log_price = |price: f64| -> f32 {
+            if price.is_finite() && price > 0.0 {
+                ((price / price_scale).ln_1p() / 5.0).clamp(0.0, 4.0) as f32
+            } else {
+                0.0
+            }
+        };
+
+        let cheapest_entry = pool
+            .entry_bases
+            .iter()
+            .filter(|o| !o.symbolic_only && o.price.is_finite() && o.price >= 0.0)
+            .map(|o| o.price)
+            .fold(f64::INFINITY, f64::min);
+        let cheapest_essence = pool
+            .essences
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| {
+                cat.active_essences.get(i).copied().unwrap_or(false)
+                    && e.price.is_finite()
+                    && e.price >= 0.0
+            })
+            .map(|(_, e)| e.price)
+            .fold(f64::INFINITY, f64::min);
+        let has_active_essences = cheapest_essence.is_finite();
+
+        let prefix_goal_total =
+            (required_prefix_mask.count_ones() as u8).saturating_add(group_prefix_need);
+        let suffix_goal_total =
+            (required_suffix_mask.count_ones() as u8).saturating_add(group_suffix_need);
+
+        let sf = &mut ctx.static_features;
+        sf[0] = (f32::from(total_goal_units) / 6.0).min(1.5);
+        sf[1] = (f32::from(prefix_goal_total) / 3.0).min(1.5);
+        sf[2] = (f32::from(suffix_goal_total) / 3.0).min(1.5);
+        sf[3] = if pool.goal.groups.is_empty() {
+            0.0
+        } else {
+            1.0
+        };
+        sf[4] = (f32::from(pool.item_ilvl) / 100.0).min(1.5);
+        sf[5] = p_pref as f32;
+        sf[6] = (-(p_pref.max(1e-6)).ln() / 12.0).clamp(0.0, 1.5) as f32;
+        sf[7] = p_suff as f32;
+        sf[8] = (-(p_suff.max(1e-6)).ln() / 12.0).clamp(0.0, 1.5) as f32;
+        sf[9] = dp_pref as f32;
+        sf[10] = dp_suff as f32;
+        sf[11] = log_price(pool.prices.transmute + pool.prices.augment);
+        sf[12] = log_price(pool.prices.regal);
+        sf[13] = log_price(pool.prices.alchemy);
+        sf[14] = log_price(pool.prices.exalted);
+        sf[15] = log_price(pool.prices.greater_exalted);
+        sf[16] = log_price(pool.prices.perfect_exalted);
+        sf[17] = log_price(pool.prices.chaos);
+        sf[18] = log_price(pool.prices.annul);
+        sf[19] = log_price(pool.prices.fracturing);
+        sf[20] = log_price(pool.prices.abyssal_bone);
+        sf[21] = log_price(pool.prices.ancient_bone);
+        sf[22] = log_price(f64::midpoint(
+            pool.prices.omen_sinistral_exalt,
+            pool.prices.omen_dextral_exalt,
+        ));
+        sf[23] = log_price(pool.prices.omen_greater_exalt);
+        sf[24] = log_price(f64::midpoint(
+            pool.prices.omen_sinistral_annul,
+            pool.prices.omen_dextral_annul,
+        ));
+        sf[25] = log_price(pool.prices.omen_light);
+        sf[26] = log_price(pool.prices.omen_whittling);
+        sf[27] = if cheapest_entry.is_finite() {
+            log_price(cheapest_entry)
+        } else {
+            0.0
+        };
+        sf[28] = if has_active_essences {
+            log_price(cheapest_essence)
+        } else {
+            1.0
+        };
+        sf[29] = if pool.allow_fracturing { 1.0 } else { 0.0 };
+        sf[30] = if pool.allow_desecration { 1.0 } else { 0.0 };
+        sf[31] = 0.25 * f32::from(u8::from(pool.allow_whittling))
+            + 0.25 * f32::from(u8::from(pool.allow_hinekora_lock))
+            + 0.25 * f32::from(u8::from(pool.allow_astrids_creativity))
+            + 0.25 * f32::from(u8::from(has_active_essences));
+
+        ctx
+    }
+
+    /// Appends feature metadata for any newly interned affixes in `affix_defs`.
+    pub fn sync_affix_defs(&mut self, affix_defs: &[AffixDef], goal: &GoalSpec) {
+        if self.affix_entries.len() >= affix_defs.len() {
+            return;
+        }
+        for def in &affix_defs[self.affix_entries.len()..] {
+            let mut req_mask = 0u16;
+            let mut group_req_mask = 0u16;
+            let mut is_goal_match = false;
+            let mut is_goal_tier_match = false;
+            let mut matches_any_goal_group = false;
+
+            if matches!(def.special, AffixSpecial::None) && !def.id.is_empty() {
+                for (idx, req) in goal.required.iter().take(16).enumerate() {
+                    if def.mod_group == req.mod_group {
+                        matches_any_goal_group = true;
+                        if def.tier >= req.min_tier && def.tier <= req.max_tier {
+                            is_goal_tier_match = true;
+                            if req.matches(def) {
+                                is_goal_match = true;
+                                req_mask |= 1u16 << idx;
+                            }
+                        }
+                    }
+                }
+                let mut g_bit = 0usize;
+                for grp in &goal.groups {
+                    for req in &grp.requirements {
+                        if def.mod_group == req.mod_group {
+                            matches_any_goal_group = true;
+                            if def.tier >= req.min_tier && def.tier <= req.max_tier {
+                                is_goal_tier_match = true;
+                                if req.matches(def) {
+                                    is_goal_match = true;
+                                    if g_bit < 16 {
+                                        group_req_mask |= 1u16 << g_bit;
+                                    }
+                                }
+                            }
+                        }
+                        g_bit = g_bit.saturating_add(1);
+                    }
+                }
+            }
+
+            let is_pending_ancient = matches!(
+                def.special,
+                AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Ancient,
+                    ..
+                }
+            );
+            self.affix_entries.push(AffixFeatureEntry {
+                slot_is_suffix: def.slot == AffixSlot::Suffix,
+                is_goal_match,
+                is_goal_tier_match,
+                is_goal_group_low_tier: matches_any_goal_group && !is_goal_tier_match,
+                is_locked: def.is_locked(),
+                is_desecrated: def.is_desecrated(),
+                is_pending_desecrate: def.is_pending_desecrate(),
+                is_pending_ancient,
+                is_crafted: def.counts_as_crafted(),
+                is_mark: def.is_mark_of_abyssal_lord(),
+                ilvl_norm: (f32::from(def.ilvl) / 100.0).clamp(0.0, 1.5),
+                req_mask,
+                group_req_mask,
+            });
+        }
+    }
+}
+
+/// Zero-allocation extraction of all 64 normalized `f32` [`CraftNet`] features from `ItemKey(u128)`.
+#[allow(clippy::too_many_lines)]
+pub fn extract_neural_features(
+    key: ItemKey,
+    ctx: &NeuralFeatureContext,
+    h_admissible: f64,
+    has_restart: bool,
+    out: &mut [f32; CRAFT_NET_INPUT_DIM],
+) {
+    let flags = key.flags();
+    let rarity = flags.rarity();
+    let p = key.prefixes();
+    let s = key.suffixes();
+    let p_cnt = key.prefix_count();
+    let s_cnt = key.suffix_count();
+    let total_mods = p_cnt + s_cnt;
+
+    let mut matched_req_mask = 0u16;
+    let mut group_matched_slots = 0u8;
+    let mut group_matched_p = 0u8;
+    let mut group_matched_s = 0u8;
+    let mut useful_p = 0u8;
+    let mut useful_s = 0u8;
+    let mut junk_p = 0u8;
+    let mut junk_s = 0u8;
+    let mut wrong_tier_blockers = 0u8;
+    let mut needs_divine = 0u8;
+    let mut frac_useful = 0u8;
+    let mut frac_junk = 0u8;
+    let mut has_desecrated = false;
+    let mut has_pending_desec = false;
+    let mut has_pending_ancient = false;
+    let mut has_mark = false;
+    let mut crafted_cnt = 0u8;
+    let mut fracturable_cnt = 0u8;
+    let mut min_rem_junk_ilvl = 2.0f32;
+    let mut min_rem_useful_ilvl = 2.0f32;
+
+    let raw_ids = [p[0], p[1], p[2], s[0], s[1], s[2]];
+    for id in raw_ids {
+        if id.is_empty() {
+            continue;
+        }
+        let Some(&entry) = ctx.affix_entries.get(id.as_usize()) else {
+            continue;
+        };
+        matched_req_mask |= entry.req_mask;
+        if entry.group_req_mask != 0 {
+            group_matched_slots = group_matched_slots.saturating_add(1);
+            if entry.slot_is_suffix {
+                group_matched_s = group_matched_s.saturating_add(1);
+            } else {
+                group_matched_p = group_matched_p.saturating_add(1);
+            }
+        }
+        if entry.is_desecrated {
+            has_desecrated = true;
+        } else {
+            fracturable_cnt = fracturable_cnt.saturating_add(1);
+        }
+        if entry.is_pending_desecrate {
+            has_pending_desec = true;
+        }
+        if entry.is_pending_ancient {
+            has_pending_ancient = true;
+        }
+        if entry.is_mark {
+            has_mark = true;
+        }
+        if entry.is_crafted {
+            crafted_cnt = crafted_cnt.saturating_add(1);
+        }
+
+        let is_useful = entry.is_goal_match || (!entry.is_locked && entry.is_goal_tier_match);
+        if entry.is_goal_tier_match && !entry.is_goal_match && !entry.is_locked {
+            needs_divine = needs_divine.saturating_add(1);
+        }
+        if entry.is_goal_group_low_tier {
+            wrong_tier_blockers = wrong_tier_blockers.saturating_add(1);
+        }
+        if !entry.is_pending_desecrate {
+            if is_useful {
+                if entry.slot_is_suffix {
+                    useful_s = useful_s.saturating_add(1);
+                } else {
+                    useful_p = useful_p.saturating_add(1);
+                }
+                if entry.is_locked {
+                    frac_useful = frac_useful.saturating_add(1);
+                } else if entry.ilvl_norm < min_rem_useful_ilvl {
+                    min_rem_useful_ilvl = entry.ilvl_norm;
+                }
+            } else {
+                if entry.slot_is_suffix {
+                    junk_s = junk_s.saturating_add(1);
+                } else {
+                    junk_p = junk_p.saturating_add(1);
+                }
+                if entry.is_locked {
+                    frac_junk = frac_junk.saturating_add(1);
+                } else if entry.ilvl_norm < min_rem_junk_ilvl {
+                    min_rem_junk_ilvl = entry.ilvl_norm;
+                }
+            }
+        }
+    }
+
+    let matched_req_cnt = matched_req_mask.count_ones() as u8;
+    let matched_grp_cnt = group_matched_slots.min(ctx.group_need_total);
+    let matched_total = matched_req_cnt
+        .saturating_add(matched_grp_cnt)
+        .min(ctx.total_goal_units);
+    let missing_total = ctx.total_goal_units.saturating_sub(matched_total);
+
+    let missing_req_p = (ctx.required_prefix_mask & !matched_req_mask).count_ones() as u8;
+    let missing_req_s = (ctx.required_suffix_mask & !matched_req_mask).count_ones() as u8;
+    let missing_grp_p = ctx.group_prefix_need.saturating_sub(group_matched_p);
+    let missing_grp_s = ctx.group_suffix_need.saturating_sub(group_matched_s);
+    let missing_p = missing_req_p.saturating_add(missing_grp_p);
+    let missing_s = missing_req_s.saturating_add(missing_grp_s);
+
+    let frac_min_ok = if ctx.rule_profile.desecrated_counts_for_fracture_min() {
+        total_mods >= 4 && fracturable_cnt >= 1
+    } else {
+        fracturable_cnt >= 4
+    };
+    let can_fracture_now = rarity == Rarity::Rare
+        && !flags.has_fractured()
+        && !flags.is_corrupted()
+        && !flags.is_mirrored()
+        && frac_min_ok;
+
+    let has_rem_junk = min_rem_junk_ilvl <= 1.5;
+    let whittling_targets_junk = if !has_rem_junk {
+        0.0
+    } else if min_rem_junk_ilvl + 1e-4 < min_rem_useful_ilvl {
+        1.0
+    } else if (min_rem_junk_ilvl - min_rem_useful_ilvl).abs() <= 1e-4 {
+        0.5
+    } else {
+        0.0
+    };
+
+    let h_log_norm = if h_admissible.is_finite() && h_admissible >= 0.0 {
+        ((h_admissible / ctx.price_scale).ln_1p() / 10.0).clamp(0.0, 3.0) as f32
+    } else {
+        1.5
+    };
+
+    out[0] = if rarity == Rarity::Normal { 1.0 } else { 0.0 };
+    out[1] = if rarity == Rarity::Magic { 1.0 } else { 0.0 };
+    out[2] = if rarity == Rarity::Rare { 1.0 } else { 0.0 };
+    out[3] = (p_cnt as f32) / 3.0;
+    out[4] = (s_cnt as f32) / 3.0;
+    out[5] = (total_mods as f32) / 6.0;
+    out[6] = ((3usize.saturating_sub(p_cnt)) as f32) / 3.0;
+    out[7] = ((3usize.saturating_sub(s_cnt)) as f32) / 3.0;
+    out[8] = f32::from(matched_total) / f32::from(ctx.total_goal_units);
+    out[9] = (f32::from(missing_total) / 6.0).min(1.5);
+    out[10] = (f32::from(missing_p) / 3.0).min(1.5);
+    out[11] = (f32::from(missing_s) / 3.0).min(1.5);
+    out[12] = f32::from(useful_p) / 3.0;
+    out[13] = f32::from(useful_s) / 3.0;
+    out[14] = f32::from(junk_p) / 3.0;
+    out[15] = f32::from(junk_s) / 3.0;
+    out[16] = f32::from(wrong_tier_blockers) / 6.0;
+    out[17] = f32::from(needs_divine) / 6.0;
+    out[18] = if flags.has_fractured() { 1.0 } else { 0.0 };
+    out[19] = (f32::from(frac_useful) / 2.0).min(1.5);
+    out[20] = (f32::from(frac_junk) / 2.0).min(1.5);
+    out[21] = if has_desecrated { 1.0 } else { 0.0 };
+    out[22] = if has_pending_desec { 1.0 } else { 0.0 };
+    out[23] = if has_pending_ancient { 1.0 } else { 0.0 };
+    out[24] = if has_mark { 1.0 } else { 0.0 };
+    out[25] = (f32::from(crafted_cnt) / 2.0).min(1.5);
+    out[26] = if flags.is_astrid_socketed() { 1.0 } else { 0.0 };
+    out[27] = if can_fracture_now { 1.0 } else { 0.0 };
+    out[28] = if has_rem_junk { min_rem_junk_ilvl } else { 1.0 };
+    out[29] = whittling_targets_junk;
+    out[30] = h_log_norm;
+    out[31] = if has_restart { 1.0 } else { 0.0 };
+    out[32..CRAFT_NET_INPUT_DIM].copy_from_slice(&ctx.static_features);
+}
+
+/// Zero-allocation in-place neural fringe reranking used by LAO* frontier expansion.
+///
+/// Caller must pre-allocate `scored_buf` with capacity `>= fringe.len()` once before the LAO*
+/// loop. Performs feature extraction, [`CraftNet::infer`], unstable sort, and in-place writeback
+/// with **0 heap allocations**.
+#[allow(clippy::too_many_arguments)]
+pub fn rerank_fringe_zero_alloc(
+    fringe: &mut [u32],
+    states: &[ItemKey],
+    goal: &GoalSpec,
+    affix_defs: &[AffixDef],
+    net: &CraftNet,
+    nctx: &NeuralFeatureContext,
+    has_hub: bool,
+    mut eval_h: impl FnMut(u32, ItemKey) -> f64,
+    feats_buf: &mut [f32; CRAFT_NET_INPUT_DIM],
+    scored_buf: &mut Vec<(f64, u8, u8, u32)>,
+    guide_stats: &mut NeuralGuideStats,
+) {
+    if fringe.len() > scored_buf.capacity() {
+        // Never reallocate on a wider-than-budgeted fringe: fall back to zero-alloc in-place sort.
+        fringe.sort_unstable_by_key(|&sid| {
+            let (m, j) = goal_progress_priority(goal, states[sid as usize], affix_defs);
+            (m, j, sid)
+        });
+        return;
+    }
+    scored_buf.clear();
+    for &sid in fringe.iter() {
+        let key = states[sid as usize];
+        let (m, j) = goal_progress_priority(goal, key, affix_defs);
+        let h_s = eval_h(sid, key);
+        extract_neural_features(key, nctx, h_s, has_hub, feats_buf);
+        let out = net.infer(feats_buf);
+        guide_stats.states_scored = guide_stats.states_scored.saturating_add(1);
+        let v_hat = f64::from(out.v_log).exp_m1() * nctx.price_scale;
+        // Blend admissible lower bound with neural cost-to-go prediction without
+        // ever underestimating below provable `h_admissible`.
+        let prio_cost = if h_s.is_finite() {
+            h_s.max(v_hat)
+        } else {
+            v_hat
+        };
+        scored_buf.push((prio_cost, m, j, sid));
+    }
+    if !scored_buf.is_empty() {
+        guide_stats.neural_warm_start_used = true;
+    }
+    scored_buf.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    if scored_buf
+        .windows(2)
+        .any(|w| (w[0].1, w[0].2, w[0].3) > (w[1].1, w[1].2, w[1].3))
+    {
+        guide_stats.fringe_reranks = guide_stats.fringe_reranks.saturating_add(1);
+    }
+    for (slot, &(_, _, _, sid)) in fringe.iter_mut().zip(scored_buf.iter()) {
+        *slot = sid;
+    }
+}
+
+struct TrainingGraphCapture {
+    ctx: NeuralFeatureContext,
+    state_h: Vec<f64>,
+    state_is_synthetic: Vec<bool>,
+    state_expanded: Vec<bool>,
+    fully_expanded: bool,
+    has_hub: bool,
+}
+
+/// Solves a crafting problem with exact Bellman SSP and extracts supervised `(V*, π*)`
+/// [`TrainingSample`]s for offline [`CraftNet`] training.
+///
+/// Rejects truncated graphs (`built.truncated`) so only exact, non-truncated MDPs emit training
+/// labels. Policy targets come directly from the solver's certified optimal policy `scratch.policy`
+/// rather than 1-step Q-value tolerance matching.
+///
+/// # Errors
+/// Returns [`SolverError`] if validation, graph construction, or SSP solving fails.
+pub fn extract_training_samples(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    max_samples: usize,
+) -> Result<Vec<TrainingSample>, SolverError> {
+    if max_samples == 0 {
+        return Ok(Vec::new());
+    }
+    let mut exact_cfg = config.clone();
+    exact_cfg.convergence_rel_gap = 0.0;
+    let mut capture_slot: Option<TrainingGraphCapture> = None;
+    let built =
+        build_wand_craft_graph_core(pool, &exact_cfg, &[], true, None, Some(&mut capture_slot))?;
+    if built.truncated {
+        return Ok(Vec::new());
+    }
+    let Some(capture) = capture_slot else {
+        return Ok(Vec::new());
+    };
+    if !capture.fully_expanded {
+        return Ok(Vec::new());
+    }
+    extract_training_samples_from_solved_graph(
+        &built.graph,
+        &built.action_meta,
+        &capture,
+        config.ssp_config,
+        max_samples,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_training_samples_from_solved_graph(
+    graph: &CraftGraph,
+    action_meta: &[ActionMeta],
+    capture: &TrainingGraphCapture,
+    ssp_config: SspConfig,
+    max_samples: usize,
+) -> Result<Vec<TrainingSample>, SolverError> {
+    if max_samples == 0 {
+        return Ok(Vec::new());
+    }
+    let n = graph.num_states();
+    let mut scratch = SolverScratch::for_graph(graph, 0);
+    let _sol = solve_ssp(graph, 0.0, ssp_config, &mut scratch)?;
+    let mut totals = vec![0.0f64; graph.num_currencies()];
+    let br_ok = compute_currency_breakdown_from_scratch(graph, &mut scratch, &mut totals).is_ok();
+    if !capture.fully_expanded && !br_ok {
+        return Ok(Vec::new());
+    }
+
+    let values = scratch.values(n);
+    let policy = scratch.policy(n);
+    let visits = scratch.visits(n);
+
+    let mut candidates: Vec<(f64, u32)> = Vec::new();
+    for sid_u in (FIRST_ITEM_STATE as usize)..n {
+        if graph.is_goal[sid_u]
+            || capture
+                .state_is_synthetic
+                .get(sid_u)
+                .copied()
+                .unwrap_or(false)
+            || !capture.state_expanded.get(sid_u).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let v_star = values[sid_u];
+        if !v_star.is_finite() || v_star < 0.0 {
+            continue;
+        }
+        let opt_act = policy[sid_u];
+        if opt_act == ACTION_NONE || opt_act == ACTION_SALVAGE {
+            continue;
+        }
+        let start_a = graph.state_action_offsets[sid_u] as usize;
+        let end_a = graph.state_action_offsets[sid_u + 1] as usize;
+        let opt_idx = opt_act as usize;
+        if start_a >= end_a || opt_idx < start_a || opt_idx >= end_a {
+            continue;
+        }
+        let vis = visits.get(sid_u).copied().unwrap_or(0.0);
+        let vis_clean = if vis.is_finite() && vis > 0.0 {
+            vis
+        } else {
+            0.0
+        };
+        // On LAO*-certified (not fully expanded) graphs, only states visited under the closed
+        // optimal policy envelope are guaranteed exact `V*(s) == V_upper(s)`.
+        if !capture.fully_expanded && vis_clean <= 0.0 {
+            continue;
+        }
+        candidates.push((vis_clean, sid_u as u32));
+    }
+
+    if candidates.len() > max_samples {
+        // Keep highest-visit optimal-trajectory states first, then stride evenly across the rest.
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let keep_top = max_samples / 2;
+        let rest_need = max_samples - keep_top;
+        let rest_len = candidates.len() - keep_top;
+        let mut selected = Vec::with_capacity(max_samples);
+        selected.extend_from_slice(&candidates[..keep_top]);
+        if rest_need > 0 && rest_len > 0 {
+            for k in 0..rest_need {
+                let idx = keep_top + (k * rest_len) / rest_need;
+                selected.push(candidates[idx]);
+            }
+        }
+        candidates = selected;
+    }
+
+    let mut samples = Vec::with_capacity(candidates.len());
+    for (_, sid) in candidates {
+        let sid_u = sid as usize;
+        let v_star = values[sid_u];
+        let start_a = graph.state_action_offsets[sid_u] as usize;
+        let end_a = graph.state_action_offsets[sid_u + 1] as usize;
+        let opt_idx = policy[sid_u] as usize;
+
+        let mut action_mask = [false; CRAFT_NET_ACTION_FAMILIES];
+        for a_idx in start_a..end_a {
+            if !graph.action_outcomes(&graph.actions[a_idx]).is_empty() {
+                let fam = classify_action_id(&action_meta[a_idx].id).index();
+                action_mask[fam] = true;
+            }
+        }
+        let opt_fam = classify_action_id(&action_meta[opt_idx].id).index();
+        action_mask[opt_fam] = true;
+
+        let mut target_action_probs = [0.0f32; CRAFT_NET_ACTION_FAMILIES];
+        target_action_probs[opt_fam] = 1.0;
+
+        let mut features = [0.0f32; CRAFT_NET_INPUT_DIM];
+        let h_s = capture.state_h.get(sid_u).copied().unwrap_or(0.0);
+        extract_neural_features(
+            graph.states[sid_u],
+            &capture.ctx,
+            h_s,
+            capture.has_hub,
+            &mut features,
+        );
+        let target_v_log = ((v_star / capture.ctx.price_scale).ln_1p()).clamp(0.0, 30.0) as f32;
+        samples.push(TrainingSample {
+            features,
+            target_v_log,
+            target_action_probs,
+            action_mask,
+        });
+    }
+
+    Ok(samples)
+}
+
 /// Builds the bounded canonical `PoE` 2 Wand crafting MDP graph from `pool` and `config`.
 ///
 /// All heap allocations happen here during setup; solving the returned [`BuiltWandGraph::graph`]
@@ -6940,13 +7741,31 @@ fn build_wand_craft_graph_with_desec_evals(
     build_wand_craft_graph_internal(pool, config, desecration_eval_choices, true, None)
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_wand_craft_graph_internal(
     pool: &CraftPool,
     config: &CraftSolveConfig,
     desecration_eval_choices: &[CopilotDesecrationChoice],
     enable_symmetry_merging: bool,
     progress: Option<&SolveProgressShared>,
+) -> Result<BuiltWandGraph, SolverError> {
+    build_wand_craft_graph_core(
+        pool,
+        config,
+        desecration_eval_choices,
+        enable_symmetry_merging,
+        progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_wand_craft_graph_core(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    desecration_eval_choices: &[CopilotDesecrationChoice],
+    enable_symmetry_merging: bool,
+    progress: Option<&SolveProgressShared>,
+    training_capture: Option<&mut Option<TrainingGraphCapture>>,
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
     let build_started = Instant::now();
@@ -7425,6 +8244,51 @@ fn build_wand_craft_graph_internal(
     let heuristic = AdmissibleHeuristic::build(pool, config, &cat, &hub_entry_offers);
     let mut lao_ws = LaoWorkspace::new();
 
+    // Optional zero-hallucination CraftNet guide (NEVER alters h_admissible, L, or certification).
+    let neural_net = if config.use_neural_guide {
+        CraftNet::active()
+    } else {
+        None
+    };
+    let mut neural_ctx = if neural_net.is_some() || training_capture.is_some() {
+        Some(NeuralFeatureContext::from_catalog(&cat, pool))
+    } else {
+        None
+    };
+    let mut neural_feats_buf = [0.0f32; CRAFT_NET_INPUT_DIM];
+    // Bound pre-allocated CraftNet ranking buffers by BOTH `max_states` and `max_memory_bytes`
+    // (at most 1/16 of memory budget and 8,192 entries ~640 KiB total) so extreme `max_states`
+    // (even `usize::MAX`) or tight `max_memory_bytes` (e.g. 24 KiB) never over-allocate or panic;
+    // wider fringes fall back cleanly to the zero-alloc in-place sort.
+    let neural_rank_bytes_per_slot = std::mem::size_of::<(f64, u8, u8, usize, u32)>() * 2
+        + std::mem::size_of::<(f64, u32)>()
+        + std::mem::size_of::<(f64, u8, u8, u32)>();
+    let neural_mem_cap = if config.max_memory_bytes > 0 {
+        (config.max_memory_bytes / 16) / neural_rank_bytes_per_slot.max(1)
+    } else {
+        8_192
+    };
+    let neural_init_cap = if neural_net.is_some() {
+        config.max_states.min(neural_mem_cap).min(8_192)
+    } else {
+        0
+    };
+    let mut neural_extra_buf: Vec<(f64, u8, u8, usize, u32)> = Vec::with_capacity(neural_init_cap);
+    let mut neural_broad_buf: Vec<(f64, u8, u8, usize, u32)> = Vec::with_capacity(neural_init_cap);
+    let mut neural_lock_buf: Vec<(f64, u32)> = Vec::with_capacity(neural_init_cap);
+    let mut neural_fringe_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(neural_init_cap);
+    let mut neural_stats = NeuralGuideStats {
+        enabled: neural_net.is_some(),
+        model_version: if neural_net.is_some() {
+            CRAFT_NET_VERSION
+        } else {
+            0
+        },
+        states_scored: 0,
+        fringe_reranks: 0,
+        neural_warm_start_used: false,
+    };
+
     // Sync state-tracking arrays for all registered root states.
     if state_expanded.len() < states.len() {
         state_expanded.resize(states.len(), false);
@@ -7497,6 +8361,9 @@ fn build_wand_craft_graph_internal(
     let mut extra_batch_next: Vec<(usize, u32)> = Vec::new();
     let mut broad_batch_next: Vec<(usize, u32)> = Vec::new();
     let mut lock_batch_next: Vec<u32> = Vec::new();
+    let mut extra_batch: Vec<(usize, u32)> = Vec::new();
+    let mut batch: Vec<(usize, u32)> = Vec::new();
+    let mut lock_batch: Vec<u32> = Vec::new();
     let mut seed_done = !lao_mode;
     let mut seed_expanded = 0usize;
     let mut lao_round = 0u32;
@@ -10287,24 +11154,72 @@ fn build_wand_craft_graph_internal(
         if lao_mode {
             seed_done = true;
         }
-        let mut extra_batch = if lao_mode {
-            std::mem::take(&mut extra_batch_next)
+        extra_batch.clear();
+        if lao_mode {
+            std::mem::swap(&mut extra_batch, &mut extra_batch_next);
         } else {
-            std::mem::take(&mut pass2_rare_extra)
-        };
-        let mut batch = if lao_mode {
-            std::mem::take(&mut broad_batch_next)
+            std::mem::swap(&mut extra_batch, &mut pass2_rare_extra);
+        }
+        batch.clear();
+        if lao_mode {
+            std::mem::swap(&mut batch, &mut broad_batch_next);
         } else {
-            std::mem::take(&mut pass2_broad)
-        };
-        let lock_batch = std::mem::take(&mut lock_batch_next);
+            std::mem::swap(&mut batch, &mut pass2_broad);
+        }
+        lock_batch.clear();
+        std::mem::swap(&mut lock_batch, &mut lock_batch_next);
 
-        extra_batch.sort_unstable_by_key(|&(_, sid)| {
-            let (m, j) = goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
-            (m, j, sid)
-        });
+        if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut())
+            && extra_batch.len() <= neural_extra_buf.capacity()
+        {
+            nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+            if extra_batch.len() > 1 {
+                neural_extra_buf.clear();
+                for &(r_idx, sid) in &extra_batch {
+                    let key = states[sid as usize];
+                    let (m, j) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+                    let h_s = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
+                    extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
+                    let out = net.infer(&neural_feats_buf);
+                    neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
+                    let logit = out.action_logits[NeuralActionFamily::DesecrateBone.index()]
+                        .max(out.action_logits[NeuralActionFamily::FractureLockAstrid.index()]);
+                    let score = f64::from(out.v_log) - 0.35 * f64::from(logit);
+                    neural_extra_buf.push((score, m, j, r_idx, sid));
+                }
+                neural_extra_buf.sort_unstable_by(|a, b| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.4.cmp(&b.4))
+                });
+                let reordered = neural_extra_buf
+                    .windows(2)
+                    .any(|w| (w[0].1, w[0].2, w[0].4) > (w[1].1, w[1].2, w[1].4));
+                if reordered {
+                    neural_stats.fringe_reranks = neural_stats.fringe_reranks.saturating_add(1);
+                }
+                for (slot, &(_, _, _, r, sid)) in
+                    extra_batch.iter_mut().zip(neural_extra_buf.iter())
+                {
+                    *slot = (r, sid);
+                }
+            } else {
+                extra_batch.sort_unstable_by_key(|&(_, sid)| {
+                    let (m, j) =
+                        goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
+                    (m, j, sid)
+                });
+            }
+        } else {
+            extra_batch.sort_unstable_by_key(|&(_, sid)| {
+                let (m, j) =
+                    goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
+                (m, j, sid)
+            });
+        }
         extra_batch.dedup_by_key(|x| x.1);
-        for (root_idx, sid) in extra_batch {
+        for &(root_idx, sid) in &extra_batch {
             if total_outcomes >= config.max_outcomes
                 || !mem_ok_graph(states.len(), total_outcomes)
                 || !time_ok(build_started, config.max_build_ms)
@@ -10843,10 +11758,52 @@ fn build_wand_craft_graph_internal(
                 state_pending_lock.resize(states.len(), false);
             }
         }
-        batch.sort_unstable_by_key(|&(_, sid)| {
-            let (m, j) = goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
-            (m, j, sid)
-        });
+        if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut())
+            && batch.len() <= neural_broad_buf.capacity()
+        {
+            nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+            if batch.len() > 1 {
+                neural_broad_buf.clear();
+                for &(r_idx, sid) in &batch {
+                    let key = states[sid as usize];
+                    let (m, j) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+                    let h_s = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
+                    extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
+                    let out = net.infer(&neural_feats_buf);
+                    neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
+                    let broad_logit = out.action_logits[NeuralActionFamily::GreaterExalt.index()];
+                    let score = f64::from(out.v_log) - 0.35 * f64::from(broad_logit);
+                    neural_broad_buf.push((score, m, j, r_idx, sid));
+                }
+                neural_broad_buf.sort_unstable_by(|a, b| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.4.cmp(&b.4))
+                });
+                let reordered = neural_broad_buf
+                    .windows(2)
+                    .any(|w| (w[0].1, w[0].2, w[0].4) > (w[1].1, w[1].2, w[1].4));
+                if reordered {
+                    neural_stats.fringe_reranks = neural_stats.fringe_reranks.saturating_add(1);
+                }
+                for (slot, &(_, _, _, r, sid)) in batch.iter_mut().zip(neural_broad_buf.iter()) {
+                    *slot = (r, sid);
+                }
+            } else {
+                batch.sort_unstable_by_key(|&(_, sid)| {
+                    let (m, j) =
+                        goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
+                    (m, j, sid)
+                });
+            }
+        } else {
+            batch.sort_unstable_by_key(|&(_, sid)| {
+                let (m, j) =
+                    goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
+                (m, j, sid)
+            });
+        }
         batch.dedup_by_key(|x| x.1);
         let exalt_tiers = [
             (
@@ -10871,7 +11828,7 @@ fn build_wand_craft_graph_internal(
                 "Сфера возвышения",
             ),
         ];
-        for (root_idx, sid) in batch {
+        for &(root_idx, sid) in &batch {
             if total_outcomes >= config.max_outcomes
                 || !mem_ok_graph(states.len(), total_outcomes)
                 || !time_ok(build_started, config.max_build_ms)
@@ -11337,7 +12294,33 @@ fn build_wand_craft_graph_internal(
 
         // Expand LAO*-requested Hinekora's Lock previews (only on states where `π_opt` selected Lock!).
         if let (Some(lock_cid), Some(reset_cid)) = (lock_cid_opt, reset_cid_opt) {
-            for sid in lock_batch {
+            if lock_batch.len() > 1
+                && lock_batch.len() <= neural_lock_buf.capacity()
+                && let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut())
+            {
+                nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+                neural_lock_buf.clear();
+                for &sid in &lock_batch {
+                    let key = states[sid as usize];
+                    let h_s = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
+                    extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
+                    let out = net.infer(&neural_feats_buf);
+                    neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
+                    let lock_logit =
+                        out.action_logits[NeuralActionFamily::FractureLockAstrid.index()];
+                    let score = f64::from(out.v_log) - 0.35 * f64::from(lock_logit);
+                    neural_lock_buf.push((score, sid));
+                }
+                neural_lock_buf
+                    .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                if neural_lock_buf.windows(2).any(|w| w[0].1 > w[1].1) {
+                    neural_stats.fringe_reranks = neural_stats.fringe_reranks.saturating_add(1);
+                }
+                for (slot, &(_, sid)) in lock_batch.iter_mut().zip(neural_lock_buf.iter()) {
+                    *slot = sid;
+                }
+            }
+            for &sid in &lock_batch {
                 if total_outcomes >= config.max_outcomes
                     || !mem_ok_graph(states.len(), total_outcomes)
                     || !time_ok(build_started, config.max_build_ms)
@@ -11861,11 +12844,31 @@ fn build_wand_craft_graph_internal(
                 }
                 lock_batch_next.extend(guide_round.lock_states);
                 let mut fringe = guide_round.fringe_states;
-                fringe.sort_unstable_by_key(|&sid| {
-                    let (m, j) =
-                        goal_progress_priority(&pool.goal, states[sid as usize], &cat.affix_defs);
-                    (m, j, sid)
-                });
+                if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut()) {
+                    nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+                    rerank_fringe_zero_alloc(
+                        &mut fringe,
+                        &states,
+                        &pool.goal,
+                        &cat.affix_defs,
+                        net,
+                        nctx,
+                        has_hub,
+                        |_, key| heuristic.eval_h(&pool.goal, key, &cat.affix_defs),
+                        &mut neural_feats_buf,
+                        &mut neural_fringe_buf,
+                        &mut neural_stats,
+                    );
+                } else {
+                    fringe.sort_unstable_by_key(|&sid| {
+                        let (m, j) = goal_progress_priority(
+                            &pool.goal,
+                            states[sid as usize],
+                            &cat.affix_defs,
+                        );
+                        (m, j, sid)
+                    });
+                }
                 fringe.truncate(round_expand_batch);
                 // Push in reverse so `pass1_queue.pop()` expands best `(missing, junk)` first.
                 for sid in fringe.into_iter().rev() {
@@ -12261,6 +13264,31 @@ fn build_wand_craft_graph_internal(
     };
     let final_truncated = !final_certified;
 
+    if let Some(cap_slot) = training_capture
+        && let Some(mut nctx) = neural_ctx
+    {
+        nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+        let mut state_h = vec![0.0f64; graph.states.len()];
+        for (sid_u, &key) in graph
+            .states
+            .iter()
+            .enumerate()
+            .skip(FIRST_ITEM_STATE as usize)
+        {
+            if !state_is_synthetic.get(sid_u).copied().unwrap_or(false) {
+                state_h[sid_u] = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
+            }
+        }
+        *cap_slot = Some(TrainingGraphCapture {
+            ctx: nctx,
+            state_h,
+            state_is_synthetic,
+            state_expanded,
+            fully_expanded,
+            has_hub,
+        });
+    }
+
     Ok(BuiltWandGraph {
         explored_states: n_states,
         truncated: final_truncated,
@@ -12270,6 +13298,7 @@ fn build_wand_craft_graph_internal(
         } else {
             None
         },
+        neural_stats,
         graph,
         affix_defs: cat.affix_defs,
         affix_labels: cat.affix_labels,
@@ -14522,6 +15551,7 @@ pub fn solve_wand_craft_with_progress(
         certified_optimal,
         lower_bound_cost,
         optimality_gap_pct,
+        neural_stats: built.neural_stats,
         strategies,
         entry_break_evens,
         discovered_techniques,
@@ -23900,5 +24930,403 @@ mod tests {
             built.truncated,
             "tight 700 B budget must cleanly flag truncation when refusing resolve_desecration_roll children"
         );
+    }
+
+    #[test]
+    fn extract_training_samples_rejects_truncated_graph() {
+        // P1 #1 regression: tight `max_states = 16` truncates the graph and MUST return 0 samples
+        // (never emitting bogus emergency-Restart labels from truncated/unexpanded states).
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                r1_family(
+                    10,
+                    "Spell Damage",
+                    AffixSlot::Prefix,
+                    0b11,
+                    1,
+                    400.0,
+                    300.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "Cast Speed",
+                    AffixSlot::Suffix,
+                    0b01,
+                    1,
+                    350.0,
+                    300.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    30,
+                    "Spell Crit",
+                    AffixSlot::Suffix,
+                    0b01,
+                    1,
+                    300.0,
+                    250.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    40,
+                    "Mana",
+                    AffixSlot::Prefix,
+                    0b100,
+                    1,
+                    1_200.0,
+                    400.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    50,
+                    "Light Radius",
+                    AffixSlot::Suffix,
+                    0b1000,
+                    1,
+                    1_000.0,
+                    350.0,
+                    LichTarget::None,
+                ),
+            ],
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            entry_bases: vec![EntryBaseOffer {
+                id: "white_wand".to_owned(),
+                name_en: "White Wand".to_owned(),
+                name_ru: "Белый жезл".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 5.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }],
+            goal: GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 30,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: Vec::new(),
+                allowed_bases: vec![1],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+        };
+
+        let tight_cfg = CraftSolveConfig {
+            max_states: 16,
+            max_outcomes: 50_000,
+            max_build_ms: 0,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &tight_cfg).unwrap();
+        assert!(
+            built.truncated,
+            "test fixture must be truncated at max_states=16"
+        );
+        let samples = extract_training_samples(&pool, &tight_cfg, 500).unwrap();
+        assert!(
+            samples.is_empty(),
+            "truncated graph MUST emit 0 training samples (got {})",
+            samples.len()
+        );
+    }
+
+    #[test]
+    fn extract_training_samples_uses_exact_policy_ignoring_self_loop_tolerance() {
+        // P1 #2 regression: 5-state graph where state 3 has:
+        //  - `"restart"` (100 Ex -> HUB -> State 4 -> GOAL) => true optimal V*(3) = 100.0 Ex
+        //  - `"chaos"` (`c = 1e-6`, `1 - 1e-12` self-loop, `1e-12` -> GOAL) => true cost = 1_000_000 Ex!
+        // Under the old 1-step Q-value tolerance (`1e-7 * 100 = 1e-5`), `q_chaos = 100 + 1e-6 - 1e-10`
+        // falsely tied `Restart` and assigned 0.5 weight to `PlainChaos`. Using `scratch.policy[s]`
+        // MUST assign `1.0` to `Restart` and `0.0` to `PlainChaos`!
+        let graph = CraftGraph {
+            states: vec![ItemKey::default(); 5],
+            is_goal: vec![false, false, true, false, false],
+            salvage_value: vec![NO_SALVAGE; 5],
+            state_action_offsets: vec![0, 1, 2, 2, 4, 5],
+            actions: vec![
+                // State 0 (START) -> State 3
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // State 1 (HUB) -> State 4 (cost 100 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 2,
+                },
+                // State 3 action 0: Restart (0 Ex -> HUB, total 100 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 2,
+                    outcome_end: 3,
+                },
+                // State 3 action 1: PlainChaos (1e-6 Ex, p=1e-12 -> GOAL => 1,000,000 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 5,
+                },
+                // State 4 -> GOAL (cost 0 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 5,
+                    outcome_end: 6,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 1.0 - 1e-12,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1e-12,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![0.0, 100.0, 1e-6],
+            start_state: START_STATE,
+            goal_state: GOAL_STATE,
+        };
+        let meta = |id: &str| ActionMeta {
+            id: id.to_owned(),
+            name_en: id.to_owned(),
+            name_ru: id.to_owned(),
+            entry_offer_id: None,
+        };
+        let action_meta = vec![
+            meta("continue_current"),
+            meta("buy_finished"),
+            meta("restart"),
+            meta("chaos"),
+            meta("exalt"),
+        ];
+        let ctx = NeuralFeatureContext {
+            price_scale: 100.0,
+            rule_profile: RuleProfile::Patch05,
+            required_prefix_mask: 0,
+            required_suffix_mask: 0,
+            group_need_total: 0,
+            group_prefix_need: 0,
+            group_suffix_need: 0,
+            total_goal_units: 1,
+            affix_entries: Vec::new(),
+            static_features: [0.0f32; 32],
+        };
+        let capture = TrainingGraphCapture {
+            ctx,
+            state_h: vec![0.0; 5],
+            state_is_synthetic: vec![false, false, false, false, true],
+            state_expanded: vec![true; 5],
+            fully_expanded: true,
+            has_hub: true,
+        };
+
+        let samples = extract_training_samples_from_solved_graph(
+            &graph,
+            &action_meta,
+            &capture,
+            SspConfig::default(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(samples.len(), 1, "expected exactly state 3 sample");
+        let s3 = &samples[0];
+        let restart_idx = NeuralActionFamily::Restart.index();
+        let chaos_idx = NeuralActionFamily::PlainChaos.index();
+        assert!(s3.action_mask[restart_idx]);
+        assert!(s3.action_mask[chaos_idx]);
+        assert!(
+            (s3.target_action_probs[restart_idx] - 1.0).abs() < 1e-6,
+            "Restart must receive probability 1.0, got {}",
+            s3.target_action_probs[restart_idx]
+        );
+        assert!(
+            s3.target_action_probs[chaos_idx].abs() < 1e-6,
+            "1M Ex PlainChaos self-loop must receive probability 0.0, got {}",
+            s3.target_action_probs[chaos_idx]
+        );
+    }
+
+    #[test]
+    fn craft_net_ranking_buffers_respect_tight_memory_cap_and_usize_max_states() {
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                r1_family(
+                    10,
+                    "Spell Damage",
+                    AffixSlot::Prefix,
+                    0b11,
+                    1,
+                    300.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    11,
+                    "Junk Prefix",
+                    AffixSlot::Prefix,
+                    0b100,
+                    1,
+                    700.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "Cast Speed",
+                    AffixSlot::Suffix,
+                    0b01,
+                    1,
+                    300.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "Junk Suffix",
+                    AffixSlot::Suffix,
+                    0b1000,
+                    1,
+                    700.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            entry_bases: vec![EntryBaseOffer {
+                id: "white".to_owned(),
+                name_en: "White".to_owned(),
+                name_ru: "Обычный".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 5.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }],
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: Vec::new(),
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 1.0,
+            allow_lich_omens: false,
+            allow_legacy_omens: false,
+            allow_astrids_creativity: false,
+            has_rerollable_implicit: false,
+        };
+        let cfg = CraftSolveConfig {
+            max_states: usize::MAX,
+            max_outcomes: 100_000,
+            max_memory_bytes: 24 * 1024,
+            use_neural_guide: true,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg)
+            .expect("usize::MAX max_states + 24 KiB memory cap must not panic with CraftNet");
+        assert!(built.explored_states >= FIRST_ITEM_STATE as usize);
     }
 }

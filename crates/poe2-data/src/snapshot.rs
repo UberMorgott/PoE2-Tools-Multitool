@@ -417,6 +417,29 @@ impl CatalogStore {
         Ok(Self { db_path, conn })
     }
 
+    /// Opens an existing SQLite catalog file directly in read-only mode without creating
+    /// sibling files or mutating the database.
+    ///
+    /// # Errors
+    /// Returns an error if `db_path` does not exist, is not a regular file, or SQLite cannot open it.
+    pub fn open_db_file_readonly(db_path: &Path) -> Result<Self> {
+        let meta = fs::metadata(db_path).map_err(|e| DataError::io(db_path, e))?;
+        if !meta.is_file() {
+            return Err(DataError::Validation(format!(
+                "catalog database path is not a file: {}",
+                db_path.display()
+            )));
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            conn,
+        })
+    }
+
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
@@ -2797,5 +2820,42 @@ mod tests {
             panic!("expected save after legacy migration");
         };
         assert_eq!(ws8.revision, 8);
+    }
+
+    #[test]
+    fn open_db_file_readonly_opens_exact_file_and_rejects_missing() {
+        let dir = TempDirGuard::new("exact_db_readonly");
+        let missing = dir.0.join("does_not_exist.db");
+        assert!(CatalogStore::open_db_file_readonly(&missing).is_err());
+        assert!(
+            !missing.exists(),
+            "open_db_file_readonly must never create missing file"
+        );
+        assert!(
+            !dir.0.join("poe2-craft.db").exists(),
+            "open_db_file_readonly must never create sibling poe2-craft.db"
+        );
+
+        // Create a real snapshot DB, rename it to a custom filename, and open it directly.
+        let expected_bases = {
+            let mut writer = CatalogStore::open(&dir.0).unwrap();
+            let cat = build_fallback_wand_catalog();
+            writer
+                .publish_snapshot("fp-custom", "test", "0.5", &cat)
+                .unwrap();
+            cat.base_items.len()
+        };
+        let custom_path = dir.0.join("custom_snapshot.db");
+        fs::rename(dir.0.join("poe2-craft.db"), &custom_path).unwrap();
+
+        let mut reader = CatalogStore::open_db_file_readonly(&custom_path).unwrap();
+        assert_eq!(reader.db_path(), custom_path.as_path());
+        let (meta, loaded) = reader.load_active_catalog().unwrap().unwrap();
+        assert_eq!(meta.fingerprint, "fp-custom");
+        assert_eq!(loaded.base_items.len(), expected_bases);
+        assert!(
+            !dir.0.join("poe2-craft.db").exists(),
+            "opening custom_snapshot.db must not recreate poe2-craft.db"
+        );
     }
 }

@@ -143,6 +143,7 @@ const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
 const allowLegacy = ref(false);
 const allowAstridsCreativity = ref(false);
+const useNeuralGuide = ref(true);
 const ruleProfile = ref<RuleProfile>('Patch05');
 const maxStatesDepth = ref<number>(4000);
 
@@ -228,6 +229,9 @@ function endHydrateOnNextTick(): void {
 
 const divRate = computed(
   () => solveResult.value?.divine_to_exalted ?? props.catalog?.divine_to_exalted ?? 120,
+);
+const activeNeuralStats = computed(
+  () => solveResult.value?.neural_stats ?? solveResult.value?.report?.neural_stats ?? null,
 );
 
 const prefixFamilies = computed(() =>
@@ -776,6 +780,7 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     allow_whittling: allowWhittling.value,
     allow_legacy: allowLegacy.value,
     allow_astrids_creativity: allowAstridsCreativity.value,
+    use_neural_guide: useNeuralGuide.value,
     rule_profile: ruleProfile.value,
     max_states_depth: maxStatesDepth.value,
     results_tab: resultsTab.value,
@@ -815,6 +820,8 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   allowWhittling.value = Boolean(draft.allow_whittling);
   allowLegacy.value = Boolean(draft.allow_legacy);
   allowAstridsCreativity.value = Boolean(draft.allow_astrids_creativity);
+  useNeuralGuide.value =
+    typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : true;
   ruleProfile.value = draft.rule_profile === 'Patch10' ? 'Patch10' : 'Patch05';
   maxStatesDepth.value =
     Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
@@ -1120,6 +1127,7 @@ watch(
     allowWhittling,
     allowLegacy,
     allowAstridsCreativity,
+    useNeuralGuide,
     ruleProfile,
     maxStatesDepth,
     resultsTab,
@@ -1561,6 +1569,7 @@ function buildSolveRequest(): SolveRequest {
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
+    use_neural_guide: useNeuralGuide.value,
     mc_rollouts: 6000,
     max_states: maxStatesDepth.value,
   };
@@ -2695,6 +2704,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               >
                 <input v-model="allowLegacy" type="checkbox" /> Legacy (Homogenising / Greater Annul / Alchemy)
               </label>
+              <label
+                title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими — без галлюцинаций."
+              >
+                <input v-model="useNeuralGuide" type="checkbox" /> Нейро-ускорение (CraftNet v1)
+              </label>
             </div>
 
             <button
@@ -2858,6 +2872,15 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 Углубить до {{ nextDeepenDepth / 1000 }}k
               </button>
             </template>
+            <span
+              v-if="activeNeuralStats?.enabled"
+              class="badge badge-neural"
+              title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими — без галлюцинаций."
+            >
+              CraftNet v{{ activeNeuralStats.model_version || 1 }} · оценено
+              {{ activeNeuralStats.states_scored.toLocaleString('ru-RU') }} сост.
+              (переранжировано {{ activeNeuralStats.fringe_reranks.toLocaleString('ru-RU') }})
+            </span>
             <span v-if="solveResult.unknown_weight_tiers > 0" class="badge badge-warn">
               Калибровка весов: {{ solveResult.unknown_weight_tiers }} тиров
             </span>
@@ -3945,6 +3968,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border-color: rgba(212, 160, 72, 0.7);
   background: rgba(74, 52, 20, 0.55);
   gap: 5px;
+}
+
+.badge-neural {
+  border-color: rgba(96, 178, 214, 0.65);
+  background: rgba(20, 56, 74, 0.55);
+  color: #9edcf7;
 }
 
 .deepen-btn {

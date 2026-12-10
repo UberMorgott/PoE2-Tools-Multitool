@@ -11,15 +11,17 @@ use poe2_core::{
     Rarity,
 };
 use poe2_solver::{
-    Action, ActionKind, CraftGraph, CraftPool, CraftSolveConfig, CurrencyPriceTable,
-    DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
-    NO_SALVAGE, Outcome, ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec,
-    build_wand_craft_graph, compute_currency_breakdown, compute_currency_breakdown_from_scratch,
+    Action, ActionKind, CRAFT_NET_INPUT_DIM, CraftGraph, CraftNet, CraftPool, CraftSolveConfig,
+    CurrencyPriceTable, DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch,
+    ModFamilySpec, ModTierSpec, NO_SALVAGE, NeuralFeatureContext, NeuralGuideStats, Outcome,
+    ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec, build_wand_craft_graph,
+    compute_currency_breakdown, compute_currency_breakdown_from_scratch,
     compute_currency_breakdown_from_scratch_with_theta, desecration_action_entropic_probs_ranked,
     desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
     desecration_echo_winner_probs_ranked, desecration_expected_min,
-    desecration_lich_winner_probs_ranked, run_monte_carlo, run_monte_carlo_with_theta,
-    solve_budget_risk, solve_pareto, solve_risk_sensitive_ssp, solve_ssp,
+    desecration_lich_winner_probs_ranked, extract_neural_features, rerank_fringe_zero_alloc,
+    run_monte_carlo, run_monte_carlo_with_theta, solve_budget_risk, solve_pareto,
+    solve_risk_sensitive_ssp, solve_ssp,
 };
 
 struct CountingAllocator;
@@ -1092,4 +1094,201 @@ fn monte_carlo_echo_zero_alloc_on_first_call_with_wide_stochastic_action() {
         first_summary.mean,
         ssp.expected_cost
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn craft_net_feature_extraction_and_inference_zero_alloc() {
+    let pool = CraftPool {
+        item_ilvl: 82,
+        base_id: 1,
+        families: vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "Spell Damage".to_owned(),
+                name_ru: "Урон от чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0b11,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 80,
+                    weight: 400.0,
+                    desecration_weight: 300.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![],
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость чар".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0b01,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 78,
+                    weight: 350.0,
+                    desecration_weight: 300.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 99,
+                exclusion_groups: vec![],
+                name_en: "Mana".to_owned(),
+                name_ru: "Мана".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0b100,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 30,
+                    weight: 1_500.0,
+                    desecration_weight: 400.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+        ],
+        essences: vec![],
+        prices: CurrencyPriceTable::default(),
+        current_item: None,
+        current_item_affixes: vec![],
+        entry_bases: vec![EntryBaseOffer {
+            id: "white_wand".to_owned(),
+            name_en: "White Wand".to_owned(),
+            name_ru: "Белый жезл".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }],
+        goal: GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        },
+        greater_magic_min_ilvl: 44,
+        perfect_magic_min_ilvl: 70,
+        greater_exalt_min_ilvl: 35,
+        perfect_exalt_min_ilvl: 50,
+        allow_homogenising: false,
+        allow_whittling: true,
+        allow_fracturing: true,
+        allow_desecration: true,
+        rule_profile: poe2_core::RuleProfile::Patch05,
+        allow_hinekora_lock: false,
+        allow_catalysing: false,
+        catalyst_weight_mult: 5.0,
+        allow_legacy_omens: false,
+        allow_lich_omens: true,
+        has_rerollable_implicit: false,
+        allow_astrids_creativity: false,
+    };
+
+    let mut ctx = NeuralFeatureContext::from_pool(&pool).unwrap();
+    let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
+    ctx.sync_affix_defs(&built.affix_defs, &pool.goal);
+    let net = CraftNet::default_embedded().expect("embedded CraftNet must load");
+    let xavier = CraftNet::new_xavier(0x55AA_1234);
+    let sample_keys: Vec<ItemKey> = built
+        .graph
+        .states
+        .iter()
+        .copied()
+        .skip(3)
+        .take(32)
+        .collect();
+    assert_ne!(sample_keys.len(), 0);
+
+    let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+    let checksum = measure_zero_alloc("craft_net_extract_and_infer_1000x", || {
+        let mut acc = 0.0f32;
+        for iter in 0..1_000usize {
+            let key = sample_keys[iter % sample_keys.len()];
+            let h = (iter as f64) * 0.25;
+            extract_neural_features(key, &ctx, h, true, &mut feats);
+            let out_emb = net.infer(&feats);
+            let out_xav = xavier.infer(&feats);
+            acc += out_emb.v_log + out_xav.v_log + out_xav.action_logits[iter & 15];
+        }
+        acc
+    });
+    assert!(checksum.is_finite());
+
+    // P1 #4: verify 0 heap allocations across the full LAO* neural fringe ranking loop
+    // (feature extraction + CraftNet::infer + unstable sort + in-place index writeback).
+    let mut fringe: Vec<u32> = (3..built.graph.states.len().min(67) as u32).collect();
+    assert!(
+        fringe.len() >= 2,
+        "need at least 2 states for fringe rerank test"
+    );
+    let mut scored_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(fringe.len());
+    let mut stats = NeuralGuideStats {
+        enabled: true,
+        model_version: 1,
+        states_scored: 0,
+        fringe_reranks: 0,
+        neural_warm_start_used: false,
+    };
+    measure_zero_alloc("rerank_fringe_zero_alloc_100_rounds", || {
+        for round in 0..100u32 {
+            rerank_fringe_zero_alloc(
+                &mut fringe,
+                &built.graph.states,
+                &pool.goal,
+                &built.affix_defs,
+                &xavier,
+                &ctx,
+                true,
+                |sid, _| f64::from(sid.wrapping_add(round) & 15) * 0.5,
+                &mut feats,
+                &mut scored_buf,
+                &mut stats,
+            );
+        }
+    });
+    assert_eq!(stats.states_scored, 100 * fringe.len() as u64);
+    assert!(stats.neural_warm_start_used);
+
+    // Also verify 0 heap allocations when fringe exceeds pre-allocated `scored_buf.capacity()`
+    // (must fall back to zero-alloc in-place sort without ever reallocating `scored_buf`).
+    let mut small_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(fringe.len().saturating_sub(1));
+    measure_zero_alloc("rerank_fringe_over_capacity_zero_alloc", || {
+        rerank_fringe_zero_alloc(
+            &mut fringe,
+            &built.graph.states,
+            &pool.goal,
+            &built.affix_defs,
+            &xavier,
+            &ctx,
+            true,
+            |sid, _| f64::from(sid),
+            &mut feats,
+            &mut small_buf,
+            &mut stats,
+        );
+    });
+    assert_eq!(small_buf.capacity(), fringe.len().saturating_sub(1));
 }

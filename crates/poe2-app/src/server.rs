@@ -28,8 +28,8 @@ use poe2_market::{
     default_fallback_prices, map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat,
 };
 use poe2_solver::{
-    CraftReport, EntryBaseKind, SolveProgressShared, solve_wand_craft_min_cost_info,
-    solve_wand_craft_with_progress,
+    CraftNet, CraftReport, EntryBaseKind, NeuralGuideStats, SolveProgressShared,
+    solve_wand_craft_min_cost_info, solve_wand_craft_with_progress,
 };
 use poe2_vision::{IconLibrary, scan_stash_png};
 use rust_embed::Embed;
@@ -62,6 +62,7 @@ const DEFAULT_LEAGUE: &str = "Standard";
 const TRADE_CACHE_TTL_SECS: i64 = 300;
 const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PORTABLE_CRAFT_NET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SESSION_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES: usize = 100;
 const PAGE_GATE_COOKIE_NAME: &str = "poe2_page_gate";
@@ -223,6 +224,7 @@ impl AppState {
         game_dir_hint: Option<PathBuf>,
         tray_enabled: bool,
     ) -> Result<Arc<Self>, AppError> {
+        try_load_portable_craft_net(&data_dir);
         let (meta, catalog) = ensure_catalog_or_fallback(&data_dir)?;
         let store = CatalogStore::open(&data_dir)?;
 
@@ -1886,9 +1888,11 @@ pub struct TradeCandidateCheckDto {
     pub offer_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct SolveResponse {
     report: CraftReport,
+    #[serde(default)]
+    neural_stats: NeuralGuideStats,
     item_class_id: String,
     best_base_id: u16,
     best_base_key: String,
@@ -2913,8 +2917,11 @@ async fn handle_solve(
         &req,
     );
 
+    let neural_stats = report.neural_stats;
+
     Ok(Json(SolveResponse {
         report,
+        neural_stats,
         item_class_id: item_class_id.to_owned(),
         best_base_id,
         best_base_key,
@@ -3581,6 +3588,56 @@ async fn handle_sse_events(
     });
 
     Sse::new(ReceiverStream::new(stream_rx)).keep_alive(KeepAlive::default())
+}
+
+/// Loads an optional user-supplied `CraftNet` weights file from `<data_dir>/models/craft_net.bin`
+/// and installs it via [`CraftNet::set_runtime_override`]. Invalid or unreadable files are logged
+/// cleanly and ignored so the solver falls back to the embedded `craft_net_v1.bin`.
+fn try_load_portable_craft_net(data_dir: &Path) {
+    use std::io::Read;
+
+    let model_path = data_dir.join("models").join("craft_net.bin");
+    let file = match std::fs::File::open(&model_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!(
+                "poe2-app: failed to open CraftNet model {}: {e}; using embedded craft_net_v1.bin",
+                model_path.display()
+            );
+            return;
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take(MAX_PORTABLE_CRAFT_NET_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        eprintln!(
+            "poe2-app: failed to read CraftNet model {}: {e}; using embedded craft_net_v1.bin",
+            model_path.display()
+        );
+        return;
+    }
+    if bytes.len() as u64 > MAX_PORTABLE_CRAFT_NET_BYTES {
+        eprintln!(
+            "poe2-app: ignoring oversized CraftNet model {} (> {} bytes); using embedded craft_net_v1.bin",
+            model_path.display(),
+            MAX_PORTABLE_CRAFT_NET_BYTES
+        );
+        return;
+    }
+    match CraftNet::from_bytes(&bytes) {
+        Ok(net) => {
+            let _ = CraftNet::set_runtime_override(net);
+        }
+        Err(reason) => {
+            eprintln!(
+                "poe2-app: invalid CraftNet model {} ({reason}); using embedded craft_net_v1.bin",
+                model_path.display()
+            );
+        }
+    }
 }
 
 fn load_setting_string(store: &CatalogStore, key: &str) -> Option<String> {

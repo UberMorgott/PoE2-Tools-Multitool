@@ -61,6 +61,9 @@ const wallet = ref<Record<string, number>>({});
 const walletLoaded = ref(false);
 const savedGoals = ref<SavedGoal[]>([]);
 const lastSolve = ref<SolveResponse | null>(null);
+const lastSolveNeuralStats = computed(
+  () => lastSolve.value?.neural_stats ?? lastSolve.value?.report?.neural_stats ?? null,
+);
 const activeSolveId = ref<string | null>(null);
 const solveProgress = ref<SolveProgressDto | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
@@ -988,6 +991,17 @@ onUnmounted(() => {
         <span class="telemetry-item">
           Время расчёта: <strong>{{ fmtSolveTime(lastSolve.report.solve_ms) }}</strong>
         </span>
+        <template v-if="lastSolveNeuralStats?.enabled">
+          <span class="telemetry-sep">·</span>
+          <span
+            class="telemetry-item"
+            title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими — без галлюцинаций."
+          >
+            CraftNet v{{ lastSolveNeuralStats.model_version || 1 }} · оценено
+            <strong>{{ fmtInt(lastSolveNeuralStats.states_scored) }}</strong> сост.
+            (переранжировано <strong>{{ fmtInt(lastSolveNeuralStats.fringe_reranks) }}</strong>)
+          </span>
+        </template>
         <span
           class="telemetry-pill"
           :class="lastSolve.report.truncated ? 'telemetry-pill-warn' : 'telemetry-pill-ok'"

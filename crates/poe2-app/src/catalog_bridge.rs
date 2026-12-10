@@ -606,6 +606,9 @@ pub struct SolveRequest {
     pub auto_base: bool,
     #[serde(default)]
     pub check_trade_bases: bool,
+    /// Enables zero-hallucination `CraftNet` LAO* frontier & deferred-action ordering.
+    #[serde(default = "default_true")]
+    pub use_neural_guide: bool,
     #[serde(default = "default_mc_rollouts")]
     pub mc_rollouts: usize,
     #[serde(default = "default_max_states")]
@@ -3284,6 +3287,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         mc_seed: 0x5EED_CAFE_1234_5678,
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
         salvage_good_miss_ex: req.salvage_good_miss_ex.max(0.0),
+        use_neural_guide: req.use_neural_guide,
         ..CraftSolveConfig::default()
     };
 
@@ -6712,6 +6716,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 1000,
         };
@@ -6901,6 +6906,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 100,
             max_states: 500,
         };
@@ -7068,6 +7074,7 @@ mod tests {
             auto_ilvl: true,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -7197,6 +7204,7 @@ mod tests {
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -7379,6 +7387,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 1_500,
         };
@@ -7929,6 +7938,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 1_500,
             max_states: 6_000,
         };
@@ -8073,6 +8083,7 @@ mod tests {
                     auto_ilvl: false,
                     auto_base: false,
                     check_trade_bases: false,
+                    use_neural_guide: true,
                     mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_500 },
                     max_states: if cfg!(debug_assertions) {
                         3_000
@@ -8338,6 +8349,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_000 },
             max_states: if cfg!(debug_assertions) {
                 4_000
@@ -8676,6 +8688,7 @@ mod tests {
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 512,
         };
@@ -9162,6 +9175,7 @@ mod tests {
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -9411,6 +9425,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
+            use_neural_guide: true,
             mc_rollouts: 16,
             max_states: 512,
         };

@@ -1,5 +1,6 @@
 [package]
 name = "poe2-app"
+default-run = "poe2-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
