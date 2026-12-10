@@ -658,6 +658,14 @@ pub struct CopilotOutcomeOption {
     pub is_goal: bool,
     pub is_restart: bool,
     pub next_item: Option<CurrentItemInput>,
+    #[serde(default)]
+    pub next_action_id: Option<String>,
+    #[serde(default)]
+    pub next_action_en: Option<String>,
+    #[serde(default)]
+    pub next_action_ru: Option<String>,
+    #[serde(default)]
+    pub next_icon_files: Vec<String>,
 }
 
 /// Ranked Well of Souls Desecration option with exact remaining expected cost `V(s ∪ {m})`.
@@ -684,6 +692,8 @@ pub struct CopilotStepResponse {
     pub action_name_ru: Option<String>,
     pub action_name_en: Option<String>,
     pub icon_file: Option<String>,
+    #[serde(default)]
+    pub icon_files: Vec<String>,
     pub step_cost_ex: f64,
     pub remaining_expected_cost_ex: f64,
     pub remaining_expected_cost_div: f64,
@@ -2205,6 +2215,312 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
     }
 }
 
+fn push_unique_icon(out: &mut Vec<String>, icon: String) {
+    if !icon.is_empty() && !out.contains(&icon) {
+        out.push(icon);
+    }
+}
+
+fn push_slug_icon<S: std::hash::BuildHasher>(
+    out: &mut Vec<String>,
+    currency_icons: &HashMap<String, String, S>,
+    slug: &str,
+) {
+    if let Some(icon) = currency_icons.get(slug) {
+        push_unique_icon(out, icon.clone());
+    }
+}
+
+fn push_essence_icon<S: std::hash::BuildHasher>(
+    out: &mut Vec<String>,
+    currency_icons: &HashMap<String, String, S>,
+    ess_slug: &str,
+) {
+    if let Some(icon) = currency_icons
+        .get(ess_slug)
+        .or_else(|| currency_icons.get(&normalize_currency_key(ess_slug)))
+    {
+        push_unique_icon(out, icon.clone());
+    }
+}
+
+fn regal_orb_slug(suffix: &str) -> &'static str {
+    if suffix.ends_with("perfect_regal") {
+        "perfect-regal-orb"
+    } else if suffix.ends_with("greater_regal") {
+        "greater-regal-orb"
+    } else {
+        "regal-orb"
+    }
+}
+
+fn exalt_orb_slug(suffix: &str) -> &'static str {
+    if suffix.ends_with("perfect_exalt") {
+        "perfect-exalted-orb"
+    } else if suffix.ends_with("greater_exalt") {
+        "greater-exalted-orb"
+    } else {
+        "exalted-orb"
+    }
+}
+
+fn chaos_orb_slug(suffix: &str) -> &'static str {
+    if suffix.ends_with("perfect_chaos") {
+        "perfect-chaos-orb"
+    } else if suffix.ends_with("greater_chaos") {
+        "greater-chaos-orb"
+    } else {
+        "chaos-orb"
+    }
+}
+
+/// Resolves ALL extracted PNG icon filenames for a solver `action_id` in display order
+/// (e.g. `[omen_icon, orb_icon]` for composite Omen + Orb actions), deduplicated.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
+    action_id: &str,
+    item_class_id: &str,
+    currency_icons: &HashMap<String, String, S>,
+    best_base_icon: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if action_id.starts_with("buy_")
+        || matches!(
+            action_id,
+            "enter_market" | "continue_current" | "restart" | "sell_and_restart"
+        )
+    {
+        if let Some(icon) = best_base_icon {
+            push_unique_icon(&mut out, icon.to_owned());
+        }
+        return out;
+    }
+    if action_id == "lock_reject_reset" {
+        push_slug_icon(&mut out, currency_icons, "blessed-orb");
+        return out;
+    }
+    if let Some(inner) = action_id.strip_prefix("hinekora_lock_") {
+        push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
+        for ic in
+            resolve_action_icons_for_class(inner, item_class_id, currency_icons, best_base_icon)
+        {
+            push_unique_icon(&mut out, ic);
+        }
+        return out;
+    }
+    if let Some(inner) = action_id.strip_prefix("lock_accept_") {
+        for ic in
+            resolve_action_icons_for_class(inner, item_class_id, currency_icons, best_base_icon)
+        {
+            push_unique_icon(&mut out, ic);
+        }
+        return out;
+    }
+    if action_id.starts_with("lock_") || action_id.starts_with("hinekora_lock") {
+        push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
+        return out;
+    }
+    if let Some(ess_slug) = action_id.strip_prefix("essence_") {
+        push_essence_icon(&mut out, currency_icons, ess_slug);
+        return out;
+    }
+    if let Some(rest) = action_id.strip_prefix("sinistral_crystallisation_") {
+        push_slug_icon(
+            &mut out,
+            currency_icons,
+            "omen-of-sinistral-crystallisation",
+        );
+        let ess_slug = rest.strip_prefix("essence_").unwrap_or(rest);
+        push_essence_icon(&mut out, currency_icons, ess_slug);
+        return out;
+    }
+    if let Some(rest) = action_id.strip_prefix("dextral_crystallisation_") {
+        push_slug_icon(&mut out, currency_icons, "omen-of-dextral-crystallisation");
+        let ess_slug = rest.strip_prefix("essence_").unwrap_or(rest);
+        push_essence_icon(&mut out, currency_icons, ess_slug);
+        return out;
+    }
+
+    let class_bones =
+        find_item_class_spec(item_class_id).map_or(JAWBONE_KEYS, |s| s.abyssal_bone_keys);
+    let preserved_bone_slug = class_bones.first().copied().unwrap_or("preserved-jawbone");
+    let gnawed_bone_slug = class_bones.get(1).copied().unwrap_or("gnawed-jawbone");
+    let ancient_bone_slug = class_bones.get(2).copied().unwrap_or("ancient-jawbone");
+
+    match action_id {
+        "transmute" => push_slug_icon(&mut out, currency_icons, "orb-of-transmutation"),
+        "greater_transmute" => {
+            push_slug_icon(&mut out, currency_icons, "greater-orb-of-transmutation");
+        }
+        "perfect_transmute" => {
+            push_slug_icon(&mut out, currency_icons, "perfect-orb-of-transmutation");
+        }
+        "augment" => push_slug_icon(&mut out, currency_icons, "orb-of-augmentation"),
+        "greater_augment" => {
+            push_slug_icon(&mut out, currency_icons, "greater-orb-of-augmentation");
+        }
+        "perfect_augment" => {
+            push_slug_icon(&mut out, currency_icons, "perfect-orb-of-augmentation");
+        }
+        "regal" => push_slug_icon(&mut out, currency_icons, "regal-orb"),
+        "greater_regal" => push_slug_icon(&mut out, currency_icons, "greater-regal-orb"),
+        "perfect_regal" => push_slug_icon(&mut out, currency_icons, "perfect-regal-orb"),
+        "alchemy" | "alchemy_magic" => push_slug_icon(&mut out, currency_icons, "orb-of-alchemy"),
+        "sinistral_alchemy" | "sinistral_alchemy_magic" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-alchemy");
+            push_slug_icon(&mut out, currency_icons, "orb-of-alchemy");
+        }
+        "dextral_alchemy" | "dextral_alchemy_magic" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-alchemy");
+            push_slug_icon(&mut out, currency_icons, "orb-of-alchemy");
+        }
+        "exalt" => push_slug_icon(&mut out, currency_icons, "exalted-orb"),
+        "greater_exalt" => push_slug_icon(&mut out, currency_icons, "greater-exalted-orb"),
+        "perfect_exalt" => push_slug_icon(&mut out, currency_icons, "perfect-exalted-orb"),
+        "chaos" => push_slug_icon(&mut out, currency_icons, "chaos-orb"),
+        "greater_chaos" => push_slug_icon(&mut out, currency_icons, "greater-chaos-orb"),
+        "perfect_chaos" => push_slug_icon(&mut out, currency_icons, "perfect-chaos-orb"),
+        "annul" => push_slug_icon(&mut out, currency_icons, "orb-of-annulment"),
+        "light_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-light");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "sinistral_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-annulment");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "dextral_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-annulment");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "greater_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-greater-annulment");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "greater_sinistral_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-greater-annulment");
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-annulment");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "greater_dextral_annul" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-greater-annulment");
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-annulment");
+            push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
+        }
+        "fracturing_orb" => push_slug_icon(&mut out, currency_icons, "fracturing-orb"),
+        "divine" => push_slug_icon(&mut out, currency_icons, "divine-orb"),
+        "socket_astrids_creativity" => {
+            push_slug_icon(&mut out, currency_icons, "astrids-creativity");
+        }
+        "socket_astrids_creativity_artificer" => {
+            push_slug_icon(&mut out, currency_icons, "artificers-orb");
+            push_slug_icon(&mut out, currency_icons, "astrids-creativity");
+        }
+        "abyssal_desecration" | "resolve_desecration_roll" => {
+            push_slug_icon(&mut out, currency_icons, preserved_bone_slug);
+        }
+        "abyssal_echoes_desecration" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-abyssal-echoes");
+            push_slug_icon(&mut out, currency_icons, preserved_bone_slug);
+        }
+        id if id.starts_with("abyssal_echoes_reveal_") => {
+            // Bone and optional Lich Omen were already consumed on the Desecrate step; only Echoes is spent here.
+            push_slug_icon(&mut out, currency_icons, "omen-of-abyssal-echoes");
+        }
+        id if id.starts_with("reveal_well_") => {}
+        id if id.starts_with("sinistral_necromancy_")
+            || id.starts_with("dextral_necromancy_")
+            || id.starts_with("sovereign_")
+            || id.starts_with("liege_")
+            || id.starts_with("blackblooded_")
+            || id.starts_with("gnawed_bone")
+            || id.starts_with("preserved_bone")
+            || id.starts_with("ancient_bone") =>
+        {
+            let mut rest = id;
+            if let Some(r) = rest.strip_prefix("sinistral_necromancy_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-necromancy");
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("dextral_necromancy_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-dextral-necromancy");
+                rest = r;
+            }
+            if let Some(r) = rest.strip_prefix("sovereign_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-the-sovereign");
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("liege_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-the-liege");
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("blackblooded_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-the-blackblooded");
+                rest = r;
+            }
+            if rest.starts_with("gnawed_bone") {
+                push_slug_icon(&mut out, currency_icons, gnawed_bone_slug);
+            } else if rest.starts_with("ancient_bone") {
+                push_slug_icon(&mut out, currency_icons, ancient_bone_slug);
+            } else {
+                push_slug_icon(&mut out, currency_icons, preserved_bone_slug);
+            }
+        }
+        id if id.starts_with("whittling_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-whittling");
+            push_slug_icon(&mut out, currency_icons, chaos_orb_slug(id));
+        }
+        id if id.starts_with("sinistral_erasure_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-erasure");
+            push_slug_icon(&mut out, currency_icons, chaos_orb_slug(id));
+        }
+        id if id.starts_with("dextral_erasure_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-erasure");
+            push_slug_icon(&mut out, currency_icons, chaos_orb_slug(id));
+        }
+        id if id.starts_with("sinistral_coronation_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-coronation");
+            push_slug_icon(&mut out, currency_icons, regal_orb_slug(id));
+        }
+        id if id.starts_with("dextral_coronation_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-coronation");
+            push_slug_icon(&mut out, currency_icons, regal_orb_slug(id));
+        }
+        id if id.starts_with("homogenising_coronation_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-homogenising-coronation");
+            push_slug_icon(&mut out, currency_icons, regal_orb_slug(id));
+        }
+        id if id.starts_with("catalysing_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-catalysing-exaltation");
+            if let Some(cat_raw) = id.strip_prefix("catalysing_").and_then(|rest| {
+                rest.strip_suffix("_perfect_exalt")
+                    .or_else(|| rest.strip_suffix("_greater_exalt"))
+                    .or_else(|| rest.strip_suffix("_exalt"))
+            }) {
+                let cat_slug = cat_raw.replace('_', "-");
+                push_slug_icon(&mut out, currency_icons, &cat_slug);
+            }
+            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+        }
+        id if id.starts_with("greater_omen_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
+            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+        }
+        id if id.starts_with("homogenising_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-homogenising-exaltation");
+            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+        }
+        id if id.starts_with("sinistral_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-exaltation");
+            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+        }
+        id if id.starts_with("dextral_") => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-dextral-exaltation");
+            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Resolves an extracted PNG icon filename for a solver `PlanStep.action_id` for `item_class_id`.
 #[must_use]
 pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
@@ -2213,106 +2529,9 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
     currency_icons: &HashMap<String, String, S>,
     best_base_icon: Option<&str>,
 ) -> Option<String> {
-    if action_id.starts_with("buy_")
-        || matches!(
-            action_id,
-            "enter_market" | "continue_current" | "restart" | "sell_and_restart"
-        )
-    {
-        return best_base_icon.map(str::to_owned);
-    }
-    if let Some(inner) = action_id.strip_prefix("lock_accept_") {
-        return resolve_action_icon_for_class(inner, item_class_id, currency_icons, best_base_icon);
-    }
-    if let Some(ess_slug) = action_id.strip_prefix("essence_") {
-        return currency_icons.get(ess_slug).cloned().or_else(|| {
-            currency_icons
-                .get(&normalize_currency_key(ess_slug))
-                .cloned()
-        });
-    }
-    let class_bones =
-        find_item_class_spec(item_class_id).map_or(JAWBONE_KEYS, |s| s.abyssal_bone_keys);
-    let preserved_bone_slug = class_bones.first().copied().unwrap_or("preserved-jawbone");
-    let gnawed_bone_slug = class_bones.get(1).copied().unwrap_or("gnawed-jawbone");
-    let ancient_bone_slug = class_bones.get(2).copied().unwrap_or("ancient-jawbone");
-    let slug = match action_id {
-        "transmute" => Some("orb-of-transmutation"),
-        "greater_transmute" => Some("greater-orb-of-transmutation"),
-        "perfect_transmute" => Some("perfect-orb-of-transmutation"),
-        "augment" => Some("orb-of-augmentation"),
-        "greater_augment" => Some("greater-orb-of-augmentation"),
-        "perfect_augment" => Some("perfect-orb-of-augmentation"),
-        "regal" => Some("regal-orb"),
-        "greater_regal" => Some("greater-regal-orb"),
-        "perfect_regal" => Some("perfect-regal-orb"),
-        "alchemy" | "alchemy_magic" => Some("orb-of-alchemy"),
-        "sinistral_alchemy" | "sinistral_alchemy_magic" => Some("omen-of-sinistral-alchemy"),
-        "dextral_alchemy" | "dextral_alchemy_magic" => Some("omen-of-dextral-alchemy"),
-        "exalt" => Some("exalted-orb"),
-        "greater_exalt" => Some("greater-exalted-orb"),
-        "perfect_exalt" => Some("perfect-exalted-orb"),
-        "chaos" => Some("chaos-orb"),
-        "greater_chaos" => Some("greater-chaos-orb"),
-        "perfect_chaos" => Some("perfect-chaos-orb"),
-        "annul" => Some("orb-of-annulment"),
-        "light_annul" => Some("omen-of-light"),
-        "sinistral_annul" => Some("omen-of-sinistral-annulment"),
-        "dextral_annul" => Some("omen-of-dextral-annulment"),
-        "greater_annul" | "greater_sinistral_annul" | "greater_dextral_annul" => {
-            Some("omen-of-greater-annulment")
-        }
-        "fracturing_orb" => Some("fracturing-orb"),
-        "divine" => Some("divine-orb"),
-        "lock_reject_reset" => Some("blessed-orb"),
-        "socket_astrids_creativity" => {
-            if currency_icons.contains_key("astrids-creativity") {
-                Some("astrids-creativity")
-            } else {
-                Some("artificers-orb")
-            }
-        }
-        "abyssal_desecration" | "resolve_desecration_roll" => Some(preserved_bone_slug),
-        "abyssal_echoes_desecration" => Some("omen-of-abyssal-echoes"),
-        id if id.starts_with("hinekora_lock_") => Some("hinekoras-lock"),
-        id if id.starts_with("catalysing_") => Some("omen-of-catalysing-exaltation"),
-        id if id.starts_with("abyssal_echoes_reveal_") => Some("omen-of-abyssal-echoes"),
-        id if id.starts_with("reveal_well_") => {
-            if id.ends_with("_ulaman") {
-                Some("omen-of-the-sovereign")
-            } else if id.ends_with("_amanamu") {
-                Some("omen-of-the-liege")
-            } else if id.ends_with("_kurgal") {
-                Some("omen-of-the-blackblooded")
-            } else {
-                Some(preserved_bone_slug)
-            }
-        }
-        id if id.starts_with("sinistral_necromancy_") => Some("omen-of-sinistral-necromancy"),
-        id if id.starts_with("dextral_necromancy_") => Some("omen-of-dextral-necromancy"),
-        id if id.starts_with("sovereign_") => Some("omen-of-the-sovereign"),
-        id if id.starts_with("liege_") => Some("omen-of-the-liege"),
-        id if id.starts_with("blackblooded_") => Some("omen-of-the-blackblooded"),
-        id if id.starts_with("gnawed_bone") => Some(gnawed_bone_slug),
-        id if id.starts_with("preserved_bone") => Some(preserved_bone_slug),
-        id if id.starts_with("ancient_bone") => Some(ancient_bone_slug),
-        id if id.starts_with("whittling_") => Some("omen-of-whittling"),
-        id if id.starts_with("sinistral_coronation_") => Some("omen-of-sinistral-coronation"),
-        id if id.starts_with("dextral_coronation_") => Some("omen-of-dextral-coronation"),
-        id if id.starts_with("homogenising_coronation_") => Some("omen-of-homogenising-coronation"),
-        id if id.starts_with("sinistral_crystallisation_") => {
-            Some("omen-of-sinistral-crystallisation")
-        }
-        id if id.starts_with("dextral_crystallisation_") => Some("omen-of-dextral-crystallisation"),
-        id if id.starts_with("sinistral_erasure_") => Some("omen-of-sinistral-erasure"),
-        id if id.starts_with("dextral_erasure_") => Some("omen-of-dextral-erasure"),
-        id if id.starts_with("sinistral_") => Some("omen-of-sinistral-exaltation"),
-        id if id.starts_with("dextral_") => Some("omen-of-dextral-exaltation"),
-        id if id.starts_with("greater_omen_") => Some("omen-of-greater-exaltation"),
-        id if id.starts_with("homogenising_") => Some("omen-of-homogenising-exaltation"),
-        _ => None,
-    };
-    slug.and_then(|s| currency_icons.get(s).cloned())
+    resolve_action_icons_for_class(action_id, item_class_id, currency_icons, best_base_icon)
+        .into_iter()
+        .next()
 }
 
 /// Resolves an extracted PNG icon filename for a solver `PlanStep.action_id` (Wand default).
@@ -5467,6 +5686,7 @@ pub fn evaluate_copilot_step(
             action_name_ru: None,
             action_name_en: None,
             icon_file: None,
+            icon_files: Vec::new(),
             step_cost_ex: 0.0,
             remaining_expected_cost_ex: 0.0,
             remaining_expected_cost_div: 0.0,
@@ -5489,9 +5709,10 @@ pub fn evaluate_copilot_step(
         .iter()
         .find(|b| b.base_id == selected_base_id)
         .and_then(|b| b.icon_file.as_deref());
-    let icon_file = eval.action_id.as_deref().and_then(|aid| {
-        resolve_action_icon_for_class(aid, class_spec.id, &currency_icons, best_base_icon)
+    let icon_files = eval.action_id.as_deref().map_or_else(Vec::new, |aid| {
+        resolve_action_icons_for_class(aid, class_spec.id, &currency_icons, best_base_icon)
     });
+    let icon_file = icon_files.first().cloned();
 
     // Helper mapping solver `CopilotAffixRaw` (including `tier == 99` junk) back to a valid
     // real tier on `dto.families` so clicking an outcome round-trips cleanly into `/api/copilot/step`.
@@ -5566,6 +5787,23 @@ pub fn evaluate_copilot_step(
                     can_add_augment_socket: o.next_can_add_augment_socket,
                 })
             };
+            let next_icon_files = if o.is_restart {
+                resolve_action_icons_for_class(
+                    "restart",
+                    class_spec.id,
+                    &currency_icons,
+                    best_base_icon,
+                )
+            } else if let Some(ref next_aid) = o.next_action_id {
+                resolve_action_icons_for_class(
+                    next_aid,
+                    class_spec.id,
+                    &currency_icons,
+                    best_base_icon,
+                )
+            } else {
+                Vec::new()
+            };
             CopilotOutcomeOption {
                 label_en: o.summary_en,
                 label_ru: o.summary_ru,
@@ -5573,6 +5811,10 @@ pub fn evaluate_copilot_step(
                 is_goal: o.is_goal,
                 is_restart: o.is_restart,
                 next_item,
+                next_action_id: o.next_action_id,
+                next_action_en: o.next_action_en,
+                next_action_ru: o.next_action_ru,
+                next_icon_files,
             }
         })
         .collect();
@@ -5652,6 +5894,7 @@ pub fn evaluate_copilot_step(
         action_name_ru: eval.action_name_ru,
         action_name_en: eval.action_name_en,
         icon_file,
+        icon_files,
         step_cost_ex: eval.step_cost,
         remaining_expected_cost_ex: eval.remaining_expected_cost,
         remaining_expected_cost_div: eval.remaining_expected_cost / div_rate,
@@ -9599,5 +9842,115 @@ Socket-bound: +15% increased Spell Damage (rune)
                 .augment_socket_state,
             AugmentSocketState::UsableSocket
         );
+    }
+
+    #[test]
+    fn resolve_action_icons_for_class_returns_composite_omen_and_orb_pairs() {
+        let icons: HashMap<String, String> = [
+            ("omen-of-sinistral-coronation", "omen_sin_cor.png"),
+            ("perfect-regal-orb", "perf_regal.png"),
+            ("omen-of-whittling", "omen_whittle.png"),
+            ("chaos-orb", "chaos.png"),
+            ("omen-of-light", "omen_light.png"),
+            ("orb-of-annulment", "annul.png"),
+            ("omen-of-sinistral-necromancy", "omen_sin_necro.png"),
+            ("omen-of-the-sovereign", "omen_sov.png"),
+            ("ancient-jawbone", "ancient_jaw.png"),
+            ("omen-of-sinistral-crystallisation", "omen_sin_cryst.png"),
+            ("greater-essence-of-sorcery", "ess_sorc.png"),
+            ("hinekoras-lock", "lock.png"),
+            ("exalted-orb", "exalt.png"),
+            ("perfect-exalted-orb", "perf_exalt.png"),
+            ("perfect-orb-of-transmutation", "perf_trans.png"),
+            ("astrids-creativity", "astrid.png"),
+            ("artificers-orb", "artificer.png"),
+            ("omen-of-abyssal-echoes", "omen_echoes.png"),
+            ("preserved-jawbone", "pres_jaw.png"),
+            ("omen-of-catalysing-exaltation", "omen_cat.png"),
+            ("flesh-catalyst", "flesh_cat.png"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "sinistral_coronation_perfect_regal",
+                "Wand",
+                &["omen_sin_cor.png", "perf_regal.png"],
+            ),
+            (
+                "whittling_chaos",
+                "Wand",
+                &["omen_whittle.png", "chaos.png"],
+            ),
+            ("light_annul", "Wand", &["omen_light.png", "annul.png"]),
+            (
+                "sinistral_necromancy_sovereign_ancient_bone",
+                "Wand",
+                &["omen_sin_necro.png", "omen_sov.png", "ancient_jaw.png"],
+            ),
+            (
+                "sinistral_crystallisation_essence_greater-essence-of-sorcery",
+                "Wand",
+                &["omen_sin_cryst.png", "ess_sorc.png"],
+            ),
+            (
+                "hinekora_lock_perfect_exalt",
+                "Wand",
+                &["lock.png", "perf_exalt.png"],
+            ),
+            // Accepting a previewed Lock outcome consumes ONLY the previewed orb (no extra Lock).
+            ("lock_accept_exalt", "Wand", &["exalt.png"]),
+            // Astrid's Creativity: open socket spends only the rune; closed socket spends Artificer + rune.
+            ("socket_astrids_creativity", "Wand", &["astrid.png"]),
+            (
+                "socket_astrids_creativity_artificer",
+                "Wand",
+                &["artificer.png", "astrid.png"],
+            ),
+            // Well of Souls reveal: bone was already spent on Desecrate; free reveal spends nothing,
+            // while Echoes reveal spends ONLY Omen of Abyssal Echoes.
+            ("abyssal_echoes_reveal_prefix", "Wand", &["omen_echoes.png"]),
+            (
+                "abyssal_echoes_reveal_prefix_ulaman",
+                "Wand",
+                &["omen_echoes.png"],
+            ),
+            ("reveal_well_prefix", "Wand", &[]),
+            ("reveal_well_prefix_ulaman", "Wand", &[]),
+            // Catalysing Exalt consumes Omen + 20x Catalyst + Exalted Orb.
+            (
+                "catalysing_flesh_catalyst_exalt",
+                "Ring",
+                &["omen_cat.png", "flesh_cat.png", "exalt.png"],
+            ),
+            ("perfect_transmute", "Wand", &["perf_trans.png"]),
+            ("restart", "Wand", &["wand.png"]),
+        ];
+        for &(action_id, class_id, expected) in cases {
+            assert_eq!(
+                resolve_action_icons_for_class(action_id, class_id, &icons, Some("wand.png")),
+                expected.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                "action_id={action_id}"
+            );
+        }
+        // First icon matches backward-compatible `resolve_action_icon_for_class`.
+        assert_eq!(
+            resolve_action_icon_for_class(
+                "sinistral_coronation_perfect_regal",
+                "Wand",
+                &icons,
+                Some("wand.png")
+            ),
+            Some("omen_sin_cor.png".to_owned())
+        );
+
+        // Legacy saved BranchSummary JSON without `next_action_*` fields deserializes cleanly.
+        let legacy_json = r#"{"next_state_id":5,"probability":0.5,"is_goal":false,"is_restart":false,"summary_en":"Magic [A]","summary_ru":"Волшебный [A]"}"#;
+        let parsed: poe2_solver::BranchSummary = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.next_action_id, None);
+        assert_eq!(parsed.next_action_en, None);
+        assert_eq!(parsed.next_action_ru, None);
     }
 }

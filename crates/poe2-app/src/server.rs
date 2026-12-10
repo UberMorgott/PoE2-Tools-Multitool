@@ -45,7 +45,7 @@ use crate::catalog_bridge::{
     build_wand_catalog_dto, craft_currency_slug_for_class, decode_base64_png,
     evaluate_copilot_step, find_item_class_spec, list_craftable_classes, normalize_currency_key,
     parse_and_match_clipboard, parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
-    resolve_action_icon_for_class, select_optimal_base_and_ilvl_with_progress,
+    resolve_action_icons_for_class, select_optimal_base_and_ilvl_with_progress,
     validate_global_required_structure, wand_bases_sorted,
 };
 use crate::error::AppError;
@@ -1912,6 +1912,8 @@ struct SolveResponse {
     currency_icons: HashMap<String, String>,
     currency_slugs: HashMap<String, String>,
     action_icons: HashMap<String, String>,
+    #[serde(default)]
+    action_icon_lists: HashMap<String, Vec<String>>,
     break_even_trade_filters: HashMap<String, BreakEvenTradeFilterDto>,
 }
 
@@ -2883,27 +2885,52 @@ async fn handle_solve(
     }
 
     let mut action_icons = HashMap::new();
+    let mut action_icon_lists: HashMap<String, Vec<String>> = HashMap::new();
     for strategy in &report.strategies {
         for item in &strategy.breakdown {
             let slug = match item.currency {
                 poe2_solver::CraftCurrency::Essence(_) => normalize_currency_key(&item.name_en),
                 other => craft_currency_slug_for_class(other, item_class_id).to_owned(),
             };
-            if let Some(icon) = currency_icons.get(&slug).cloned() {
+            if let Some(icon) = currency_icons
+                .get(&slug)
+                .or_else(|| currency_icons.get(&normalize_currency_key(&item.name_en)))
+                .cloned()
+            {
                 currency_icons.insert(item.name_en.clone(), icon);
             }
             currency_slugs.insert(item.name_en.clone(), slug);
         }
+    }
+    let mut register_action_icons = |aid: &str| {
+        if aid.is_empty() || action_icon_lists.contains_key(aid) {
+            return;
+        }
+        let icons = resolve_action_icons_for_class(
+            aid,
+            item_class_id,
+            &currency_icons,
+            best_base_icon_file.as_deref(),
+        );
+        if let Some(first) = icons.first() {
+            action_icons
+                .entry(aid.to_owned())
+                .or_insert_with(|| first.clone());
+        }
+        if !icons.is_empty() {
+            action_icon_lists.insert(aid.to_owned(), icons);
+        }
+    };
+    register_action_icons("buy_white_base");
+    register_action_icons("restart");
+    register_action_icons("sell_and_restart");
+    for strategy in &report.strategies {
         for step in &strategy.plan_steps {
-            if !action_icons.contains_key(&step.action_id)
-                && let Some(icon) = resolve_action_icon_for_class(
-                    &step.action_id,
-                    item_class_id,
-                    &currency_icons,
-                    best_base_icon_file.as_deref(),
-                )
-            {
-                action_icons.insert(step.action_id.clone(), icon);
+            register_action_icons(&step.action_id);
+            for br in &step.branches {
+                if let Some(ref next_aid) = br.next_action_id {
+                    register_action_icons(next_aid);
+                }
             }
         }
     }
@@ -2941,6 +2968,7 @@ async fn handle_solve(
         currency_icons,
         currency_slugs,
         action_icons,
+        action_icon_lists,
         break_even_trade_filters,
     }))
 }

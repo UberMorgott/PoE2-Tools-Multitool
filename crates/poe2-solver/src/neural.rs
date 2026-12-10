@@ -72,10 +72,9 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
         return NeuralActionFamily::Restart;
     }
 
-    if matches!(
-        action_id,
-        "fracturing_orb" | "socket_astrids_creativity" | "lock_reject_reset"
-    ) || action_id.starts_with("hinekora_lock_")
+    if matches!(action_id, "fracturing_orb" | "lock_reject_reset")
+        || action_id.starts_with("socket_astrids_creativity")
+        || action_id.starts_with("hinekora_lock_")
         || action_id.starts_with("lock_accept_")
     {
         return NeuralActionFamily::FractureLockAstrid;
@@ -1342,6 +1341,10 @@ mod tests {
         );
         assert_eq!(
             classify_action_id("socket_astrids_creativity"),
+            NeuralActionFamily::FractureLockAstrid
+        );
+        assert_eq!(
+            classify_action_id("socket_astrids_creativity_artificer"),
             NeuralActionFamily::FractureLockAstrid
         );
     }

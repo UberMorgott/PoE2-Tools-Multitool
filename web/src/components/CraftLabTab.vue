@@ -1748,16 +1748,53 @@ const RESTART_BRANCH_RE = /сброс|новая база|restart/i;
 
 interface ClassifiedBranch {
   branch: BranchSummary;
-  hint: string;
+  summaryText: string;
+  hintPrefix: string;
+  hintActionName: string;
+  targetActionId: string | null;
+  targetIcons: string[];
   isGoalText: boolean;
 }
 
+function humanMissActionPrefix(actionId: string | null | undefined): string {
+  const id = (actionId ?? '').toLowerCase();
+  if (id === 'sell_and_restart') {
+    return 'Продать и взять новую базу';
+  }
+  if (!id || id === 'restart' || id.startsWith('buy_')) {
+    return 'Взять новую базу';
+  }
+  if (
+    id.includes('annul') ||
+    id.includes('chaos') ||
+    id.includes('whittling') ||
+    id.includes('erasure') ||
+    id.includes('scour')
+  ) {
+    return 'Почистить промах →';
+  }
+  if (id.includes('reveal') || id.includes('echo')) {
+    return 'Раскрыть у Колодца душ →';
+  }
+  if (id.includes('fractur')) {
+    return 'Попробовать расколоть →';
+  }
+  if (id.includes('lock')) {
+    return 'Проверить исход →';
+  }
+  if (id.includes('astrid')) {
+    return 'Открыть 2-й крафт-слот →';
+  }
+  return 'Не сбрасывать — докинуть';
+}
+
 const goldenStepIndexByState = computed(() => {
-  const map = new Map<number, { num: number; actionName: string }>();
+  const map = new Map<number, { num: number; actionId: string; actionName: string }>();
   goldenPlanSteps.value.forEach((step, idx) => {
     if (!map.has(step.state_id)) {
       map.set(step.state_id, {
         num: idx + 1,
+        actionId: step.action_id,
         actionName: formatLabel(step.action_name_en, step.action_name_ru, props.modLang),
       });
     }
@@ -1766,10 +1803,11 @@ const goldenStepIndexByState = computed(() => {
 });
 
 const recoveryStepByState = computed(() => {
-  const map = new Map<number, { actionName: string }>();
+  const map = new Map<number, { actionId: string; actionName: string }>();
   for (const step of recoveryPlanSteps.value) {
     if (!map.has(step.state_id)) {
       map.set(step.state_id, {
+        actionId: step.action_id,
         actionName: formatLabel(step.action_name_en, step.action_name_ru, props.modLang),
       });
     }
@@ -1781,8 +1819,8 @@ function groupGoldenStepBranches(
   step: PlanStep,
   idx: number,
 ): { hits: ClassifiedBranch[]; misses: ClassifiedBranch[] } {
-  const hits: ClassifiedBranch[] = [];
-  const misses: ClassifiedBranch[] = [];
+  const rawHits: ClassifiedBranch[] = [];
+  const rawMisses: ClassifiedBranch[] = [];
   const goldenMap = goldenStepIndexByState.value;
   const recoveryMap = recoveryStepByState.value;
 
@@ -1791,11 +1829,27 @@ function groupGoldenStepBranches(
     const isGoalText = br.is_goal || GOAL_BRANCH_RE.test(combined);
     const targetGolden = goldenMap.get(br.next_state_id);
     const targetRecovery = recoveryMap.get(br.next_state_id);
+    const isRestartBranch = br.is_restart || RESTART_BRANCH_RE.test(combined);
+
+    const resolvedActionId = isGoalText
+      ? null
+      : isRestartBranch
+        ? (br.next_action_id ?? 'restart')
+        : (br.next_action_id ?? targetGolden?.actionId ?? targetRecovery?.actionId ?? null);
+
+    const resolvedActionName =
+      br.next_action_ru || br.next_action_en
+        ? formatLabel(
+            br.next_action_en ?? br.next_action_ru ?? '',
+            br.next_action_ru ?? br.next_action_en ?? '',
+            props.modLang,
+          )
+        : (targetGolden?.actionName ?? targetRecovery?.actionName ?? '');
 
     let isMiss = false;
     if (isGoalText) {
       isMiss = false;
-    } else if (br.is_restart) {
+    } else if (isRestartBranch) {
       isMiss = true;
     } else if (targetGolden && targetGolden.num > idx + 1) {
       isMiss = false;
@@ -1807,30 +1861,164 @@ function groupGoldenStepBranches(
       isMiss = true;
     }
 
+    const summaryText = formatLabel(br.summary_en, br.summary_ru, props.modLang);
+
     if (isMiss) {
-      let hint = '→ ветка восстановления / см. Пошаговый мастер';
-      if (br.is_restart || RESTART_BRANCH_RE.test(combined)) {
-        hint = '→ Сброс и новая база';
-      } else if (targetRecovery) {
-        hint = `→ Восстановление: ${targetRecovery.actionName}`;
+      let hintPrefix = '→ продолжить в Пошаговом мастере';
+      let hintActionName = '';
+      let targetActionId: string | null = resolvedActionId;
+      let targetIcons: string[] = [];
+
+      if (
+        isRestartBranch ||
+        resolvedActionId === 'restart' ||
+        resolvedActionId === 'sell_and_restart'
+      ) {
+        const restartActId =
+          resolvedActionId === 'sell_and_restart' ? 'sell_and_restart' : 'restart';
+        hintPrefix = `→ ${humanMissActionPrefix(restartActId)}`;
+        hintActionName = '';
+        targetActionId = restartActId;
+        targetIcons = iconsForAction('restart');
       } else if (targetGolden) {
-        hint = `→ Повтор: Шаг ${targetGolden.num} (${targetGolden.actionName})`;
+        hintPrefix = `→ Повтор Шага ${targetGolden.num}:`;
+        hintActionName = resolvedActionName;
+        targetIcons = iconsForAction(resolvedActionId);
+      } else if (resolvedActionName) {
+        hintPrefix = `→ ${humanMissActionPrefix(resolvedActionId)}`;
+        hintActionName = resolvedActionName;
+        targetIcons = iconsForAction(resolvedActionId);
       }
-      misses.push({ branch: br, hint, isGoalText: false });
+      rawMisses.push({
+        branch: { ...br },
+        summaryText,
+        hintPrefix,
+        hintActionName,
+        targetActionId,
+        targetIcons,
+        isGoalText: false,
+      });
     } else {
-      let hint = '';
+      let hintPrefix = '';
+      let hintActionName = '';
+      let targetActionId: string | null = resolvedActionId;
+      let targetIcons: string[] = [];
+
       if (isGoalText) {
-        hint = '→ ЦЕЛЬ достигнута!';
+        hintPrefix = '→ ЦЕЛЬ достигнута!';
+        targetActionId = null;
       } else if (targetGolden && targetGolden.num > idx + 1) {
-        hint = `→ далее: Шаг ${targetGolden.num} (${targetGolden.actionName})`;
+        hintPrefix = `→ далее: Шаг ${targetGolden.num}`;
+        hintActionName = resolvedActionName;
+        targetIcons = iconsForAction(resolvedActionId);
+      } else if (resolvedActionName) {
+        hintPrefix = '→ далее:';
+        hintActionName = resolvedActionName;
+        targetIcons = iconsForAction(resolvedActionId);
       } else {
-        hint = '→ ветка восстановления / см. Пошаговый мастер';
+        hintPrefix = '→ продолжить в Пошаговом мастере';
       }
-      hits.push({ branch: br, hint, isGoalText });
+      rawHits.push({
+        branch: { ...br },
+        summaryText,
+        hintPrefix,
+        hintActionName,
+        targetActionId,
+        targetIcons,
+        isGoalText,
+      });
     }
   }
 
-  return { hits, misses };
+  // On fresh plans where Rust already merged branches and attached `next_action_id`
+  // (string or null), preserve server-computed branch rows & ilvl labels verbatim.
+  const isLegacyUnmergedPlan = [...rawHits, ...rawMisses].some(
+    (item) => item.branch.next_action_id === undefined,
+  );
+  if (!isLegacyUnmergedPlan) {
+    return { hits: rawHits, misses: rawMisses };
+  }
+
+  // Legacy client-side dedup ONLY for older cached history plans lacking `next_action_id`:
+  // preserve original `(ilvl NN)` labels verbatim so an active continuation next to a generic
+  // restart branch never loses its condition; merge only exact identical `(summaryText, action)` rows.
+  const dedupList = (items: ClassifiedBranch[]): ClassifiedBranch[] => {
+    const out: ClassifiedBranch[] = [];
+    const byKey = new Map<string, number>();
+    for (const item of items) {
+      const key = `${item.summaryText}|${item.hintPrefix}|${item.hintActionName}|${item.targetActionId ?? ''}`;
+      const prevIdx = byKey.get(key);
+      if (prevIdx !== undefined) {
+        out[prevIdx].branch.probability += item.branch.probability;
+      } else {
+        byKey.set(key, out.length);
+        out.push({
+          ...item,
+          branch: { ...item.branch },
+        });
+      }
+    }
+    return out;
+  };
+
+  return { hits: dedupList(rawHits), misses: dedupList(rawMisses) };
+}
+
+function spareBranchDisplay(br: BranchSummary): {
+  hintPrefix: string;
+  hintActionName: string;
+  targetActionId: string | null;
+  targetIcons: string[];
+} {
+  if (br.is_goal) {
+    return {
+      hintPrefix: '→ ЦЕЛЬ достигнута!',
+      hintActionName: '',
+      targetActionId: null,
+      targetIcons: [],
+    };
+  }
+  if (br.is_restart) {
+    return {
+      hintPrefix: `→ ${humanMissActionPrefix('restart')}`,
+      hintActionName: '',
+      targetActionId: 'restart',
+      targetIcons: iconsForAction('restart'),
+    };
+  }
+  const targetGolden = goldenStepIndexByState.value.get(br.next_state_id);
+  const targetRecovery = recoveryStepByState.value.get(br.next_state_id);
+  const actionId = br.next_action_id ?? targetGolden?.actionId ?? targetRecovery?.actionId ?? null;
+  const actionName =
+    br.next_action_ru || br.next_action_en
+      ? formatLabel(
+          br.next_action_en ?? br.next_action_ru ?? '',
+          br.next_action_ru ?? br.next_action_en ?? '',
+          props.modLang,
+        )
+      : (targetGolden?.actionName ?? targetRecovery?.actionName ?? '');
+  if (targetGolden) {
+    return {
+      hintPrefix: `→ далее: Шаг ${targetGolden.num}`,
+      hintActionName: actionName,
+      targetActionId: actionId,
+      targetIcons: iconsForAction(actionId),
+    };
+  }
+  if (actionName) {
+    return {
+      hintPrefix: `→ ${humanMissActionPrefix(actionId)}`,
+      hintActionName: actionName,
+      targetActionId: actionId,
+      targetIcons: iconsForAction(actionId),
+    };
+  }
+  return {
+    hintPrefix: '',
+    hintActionName: '',
+    targetActionId: null,
+    targetIcons: [],
+  };
 }
 
 const goldenStepCards = computed(() =>
@@ -1922,13 +2110,42 @@ function iconKindForBreakdown(nameEn: string): 'wand' | 'currency' | 'omen' | 'e
   const slug = solveResult.value?.currency_slugs?.[nameEn] ?? '';
   if (slug === 'entry-base') return 'wand';
   if (slug.startsWith('omen-')) return 'omen';
-  if (slug.includes('essence')) return 'essence';
+  if (slug.includes('essence') || slug.includes('alloy')) return 'essence';
   if (slug.includes('jawbone') || slug.includes('collarbone') || slug.includes('rib')) return 'bone';
   return 'currency';
 }
 
 function iconForAction(actionId: string): string | null {
   return solveResult.value?.action_icons?.[actionId] ?? null;
+}
+
+function iconsForAction(actionId: string | null | undefined): string[] {
+  if (!actionId) return [];
+  const list = solveResult.value?.action_icon_lists?.[actionId];
+  if (list && list.length > 0) return list;
+  const single = iconForAction(actionId);
+  if (single) return [single];
+  if (
+    actionId === 'restart' ||
+    actionId === 'sell_and_restart' ||
+    actionId.startsWith('buy_')
+  ) {
+    const baseIcon = solveResult.value?.best_base_icon_file;
+    if (baseIcon) return [baseIcon];
+  }
+  return [];
+}
+
+function iconKindForFile(
+  iconFile: string | null | undefined,
+  actionId?: string | null,
+): 'wand' | 'currency' | 'omen' | 'essence' | 'bone' {
+  const low = (iconFile ?? '').toLowerCase();
+  if (low.includes('omen')) return 'omen';
+  if (low.includes('essence') || low.includes('alloy')) return 'essence';
+  if (low.includes('bone') || low.includes('jaw') || low.includes('rib')) return 'bone';
+  if (low.includes('orb') || low.includes('lock') || low.includes('catalyst')) return 'currency';
+  return actionId ? iconKindForAction(actionId) : 'currency';
 }
 
 function iconKindForAction(actionId: string): 'wand' | 'currency' | 'omen' | 'essence' | 'bone' {
@@ -3176,12 +3393,29 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <div class="row-wrap" style="gap: 7px">
                     <span class="step-badge mono">Шаг {{ card.idx + 1 }}</span>
                     <span class="step-field-label">Что применить:</span>
-                    <GameIcon
-                      :icon-file="iconForAction(card.step.action_id)"
-                      :alt="card.step.action_name_en"
-                      :size="22"
-                      :kind="iconKindForAction(card.step.action_id)"
-                    />
+                    <span class="orb-icons-inline">
+                      <template v-if="iconsForAction(card.step.action_id).length">
+                        <template
+                          v-for="(ic, ii) in iconsForAction(card.step.action_id)"
+                          :key="`st-${card.idx}-ic-${ii}-${ic}`"
+                        >
+                          <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                          <GameIcon
+                            :icon-file="ic"
+                            :alt="card.step.action_name_en"
+                            :size="22"
+                            :kind="iconKindForFile(ic, card.step.action_id)"
+                          />
+                        </template>
+                      </template>
+                      <GameIcon
+                        v-else
+                        :icon-file="null"
+                        :alt="card.step.action_name_en"
+                        :size="22"
+                        :kind="iconKindForAction(card.step.action_id)"
+                      />
+                    </span>
                     <strong class="step-action">
                       {{ formatLabel(card.step.action_name_en, card.step.action_name_ru, modLang) }}
                     </strong>
@@ -3223,9 +3457,24 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     </span>
                     <span class="branch-text">
                       <strong v-if="item.isGoalText" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                      {{ formatLabel(item.branch.summary_en, item.branch.summary_ru, modLang) }}
-                      <strong v-if="item.hint" class="branch-next-hint branch-next-hint--hit">
-                        {{ item.hint }}
+                      {{ item.summaryText }}
+                      <strong
+                        v-if="item.hintPrefix || item.hintActionName"
+                        class="branch-next-hint branch-next-hint--hit"
+                      >
+                        {{ item.hintPrefix }}
+                        <span v-if="item.targetIcons.length" class="orb-icons-inline orb-icons-inline--sm">
+                          <template v-for="(ic, ii) in item.targetIcons" :key="`hic-${bi}-${ii}-${ic}`">
+                            <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                            <GameIcon
+                              :icon-file="ic"
+                              :alt="item.hintActionName || item.targetActionId || ''"
+                              :size="17"
+                              :kind="iconKindForFile(ic, item.targetActionId)"
+                            />
+                          </template>
+                        </span>
+                        <template v-if="item.hintActionName">{{ item.hintActionName }}</template>
                       </strong>
                     </span>
                   </div>
@@ -3244,9 +3493,24 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       {{ (item.branch.probability * 100).toFixed(1) }}%
                     </span>
                     <span class="branch-text">
-                      {{ formatLabel(item.branch.summary_en, item.branch.summary_ru, modLang) }}
-                      <strong v-if="item.hint" class="branch-next-hint branch-next-hint--miss">
-                        {{ item.hint }}
+                      {{ item.summaryText }}
+                      <strong
+                        v-if="item.hintPrefix || item.hintActionName"
+                        class="branch-next-hint branch-next-hint--miss"
+                      >
+                        {{ item.hintPrefix }}
+                        <span v-if="item.targetIcons.length" class="orb-icons-inline orb-icons-inline--sm">
+                          <template v-for="(ic, ii) in item.targetIcons" :key="`mic-${bi}-${ii}-${ic}`">
+                            <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                            <GameIcon
+                              :icon-file="ic"
+                              :alt="item.hintActionName || item.targetActionId || ''"
+                              :size="17"
+                              :kind="iconKindForFile(ic, item.targetActionId)"
+                            />
+                          </template>
+                        </span>
+                        <template v-if="item.hintActionName">{{ item.hintActionName }}</template>
                       </strong>
                     </span>
                   </div>
@@ -3254,57 +3518,118 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </div>
             </div>
 
-            <template v-if="recoveryPlanSteps.length">
-              <div class="muted" style="font-size: 0.8rem; margin-top: 6px; padding-left: 4px">
-                Ключевые ветки восстановления / альтернативы (при отклонении от основной линии):
-              </div>
-              <div
-                v-for="(step, ridx) in recoveryPlanSteps"
-                :key="`r-${step.state_id}-${ridx}`"
-                class="plan-step"
-                style="opacity: 0.94"
-              >
-                <div class="row-between" style="flex-wrap: wrap; gap: 8px">
-                  <div class="row-wrap" style="gap: 7px">
-                    <span class="step-num" title="Ветка восстановления">↩</span>
-                    <GameIcon
-                      :icon-file="iconForAction(step.action_id)"
-                      :alt="step.action_name_en"
-                      :size="22"
-                      :kind="iconKindForAction(step.action_id)"
-                    />
-                    <strong class="step-action">
-                      {{ formatLabel(step.action_name_en, step.action_name_ru, modLang) }}
-                    </strong>
-                    <span class="muted" style="font-size: 0.8rem">
-                      Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
-                    </span>
-                  </div>
-                  <div class="row-wrap" style="gap: 8px">
-                    <span class="mono muted" style="font-size: 0.78rem">
-                      в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
-                      {{ formatDivShort(step.step_cost, divRate) }}
-                    </span>
-                  </div>
+            <details v-if="recoveryPlanSteps.length" class="spare-moves-drawer">
+              <summary class="spare-moves-summary">
+                <span>
+                  Запасные ходы при промахах (как спасти базу без сброса)
+                  <span class="badge" style="margin-left: 6px">{{ recoveryPlanSteps.length }}</span>
+                </span>
+                <span class="muted" style="font-size: 0.74rem">Показать / скрыть</span>
+              </summary>
+              <div class="spare-moves-body">
+                <div class="muted spare-moves-expl">
+                  Если на шаге выпал мусорный мод, но базу ещё выгоднее докрутить дешёвой сферой, чем сразу выкинуть — здесь показаны эти ходы.
                 </div>
-                <div v-if="step.branches.length" class="branch-list">
-                  <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
-                    <span class="mono" style="color: var(--text-gold); min-width: 48px">
-                      {{ (br.probability * 100).toFixed(1) }}%
-                    </span>
-                    <span>
-                      <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                      <span v-else-if="br.is_restart" style="color: #f39997">
-                        {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                <div
+                  v-for="(step, ridx) in recoveryPlanSteps"
+                  :key="`r-${step.state_id}-${ridx}`"
+                  class="plan-step"
+                  style="opacity: 0.96"
+                >
+                  <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+                    <div class="row-wrap" style="gap: 7px">
+                      <span class="step-num" title="Запасной ход при промахе">↩</span>
+                      <span class="orb-icons-inline">
+                        <template v-if="iconsForAction(step.action_id).length">
+                          <template
+                            v-for="(ic, ii) in iconsForAction(step.action_id)"
+                            :key="`sp-${ridx}-ic-${ii}-${ic}`"
+                          >
+                            <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                            <GameIcon
+                              :icon-file="ic"
+                              :alt="step.action_name_en"
+                              :size="22"
+                              :kind="iconKindForFile(ic, step.action_id)"
+                            />
+                          </template>
+                        </template>
+                        <GameIcon
+                          v-else
+                          :icon-file="null"
+                          :alt="step.action_name_en"
+                          :size="22"
+                          :kind="iconKindForAction(step.action_id)"
+                        />
                       </span>
-                      <template v-else>
-                        {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
-                      </template>
-                    </span>
+                      <strong class="step-action">
+                        {{ formatLabel(step.action_name_en, step.action_name_ru, modLang) }}
+                      </strong>
+                      <span class="muted" style="font-size: 0.8rem">
+                        Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
+                      </span>
+                    </div>
+                    <div class="row-wrap" style="gap: 8px">
+                      <span class="mono muted" style="font-size: 0.78rem">
+                        в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
+                        {{ formatDivShort(step.step_cost, divRate) }}
+                      </span>
+                    </div>
+                  </div>
+                  <div v-if="step.branches.length" class="branch-list">
+                    <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
+                      <span class="mono" style="color: var(--text-gold); min-width: 48px">
+                        {{ (br.probability * 100).toFixed(1) }}%
+                      </span>
+                      <span class="branch-text">
+                        <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
+                        <span v-else-if="br.is_restart" style="color: #f39997">
+                          {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                        </span>
+                        <template v-else>
+                          {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
+                        </template>
+                        <strong
+                          v-if="spareBranchDisplay(br).hintPrefix || spareBranchDisplay(br).hintActionName"
+                          class="branch-next-hint"
+                          :class="
+                            br.is_goal
+                              ? 'branch-next-hint--hit'
+                              : 'branch-next-hint--miss'
+                          "
+                        >
+                          {{ spareBranchDisplay(br).hintPrefix }}
+                          <span
+                            v-if="spareBranchDisplay(br).targetIcons.length"
+                            class="orb-icons-inline orb-icons-inline--sm"
+                          >
+                            <template
+                              v-for="(ic, ii) in spareBranchDisplay(br).targetIcons"
+                              :key="`spb-${ridx}-${bi}-${ii}-${ic}`"
+                            >
+                              <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                              <GameIcon
+                                :icon-file="ic"
+                                :alt="
+                                  spareBranchDisplay(br).hintActionName ||
+                                  spareBranchDisplay(br).targetActionId ||
+                                  ''
+                                "
+                                :size="16"
+                                :kind="iconKindForFile(ic, spareBranchDisplay(br).targetActionId)"
+                              />
+                            </template>
+                          </span>
+                          <template v-if="spareBranchDisplay(br).hintActionName">
+                            {{ spareBranchDisplay(br).hintActionName }}
+                          </template>
+                        </strong>
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
-            </template>
+            </details>
           </div>
         </section>
 
@@ -4467,6 +4792,54 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 .branch-next-hint--miss {
   color: #f5b97d;
+}
+
+.spare-moves-drawer {
+  margin-top: 6px;
+  border: 1px solid #3f3121;
+  background: rgba(16, 13, 10, 0.85);
+}
+
+.spare-moves-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-gold);
+  list-style: none;
+}
+
+.spare-moves-summary::-webkit-details-marker {
+  display: none;
+}
+
+.spare-moves-summary::before {
+  content: '▸';
+  margin-right: 6px;
+  color: var(--border-bright);
+}
+
+.spare-moves-drawer[open] > .spare-moves-summary::before {
+  content: '▾';
+}
+
+.spare-moves-body {
+  padding: 0 11px 11px;
+  border-top: 1px solid rgba(90, 70, 44, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spare-moves-expl {
+  font-size: 0.79rem;
+  margin-top: 8px;
+  line-height: 1.4;
 }
 
 .table-scroll {

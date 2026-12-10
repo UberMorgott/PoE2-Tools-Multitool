@@ -313,6 +313,9 @@ export interface BranchSummary {
   is_restart: boolean;
   summary_en: string;
   summary_ru: string;
+  next_action_id?: string | null;
+  next_action_en?: string | null;
+  next_action_ru?: string | null;
 }
 
 export interface PlanStep {
@@ -456,6 +459,7 @@ export interface SolveResponse {
   currency_icons: Record<string, string>;
   currency_slugs: Record<string, string>;
   action_icons: Record<string, string>;
+  action_icon_lists?: Record<string, string[]>;
   break_even_trade_filters: Record<string, BreakEvenTradeFilterDto>;
 }
 
@@ -478,6 +482,10 @@ export interface CopilotOutcomeOption {
   is_goal: boolean;
   is_restart: boolean;
   next_item: CurrentItemInput | null;
+  next_action_id?: string | null;
+  next_action_en?: string | null;
+  next_action_ru?: string | null;
+  next_icon_files?: string[];
 }
 
 export interface CopilotDesecrationRank {
@@ -500,6 +508,7 @@ export interface CopilotStepResponse {
   action_name_ru: string | null;
   action_name_en: string | null;
   icon_file: string | null;
+  icon_files?: string[];
   step_cost_ex: number;
   remaining_expected_cost_ex: number;
   remaining_expected_cost_div: number;

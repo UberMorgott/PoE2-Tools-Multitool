@@ -997,6 +997,12 @@ pub struct BranchSummary {
     pub is_restart: bool,
     pub summary_en: String,
     pub summary_ru: String,
+    #[serde(default)]
+    pub next_action_id: Option<String>,
+    #[serde(default)]
+    pub next_action_en: Option<String>,
+    #[serde(default)]
+    pub next_action_ru: Option<String>,
 }
 
 /// Human-readable decision-tree step under a solved policy.
@@ -8896,7 +8902,7 @@ fn build_wand_craft_graph_core(
                                     (CraftCurrency::AstridsCreativity, 1.0),
                                     (CraftCurrency::ArtificersOrb, 1.0),
                                 ],
-                                "socket_astrids_creativity".to_owned(),
+                                "socket_astrids_creativity_artificer".to_owned(),
                                 "Socket Astrid's Creativity (+ Artificer's Orb, +1 Crafted Mod)"
                                     .to_owned(),
                                 "Вставить Изобретательность Астрид (+ Сфера ремесленника, +1 крафтовый мод)"
@@ -9923,7 +9929,7 @@ fn build_wand_craft_graph_core(
                                         (CraftCurrency::AstridsCreativity, 1.0),
                                         (CraftCurrency::ArtificersOrb, 1.0),
                                     ],
-                                    "socket_astrids_creativity".to_owned(),
+                                    "socket_astrids_creativity_artificer".to_owned(),
                                     "Socket Astrid's Creativity (+ Artificer's Orb, +1 Crafted Mod)"
                                         .to_owned(),
                                     "Вставить Изобретательность Астрид (+ Сфера ремесленника, +1 крафтовый мод)"
@@ -13473,6 +13479,253 @@ fn describe_item_state(
     }
 }
 
+/// Strips ` (ilvl NN)` suffixes from junk affix labels while leaving meaningful text intact.
+fn strip_junk_ilvl_suffix(summary: &str) -> String {
+    let mut out = String::with_capacity(summary.len());
+    let mut rest = summary;
+    while let Some(pos) = rest.find(" (ilvl ") {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + " (ilvl ".len()..];
+        if let Some(close) = after_prefix.find(')') {
+            let num_part = &after_prefix[..close];
+            if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) {
+                rest = &after_prefix[close + 1..];
+                continue;
+            }
+        }
+        out.push_str(" (ilvl ");
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts all `u8` item-level values from well-formed ` (ilvl NN)` tags in `summary`.
+fn extract_junk_ilvls(summary: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = summary;
+    while let Some(pos) = rest.find(" (ilvl ") {
+        let after_prefix = &rest[pos + " (ilvl ".len()..];
+        if let Some(close) = after_prefix.find(')') {
+            let num_part = &after_prefix[..close];
+            if !num_part.is_empty()
+                && num_part.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(lvl) = num_part.parse::<u8>()
+            {
+                out.push(lvl);
+                rest = &after_prefix[close + 1..];
+                continue;
+            }
+        }
+        rest = after_prefix;
+    }
+    out
+}
+
+/// Formats sorted, deduplicated ilvl values using `a–b` ONLY for contiguous integer runs
+/// (`v[i] == v[i - 1] + 1`) and `, ` between discontinuous values/runs (e.g. `20–22, 45`).
+fn write_ilvl_runs(out: &mut String, sorted_unique: &[u8]) {
+    let Some(&first) = sorted_unique.first() else {
+        return;
+    };
+    let mut run_start = first;
+    let mut run_end = first;
+    let mut emitted_any = false;
+    for &v in &sorted_unique[1..] {
+        if v == run_end.saturating_add(1) {
+            run_end = v;
+        } else {
+            if emitted_any {
+                out.push_str(", ");
+            }
+            if run_start == run_end {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{run_start}"));
+            } else {
+                let _ =
+                    std::fmt::Write::write_fmt(out, format_args!("{run_start}\u{2013}{run_end}"));
+            }
+            emitted_any = true;
+            run_start = v;
+            run_end = v;
+        }
+    }
+    if emitted_any {
+        out.push_str(", ");
+    }
+    if run_start == run_end {
+        let _ = std::fmt::Write::write_fmt(out, format_args!("{run_start}"));
+    } else {
+        let _ = std::fmt::Write::write_fmt(out, format_args!("{run_start}\u{2013}{run_end}"));
+    }
+}
+
+/// Replaces the `k`-th ` (ilvl NN)` tag in `template` with contiguous ilvl runs separated by `, `.
+fn format_ilvl_ranges(template: &str, values_per_slot: &[Vec<u8>]) -> String {
+    if values_per_slot.is_empty() {
+        return template.to_owned();
+    }
+    let mut out = String::with_capacity(template.len() + values_per_slot.len() * 8);
+    let mut rest = template;
+    let mut idx = 0usize;
+    while let Some(pos) = rest.find(" (ilvl ") {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + " (ilvl ".len()..];
+        if let Some(close) = after_prefix.find(')') {
+            let num_part = &after_prefix[..close];
+            if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(vals) = values_per_slot.get(idx).filter(|v| !v.is_empty()) {
+                    out.push_str(" (ilvl ");
+                    write_ilvl_runs(&mut out, vals);
+                    out.push(')');
+                    idx += 1;
+                } else {
+                    out.push_str(" (ilvl ");
+                    out.push_str(num_part);
+                    out.push(')');
+                }
+                rest = &after_prefix[close + 1..];
+                continue;
+            }
+        }
+        out.push_str(" (ilvl ");
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Merges branches that share the same outcome class (`is_goal`, `is_restart`, stripped summary,
+/// `next_action_id`, and golden-path step target), dropping noisy `(ilvl NN)` tags when all ilvl
+/// variants take the exact same next action and formatting exact contiguous ilvl runs otherwise.
+#[allow(clippy::too_many_lines)]
+fn merge_identical_outcome_branches(
+    branches: Vec<BranchSummary>,
+    golden_step_map: &HashMap<u32, usize>,
+    preferred_next: Option<u32>,
+    restart_stripped_ru: &std::collections::HashSet<String>,
+) -> Vec<BranchSummary> {
+    struct MergedBranchGroup {
+        rep: BranchSummary,
+        members: Vec<BranchSummary>,
+        best_member_prob: f64,
+        stripped_en: String,
+        stripped_ru: String,
+        ilvl_values: Vec<Vec<u8>>,
+        ilvl_values_valid: bool,
+    }
+
+    type MergeGroupKey = (bool, bool, String, String, Option<String>, Option<usize>);
+
+    let mut groups: Vec<MergedBranchGroup> = Vec::with_capacity(branches.len());
+    let mut group_idx: HashMap<MergeGroupKey, usize> = HashMap::with_capacity(branches.len());
+
+    for br in branches {
+        let stripped_en = strip_junk_ilvl_suffix(&br.summary_en);
+        let stripped_ru = strip_junk_ilvl_suffix(&br.summary_ru);
+        let golden_target_step = golden_step_map.get(&br.next_state_id).copied();
+        let ilvls = extract_junk_ilvls(&br.summary_ru);
+        let key: MergeGroupKey = (
+            br.is_goal,
+            br.is_restart,
+            stripped_en.clone(),
+            stripped_ru.clone(),
+            br.next_action_id.clone(),
+            golden_target_step,
+        );
+        if let Some(&idx) = group_idx.get(&key) {
+            let g = &mut groups[idx];
+            g.rep.probability += br.probability;
+            if Some(br.next_state_id) == preferred_next {
+                g.rep.next_state_id = br.next_state_id;
+            } else if Some(g.rep.next_state_id) != preferred_next
+                && br.probability > g.best_member_prob
+            {
+                g.best_member_prob = br.probability;
+                g.rep.next_state_id = br.next_state_id;
+            }
+            if g.ilvl_values_valid && ilvls.len() == g.ilvl_values.len() {
+                for (slot, lvl) in g.ilvl_values.iter_mut().zip(ilvls) {
+                    slot.push(lvl);
+                }
+            } else {
+                g.ilvl_values_valid = false;
+            }
+            g.members.push(br);
+        } else {
+            let idx = groups.len();
+            let ilvl_values: Vec<Vec<u8>> = ilvls.into_iter().map(|v| vec![v]).collect();
+            let best_member_prob = br.probability;
+            group_idx.insert(key, idx);
+            groups.push(MergedBranchGroup {
+                rep: br.clone(),
+                members: vec![br],
+                best_member_prob,
+                stripped_en,
+                stripped_ru,
+                ilvl_values,
+                ilvl_values_valid: true,
+            });
+        }
+    }
+
+    let mut base_group_counts: HashMap<(bool, String), usize> =
+        HashMap::with_capacity(groups.len() + restart_stripped_ru.len());
+    for g in &groups {
+        *base_group_counts
+            .entry((g.rep.is_goal, g.stripped_ru.clone()))
+            .or_insert(0) += 1;
+    }
+    for r_ru in restart_stripped_ru {
+        *base_group_counts.entry((false, r_ru.clone())).or_insert(0) += 1;
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for mut g in groups {
+        let distinct_for_base = base_group_counts
+            .get(&(g.rep.is_goal, g.stripped_ru.clone()))
+            .copied()
+            .unwrap_or(1);
+        if distinct_for_base <= 1 {
+            g.rep.summary_en = g.stripped_en;
+            g.rep.summary_ru = g.stripped_ru;
+            out.push(g.rep);
+            continue;
+        }
+        if g.ilvl_values_valid && !g.ilvl_values.is_empty() {
+            for slot in &mut g.ilvl_values {
+                slot.sort_unstable();
+                slot.dedup();
+            }
+            let varying_slots = g.ilvl_values.iter().filter(|s| s.len() > 1).count();
+            if varying_slots <= 1 {
+                g.rep.summary_en = format_ilvl_ranges(&g.rep.summary_en, &g.ilvl_values);
+                g.rep.summary_ru = format_ilvl_ranges(&g.rep.summary_ru, &g.ilvl_values);
+                out.push(g.rep);
+                continue;
+            }
+        }
+        // Multiple ilvl slots vary simultaneously (e.g. `(20, 50)` + `(50, 20)` alongside
+        // `(50, 50)` with a different action): collapse ONLY exact verbatim summaries so we
+        // never fabricate a Cartesian product overlapping another action's condition.
+        let mut exact_rows: Vec<BranchSummary> = Vec::with_capacity(g.members.len());
+        let mut exact_idx: HashMap<String, usize> = HashMap::with_capacity(g.members.len());
+        for m in g.members {
+            if let Some(&ei) = exact_idx.get(&m.summary_ru) {
+                exact_rows[ei].probability += m.probability;
+                if Some(m.next_state_id) == preferred_next {
+                    exact_rows[ei].next_state_id = m.next_state_id;
+                }
+            } else {
+                let ei = exact_rows.len();
+                exact_idx.insert(m.summary_ru.clone(), ei);
+                exact_rows.push(m);
+            }
+        }
+        out.extend(exact_rows);
+    }
+    out
+}
+
 fn describe_built_state(built: &BuiltWandGraph, state_id: u32) -> (String, String) {
     if let Some((_, en, ru)) = built.preview_state_meta.get(&state_id) {
         return (en.clone(), ru.clone());
@@ -13803,10 +14056,38 @@ fn extract_plan_steps(
         .map(|s| (s, visits[s as usize], false))
         .collect();
     ordered_states.truncate(max_steps);
+    let golden_step_map: HashMap<u32, usize> = ordered_states
+        .iter()
+        .enumerate()
+        .map(|(i, &(sid, _, _))| (sid, i + 1))
+        .collect();
     let recovery_slots = max_steps.saturating_sub(ordered_states.len()).min(3);
     for (rs, sum_v, _) in recovery_candidates.into_iter().take(recovery_slots) {
         ordered_states.push((rs, sum_v, true));
     }
+
+    let next_action_fields = |ns: u32,
+                              is_goal: bool,
+                              is_restart: bool|
+     -> (Option<String>, Option<String>, Option<String>) {
+        if is_goal || is_restart {
+            return (None, None, None);
+        }
+        let act = policy[ns as usize];
+        if act == ACTION_NONE {
+            return (None, None, None);
+        }
+        built
+            .action_meta
+            .get(act as usize)
+            .map_or((None, None, None), |m| {
+                (
+                    Some(m.id.clone()),
+                    Some(m.name_en.clone()),
+                    Some(m.name_ru.clone()),
+                )
+            })
+    };
 
     let mut steps = Vec::with_capacity(ordered_states.len());
     for (s_u32, display_visits, is_recovery) in ordered_states {
@@ -13829,25 +14110,31 @@ fn extract_plan_steps(
         let step_is_restart = state_is_restart_policy(built, policy, s);
         let preferred_next = golden_next.get(&s_u32).copied();
         let mut continuing: Vec<BranchSummary> = Vec::new();
+        let mut restart_stripped_ru: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut restart_prob = 0.0f64;
         let mut any_salvage_miss = false;
 
         if step_is_restart {
             for (ns, prob) in edges {
                 let (en, ru) = describe_built_state(built, ns);
+                let is_goal = built.graph.is_goal[ns as usize];
+                let is_restart = ns == HUB_MARKET_STATE;
+                let (next_action_id, next_action_en, next_action_ru) =
+                    next_action_fields(ns, is_goal, is_restart);
                 continuing.push(BranchSummary {
                     next_state_id: ns,
                     probability: prob,
-                    is_goal: built.graph.is_goal[ns as usize],
-                    is_restart: ns == HUB_MARKET_STATE,
+                    is_goal,
+                    is_restart,
                     summary_en: en,
                     summary_ru: ru,
+                    next_action_id,
+                    next_action_en,
+                    next_action_ru,
                 });
             }
         } else {
-            // Merge visually identical continuing branches that share `(is_goal, summary_en, next_action_id)`
-            // so multiple junk families taking the same continuation appear as ONE clean probability line!
-            let mut merged_idx: HashMap<(bool, String, String), usize> = HashMap::new();
             for (ns, prob) in edges {
                 let is_goal = built.graph.is_goal[ns as usize];
                 let lands_in_restart = !is_goal
@@ -13859,6 +14146,10 @@ fn extract_plan_steps(
                             && state_is_restart_policy(built, policy, ns as usize)));
                 if lands_in_restart {
                     restart_prob += prob;
+                    if ns != HUB_MARKET_STATE {
+                        let (_, ru) = describe_built_state(built, ns);
+                        restart_stripped_ru.insert(strip_junk_ilvl_suffix(&ru));
+                    }
                     let ns_act = policy[ns as usize];
                     if ns_act != ACTION_NONE
                         && built
@@ -13871,31 +14162,28 @@ fn extract_plan_steps(
                     continue;
                 }
                 let (en, ru) = describe_built_state(built, ns);
-                let next_act_id = if is_goal || policy[ns as usize] == ACTION_NONE {
-                    String::new()
-                } else {
-                    built.action_meta[policy[ns as usize] as usize].id.clone()
-                };
-                let merge_key = (is_goal, en.clone(), next_act_id);
-                if let Some(&idx) = merged_idx.get(&merge_key) {
-                    continuing[idx].probability += prob;
-                    if Some(ns) == preferred_next {
-                        continuing[idx].next_state_id = ns;
-                    }
-                } else {
-                    let idx = continuing.len();
-                    merged_idx.insert(merge_key, idx);
-                    continuing.push(BranchSummary {
-                        next_state_id: ns,
-                        probability: prob,
-                        is_goal,
-                        is_restart: false,
-                        summary_en: en,
-                        summary_ru: ru,
-                    });
-                }
+                let (next_action_id, next_action_en, next_action_ru) =
+                    next_action_fields(ns, is_goal, false);
+                continuing.push(BranchSummary {
+                    next_state_id: ns,
+                    probability: prob,
+                    is_goal,
+                    is_restart: false,
+                    summary_en: en,
+                    summary_ru: ru,
+                    next_action_id,
+                    next_action_en,
+                    next_action_ru,
+                });
             }
         }
+
+        let mut continuing = merge_identical_outcome_branches(
+            continuing,
+            &golden_step_map,
+            preferred_next,
+            &restart_stripped_ru,
+        );
 
         continuing.sort_unstable_by(|a, b| {
             b.is_goal
@@ -13927,6 +14215,9 @@ fn extract_plan_steps(
                 is_restart: true,
                 summary_en: en,
                 summary_ru: ru,
+                next_action_id: None,
+                next_action_en: None,
+                next_action_ru: None,
             });
         }
 
@@ -15629,6 +15920,12 @@ pub struct CopilotOutcomeRaw {
     pub next_has_open_augment_socket: bool,
     #[serde(default = "default_true")]
     pub next_can_add_augment_socket: bool,
+    #[serde(default)]
+    pub next_action_id: Option<String>,
+    #[serde(default)]
+    pub next_action_en: Option<String>,
+    #[serde(default)]
+    pub next_action_ru: Option<String>,
 }
 
 /// Ranked evaluation of one candidate Desecration unveil offer `live_item ∪ {m}`.
@@ -15978,6 +16275,25 @@ pub fn solve_copilot_recommendation(
                     fl.can_add_augment_socket(),
                 )
             };
+            let (next_action_id, next_action_en, next_action_ru) = if is_goal || is_restart {
+                (None, None, None)
+            } else {
+                let next_act = policy_copy[effective_ns as usize];
+                if next_act == ACTION_NONE {
+                    (None, None, None)
+                } else {
+                    built
+                        .action_meta
+                        .get(next_act as usize)
+                        .map_or((None, None, None), |m| {
+                            (
+                                Some(m.id.clone()),
+                                Some(m.name_en.clone()),
+                                Some(m.name_ru.clone()),
+                            )
+                        })
+                }
+            };
             CopilotOutcomeRaw {
                 next_state_id: ns,
                 probability: prob,
@@ -15992,6 +16308,9 @@ pub fn solve_copilot_recommendation(
                 next_astrid_socketed,
                 next_has_open_augment_socket,
                 next_can_add_augment_socket,
+                next_action_id,
+                next_action_en,
+                next_action_ru,
             }
         })
         .collect();
@@ -23377,8 +23696,8 @@ mod tests {
             cheapest
                 .plan_steps
                 .iter()
-                .any(|s| s.action_id == "socket_astrids_creativity"),
-            "plan must emit socket_astrids_creativity step"
+                .any(|s| s.action_id == "socket_astrids_creativity_artificer"),
+            "plan must emit socket_astrids_creativity_artificer step"
         );
         assert!(
             report
@@ -24283,6 +24602,13 @@ mod tests {
                 .any(|u| u.currency == CraftCurrency::ArtificersOrb && u.expected_qty > 0.99),
             "closed-socket item must consume 1 Artificer's Orb"
         );
+        assert!(
+            rep_closed.strategies[0]
+                .plan_steps
+                .iter()
+                .any(|s| s.action_id == "socket_astrids_creativity_artificer"),
+            "closed-socket item must emit socket_astrids_creativity_artificer"
+        );
 
         // Case B: open Augment Socket -> Astrid (120) + AlloyB (10) = 130 Ex (0 Artificer's Orbs!).
         pool.current_item = Some(base_key.with_open_augment_socket(true));
@@ -24300,6 +24626,13 @@ mod tests {
                 .any(|u| u.currency == CraftCurrency::ArtificersOrb && u.expected_qty > 1e-6),
             "open-socket item must NOT consume Artificer's Orb"
         );
+        assert!(
+            rep_open.strategies[0]
+                .plan_steps
+                .iter()
+                .any(|s| s.action_id == "socket_astrids_creativity"),
+            "open-socket item must emit socket_astrids_creativity (no artificer)"
+        );
 
         // Case C: socket-bound wand (`CannotSocket`, uncorrupted, no usable socket, cannot add) ->
         // `SocketAstridsCreativity` MUST be illegal! Forced to abandon & buy 5000 Ex finished item
@@ -24311,7 +24644,7 @@ mod tests {
             !built_bound
                 .action_meta
                 .iter()
-                .any(|m| m.id == "socket_astrids_creativity"),
+                .any(|m| m.id.starts_with("socket_astrids_creativity")),
             "socket-bound item with CannotSocket must NEVER expose socket_astrids_creativity"
         );
         let rep_bound = solve_wand_craft(&pool, &cfg).unwrap();
@@ -24337,7 +24670,7 @@ mod tests {
             !built_corrupted
                 .action_meta
                 .iter()
-                .any(|m| m.id == "socket_astrids_creativity"),
+                .any(|m| m.id.starts_with("socket_astrids_creativity")),
             "corrupted item with no usable socket must NEVER expose socket_astrids_creativity"
         );
 
@@ -25328,5 +25661,248 @@ mod tests {
         let built = build_wand_craft_graph(&pool, &cfg)
             .expect("usize::MAX max_states + 24 KiB memory cap must not panic with CraftNet");
         assert!(built.explored_states >= FIRST_ITEM_STATE as usize);
+    }
+
+    #[test]
+    fn merge_identical_outcome_branches_collapses_same_action_and_splits_distinct() {
+        let golden_map = HashMap::new();
+        let no_restarts = std::collections::HashSet::new();
+
+        // 1) All junk ilvl variants take the exact same next action -> merged into ONE clean row without `(ilvl NN)`.
+        let same_action_branches = vec![
+            BranchSummary {
+                next_state_id: 10,
+                probability: 0.12,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Magic [Junk Suffix (ilvl 60)]".to_owned(),
+                summary_ru: "Волшебный [Мусорный суффикс (ilvl 60)]".to_owned(),
+                next_action_id: Some("greater_augment".to_owned()),
+                next_action_en: Some("Greater Orb of Augmentation".to_owned()),
+                next_action_ru: Some("Великая сфера усиления".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 11,
+                probability: 0.08,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Magic [Junk Suffix (ilvl 79)]".to_owned(),
+                summary_ru: "Волшебный [Мусорный суффикс (ilvl 79)]".to_owned(),
+                next_action_id: Some("greater_augment".to_owned()),
+                next_action_en: Some("Greater Orb of Augmentation".to_owned()),
+                next_action_ru: Some("Великая сфера усиления".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 12,
+                probability: 0.067,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Magic [Junk Suffix (ilvl 78)]".to_owned(),
+                summary_ru: "Волшебный [Мусорный суффикс (ilvl 78)]".to_owned(),
+                next_action_id: Some("greater_augment".to_owned()),
+                next_action_en: Some("Greater Orb of Augmentation".to_owned()),
+                next_action_ru: Some("Великая сфера усиления".to_owned()),
+            },
+        ];
+        let merged =
+            merge_identical_outcome_branches(same_action_branches, &golden_map, None, &no_restarts);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].probability - 0.267).abs() < 1e-12);
+        assert_eq!(merged[0].summary_en, "Magic [Junk Suffix]");
+        assert_eq!(merged[0].summary_ru, "Волшебный [Мусорный суффикс]");
+        assert_eq!(merged[0].next_action_id.as_deref(), Some("greater_augment"));
+        assert_eq!(
+            merged[0].next_action_ru.as_deref(),
+            Some("Великая сфера усиления")
+        );
+
+        // 2) Different actions per ilvl (`ilvl 20, 45 -> chaos`, `ilvl 30 -> annul`):
+        // discontinuous ilvl values MUST NEVER collapse into overlapping `20–45`!
+        let split_branches = vec![
+            BranchSummary {
+                next_state_id: 20,
+                probability: 0.10,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 20)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 20)]".to_owned(),
+                next_action_id: Some("chaos".to_owned()),
+                next_action_en: Some("Chaos Orb".to_owned()),
+                next_action_ru: Some("Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 21,
+                probability: 0.12,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 30)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 30)]".to_owned(),
+                next_action_id: Some("annul".to_owned()),
+                next_action_en: Some("Orb of Annulment".to_owned()),
+                next_action_ru: Some("Сфера отмены".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 22,
+                probability: 0.15,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 45)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 45)]".to_owned(),
+                next_action_id: Some("chaos".to_owned()),
+                next_action_en: Some("Chaos Orb".to_owned()),
+                next_action_ru: Some("Сфера хаоса".to_owned()),
+            },
+        ];
+        let split_merged =
+            merge_identical_outcome_branches(split_branches, &golden_map, None, &no_restarts);
+        assert_eq!(split_merged.len(), 2);
+        assert!((split_merged[0].probability - 0.25).abs() < 1e-12);
+        assert_eq!(
+            split_merged[0].summary_en,
+            "Rare [Junk Suffix (ilvl 20, 45)]"
+        );
+        assert_eq!(
+            split_merged[0].summary_ru,
+            "Редкий [Мусорный суффикс (ilvl 20, 45)]"
+        );
+        assert_eq!(split_merged[0].next_action_id.as_deref(), Some("chaos"));
+        assert!((split_merged[1].probability - 0.12).abs() < 1e-12);
+        assert_eq!(split_merged[1].summary_en, "Rare [Junk Suffix (ilvl 30)]");
+        assert_eq!(
+            split_merged[1].summary_ru,
+            "Редкий [Мусорный суффикс (ilvl 30)]"
+        );
+        assert_eq!(split_merged[1].next_action_id.as_deref(), Some("annul"));
+
+        // 3) Contiguous integer runs (`20, 21, 22`) format with `–`, separated by `, ` from `45`.
+        let mixed_runs = vec![
+            BranchSummary {
+                next_state_id: 30,
+                probability: 0.05,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 22)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 22)]".to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 31,
+                probability: 0.05,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 20)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 20)]".to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 32,
+                probability: 0.05,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 21)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 21)]".to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 33,
+                probability: 0.05,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Suffix (ilvl 45)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 45)]".to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 34,
+                probability: 0.20,
+                is_goal: false,
+                is_restart: true,
+                summary_en: "Rare [Junk Suffix (ilvl 79)]".to_owned(),
+                summary_ru: "Редкий [Мусорный суффикс (ilvl 79)]".to_owned(),
+                next_action_id: Some("restart".to_owned()),
+                next_action_en: Some("Abandon item & buy fresh base".to_owned()),
+                next_action_ru: Some("Сбросить предмет и купить новую базу".to_owned()),
+            },
+        ];
+        let mixed_merged =
+            merge_identical_outcome_branches(mixed_runs, &golden_map, None, &no_restarts);
+        assert_eq!(mixed_merged.len(), 2);
+        assert_eq!(
+            mixed_merged[0].summary_en,
+            "Rare [Junk Suffix (ilvl 20\u{2013}22, 45)]"
+        );
+        assert_eq!(
+            mixed_merged[0].summary_ru,
+            "Редкий [Мусорный суффикс (ilvl 20\u{2013}22, 45)]"
+        );
+        assert_eq!(mixed_merged[1].summary_en, "Rare [Junk Suffix (ilvl 79)]");
+
+        // Two-affix Cartesian product guard: `(20, 50)` + `(50, 20)` -> whittling alongside
+        // `(50, 50)` -> annul MUST NOT collapse into `(20, 50) & (20, 50)` which would overlap `(50, 50)`!
+        let multi_slot = vec![
+            BranchSummary {
+                next_state_id: 40,
+                probability: 0.15,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Prefix (ilvl 20), Junk Suffix (ilvl 50)]".to_owned(),
+                summary_ru: "Редкий [Мусорный префикс (ilvl 20), Мусорный суффикс (ilvl 50)]"
+                    .to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 41,
+                probability: 0.15,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 20)]".to_owned(),
+                summary_ru: "Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 20)]"
+                    .to_owned(),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
+                next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
+            },
+            BranchSummary {
+                next_state_id: 42,
+                probability: 0.25,
+                is_goal: false,
+                is_restart: false,
+                summary_en: "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 50)]".to_owned(),
+                summary_ru: "Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 50)]"
+                    .to_owned(),
+                next_action_id: Some("annul".to_owned()),
+                next_action_en: Some("Orb of Annulment".to_owned()),
+                next_action_ru: Some("Сфера отмены".to_owned()),
+            },
+        ];
+        let multi_merged =
+            merge_identical_outcome_branches(multi_slot, &golden_map, None, &no_restarts);
+        assert_eq!(
+            multi_merged.len(),
+            3,
+            "multi-slot varying pairs must stay distinct to avoid overlapping (50, 50)"
+        );
+        assert_eq!(
+            multi_merged[0].summary_en,
+            "Rare [Junk Prefix (ilvl 20), Junk Suffix (ilvl 50)]"
+        );
+        assert_eq!(
+            multi_merged[1].summary_en,
+            "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 20)]"
+        );
+        assert_eq!(
+            multi_merged[2].summary_en,
+            "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 50)]"
+        );
     }
 }

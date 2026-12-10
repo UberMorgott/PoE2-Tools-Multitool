@@ -1006,3 +1006,28 @@ input[type='range']:disabled {
   background: rgba(184, 148, 86, 0.16);
   border-color: rgba(228, 197, 128, 0.45);
 }
+
+/* Composite Omen + Orb inline icon groups */
+.orb-icons-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.orb-icons-inline--sm {
+  margin: 0 3px;
+  gap: 2px;
+}
+
+.orb-icons-inline--hero {
+  gap: 5px;
+}
+
+.orb-icons-plus {
+  font-size: 0.72em;
+  font-weight: 700;
+  color: var(--text-muted);
+  line-height: 1;
+}

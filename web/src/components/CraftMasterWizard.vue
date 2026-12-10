@@ -346,6 +346,60 @@ function iconKindForAction(actionId: string | null): 'wand' | 'currency' | 'omen
   return 'currency';
 }
 
+function iconKindForFile(
+  iconFile: string | null | undefined,
+  actionId?: string | null,
+): 'wand' | 'currency' | 'omen' | 'essence' | 'bone' {
+  const low = (iconFile ?? '').toLowerCase();
+  if (low.includes('omen')) return 'omen';
+  if (low.includes('essence') || low.includes('alloy')) return 'essence';
+  if (low.includes('bone') || low.includes('jaw') || low.includes('rib')) return 'bone';
+  if (low.includes('orb') || low.includes('lock') || low.includes('catalyst')) return 'currency';
+  return iconKindForAction(actionId ?? null);
+}
+
+const wizardStepIcons = computed<string[]>(() => {
+  const resp = stepResp.value;
+  if (!resp) return [];
+  if (resp.icon_files && resp.icon_files.length > 0) return resp.icon_files;
+  if (resp.action_id) {
+    const fromSolve = sessionSolveResponse.value.action_icon_lists?.[resp.action_id];
+    if (fromSolve && fromSolve.length > 0) return fromSolve;
+  }
+  return resp.icon_file ? [resp.icon_file] : [];
+});
+
+function outcomeNextIcons(out: CopilotOutcomeOption): string[] {
+  if (out.next_icon_files && out.next_icon_files.length > 0) return out.next_icon_files;
+  if (out.is_restart) {
+    const restartIcons = sessionSolveResponse.value.action_icon_lists?.['restart'];
+    if (restartIcons && restartIcons.length > 0) return restartIcons;
+    return sessionSolveResponse.value.best_base_icon_file
+      ? [sessionSolveResponse.value.best_base_icon_file]
+      : [];
+  }
+  if (out.next_action_id) {
+    const fromSolve = sessionSolveResponse.value.action_icon_lists?.[out.next_action_id];
+    if (fromSolve && fromSolve.length > 0) return fromSolve;
+    const single = sessionSolveResponse.value.action_icons?.[out.next_action_id];
+    if (single) return [single];
+  }
+  return [];
+}
+
+function outcomeNextLabel(out: CopilotOutcomeOption): string {
+  if (out.is_goal) return 'Готово!';
+  if (out.is_restart) return 'Сброс — взять новую базу';
+  if (out.next_action_ru || out.next_action_en) {
+    return formatLabel(
+      out.next_action_en ?? out.next_action_ru ?? '',
+      out.next_action_ru ?? out.next_action_en ?? '',
+      props.modLang,
+    );
+  }
+  return '';
+}
+
 function pushUndo(note: string): void {
   history.value.push({
     phase: phase.value,
@@ -722,6 +776,7 @@ function confirmBoughtBase(asWhiteBase = false): void {
       action_name_ru: null,
       action_name_en: null,
       icon_file: null,
+      icon_files: [],
       step_cost_ex: 0,
       remaining_expected_cost_ex: 0,
       remaining_expected_cost_div: 0,
@@ -1446,12 +1501,26 @@ defineExpose({
 
           <template v-else-if="isStepRespFresh && stepResp">
             <div class="action-hero-head">
-              <GameIcon
-                :icon-file="stepResp.icon_file"
-                :alt="stepResp.action_name_en || 'Action'"
-                :size="50"
-                :kind="iconKindForAction(stepResp.action_id)"
-              />
+              <span class="orb-icons-inline orb-icons-inline--hero">
+                <template v-if="wizardStepIcons.length">
+                  <template v-for="(ic, ii) in wizardStepIcons" :key="`wiz-ic-${ii}-${ic}`">
+                    <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                    <GameIcon
+                      :icon-file="ic"
+                      :alt="stepResp.action_name_en || 'Action'"
+                      :size="wizardStepIcons.length > 1 ? 42 : 50"
+                      :kind="iconKindForFile(ic, stepResp.action_id)"
+                    />
+                  </template>
+                </template>
+                <GameIcon
+                  v-else
+                  :icon-file="null"
+                  :alt="stepResp.action_name_en || 'Action'"
+                  :size="50"
+                  :kind="iconKindForAction(stepResp.action_id)"
+                />
+              </span>
               <div style="flex: 1">
                 <div class="action-kicker">Текущий шаг</div>
                 <h3 class="action-title">
@@ -1633,9 +1702,35 @@ defineExpose({
                   @click="applyOutcome(out)"
                 >
                   <div class="outcome-main">
-                    <span v-if="out.is_goal" class="outcome-prefix outcome-prefix--goal">✓ ГОТОВО:</span>
-                    <span v-else-if="out.is_restart" class="outcome-prefix outcome-prefix--restart">↺ РЕСТАРТ:</span>
-                    <span>{{ formatLabel(out.label_en, out.label_ru, modLang) }}</span>
+                    <div class="outcome-title-line">
+                      <span v-if="out.is_goal" class="outcome-prefix outcome-prefix--goal">✓ ГОТОВО:</span>
+                      <span v-else-if="out.is_restart" class="outcome-prefix outcome-prefix--restart">↺ РЕСТАРТ:</span>
+                      <span>{{ formatLabel(out.label_en, out.label_ru, modLang) }}</span>
+                    </div>
+                    <div
+                      v-if="!out.is_goal && (outcomeNextLabel(out) || outcomeNextIcons(out).length)"
+                      class="outcome-next-preview"
+                    >
+                      <span>дальше →</span>
+                      <span
+                        v-if="outcomeNextIcons(out).length"
+                        class="orb-icons-inline orb-icons-inline--sm"
+                      >
+                        <template
+                          v-for="(ic, ii) in outcomeNextIcons(out)"
+                          :key="`out-${oi}-ic-${ii}-${ic}`"
+                        >
+                          <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                          <GameIcon
+                            :icon-file="ic"
+                            :alt="outcomeNextLabel(out) || out.next_action_id || ''"
+                            :size="16"
+                            :kind="iconKindForFile(ic, out.next_action_id ?? (out.is_restart ? 'restart' : null))"
+                          />
+                        </template>
+                      </span>
+                      <span v-if="outcomeNextLabel(out)">{{ outcomeNextLabel(out) }}</span>
+                    </div>
                   </div>
                   <span class="outcome-prob mono">{{ out.probability_pct.toFixed(1) }}%</span>
                 </button>
@@ -1940,9 +2035,25 @@ defineExpose({
 
 .outcome-main {
   display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.outcome-title-line {
+  display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  line-height: 1.3;
+}
+
+.outcome-next-preview {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
 }
 
 .outcome-prefix {
