@@ -824,33 +824,40 @@ async fn ui_assets_route_status_allowlist_and_market_startup_sync_policy() {
             primary_unit: None,
         },
     );
-    {
-        let mut guard = server.state.market_prices.write().unwrap();
-        *guard = poe2_market::MarketPrices {
+    server
+        .state
+        .update_market_prices(poe2_market::MarketPrices {
             league: "Fate of the Vaal".to_owned(),
             fetched_unix_secs: now_u64,
             source: poe2_market::PriceSource::PoeNinja,
             divine_to_exalted: 1112.0,
             items: fresh_items.clone(),
-        };
-    }
+        });
     assert_eq!(server.state.market_needs_startup_sync(), None);
 
-    {
-        let mut guard = server.state.market_prices.write().unwrap();
-        guard.fetched_unix_secs = now_u64.saturating_sub(31 * 60);
-    }
+    server
+        .state
+        .update_market_prices(poe2_market::MarketPrices {
+            league: "Fate of the Vaal".to_owned(),
+            fetched_unix_secs: now_u64.saturating_sub(31 * 60),
+            source: poe2_market::PriceSource::PoeNinja,
+            divine_to_exalted: 1112.0,
+            items: fresh_items.clone(),
+        });
     assert_eq!(
         server.state.market_needs_startup_sync().as_deref(),
         Some("Fate of the Vaal")
     );
 
-    {
-        let mut guard = server.state.market_prices.write().unwrap();
-        guard.fetched_unix_secs = now_u64;
-        guard.source = poe2_market::PriceSource::Poe2Scout;
-        guard.items.clear();
-    }
+    server
+        .state
+        .update_market_prices(poe2_market::MarketPrices {
+            league: "Fate of the Vaal".to_owned(),
+            fetched_unix_secs: now_u64,
+            source: poe2_market::PriceSource::Poe2Scout,
+            divine_to_exalted: 1112.0,
+            items: std::collections::BTreeMap::new(),
+        });
     assert_eq!(
         server.state.market_needs_startup_sync().as_deref(),
         Some("Fate of the Vaal")
@@ -3714,6 +3721,750 @@ async fn round6_p1_test_strategy_ignores_spoofed_roll_class_and_handles_i32_min_
         solve_oob_roll.status(),
         reqwest::StatusCode::BAD_REQUEST,
         "/api/solve MUST reject out-of-range rolled_value=i32::MAX with 400 Bad Request"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn solved_graph_cache_serves_copilot_and_simulator_with_exact_parity_and_invalidation() {
+    let dir = fresh_temp_dir("solved_graph_cache_http");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_fam = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap();
+    let cast_fam = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap();
+    let spell_mg = spell_fam["mod_group"].as_u64().unwrap();
+    let cast_mg = cast_fam["mod_group"].as_u64().unwrap();
+    let first_mod_id = spell_fam["tiers"][0]["mod_id"].as_str().unwrap().to_owned();
+
+    let solve_req = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [base_id],
+        "ilvl": 82,
+        "auto_ilvl": false,
+        "auto_base": false,
+        "check_trade_bases": false,
+        "allow_fracturing": false,
+        "allow_desecration": false,
+        "required": [
+            { "mod_group": spell_mg, "min_tier": 1, "max_tier": 3 },
+            { "mod_group": cast_mg, "min_tier": 1, "max_tier": 3 }
+        ],
+        "groups": [],
+        "budget": 50.0,
+        "budget_unit": "div",
+        "mc_rollouts": 200,
+        "max_states": 4000
+    });
+
+    // 1. `/api/solve` returns a non-empty CSPRNG hex `solve_id` and populates `SolvedGraphCache`.
+    let solve_resp: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_id = solve_resp["solve_id"]
+        .as_str()
+        .expect("/api/solve MUST return non-empty solve_id")
+        .to_owned();
+    assert_eq!(
+        solve_id.len(),
+        64,
+        "solve_id must be a 64-char CSPRNG hex token"
+    );
+    assert!(solve_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    {
+        let cache_guard = server.state.solved_cache.lock().unwrap();
+        let cached = cache_guard
+            .as_ref()
+            .expect("SolvedGraphCache must be populated after /api/solve");
+        assert_eq!(cached.solve_id, solve_id);
+        assert!(cached.policies.len() >= 5);
+    }
+
+    // 2. `/api/copilot/step` with `cached_solve_id` and `strategy_kind` hits cache and returns
+    //    identical recommendation to uncached solve (both Cheapest and Fastest!).
+    let live_item = json!({
+        "rarity": "Magic",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [{
+            "mod_group": spell_mg,
+            "tier": 1,
+            "roll_class": 0,
+            "provenance": "Normal",
+            "is_crafted": false,
+            "special": "None",
+            "slot": "Prefix"
+        }],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+
+    for strategy_kind in ["Cheapest", "Fastest"] {
+        let cached_step: Value = client
+            .post(format!("{base}/api/copilot/step"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "live_item": live_item,
+                "desecration_choices": [],
+                "cached_solve_id": solve_id,
+                "strategy_kind": strategy_kind
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let uncached_step: Value = client
+            .post(format!("{base}/api/copilot/step"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "live_item": live_item,
+                "desecration_choices": [],
+                "strategy_kind": strategy_kind
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(cached_step["done"], uncached_step["done"]);
+        assert_eq!(
+            cached_step["action_id"], uncached_step["action_id"],
+            "{strategy_kind}: cached copilot action must match uncached"
+        );
+        assert!(
+            (cached_step["step_cost_ex"].as_f64().unwrap()
+                - uncached_step["step_cost_ex"].as_f64().unwrap())
+            .abs()
+                < 1e-6
+        );
+        assert!(
+            (cached_step["remaining_expected_cost_ex"].as_f64().unwrap()
+                - uncached_step["remaining_expected_cost_ex"]
+                    .as_f64()
+                    .unwrap())
+            .abs()
+                < 1e-4,
+            "{strategy_kind}: cached remaining_expected_cost_ex must match uncached"
+        );
+        assert!(
+            (cached_step["remaining_expected_steps"].as_f64().unwrap()
+                - uncached_step["remaining_expected_steps"].as_f64().unwrap())
+            .abs()
+                < 1e-4,
+            "{strategy_kind}: cached remaining_expected_steps must match uncached"
+        );
+        assert_eq!(
+            cached_step["clickable_outcomes"], uncached_step["clickable_outcomes"],
+            "{strategy_kind}: cached clickable_outcomes must match uncached"
+        );
+    }
+
+    // 3. Off-graph `Ctrl+C` item (Fractured Rare when `allow_fracturing == false`) with
+    //    `cached_solve_id` transparently falls back and matches uncached!
+    let off_graph_item = json!({
+        "rarity": "Rare",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [{
+            "mod_group": spell_mg,
+            "tier": 1,
+            "roll_class": 0,
+            "provenance": "Fractured",
+            "is_crafted": false,
+            "special": "None",
+            "slot": "Prefix"
+        }],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+    let off_cached: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": off_graph_item,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let off_uncached: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": off_graph_item,
+            "desecration_choices": [],
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off_cached["action_id"], off_uncached["action_id"]);
+    assert!(off_cached["action_id"].is_string());
+
+    // 4. `/api/simulator/test-strategy` with `cached_solve_id` hits cache and produces IDENTICAL
+    //    `SingleTrace` and `Batch` results to uncached solve with the exact same seed!
+    for strategy_kind in ["Cheapest", "BudgetSafe"] {
+        let single_cached: Value = client
+            .post(format!("{base}/api/simulator/test-strategy"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "strategy_kind": strategy_kind,
+                "mode": "SingleTrace",
+                "seed": "123456789",
+                "max_steps_per_run": 5000,
+                "cached_solve_id": solve_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let single_uncached: Value = client
+            .post(format!("{base}/api/simulator/test-strategy"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "strategy_kind": strategy_kind,
+                "mode": "SingleTrace",
+                "seed": "123456789",
+                "max_steps_per_run": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            single_cached["single_trace"], single_uncached["single_trace"],
+            "{strategy_kind}: cached SingleTrace must be bit-for-bit identical to uncached"
+        );
+        assert_eq!(single_cached["seed_used"], single_uncached["seed_used"]);
+        assert_eq!(
+            single_cached["theoretical_p50_ex"],
+            single_uncached["theoretical_p50_ex"]
+        );
+        assert_eq!(
+            single_cached["theoretical_p90_ex"],
+            single_uncached["theoretical_p90_ex"]
+        );
+        assert!(
+            (single_cached["theoretical_expected_ex"].as_f64().unwrap()
+                - single_uncached["theoretical_expected_ex"].as_f64().unwrap())
+            .abs()
+                < 1e-11,
+            "{strategy_kind}: cached theoretical_expected_ex must match uncached"
+        );
+
+        let batch_cached: Value = client
+            .post(format!("{base}/api/simulator/test-strategy"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "strategy_kind": strategy_kind,
+                "mode": { "Batch": { "runs": 12 } },
+                "seed": "987654321",
+                "max_steps_per_run": 5000,
+                "cached_solve_id": solve_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let batch_uncached: Value = client
+            .post(format!("{base}/api/simulator/test-strategy"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "strategy_kind": strategy_kind,
+                "mode": { "Batch": { "runs": 12 } },
+                "seed": "987654321",
+                "max_steps_per_run": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch_cached["batch"], batch_uncached["batch"],
+            "{strategy_kind}: cached Batch must be bit-for-bit identical to uncached"
+        );
+        assert_eq!(batch_cached["seed_used"], batch_uncached["seed_used"]);
+        assert_eq!(
+            batch_cached["theoretical_p50_ex"],
+            batch_uncached["theoretical_p50_ex"]
+        );
+        assert_eq!(
+            batch_cached["theoretical_p90_ex"],
+            batch_uncached["theoretical_p90_ex"]
+        );
+        assert!(
+            (batch_cached["theoretical_expected_ex"].as_f64().unwrap()
+                - batch_uncached["theoretical_expected_ex"].as_f64().unwrap())
+            .abs()
+                < 1e-11,
+            "{strategy_kind}: cached batch theoretical_expected_ex must match uncached"
+        );
+    }
+
+    // 5. Weight override invalidates `SolvedGraphCache`, and stale `cached_solve_id` still falls
+    //    back cleanly without error.
+    let _override_resp: Value = client
+        .post(format!("{base}/api/weights/override"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "mod_id": first_mod_id,
+            "base_tag": "wand",
+            "weight": 1500.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        server.state.solved_cache.lock().unwrap().is_none(),
+        "weight override MUST invalidate SolvedGraphCache"
+    );
+    let post_weight_step: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": live_item,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(post_weight_step["action_id"].is_string());
+
+    // 6. Re-solving generates a fresh distinct `solve_id` and repopulates cache; market price
+    //    mutation invalidates it cleanly.
+    let solve_resp2: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_id2 = solve_resp2["solve_id"].as_str().unwrap().to_owned();
+    assert_ne!(solve_id2, solve_id, "new solve must issue a fresh solve_id");
+    assert!(server.state.solved_cache.lock().unwrap().is_some());
+
+    // Simulate price/league mutation via `sync_market_prices` (bumps revision + clears cache!).
+    let _ = server
+        .state
+        .sync_market_prices("Standard", false)
+        .await
+        .unwrap();
+    assert!(
+        server.state.solved_cache.lock().unwrap().is_none(),
+        "market price sync MUST invalidate SolvedGraphCache"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cached_copilot_step_rejects_mutated_solve_request_fields() {
+    let dir = fresh_temp_dir("cached_copilot_full_req_match");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_mg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+    let cast_mg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+
+    let solve_req = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [base_id],
+        "ilvl": 82,
+        "auto_ilvl": false,
+        "auto_base": false,
+        "check_trade_bases": false,
+        "use_neural_guide": true,
+        "allow_fracturing": false,
+        "allow_desecration": false,
+        "required": [
+            { "mod_group": spell_mg, "min_tier": 1, "max_tier": 3 },
+            { "mod_group": cast_mg, "min_tier": 1, "max_tier": 3 }
+        ],
+        "groups": [],
+        "budget": 50.0,
+        "budget_unit": "div",
+        "mc_rollouts": 200,
+        "max_states": 4000
+    });
+
+    let solve_resp: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_id = solve_resp["solve_id"].as_str().unwrap().to_owned();
+    assert!(
+        solve_resp["step1_offer_previews"].is_object(),
+        "/api/solve must expose step1_offer_previews map"
+    );
+
+    // Replace the cached policy's `monetary_values` with a distinguishable sentinel (`999_999.0`)
+    // so any cache HIT returns `999_999.0` while any cache MISS falls back and returns real cost.
+    let sentinel_ex: f64 = 999_999.0;
+    {
+        let mut guard = server.state.solved_cache.lock().unwrap();
+        let orig = guard.as_ref().expect("cache must be populated");
+        let mut policies = orig.policies.clone();
+        for pol in policies.values_mut() {
+            for v in &mut pol.monetary_values {
+                if v.is_finite() {
+                    *v = sentinel_ex;
+                }
+            }
+        }
+        *guard = Some(std::sync::Arc::new(poe2_app::server::CachedSolvedBundle {
+            solve_id: orig.solve_id.clone(),
+            data_revision: orig.data_revision,
+            data_snapshot: std::sync::Arc::clone(&orig.data_snapshot),
+            item_class_id: orig.item_class_id,
+            original_req: orig.original_req.clone(),
+            final_req: orig.final_req.clone(),
+            original_req_json: orig.original_req_json.clone(),
+            final_req_json: orig.final_req_json.clone(),
+            built: orig.built.clone(),
+            pool: orig.pool.clone(),
+            config: orig.config.clone(),
+            dto: orig.dto.clone(),
+            best_base_id: orig.best_base_id,
+            best_base_name_en: orig.best_base_name_en.clone(),
+            best_base_name_ru: orig.best_base_name_ru.clone(),
+            effective_ilvl: orig.effective_ilvl,
+            divine_to_exalted: orig.divine_to_exalted,
+            policies,
+        }));
+    }
+
+    let live_item = json!({
+        "rarity": "Magic",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [{
+            "mod_group": spell_mg,
+            "tier": 1,
+            "roll_class": 0,
+            "provenance": "Normal",
+            "is_crafted": false,
+            "special": "None",
+            "slot": "Prefix"
+        }],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+
+    // Exact unchanged SolveRequest -> cache HIT (returns sentinel cost).
+    let hit_resp: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": live_item,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        (hit_resp["remaining_expected_cost_ex"].as_f64().unwrap() - sentinel_ex).abs() < 1e-6,
+        "unmodified SolveRequest must hit SolvedGraphCache"
+    );
+
+    // Mutating ANY of `max_states`, `mc_rollouts`, `use_neural_guide`, `check_trade_bases`
+    // with the same `cached_solve_id` MUST cause a cache MISS (never serve stale sentinel!).
+    for (field, mutated_val) in [
+        ("max_states", json!(2000)),
+        ("mc_rollouts", json!(100)),
+        ("use_neural_guide", json!(false)),
+        ("check_trade_bases", json!(true)),
+    ] {
+        let mut mutated_req = solve_req.clone();
+        mutated_req[field] = mutated_val;
+        let miss_resp: Value = client
+            .post(format!("{base}/api/copilot/step"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": mutated_req,
+                "live_item": live_item,
+                "desecration_choices": [],
+                "cached_solve_id": solve_id,
+                "strategy_kind": "Cheapest"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rem = miss_resp["remaining_expected_cost_ex"].as_f64().unwrap();
+        assert!(
+            (rem - sentinel_ex).abs() > 1.0,
+            "mutating `{field}` with same cached_solve_id MUST miss cache (got {rem})"
+        );
+    }
+
+    // Round-2 P1 #1: reserved `entry_offers` id `white_base` MUST be rejected with 400 Bad Request
+    // (even for `FinishedItem`), so only the built-in clean white base can produce `buy_white_base`.
+    let mut spoofed_white_req = solve_req.clone();
+    spoofed_white_req["entry_offers"] = json!([{
+        "id": "white_base",
+        "name_en": "Spoofed Finished Wand",
+        "name_ru": "Подменённый жезл",
+        "kind": "FinishedItem",
+        "rarity": "Rare",
+        "affixes": [],
+        "price_ex": 1.0,
+        "repeatable": false
+    }]);
+    let spoofed_resp = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&spoofed_white_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoofed_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "custom entry_offers with reserved id `white_base` MUST return 400"
+    );
+
+    // Round-2 P1 #2: omitted `live_item.ilvl` resolves via `solve_request.ilvl` on BOTH cached and
+    // uncached paths — if cached `effective_ilvl` differs (e.g. auto-picked ilvl != req.ilvl),
+    // omitted `live_item.ilvl` MUST miss cache instead of silently serving the cached auto-ilvl!
+    let mut auto_ilvl_req = solve_req.clone();
+    auto_ilvl_req["auto_ilvl"] = json!(true);
+    auto_ilvl_req["ilvl"] = json!(90);
+    let auto_solve: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&auto_ilvl_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auto_solve_id = auto_solve["solve_id"].as_str().unwrap().to_owned();
+    let chosen_ilvl = auto_solve["auto_ilvl_chosen"].as_u64().unwrap();
+    assert_ne!(
+        chosen_ilvl, 90,
+        "auto_ilvl must pick a lower optimal ilvl than 90 for this test"
+    );
+    // Inject sentinel into the newly cached auto-ilvl bundle
+    {
+        let mut guard = server.state.solved_cache.lock().unwrap();
+        let orig = guard.as_ref().expect("auto-ilvl cache must be populated");
+        let mut policies = orig.policies.clone();
+        for pol in policies.values_mut() {
+            for v in &mut pol.monetary_values {
+                if v.is_finite() {
+                    *v = sentinel_ex;
+                }
+            }
+        }
+        *guard = Some(std::sync::Arc::new(poe2_app::server::CachedSolvedBundle {
+            solve_id: orig.solve_id.clone(),
+            data_revision: orig.data_revision,
+            data_snapshot: std::sync::Arc::clone(&orig.data_snapshot),
+            item_class_id: orig.item_class_id,
+            original_req: orig.original_req.clone(),
+            final_req: orig.final_req.clone(),
+            original_req_json: orig.original_req_json.clone(),
+            final_req_json: orig.final_req_json.clone(),
+            built: orig.built.clone(),
+            pool: orig.pool.clone(),
+            config: orig.config.clone(),
+            dto: orig.dto.clone(),
+            best_base_id: orig.best_base_id,
+            best_base_name_en: orig.best_base_name_en.clone(),
+            best_base_name_ru: orig.best_base_name_ru.clone(),
+            effective_ilvl: orig.effective_ilvl,
+            divine_to_exalted: orig.divine_to_exalted,
+            policies,
+        }));
+    }
+    let live_no_ilvl = json!({
+        "rarity": "Magic",
+        "base_id": base_id,
+        "ilvl": null,
+        "affixes": [],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+    let no_ilvl_resp: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": auto_ilvl_req,
+            "live_item": live_no_ilvl,
+            "desecration_choices": [],
+            "cached_solve_id": auto_solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let no_ilvl_rem = no_ilvl_resp["remaining_expected_cost_ex"].as_f64().unwrap();
+    assert!(
+        (no_ilvl_rem - sentinel_ex).abs() > 1.0,
+        "omitted live_item.ilvl (resolving to req.ilvl=90 != cached {chosen_ilvl}) MUST miss cache"
     );
 
     server.state.request_shutdown();

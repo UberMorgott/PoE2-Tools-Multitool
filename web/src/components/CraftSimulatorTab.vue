@@ -643,21 +643,30 @@ function stopPlayback(): void {
   }
 }
 
-function startPlayback(): void {
-  if (!traceSteps.value.length) return;
-  if (playSpeed.value === 'instant') {
+function startPlayback(fromUserClick = false): void {
+  if (traceSteps.value.length <= 1) {
     stopPlayback();
-    playIndex.value = maxPlayIndex.value;
+    playIndex.value = 0;
     return;
   }
+  if (playSpeed.value === 'instant') {
+    if (fromUserClick) {
+      playSpeed.value = '1x';
+    } else {
+      stopPlayback();
+      playIndex.value = maxPlayIndex.value;
+      return;
+    }
+  }
+  stopPlayback();
   if (playIndex.value >= maxPlayIndex.value) {
     playIndex.value = 0;
   }
-  stopPlayback();
   isPlaying.value = true;
   const delayMs = playSpeed.value === '5x' ? 140 : 680;
   playTimer = setInterval(() => {
-    if (playIndex.value >= maxPlayIndex.value) {
+    if (playIndex.value + 1 >= maxPlayIndex.value) {
+      playIndex.value = maxPlayIndex.value;
       stopPlayback();
       return;
     }
@@ -669,7 +678,7 @@ function togglePlayback(): void {
   if (isPlaying.value) {
     stopPlayback();
   } else {
-    startPlayback();
+    startPlayback(true);
   }
 }
 
@@ -731,6 +740,7 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
         strategy_kind: props.activeStrategyKind,
         mode,
         seed: parsedSeed.value,
+        cached_solve_id: props.solveResult?.solve_id ?? null,
       },
       controller.signal,
     );
@@ -1290,10 +1300,15 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
-                :disabled="!traceSteps.length"
+                :disabled="traceSteps.length <= 1"
+                :title="
+                  traceSteps.length <= 1
+                    ? 'В трассе только 1 шаг — нажмите «Новый крафт» для повторного прогона'
+                    : 'Воспроизвести шаги финальной попытки с начала'
+                "
                 @click="togglePlayback"
               >
-                {{ isPlaying ? '⏸ Пауза' : '▶ Авто-крафт' }}
+                {{ isPlaying ? '⏸ Пауза' : '▶ Проиграть шаги' }}
               </button>
               <div class="sim-speed-group">
                 <button
@@ -1336,6 +1351,15 @@ onBeforeUnmount(() => {
                 @click="resetPlayback"
               >
                 ↺ Сначала
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                :disabled="strategyLoading"
+                title="Запустить новый случайный прогон стратегии"
+                @click="seedInput = ''; runStrategyTest('SingleTrace')"
+              >
+                🎲 Новый крафт
               </button>
             </div>
 
@@ -1403,10 +1427,29 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div v-if="singleTrace.prior_reset_attempts > 0" class="alert alert-warn sim-reset-banner">
-            До удачной попытки было <strong class="mono">{{ singleTrace.prior_reset_attempts }}</strong> сбросов базы
-            (всего попыток: <strong class="mono">{{ singleTrace.attempts_total }}</strong>,
-            шагов: <strong class="mono">{{ singleTrace.total_steps }}</strong>).
+          <div
+            v-if="singleTrace.prior_reset_attempts > 0 || !singleTrace.goal_achieved"
+            class="alert alert-warn sim-reset-banner"
+          >
+            <template v-if="singleTrace.goal_achieved">
+              До удачной попытки было <strong class="mono">{{ singleTrace.prior_reset_attempts }}</strong> сбросов базы
+              (всего попыток: <strong class="mono">{{ singleTrace.attempts_total }}</strong>,
+              шагов: <strong class="mono">{{ singleTrace.total_steps }}</strong>).
+            </template>
+            <template v-else>
+              Достигнут лимит шагов после <strong class="mono">{{ singleTrace.prior_reset_attempts }}</strong> сбросов базы
+              (всего попыток: <strong class="mono">{{ singleTrace.attempts_total }}</strong>,
+              шагов: <strong class="mono">{{ singleTrace.total_steps }}</strong>).
+              <button
+                type="button"
+                class="btn btn-xs btn-ghost"
+                style="margin-left: 8px"
+                :disabled="strategyLoading"
+                @click="seedInput = ''; runStrategyTest('SingleTrace')"
+              >
+                Попробовать ещё раз
+              </button>
+            </template>
           </div>
         </div>
 

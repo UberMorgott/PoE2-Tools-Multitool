@@ -526,10 +526,11 @@ pub(crate) fn cache_policy_desec_probs_with_theta(
 ///
 /// Returns `true` iff the hub-cut system converged with almost-sure boundary absorption;
 /// returns `false` if a non-hub sub-cycle prevents fast convergence (caller falls back to BiCGSTAB/VI).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_policy_hub_cut(
     graph: &CraftGraph,
     lambda_time: f64,
+    custom_step_costs: Option<&[f64]>,
     ps_start: usize,
     ps_end: usize,
     hub: usize,
@@ -579,7 +580,8 @@ fn evaluate_policy_hub_cut(
                 if start == s {
                     return false;
                 }
-                let c = -graph.salvage_value[s] + lambda_time;
+                let c = custom_step_costs
+                    .map_or_else(|| -graph.salvage_value[s] + lambda_time, |sc| sc[s]);
                 (
                     c + scratch.residual[start],
                     scratch.next_residual[start],
@@ -589,7 +591,8 @@ fn evaluate_policy_hub_cut(
                 return false;
             } else {
                 let action = &graph.actions[act as usize];
-                let step_cost = graph.action_cost(action) + lambda_time;
+                let step_cost = custom_step_costs
+                    .map_or_else(|| graph.action_cost(action) + lambda_time, |sc| sc[s]);
                 let outcomes = graph.action_outcomes(action);
                 match action.kind {
                     ActionKind::Stochastic => {
@@ -722,7 +725,8 @@ fn evaluate_policy_hub_cut(
         if start == hub {
             return false;
         }
-        let c = -graph.salvage_value[hub] + lambda_time;
+        let c =
+            custom_step_costs.map_or_else(|| -graph.salvage_value[hub] + lambda_time, |sc| sc[hub]);
         (
             c + scratch.residual[start],
             scratch.next_residual[start],
@@ -732,7 +736,8 @@ fn evaluate_policy_hub_cut(
         return false;
     } else {
         let action = &graph.actions[hub_act as usize];
-        let step_cost = graph.action_cost(action) + lambda_time;
+        let step_cost =
+            custom_step_costs.map_or_else(|| graph.action_cost(action) + lambda_time, |sc| sc[hub]);
         let outcomes = graph.action_outcomes(action);
         match action.kind {
             ActionKind::Stochastic => {
@@ -940,10 +945,11 @@ fn apply_policy_operator(
 /// proper multi-hub / multi-cycle policies (both non-negative and signed-cost graphs).
 /// Reads frozen `DesecrationChoose3` rankings from `scratch.prev_values` and strictly
 /// verifies the true Bellman residual after solving.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_policy_bicgstab(
     graph: &CraftGraph,
     lambda_time: f64,
+    custom_step_costs: Option<&[f64]>,
     ps_start: usize,
     ps_end: usize,
     allow_negative: bool,
@@ -972,7 +978,8 @@ fn evaluate_policy_bicgstab(
             if start == s {
                 return false;
             }
-            let c = -graph.salvage_value[s] + lambda_time;
+            let c =
+                custom_step_costs.map_or_else(|| -graph.salvage_value[s] + lambda_time, |sc| sc[s]);
             if scratch.reachable[start] {
                 c
             } else {
@@ -982,7 +989,8 @@ fn evaluate_policy_bicgstab(
             return false;
         } else {
             let action = &graph.actions[act as usize];
-            let step_cost = graph.action_cost(action) + lambda_time;
+            let step_cost = custom_step_costs
+                .map_or_else(|| graph.action_cost(action) + lambda_time, |sc| sc[s]);
             let outcomes = graph.action_outcomes(action);
             match action.kind {
                 ActionKind::Stochastic => {
@@ -2234,6 +2242,7 @@ fn evaluate_policy_fast(
                 s,
                 &graph.actions[act as usize],
                 lambda_time,
+                None,
                 scratch,
             ) {
                 SingletonEval::Value(q) => {
@@ -2261,13 +2270,14 @@ fn evaluate_policy_fast(
 
         if *try_hub_cut
             && let Some(hub) = select_policy_hub(graph, ps_start, ps_end, scratch)
-            && evaluate_policy_hub_cut(graph, lambda_time, ps_start, ps_end, hub, scratch)
+            && evaluate_policy_hub_cut(graph, lambda_time, None, ps_start, ps_end, hub, scratch)
         {
             continue;
         }
         if !evaluate_policy_bicgstab(
             graph,
             lambda_time,
+            None,
             ps_start,
             ps_end,
             allow_negative,
@@ -2293,9 +2303,11 @@ fn eval_action_q_cached_proper(
     s: usize,
     action: &Action,
     lambda_time: f64,
+    custom_step_costs: Option<&[f64]>,
     scratch: &mut SolverScratch,
 ) -> SingletonEval {
-    let step_cost = graph.action_cost(action) + lambda_time;
+    let step_cost =
+        custom_step_costs.map_or_else(|| graph.action_cost(action) + lambda_time, |sc| sc[s]);
     let outcomes = graph.action_outcomes(action);
     match action.kind {
         ActionKind::Stochastic => {
@@ -3285,6 +3297,7 @@ fn evaluate_initial_policy(
                         s,
                         &graph.actions[act as usize],
                         lambda_time,
+                        None,
                         scratch,
                     ) {
                         SingletonEval::Value(v) => v,
@@ -3734,6 +3747,162 @@ fn scc_has_negative_trap(
         }
     }
     trap_nodes_contain_negative_sink(graph, lambda_time, trap_len, scratch)
+}
+
+/// Evaluates expected cumulative cost `(I - P_pi) v = r` for a fixed policy `(policy, ranking_values,
+/// tie_ranks, entropic_theta)` across EVERY state in `0..n` with a valid finite policy entry,
+/// storing results in `out_values` (`f64::INFINITY` for dead-end / improper states) with **0 heap allocations**.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn evaluate_fixed_policy_values(
+    graph: &CraftGraph,
+    policy: &[u32],
+    ranking_values: &[f64],
+    tie_ranks: &[u32],
+    entropic_theta: Option<f64>,
+    custom_step_costs: Option<&[f64]>,
+    allow_negative: bool,
+    scratch: &mut SolverScratch,
+    out_values: &mut [f64],
+) {
+    let n = graph.num_states();
+    let start = graph.start_state as usize;
+    out_values[..n].fill(f64::INFINITY);
+    scratch.values[..n].fill(f64::INFINITY);
+
+    let mut active_len = 0usize;
+    for s in 0..n {
+        scratch.policy[s] = policy[s];
+        scratch.prev_values[s] = ranking_values[s];
+        scratch.dist[s] = tie_ranks[s];
+        if graph.is_goal[s] {
+            scratch.values[s] = 0.0;
+            scratch.scc_nodes[active_len] = s as u32;
+            active_len += 1;
+        } else if policy[s] != ACTION_NONE && ranking_values[s].is_finite() {
+            scratch.scc_nodes[active_len] = s as u32;
+            active_len += 1;
+        }
+    }
+
+    if active_len == 0 {
+        return;
+    }
+
+    cache_policy_desec_probs_with_theta(
+        graph,
+        &scratch.scc_nodes[..active_len],
+        policy,
+        ranking_values,
+        Some(tie_ranks),
+        entropic_theta,
+        &mut scratch.policy_desec_offsets,
+        &mut scratch.policy_desec_probs,
+        &mut scratch.desecration,
+    );
+
+    let scc_buf = core::mem::take(&mut scratch.scc_nodes);
+    let p_scc_count = compute_policy_sccs(
+        graph,
+        &scc_buf[..active_len],
+        policy,
+        ranking_values,
+        Some(tie_ranks),
+        scratch,
+    );
+    scratch.scc_nodes = scc_buf;
+
+    let mut try_hub_cut = true;
+    for p_idx in 0..p_scc_count {
+        let ps_start = scratch.policy_scc_offsets[p_idx] as usize;
+        let ps_end = scratch.policy_scc_offsets[p_idx + 1] as usize;
+        let ps_len = ps_end - ps_start;
+        if ps_len == 0 {
+            continue;
+        }
+        if ps_len == 1 {
+            let s = scratch.policy_scc_nodes[ps_start] as usize;
+            if graph.is_goal[s] {
+                scratch.values[s] = 0.0;
+                continue;
+            }
+            let act = scratch.policy[s];
+            if act == ACTION_NONE {
+                scratch.values[s] = f64::INFINITY;
+                continue;
+            }
+            if act == ACTION_SALVAGE {
+                let c = custom_step_costs.map_or_else(|| -graph.salvage_value[s], |sc| sc[s]);
+                if start != s && scratch.values[start].is_finite() {
+                    let q = c + scratch.values[start];
+                    scratch.values[s] = if q.is_finite() { q } else { f64::INFINITY };
+                } else {
+                    scratch.values[s] = f64::INFINITY;
+                }
+                continue;
+            }
+            match eval_action_q_cached_proper(
+                graph,
+                s,
+                &graph.actions[act as usize],
+                0.0,
+                custom_step_costs,
+                scratch,
+            ) {
+                SingletonEval::Value(q) => scratch.values[s] = q,
+                SingletonEval::NegativeSelfLoop | SingletonEval::Fallback => {
+                    scratch.values[s] = f64::INFINITY;
+                }
+            }
+            continue;
+        }
+
+        scratch.reachable[..n].fill(false);
+        for pos in ps_start..ps_end {
+            scratch.reachable[scratch.policy_scc_nodes[pos] as usize] = true;
+        }
+        if !policy_scc_has_exit(graph, ps_start, ps_end, scratch) {
+            for pos in ps_start..ps_end {
+                scratch.values[scratch.policy_scc_nodes[pos] as usize] = f64::INFINITY;
+            }
+            continue;
+        }
+
+        let hub_ok = try_hub_cut
+            && select_policy_hub(graph, ps_start, ps_end, scratch).is_some_and(|hub| {
+                evaluate_policy_hub_cut(
+                    graph,
+                    0.0,
+                    custom_step_costs,
+                    ps_start,
+                    ps_end,
+                    hub,
+                    scratch,
+                )
+            });
+        if hub_ok {
+            continue;
+        }
+        let bicg_ok = evaluate_policy_bicgstab(
+            graph,
+            0.0,
+            custom_step_costs,
+            ps_start,
+            ps_end,
+            allow_negative,
+            scratch,
+        );
+        if !bicg_ok {
+            for pos in ps_start..ps_end {
+                scratch.values[scratch.policy_scc_nodes[pos] as usize] = f64::INFINITY;
+            }
+            continue;
+        }
+        if ps_len > 256 {
+            try_hub_cut = false;
+        }
+    }
+
+    out_values[..n].copy_from_slice(&scratch.values[..n]);
 }
 
 fn has_negative_cycle_on_trap(

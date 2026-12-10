@@ -478,7 +478,14 @@ export interface TradeCandidateCheckDto {
   offer_id?: string | null;
 }
 
+export interface OfferTradePreviewDto {
+  browser_url: string;
+  listing: TradeListingPreview;
+  kind?: TradeCandidateKind | null;
+}
+
 export interface SolveResponse {
+  solve_id?: string | null;
   report: CraftReport;
   neural_stats?: NeuralGuideStats;
   item_class_id?: string;
@@ -495,6 +502,7 @@ export interface SolveResponse {
   trade_market_checks?: TradeCandidateCheckDto[];
   step1_trade_browser_url?: string | null;
   step1_trade_listing?: TradeListingPreview | null;
+  step1_offer_previews?: Record<string, OfferTradePreviewDto>;
   divine_to_exalted: number;
   unknown_weight_tiers: number;
   currency_icons: Record<string, string>;
@@ -515,6 +523,8 @@ export interface CopilotStepRequest {
   solve_request: SolveRequest;
   live_item: CurrentItemInput;
   desecration_choices?: DesecrationOfferInput[];
+  cached_solve_id?: string | null;
+  strategy_kind?: StrategyKind;
 }
 
 export interface CopilotOutcomeOption {
@@ -770,11 +780,13 @@ export interface CraftHistoryPlanPayload {
 
 export interface CraftHistoryProgressPayload {
   phase: WizardPhase;
+  strategy_kind?: StrategyKind;
   is_restart_buy: boolean;
   live_item: CurrentItemInput | null;
   live_item_sig: string;
   step_resp: CopilotStepResponse | null;
   step_resp_item_sig: string;
+  step_resp_strategy_kind?: StrategyKind | null;
   spent_ex: number;
   step_count: number;
   history: WizardUndoEntry[];
@@ -1017,6 +1029,7 @@ export interface SimStrategyRequest {
   mode?: SimStrategyMode;
   seed?: string | null;
   max_steps_per_run?: number | null;
+  cached_solve_id?: string | null;
 }
 
 export interface SimCurrencySpent {

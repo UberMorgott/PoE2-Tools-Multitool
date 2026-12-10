@@ -15,10 +15,11 @@ use poe2_market::{
     MarketPrices, PriceSource, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
 };
 use poe2_solver::{
-    CatalystKind, CopilotDesecrationChoice, CraftCurrency, CraftPool, CraftSolveConfig,
-    CurrencyPriceTable, EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo,
-    ModFamilySpec, ModTierSpec, StartingAffixSpec, solve_copilot_recommendation,
-    solve_wand_craft_min_cost_info,
+    BuiltWandGraph, CachedStrategyPolicy, CatalystKind, CopilotDesecrationChoice,
+    CopilotStepEvaluation, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
+    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
+    ModTierSpec, StartingAffixSpec, StrategyKind, recommend_copilot_step_from_cached,
+    solve_copilot_recommendation_for_strategy, solve_wand_craft_min_cost_info,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -709,6 +710,10 @@ pub struct CopilotStepRequest {
     pub live_item: CurrentItemInput,
     #[serde(default)]
     pub desecration_choices: Vec<DesecrationOfferInput>,
+    #[serde(default)]
+    pub cached_solve_id: Option<String>,
+    #[serde(default)]
+    pub strategy_kind: Option<StrategyKind>,
 }
 
 /// Concrete clickable outcome button advancing the interactive Copilot wizard.
@@ -3443,6 +3448,12 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     let mut verified_entry_offer: Vec<bool> = Vec::with_capacity(req.entry_offers.len());
     let mut has_verified_finished_offer = false;
     for o in &req.entry_offers {
+        if o.id.trim().eq_ignore_ascii_case("white_base") {
+            return Err(AppError::BadRequest(
+                "entry_offers id `white_base` is reserved for the built-in clean white base"
+                    .to_owned(),
+            ));
+        }
         let base_ok = o.base_name.as_deref().map(str::trim).is_none_or(|bn| {
             bn.is_empty()
                 || bn.eq_ignore_ascii_case(&selected_base_name_en)
@@ -6318,13 +6329,163 @@ pub fn parse_trade_listing_to_offer(
     })
 }
 
+fn collect_roll_thresholds(req: &SolveRequest) -> HashMap<u16, Vec<i32>> {
+    let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
+    for r in &req.required {
+        if let Some(v) = r.min_roll_value {
+            roll_thresholds.entry(r.mod_group).or_default().push(v);
+        }
+    }
+    for g in &req.groups {
+        for r in &g.requirements {
+            if let Some(v) = r.min_roll_value {
+                roll_thresholds.entry(r.mod_group).or_default().push(v);
+            }
+        }
+    }
+    for ts in roll_thresholds.values_mut() {
+        ts.sort_unstable();
+        ts.dedup();
+    }
+    roll_thresholds
+}
+
+fn build_desecration_specs(
+    choices: &[DesecrationOfferInput],
+    roll_thresholds: &HashMap<u16, Vec<i32>>,
+) -> Vec<CopilotDesecrationChoice> {
+    choices
+        .iter()
+        .take(3)
+        .map(|c| {
+            let known_roll_class = c.rolled_value.map(|v| {
+                roll_thresholds
+                    .get(&c.mod_group)
+                    .map_or(0, |ts| roll_class_for_value(v, ts))
+            });
+            CopilotDesecrationChoice {
+                mod_group: c.mod_group,
+                tier: c.tier.max(1),
+                known_roll_class,
+            }
+        })
+        .collect()
+}
+
+/// Instant `<1ms` Copilot evaluation directly from a cached solved graph and strategy policy.
+///
+/// Validates `copilot_req.live_item` via `encode_current_item` (propagating `400 BadRequest` on
+/// invalid rolls/affixes). Returns `Ok(None)` on cache miss (off-graph item, missing policy, or
+/// unresolvable Well of Souls choice) so the caller falls back cleanly to a fresh solve.
+///
+/// # Errors
+/// Returns [`AppError::BadRequest`] if `live_item` violates roll bounds or catalog invariants.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_copilot_step_cached(
+    copilot_req: &CopilotStepRequest,
+    class_spec: &ItemClassSpec,
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cached_policy: &CachedStrategyPolicy,
+    dto: &WandCatalogDto,
+    selected_base_id: u16,
+    effective_ilvl: u8,
+    div_rate: f64,
+) -> Result<Option<CopilotStepResponse>, AppError> {
+    let roll_thresholds = collect_roll_thresholds(&copilot_req.solve_request);
+    let (curr_key_opt, curr_defs) = encode_current_item(
+        &copilot_req.live_item,
+        class_spec.id,
+        class_spec.name_ru,
+        Some(dto),
+        &pool.families,
+        &roll_thresholds,
+    )?;
+    let Some(curr_raw) = curr_key_opt else {
+        return Ok(None);
+    };
+
+    if pool.goal.is_satisfied(curr_raw, &curr_defs) {
+        return Ok(Some(CopilotStepResponse {
+            done: true,
+            message_ru: "Цель достигнута!".to_owned(),
+            message_en: "Goal achieved!".to_owned(),
+            action_id: None,
+            action_name_ru: None,
+            action_name_en: None,
+            icon_file: None,
+            icon_files: Vec::new(),
+            step_cost_ex: 0.0,
+            remaining_expected_cost_ex: 0.0,
+            remaining_expected_cost_div: 0.0,
+            remaining_expected_steps: 0.0,
+            clickable_outcomes: Vec::new(),
+            desecration_rankings: Vec::new(),
+            divine_to_exalted: div_rate.max(1.0),
+        }));
+    }
+
+    let Some(sid) = built.lookup_canonical_state(curr_raw, &curr_defs) else {
+        return Ok(None);
+    };
+    let desec_specs = build_desecration_specs(&copilot_req.desecration_choices, &roll_thresholds);
+    let Some(eval) = recommend_copilot_step_from_cached(
+        built,
+        pool,
+        cached_policy,
+        sid,
+        curr_raw,
+        &curr_defs,
+        &desec_specs,
+    ) else {
+        return Ok(None);
+    };
+
+    Ok(Some(format_copilot_step_response(
+        eval,
+        copilot_req,
+        class_spec.id,
+        selected_base_id,
+        effective_ilvl,
+        div_rate.max(1.0),
+        dto,
+        &roll_thresholds,
+    )))
+}
+
+/// Resolves `(base_id, ilvl)` for a live Copilot item using identical rules on both the
+/// cached fast path (`handle_copilot_step`) and the uncached fallback (`evaluate_copilot_step`).
+#[must_use]
+pub fn resolve_copilot_live_base_and_ilvl(
+    copilot_req: &CopilotStepRequest,
+    dto: &WandCatalogDto,
+) -> (u16, u8) {
+    let mut locked_req = copilot_req.solve_request.clone();
+    locked_req.auto_base = false;
+    let selected_base_id = copilot_req
+        .live_item
+        .base_id
+        .filter(|bid| dto.bases.iter().any(|b| b.base_id == *bid))
+        .unwrap_or_else(|| {
+            resolve_target_bases(&locked_req, dto)
+                .into_iter()
+                .next()
+                .unwrap_or(1)
+        });
+    let effective_ilvl = copilot_req
+        .live_item
+        .ilvl
+        .unwrap_or(locked_req.ilvl)
+        .clamp(1, 100);
+    (selected_base_id, effective_ilvl)
+}
+
 /// Evaluates `POST /api/copilot/step`: exact optimal next action for `live_item` from the Bellman
 /// SSP policy (never truncated `plan_steps`), concrete clickable outcomes with round-trippable
 /// `next_item: CurrentItemInput`, and optional ranking of 3 Well of Souls Desecration choices.
 ///
 /// # Errors
 /// Returns [`AppError`] if the item class, live item, or goal is invalid or unreachable.
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_copilot_step(
     copilot_req: &CopilotStepRequest,
     catalog: &CatalogData,
@@ -6353,21 +6514,7 @@ pub fn evaluate_copilot_step(
     locked_req.auto_base = false;
     locked_req.check_trade_bases = false;
 
-    let selected_base_id = copilot_req
-        .live_item
-        .base_id
-        .filter(|bid| dto.bases.iter().any(|b| b.base_id == *bid))
-        .unwrap_or_else(|| {
-            resolve_target_bases(&locked_req, &dto)
-                .into_iter()
-                .next()
-                .unwrap_or(1)
-        });
-    let effective_ilvl = copilot_req
-        .live_item
-        .ilvl
-        .unwrap_or(locked_req.ilvl)
-        .clamp(1, 100);
+    let (selected_base_id, effective_ilvl) = resolve_copilot_live_base_and_ilvl(copilot_req, &dto);
 
     let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
         &locked_req,
@@ -6380,48 +6527,36 @@ pub fn evaluate_copilot_step(
     )?;
 
     let div_rate = pool.prices.divine_to_exalted.max(1.0);
+    let roll_thresholds = collect_roll_thresholds(&locked_req);
+    let desec_specs = build_desecration_specs(&copilot_req.desecration_choices, &roll_thresholds);
+    let strategy_kind = copilot_req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+    let eval = solve_copilot_recommendation_for_strategy(&pool, &cfg, strategy_kind, &desec_specs)?;
 
-    // Collect roll thresholds for accurate roll_class classification of Desecration choices.
-    let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
-    for r in &locked_req.required {
-        if let Some(v) = r.min_roll_value {
-            roll_thresholds.entry(r.mod_group).or_default().push(v);
-        }
-    }
-    for g in &locked_req.groups {
-        for r in &g.requirements {
-            if let Some(v) = r.min_roll_value {
-                roll_thresholds.entry(r.mod_group).or_default().push(v);
-            }
-        }
-    }
-    for ts in roll_thresholds.values_mut() {
-        ts.sort_unstable();
-        ts.dedup();
-    }
+    Ok(format_copilot_step_response(
+        eval,
+        copilot_req,
+        class_spec.id,
+        selected_base_id,
+        effective_ilvl,
+        div_rate,
+        &dto,
+        &roll_thresholds,
+    ))
+}
 
-    let desec_specs: Vec<CopilotDesecrationChoice> = copilot_req
-        .desecration_choices
-        .iter()
-        .take(3)
-        .map(|c| {
-            let known_roll_class = c.rolled_value.map(|v| {
-                roll_thresholds
-                    .get(&c.mod_group)
-                    .map_or(0, |ts| roll_class_for_value(v, ts))
-            });
-            CopilotDesecrationChoice {
-                mod_group: c.mod_group,
-                tier: c.tier.max(1),
-                known_roll_class,
-            }
-        })
-        .collect();
-
-    let eval = solve_copilot_recommendation(&pool, &cfg, &desec_specs)?;
-
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn format_copilot_step_response(
+    eval: CopilotStepEvaluation,
+    copilot_req: &CopilotStepRequest,
+    item_class_id: &str,
+    selected_base_id: u16,
+    effective_ilvl: u8,
+    div_rate: f64,
+    dto: &WandCatalogDto,
+    roll_thresholds: &HashMap<u16, Vec<i32>>,
+) -> CopilotStepResponse {
     if eval.done {
-        return Ok(CopilotStepResponse {
+        return CopilotStepResponse {
             done: true,
             message_ru: "Цель достигнута!".to_owned(),
             message_en: "Goal achieved!".to_owned(),
@@ -6437,7 +6572,7 @@ pub fn evaluate_copilot_step(
             clickable_outcomes: Vec::new(),
             desecration_rankings: Vec::new(),
             divine_to_exalted: div_rate,
-        });
+        };
     }
 
     let mut currency_icons = HashMap::new();
@@ -6453,7 +6588,7 @@ pub fn evaluate_copilot_step(
         .find(|b| b.base_id == selected_base_id)
         .and_then(|b| b.icon_file.as_deref());
     let icon_files = eval.action_id.as_deref().map_or_else(Vec::new, |aid| {
-        resolve_action_icons_for_class(aid, class_spec.id, &currency_icons, best_base_icon)
+        resolve_action_icons_for_class(aid, item_class_id, &currency_icons, best_base_icon)
     });
     let icon_file = icon_files.first().cloned();
 
@@ -6556,14 +6691,14 @@ pub fn evaluate_copilot_step(
             let next_icon_files = if o.is_restart {
                 resolve_action_icons_for_class(
                     "restart",
-                    class_spec.id,
+                    item_class_id,
                     &currency_icons,
                     best_base_icon,
                 )
             } else if let Some(ref next_aid) = o.next_action_id {
                 resolve_action_icons_for_class(
                     next_aid,
-                    class_spec.id,
+                    item_class_id,
                     &currency_icons,
                     best_base_icon,
                 )
@@ -6652,7 +6787,7 @@ pub fn evaluate_copilot_step(
         |a| format!("Next step: {a}"),
     );
 
-    Ok(CopilotStepResponse {
+    CopilotStepResponse {
         done: false,
         message_ru: msg_ru,
         message_en: msg_en,
@@ -6668,7 +6803,7 @@ pub fn evaluate_copilot_step(
         clickable_outcomes,
         desecration_rankings,
         divine_to_exalted: div_rate,
-    })
+    }
 }
 
 /// Strictly verifies a `FinishedItem` entry offer (from Trade2 or client input) against the

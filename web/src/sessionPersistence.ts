@@ -9,10 +9,12 @@ import type {
   CurrentItemInput,
   ModLangMode,
   PersistedModRef,
+  PlanStep,
   SolveGroupReqInput,
   SolveModReqInput,
   SolveRequest,
   SolveResponse,
+  StrategyKind,
   WandCatalogDto,
   WizardDesecSlotDraft,
   WizardPhase,
@@ -299,37 +301,49 @@ export function defaultDesecSlots(): WizardDesecSlotDraft[] {
   ];
 }
 
+export function isWhiteBasePlanStep(step: PlanStep | null | undefined): boolean {
+  if (!step) return false;
+  return step.entry_offer_id === 'white_base' || step.action_id === 'buy_white_base';
+}
+
 export function buildInitialWizardProgress(
   solveRequest: SolveRequest,
   solveResponse: SolveResponse,
   mode: 'scratch' | 'continue',
   catalog: WandCatalogDto,
+  strategyKind?: StrategyKind,
 ): CraftHistoryProgressPayload {
   const master =
+    (strategyKind
+      ? solveResponse.report.strategies.find((s) => s.kind === strategyKind)
+      : undefined) ??
     solveResponse.report.strategies.find((s) => s.kind === 'Cheapest') ??
     solveResponse.report.strategies[0] ??
     null;
   const primaryStep1 = master?.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
-  const matchedOffer = primaryStep1?.entry_offer_id
-    ? (solveRequest.entry_offers.find((o) => o.id === primaryStep1.entry_offer_id) ?? null)
-    : null;
+  const step1IsWhiteBase = isWhiteBasePlanStep(primaryStep1);
+  const matchedOffer =
+    primaryStep1?.entry_offer_id && !step1IsWhiteBase
+      ? (solveRequest.entry_offers.find((o) => o.id === primaryStep1.entry_offer_id) ?? null)
+      : null;
 
   let knownWhitePrice: number | null = null;
   for (const strategy of solveResponse.report.strategies) {
-    const stepWhite = strategy.plan_steps.find((s) => s.entry_offer_id === 'white_base');
+    const stepWhite = strategy.plan_steps.find((s) => isWhiteBasePlanStep(s));
     if (stepWhite && Number.isFinite(stepWhite.step_cost) && stepWhite.step_cost >= 0) {
       knownWhitePrice = stepWhite.step_cost;
       break;
     }
   }
 
-  const step1IsMarketBuy =
-    !(mode === 'continue' && solveRequest.current_item) &&
+  const step1IsSpecialTradeStarter =
+    !solveRequest.current_item &&
     Boolean(
       primaryStep1 &&
+        !step1IsWhiteBase &&
         (primaryStep1.entry_offer_id ||
           primaryStep1.action_id.startsWith('buy_') ||
-          solveResponse.step1_trade_browser_url),
+          primaryStep1.trade_browser_url),
     );
 
   const makeWhiteBase = (): CurrentItemInput => ({
@@ -347,13 +361,13 @@ export function buildInitialWizardProgress(
   let phase: WizardPhase = 'crafting';
   let liveItem: CurrentItemInput | null = makeWhiteBase();
 
-  if (mode === 'continue' && solveRequest.current_item) {
+  if (solveRequest.current_item) {
     phase = 'crafting';
     liveItem = {
       ...solveRequest.current_item,
       affixes: solveRequest.current_item.affixes.map((a) => ({ ...a })),
     };
-  } else if (step1IsMarketBuy) {
+  } else if (step1IsSpecialTradeStarter) {
     phase = 'buy_base';
     if (matchedOffer) {
       const matchedBase = matchedOffer.base_name
@@ -375,16 +389,20 @@ export function buildInitialWizardProgress(
         has_open_augment_socket: matchedOffer.has_open_augment_socket ?? false,
         can_add_augment_socket: matchedOffer.can_add_augment_socket ?? true,
       };
+    } else {
+      liveItem = null;
     }
   }
 
   return {
     phase,
+    strategy_kind: master?.kind ?? strategyKind ?? 'Cheapest',
     is_restart_buy: false,
     live_item: liveItem,
     live_item_sig: computeLiveItemSig(liveItem),
     step_resp: null,
     step_resp_item_sig: '',
+    step_resp_strategy_kind: null,
     spent_ex: 0,
     step_count: 0,
     history: [],

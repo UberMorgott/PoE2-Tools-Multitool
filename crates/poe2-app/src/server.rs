@@ -30,8 +30,9 @@ use poe2_market::{
     map_fractured_mod_to_trade_stat,
 };
 use poe2_solver::{
-    CraftNet, CraftReport, EntryBaseKind, NeuralGuideStats, SolveProgressShared,
-    solve_wand_craft_min_cost_info, solve_wand_craft_with_progress,
+    BuiltWandGraph, CachedStrategyPolicy, CraftNet, CraftPool, CraftReport, CraftSolveConfig,
+    EntryBaseKind, NeuralGuideStats, SolveProgressShared, StrategyKind,
+    solve_wand_craft_min_cost_info, solve_wand_craft_with_policies,
 };
 use poe2_vision::{IconLibrary, scan_stash_png};
 use rust_embed::Embed;
@@ -45,12 +46,13 @@ use crate::catalog_bridge::{
     CopilotStepResponse, ExpectedTradeAffixDto, ItemClassSummaryDto, SolveRequest, WandCatalogDto,
     build_break_even_trade_filters, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
     build_wand_catalog_dto, collect_fallback_price_currencies, craft_currency_slug_for_class,
-    decode_base64_png, evaluate_copilot_step, find_item_class_spec,
+    decode_base64_png, evaluate_copilot_step, evaluate_copilot_step_cached, find_item_class_spec,
     find_item_class_spec_by_trade_category, list_craftable_classes,
     listing_matches_expected_affixes, normalize_currency_key, parse_and_match_clipboard,
     parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
-    resolve_action_icons_for_class, select_optimal_base_and_ilvl_with_progress,
-    validate_global_required_structure, wand_bases_sorted,
+    resolve_action_icons_for_class, resolve_copilot_live_base_and_ilvl,
+    select_optimal_base_and_ilvl_with_progress, validate_global_required_structure,
+    wand_bases_sorted,
 };
 use crate::error::AppError;
 use crate::hotkey::{
@@ -64,7 +66,7 @@ use crate::portable::{
 use crate::simulator::{
     SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyRequest,
     SimStrategyResponse, SimulatorOfferStore, execute_simulator_step, list_simulator_actions,
-    run_strategy_simulation_resolved,
+    run_strategy_simulation_cached, run_strategy_simulation_resolved,
 };
 
 const DEFAULT_LEAGUE: &str = "Standard";
@@ -120,6 +122,41 @@ pub enum SseMessage {
     SolveProgress(SolveProgressDto),
 }
 
+/// Immutable atomic snapshot of runtime catalog metadata, catalog data, weights, and market
+/// prices. Swapped atomically under `AppState::runtime_data` so in-flight solves never read torn
+/// state and cached bundles remain 100% self-contained.
+pub struct RuntimeDataSnapshot {
+    pub revision: u64,
+    pub snapshot_meta: SnapshotMeta,
+    pub catalog_sig: String,
+    pub catalog: Arc<CatalogData>,
+    pub weights: Arc<Vec<poe2_data::WeightEntry>>,
+    pub prices: Arc<MarketPrices>,
+}
+
+/// Single-slot cached solved graph + all 5 per-strategy policies captured on `/api/solve`
+/// completion for `<1ms` `/api/copilot/step` and instant `/api/simulator/test-strategy`.
+pub struct CachedSolvedBundle {
+    pub solve_id: String,
+    pub data_revision: u64,
+    pub data_snapshot: Arc<RuntimeDataSnapshot>,
+    pub item_class_id: &'static str,
+    pub original_req: SolveRequest,
+    pub final_req: SolveRequest,
+    pub original_req_json: String,
+    pub final_req_json: String,
+    pub built: BuiltWandGraph,
+    pub pool: CraftPool,
+    pub config: CraftSolveConfig,
+    pub dto: WandCatalogDto,
+    pub best_base_id: u16,
+    pub best_base_name_en: String,
+    pub best_base_name_ru: String,
+    pub effective_ilvl: u8,
+    pub divine_to_exalted: f64,
+    pub policies: HashMap<StrategyKind, CachedStrategyPolicy>,
+}
+
 /// Shared application state across HTTP routes, SSE subscribers, and Windows passive hooks.
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -131,9 +168,7 @@ pub struct AppState {
     pub page_gate_token: String,
     pub bound_port: u16,
     pub game_dir_hint: Option<PathBuf>,
-    pub snapshot_meta: RwLock<SnapshotMeta>,
-    pub catalog: RwLock<CatalogData>,
-    pub market_prices: RwLock<MarketPrices>,
+    runtime_data: RwLock<Arc<RuntimeDataSnapshot>>,
     pub economy_client: EconomyClient,
     pub trade2_client: Trade2Client,
     pub events_tx: broadcast::Sender<SseMessage>,
@@ -142,9 +177,11 @@ pub struct AppState {
     hotkey_runtime: RwLock<HotkeyRuntime>,
     hotkey_lock: tokio::sync::Mutex<()>,
     dump_lock: Mutex<()>,
+    weights_lock: Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
     solve_semaphore: Arc<tokio::sync::Semaphore>,
     pub simulator_offers: Arc<Mutex<SimulatorOfferStore>>,
+    pub solved_cache: Mutex<Option<Arc<CachedSolvedBundle>>>,
 }
 
 struct ProgressTickerGuard {
@@ -250,6 +287,17 @@ impl AppState {
             .and_then(|c| serde_json::from_str::<MarketPrices>(&c.payload_json).ok())
             .unwrap_or_else(|| default_fallback_prices(&saved_league));
 
+        let initial_weights = store.load_weights(None)?;
+        let initial_catalog_sig = Self::snapshot_catalog_sig(&meta);
+        let initial_runtime_data = Arc::new(RuntimeDataSnapshot {
+            revision: 1,
+            snapshot_meta: meta,
+            catalog_sig: initial_catalog_sig,
+            catalog: Arc::new(catalog),
+            weights: Arc::new(initial_weights),
+            prices: Arc::new(initial_prices),
+        });
+
         let economy_client = EconomyClient::new()?;
         let trade2_client = Trade2Client::new(RateLimiter::default())?;
         let page_gate_token = crate::portable::generate_session_token()?;
@@ -263,9 +311,7 @@ impl AppState {
             page_gate_token,
             bound_port,
             game_dir_hint,
-            snapshot_meta: RwLock::new(meta),
-            catalog: RwLock::new(catalog),
-            market_prices: RwLock::new(initial_prices),
+            runtime_data: RwLock::new(initial_runtime_data),
             economy_client,
             trade2_client,
             events_tx,
@@ -274,10 +320,95 @@ impl AppState {
             hotkey_runtime: RwLock::new(HotkeyRuntime::new(saved_hotkey, tray_enabled)),
             hotkey_lock: tokio::sync::Mutex::new(()),
             dump_lock: Mutex::new(()),
+            weights_lock: Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
             solve_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             simulator_offers: Arc::new(Mutex::new(SimulatorOfferStore::new())),
+            solved_cache: Mutex::new(None),
         }))
+    }
+
+    fn snapshot_catalog_sig(meta: &SnapshotMeta) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            meta.id, meta.fingerprint, meta.source, meta.schema_revision
+        )
+    }
+
+    /// Returns a single atomic snapshot of `(revision, snapshot_meta, catalog, weights, prices)`.
+    ///
+    /// # Errors
+    /// Returns an internal error if the runtime data lock is poisoned.
+    pub fn current_data_snapshot(&self) -> Result<Arc<RuntimeDataSnapshot>, AppError> {
+        self.runtime_data
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| AppError::Internal("runtime data lock poisoned".to_owned()))
+    }
+
+    /// Atomically publishes an updated `RuntimeDataSnapshot`, advances `revision`, and clears
+    /// `SolvedGraphCache` under the same write lock so no in-flight solve can publish stale data.
+    fn publish_runtime_data(
+        &self,
+        mutate: impl FnOnce(&RuntimeDataSnapshot) -> RuntimeDataSnapshot,
+    ) {
+        if let Ok(mut data_guard) = self.runtime_data.write() {
+            let mut next = mutate(&data_guard);
+            next.revision = data_guard.revision.wrapping_add(1);
+            *data_guard = Arc::new(next);
+            if let Ok(mut cache_guard) = self.solved_cache.lock() {
+                *cache_guard = None;
+            }
+        }
+    }
+
+    /// Atomically replaces in-memory market prices, bumps `data_revision`, and clears `SolvedGraphCache`.
+    pub fn update_market_prices(&self, prices: MarketPrices) {
+        self.publish_runtime_data(|cur| RuntimeDataSnapshot {
+            revision: cur.revision,
+            snapshot_meta: cur.snapshot_meta.clone(),
+            catalog_sig: cur.catalog_sig.clone(),
+            catalog: Arc::clone(&cur.catalog),
+            weights: Arc::clone(&cur.weights),
+            prices: Arc::new(prices),
+        });
+    }
+
+    /// Drops any cached solved crafting graph immediately.
+    pub fn invalidate_solved_cache(&self) {
+        if let Ok(mut guard) = self.solved_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Publishes `bundle` into `SolvedGraphCache` ONLY if `bundle.data_revision` still matches
+    /// the current atomic `RuntimeDataSnapshot::revision`. Holds `runtime_data.read()` across the
+    /// `solved_cache` write so concurrent `publish_runtime_data` mutations can never interleave.
+    fn store_solved_cache(&self, bundle: Arc<CachedSolvedBundle>) -> bool {
+        let Ok(data_guard) = self.runtime_data.read() else {
+            return false;
+        };
+        if data_guard.revision != bundle.data_revision {
+            return false;
+        }
+        if let Ok(mut guard) = self.solved_cache.lock() {
+            *guard = Some(bundle);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lookup_valid_solved_cache(&self, solve_id: &str) -> Option<Arc<CachedSolvedBundle>> {
+        let data_guard = self.runtime_data.read().ok()?;
+        let cur_rev = data_guard.revision;
+        let guard = self.solved_cache.lock().ok()?;
+        let cached = guard.as_ref()?;
+        if cached.solve_id == solve_id && cached.data_revision == cur_rev {
+            Some(Arc::clone(cached))
+        } else {
+            None
+        }
     }
 
     /// Returns the currently configured (persisted) screenshot hotkey specification.
@@ -477,10 +608,10 @@ impl AppState {
     /// (older than 30 minutes) and should be refreshed in the background on startup.
     #[must_use]
     pub fn market_needs_startup_sync(&self) -> Option<String> {
-        let prices = self.market_prices.read().ok()?;
+        let snap = self.current_data_snapshot().ok()?;
         let now = unix_now_u64();
-        if market_snapshot_needs_sync(&prices, now) {
-            Some(prices.league.clone())
+        if market_snapshot_needs_sync(&snap.prices, now) {
+            Some(snap.prices.league.clone())
         } else {
             None
         }
@@ -502,21 +633,12 @@ impl AppState {
     /// Returns an error if SQLite settings cannot be read.
     pub fn build_status(&self) -> Result<StatusResponse, AppError> {
         let store = CatalogStore::open(&self.data_dir)?;
-        let meta = self
-            .snapshot_meta
-            .read()
-            .map_err(|_| AppError::Internal("snapshot lock poisoned".to_owned()))?
-            .clone();
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-        let prices = self
-            .market_prices
-            .read()
-            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+        let snap = self.current_data_snapshot()?;
+        let meta = &snap.snapshot_meta;
+        let catalog = &snap.catalog;
+        let prices = &snap.prices;
 
-        let wand_bases = wand_bases_sorted(&catalog).len();
+        let wand_bases = wand_bases_sorted(catalog).len();
         let font_files = list_extracted_assets(&self.data_dir, "fonts", &["ttf", "otf"]);
         let icon_files = list_extracted_assets(&self.data_dir, "icons", &["png"]);
         let ui_assets = if meta.source == "steam_bundles2" {
@@ -534,10 +656,10 @@ impl AppState {
 
         Ok(StatusResponse {
             snapshot_id: meta.id,
-            source: meta.source,
-            fingerprint: meta.fingerprint,
-            patch_hint: meta.patch_hint,
-            schema_revision: meta.schema_revision,
+            source: meta.source.clone(),
+            fingerprint: meta.fingerprint.clone(),
+            patch_hint: meta.patch_hint.clone(),
+            schema_revision: meta.schema_revision.clone(),
             game_path: saved_game_path.or_else(|| steam_detected.clone()),
             steam_detected_path: steam_detected,
             counts: CatalogCounts {
@@ -623,7 +745,8 @@ impl AppState {
             && let Ok(mut store) = CatalogStore::open(&self.data_dir)
             && let Ok(Some(db_meta)) = store.active_snapshot_meta()
         {
-            let mem_matches = self.snapshot_meta.read().is_ok_and(|mem| {
+            let mem_matches = self.current_data_snapshot().is_ok_and(|snap| {
+                let mem = &snap.snapshot_meta;
                 mem.id == db_meta.id
                     && mem.fingerprint == db_meta.fingerprint
                     && mem.source == db_meta.source
@@ -637,22 +760,32 @@ impl AppState {
             }
         }
 
-        let prev_snapshot_id = self.snapshot_meta.read().ok().map(|m| m.id);
+        let prev_snapshot_id = self
+            .current_data_snapshot()
+            .ok()
+            .map(|snap| snap.snapshot_meta.id);
         let activity_guard = ActivityGuard::dump(self);
         let import_res = import_from_steam_client(game_path, &self.data_dir, true, force);
 
-        // Always synchronize in-memory active snapshot with SQLite so a post-promotion asset error
-        // never leaves the running server serving a stale snapshot.
+        // Always synchronize in-memory active snapshot with SQLite atomically under `weights_lock`
+        // + `publish_runtime_data` so a post-promotion asset error never leaves a stale or torn snapshot.
         let mut promoted_new_snapshot = false;
         if let Ok(mut store) = CatalogStore::open(&self.data_dir) {
-            if let Ok(Some((meta, catalog))) = store.load_active_catalog() {
+            if let Ok(_w_guard) = self.weights_lock.lock()
+                && let Ok(Some((meta, catalog))) = store.load_active_catalog()
+            {
                 promoted_new_snapshot = prev_snapshot_id != Some(meta.id);
-                if let Ok(mut guard) = self.snapshot_meta.write() {
-                    *guard = meta;
-                }
-                if let Ok(mut guard) = self.catalog.write() {
-                    *guard = catalog;
-                }
+                let weights = store.load_weights(None).ok().map(Arc::new);
+                let catalog_sig = Self::snapshot_catalog_sig(&meta);
+                let catalog_arc = Arc::new(catalog);
+                self.publish_runtime_data(|cur| RuntimeDataSnapshot {
+                    revision: cur.revision,
+                    snapshot_meta: meta,
+                    catalog_sig,
+                    catalog: catalog_arc,
+                    weights: weights.unwrap_or_else(|| Arc::clone(&cur.weights)),
+                    prices: Arc::clone(&cur.prices),
+                });
             }
             if (import_res.is_ok() || promoted_new_snapshot)
                 && let Ok(encoded) = serde_json::to_string(&game_path.display().to_string())
@@ -699,11 +832,7 @@ impl AppState {
         let _sync_guard = self.market_sync_lock.lock().await;
 
         let league = if startup_auto {
-            let current = self
-                .market_prices
-                .read()
-                .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-                .clone();
+            let current = (*self.current_data_snapshot()?.prices).clone();
             if !market_snapshot_needs_sync(&current, unix_now_u64()) {
                 return Ok(current);
             }
@@ -741,9 +870,7 @@ impl AppState {
             cached_live.unwrap_or_else(|| default_fallback_prices(&league))
         };
 
-        if let Ok(mut guard) = self.market_prices.write() {
-            *guard = applied.clone();
-        }
+        self.update_market_prices(applied.clone());
 
         drop(activity_guard);
 
@@ -761,19 +888,14 @@ impl AppState {
     /// # Errors
     /// Returns an error if clipboard text is not a valid `PoE` 2 item.
     pub fn parse_clipboard_text(&self, text: &str) -> Result<ClipboardMatchResponse, AppError> {
-        let store = CatalogStore::open(&self.data_dir)?;
-        let weights = store.load_weights(None)?;
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-            .clone();
-        let prices = self
-            .market_prices
-            .read()
-            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-            .clone();
-        parse_and_match_clipboard(text, &catalog, &weights, &prices, &self.data_dir)
+        let snap = self.current_data_snapshot()?;
+        parse_and_match_clipboard(
+            text,
+            &snap.catalog,
+            &snap.weights,
+            &snap.prices,
+            &self.data_dir,
+        )
     }
 
     /// Scans a stash PNG screenshot against `<data_dir>/assets/icons/` and resolves catalog names/icons.
@@ -788,17 +910,9 @@ impl AppState {
             IconLibrary::new()
         };
         let scan = scan_stash_png(png_bytes, &icon_lib)?;
-        let catalog = self
-            .catalog
-            .read()
-            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-        let prices = self
-            .market_prices
-            .read()
-            .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
-        let store = CatalogStore::open(&self.data_dir)?;
-        let weights = store.load_weights(None)?;
-        let dto = build_wand_catalog_dto(&catalog, &weights, &prices, &self.data_dir);
+        let snap = self.current_data_snapshot()?;
+        let dto =
+            build_wand_catalog_dto(&snap.catalog, &snap.weights, &snap.prices, &self.data_dir);
 
         let items = scan
             .detected
@@ -1389,13 +1503,8 @@ async fn handle_dump_import(
 async fn handle_catalog_classes(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ItemClassSummaryDto>>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-    Ok(Json(list_craftable_classes(&catalog, &weights)))
+    let snap = state.current_data_snapshot()?;
+    Ok(Json(list_craftable_classes(&snap.catalog, &snap.weights)))
 }
 
 #[derive(Deserialize)]
@@ -1411,21 +1520,12 @@ async fn handle_catalog_items(
     let spec = find_item_class_spec(requested).ok_or_else(|| {
         AppError::BadRequest(format!("unsupported craftable item class `{requested}`"))
     })?;
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+    let snap = state.current_data_snapshot()?;
     Ok(Json(build_item_catalog_dto(
         spec.id,
-        &catalog,
-        &weights,
-        &prices,
+        &snap.catalog,
+        &snap.weights,
+        &snap.prices,
         &state.data_dir,
     )))
 }
@@ -1433,20 +1533,11 @@ async fn handle_catalog_items(
 async fn handle_catalog_wands(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WandCatalogDto>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+    let snap = state.current_data_snapshot()?;
     Ok(Json(build_wand_catalog_dto(
-        &catalog,
-        &weights,
-        &prices,
+        &snap.catalog,
+        &snap.weights,
+        &snap.prices,
         &state.data_dir,
     )))
 }
@@ -1482,13 +1573,26 @@ async fn handle_weight_override(
             "mod_id and base_tag must not be empty".to_owned(),
         ));
     }
+    let _weights_guard = state
+        .weights_lock
+        .lock()
+        .map_err(|_| AppError::Internal("weights lock poisoned".to_owned()))?;
     let mut store = CatalogStore::open(&state.data_dir)?;
     if let Some(w) = req.weight {
-        let patch = state
-            .snapshot_meta
-            .read()
-            .map_or_else(|_| "manual".to_owned(), |m| m.patch_hint.clone());
+        let patch = state.current_data_snapshot().map_or_else(
+            |_| "manual".to_owned(),
+            |s| s.snapshot_meta.patch_hint.clone(),
+        );
         store.set_manual_weight_override(mod_id, base_tag, w, &patch)?;
+        let updated_weights = Arc::new(store.load_weights(None)?);
+        state.publish_runtime_data(|cur| RuntimeDataSnapshot {
+            revision: cur.revision,
+            snapshot_meta: cur.snapshot_meta.clone(),
+            catalog_sig: cur.catalog_sig.clone(),
+            catalog: Arc::clone(&cur.catalog),
+            weights: updated_weights,
+            prices: Arc::clone(&cur.prices),
+        });
         Ok(Json(WeightOverrideResponse {
             mod_id: mod_id.to_owned(),
             base_tag: base_tag.to_owned(),
@@ -1497,6 +1601,15 @@ async fn handle_weight_override(
         }))
     } else {
         let _ = store.clear_manual_weight_override(mod_id, base_tag)?;
+        let updated_weights = Arc::new(store.load_weights(None)?);
+        state.publish_runtime_data(|cur| RuntimeDataSnapshot {
+            revision: cur.revision,
+            snapshot_meta: cur.snapshot_meta.clone(),
+            catalog_sig: cur.catalog_sig.clone(),
+            catalog: Arc::clone(&cur.catalog),
+            weights: updated_weights,
+            prices: Arc::clone(&cur.prices),
+        });
         Ok(Json(WeightOverrideResponse {
             mod_id: mod_id.to_owned(),
             base_tag: base_tag.to_owned(),
@@ -1509,14 +1622,10 @@ async fn handle_weight_override(
 async fn handle_weights_export(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WeightPackDto>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let patch = state
-        .snapshot_meta
-        .read()
-        .map_or_else(|_| "poe2".to_owned(), |m| m.patch_hint.clone());
+    let snap = state.current_data_snapshot()?;
     Ok(Json(WeightPackDto::from_persisted_entries(
-        &patch, &weights,
+        &snap.snapshot_meta.patch_hint,
+        &snap.weights,
     )))
 }
 
@@ -1537,11 +1646,13 @@ async fn handle_weights_import(
 
     // Validate every `(mod_id, base_tag)` against the active catalog BEFORE touching SQLite so
     // an invalid pack or typo can NEVER wipe an existing working community overlay!
+    let _weights_guard = state
+        .weights_lock
+        .lock()
+        .map_err(|_| AppError::Internal("weights lock poisoned".to_owned()))?;
     {
-        let catalog = state
-            .catalog
-            .read()
-            .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+        let snap = state.current_data_snapshot()?;
+        let catalog = &snap.catalog;
         let valid_mods: std::collections::HashSet<&str> =
             catalog.mods.iter().map(|m| m.id.as_str()).collect();
         let mut valid_tags: std::collections::HashSet<&str> =
@@ -1577,6 +1688,15 @@ async fn handle_weights_import(
     let patch = overlay.patch.clone();
     let mut store = CatalogStore::open(&state.data_dir)?;
     store.replace_weight_overlay(&overlay)?;
+    let updated_weights = Arc::new(store.load_weights(None)?);
+    state.publish_runtime_data(|cur| RuntimeDataSnapshot {
+        revision: cur.revision,
+        snapshot_meta: cur.snapshot_meta.clone(),
+        catalog_sig: cur.catalog_sig.clone(),
+        catalog: Arc::clone(&cur.catalog),
+        weights: updated_weights,
+        prices: Arc::clone(&cur.prices),
+    });
     Ok(Json(WeightImportResponse {
         imported,
         source: "community_pack",
@@ -1989,23 +2109,12 @@ async fn handle_trade_preview(
             .and_then(find_item_class_spec)
             .or_else(|| find_item_class_spec_by_trade_category(&resolved_category));
         if let Some(spec) = class_spec {
-            let weights = CatalogStore::open(&state.data_dir)
-                .ok()
-                .and_then(|store| store.load_weights(None).ok())
-                .unwrap_or_default();
-            let catalog_guard = state
-                .catalog
-                .read()
-                .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
-            let prices_guard = state
-                .market_prices
-                .read()
-                .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+            let snap = state.current_data_snapshot()?;
             Some(build_item_catalog_dto(
                 spec.id,
-                &catalog_guard,
-                &weights,
-                &prices_guard,
+                &snap.catalog,
+                &snap.weights,
+                &snap.prices,
                 &state.data_dir,
             ))
         } else {
@@ -2108,8 +2217,19 @@ pub struct TradeCandidateCheckDto {
     pub offer_id: Option<String>,
 }
 
+/// Concrete Trade2 listing + browser URL keyed by exact `entry_offer_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OfferTradePreviewDto {
+    pub browser_url: String,
+    pub listing: TradeListingPreview,
+    #[serde(default)]
+    pub kind: Option<TradeCandidateKind>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct SolveResponse {
+    #[serde(default)]
+    pub solve_id: Option<String>,
     report: CraftReport,
     #[serde(default)]
     neural_stats: NeuralGuideStats,
@@ -2127,6 +2247,8 @@ struct SolveResponse {
     trade_market_checks: Vec<TradeCandidateCheckDto>,
     step1_trade_browser_url: Option<String>,
     step1_trade_listing: Option<TradeListingPreview>,
+    #[serde(default)]
+    step1_offer_previews: HashMap<String, OfferTradePreviewDto>,
     divine_to_exalted: f64,
     #[serde(default)]
     fallback_price_currencies: Vec<String>,
@@ -2193,7 +2315,7 @@ struct PreparedSolveTarget {
     effective_ilvl: u8,
     sel: AutoSelectionResult,
     trade_market_checks: Vec<TradeCandidateCheckDto>,
-    offer_trade_meta: HashMap<String, (String, TradeListingPreview)>,
+    offer_trade_meta: HashMap<String, OfferTradePreviewDto>,
 }
 
 /// Shared Phase 1 (multi-base & ilvl selection) + Phase 1.5 (`check_trade_bases` live/cached
@@ -2204,28 +2326,27 @@ async fn prepare_solve_with_trade(
     state: &Arc<AppState>,
     req: &SolveRequest,
     class_spec: &crate::catalog_bridge::ItemClassSpec,
-    catalog: &CatalogData,
-    weights: &[poe2_data::WeightEntry],
-    prices: &MarketPrices,
+    data_snap: &Arc<RuntimeDataSnapshot>,
     dto: &WandCatalogDto,
     solve_progress: Option<&Arc<SolveProgressShared>>,
 ) -> Result<PreparedSolveTarget, AppError> {
+    let catalog = &data_snap.catalog;
+    let weights = &data_snap.weights;
+    let prices = &data_snap.prices;
     // Phase 1: Joint feasibility + Auto-Best Base + Auto-Optimal ilvl selection.
     // When `check_trade_bases == true`, do not abort before checking FinishedItem on Trade2
     // if crafting from scratch / continuing `current_item` failed.
     let phase1_res = {
         let req_p1 = req.clone();
-        let cat_p1 = catalog.clone();
-        let w_p1 = weights.to_vec();
-        let p_p1 = prices.clone();
+        let snap_p1 = Arc::clone(data_snap);
         let dto_p1 = dto.clone();
         let prog_p1 = solve_progress.map(Arc::clone);
         tokio::task::spawn_blocking(move || {
             select_optimal_base_and_ilvl_with_progress(
                 &req_p1,
-                &cat_p1,
-                &w_p1,
-                &p_p1,
+                &snap_p1.catalog,
+                &snap_p1.weights,
+                &snap_p1.prices,
                 &dto_p1,
                 prog_p1.as_deref(),
             )
@@ -2256,7 +2377,7 @@ async fn prepare_solve_with_trade(
     // Optional Phase 1.5: Live rate-limited Trade2 Buy-vs-Craft check (only when explicitly enabled).
     let mut final_req = req.clone();
     let mut trade_market_checks: Vec<TradeCandidateCheckDto> = Vec::new();
-    let mut offer_trade_meta: HashMap<String, (String, TradeListingPreview)> = HashMap::new();
+    let mut offer_trade_meta: HashMap<String, OfferTradePreviewDto> = HashMap::new();
     let mut finished_trade_offers: Vec<crate::catalog_bridge::CustomEntryOfferInput> = Vec::new();
     let mut best_finished_meta: Option<(f64, u16, u8)> = None;
     let mut alt_partial_candidates: Vec<(
@@ -2501,7 +2622,11 @@ async fn prepare_solve_with_trade(
                                         );
                                         offer_trade_meta.insert(
                                             parsed.offer.id.clone(),
-                                            (preview.browser_url.clone(), lot.clone()),
+                                            OfferTradePreviewDto {
+                                                browser_url: preview.browser_url.clone(),
+                                                listing: lot.clone(),
+                                                kind: Some(TradeCandidateKind::FracturedBase),
+                                            },
                                         );
                                         if injected_id.is_none() {
                                             injected_id = Some(parsed.offer.id.clone());
@@ -2763,7 +2888,11 @@ async fn prepare_solve_with_trade(
                                         }
                                         offer_trade_meta.insert(
                                             parsed.offer.id.clone(),
-                                            (preview.browser_url.clone(), lot.clone()),
+                                            OfferTradePreviewDto {
+                                                browser_url: preview.browser_url.clone(),
+                                                listing: lot.clone(),
+                                                kind: Some(TradeCandidateKind::FinishedItem),
+                                            },
                                         );
                                         if injected_id.is_none() {
                                             injected_id = Some(parsed.offer.id.clone());
@@ -2861,9 +2990,7 @@ async fn prepare_solve_with_trade(
         let base_req_eval = final_req.clone();
         let clean_req_eval = req.clone();
         let finished_eval = finished_trade_offers.clone();
-        let cat_eval = catalog.clone();
-        let w_eval = weights.to_vec();
-        let p_eval = prices.clone();
+        let snap_eval = Arc::clone(data_snap);
         let dto_eval = dto.clone();
         let cur_bid = best_base_id;
         let cur_ilvl = effective_ilvl;
@@ -2878,9 +3005,9 @@ async fn prepare_solve_with_trade(
                     &base_req_eval,
                     cur_bid,
                     Some(cur_ilvl),
-                    &cat_eval,
-                    &w_eval,
-                    &p_eval,
+                    &snap_eval.catalog,
+                    &snap_eval.weights,
+                    &snap_eval.prices,
                     &dto_eval,
                 )
                 .ok()
@@ -2927,9 +3054,9 @@ async fn prepare_solve_with_trade(
                     &alt_req,
                     parsed.base_id,
                     Some(parsed.ilvl),
-                    &cat_eval,
-                    &w_eval,
-                    &p_eval,
+                    &snap_eval.catalog,
+                    &snap_eval.weights,
+                    &snap_eval.prices,
                     &dto_eval,
                 )
                 .map(|(p, mut c)| {
@@ -3011,21 +3138,16 @@ async fn handle_solve(
     };
     let item_class_id = class_spec.id;
 
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-        .clone();
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-        .clone();
+    let data_snap = state.current_data_snapshot()?;
     let data_dir = state.data_dir.clone();
 
-    let dto = build_item_catalog_dto(item_class_id, &catalog, &weights, &prices, &data_dir);
+    let dto = build_item_catalog_dto(
+        item_class_id,
+        &data_snap.catalog,
+        &data_snap.weights,
+        &data_snap.prices,
+        &data_dir,
+    );
     let unknown_weight_tiers = dto.unknown_weight_tiers;
 
     if req.required.is_empty() && req.groups.is_empty() {
@@ -3117,9 +3239,7 @@ async fn handle_solve(
         &state,
         &req,
         class_spec,
-        &catalog,
-        &weights,
-        &prices,
+        &data_snap,
         &dto,
         Some(&solve_progress),
     )
@@ -3131,9 +3251,9 @@ async fn handle_solve(
         &final_req,
         best_base_id,
         Some(effective_ilvl),
-        &catalog,
-        &weights,
-        &prices,
+        &data_snap.catalog,
+        &data_snap.weights,
+        &data_snap.prices,
         &dto,
     )?;
     let final_div_rate = pool.prices.divine_to_exalted;
@@ -3148,13 +3268,15 @@ async fn handle_solve(
     let pool_for_diag_ess = pool.essences.clone();
 
     let prog_p2 = Arc::clone(&solve_progress);
-    let mut report = match tokio::task::spawn_blocking(move || {
-        solve_wand_craft_with_progress(&pool, &cfg, Some(&prog_p2))
+    let (solve_res, pool, cfg) = tokio::task::spawn_blocking(move || {
+        let res = solve_wand_craft_with_policies(&pool, &cfg, Some(&prog_p2));
+        (res, pool, cfg)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))?
-    {
-        Ok(rep) => rep,
+    .map_err(|e| AppError::Internal(format!("solver task failed: {e}")))?;
+
+    let solved_bundle = match solve_res {
+        Ok(b) => b,
         Err(poe2_solver::SolverError::GoalUnreachable) => {
             return Err(crate::catalog_bridge::diagnose_goal_unreachable_error(
                 &final_req,
@@ -3167,15 +3289,18 @@ async fn handle_solve(
         }
         Err(e) => return Err(AppError::Solver(e)),
     };
+    let mut report = solved_bundle.report;
+    let built_for_cache = solved_bundle.built;
+    let policies_for_cache = solved_bundle.policies;
     report.solve_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     // Attach verified Trade2 browser URLs directly onto matching market purchase steps.
     for strategy in &mut report.strategies {
         for step in &mut strategy.plan_steps {
             if let Some(ref oid) = step.entry_offer_id
-                && let Some((url, _)) = offer_trade_meta.get(oid)
+                && let Some(meta) = offer_trade_meta.get(oid)
             {
-                step.trade_browser_url = Some(url.clone());
+                step.trade_browser_url = Some(meta.browser_url.clone());
             }
         }
     }
@@ -3186,8 +3311,8 @@ async fn handle_solve(
         .and_then(|s| s.plan_steps.first())
         .and_then(|st| st.entry_offer_id.as_deref())
         .and_then(|oid| offer_trade_meta.get(oid))
-        .map_or((None, None), |(url, lot)| {
-            (Some(url.clone()), Some(lot.clone()))
+        .map_or((None, None), |meta| {
+            (Some(meta.browser_url.clone()), Some(meta.listing.clone()))
         });
 
     let best_base = dto.bases.iter().find(|b| b.base_id == best_base_id);
@@ -3270,9 +3395,40 @@ async fn handle_solve(
 
     let neural_stats = report.neural_stats;
     let fallback_price_currencies =
-        collect_fallback_price_currencies(&report, &prices, item_class_id);
+        collect_fallback_price_currencies(&report, &data_snap.prices, item_class_id);
+
+    // Publish single-slot `SolvedGraphCache` with a fresh CSPRNG `solve_id` for `<1ms`
+    // `/api/copilot/step` and instant `/api/simulator/test-strategy` without rebuilding.
+    let cache_solve_id = crate::portable::generate_session_token()?;
+    if let (Ok(original_req_json), Ok(final_req_json)) = (
+        serde_json::to_string(&req),
+        serde_json::to_string(&final_req),
+    ) {
+        let cached_bundle = Arc::new(CachedSolvedBundle {
+            solve_id: cache_solve_id.clone(),
+            data_revision: data_snap.revision,
+            data_snapshot: data_snap,
+            item_class_id,
+            original_req: req,
+            final_req,
+            original_req_json,
+            final_req_json,
+            built: built_for_cache,
+            pool,
+            config: cfg,
+            dto,
+            best_base_id,
+            best_base_name_en: best_base_name_en.clone(),
+            best_base_name_ru: best_base_name_ru.clone(),
+            effective_ilvl,
+            divine_to_exalted: final_div_rate,
+            policies: policies_for_cache,
+        });
+        let _ = state.store_solved_cache(cached_bundle);
+    }
 
     Ok(Json(SolveResponse {
+        solve_id: Some(cache_solve_id),
         report,
         neural_stats,
         item_class_id: item_class_id.to_owned(),
@@ -3289,6 +3445,7 @@ async fn handle_solve(
         trade_market_checks,
         step1_trade_browser_url,
         step1_trade_listing,
+        step1_offer_previews: offer_trade_meta,
         divine_to_exalted: final_div_rate,
         fallback_price_currencies,
         unknown_weight_tiers,
@@ -3300,31 +3457,57 @@ async fn handle_solve(
     }))
 }
 
+fn solve_request_matches_cache(req: &SolveRequest, cached: &CachedSolvedBundle) -> bool {
+    serde_json::to_string(req).is_ok_and(|req_json| {
+        req_json == cached.original_req_json || req_json == cached.final_req_json
+    })
+}
+
 async fn handle_copilot_step(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CopilotStepRequest>,
 ) -> Result<Json<CopilotStepResponse>, AppError> {
+    // Fast `<1ms` path: resolve directly against `SolvedGraphCache` WITHOUT acquiring
+    // `solve_semaphore`, opening SQLite, or rebuilding any graph.
+    if let Some(cached_id) = req
+        .cached_solve_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(cached) = state.lookup_valid_solved_cache(cached_id)
+        && solve_request_matches_cache(&req.solve_request, &cached)
+        && resolve_copilot_live_base_and_ilvl(&req, &cached.dto)
+            == (cached.best_base_id, cached.effective_ilvl)
+        && let Some(class_spec) = find_item_class_spec(cached.item_class_id)
+    {
+        let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+        if let Some(cached_policy) = cached.policies.get(&strategy_kind)
+            && let Some(resp) = evaluate_copilot_step_cached(
+                &req,
+                class_spec,
+                &cached.built,
+                &cached.pool,
+                cached_policy,
+                &cached.dto,
+                cached.best_base_id,
+                cached.effective_ilvl,
+                cached.divine_to_exalted,
+            )?
+        {
+            return Ok(Json(resp));
+        }
+    }
+
     let _solve_permit = state
         .solve_semaphore
         .acquire()
         .await
         .map_err(|_| AppError::ServiceUnavailable("solver semaphore closed".to_owned()))?;
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-        .clone();
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-        .clone();
+    let snap = state.current_data_snapshot()?;
     let data_dir = state.data_dir.clone();
 
     let resp = tokio::task::spawn_blocking(move || {
-        evaluate_copilot_step(&req, &catalog, &weights, &prices, &data_dir)
+        evaluate_copilot_step(&req, &snap.catalog, &snap.weights, &snap.prices, &data_dir)
     })
     .await
     .map_err(|e| AppError::Internal(format!("copilot step task failed: {e}")))??;
@@ -3336,22 +3519,11 @@ async fn handle_simulator_actions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SimActionsRequest>,
 ) -> Result<Json<SimActionsResponse>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-        .clone();
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-        .clone();
+    let snap = state.current_data_snapshot()?;
     let data_dir = state.data_dir.clone();
 
     let resp = tokio::task::spawn_blocking(move || {
-        list_simulator_actions(&req, &catalog, &weights, &prices, &data_dir)
+        list_simulator_actions(&req, &snap.catalog, &snap.weights, &snap.prices, &data_dir)
     })
     .await
     .map_err(|e| AppError::Internal(format!("simulator actions task failed: {e}")))??;
@@ -3363,23 +3535,19 @@ async fn handle_simulator_step(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SimStepRequest>,
 ) -> Result<Json<SimStepResponse>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-        .clone();
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-        .clone();
+    let snap = state.current_data_snapshot()?;
     let data_dir = state.data_dir.clone();
     let offer_store = Arc::clone(&state.simulator_offers);
 
     let resp = tokio::task::spawn_blocking(move || {
-        execute_simulator_step(&req, &catalog, &weights, &prices, &data_dir, &offer_store)
+        execute_simulator_step(
+            &req,
+            &snap.catalog,
+            &snap.weights,
+            &snap.prices,
+            &data_dir,
+            &offer_store,
+        )
     })
     .await
     .map_err(|e| AppError::Internal(format!("simulator step task failed: {e}")))??;
@@ -3387,10 +3555,56 @@ async fn handle_simulator_step(
     Ok(Json(resp))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_simulator_test_strategy(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SimStrategyRequest>,
 ) -> Result<Json<SimStrategyResponse>, AppError> {
+    // Fast cached path: reuse `cached.built` + `cached.policies[strategy_kind]` + self-contained
+    // `cached.data_snapshot` directly WITHOUT acquiring `solve_semaphore`, touching SQLite,
+    // re-reading live `AppState` locks, or rebuilding/re-solving the graph.
+    if let Some(cached_id) = req
+        .cached_solve_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(cached) = state.lookup_valid_solved_cache(cached_id)
+        && solve_request_matches_cache(&req.solve_request, &cached)
+    {
+        let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+        if cached.policies.contains_key(&strategy_kind) {
+            let data_dir = state.data_dir.clone();
+
+            let resp = tokio::task::spawn_blocking(move || {
+                let solved = cached
+                    .policies
+                    .get(&strategy_kind)
+                    .ok_or_else(|| AppError::Internal("cached strategy missing".to_owned()))?;
+                run_strategy_simulation_cached(
+                    &req,
+                    &cached.final_req,
+                    cached.item_class_id,
+                    cached.best_base_id,
+                    cached.effective_ilvl,
+                    &cached.built,
+                    &cached.pool,
+                    &cached.config,
+                    solved,
+                    &cached.data_snapshot.catalog,
+                    &cached.data_snapshot.weights,
+                    &cached.data_snapshot.prices,
+                    &data_dir,
+                )
+            })
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!("cached simulator strategy task failed: {e}"))
+            })??;
+
+            return Ok(Json(resp));
+        }
+    }
+
     let _solve_permit = state
         .solve_semaphore
         .acquire()
@@ -3409,28 +3623,21 @@ async fn handle_simulator_test_strategy(
         None => find_item_class_spec("Wand")
             .ok_or_else(|| AppError::Internal("default Wand class missing".to_owned()))?,
     };
-    let store = CatalogStore::open(&state.data_dir)?;
-    let weights = store.load_weights(None)?;
-    let catalog = state
-        .catalog
-        .read()
-        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
-        .clone();
-    let prices = state
-        .market_prices
-        .read()
-        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
-        .clone();
+    let data_snap = state.current_data_snapshot()?;
     let data_dir = state.data_dir.clone();
-    let dto = build_item_catalog_dto(class_spec.id, &catalog, &weights, &prices, &data_dir);
+    let dto = build_item_catalog_dto(
+        class_spec.id,
+        &data_snap.catalog,
+        &data_snap.weights,
+        &data_snap.prices,
+        &data_dir,
+    );
 
     let prepared = prepare_solve_with_trade(
         &state,
         &req.solve_request,
         class_spec,
-        &catalog,
-        &weights,
-        &prices,
+        &data_snap,
         &dto,
         None,
     )
@@ -3444,9 +3651,9 @@ async fn handle_simulator_test_strategy(
                 prepared.effective_ilvl,
                 &prepared.final_req,
             )),
-            &catalog,
-            &weights,
-            &prices,
+            &data_snap.catalog,
+            &data_snap.weights,
+            &data_snap.prices,
             &data_dir,
         )
     })
@@ -4595,5 +4802,165 @@ mod trade_preview_tests {
                 "{id} preview MUST NOT emit search_id"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn stale_in_flight_solve_does_not_overwrite_solved_graph_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_stale_cache_publish_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = AppState::initialize(dir.clone(), "tok".to_owned(), 0, None).unwrap();
+
+        let snap_pre = state.current_data_snapshot().unwrap();
+        let pre_gen = snap_pre.revision;
+        let dto = build_item_catalog_dto(
+            "Wand",
+            &snap_pre.catalog,
+            &snap_pre.weights,
+            &snap_pre.prices,
+            &dir,
+        );
+        let base = &dto.bases[0];
+        let spell_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![base.base_id];
+        req.ilvl = 82;
+        req.auto_ilvl = false;
+        req.auto_base = false;
+        req.check_trade_bases = false;
+        req.allow_fracturing = false;
+        req.allow_desecration = false;
+        req.max_states = 512;
+        req.mc_rollouts = 16;
+        req.required = vec![crate::catalog_bridge::SolveModReqInput {
+            mod_group: spell_fam.mod_group,
+            min_tier: 1,
+            max_tier: 3,
+            min_roll_value: None,
+        }];
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base.base_id,
+            Some(82),
+            &snap_pre.catalog,
+            &snap_pre.weights,
+            &snap_pre.prices,
+            &dto,
+        )
+        .unwrap();
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let req_json = serde_json::to_string(&req).unwrap();
+
+        let make_bundle = |solve_id: &str, snap: Arc<RuntimeDataSnapshot>| {
+            Arc::new(CachedSolvedBundle {
+                solve_id: solve_id.to_owned(),
+                data_revision: snap.revision,
+                data_snapshot: snap,
+                item_class_id: "Wand",
+                original_req: req.clone(),
+                final_req: req.clone(),
+                original_req_json: req_json.clone(),
+                final_req_json: req_json.clone(),
+                built: solved.built.clone(),
+                pool: pool.clone(),
+                config: cfg.clone(),
+                dto: dto.clone(),
+                best_base_id: base.base_id,
+                best_base_name_en: base.name_en.clone(),
+                best_base_name_ru: base.name_ru.clone(),
+                effective_ilvl: 82,
+                divine_to_exalted: 120.0,
+                policies: solved.policies.clone(),
+            })
+        };
+
+        let stale_bundle = make_bundle("solve-pre-gen", Arc::clone(&snap_pre));
+
+        // Simulate a concurrent data mutation (e.g. market sync / dump import / weight override)
+        // occurring while `stale_bundle` was still solving.
+        let mut new_prices = (*snap_pre.prices).clone();
+        new_prices.divine_to_exalted = 250.0;
+        state.update_market_prices(new_prices);
+        let snap_cur = state.current_data_snapshot().unwrap();
+        assert_ne!(snap_cur.revision, pre_gen);
+
+        // 1. Stale in-flight solve MUST NOT populate an empty cache under the newer revision.
+        assert!(
+            !state.store_solved_cache(Arc::clone(&stale_bundle)),
+            "in-flight solve with pre_gen != current_gen must be rejected"
+        );
+        assert!(state.solved_cache.lock().unwrap().is_none());
+        assert!(state.lookup_valid_solved_cache("solve-pre-gen").is_none());
+
+        // 2. Fresh solve at `current_gen` publishes cleanly, and a late stale solve STILL cannot
+        //    overwrite the newer cached entry!
+        let fresh_bundle = make_bundle("solve-cur-gen", Arc::clone(&snap_cur));
+        assert!(state.store_solved_cache(fresh_bundle));
+        assert!(!state.store_solved_cache(stale_bundle));
+        let active = state.lookup_valid_solved_cache("solve-cur-gen").unwrap();
+        assert_eq!(active.data_revision, snap_cur.revision);
+        assert!((active.data_snapshot.prices.divine_to_exalted - 250.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn step1_offer_previews_maps_exact_offer_ids_including_non_first_lots() {
+        let mut previews: HashMap<String, OfferTradePreviewDto> = HashMap::new();
+        for (idx, lid) in ["lot-0", "lot-1", "lot-2"].into_iter().enumerate() {
+            previews.insert(
+                format!("trade_fractured_10_0_{idx}"),
+                OfferTradePreviewDto {
+                    browser_url: format!("https://example.invalid/search/{lid}"),
+                    listing: TradeListingPreview {
+                        listing_id: lid.to_owned(),
+                        item_name: format!("Wand {idx}"),
+                        base_type: "Withered Wand".to_owned(),
+                        rarity: "Rare".to_owned(),
+                        identified: true,
+                        ilvl: 82,
+                        fractured: true,
+                        corrupted: false,
+                        mirrored: false,
+                        price: None,
+                        implicit_mods: Vec::new(),
+                        fractured_mods: Vec::new(),
+                        desecrated_mods: Vec::new(),
+                        enchant_mods: Vec::new(),
+                        rune_mods: Vec::new(),
+                        crafted_mods: Vec::new(),
+                        explicit_mods: Vec::new(),
+                        fractured_mod_groups: Vec::new(),
+                        fractured_mod_crafted: Vec::new(),
+                        desecrated_mod_groups: Vec::new(),
+                        crafted_mod_groups: Vec::new(),
+                        explicit_mod_groups: Vec::new(),
+                        augment_sockets: 0,
+                        has_socket_bound_augment: false,
+                        has_usable_augment_socket: false,
+                        astrid_socketed: false,
+                        granted_skills: Vec::new(),
+                        seller_account: None,
+                    },
+                    kind: Some(TradeCandidateKind::FracturedBase),
+                },
+            );
+        }
+        let encoded = serde_json::to_string(&previews).unwrap();
+        let decoded: HashMap<String, OfferTradePreviewDto> =
+            serde_json::from_str(&encoded).unwrap();
+        let lot2 = decoded.get("trade_fractured_10_0_2").unwrap();
+        assert_eq!(lot2.listing.listing_id, "lot-2");
+        assert_eq!(lot2.browser_url, "https://example.invalid/search/lot-2");
+        assert_eq!(lot2.kind, Some(TradeCandidateKind::FracturedBase));
     }
 }

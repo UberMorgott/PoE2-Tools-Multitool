@@ -14,8 +14,8 @@ use crate::breakdown::{
 };
 use crate::budget::solve_budget_risk;
 use crate::desecration::{
-    desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
-    desecration_lich_winner_probs_ranked,
+    DesecrationScratch, desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
+    desecration_lich_winner_probs_ranked, desecration_winner_probs_ranked,
 };
 use crate::graph::{
     ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
@@ -28,7 +28,7 @@ use crate::neural::{
 use crate::pareto::{ParetoPoint, solve_pareto};
 use crate::risk::solve_risk_sensitive_ssp;
 use crate::scratch::SolverScratch;
-use crate::ssp::{SspConfig, solve_ssp};
+use crate::ssp::{SspConfig, evaluate_fixed_policy_values, solve_ssp};
 
 const START_STATE: u32 = 0;
 const HUB_MARKET_STATE: u32 = 1;
@@ -1182,6 +1182,136 @@ struct SymmetryClassInfo {
     members: Vec<u16>,
 }
 
+/// Pre-solved per-strategy Markov policy arrays captured during `/api/solve` for `<1ms`
+/// Copilot recommendations and instant strategy simulation without rebuilding or re-solving.
+#[derive(Clone, Debug)]
+pub struct CachedStrategyPolicy {
+    pub kind: StrategyKind,
+    pub policy: Vec<u32>,
+    pub values: Vec<f64>,
+    pub tie_ranks: Vec<u32>,
+    pub echo_thresholds: Vec<f64>,
+    pub monetary_values: Vec<f64>,
+    pub expected_steps: Vec<f64>,
+    pub risk_theta: Option<f64>,
+    pub expected_cost: f64,
+    pub p50: f64,
+    pub p90: f64,
+}
+
+/// Full solver report bundled with the built graph and all pre-solved strategy policies.
+#[derive(Clone, Debug)]
+pub struct SolvedWandCraftBundle {
+    pub report: CraftReport,
+    pub built: BuiltWandGraph,
+    pub policies: HashMap<StrategyKind, CachedStrategyPolicy>,
+}
+
+/// Read-only canonical key lookup tables retained on [`BuiltWandGraph`] so live items and
+/// Well of Souls choices can be mapped into existing graph state IDs without rebuilding.
+#[derive(Clone, Debug)]
+struct CanonicalKeyMapper {
+    allow_whittling: bool,
+    allow_astrids_creativity: bool,
+    track_crafted_flag: bool,
+    relevant_tag_mask: u64,
+    tracked_lookup: HashMap<(u16, u8, u8, u8, bool), AffixId>,
+    junk_lookup: HashMap<(u16, u8, u8, u64, u8, bool), AffixId>,
+    pending_desecrate_lookup: HashMap<(u8, u8, u8), AffixId>,
+    mark_lookup: HashMap<(u8, bool), AffixId>,
+    tracked_groups: HashMap<u16, bool>,
+    exclusion_map: HashMap<u16, Vec<u16>>,
+    roll_weights: HashMap<(u16, u8), Vec<f64>>,
+    canonical_tier_map: HashMap<(u16, u8), u8>,
+}
+
+impl CanonicalKeyMapper {
+    fn groups_conflict(&self, mod_group_a: u16, mod_group_b: u16) -> bool {
+        if mod_group_a == mod_group_b {
+            return true;
+        }
+        let a_groups = self.exclusion_map.get(&mod_group_a);
+        let b_groups = self.exclusion_map.get(&mod_group_b);
+        match (a_groups, b_groups) {
+            (Some(ag), Some(bg)) => ag.iter().any(|g| bg.contains(g)),
+            (Some(ag), None) => ag.contains(&mod_group_b),
+            (None, Some(bg)) => bg.contains(&mod_group_a),
+            (None, None) => false,
+        }
+    }
+
+    fn conflicts_with_present(&self, present: &[u16], candidate_mod_group: u16) -> bool {
+        present
+            .iter()
+            .any(|&existing| self.groups_conflict(existing, candidate_mod_group))
+    }
+
+    fn lookup_tracked(
+        &self,
+        mod_group: u16,
+        raw_tier: u8,
+        roll_class: u8,
+        provenance: Provenance,
+        is_crafted: bool,
+    ) -> Option<AffixId> {
+        let eff_crafted =
+            self.track_crafted_flag && (is_crafted || matches!(provenance, Provenance::Essence));
+        let eff_prov = if !self.track_crafted_flag && matches!(provenance, Provenance::Essence) {
+            Provenance::Normal
+        } else {
+            provenance
+        };
+        let tier = self
+            .canonical_tier_map
+            .get(&(mod_group, raw_tier))
+            .copied()
+            .unwrap_or(raw_tier);
+        let key = (
+            mod_group,
+            tier,
+            roll_class,
+            provenance_code(eff_prov),
+            eff_crafted,
+        );
+        self.tracked_lookup.get(&key).copied()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_junk(
+        &self,
+        mod_group: u16,
+        slot: AffixSlot,
+        raw_ilvl: u8,
+        raw_tag_mask: u64,
+        provenance: Provenance,
+        is_crafted: bool,
+        is_rare: bool,
+    ) -> Option<AffixId> {
+        let eff_crafted =
+            self.track_crafted_flag && (is_crafted || matches!(provenance, Provenance::Essence));
+        let eff_prov = if !self.track_crafted_flag && matches!(provenance, Provenance::Essence) {
+            Provenance::Normal
+        } else {
+            provenance
+        };
+        let eff_tags = raw_tag_mask & self.relevant_tag_mask;
+        let eff_ilvl = if is_rare && self.allow_whittling && raw_ilvl > 0 {
+            raw_ilvl
+        } else {
+            0
+        };
+        let key = (
+            mod_group,
+            slot_code(slot),
+            eff_ilvl,
+            eff_tags,
+            provenance_code(eff_prov),
+            eff_crafted,
+        );
+        self.junk_lookup.get(&key).copied()
+    }
+}
+
 /// Built CSR graph + metadata ready for zero-allocation solving.
 #[derive(Clone, Debug)]
 pub struct BuiltWandGraph {
@@ -1206,6 +1336,13 @@ pub struct BuiltWandGraph {
     symmetry_class_of: HashMap<u16, u16>,
     /// Synthetic `Hinekora's Lock` preview states mapped to `(source_sid, preview_en, preview_ru)`.
     preview_state_meta: HashMap<u32, (u32, String, String)>,
+    /// Real item states `canonical ItemKey -> state_id` (excludes START/HUB/GOAL & synthetics).
+    key_to_state: HashMap<ItemKey, u32>,
+    /// Read-only canonical key mapper matching `CanonicalCatalog::convert_item_key`.
+    key_mapper: CanonicalKeyMapper,
+    /// Per-state expansion bitmap (`true` iff genuinely expanded; `false` for unexpanded truncated
+    /// frontier states that only received the emergency `restart` fallback).
+    expanded_states: Vec<bool>,
 }
 
 impl BuiltWandGraph {
@@ -1287,6 +1424,16 @@ impl BuiltWandGraph {
         is_resolve_desecration_roll_state(self, state_id)
     }
 
+    /// Returns `true` iff `state_id` was genuinely expanded during graph construction (not an
+    /// unexpanded truncated frontier state with only the emergency `restart` fallback).
+    #[must_use]
+    pub fn is_state_expanded(&self, state_id: u32) -> bool {
+        self.expanded_states
+            .get(state_id as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Sets `graph.currency_costs` to pure monetary costs (excluding `trade_time_penalty`).
     pub fn set_monetary_costs(&mut self) {
         for (dst, spec) in self
@@ -1309,6 +1456,198 @@ impl BuiltWandGraph {
         {
             *dst = spec.monetary_cost + spec.trade_penalty;
         }
+    }
+
+    fn sync_item_flags_readonly(&self, key: ItemKey) -> ItemKey {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let mut has_pending = false;
+        let mut has_fractured = false;
+        for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+            if !id.is_empty()
+                && let Some(d) = self.affix_defs.get(id.as_usize())
+            {
+                if d.is_pending_desecrate() {
+                    has_pending = true;
+                }
+                if d.is_locked() {
+                    has_fractured = true;
+                }
+            }
+        }
+        let flags = key
+            .flags()
+            .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, has_pending)
+            .with_flag(ItemFlags::HAS_FRACTURED, has_fractured);
+        key.with_flags(flags)
+    }
+
+    fn has_desecrated_readonly(&self, key: ItemKey) -> bool {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        [p[0], p[1], p[2], s[0], s[1], s[2]].into_iter().any(|id| {
+            !id.is_empty()
+                && self
+                    .affix_defs
+                    .get(id.as_usize())
+                    .is_some_and(AffixDef::is_desecrated)
+        })
+    }
+
+    fn find_pending_desecrate_readonly(
+        &self,
+        key: ItemKey,
+    ) -> Option<(AffixSlot, usize, BoneTier, LichTarget)> {
+        for (idx, id) in key.prefixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && let Some(def) = self.affix_defs.get(id.as_usize())
+                && let AffixSpecial::PendingDesecrate { bone, lich } = def.special
+            {
+                return Some((AffixSlot::Prefix, idx, bone, lich));
+            }
+        }
+        for (idx, id) in key.suffixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && let Some(def) = self.affix_defs.get(id.as_usize())
+                && let AffixSpecial::PendingDesecrate { bone, lich } = def.special
+            {
+                return Some((AffixSlot::Suffix, idx, bone, lich));
+            }
+        }
+        None
+    }
+
+    /// Maps a raw live item `(raw_key, raw_defs)` into its canonical state ID inside this built
+    /// graph in read-only `O(1)` mode (mirroring `CanonicalCatalog::convert_item_key`: symmetry
+    /// classes, junk compression, roll classes, Astrid sockets, `PendingDesecrate`, and fractured
+    /// `MarkOfAbyssalLord`). Excludes `START_STATE`, `HUB_MARKET_STATE`, `GOAL_STATE`, Hinekora
+    /// preview gadgets, and synthetic `resolve_desecration_roll` helper states.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn lookup_canonical_state(&self, raw_key: ItemKey, raw_defs: &[AffixDef]) -> Option<u32> {
+        let mut p = [AffixId::EMPTY; 3];
+        let mut s = [AffixId::EMPTY; 3];
+        let mut pi = 0usize;
+        let mut si = 0usize;
+        let mut has_fractured = raw_key.flags().has_fractured();
+
+        let raw_p = raw_key.prefixes();
+        let raw_s = raw_key.suffixes();
+        let mut seen_real_groups = [0u16; 6];
+        let mut seen_real_len = 0usize;
+
+        for id in [raw_p[0], raw_p[1], raw_p[2], raw_s[0], raw_s[1], raw_s[2]] {
+            if id.is_empty() {
+                continue;
+            }
+            let def = raw_defs.get(id.as_usize())?;
+            if self
+                .key_mapper
+                .conflicts_with_present(&seen_real_groups[..seen_real_len], def.mod_group)
+            {
+                return None;
+            }
+            seen_real_groups[seen_real_len] = def.mod_group;
+            seen_real_len += 1;
+
+            if def.is_locked() {
+                has_fractured = true;
+            }
+            let mapped = match def.special {
+                AffixSpecial::PendingDesecrate { bone, lich } => *self
+                    .key_mapper
+                    .pending_desecrate_lookup
+                    .get(&(slot_code(def.slot), bone as u8, lich as u8))?,
+                AffixSpecial::MarkOfAbyssalLord => *self
+                    .key_mapper
+                    .mark_lookup
+                    .get(&(slot_code(def.slot), def.is_locked()))?,
+                AffixSpecial::None => {
+                    if self.key_mapper.tracked_groups.contains_key(&def.mod_group) {
+                        let rc = if self
+                            .key_mapper
+                            .roll_weights
+                            .contains_key(&(def.mod_group, def.tier))
+                        {
+                            def.roll_class
+                        } else {
+                            0
+                        };
+                        self.key_mapper.lookup_tracked(
+                            def.mod_group,
+                            def.tier,
+                            rc,
+                            def.provenance,
+                            def.counts_as_crafted(),
+                        )?
+                    } else {
+                        let canon_group = self
+                            .symmetry_class_of
+                            .get(&def.mod_group)
+                            .copied()
+                            .unwrap_or(def.mod_group);
+                        self.key_mapper.lookup_junk(
+                            canon_group,
+                            def.slot,
+                            def.ilvl,
+                            def.tag_mask,
+                            def.provenance,
+                            def.counts_as_crafted(),
+                            true,
+                        )?
+                    }
+                }
+            };
+            match def.slot {
+                AffixSlot::Prefix if pi < 3 => {
+                    p[pi] = mapped;
+                    pi += 1;
+                }
+                AffixSlot::Suffix if si < 3 => {
+                    s[si] = mapped;
+                    si += 1;
+                }
+                _ => return None,
+            }
+        }
+
+        let raw_unrevealed = raw_key.flags().has_unrevealed_desecrated();
+        let socket_state = if raw_key.is_astrid_socketed() {
+            AugmentSocketState::AstridSocketed
+        } else if self.key_mapper.allow_astrids_creativity {
+            raw_key.augment_socket_state()
+        } else {
+            AugmentSocketState::CanAddSocket
+        };
+        let key = ItemKey::new(
+            p,
+            s,
+            raw_key
+                .flags()
+                .with_flag(ItemFlags::HAS_FRACTURED, has_fractured)
+                .with_augment_socket_state(socket_state),
+        );
+        let synced = self.sync_item_flags_readonly(key);
+        let final_key = if raw_unrevealed && !synced.flags().has_unrevealed_desecrated() {
+            synced.with_flags(
+                synced
+                    .flags()
+                    .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+            )
+        } else {
+            synced
+        };
+
+        let &sid = self.key_to_state.get(&final_key)?;
+        if sid < FIRST_ITEM_STATE
+            || sid == HUB_MARKET_STATE
+            || !self.is_state_expanded(sid)
+            || self.preview_state_meta.contains_key(&sid)
+            || is_resolve_desecration_roll_state(self, sid)
+        {
+            return None;
+        }
+        Some(sid)
     }
 }
 
@@ -1514,7 +1853,11 @@ type DesecWeightSig = Vec<(u8, u8, u64)>;
 type SymmetryClassSig = (u8, u64, Vec<WeightSig>, Vec<DesecWeightSig>);
 type DesecrationOption = (Vec<(ItemKey, f64)>, f64, usize, LichTarget);
 type RiskAverseOutcome = (
-    Option<(StrategyReport, PolicySignature)>,
+    Option<(
+        StrategyReport,
+        PolicySignature,
+        Option<CachedStrategyPolicy>,
+    )>,
     Option<(String, String)>,
 );
 type RecoverySig = (String, String, Vec<(bool, bool, String, u32)>);
@@ -13541,7 +13884,7 @@ fn build_wand_craft_graph_core(
             ctx: nctx,
             state_h,
             state_is_synthetic,
-            state_expanded,
+            state_expanded: state_expanded.clone(),
             fully_expanded,
             has_hub,
         });
@@ -13573,6 +13916,22 @@ fn build_wand_craft_graph_core(
         symmetry_classes: cat.symmetry_classes,
         symmetry_class_of: cat.symmetry_class_of,
         preview_state_meta,
+        key_to_state,
+        key_mapper: CanonicalKeyMapper {
+            allow_whittling: cat.allow_whittling,
+            allow_astrids_creativity: pool.allow_astrids_creativity,
+            track_crafted_flag: cat.track_crafted_flag,
+            relevant_tag_mask: cat.relevant_tag_mask,
+            tracked_lookup: cat.tracked_lookup,
+            junk_lookup: cat.junk_lookup,
+            pending_desecrate_lookup: cat.pending_desecrate_lookup,
+            mark_lookup: cat.mark_lookup,
+            tracked_groups: cat.tracked_groups,
+            exclusion_map: cat.exclusion_map,
+            roll_weights: cat.roll_weights,
+            canonical_tier_map: cat.canonical_tier_map,
+        },
+        expanded_states: state_expanded,
     })
 }
 
@@ -14783,6 +15142,135 @@ fn reachable_policy_signature(
     sig
 }
 
+/// Computes exact per-state `Omen of Abyssal Echoes` reroll thresholds for every state whose
+/// policy chooses a `DesecrationChoose3*Echo` action.
+#[must_use]
+pub fn compute_echo_thresholds(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    tie_ranks: &[u32],
+    theta: Option<f64>,
+) -> Vec<f64> {
+    let n = graph.num_states();
+    let mut thresholds = vec![f64::INFINITY; n];
+    let max_out = graph.max_desecration_outcomes();
+    if max_out == 0 {
+        return thresholds;
+    }
+    let mut desec = DesecrationScratch::with_capacity(max_out);
+    for (s, &act) in policy.iter().take(n).enumerate() {
+        if graph.is_goal[s]
+            || act == ACTION_NONE
+            || act == ACTION_SALVAGE
+            || (act as usize) >= graph.actions.len()
+        {
+            continue;
+        }
+        let action = &graph.actions[act as usize];
+        if !action.kind.is_desecration_echo() {
+            continue;
+        }
+        let outcomes = graph.action_outcomes(action);
+        let thresh = if let Some(th) = theta.filter(|t| t.is_finite() && *t > 0.0) {
+            desecration_action_entropic_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                Some(tie_ranks),
+                th,
+                &mut desec,
+            )
+            .0
+        } else if let Some(lich_count) = action.kind.desecration_lich_count() {
+            desecration_lich_winner_probs_ranked(
+                outcomes,
+                lich_count,
+                values,
+                Some(tie_ranks),
+                false,
+                &mut desec,
+            )
+            .0
+        } else {
+            desecration_winner_probs_ranked(outcomes, values, Some(tie_ranks), false, &mut desec).0
+        };
+        thresholds[s] = thresh;
+    }
+    thresholds
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_strategy_policy(
+    built: &mut BuiltWandGraph,
+    kind: StrategyKind,
+    policy: &[u32],
+    values: &[f64],
+    tie_ranks: &[u32],
+    risk_theta: Option<f64>,
+    expected_cost: f64,
+    p50: f64,
+    p90: f64,
+    scratch: &mut SolverScratch,
+) -> CachedStrategyPolicy {
+    let n = built.graph.num_states();
+    let echo_thresholds =
+        compute_echo_thresholds(&built.graph, policy, values, tie_ranks, risk_theta);
+
+    let mut monetary_values = vec![f64::INFINITY; n];
+    built.set_monetary_costs();
+    let allow_neg_mon = built.graph.salvage_value.iter().any(|&v| v > 0.0)
+        || built.graph.currency_costs.iter().any(|&c| c < 0.0);
+    evaluate_fixed_policy_values(
+        &built.graph,
+        policy,
+        values,
+        tie_ranks,
+        risk_theta,
+        None,
+        allow_neg_mon,
+        scratch,
+        &mut monetary_values,
+    );
+    built.set_objective_costs();
+
+    let step_costs: Vec<f64> = (0..n)
+        .map(|s| {
+            if built.graph.is_goal[s] || is_resolve_desecration_roll_state(built, s as u32) {
+                0.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let mut expected_steps = vec![f64::INFINITY; n];
+    evaluate_fixed_policy_values(
+        &built.graph,
+        policy,
+        values,
+        tie_ranks,
+        risk_theta,
+        Some(&step_costs),
+        false,
+        scratch,
+        &mut expected_steps,
+    );
+
+    CachedStrategyPolicy {
+        kind,
+        policy: policy[..n].to_vec(),
+        values: values[..n].to_vec(),
+        tie_ranks: tie_ranks[..n].to_vec(),
+        echo_thresholds,
+        monetary_values,
+        expected_steps,
+        risk_theta,
+        expected_cost,
+        p50,
+        p90,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_strategy_report_from_solved(
     built: &mut BuiltWandGraph,
@@ -14793,6 +15281,7 @@ fn build_strategy_report_from_solved(
     dp_prob_within_budget: f64,
     certainty_equivalent_cost: Option<f64>,
     risk_theta: Option<f64>,
+    capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
     rayon_pool: &rayon::ThreadPool,
@@ -14801,7 +15290,14 @@ fn build_strategy_report_from_solved(
     dist_buf: &mut [u32],
     visits_buf: &mut [f64],
     totals_buf: &mut [f64],
-) -> Result<(StrategyReport, PolicySignature), SolverError> {
+) -> Result<
+    (
+        StrategyReport,
+        PolicySignature,
+        Option<CachedStrategyPolicy>,
+    ),
+    SolverError,
+> {
     let n = built.graph.num_states();
     let br_with_pen = compute_currency_breakdown_from_scratch_with_theta(
         &built.graph,
@@ -14861,6 +15357,23 @@ fn build_strategy_report_from_solved(
         built, policy_buf, values_buf, dist_buf, visits_buf, risk_theta, scratch, 12,
     );
 
+    let cached_policy = if capture_policy {
+        Some(build_cached_strategy_policy(
+            built,
+            kind,
+            policy_buf,
+            values_buf,
+            dist_buf,
+            risk_theta,
+            monetary_cost,
+            mc.p50,
+            mc.p90,
+            scratch,
+        ))
+    } else {
+        None
+    };
+
     Ok((
         StrategyReport {
             kind,
@@ -14878,6 +15391,7 @@ fn build_strategy_report_from_solved(
             plan_steps,
         },
         sig,
+        cached_policy,
     ))
 }
 
@@ -14889,6 +15403,7 @@ fn evaluate_strategy(
     kind: StrategyKind,
     lambda_time: f64,
     dp_prob_within_budget: f64,
+    capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
     rayon_pool: &rayon::ThreadPool,
@@ -14897,7 +15412,14 @@ fn evaluate_strategy(
     dist_buf: &mut [u32],
     visits_buf: &mut [f64],
     totals_buf: &mut [f64],
-) -> Result<(StrategyReport, PolicySignature), SolverError> {
+) -> Result<
+    (
+        StrategyReport,
+        PolicySignature,
+        Option<CachedStrategyPolicy>,
+    ),
+    SolverError,
+> {
     // Solve SSP with full objective (monetary + trade_time_penalty + lambda_time).
     for (dst, spec) in built
         .graph
@@ -14917,6 +15439,7 @@ fn evaluate_strategy(
         dp_prob_within_budget,
         None,
         None,
+        capture_policy,
         scratch,
         mc_scratch,
         rayon_pool,
@@ -14944,6 +15467,7 @@ fn evaluate_risk_averse_strategy(
     config: &CraftSolveConfig,
     baseline_expected_cost: f64,
     dp_prob_within_budget: f64,
+    capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
     rayon_pool: &rayon::ThreadPool,
@@ -14980,6 +15504,7 @@ fn evaluate_risk_averse_strategy(
                     dp_prob_within_budget,
                     Some(sol.certainty_equivalent_cost),
                     Some(sol.theta),
+                    capture_policy,
                     scratch,
                     mc_scratch,
                     rayon_pool,
@@ -15889,12 +16414,46 @@ pub fn solve_wand_craft(
 ///
 /// # Errors
 /// Returns [`SolverError`] if validation fails, the goal is unreachable, or numerical solving fails.
-#[allow(clippy::too_many_lines)]
 pub fn solve_wand_craft_with_progress(
     pool: &CraftPool,
     config: &CraftSolveConfig,
     progress: Option<&SolveProgressShared>,
 ) -> Result<CraftReport, SolverError> {
+    solve_wand_craft_internal(pool, config, progress, false).map(|(report, _, _)| report)
+}
+
+/// Full crafting solver returning the report, built graph, and all 5 pre-solved per-strategy
+/// policies (`Cheapest`, `Balanced`, `Fastest`, `RiskAverse`, `BudgetSafe`) without re-solving.
+///
+/// # Errors
+/// Returns [`SolverError`] if validation fails, the goal is unreachable, or numerical solving fails.
+pub fn solve_wand_craft_with_policies(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    progress: Option<&SolveProgressShared>,
+) -> Result<SolvedWandCraftBundle, SolverError> {
+    let (report, built, policies) = solve_wand_craft_internal(pool, config, progress, true)?;
+    Ok(SolvedWandCraftBundle {
+        report,
+        built,
+        policies,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn solve_wand_craft_internal(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    progress: Option<&SolveProgressShared>,
+    capture_policies: bool,
+) -> Result<
+    (
+        CraftReport,
+        BuiltWandGraph,
+        HashMap<StrategyKind, CachedStrategyPolicy>,
+    ),
+    SolverError,
+> {
     let started = Instant::now();
     if let Some(prog) = progress {
         let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
@@ -15985,6 +16544,7 @@ pub fn solve_wand_craft_with_progress(
 
     let mut strategies: Vec<StrategyReport> = Vec::with_capacity(5);
     let mut strategy_sigs: Vec<(StrategyKind, PolicySignature)> = Vec::with_capacity(5);
+    let mut candidate_policies: Vec<Option<CachedStrategyPolicy>> = Vec::with_capacity(5);
 
     for (kind, lam) in [
         (StrategyKind::Cheapest, cheapest_lambda),
@@ -15999,15 +16559,22 @@ pub fn solve_wand_craft_with_progress(
             let mut cloned = existing.clone();
             cloned.kind = kind;
             let sig = strategy_sigs[idx].1.clone();
+            let pol_clone = candidate_policies[idx].as_ref().map(|p| {
+                let mut cp = p.clone();
+                cp.kind = kind;
+                cp
+            });
             push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, cloned, sig);
+            candidate_policies.push(pol_clone);
         } else {
-            let (rep, sig) = evaluate_strategy(
+            let (rep, sig, pol_opt) = evaluate_strategy(
                 &mut built,
                 pool,
                 config,
                 kind,
                 lam,
                 dp_budget.prob_within_budget,
+                capture_policies,
                 &mut scratch,
                 &mut mc_scratch,
                 &rayon_pool,
@@ -16018,6 +16585,7 @@ pub fn solve_wand_craft_with_progress(
                 &mut totals_buf,
             )?;
             push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, rep, sig);
+            candidate_policies.push(pol_opt);
         }
     }
 
@@ -16031,6 +16599,7 @@ pub fn solve_wand_craft_with_progress(
         config,
         baseline_cost,
         dp_budget.prob_within_budget,
+        capture_policies,
         &mut scratch,
         &mut mc_scratch,
         &rayon_pool,
@@ -16040,8 +16609,9 @@ pub fn solve_wand_craft_with_progress(
         &mut visits_buf,
         &mut totals_buf,
     )?;
-    if let Some((risk_rep, risk_sig)) = risk_opt {
+    if let Some((risk_rep, risk_sig, risk_pol)) = risk_opt {
         push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, risk_rep, risk_sig);
+        candidate_policies.push(risk_pol);
     }
     let (risk_averse_note_en, risk_averse_note_ru) = match risk_note {
         Some((en, ru)) => (Some(en), Some(ru)),
@@ -16063,11 +16633,36 @@ pub fn solve_wand_craft_with_progress(
         })
         .map(|(i, s)| (i, s.clone()))
         .ok_or(SolverError::GoalUnreachable)?;
+    // Preserve the ACTUAL winning policy + `risk_theta` (even if `RiskAverse` won!).
+    let budget_policy = candidate_policies
+        .get(best_idx)
+        .and_then(Clone::clone)
+        .map(|mut p| {
+            p.kind = StrategyKind::BudgetSafe;
+            p
+        });
     budget_safe.kind = StrategyKind::BudgetSafe;
     budget_safe.certainty_equivalent_cost = None;
     budget_safe.risk_theta = None;
     let budget_sig = strategy_sigs[best_idx].1.clone();
     push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, budget_safe, budget_sig);
+    candidate_policies.push(budget_policy);
+
+    let mut cached_policies: HashMap<StrategyKind, CachedStrategyPolicy> =
+        HashMap::with_capacity(if capture_policies { 5 } else { 0 });
+    if capture_policies {
+        for p in candidate_policies.into_iter().flatten() {
+            cached_policies.insert(p.kind, p);
+        }
+        // If `RiskAverse` did not converge, fall back to `Cheapest` matching simulator/copilot parity.
+        if !cached_policies.contains_key(&StrategyKind::RiskAverse)
+            && let Some(cheapest_pol) = cached_policies.get(&StrategyKind::Cheapest).cloned()
+        {
+            let mut risk_fb = cheapest_pol;
+            risk_fb.kind = StrategyKind::RiskAverse;
+            cached_policies.insert(StrategyKind::RiskAverse, risk_fb);
+        }
+    }
 
     // Capture base top action, exact lambda=0 values/policy/visits, and LAO* optimality certificate.
     let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
@@ -16221,7 +16816,7 @@ pub fn solve_wand_craft_with_progress(
         prog.set(SolveProgressShared::STAGE_DONE, 1, 1, 100);
     }
     let solve_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(CraftReport {
+    let report = CraftReport {
         explored_states: built.explored_states,
         evaluated_actions: built.graph.actions.len(),
         evaluated_outcomes: built.graph.outcomes.len(),
@@ -16239,7 +16834,293 @@ pub fn solve_wand_craft_with_progress(
         sensitivity,
         risk_averse_note_en,
         risk_averse_note_ru,
-    })
+    };
+    Ok((report, built, cached_policies))
+}
+
+/// Solves a single requested [`StrategyKind`] on an already-built [`BuiltWandGraph`], returning
+/// its complete [`CachedStrategyPolicy`] (identical policy, echo thresholds, monetary values,
+/// expected steps, and MC quantiles to `solve_wand_craft_with_policies`).
+///
+/// # Errors
+/// Returns [`SolverError`] if `GOAL` is unreachable or numerical solving fails.
+#[allow(clippy::too_many_lines)]
+pub fn solve_strategy_policy_for_kind(
+    built: &mut BuiltWandGraph,
+    cfg: &CraftSolveConfig,
+    kind: StrategyKind,
+    rayon_pool: &rayon::ThreadPool,
+) -> Result<CachedStrategyPolicy, SolverError> {
+    solve_strategy_policy_for_kind_internal(built, cfg, kind, Some(rayon_pool))
+}
+
+#[allow(clippy::too_many_lines)]
+fn solve_strategy_policy_for_kind_internal(
+    built: &mut BuiltWandGraph,
+    cfg: &CraftSolveConfig,
+    kind: StrategyKind,
+    mc_rayon_pool: Option<&rayon::ThreadPool>,
+) -> Result<CachedStrategyPolicy, SolverError> {
+    struct CandidateMetrics {
+        cached: CachedStrategyPolicy,
+        expected_cost_with_trade_penalty: f64,
+        mc_cvar_90: f64,
+        mc_prob_within_budget: f64,
+    }
+
+    let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+    let need_mc = mc_rayon_pool.is_some() || kind == StrategyKind::BudgetSafe;
+    let owned_pool;
+    let active_pool = if let Some(p) = mc_rayon_pool {
+        Some(p)
+    } else if need_mc {
+        owned_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                std::thread::available_parallelism()
+                    .map_or(2, std::num::NonZeroUsize::get)
+                    .clamp(1, 8),
+            )
+            .build()
+            .map_err(|_| SolverError::InvalidInput("failed to initialize rayon thread pool"))?;
+        Some(&owned_pool)
+    } else {
+        None
+    };
+    let mut mc_scratch = if need_mc {
+        Some(McScratch::for_graph(cfg.mc_rollouts.max(1), &built.graph))
+    } else {
+        None
+    };
+
+    let finalize = |b: &mut BuiltWandGraph,
+                    k: StrategyKind,
+                    theta: Option<f64>,
+                    sc: &mut SolverScratch,
+                    mc_sc: &mut Option<McScratch>|
+     -> Result<CandidateMetrics, SolverError> {
+        let n = b.graph.num_states();
+        let policy = sc.policy(n).to_vec();
+        let values = sc.values(n).to_vec();
+        let tie_ranks = sc.dist(n).to_vec();
+
+        b.set_objective_costs();
+        let mut totals = vec![0.0f64; b.graph.num_currencies()];
+        let br_with_pen =
+            compute_currency_breakdown_from_scratch_with_theta(&b.graph, theta, sc, &mut totals)?;
+
+        b.set_monetary_costs();
+        let br_monetary =
+            compute_currency_breakdown_from_scratch_with_theta(&b.graph, theta, sc, &mut totals)?;
+        let (p50, p90, cvar_90, prob_within_budget) =
+            if let (Some(rp), Some(mcs)) = (active_pool, mc_sc.as_mut()) {
+                let mc_rollouts = cfg.mc_rollouts.min(mcs.capacity());
+                let mc = run_monte_carlo_with_theta(
+                    &b.graph,
+                    &policy,
+                    &values,
+                    Some(&tie_ranks),
+                    theta,
+                    mc_rollouts,
+                    cfg.mc_seed,
+                    cfg.budget,
+                    rp,
+                    mcs,
+                );
+                (mc.p50, mc.p90, mc.cvar_90, mc.prob_within_budget)
+            } else {
+                (
+                    br_monetary.expected_currency_cost,
+                    br_monetary.expected_currency_cost,
+                    br_monetary.expected_currency_cost,
+                    0.0,
+                )
+            };
+        b.set_objective_costs();
+
+        let cached = build_cached_strategy_policy(
+            b,
+            k,
+            &policy,
+            &values,
+            &tie_ranks,
+            theta,
+            br_monetary.expected_currency_cost,
+            p50,
+            p90,
+            sc,
+        );
+        Ok(CandidateMetrics {
+            cached,
+            expected_cost_with_trade_penalty: br_with_pen.expected_currency_cost,
+            mc_cvar_90: cvar_90,
+            mc_prob_within_budget: prob_within_budget,
+        })
+    };
+
+    let solve_lambda = |b: &mut BuiltWandGraph,
+                        k: StrategyKind,
+                        lam: f64,
+                        sc: &mut SolverScratch,
+                        mc_sc: &mut Option<McScratch>|
+     -> Result<CandidateMetrics, SolverError> {
+        b.set_objective_costs();
+        let _ = solve_ssp(&b.graph, lam, cfg.ssp_config, sc)?;
+        finalize(b, k, None, sc, mc_sc)
+    };
+
+    let solve_risk = |b: &mut BuiltWandGraph,
+                      baseline_cost_with_trade_penalty: f64,
+                      sc: &mut SolverScratch,
+                      mc_sc: &mut Option<McScratch>|
+     -> Result<Option<CandidateMetrics>, SolverError> {
+        b.set_objective_costs();
+        let mut theta = initial_risk_averse_theta(baseline_cost_with_trade_penalty);
+        let risk_cfg = SspConfig {
+            tolerance: cfg.ssp_config.tolerance.max(1e-7),
+            max_iters: cfg.ssp_config.max_iters,
+        };
+        for _ in 0..10u32 {
+            match solve_risk_sensitive_ssp(&b.graph, theta, 0.0, risk_cfg, sc) {
+                Ok(sol) => {
+                    return Ok(Some(finalize(
+                        b,
+                        StrategyKind::RiskAverse,
+                        Some(sol.theta),
+                        sc,
+                        mc_sc,
+                    )?));
+                }
+                Err(SolverError::NonConverged | SolverError::ImproperPolicy) => {
+                    theta *= 0.5;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(None)
+    };
+
+    let compute_pareto_lambdas =
+        |b: &mut BuiltWandGraph, sc: &mut SolverScratch| -> Result<(f64, f64, f64), SolverError> {
+            b.set_objective_costs();
+            let lambdas = [0.0, 0.25, 1.5, 8.0, 40.0, 200.0];
+            let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
+            solve_pareto(&b.graph, &lambdas, cfg.ssp_config, sc, &mut frontier)?;
+            if frontier.is_empty() {
+                return Err(SolverError::GoalUnreachable);
+            }
+            let cheapest_lam = frontier[0].lambda_time;
+            let fastest_lam = frontier[frontier.len() - 1].lambda_time;
+            let balanced_lam = if frontier.len() >= 3 {
+                let c_min = frontier[0].expected_cost;
+                let c_max = frontier[frontier.len() - 1].expected_cost;
+                let s_max = frontier[0].expected_steps;
+                let s_min = frontier[frontier.len() - 1].expected_steps;
+                let dc = (c_max - c_min).max(1e-9);
+                let ds = (s_max - s_min).max(1e-9);
+                frontier
+                    .iter()
+                    .max_by(|a, b| {
+                        let score_a = (1.0 - (a.expected_cost - c_min) / dc)
+                            + (1.0 - (a.expected_steps - s_min) / ds);
+                        let score_b = (1.0 - (b.expected_cost - c_min) / dc)
+                            + (1.0 - (b.expected_steps - s_min) / ds);
+                        score_a.total_cmp(&score_b)
+                    })
+                    .map_or(cheapest_lam, |pt| pt.lambda_time)
+            } else if frontier.len() == 2 {
+                frontier[1].lambda_time
+            } else {
+                cheapest_lam
+            };
+            Ok((cheapest_lam, balanced_lam, fastest_lam))
+        };
+
+    match kind {
+        StrategyKind::Cheapest => Ok(solve_lambda(
+            built,
+            StrategyKind::Cheapest,
+            0.0,
+            &mut scratch,
+            &mut mc_scratch,
+        )?
+        .cached),
+        StrategyKind::Balanced => {
+            let (_, bal_lam, _) = compute_pareto_lambdas(built, &mut scratch)?;
+            Ok(solve_lambda(
+                built,
+                StrategyKind::Balanced,
+                bal_lam,
+                &mut scratch,
+                &mut mc_scratch,
+            )?
+            .cached)
+        }
+        StrategyKind::Fastest => {
+            let (_, _, fast_lam) = compute_pareto_lambdas(built, &mut scratch)?;
+            Ok(solve_lambda(
+                built,
+                StrategyKind::Fastest,
+                fast_lam,
+                &mut scratch,
+                &mut mc_scratch,
+            )?
+            .cached)
+        }
+        StrategyKind::RiskAverse => {
+            let (cheap_lam, _, _) = compute_pareto_lambdas(built, &mut scratch)?;
+            let cheapest = solve_lambda(
+                built,
+                StrategyKind::Cheapest,
+                cheap_lam,
+                &mut scratch,
+                &mut mc_scratch,
+            )?;
+            let baseline = cheapest.expected_cost_with_trade_penalty;
+            if let Some(risk) = solve_risk(built, baseline, &mut scratch, &mut mc_scratch)? {
+                Ok(risk.cached)
+            } else {
+                let mut fb = cheapest.cached;
+                fb.kind = StrategyKind::RiskAverse;
+                Ok(fb)
+            }
+        }
+        StrategyKind::BudgetSafe => {
+            let (cheap_lam, bal_lam, fast_lam) = compute_pareto_lambdas(built, &mut scratch)?;
+            let mut candidates: Vec<CandidateMetrics> = Vec::with_capacity(4);
+            let mut seen_lams: Vec<f64> = Vec::with_capacity(3);
+            for lam in [cheap_lam, bal_lam, fast_lam] {
+                if seen_lams.iter().any(|&x| (x - lam).abs() <= 1e-12) {
+                    continue;
+                }
+                seen_lams.push(lam);
+                candidates.push(solve_lambda(
+                    built,
+                    StrategyKind::BudgetSafe,
+                    lam,
+                    &mut scratch,
+                    &mut mc_scratch,
+                )?);
+            }
+            let baseline = candidates
+                .first()
+                .map_or(1.0, |c| c.expected_cost_with_trade_penalty);
+            if let Some(risk) = solve_risk(built, baseline, &mut scratch, &mut mc_scratch)? {
+                candidates.push(risk);
+            }
+            let mut best = candidates
+                .into_iter()
+                .max_by(|a, b| {
+                    a.mc_prob_within_budget
+                        .total_cmp(&b.mc_prob_within_budget)
+                        .then_with(|| b.mc_cvar_90.total_cmp(&a.mc_cvar_90))
+                        .then_with(|| b.cached.p90.total_cmp(&a.cached.p90))
+                        .then_with(|| b.cached.expected_cost.total_cmp(&a.cached.expected_cost))
+                })
+                .ok_or(SolverError::GoalUnreachable)?;
+            best.cached.kind = StrategyKind::BudgetSafe;
+            Ok(best.cached)
+        }
+    }
 }
 
 /// Fast single-SSP expected monetary cost + truncation summary (no Pareto/MC/Risk/Sensitivity)
@@ -16354,43 +17235,210 @@ fn is_resolve_desecration_roll_state(built: &BuiltWandGraph, sid: u32) -> bool {
             .is_some_and(|m| m.id == "resolve_desecration_roll")
 }
 
-/// Solves the exact optimal next action for `pool.current_item` directly from the Bellman SSP
-/// policy (never truncated `plan_steps`) and optionally ranks up to 3 Well of Souls Desecration
-/// choices by exact remaining expected cost `V(s ∪ {m})`.
-///
-/// # Errors
-/// Returns [`SolverError`] if `current_item` is missing, input is invalid, or `GOAL` is unreachable.
+/// Resolves Well of Souls Desecration candidate choices read-only against an already-built
+/// [`BuiltWandGraph`]. Returns `None` if ANY choice cannot be resolved to a valid graph state
+/// (or `GOAL_STATE`) with finite value in `cached_policy`, signaling the caller to fall back cleanly.
 #[allow(clippy::too_many_lines)]
-pub fn solve_copilot_recommendation(
+fn resolve_cached_desecration_eval_variants(
+    built: &BuiltWandGraph,
     pool: &CraftPool,
-    config: &CraftSolveConfig,
+    cached_policy: &CachedStrategyPolicy,
+    state_id: u32,
+    curr_raw: ItemKey,
+    curr_raw_defs: &[AffixDef],
     desecration_choices: &[CopilotDesecrationChoice],
-) -> Result<CopilotStepEvaluation, SolverError> {
-    let Some(curr_raw) = pool.current_item else {
-        return Err(SolverError::InvalidInput(
-            "copilot recommendation requires pool.current_item",
-        ));
-    };
-    if pool.goal.is_satisfied(curr_raw, &pool.current_item_affixes) {
-        return Ok(CopilotStepEvaluation {
-            done: true,
-            action_id: None,
-            action_name_en: None,
-            action_name_ru: None,
-            step_cost: 0.0,
-            remaining_expected_cost: 0.0,
-            remaining_expected_steps: 0.0,
-            outcomes: Vec::new(),
-            desecration_evals: Vec::new(),
-        });
+) -> Option<Vec<Vec<(u32, f64)>>> {
+    if desecration_choices.is_empty() {
+        return Some(Vec::new());
+    }
+    let curr_key = *built.graph.states.get(state_id as usize)?;
+    let fl = curr_key.flags();
+    let pending_info = built.find_pending_desecrate_readonly(curr_key);
+    let (base_for_eval, required_side, pending_bone_tier, can_desecrate_item) =
+        if let Some((pside, pidx, bone_t, _)) = pending_info {
+            let stripped = curr_key
+                .with_removed_slot(pside, pidx)
+                .map(|k| built.sync_item_flags_readonly(k));
+            let ok = pool.allow_desecration
+                && fl.rarity() == Rarity::Rare
+                && !fl.is_corrupted()
+                && !fl.is_mirrored()
+                && stripped.is_some();
+            (stripped.unwrap_or(curr_key), Some(pside), Some(bone_t), ok)
+        } else {
+            let ok = pool.allow_desecration
+                && fl.rarity() == Rarity::Rare
+                && !fl.is_corrupted()
+                && !fl.is_mirrored()
+                && !fl.has_unrevealed_desecrated()
+                && !built.has_desecrated_readonly(curr_key)
+                && curr_key.total_affix_count() < 6;
+            (curr_key, None, None, ok)
+        };
+    if !can_desecrate_item {
+        return None;
     }
 
-    let mut built = build_wand_craft_graph_with_desec_evals(pool, config, desecration_choices)?;
-    let Some(curr_sid) = built.current_item_state else {
-        return Err(SolverError::GoalUnreachable);
-    };
-    if curr_sid == GOAL_STATE {
-        return Ok(CopilotStepEvaluation {
+    let mut raw_present = [0u16; 6];
+    let mut raw_present_len = 0usize;
+    let raw_p = curr_raw.prefixes();
+    let raw_s = curr_raw.suffixes();
+    for id in [raw_p[0], raw_p[1], raw_p[2], raw_s[0], raw_s[1], raw_s[2]] {
+        if !id.is_empty()
+            && let Some(def) = curr_raw_defs.get(id.as_usize())
+            && !def.is_pending_desecrate()
+        {
+            raw_present[raw_present_len] = def.mod_group;
+            raw_present_len += 1;
+        }
+    }
+    let raw_present_slice = &raw_present[..raw_present_len];
+
+    let mut resolved = Vec::with_capacity(desecration_choices.len());
+    for &choice in desecration_choices {
+        let fam = pool
+            .families
+            .iter()
+            .find(|f| f.mod_group == choice.mod_group)?;
+        if required_side.is_some_and(|rs| fam.slot != rs) {
+            return None;
+        }
+        let min_bone_lvl = pending_bone_tier.map_or(0, BoneTier::min_mod_level);
+        let max_fam_desec_ilvl = fam
+            .tiers
+            .iter()
+            .filter(|t| t.ilvl_req <= pool.item_ilvl && t.desecration_weight > 0.0)
+            .map(|t| t.ilvl_req)
+            .max()
+            .unwrap_or(0);
+        let tier_valid = fam.tiers.iter().any(|t| {
+            t.tier == choice.tier
+                && t.ilvl_req <= pool.item_ilvl
+                && t.desecration_weight > 0.0
+                && (min_bone_lvl == 0
+                    || t.ilvl_req >= min_bone_lvl
+                    || (max_fam_desec_ilvl < min_bone_lvl && t.ilvl_req == max_fam_desec_ilvl))
+        });
+        if !tier_valid
+            || built
+                .key_mapper
+                .conflicts_with_present(raw_present_slice, choice.mod_group)
+        {
+            return None;
+        }
+
+        let rc_dist: Vec<(u8, f64)> = if let Some(rc) = choice.known_roll_class {
+            let rc_ok = built
+                .key_mapper
+                .roll_weights
+                .get(&(choice.mod_group, choice.tier))
+                .map_or(rc == 0, |ws| {
+                    ws.get(usize::from(rc)).is_some_and(|&w| w > 0.0)
+                });
+            if rc_ok { vec![(rc, 1.0)] } else { return None }
+        } else if let Some(weights) = built
+            .key_mapper
+            .roll_weights
+            .get(&(choice.mod_group, choice.tier))
+        {
+            let total: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
+            if total > 0.0 {
+                weights
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &w)| (w > 0.0).then_some((i as u8, w / total)))
+                    .collect()
+            } else {
+                vec![(0, 1.0)]
+            }
+        } else {
+            vec![(0, 1.0)]
+        };
+        if rc_dist.is_empty() {
+            return None;
+        }
+
+        let is_tracked_choice = built
+            .key_mapper
+            .tracked_groups
+            .contains_key(&choice.mod_group);
+        let choice_ilvl = fam
+            .tiers
+            .iter()
+            .find(|t| t.tier == choice.tier)
+            .map_or(pool.item_ilvl, |t| t.ilvl_req);
+        let mut variants = Vec::with_capacity(rc_dist.len());
+        for (rc, prob) in rc_dist {
+            let aid = if is_tracked_choice {
+                built.key_mapper.lookup_tracked(
+                    choice.mod_group,
+                    choice.tier,
+                    rc,
+                    Provenance::Desecrated,
+                    false,
+                )?
+            } else {
+                let canon_group = built
+                    .symmetry_class_of
+                    .get(&choice.mod_group)
+                    .copied()
+                    .unwrap_or(choice.mod_group);
+                built.key_mapper.lookup_junk(
+                    canon_group,
+                    fam.slot,
+                    choice_ilvl,
+                    fam.tag_mask,
+                    Provenance::Desecrated,
+                    false,
+                    true,
+                )?
+            };
+            let next_key = base_for_eval
+                .with_added_affix(fam.slot, aid)
+                .map(|k| built.sync_item_flags_readonly(k))?;
+            let next_sid = if pool.goal.is_satisfied(next_key, &built.affix_defs) {
+                GOAL_STATE
+            } else {
+                let &sid = built.key_to_state.get(&next_key)?;
+                let sid_u = sid as usize;
+                if sid < FIRST_ITEM_STATE
+                    || sid == HUB_MARKET_STATE
+                    || !built.is_state_expanded(sid)
+                    || built.preview_state_meta.contains_key(&sid)
+                    || is_resolve_desecration_roll_state(built, sid)
+                    || !cached_policy
+                        .values
+                        .get(sid_u)
+                        .is_some_and(|v| v.is_finite())
+                    || !cached_policy
+                        .monetary_values
+                        .get(sid_u)
+                        .is_some_and(|v| v.is_finite())
+                {
+                    return None;
+                }
+                sid
+            };
+            variants.push((next_sid, prob));
+        }
+        resolved.push(variants);
+    }
+    Some(resolved)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_copilot_eval_from_policy(
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cached_policy: &CachedStrategyPolicy,
+    curr_sid: u32,
+    curr_raw: ItemKey,
+    curr_raw_defs: &[AffixDef],
+    desecration_choices: &[CopilotDesecrationChoice],
+    eval_variants: &[Vec<(u32, f64)>],
+) -> Option<CopilotStepEvaluation> {
+    if pool.goal.is_satisfied(curr_raw, curr_raw_defs) || curr_sid == GOAL_STATE {
+        return Some(CopilotStepEvaluation {
             done: true,
             action_id: None,
             action_name_en: None,
@@ -16404,43 +17452,30 @@ pub fn solve_copilot_recommendation(
     }
 
     let n = built.graph.num_states();
-    let mut scratch = SolverScratch::for_graph(&built.graph, 0);
-    let _sol = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
-
-    let policy_copy = scratch.policy(n).to_vec();
-    let values_copy = scratch.values(n).to_vec();
-    let dist_copy = scratch.dist(n).to_vec();
-
     let curr_idx = curr_sid as usize;
-    let curr_val = values_copy[curr_idx];
-    let curr_act = policy_copy[curr_idx];
-    if !curr_val.is_finite() || curr_act == ACTION_NONE {
-        return Err(SolverError::GoalUnreachable);
+    if curr_idx >= n
+        || cached_policy.policy.len() < n
+        || cached_policy.values.len() < n
+        || cached_policy.tie_ranks.len() < n
+        || cached_policy.monetary_values.len() < n
+        || cached_policy.expected_steps.len() < n
+    {
+        return None;
     }
 
-    // Compute exact remaining monetary cost and remaining steps starting directly at `curr_sid`.
-    let orig_start = built.graph.start_state;
-    built.graph.start_state = curr_sid;
-    for (dst, spec) in built
-        .graph
-        .currency_costs
-        .iter_mut()
-        .zip(built.currency_specs.iter())
+    let curr_val = cached_policy.values[curr_idx];
+    let curr_act = cached_policy.policy[curr_idx];
+    let remaining_expected_cost = cached_policy.monetary_values[curr_idx];
+    let remaining_expected_steps = cached_policy.expected_steps[curr_idx];
+    if !curr_val.is_finite()
+        || !remaining_expected_cost.is_finite()
+        || !remaining_expected_steps.is_finite()
+        || curr_act == ACTION_NONE
+        || curr_act == ACTION_SALVAGE
+        || (curr_act as usize) >= built.graph.actions.len()
     {
-        *dst = spec.monetary_cost;
+        return None;
     }
-    let mut totals_buf = vec![0.0f64; built.graph.num_currencies()];
-    let br = compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals_buf)?;
-    let visits_slice = scratch.visits(n);
-    // Exclude ONLY internal 0-cost `resolve_desecration_roll` helper states from player step count
-    // (never conflating them with an empty `Normal` white base, which also has `ItemKey::default()`!).
-    let internal_visits: f64 = (FIRST_ITEM_STATE as usize..n)
-        .filter(|&s| is_resolve_desecration_roll_state(&built, s as u32))
-        .map(|s| visits_slice[s])
-        .sum();
-    let remaining_expected_cost = br.expected_currency_cost;
-    let remaining_expected_steps = (br.expected_steps - internal_visits).max(0.0);
-    built.graph.start_state = orig_start;
 
     let act_idx = curr_act as usize;
     let action = &built.graph.actions[act_idx];
@@ -16464,15 +17499,31 @@ pub fn solve_copilot_recommendation(
         | ActionKind::DesecrationChoose3Echo
         | ActionKind::DesecrationChoose3Lich { .. }
         | ActionKind::DesecrationChoose3LichEcho { .. } => {
-            let _ = desecration_action_probs_ranked(
-                action.kind,
-                raw_outcomes,
-                &values_copy,
-                Some(&dist_copy),
-                false,
-                &mut scratch.desecration,
-            );
-            let win_probs = scratch.desecration.probs(raw_outcomes.len());
+            let mut desec_scratch = DesecrationScratch::with_capacity(raw_outcomes.len().max(1));
+            if action.kind.is_desecration_echo()
+                && let Some(theta) = cached_policy
+                    .risk_theta
+                    .filter(|t| t.is_finite() && *t > 0.0)
+            {
+                let _ = desecration_action_entropic_probs_ranked(
+                    action.kind,
+                    raw_outcomes,
+                    &cached_policy.values,
+                    Some(&cached_policy.tie_ranks),
+                    theta,
+                    &mut desec_scratch,
+                );
+            } else {
+                let _ = desecration_action_probs_ranked(
+                    action.kind,
+                    raw_outcomes,
+                    &cached_policy.values,
+                    Some(&cached_policy.tie_ranks),
+                    false,
+                    &mut desec_scratch,
+                );
+            }
+            let win_probs = desec_scratch.probs(raw_outcomes.len());
             for (o, &p) in raw_outcomes.iter().zip(win_probs.iter()) {
                 if p > 1e-9 {
                     *probs_by_state.entry(o.next_state).or_insert(0.0) += p;
@@ -16485,7 +17536,7 @@ pub fn solve_copilot_recommendation(
     // represents a concrete item state (or GOAL / HUB_MARKET restart).
     let mut resolved_probs: BTreeMap<u32, f64> = BTreeMap::new();
     for (ns, p) in probs_by_state {
-        if is_resolve_desecration_roll_state(&built, ns) {
+        if is_resolve_desecration_roll_state(built, ns) {
             let sub_actions = built.graph.state_actions(ns as usize);
             if let Some(sub_act) = sub_actions.first() {
                 for so in built.graph.action_outcomes(sub_act) {
@@ -16507,7 +17558,7 @@ pub fn solve_copilot_recommendation(
     let raw_s = curr_raw.suffixes();
     for aid in [raw_p[0], raw_p[1], raw_p[2], raw_s[0], raw_s[1], raw_s[2]] {
         if !aid.is_empty()
-            && let Some(def) = pool.current_item_affixes.get(aid.as_usize())
+            && let Some(def) = curr_raw_defs.get(aid.as_usize())
         {
             let canon_group = built
                 .symmetry_class_of
@@ -16532,9 +17583,9 @@ pub fn solve_copilot_recommendation(
             // back `ItemKey::default()` (empty Normal base)!
             let (effective_ns, summary_en, summary_ru) =
                 if built.preview_state_meta.contains_key(&ns) {
-                    let (p_en, p_ru) = describe_built_state(&built, ns);
-                    let p_act = policy_copy[ns as usize];
-                    if p_act == ACTION_NONE {
+                    let (p_en, p_ru) = describe_built_state(built, ns);
+                    let p_act = cached_policy.policy[ns as usize];
+                    if p_act == ACTION_NONE || p_act == ACTION_SALVAGE {
                         (curr_sid, p_en, p_ru)
                     } else {
                         let pa = &built.graph.actions[p_act as usize];
@@ -16552,7 +17603,7 @@ pub fn solve_copilot_recommendation(
                         (target, format!("{p_en}{tag_en}"), format!("{p_ru}{tag_ru}"))
                     }
                 } else {
-                    let (en, ru) = describe_built_state(&built, ns);
+                    let (en, ru) = describe_built_state(built, ns);
                     (ns, en, ru)
                 };
             let is_goal = built.graph.is_goal[effective_ns as usize];
@@ -16667,8 +17718,8 @@ pub fn solve_copilot_recommendation(
             let (next_action_id, next_action_en, next_action_ru) = if is_goal || is_restart {
                 (None, None, None)
             } else {
-                let next_act = policy_copy[effective_ns as usize];
-                if next_act == ACTION_NONE {
+                let next_act = cached_policy.policy[effective_ns as usize];
+                if next_act == ACTION_NONE || next_act == ACTION_SALVAGE {
                     (None, None, None)
                 } else {
                     built
@@ -16710,81 +17761,248 @@ pub fn solve_copilot_recommendation(
     });
     outcomes.truncate(8);
 
-    // Rank any provided Well of Souls Desecration choices by exact remaining expected cost
-    // `Σ p_i V(s ∪ {m, rc_i})` across roll classes (or exact `V(s')` if roll is known).
-    let mut desecration_evals: Vec<CopilotDesecrationEval> =
+    // Rank any provided Well of Souls Desecration choices by the strategy's objective score:
+    // - When `risk_theta` is `Some(theta)` (`theta > 0.0`, e.g. `RiskAverse` / entropic `BudgetSafe`),
+    //   use the overflow-safe entropic certainty equivalent
+    //   `max_v + (1/theta) * ln((Σ p_i * exp(theta * (v_i - max_v))) / Σ p_i)`.
+    // - Otherwise use arithmetic expected objective value `(Σ p_i V_obj) / Σ p_i`.
+    // In both cases report exact ordinary expected monetary cost `(Σ p_i V_mon) / Σ p_i`.
+    let risk_theta = cached_policy
+        .risk_theta
+        .filter(|t| t.is_finite() && *t > 0.0);
+    let mut ranked_evals: Vec<(Option<f64>, CopilotDesecrationEval)> =
         Vec::with_capacity(desecration_choices.len());
     for (idx, choice) in desecration_choices.iter().enumerate() {
-        let variants = built
-            .extra_eval_states
-            .get(idx)
-            .map_or(&[][..], Vec::as_slice);
-        let (rem_cost, is_goal) = if variants.is_empty() {
-            (None, false)
+        let variants = eval_variants.get(idx).map_or(&[][..], Vec::as_slice);
+        let (obj_score, rem_cost, is_goal) = if variants.is_empty() {
+            (None, None, false)
         } else {
             let mut sum_p = 0.0f64;
-            let mut sum_pv = 0.0f64;
+            let mut sum_obj = 0.0f64;
+            let mut sum_mon = 0.0f64;
+            let mut max_v = f64::NEG_INFINITY;
             let mut all_goal = true;
             let mut all_finite = true;
             for &(sid, p) in variants {
                 if p <= 0.0 {
                     continue;
                 }
-                if sid == GOAL_STATE {
-                    sum_p += p;
+                let (v_obj, v_mon) = if sid == GOAL_STATE {
+                    (0.0, 0.0)
                 } else {
                     all_goal = false;
-                    let v = values_copy[sid as usize];
-                    if !v.is_finite() {
+                    let vo = cached_policy.values[sid as usize];
+                    let vm = cached_policy.monetary_values[sid as usize];
+                    if !vo.is_finite() || !vm.is_finite() {
                         all_finite = false;
                         break;
                     }
-                    sum_p += p;
-                    sum_pv += p * v;
+                    (vo, vm)
+                };
+                sum_p += p;
+                sum_obj += p * v_obj;
+                sum_mon += p * v_mon;
+                if v_obj > max_v {
+                    max_v = v_obj;
                 }
             }
             if all_finite && sum_p >= 1.0 - 1e-6 {
-                (Some(sum_pv / sum_p), all_goal)
+                let score = if let Some(theta) = risk_theta {
+                    let mut sum_exp = 0.0f64;
+                    for &(sid, p) in variants {
+                        if p <= 0.0 {
+                            continue;
+                        }
+                        let v_obj = if sid == GOAL_STATE {
+                            0.0
+                        } else {
+                            cached_policy.values[sid as usize]
+                        };
+                        sum_exp += p * (theta * (v_obj - max_v)).exp();
+                    }
+                    max_v + (sum_exp / sum_p).ln() / theta
+                } else {
+                    sum_obj / sum_p
+                };
+                (Some(score), Some(sum_mon / sum_p), all_goal)
             } else {
-                (None, false)
+                (None, None, false)
             }
         };
-        desecration_evals.push(CopilotDesecrationEval {
-            choice_index: idx,
-            mod_group: choice.mod_group,
-            tier: choice.tier,
-            remaining_expected_cost: rem_cost,
-            is_goal,
-            recommended: false,
-        });
+        ranked_evals.push((
+            obj_score,
+            CopilotDesecrationEval {
+                choice_index: idx,
+                mod_group: choice.mod_group,
+                tier: choice.tier,
+                remaining_expected_cost: rem_cost,
+                is_goal,
+                recommended: false,
+            },
+        ));
     }
-    desecration_evals.sort_unstable_by(|a, b| {
-        match (a.remaining_expected_cost, b.remaining_expected_cost) {
-            (Some(ca), Some(cb)) => ca
-                .total_cmp(&cb)
-                .then_with(|| a.choice_index.cmp(&b.choice_index)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.choice_index.cmp(&b.choice_index),
-        }
+    ranked_evals.sort_unstable_by(|(sa, a), (sb, b)| match (sa, sb) {
+        (Some(ca), Some(cb)) => ca
+            .total_cmp(cb)
+            .then_with(|| a.choice_index.cmp(&b.choice_index)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.choice_index.cmp(&b.choice_index),
     });
+    let mut desecration_evals: Vec<CopilotDesecrationEval> =
+        ranked_evals.into_iter().map(|(_, e)| e).collect();
     if let Some(best) = desecration_evals.first_mut()
         && best.remaining_expected_cost.is_some()
     {
         best.recommended = true;
     }
 
-    Ok(CopilotStepEvaluation {
+    Some(CopilotStepEvaluation {
         done: false,
         action_id: Some(meta.id.clone()),
         action_name_en: Some(meta.name_en.clone()),
         action_name_ru: Some(meta.name_ru.clone()),
         step_cost,
-        remaining_expected_cost,
-        remaining_expected_steps,
+        remaining_expected_cost: remaining_expected_cost.max(0.0),
+        remaining_expected_steps: remaining_expected_steps.max(0.0),
         outcomes,
         desecration_evals,
     })
+}
+
+/// Instant `<1ms` Copilot recommendation from a pre-solved cached graph and [`CachedStrategyPolicy`].
+///
+/// Returns `None` if `cached_policy.policy[state_id]` has no applicable finite action or if any
+/// supplied Well of Souls `desecration_choices` entry cannot be resolved to a valid graph state
+/// with finite value, so the caller can transparently fall back to building a fresh graph.
+#[must_use]
+pub fn recommend_copilot_step_from_cached(
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cached_policy: &CachedStrategyPolicy,
+    state_id: u32,
+    curr_raw: ItemKey,
+    curr_raw_defs: &[AffixDef],
+    desecration_choices: &[CopilotDesecrationChoice],
+) -> Option<CopilotStepEvaluation> {
+    if pool.goal.is_satisfied(curr_raw, curr_raw_defs) || state_id == GOAL_STATE {
+        return Some(CopilotStepEvaluation {
+            done: true,
+            action_id: None,
+            action_name_en: None,
+            action_name_ru: None,
+            step_cost: 0.0,
+            remaining_expected_cost: 0.0,
+            remaining_expected_steps: 0.0,
+            outcomes: Vec::new(),
+            desecration_evals: Vec::new(),
+        });
+    }
+    if !built.is_state_expanded(state_id) {
+        return None;
+    }
+    let resolved_variants = resolve_cached_desecration_eval_variants(
+        built,
+        pool,
+        cached_policy,
+        state_id,
+        curr_raw,
+        curr_raw_defs,
+        desecration_choices,
+    )?;
+    build_copilot_eval_from_policy(
+        built,
+        pool,
+        cached_policy,
+        state_id,
+        curr_raw,
+        curr_raw_defs,
+        desecration_choices,
+        &resolved_variants,
+    )
+}
+
+/// Solves the exact optimal next action for `pool.current_item` under `StrategyKind::Cheapest`
+/// directly from the Bellman SSP policy (never truncated `plan_steps`) and optionally ranks up to
+/// 3 Well of Souls Desecration choices by exact remaining expected cost `V(s ∪ {m})`.
+///
+/// # Errors
+/// Returns [`SolverError`] if `current_item` is missing, input is invalid, or `GOAL` is unreachable.
+pub fn solve_copilot_recommendation(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    desecration_choices: &[CopilotDesecrationChoice],
+) -> Result<CopilotStepEvaluation, SolverError> {
+    solve_copilot_recommendation_for_strategy(
+        pool,
+        config,
+        StrategyKind::Cheapest,
+        desecration_choices,
+    )
+}
+
+/// Solves the exact optimal next action for `pool.current_item` under any requested [`StrategyKind`]
+/// (`Cheapest`, `Balanced`, `Fastest`, `RiskAverse`, `BudgetSafe`) and optionally ranks up to 3
+/// Well of Souls Desecration choices.
+///
+/// # Errors
+/// Returns [`SolverError`] if `current_item` is missing, input is invalid, or `GOAL` is unreachable.
+pub fn solve_copilot_recommendation_for_strategy(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    strategy_kind: StrategyKind,
+    desecration_choices: &[CopilotDesecrationChoice],
+) -> Result<CopilotStepEvaluation, SolverError> {
+    let Some(curr_raw) = pool.current_item else {
+        return Err(SolverError::InvalidInput(
+            "copilot recommendation requires pool.current_item",
+        ));
+    };
+    if pool.goal.is_satisfied(curr_raw, &pool.current_item_affixes) {
+        return Ok(CopilotStepEvaluation {
+            done: true,
+            action_id: None,
+            action_name_en: None,
+            action_name_ru: None,
+            step_cost: 0.0,
+            remaining_expected_cost: 0.0,
+            remaining_expected_steps: 0.0,
+            outcomes: Vec::new(),
+            desecration_evals: Vec::new(),
+        });
+    }
+
+    let mut built = build_wand_craft_graph_with_desec_evals(pool, config, desecration_choices)?;
+    let Some(curr_sid) = built.current_item_state else {
+        return Err(SolverError::GoalUnreachable);
+    };
+    if curr_sid == GOAL_STATE {
+        return Ok(CopilotStepEvaluation {
+            done: true,
+            action_id: None,
+            action_name_en: None,
+            action_name_ru: None,
+            step_cost: 0.0,
+            remaining_expected_cost: 0.0,
+            remaining_expected_steps: 0.0,
+            outcomes: Vec::new(),
+            desecration_evals: Vec::new(),
+        });
+    }
+
+    let solved_policy =
+        solve_strategy_policy_for_kind_internal(&mut built, config, strategy_kind, None)?;
+    build_copilot_eval_from_policy(
+        &built,
+        pool,
+        &solved_policy,
+        curr_sid,
+        curr_raw,
+        &pool.current_item_affixes,
+        desecration_choices,
+        &built.extra_eval_states,
+    )
+    .ok_or(SolverError::GoalUnreachable)
 }
 
 #[cfg(test)]
@@ -26374,6 +27592,243 @@ mod tests {
         assert_ne!(
             live_feats, stale_feats,
             "dynamically interned Fracture & PendingDesecrate affixes must contribute to neural features"
+        );
+    }
+
+    #[test]
+    fn cached_copilot_lookup_excludes_unexpanded_truncated_frontier_states() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = true;
+        pool.allow_desecration = true;
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+        let cfg = CraftSolveConfig {
+            max_states: 180,
+            max_outcomes: 1_200,
+            mc_rollouts: 16,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        let bundle = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let built = &bundle.built;
+        let policy = bundle
+            .policies
+            .get(&StrategyKind::Cheapest)
+            .expect("Cheapest policy must exist");
+        assert!(
+            built.truncated,
+            "tight max_states must produce a truncated graph with unexpanded frontier states"
+        );
+
+        let fringe_sid = ((FIRST_ITEM_STATE as usize)..built.graph.num_states())
+            .find(|&sid_u| {
+                !built.is_state_expanded(sid_u as u32)
+                    && built.key_to_state.get(&built.graph.states[sid_u]).copied()
+                        == Some(sid_u as u32)
+            })
+            .expect("truncated graph must contain at least one unexpanded frontier state")
+            as u32;
+        let fringe_key = built.graph.states[fringe_sid as usize];
+        // Confirm the unexpanded frontier state received only the emergency `restart` fallback.
+        let fringe_acts = built.graph.state_actions(fringe_sid as usize);
+        assert_eq!(fringe_acts.len(), 1);
+        let (a_start, _) = built.graph.state_action_range(fringe_sid as usize);
+        assert_eq!(built.action_id(a_start as usize), Some("restart"));
+
+        // Cached copilot lookup MUST reject unexpanded frontier states so `/api/copilot/step`
+        // falls back cleanly to re-solving instead of recommending throwing away a viable item!
+        assert_eq!(
+            built.lookup_canonical_state(fringe_key, &built.affix_defs),
+            None,
+            "lookup_canonical_state must return None for unexpanded frontier state"
+        );
+        assert_eq!(
+            recommend_copilot_step_from_cached(
+                built,
+                &pool,
+                policy,
+                fringe_sid,
+                fringe_key,
+                &built.affix_defs,
+                &[],
+            ),
+            None,
+            "recommend_copilot_step_from_cached must return None for unexpanded frontier state"
+        );
+
+        // Genuinely expanded item states in the same graph still resolve and hit cache cleanly.
+        let expanded_sid = ((FIRST_ITEM_STATE as usize)..built.graph.num_states())
+            .find(|&sid_u| {
+                built.is_state_expanded(sid_u as u32)
+                    && built.key_to_state.get(&built.graph.states[sid_u]).copied()
+                        == Some(sid_u as u32)
+                    && policy.policy[sid_u] != ACTION_NONE
+                    && policy.values[sid_u].is_finite()
+            })
+            .expect("graph must have at least one genuinely expanded item state")
+            as u32;
+        let expanded_key = built.graph.states[expanded_sid as usize];
+        assert_eq!(
+            built.lookup_canonical_state(expanded_key, &built.affix_defs),
+            Some(expanded_sid)
+        );
+        assert!(
+            recommend_copilot_step_from_cached(
+                built,
+                &pool,
+                policy,
+                expanded_sid,
+                expanded_key,
+                &built.affix_defs,
+                &[],
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn well_of_souls_unknown_roll_ranking_uses_overflow_safe_entropic_ce() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            mc_rollouts: 16,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let bundle = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let built = &bundle.built;
+        let base_policy = bundle
+            .policies
+            .get(&StrategyKind::Cheapest)
+            .expect("Cheapest policy must exist");
+
+        // Pick a valid expanded current state + 3 distinct real item states for synthetic variants.
+        let mut valid_sids = ((FIRST_ITEM_STATE as usize)..built.graph.num_states())
+            .filter(|&sid_u| {
+                built.is_state_expanded(sid_u as u32)
+                    && base_policy.policy[sid_u] != ACTION_NONE
+                    && base_policy.values[sid_u].is_finite()
+            })
+            .map(|sid_u| sid_u as u32);
+        let curr_sid = valid_sids.next().expect("curr_sid");
+        let s_low = valid_sids.next().expect("s_low");
+        let s_high = valid_sids.next().expect("s_high");
+        let s_safe = valid_sids.next().expect("s_safe");
+        let curr_key = built.graph.states[curr_sid as usize];
+
+        let choices = vec![
+            CopilotDesecrationChoice {
+                mod_group: 10,
+                tier: 1,
+                known_roll_class: None,
+            },
+            CopilotDesecrationChoice {
+                mod_group: 20,
+                tier: 1,
+                known_roll_class: None,
+            },
+        ];
+        // Choice 0: 50/50 `[0.0, 100.0]` -> arithmetic mean = 50.0, entropic CE(theta=0.02) ~= 71.69.
+        // Choice 1: guaranteed `60.0` -> mean = 60.0, entropic CE = 60.0.
+        let eval_variants = vec![vec![(s_low, 0.5), (s_high, 0.5)], vec![(s_safe, 1.0)]];
+
+        let mut risk_policy = base_policy.clone();
+        risk_policy.kind = StrategyKind::RiskAverse;
+        risk_policy.risk_theta = Some(0.02);
+        risk_policy.values[s_low as usize] = 0.0;
+        risk_policy.monetary_values[s_low as usize] = 0.0;
+        risk_policy.values[s_high as usize] = 100.0;
+        risk_policy.monetary_values[s_high as usize] = 100.0;
+        risk_policy.values[s_safe as usize] = 60.0;
+        risk_policy.monetary_values[s_safe as usize] = 60.0;
+
+        let eval_risk = build_copilot_eval_from_policy(
+            built,
+            &pool,
+            &risk_policy,
+            curr_sid,
+            curr_key,
+            &built.affix_defs,
+            &choices,
+            &eval_variants,
+        )
+        .expect("risk-averse Well of Souls evaluation must succeed");
+        assert_eq!(eval_risk.desecration_evals.len(), 2);
+        // Under RiskAverse (theta = 0.02), guaranteed 60.0 MUST outrank 50/50 [0, 100] (CE ~71.69)!
+        assert_eq!(eval_risk.desecration_evals[0].choice_index, 1);
+        assert!(eval_risk.desecration_evals[0].recommended);
+        assert!(
+            (eval_risk.desecration_evals[0]
+                .remaining_expected_cost
+                .unwrap()
+                - 60.0)
+                .abs()
+                < 1e-9
+        );
+        // Meanwhile displayed monetary expected cost for [0, 100] remains exact arithmetic mean 50.0!
+        assert_eq!(eval_risk.desecration_evals[1].choice_index, 0);
+        assert!(!eval_risk.desecration_evals[1].recommended);
+        assert!(
+            (eval_risk.desecration_evals[1]
+                .remaining_expected_cost
+                .unwrap()
+                - 50.0)
+                .abs()
+                < 1e-9
+        );
+
+        // Under risk-neutral (`risk_theta = None`), 50/50 [0, 100] (mean 50.0) ranks ahead of 60.0.
+        let mut neutral_policy = risk_policy.clone();
+        neutral_policy.kind = StrategyKind::Cheapest;
+        neutral_policy.risk_theta = None;
+        let eval_neutral = build_copilot_eval_from_policy(
+            built,
+            &pool,
+            &neutral_policy,
+            curr_sid,
+            curr_key,
+            &built.affix_defs,
+            &choices,
+            &eval_variants,
+        )
+        .expect("risk-neutral evaluation must succeed");
+        assert_eq!(eval_neutral.desecration_evals[0].choice_index, 0);
+        assert!(eval_neutral.desecration_evals[0].recommended);
+
+        // Overflow safety: huge costs where raw `exp(theta * v)` overflows `f64::INFINITY`
+        // (`0.02 * 1_000_000 = 20_000 >> 709`) must still rank cleanly via `logsumexp` shift.
+        let mut huge_policy = risk_policy;
+        huge_policy.values[s_low as usize] = 1_000_000.0;
+        huge_policy.monetary_values[s_low as usize] = 1_000_000.0;
+        huge_policy.values[s_high as usize] = 1_000_100.0;
+        huge_policy.monetary_values[s_high as usize] = 1_000_100.0;
+        huge_policy.values[s_safe as usize] = 1_000_060.0;
+        huge_policy.monetary_values[s_safe as usize] = 1_000_060.0;
+        let eval_huge = build_copilot_eval_from_policy(
+            built,
+            &pool,
+            &huge_policy,
+            curr_sid,
+            curr_key,
+            &built.affix_defs,
+            &choices,
+            &eval_variants,
+        )
+        .expect("overflow-safe huge-value evaluation must succeed");
+        assert_eq!(eval_huge.desecration_evals[0].choice_index, 1);
+        assert!(eval_huge.desecration_evals[0].recommended);
+        assert!(
+            (eval_huge.desecration_evals[1]
+                .remaining_expected_cost
+                .unwrap()
+                - 1_000_050.0)
+                .abs()
+                < 1e-6
         );
     }
 }

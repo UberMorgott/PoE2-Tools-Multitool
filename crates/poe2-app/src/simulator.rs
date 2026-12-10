@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -9,14 +9,10 @@ use poe2_core::{
 use poe2_data::{CatalogData, ModRecord, WeightEntry};
 use poe2_market::MarketPrices;
 use poe2_solver::{
-    ACTION_NONE, ACTION_SALVAGE, ActionKind, BuiltWandGraph, CraftCurrency, CraftGraph, CraftPool,
-    CraftSolveConfig, CurrencyPriceTable, DesecrationScratch, EntryBaseKind, EssenceMode,
-    EssenceSpec, McScratch, ModFamilySpec, Outcome, ParetoPoint, SolverError, SolverScratch,
-    SspConfig, StrategyKind, build_wand_craft_graph,
-    compute_currency_breakdown_from_scratch_with_theta, desecration_action_entropic_probs_ranked,
-    desecration_lich_winner_probs_ranked, desecration_winner_probs_ranked,
-    initial_risk_averse_theta, is_better_min_ranked, run_monte_carlo_with_theta, solve_pareto,
-    solve_risk_sensitive_ssp, solve_ssp,
+    ACTION_NONE, ACTION_SALVAGE, ActionKind, BuiltWandGraph, CachedStrategyPolicy, CraftCurrency,
+    CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EssenceMode, EssenceSpec,
+    ModFamilySpec, Outcome, StrategyKind, build_wand_craft_graph, is_better_min_ranked,
+    solve_strategy_policy_for_kind,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -37,8 +33,8 @@ const PERFECT_MAGIC_MIN_ILVL: u8 = 70;
 const GREATER_RARE_MIN_ILVL: u8 = 35;
 const PERFECT_RARE_MIN_ILVL: u8 = 50;
 const MAX_SINGLE_TRACE_STEPS_DISPLAY: usize = 200;
-const DEFAULT_MAX_STEPS_PER_RUN: u32 = 20_000;
-const HARD_MAX_STEPS_PER_RUN: u32 = 50_000;
+const DEFAULT_MAX_STEPS_PER_RUN: u32 = 500_000;
+const HARD_MAX_STEPS_PER_RUN: u32 = 2_000_000;
 const MAX_BATCH_RUNS: u32 = 200;
 const DEFAULT_OFFER_STORE_CAP: usize = 256;
 
@@ -323,6 +319,8 @@ pub struct SimStrategyRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub max_steps_per_run: Option<u32>,
+    #[serde(default)]
+    pub cached_solve_id: Option<String>,
 }
 
 /// Aggregated spend for a single base currency or market offer during strategy simulation.
@@ -3900,335 +3898,6 @@ pub fn execute_simulator_step(
 // Operation 3: run_strategy_simulation (Exact Solver Policy Auto-Tester)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct SolvedPolicyData {
-    policy: Vec<u32>,
-    values: Vec<f64>,
-    tie_ranks: Vec<u32>,
-    echo_thresholds: Vec<f64>,
-    expected_cost_monetary: f64,
-    expected_cost_with_trade_penalty: f64,
-    #[allow(dead_code)]
-    risk_theta: Option<f64>,
-    mc_p50: f64,
-    mc_p90: f64,
-    mc_cvar_90: f64,
-    mc_prob_within_budget: f64,
-}
-
-fn compute_echo_thresholds(
-    graph: &CraftGraph,
-    policy: &[u32],
-    values: &[f64],
-    tie_ranks: &[u32],
-    theta: Option<f64>,
-) -> Vec<f64> {
-    let n = graph.num_states();
-    let mut thresholds = vec![f64::INFINITY; n];
-    let max_out = graph.max_desecration_outcomes();
-    if max_out == 0 {
-        return thresholds;
-    }
-    let mut desec = DesecrationScratch::with_capacity(max_out);
-    for (s, &act) in policy.iter().take(n).enumerate() {
-        if graph.is_goal[s]
-            || act == ACTION_NONE
-            || act == ACTION_SALVAGE
-            || (act as usize) >= graph.actions.len()
-        {
-            continue;
-        }
-        let action = &graph.actions[act as usize];
-        if !action.kind.is_desecration_echo() {
-            continue;
-        }
-        let outcomes = graph.action_outcomes(action);
-        let thresh = if let Some(th) = theta.filter(|t| t.is_finite() && *t > 0.0) {
-            desecration_action_entropic_probs_ranked(
-                action.kind,
-                outcomes,
-                values,
-                Some(tie_ranks),
-                th,
-                &mut desec,
-            )
-            .0
-        } else if let Some(lich_count) = action.kind.desecration_lich_count() {
-            desecration_lich_winner_probs_ranked(
-                outcomes,
-                lich_count,
-                values,
-                Some(tie_ranks),
-                false,
-                &mut desec,
-            )
-            .0
-        } else {
-            desecration_winner_probs_ranked(outcomes, values, Some(tie_ranks), false, &mut desec).0
-        };
-        thresholds[s] = thresh;
-    }
-    thresholds
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_policy_metrics(
-    built: &mut BuiltWandGraph,
-    cfg: &CraftSolveConfig,
-    theta: Option<f64>,
-    scratch: &mut SolverScratch,
-    mc_scratch: &mut McScratch,
-    rayon_pool: &rayon::ThreadPool,
-) -> Result<SolvedPolicyData, SolverError> {
-    let n = built.graph.num_states();
-    let policy = scratch.policy(n).to_vec();
-    let values = scratch.values(n).to_vec();
-    let tie_ranks = scratch.dist(n).to_vec();
-
-    // Compute exact trade-adjusted expected cost FIRST (matching `wand_craft.rs:14823` & `15972`)
-    // while objective costs (`monetary_cost + trade_penalty`) are active on the graph.
-    built.set_objective_costs();
-    let mut totals = vec![0.0f64; built.graph.num_currencies()];
-    let br_with_pen = compute_currency_breakdown_from_scratch_with_theta(
-        &built.graph,
-        theta,
-        scratch,
-        &mut totals,
-    )?;
-
-    // Switch to pure monetary costs for monetary breakdown & MC percentiles (matching solve_wand_craft).
-    built.set_monetary_costs();
-    let br_monetary = compute_currency_breakdown_from_scratch_with_theta(
-        &built.graph,
-        theta,
-        scratch,
-        &mut totals,
-    )?;
-    let mc_rollouts = cfg.mc_rollouts.min(mc_scratch.capacity());
-    let mc = run_monte_carlo_with_theta(
-        &built.graph,
-        &policy,
-        &values,
-        Some(&tie_ranks),
-        theta,
-        mc_rollouts,
-        cfg.mc_seed,
-        cfg.budget,
-        rayon_pool,
-        mc_scratch,
-    );
-    let echo_thresholds =
-        compute_echo_thresholds(&built.graph, &policy, &values, &tie_ranks, theta);
-    built.set_objective_costs();
-
-    Ok(SolvedPolicyData {
-        policy,
-        values,
-        tie_ranks,
-        echo_thresholds,
-        expected_cost_monetary: br_monetary.expected_currency_cost,
-        expected_cost_with_trade_penalty: br_with_pen.expected_currency_cost,
-        risk_theta: theta,
-        mc_p50: mc.p50,
-        mc_p90: mc.p90,
-        mc_cvar_90: mc.cvar_90,
-        mc_prob_within_budget: mc.prob_within_budget,
-    })
-}
-
-fn solve_lambda_policy(
-    built: &mut BuiltWandGraph,
-    cfg: &CraftSolveConfig,
-    lambda_time: f64,
-    scratch: &mut SolverScratch,
-    mc_scratch: &mut McScratch,
-    rayon_pool: &rayon::ThreadPool,
-) -> Result<SolvedPolicyData, SolverError> {
-    built.set_objective_costs();
-    let _ = solve_ssp(&built.graph, lambda_time, cfg.ssp_config, scratch)?;
-    finalize_policy_metrics(built, cfg, None, scratch, mc_scratch, rayon_pool)
-}
-
-fn solve_risk_averse_policy(
-    built: &mut BuiltWandGraph,
-    cfg: &CraftSolveConfig,
-    baseline_cost_with_trade_penalty: f64,
-    scratch: &mut SolverScratch,
-    mc_scratch: &mut McScratch,
-    rayon_pool: &rayon::ThreadPool,
-) -> Result<Option<SolvedPolicyData>, SolverError> {
-    built.set_objective_costs();
-    let mut theta = initial_risk_averse_theta(baseline_cost_with_trade_penalty);
-    let risk_cfg = SspConfig {
-        tolerance: cfg.ssp_config.tolerance.max(1e-7),
-        max_iters: cfg.ssp_config.max_iters,
-    };
-    for _ in 0..10u32 {
-        match solve_risk_sensitive_ssp(&built.graph, theta, 0.0, risk_cfg, scratch) {
-            Ok(sol) => {
-                let data = finalize_policy_metrics(
-                    built,
-                    cfg,
-                    Some(sol.theta),
-                    scratch,
-                    mc_scratch,
-                    rayon_pool,
-                )?;
-                return Ok(Some(data));
-            }
-            Err(SolverError::NonConverged | SolverError::ImproperPolicy) => {
-                theta *= 0.5;
-            }
-            Err(other) => return Err(other),
-        }
-    }
-    Ok(None)
-}
-
-#[allow(clippy::too_many_lines)]
-fn solve_requested_strategy_policy(
-    built: &mut BuiltWandGraph,
-    cfg: &CraftSolveConfig,
-    kind: StrategyKind,
-    rayon_pool: &rayon::ThreadPool,
-) -> Result<SolvedPolicyData, SolverError> {
-    let mut scratch = SolverScratch::for_graph(&built.graph, 0);
-    let mut mc_scratch = McScratch::for_graph(cfg.mc_rollouts.max(1), &built.graph);
-
-    let compute_pareto_lambdas =
-        |b: &mut BuiltWandGraph, sc: &mut SolverScratch| -> Result<(f64, f64, f64), SolverError> {
-            b.set_objective_costs();
-            let lambdas = [0.0, 0.25, 1.5, 8.0, 40.0, 200.0];
-            let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
-            solve_pareto(&b.graph, &lambdas, cfg.ssp_config, sc, &mut frontier)?;
-            if frontier.is_empty() {
-                return Err(SolverError::GoalUnreachable);
-            }
-            let cheapest_lam = frontier[0].lambda_time;
-            let fastest_lam = frontier[frontier.len() - 1].lambda_time;
-            let balanced_lam = if frontier.len() >= 3 {
-                let c_min = frontier[0].expected_cost;
-                let c_max = frontier[frontier.len() - 1].expected_cost;
-                let s_max = frontier[0].expected_steps;
-                let s_min = frontier[frontier.len() - 1].expected_steps;
-                let dc = (c_max - c_min).max(1e-9);
-                let ds = (s_max - s_min).max(1e-9);
-                frontier
-                    .iter()
-                    .max_by(|a, b| {
-                        let score_a = (1.0 - (a.expected_cost - c_min) / dc)
-                            + (1.0 - (a.expected_steps - s_min) / ds);
-                        let score_b = (1.0 - (b.expected_cost - c_min) / dc)
-                            + (1.0 - (b.expected_steps - s_min) / ds);
-                        score_a.total_cmp(&score_b)
-                    })
-                    .map_or(cheapest_lam, |pt| pt.lambda_time)
-            } else if frontier.len() == 2 {
-                frontier[1].lambda_time
-            } else {
-                cheapest_lam
-            };
-            Ok((cheapest_lam, balanced_lam, fastest_lam))
-        };
-
-    match kind {
-        StrategyKind::Cheapest => {
-            solve_lambda_policy(built, cfg, 0.0, &mut scratch, &mut mc_scratch, rayon_pool)
-        }
-        StrategyKind::Balanced => {
-            let (_, bal_lam, _) = compute_pareto_lambdas(built, &mut scratch)?;
-            solve_lambda_policy(
-                built,
-                cfg,
-                bal_lam,
-                &mut scratch,
-                &mut mc_scratch,
-                rayon_pool,
-            )
-        }
-        StrategyKind::Fastest => {
-            let (_, _, fast_lam) = compute_pareto_lambdas(built, &mut scratch)?;
-            solve_lambda_policy(
-                built,
-                cfg,
-                fast_lam,
-                &mut scratch,
-                &mut mc_scratch,
-                rayon_pool,
-            )
-        }
-        StrategyKind::RiskAverse => {
-            let (cheap_lam, _, _) = compute_pareto_lambdas(built, &mut scratch)?;
-            let cheapest = solve_lambda_policy(
-                built,
-                cfg,
-                cheap_lam,
-                &mut scratch,
-                &mut mc_scratch,
-                rayon_pool,
-            )?;
-            let baseline = cheapest.expected_cost_with_trade_penalty;
-            if let Some(risk) = solve_risk_averse_policy(
-                built,
-                cfg,
-                baseline,
-                &mut scratch,
-                &mut mc_scratch,
-                rayon_pool,
-            )? {
-                Ok(risk)
-            } else {
-                Ok(cheapest)
-            }
-        }
-        StrategyKind::BudgetSafe => {
-            let (cheap_lam, bal_lam, fast_lam) = compute_pareto_lambdas(built, &mut scratch)?;
-            let mut candidates: Vec<SolvedPolicyData> = Vec::with_capacity(4);
-            let mut seen_lams: Vec<f64> = Vec::with_capacity(3);
-            for lam in [cheap_lam, bal_lam, fast_lam] {
-                if seen_lams.iter().any(|&x| (x - lam).abs() <= 1e-12) {
-                    continue;
-                }
-                seen_lams.push(lam);
-                candidates.push(solve_lambda_policy(
-                    built,
-                    cfg,
-                    lam,
-                    &mut scratch,
-                    &mut mc_scratch,
-                    rayon_pool,
-                )?);
-            }
-            let baseline = candidates
-                .first()
-                .map_or(1.0, |c| c.expected_cost_with_trade_penalty);
-            if let Some(risk) = solve_risk_averse_policy(
-                built,
-                cfg,
-                baseline,
-                &mut scratch,
-                &mut mc_scratch,
-                rayon_pool,
-            )? {
-                candidates.push(risk);
-            }
-            candidates
-                .into_iter()
-                .max_by(|a, b| {
-                    a.mc_prob_within_budget
-                        .total_cmp(&b.mc_prob_within_budget)
-                        .then_with(|| b.mc_cvar_90.total_cmp(&a.mc_cvar_90))
-                        .then_with(|| b.mc_p90.total_cmp(&a.mc_p90))
-                        .then_with(|| {
-                            b.expected_cost_monetary
-                                .total_cmp(&a.expected_cost_monetary)
-                        })
-                })
-                .ok_or(SolverError::GoalUnreachable)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Exact Markov Policy Rollout + Concrete Item Materialization
 // ---------------------------------------------------------------------------
@@ -5741,12 +5410,122 @@ struct RolloutResult {
     final_affix_lines: Vec<SimAffixLine>,
 }
 
+/// Tiny O(1)-RAM checkpoint updated at rollout start and on every `ACTION_SALVAGE` / `is_restart`,
+/// enabling deterministic final-attempt replay without buffering millions of step records.
+#[derive(Copy, Clone, Debug)]
+struct AttemptStartSnapshot {
+    state: usize,
+    total_cost: f64,
+    total_steps: u32,
+    attempts_total: u32,
+    transition_rng: SplitMix64,
+}
+
+#[inline]
+fn sim_step_transition(
+    built: &BuiltWandGraph,
+    solved: &CachedStrategyPolicy,
+    state: usize,
+    act_idx: usize,
+    transition_rng: &mut SplitMix64,
+) -> (usize, bool) {
+    let graph = &built.graph;
+    let action = &graph.actions[act_idx];
+    let outcomes = graph.action_outcomes(action);
+    let mut used_echo_reroll = false;
+    let mut next_state = match action.kind {
+        ActionKind::Stochastic => sim_sample_stochastic(outcomes, transition_rng),
+        ActionKind::DesecrationChoose3 => sim_sample_desecration(
+            outcomes,
+            None,
+            &solved.values,
+            &solved.tie_ranks,
+            transition_rng,
+        ),
+        ActionKind::DesecrationChoose3Echo => {
+            let first = sim_sample_desecration(
+                outcomes,
+                None,
+                &solved.values,
+                &solved.tie_ranks,
+                transition_rng,
+            );
+            let thresh = solved
+                .echo_thresholds
+                .get(state)
+                .copied()
+                .unwrap_or(f64::INFINITY);
+            if thresh.is_finite() && solved.values[first] > thresh {
+                used_echo_reroll = true;
+                sim_sample_desecration(
+                    outcomes,
+                    None,
+                    &solved.values,
+                    &solved.tie_ranks,
+                    transition_rng,
+                )
+            } else {
+                first
+            }
+        }
+        ActionKind::DesecrationChoose3Lich { lich_count } => sim_sample_desecration(
+            outcomes,
+            Some(usize::from(lich_count)),
+            &solved.values,
+            &solved.tie_ranks,
+            transition_rng,
+        ),
+        ActionKind::DesecrationChoose3LichEcho { lich_count } => {
+            let lc = Some(usize::from(lich_count));
+            let first = sim_sample_desecration(
+                outcomes,
+                lc,
+                &solved.values,
+                &solved.tie_ranks,
+                transition_rng,
+            );
+            let thresh = solved
+                .echo_thresholds
+                .get(state)
+                .copied()
+                .unwrap_or(f64::INFINITY);
+            if thresh.is_finite() && solved.values[first] > thresh {
+                used_echo_reroll = true;
+                sim_sample_desecration(
+                    outcomes,
+                    lc,
+                    &solved.values,
+                    &solved.tie_ranks,
+                    transition_rng,
+                )
+            } else {
+                first
+            }
+        }
+    };
+
+    // Fold internal synthetic `resolve_desecration_roll` state seamlessly into this reveal step!
+    if built.is_resolve_desecration_roll_state(next_state as u32) {
+        let res_act = solved.policy[next_state];
+        if res_act != ACTION_NONE
+            && res_act != ACTION_SALVAGE
+            && (res_act as usize) < graph.actions.len()
+        {
+            let res_action = &graph.actions[res_act as usize];
+            let res_outcomes = graph.action_outcomes(res_action);
+            next_state = sim_sample_stochastic(res_outcomes, transition_rng);
+        }
+    }
+
+    (next_state, used_echo_reroll)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn simulate_policy_rollout(
     built: &BuiltWandGraph,
     pool: &CraftPool,
     ctx: &SimContext,
-    solved: &SolvedPolicyData,
+    solved: &CachedStrategyPolicy,
     initial_current_item: Option<&CurrentItemInput>,
     base_seed: u64,
     rollout_idx: u64,
@@ -5764,10 +5543,104 @@ fn simulate_policy_rollout(
     let mut attempts_total = 1u32;
     let mut currency_counts: BTreeMap<CraftCurrency, f64> = BTreeMap::new();
 
-    let mut current_attempt_trace: Vec<SimTraceStep> = if record_trace {
-        Vec::with_capacity(32)
+    // O(1)-RAM checkpoint of the current attempt start; updated on every salvage/restart so
+    // even a 2,000,000-step cyclic non-restarting attempt allocates ZERO trace history in Pass 1.
+    let mut attempt_start = AttemptStartSnapshot {
+        state,
+        total_cost,
+        total_steps,
+        attempts_total,
+        transition_rng,
+    };
+    let mut final_attempt_steps = 0u32;
+
+    for _ in 0..max_steps {
+        if graph.is_goal[state] {
+            break;
+        }
+
+        let act = solved.policy[state];
+        if act == ACTION_NONE {
+            break;
+        }
+
+        if act == ACTION_SALVAGE {
+            let credit = graph.salvage_value[state];
+            if !credit.is_finite() {
+                break;
+            }
+            total_cost -= credit;
+            *currency_counts
+                .entry(CraftCurrency::SalvageCredit)
+                .or_insert(0.0) -= credit;
+            total_steps += 1;
+            attempts_total += 1;
+            state = graph.start_state as usize;
+            attempt_start = AttemptStartSnapshot {
+                state,
+                total_cost,
+                total_steps,
+                attempts_total,
+                transition_rng,
+            };
+            final_attempt_steps = 0;
+            continue;
+        }
+
+        let act_idx = act as usize;
+        if act_idx >= graph.actions.len() {
+            break;
+        }
+
+        let action = &graph.actions[act_idx];
+        let cid = action.currency_id.as_usize();
+        let step_cost = built.currency_monetary_cost(cid) * action.currency_qty;
+        total_cost += step_cost;
+        for &(cur, qty) in built.currency_components(cid) {
+            *currency_counts.entry(cur).or_insert(0.0) += qty * action.currency_qty;
+        }
+
+        let (next_state, _) =
+            sim_step_transition(built, solved, state, act_idx, &mut transition_rng);
+
+        let action_id_str = built.action_id(act_idx).unwrap_or("craft");
+        let is_internal_hub_entry = action_id_str == "enter_market";
+        let is_restart = !is_internal_hub_entry
+            && (built.is_hub_market_state(next_state as u32)
+                || built.is_start_state(next_state as u32)
+                || matches!(action_id_str, "restart" | "sell_and_restart"));
+
+        if is_internal_hub_entry {
+            state = next_state;
+            continue;
+        }
+
+        total_steps += 1;
+
+        if is_restart {
+            attempts_total += 1;
+            state = next_state;
+            attempt_start = AttemptStartSnapshot {
+                state,
+                total_cost,
+                total_steps,
+                attempts_total,
+                transition_rng,
+            };
+            final_attempt_steps = 0;
+            continue;
+        }
+
+        final_attempt_steps += 1;
+        state = next_state;
+    }
+
+    let completed = graph.is_goal[state];
+    let need_replay = (record_trace || materialize_final) && final_attempt_steps > 0;
+    let mut trace_deque: VecDeque<SimTraceStep> = if record_trace {
+        VecDeque::with_capacity((final_attempt_steps as usize).min(MAX_SINGLE_TRACE_STEPS_DISPLAY))
     } else {
-        Vec::new()
+        VecDeque::new()
     };
     let mut trace_truncated = false;
     let mut concrete_affixes: Vec<ConcreteAffix> = Vec::new();
@@ -5788,215 +5661,53 @@ fn simulate_policy_rollout(
         ctx.render_affix_lines(&tmp)
     };
 
-    for _ in 0..max_steps {
-        if graph.is_goal[state] {
-            let final_affix_lines = if materialize_final {
-                render_lines(current_rarity, &concrete_affixes)
-            } else {
-                Vec::new()
-            };
-            return RolloutResult {
-                completed: true,
-                hit_step_limit: false,
-                attempts_total,
-                total_steps,
-                total_cost_ex: total_cost,
-                currency_counts,
-                trace_truncated,
-                trace: current_attempt_trace,
-                final_affix_lines,
-            };
-        }
+    // Pass 2: Deterministically replay ONLY the final attempt from `attempt_start` into a
+    // fixed-size `VecDeque` ring buffer capped to the LAST `MAX_SINGLE_TRACE_STEPS_DISPLAY` frames
+    // so long winning attempts ALWAYS preserve the tail including the final `is_goal == true` frame!
+    if need_replay {
+        let mut r_state = attempt_start.state;
+        let mut r_cost = attempt_start.total_cost;
+        let mut r_steps = attempt_start.total_steps;
+        let r_attempts = attempt_start.attempts_total;
+        let mut r_rng = attempt_start.transition_rng;
+        let mut replayed_steps = 0u32;
+        let mut guard_iters = 0u32;
+        let keep_from_step =
+            final_attempt_steps.saturating_sub(MAX_SINGLE_TRACE_STEPS_DISPLAY as u32);
 
-        let act = solved.policy[state];
-        if act == ACTION_NONE {
-            return RolloutResult {
-                completed: false,
-                hit_step_limit: true,
-                attempts_total,
-                total_steps,
-                total_cost_ex: total_cost,
-                currency_counts,
-                trace_truncated,
-                trace: current_attempt_trace,
-                final_affix_lines: Vec::new(),
-            };
-        }
-
-        if act == ACTION_SALVAGE {
-            let credit = graph.salvage_value[state];
-            if !credit.is_finite() {
-                return RolloutResult {
-                    completed: false,
-                    hit_step_limit: true,
-                    attempts_total,
-                    total_steps,
-                    total_cost_ex: total_cost,
-                    currency_counts,
-                    trace_truncated,
-                    trace: current_attempt_trace,
-                    final_affix_lines: Vec::new(),
-                };
+        while replayed_steps < final_attempt_steps && guard_iters < max_steps {
+            guard_iters += 1;
+            if graph.is_goal[r_state] {
+                break;
             }
-            total_cost -= credit;
-            *currency_counts
-                .entry(CraftCurrency::SalvageCredit)
-                .or_insert(0.0) -= credit;
-            total_steps += 1;
-            attempts_total += 1;
-            state = graph.start_state as usize;
-            concrete_affixes.clear();
-            current_rarity = Rarity::Normal;
-            if record_trace {
-                current_attempt_trace.clear();
-                trace_truncated = false;
+            let act = solved.policy[r_state];
+            if act == ACTION_NONE || act == ACTION_SALVAGE {
+                break;
             }
-            continue;
-        }
-
-        let act_idx = act as usize;
-        if act_idx >= graph.actions.len() {
-            return RolloutResult {
-                completed: false,
-                hit_step_limit: true,
-                attempts_total,
-                total_steps,
-                total_cost_ex: total_cost,
-                currency_counts,
-                trace_truncated,
-                trace: current_attempt_trace,
-                final_affix_lines: Vec::new(),
-            };
-        }
-
-        let action = &graph.actions[act_idx];
-        let cid = action.currency_id.as_usize();
-        let step_cost = built.currency_monetary_cost(cid) * action.currency_qty;
-        total_cost += step_cost;
-        for &(cur, qty) in built.currency_components(cid) {
-            *currency_counts.entry(cur).or_insert(0.0) += qty * action.currency_qty;
-        }
-
-        let outcomes = graph.action_outcomes(action);
-        let mut used_echo_reroll = false;
-        let mut next_state = match action.kind {
-            ActionKind::Stochastic => sim_sample_stochastic(outcomes, &mut transition_rng),
-            ActionKind::DesecrationChoose3 => sim_sample_desecration(
-                outcomes,
-                None,
-                &solved.values,
-                &solved.tie_ranks,
-                &mut transition_rng,
-            ),
-            ActionKind::DesecrationChoose3Echo => {
-                let first = sim_sample_desecration(
-                    outcomes,
-                    None,
-                    &solved.values,
-                    &solved.tie_ranks,
-                    &mut transition_rng,
-                );
-                let thresh = solved
-                    .echo_thresholds
-                    .get(state)
-                    .copied()
-                    .unwrap_or(f64::INFINITY);
-                if thresh.is_finite() && solved.values[first] > thresh {
-                    used_echo_reroll = true;
-                    sim_sample_desecration(
-                        outcomes,
-                        None,
-                        &solved.values,
-                        &solved.tie_ranks,
-                        &mut transition_rng,
-                    )
-                } else {
-                    first
-                }
+            let act_idx = act as usize;
+            if act_idx >= graph.actions.len() {
+                break;
             }
-            ActionKind::DesecrationChoose3Lich { lich_count } => sim_sample_desecration(
-                outcomes,
-                Some(usize::from(lich_count)),
-                &solved.values,
-                &solved.tie_ranks,
-                &mut transition_rng,
-            ),
-            ActionKind::DesecrationChoose3LichEcho { lich_count } => {
-                let lc = Some(usize::from(lich_count));
-                let first = sim_sample_desecration(
-                    outcomes,
-                    lc,
-                    &solved.values,
-                    &solved.tie_ranks,
-                    &mut transition_rng,
-                );
-                let thresh = solved
-                    .echo_thresholds
-                    .get(state)
-                    .copied()
-                    .unwrap_or(f64::INFINITY);
-                if thresh.is_finite() && solved.values[first] > thresh {
-                    used_echo_reroll = true;
-                    sim_sample_desecration(
-                        outcomes,
-                        lc,
-                        &solved.values,
-                        &solved.tie_ranks,
-                        &mut transition_rng,
-                    )
-                } else {
-                    first
-                }
+
+            let action = &graph.actions[act_idx];
+            let step_cost =
+                built.currency_monetary_cost(action.currency_id.as_usize()) * action.currency_qty;
+            r_cost += step_cost;
+
+            let (next_state, used_echo_reroll) =
+                sim_step_transition(built, solved, r_state, act_idx, &mut r_rng);
+            let action_id_str = built.action_id(act_idx).unwrap_or("craft");
+            if action_id_str == "enter_market" {
+                r_state = next_state;
+                continue;
             }
-        };
 
-        // Fold internal synthetic `resolve_desecration_roll` state seamlessly into this reveal step!
-        if built.is_resolve_desecration_roll_state(next_state as u32) {
-            let res_act = solved.policy[next_state];
-            if res_act != ACTION_NONE
-                && res_act != ACTION_SALVAGE
-                && (res_act as usize) < graph.actions.len()
-            {
-                let res_action = &graph.actions[res_act as usize];
-                let res_outcomes = graph.action_outcomes(res_action);
-                next_state = sim_sample_stochastic(res_outcomes, &mut transition_rng);
-            }
-        }
+            r_steps += 1;
+            replayed_steps += 1;
+            let is_goal = graph.is_goal[next_state];
 
-        let action_id_str = built.action_id(act_idx).unwrap_or("craft");
-        let is_internal_hub_entry = action_id_str == "enter_market";
-        let is_restart = !is_internal_hub_entry
-            && (built.is_hub_market_state(next_state as u32)
-                || built.is_start_state(next_state as u32)
-                || matches!(action_id_str, "restart" | "sell_and_restart"));
-        let is_goal = graph.is_goal[next_state];
-
-        if is_internal_hub_entry {
-            state = next_state;
-            continue;
-        }
-
-        total_steps += 1;
-
-        if is_restart {
-            attempts_total += 1;
-            concrete_affixes.clear();
-            current_rarity = Rarity::Normal;
-            if record_trace {
-                current_attempt_trace.clear();
-                trace_truncated = false;
-            }
-            state = next_state;
-            continue;
-        }
-
-        if record_trace || materialize_final {
-            let mut display_rng = SplitMix64::from_display_coords(
-                base_seed,
-                rollout_idx,
-                attempts_total,
-                total_steps,
-            );
+            let mut display_rng =
+                SplitMix64::from_display_coords(base_seed, rollout_idx, r_attempts, r_steps);
             if is_goal {
                 let (fin_rarity, fin_affs) = concretize_goal_item(
                     &concrete_affixes,
@@ -6029,43 +5740,47 @@ fn simulate_policy_rollout(
                     &mut display_rng,
                 );
             }
-        }
 
-        if record_trace && !is_internal_hub_entry {
-            if current_attempt_trace.len() < MAX_SINGLE_TRACE_STEPS_DISPLAY {
-                let (name_en, name_ru) = built
-                    .action_names(act_idx)
-                    .unwrap_or((action_id_str, action_id_str));
-                let note_ru = if is_goal {
-                    "Цель достигнута!".to_owned()
-                } else if used_echo_reroll {
-                    "Сработал реролл Эха Бездны (выбран лучший исход из 2-го набора).".to_owned()
+            if record_trace {
+                if replayed_steps <= keep_from_step {
+                    trace_truncated = true;
                 } else {
-                    String::new()
-                };
-                current_attempt_trace.push(SimTraceStep {
-                    step_index: (current_attempt_trace.len() + 1) as u32,
-                    action_id: action_id_str.to_owned(),
-                    action_name_en: name_en.to_owned(),
-                    action_name_ru: name_ru.to_owned(),
-                    icon_files: ctx.icons_for(action_id_str),
-                    step_cost_ex: step_cost,
-                    cumulative_cost_ex: total_cost,
-                    rarity: current_rarity,
-                    affix_lines: render_lines(current_rarity, &concrete_affixes),
-                    is_goal,
-                    is_restart: false,
-                    note_ru,
-                });
-            } else {
-                trace_truncated = true;
+                    if trace_deque.len() == MAX_SINGLE_TRACE_STEPS_DISPLAY {
+                        trace_deque.pop_front();
+                        trace_truncated = true;
+                    }
+                    let (name_en, name_ru) = built
+                        .action_names(act_idx)
+                        .unwrap_or((action_id_str, action_id_str));
+                    let note_ru = if is_goal {
+                        "Цель достигнута!".to_owned()
+                    } else if used_echo_reroll {
+                        "Сработал реролл Эха Бездны (выбран лучший исход из 2-го набора)."
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                    trace_deque.push_back(SimTraceStep {
+                        step_index: replayed_steps,
+                        action_id: action_id_str.to_owned(),
+                        action_name_en: name_en.to_owned(),
+                        action_name_ru: name_ru.to_owned(),
+                        icon_files: ctx.icons_for(action_id_str),
+                        step_cost_ex: step_cost,
+                        cumulative_cost_ex: r_cost,
+                        rarity: current_rarity,
+                        affix_lines: render_lines(current_rarity, &concrete_affixes),
+                        is_goal,
+                        is_restart: false,
+                        note_ru,
+                    });
+                }
             }
-        }
 
-        state = next_state;
+            r_state = next_state;
+        }
     }
 
-    let completed = graph.is_goal[state];
     let final_affix_lines = if completed && materialize_final {
         render_lines(current_rarity, &concrete_affixes)
     } else {
@@ -6079,7 +5794,7 @@ fn simulate_policy_rollout(
         total_cost_ex: total_cost,
         currency_counts,
         trace_truncated,
-        trace: current_attempt_trace,
+        trace: Vec::from(trace_deque),
         final_affix_lines,
     }
 }
@@ -6254,7 +5969,82 @@ pub fn run_strategy_simulation_resolved(
         .build()
         .map_err(|e| AppError::Internal(format!("failed to build rayon pool: {e}")))?;
 
-    let solved = solve_requested_strategy_policy(&mut built, &cfg, strategy_kind, &rayon_pool)?;
+    let solved = solve_strategy_policy_for_kind(&mut built, &cfg, strategy_kind, &rayon_pool)?;
+    run_strategy_simulation_with_policy(
+        req,
+        solve_req,
+        class_spec.id,
+        best_base_id,
+        effective_ilvl,
+        &built,
+        &pool,
+        &cfg,
+        &solved,
+        Some(&rayon_pool),
+        catalog,
+        weights,
+        prices,
+        data_dir,
+    )
+}
+
+/// Instant cached strategy simulation running directly against a pre-solved [`BuiltWandGraph`]
+/// and [`CachedStrategyPolicy`] from `SolvedGraphCache` without rebuilding or re-solving.
+///
+/// # Errors
+/// Returns [`AppError`] if building the simulator display context or PRNG seed fails.
+#[allow(clippy::too_many_arguments)]
+pub fn run_strategy_simulation_cached(
+    req: &SimStrategyRequest,
+    solve_req: &SolveRequest,
+    item_class_id: &str,
+    best_base_id: u16,
+    effective_ilvl: u8,
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cfg: &CraftSolveConfig,
+    solved: &CachedStrategyPolicy,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+) -> Result<SimStrategyResponse, AppError> {
+    run_strategy_simulation_with_policy(
+        req,
+        solve_req,
+        item_class_id,
+        best_base_id,
+        effective_ilvl,
+        built,
+        pool,
+        cfg,
+        solved,
+        None,
+        catalog,
+        weights,
+        prices,
+        data_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_strategy_simulation_with_policy(
+    req: &SimStrategyRequest,
+    solve_req: &SolveRequest,
+    item_class_id: &str,
+    best_base_id: u16,
+    effective_ilvl: u8,
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cfg: &CraftSolveConfig,
+    solved: &CachedStrategyPolicy,
+    existing_rayon_pool: Option<&rayon::ThreadPool>,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+) -> Result<SimStrategyResponse, AppError> {
+    let strategy_kind = req.strategy_kind.unwrap_or(solved.kind);
     let seed_used = resolve_seed(req.seed)?;
     let max_steps = req
         .max_steps_per_run
@@ -6270,12 +6060,12 @@ pub fn run_strategy_simulation_resolved(
         mirrored: false,
         astrid_socketed: false,
         has_open_augment_socket: false,
-        can_add_augment_socket: item_class_supports_astrid(class_spec.id),
+        can_add_augment_socket: item_class_supports_astrid(item_class_id),
     });
     dummy_item.base_id = Some(best_base_id);
     dummy_item.ilvl = Some(effective_ilvl);
     let sim_ctx = build_sim_context(
-        Some(class_spec.id),
+        Some(item_class_id),
         Some(best_base_id),
         Some(effective_ilvl),
         &dummy_item,
@@ -6300,10 +6090,10 @@ pub fn run_strategy_simulation_resolved(
     let (single_trace, batch) = match req.mode {
         SimStrategyMode::SingleTrace => {
             let res = simulate_policy_rollout(
-                &built,
-                &pool,
+                built,
+                pool,
                 &sim_ctx,
-                &solved,
+                solved,
                 initial_current_item,
                 seed_used,
                 0,
@@ -6311,7 +6101,7 @@ pub fn run_strategy_simulation_resolved(
                 true,
                 true,
             );
-            let currency_spent = format_currency_spent(&res.currency_counts, 1.0, &pool, &sim_ctx);
+            let currency_spent = format_currency_spent(&res.currency_counts, 1.0, pool, &sim_ctx);
             (
                 Some(SimSingleTraceSummary {
                     goal_achieved: res.completed,
@@ -6329,16 +6119,30 @@ pub fn run_strategy_simulation_resolved(
             )
         }
         SimStrategyMode::Batch { runs } => {
+            let owned_pool;
+            let rayon_pool = if let Some(p) = existing_rayon_pool {
+                p
+            } else {
+                owned_pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(
+                        std::thread::available_parallelism()
+                            .map_or(2, std::num::NonZeroUsize::get)
+                            .clamp(1, 8),
+                    )
+                    .build()
+                    .map_err(|e| AppError::Internal(format!("failed to build rayon pool: {e}")))?;
+                &owned_pool
+            };
             let n_runs = runs.clamp(1, MAX_BATCH_RUNS);
             let results: Vec<RolloutResult> = rayon_pool.install(|| {
                 (0..n_runs)
                     .into_par_iter()
                     .map(|idx| {
                         simulate_policy_rollout(
-                            &built,
-                            &pool,
+                            built,
+                            pool,
                             &sim_ctx,
-                            &solved,
+                            solved,
                             initial_current_item,
                             seed_used,
                             u64::from(idx),
@@ -6400,10 +6204,10 @@ pub fn run_strategy_simulation_resolved(
             let luckiest_final_affixes = if let Some((best_run_idx, _)) = luckiest_idx {
                 // Deterministically replay only the single luckiest run to materialize concrete affixes!
                 simulate_policy_rollout(
-                    &built,
-                    &pool,
+                    built,
+                    pool,
                     &sim_ctx,
-                    &solved,
+                    solved,
                     initial_current_item,
                     seed_used,
                     best_run_idx as u64,
@@ -6417,7 +6221,7 @@ pub fn run_strategy_simulation_resolved(
             };
 
             let currency_avg_spent =
-                format_currency_spent(&combined_currencies, f64::from(n_runs), &pool, &sim_ctx);
+                format_currency_spent(&combined_currencies, f64::from(n_runs), pool, &sim_ctx);
 
             (
                 None,
@@ -6452,16 +6256,16 @@ pub fn run_strategy_simulation_resolved(
         graph_states_used: built.graph.states.len(),
         graph_max_states: cfg.max_states,
         graph_truncated: built.truncated && !built.certified_optimal,
-        theoretical_expected_ex: solved.expected_cost_monetary,
-        theoretical_p50_ex: if solved.mc_p50.is_finite() {
-            solved.mc_p50
+        theoretical_expected_ex: solved.expected_cost,
+        theoretical_p50_ex: if solved.p50.is_finite() {
+            solved.p50
         } else {
-            solved.expected_cost_monetary
+            solved.expected_cost
         },
-        theoretical_p90_ex: if solved.mc_p90.is_finite() {
-            solved.mc_p90
+        theoretical_p90_ex: if solved.p90.is_finite() {
+            solved.p90
         } else {
-            solved.expected_cost_monetary
+            solved.expected_cost
         },
         single_trace,
         batch,
@@ -7191,6 +6995,7 @@ mod tests {
                 mode: SimStrategyMode::SingleTrace,
                 seed: Some(777_001),
                 max_steps_per_run: Some(5_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -7205,6 +7010,7 @@ mod tests {
                 mode: SimStrategyMode::Batch { runs: 1 },
                 seed: Some(777_001),
                 max_steps_per_run: Some(5_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -7266,6 +7072,7 @@ mod tests {
                 mode: SimStrategyMode::SingleTrace,
                 seed: Some(42),
                 max_steps_per_run: Some(1_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -7300,6 +7107,7 @@ mod tests {
                     mode: SimStrategyMode::SingleTrace,
                     seed: Some(s),
                     max_steps_per_run: Some(1_000),
+                    cached_solve_id: None,
                 },
                 &catalog,
                 &[],
@@ -7352,14 +7160,14 @@ mod tests {
             .build()
             .unwrap();
         let sim_risk =
-            solve_requested_strategy_policy(&mut built_sim, &cfg, StrategyKind::RiskAverse, &rpool)
+            solve_strategy_policy_for_kind(&mut built_sim, &cfg, StrategyKind::RiskAverse, &rpool)
                 .unwrap();
         assert_eq!(
             sim_risk.risk_theta, solve_risk.risk_theta,
             "Auto-Tester RiskAverse theta must match /api/solve trade-adjusted theta exactly"
         );
         assert!(
-            (sim_risk.expected_cost_monetary - solve_risk.expected_cost).abs() < 1e-6,
+            (sim_risk.expected_cost - solve_risk.expected_cost).abs() < 1e-6,
             "Auto-Tester RiskAverse expected cost must match /api/solve"
         );
 
@@ -7381,6 +7189,7 @@ mod tests {
                     mode: SimStrategyMode::SingleTrace,
                     seed: Some(777),
                     max_steps_per_run: Some(2_000),
+                    cached_solve_id: None,
                 },
                 &catalog,
                 &[],
@@ -7580,6 +7389,7 @@ mod tests {
                     mode: SimStrategyMode::SingleTrace,
                     seed: Some(seed),
                     max_steps_per_run: Some(500),
+                    cached_solve_id: None,
                 },
                 &catalog,
                 &[],
@@ -7974,6 +7784,7 @@ mod tests {
                 mode: SimStrategyMode::SingleTrace,
                 seed: Some(12345),
                 max_steps_per_run: Some(1_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -7997,6 +7808,7 @@ mod tests {
                 mode: SimStrategyMode::SingleTrace,
                 seed: Some(12345),
                 max_steps_per_run: Some(1_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -8088,6 +7900,7 @@ mod tests {
                 mode: SimStrategyMode::SingleTrace,
                 seed: Some(1),
                 max_steps_per_run: Some(1_000),
+                cached_solve_id: None,
             },
             &catalog,
             &[],
@@ -9551,6 +9364,172 @@ mod tests {
         assert!(
             !winners.is_empty(),
             "Greater Omen winners must compute cleanly with min_roll_value = i32::MIN"
+        );
+    }
+
+    #[test]
+    fn long_cyclic_winning_attempt_keeps_last_200_frames_including_goal() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir();
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+
+        let spell_dmg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let cast_speed = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+        let spell_t1 = spell_dmg.tiers.iter().find(|t| t.tier == 1).unwrap();
+        let cast_t1 = cast_speed.tiers.iter().find(|t| t.tier == 1).unwrap();
+        let spell_min = spell_t1.stats[0].min;
+        let spell_max = spell_t1.stats[0].max;
+        let cast_min = cast_t1.stats[0].min;
+        let cast_max = cast_t1.stats[0].max;
+        assert!(spell_max > spell_min && cast_max > cast_min);
+
+        let base_id = dto.bases[0].base_id;
+        let mut solve_req: SolveRequest = serde_json::from_str("{}").unwrap();
+        solve_req.item_class = Some("Wand".to_owned());
+        solve_req.allowed_base_ids = vec![base_id];
+        solve_req.ilvl = 82;
+        solve_req.auto_base = false;
+        solve_req.auto_ilvl = false;
+        solve_req.allow_fracturing = false;
+        solve_req.allow_desecration = false;
+        solve_req.allow_hinekora_lock = false;
+        solve_req.white_base_price_ex = Some(1_000_000.0);
+        solve_req.max_states = 4_000;
+        // Require exact max roll on BOTH T1 Spell Damage and T1 Cast Speed so pure cyclic Divine
+        // orb rerolls on the starting item have low per-step hit rate (~1/180) without restarting!
+        solve_req.required = vec![
+            SolveModReqInput {
+                mod_group: spell_dmg.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(spell_max),
+            },
+            SolveModReqInput {
+                mod_group: cast_speed.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(cast_max),
+            },
+        ];
+        solve_req.current_item = Some(CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: spell_dmg.mod_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(spell_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: cast_speed.mod_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(cast_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        });
+
+        // Build & solve once, then find a deterministic seed with a >200-step single-attempt win.
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &solve_req,
+            base_id,
+            Some(82),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let mut built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let rpool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let solved =
+            solve_strategy_policy_for_kind(&mut built, &cfg, StrategyKind::Cheapest, &rpool)
+                .unwrap();
+
+        let mut verified_long_attempt = false;
+        for seed in 1u64..100 {
+            let resp = run_strategy_simulation_cached(
+                &SimStrategyRequest {
+                    solve_request: solve_req.clone(),
+                    strategy_kind: Some(StrategyKind::Cheapest),
+                    mode: SimStrategyMode::SingleTrace,
+                    seed: Some(seed),
+                    max_steps_per_run: Some(10_000),
+                    cached_solve_id: None,
+                },
+                &solve_req,
+                "Wand",
+                base_id,
+                82,
+                &built,
+                &pool,
+                &cfg,
+                &solved,
+                &catalog,
+                &[],
+                &prices,
+                &tmp,
+            )
+            .unwrap();
+            let tr = resp.single_trace.unwrap();
+            if tr.goal_achieved && tr.attempts_total == 1 && tr.total_steps > 200 {
+                assert!(
+                    tr.trace_truncated,
+                    "seed={seed}: >200-step attempt must flag trace_truncated"
+                );
+                assert_eq!(
+                    tr.trace.len(),
+                    MAX_SINGLE_TRACE_STEPS_DISPLAY,
+                    "seed={seed}: ring buffer must preserve exactly LAST 200 frames"
+                );
+                let last = tr.trace.last().unwrap();
+                assert!(
+                    last.is_goal,
+                    "seed={seed}: last preserved frame MUST be the GOAL frame!"
+                );
+                assert_eq!(
+                    last.step_index, tr.total_steps,
+                    "seed={seed}: last frame step_index must match final attempt step count"
+                );
+                assert_eq!(
+                    tr.trace[0].step_index,
+                    tr.total_steps - (MAX_SINGLE_TRACE_STEPS_DISPLAY as u32) + 1,
+                    "seed={seed}: first frame step_index must start at total_steps - 199"
+                );
+                verified_long_attempt = true;
+                break;
+            }
+        }
+        assert!(
+            verified_long_attempt,
+            "expected at least one deterministic seed in 1..100 to take >200 cyclic Divine steps"
         );
     }
 }

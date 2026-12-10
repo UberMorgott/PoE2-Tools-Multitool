@@ -8,6 +8,7 @@ import {
   computeLiveItemSig,
   defaultDesecSlots,
   deriveHistoryStatus,
+  isWhiteBasePlanStep,
 } from '../sessionPersistence';
 import type {
   ClipboardMatchResponse,
@@ -21,12 +22,16 @@ import type {
   CustomEntryOfferInput,
   DesecrationOfferInput,
   ModLangMode,
+  OfferTradePreviewDto,
   PlanStep,
   Provenance,
   Rarity,
   SolveRequest,
   SolveResponse,
+  StrategyKind,
   StrategyReport,
+  TradeCandidateCheckDto,
+  TradeListingPreview,
   WandCatalogDto,
   WandModFamilyDto,
   WizardDesecSlotDraft,
@@ -39,6 +44,7 @@ const props = defineProps<{
   solveRequest: SolveRequest;
   solveResponse: SolveResponse;
   solveRunId: number;
+  activeStrategyKind: StrategyKind;
   catalog: WandCatalogDto;
   modLang: ModLangMode;
   mode: 'scratch' | 'continue';
@@ -101,6 +107,7 @@ const desecSlots = ref<DesecSlotDraft[]>([
 // Version guards to prevent stale outcomes, duplicate paste sync, or stale Desecration clicks
 const itemVersion = ref(0);
 const stepRespVersion = ref(-1);
+const stepRespStrategyKind = ref<StrategyKind | null>(null);
 const desecFormVersion = ref(0);
 const desecEvaluatedVersion = ref(-1);
 
@@ -111,6 +118,7 @@ let activeController: AbortController | null = null;
 let lastAppliedClipboardObj: ClipboardMatchResponse | null = null;
 let lastInitializedRunId = -1;
 let lastAppliedRestoreSeq = -1;
+let lastHandledStrategyKind: StrategyKind = props.activeStrategyKind;
 let hasRestoredSession = false;
 let restoreDepth = 0;
 let progressDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -143,8 +151,24 @@ const divRate = computed(
   () => stepResp.value?.divine_to_exalted ?? sessionSolveResponse.value.divine_to_exalted ?? 120,
 );
 
+function strategyShortLabel(kind: StrategyKind): string {
+  switch (kind) {
+    case 'Cheapest':
+      return 'Дешевле';
+    case 'Balanced':
+      return 'Баланс';
+    case 'Fastest':
+      return 'Быстрее';
+    case 'RiskAverse':
+      return 'Осторожно';
+    case 'BudgetSafe':
+      return 'В бюджет';
+  }
+}
+
 const masterStrategy = computed<StrategyReport | null>(
   () =>
+    sessionSolveResponse.value.report.strategies.find((s) => s.kind === props.activeStrategyKind) ??
     sessionSolveResponse.value.report.strategies.find((s) => s.kind === 'Cheapest') ??
     sessionSolveResponse.value.report.strategies[0] ??
     null,
@@ -156,9 +180,21 @@ const primaryStep1 = computed<PlanStep | null>(() => {
   return strategy.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
 });
 
+const step1IsWhiteBase = computed(() => {
+  if (sessionSolveRequest.value.current_item) return false;
+  return isWhiteBasePlanStep(primaryStep1.value);
+});
+
+const step1IsSpecialTradeStarter = computed(() => {
+  if (sessionSolveRequest.value.current_item) return false;
+  const st = primaryStep1.value;
+  if (!st || isWhiteBasePlanStep(st)) return false;
+  return Boolean(st.entry_offer_id || st.action_id.startsWith('buy_') || st.trade_browser_url);
+});
+
 const matchedStep1Offer = computed<CustomEntryOfferInput | null>(() => {
   const oid = primaryStep1.value?.entry_offer_id;
-  if (!oid) return null;
+  if (!oid || step1IsWhiteBase.value) return null;
   return sessionSolveRequest.value.entry_offers.find((o) => o.id === oid) ?? null;
 });
 
@@ -167,7 +203,7 @@ const knownWhiteBaseUnitPriceEx = computed<number | null>(() => {
   // Strictly bind only to explicit `white_base` steps so non-white Trade2/TradeTab lot prices
   // (which also share the `entry-base` breakdown slug) can NEVER be mistaken for white-base cost.
   for (const strategy of resp.report.strategies) {
-    const stepWhite = strategy.plan_steps.find((s) => s.entry_offer_id === 'white_base');
+    const stepWhite = strategy.plan_steps.find((s) => isWhiteBasePlanStep(s));
     if (stepWhite && Number.isFinite(stepWhite.step_cost) && stepWhite.step_cost >= 0) {
       return stepWhite.step_cost;
     }
@@ -182,38 +218,82 @@ const isRestartPriceValid = computed(
     restartBasePriceInput.value >= 0,
 );
 
-const step1TradeUrl = computed(() => {
-  if (isRestartBuy.value) return null;
-  return (
-    sessionSolveResponse.value.step1_trade_browser_url ??
-    primaryStep1.value?.trade_browser_url ??
-    null
-  );
+const primaryStrategy0OfferId = computed<string | null>(() => {
+  const s0 = sessionSolveResponse.value.report.strategies[0];
+  const st0 = s0?.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
+  return st0?.entry_offer_id ?? null;
+});
+
+const matchedStep1OfferPreview = computed<OfferTradePreviewDto | null>(() => {
+  if (isRestartBuy.value || !step1IsSpecialTradeStarter.value) return null;
+  const oid = primaryStep1.value?.entry_offer_id;
+  if (!oid) return null;
+  return sessionSolveResponse.value.step1_offer_previews?.[oid] ?? null;
+});
+
+const matchedStep1TradeCheck = computed<TradeCandidateCheckDto | null>(() => {
+  if (isRestartBuy.value || !step1IsSpecialTradeStarter.value) return null;
+  const oid = primaryStep1.value?.entry_offer_id;
+  if (!oid) return null;
+  return (sessionSolveResponse.value.trade_market_checks ?? []).find((c) => c.offer_id === oid) ?? null;
+});
+
+const step1TradeListing = computed<TradeListingPreview | null>(() => {
+  if (isRestartBuy.value || !step1IsSpecialTradeStarter.value) return null;
+  if (matchedStep1OfferPreview.value?.listing) {
+    return matchedStep1OfferPreview.value.listing;
+  }
+  if (matchedStep1TradeCheck.value?.top_listings?.length) {
+    return matchedStep1TradeCheck.value.top_listings[0];
+  }
+  const oid = primaryStep1.value?.entry_offer_id ?? null;
+  if (oid && primaryStrategy0OfferId.value === oid) {
+    return sessionSolveResponse.value.step1_trade_listing ?? null;
+  }
+  return null;
+});
+
+const step1TradeUrl = computed<string | null>(() => {
+  if (isRestartBuy.value || !step1IsSpecialTradeStarter.value) return null;
+  if (matchedStep1OfferPreview.value?.browser_url) {
+    return matchedStep1OfferPreview.value.browser_url;
+  }
+  if (primaryStep1.value?.trade_browser_url) {
+    return primaryStep1.value.trade_browser_url;
+  }
+  if (matchedStep1TradeCheck.value?.browser_url) {
+    return matchedStep1TradeCheck.value.browser_url;
+  }
+  const oid = primaryStep1.value?.entry_offer_id ?? null;
+  if (oid && primaryStrategy0OfferId.value === oid) {
+    return sessionSolveResponse.value.step1_trade_browser_url ?? null;
+  }
+  return null;
 });
 
 const step1IsFinishedBuy = computed(() => {
-  if (isRestartBuy.value) return false;
+  if (isRestartBuy.value || !step1IsSpecialTradeStarter.value) return false;
   if (matchedStep1Offer.value?.kind === 'FinishedItem') return true;
+  if (matchedStep1OfferPreview.value?.kind === 'FinishedItem') return true;
+  if (matchedStep1TradeCheck.value?.kind === 'FinishedItem') return true;
   return Boolean(primaryStep1.value?.branches.some((b) => b.is_goal));
 });
 
 const step1HasUnparsedTradeListing = computed(
   () =>
     !isRestartBuy.value &&
-    Boolean(sessionSolveResponse.value.step1_trade_listing) &&
+    step1IsSpecialTradeStarter.value &&
+    !step1IsFinishedBuy.value &&
     !matchedStep1Offer.value,
 );
 
-const step1IsMarketBuy = computed(() => {
-  if (sessionMode.value === 'continue' && sessionSolveRequest.value.current_item) return false;
-  const st = primaryStep1.value;
-  if (!st) return false;
-  return Boolean(
-    st.entry_offer_id ||
-      st.action_id.startsWith('buy_') ||
-      sessionSolveResponse.value.step1_trade_browser_url,
-  );
-});
+const showWhiteBaseInHandPill = computed(
+  () =>
+    !sessionSolveRequest.value.current_item &&
+    !step1IsSpecialTradeStarter.value &&
+    phase.value !== 'buy_base' &&
+    liveItem.value !== null,
+);
 
 const backendActionIsDesecration = computed(() => {
   const aid = stepResp.value?.action_id?.toLowerCase() ?? '';
@@ -229,7 +309,10 @@ const isDesecrationPanelVisible = computed(
 );
 
 const isStepRespFresh = computed(
-  () => stepResp.value !== null && stepRespVersion.value === itemVersion.value,
+  () =>
+    stepResp.value !== null &&
+    stepRespVersion.value === itemVersion.value &&
+    stepRespStrategyKind.value === props.activeStrategyKind,
 );
 
 const freshDesecrationRankings = computed<CopilotDesecrationRank[]>(() => {
@@ -456,11 +539,13 @@ function buildProgressSnapshot(): CraftHistoryProgressPayload {
     : null;
   return {
     phase: phase.value,
+    strategy_kind: props.activeStrategyKind,
     is_restart_buy: isRestartBuy.value,
     live_item: curItem,
     live_item_sig: curSig,
     step_resp: savedStepResp,
     step_resp_item_sig: savedStepResp ? curSig : '',
+    step_resp_strategy_kind: savedStepResp ? stepRespStrategyKind.value : null,
     spent_ex: spentEx.value,
     step_count: stepCount.value,
     history: history.value.map((h) => ({ ...h, item: cloneItem(h.item) })),
@@ -526,6 +611,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
   pasteSeq += 1;
   activePasteId.value = 0;
   sessionCatalogSig = computeCatalogSig(props.catalog);
+  lastHandledStrategyKind = props.activeStrategyKind;
 
   beginRestoreGuard();
   try {
@@ -572,9 +658,16 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
 
     itemVersion.value += 1;
     const restoredSig = computeLiveItemSig(liveItem.value);
-    if (prog.step_resp && prog.step_resp_item_sig === restoredSig) {
+    const savedStrategyKind: StrategyKind =
+      prog.step_resp_strategy_kind ?? prog.strategy_kind ?? 'Cheapest';
+    if (
+      prog.step_resp &&
+      prog.step_resp_item_sig === restoredSig &&
+      savedStrategyKind === props.activeStrategyKind
+    ) {
       stepResp.value = prog.step_resp;
       stepRespVersion.value = itemVersion.value;
+      stepRespStrategyKind.value = savedStrategyKind;
       const expectedDesecSig = computeDesecFormSig(desecSlots.value);
       if (
         typeof prog.desec_evaluated_sig === 'string' &&
@@ -589,6 +682,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
     } else {
       stepResp.value = null;
       stepRespVersion.value = -1;
+      stepRespStrategyKind.value = null;
       desecEvaluatedVersion.value = -1;
     }
   } finally {
@@ -608,6 +702,7 @@ function setLiveItemAndBump(next: CurrentItemInput | null): void {
   activePasteId.value = 0;
   stepResp.value = null;
   stepRespVersion.value = -1;
+  stepRespStrategyKind.value = null;
 }
 
 async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<void> {
@@ -623,11 +718,13 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
   const seq = ++copilotSeq;
   const verAtCall = itemVersion.value;
   const formVerAtCall = desecFormVersion.value;
+  const strategyAtCall = props.activeStrategyKind;
   const isDesecEval = desecChoices.length > 0;
 
   if (!isDesecEval) {
     stepResp.value = null;
     stepRespVersion.value = -1;
+    stepRespStrategyKind.value = null;
   } else {
     desecEvaluatedVersion.value = -1;
   }
@@ -635,32 +732,28 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
   loading.value = true;
   errorMsg.value = '';
   try {
-    const cleanSolveReq: SolveRequest = {
-      ...sessionSolveRequest.value,
-      allowed_base_ids: liveItem.value.base_id
-        ? [liveItem.value.base_id]
-        : [sessionSolveResponse.value.best_base_id],
-      ilvl:
-        liveItem.value.ilvl ??
-        sessionSolveResponse.value.auto_ilvl_chosen ??
-        sessionSolveRequest.value.ilvl,
-      auto_base: false,
-      auto_ilvl: false,
-      check_trade_bases: false,
-    };
     const resp = await api.copilotStep(
       {
-        solve_request: cleanSolveReq,
+        solve_request: sessionSolveRequest.value,
         live_item: liveItem.value,
         desecration_choices: desecChoices,
+        cached_solve_id: sessionSolveResponse.value.solve_id ?? null,
+        strategy_kind: strategyAtCall,
       },
       ctrl.signal,
     );
-    if (seq !== copilotSeq || verAtCall !== itemVersion.value) return;
+    if (
+      seq !== copilotSeq ||
+      verAtCall !== itemVersion.value ||
+      strategyAtCall !== props.activeStrategyKind
+    ) {
+      return;
+    }
     if (isDesecEval && formVerAtCall !== desecFormVersion.value) return;
 
     stepResp.value = resp;
     stepRespVersion.value = verAtCall;
+    stepRespStrategyKind.value = strategyAtCall;
     if (isDesecEval) {
       desecEvaluatedVersion.value = formVerAtCall;
     }
@@ -674,6 +767,7 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
     if (!isDesecEval) {
       stepResp.value = null;
       stepRespVersion.value = -1;
+      stepRespStrategyKind.value = null;
     }
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -691,6 +785,7 @@ function initSession(emitChange = false): void {
   pasteSeq += 1;
   activePasteId.value = 0;
   lastInitializedRunId = props.solveRunId;
+  lastHandledStrategyKind = props.activeStrategyKind;
   hasRestoredSession = false;
   sessionCatalogSig = computeCatalogSig(props.catalog);
 
@@ -715,7 +810,8 @@ function initSession(emitChange = false): void {
     showManualOverride.value = false;
     resetDesecSlots();
 
-    if (sessionMode.value === 'continue' && sessionSolveRequest.value.current_item) {
+    // Priority 2: Ctrl+C continue-item session always starts from the pasted item.
+    if (sessionSolveRequest.value.current_item) {
       phase.value = 'crafting';
       setLiveItemAndBump(sessionSolveRequest.value.current_item);
       if (emitChange) emitProgressChanged(false);
@@ -723,15 +819,17 @@ function initSession(emitChange = false): void {
       return;
     }
 
-    if (step1IsMarketBuy.value) {
+    // Priority 4: Non-white Trade2 / custom starter keeps the buy-starter screen as Step 1.
+    if (step1IsSpecialTradeStarter.value) {
       phase.value = 'buy_base';
       setLiveItemAndBump(
-        matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : makeFreshWhiteBase(),
+        matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : null,
       );
       if (emitChange) emitProgressChanged(false);
       return;
     }
 
+    // Priority 3: Built-in white_base starts directly in crafting phase with clean white base in hand.
     phase.value = 'crafting';
     setLiveItemAndBump(makeFreshWhiteBase());
     if (emitChange) emitProgressChanged(false);
@@ -751,6 +849,18 @@ function confirmBoughtBase(asWhiteBase = false): void {
   if ((isRestartBuy.value || asWhiteBase) && !isRestartPriceValid.value) {
     errorMsg.value =
       'Укажите цену новой белой базы в Ex (можно ввести 0, если база уже есть в сундуке).';
+    return;
+  }
+  if (
+    !isRestartBuy.value &&
+    !asWhiteBase &&
+    step1IsSpecialTradeStarter.value &&
+    !step1IsFinishedBuy.value &&
+    !matchedStep1Offer.value
+  ) {
+    showManualOverride.value = true;
+    errorMsg.value =
+      'Скопируйте купленный предмет в игре через Ctrl+C (или вставьте ниже) — у этого лота нет предразобранных модов.';
     return;
   }
   const restartPrice = isRestartPriceValid.value ? Number(restartBasePriceInput.value) : 0;
@@ -786,6 +896,7 @@ function confirmBoughtBase(asWhiteBase = false): void {
       divine_to_exalted: divRate.value,
     };
     stepRespVersion.value = itemVersion.value;
+    stepRespStrategyKind.value = props.activeStrategyKind;
     emitProgressChanged(false);
     return;
   }
@@ -823,6 +934,7 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
       desecration_rankings: [],
     };
     stepRespVersion.value = itemVersion.value;
+    stepRespStrategyKind.value = props.activeStrategyKind;
     emitProgressChanged(false);
     return;
   }
@@ -916,6 +1028,7 @@ function applyDesecrationRank(rank: CopilotDesecrationRank): void {
       desecration_rankings: [],
     };
     stepRespVersion.value = itemVersion.value;
+    stepRespStrategyKind.value = props.activeStrategyKind;
     emitProgressChanged(false);
     return;
   }
@@ -1141,6 +1254,51 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => props.activeStrategyKind,
+  (nextKind) => {
+    if (nextKind === lastHandledStrategyKind) return;
+    lastHandledStrategyKind = nextKind;
+    if (phase.value === 'done') return;
+
+    const hasCraftedOrCustomItem = Boolean(
+      sessionSolveRequest.value.current_item ||
+        stepCount.value > 0 ||
+        history.value.length > 0 ||
+        (phase.value === 'crafting' && liveItem.value && liveItem.value.affixes.length > 0),
+    );
+    const isFreshScratchSession = !hasCraftedOrCustomItem && !isRestartBuy.value;
+
+    if (isFreshScratchSession) {
+      errorMsg.value = '';
+      resetDesecSlots();
+      if (step1IsSpecialTradeStarter.value) {
+        activeController?.abort();
+        copilotSeq += 1;
+        phase.value = 'buy_base';
+        setLiveItemAndBump(
+          matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : null,
+        );
+        emitProgressChanged(false);
+        return;
+      }
+      phase.value = 'crafting';
+      setLiveItemAndBump(makeFreshWhiteBase());
+      emitProgressChanged(false);
+      void fetchStep();
+      return;
+    }
+
+    if (phase.value === 'crafting' && liveItem.value) {
+      desecEvaluatedVersion.value = -1;
+      emitProgressChanged(false);
+      void fetchStep();
+    } else {
+      emitProgressChanged(false);
+    }
+  },
+);
+
 watch(autoSyncClipboard, () => {
   emitProgressChanged(false);
 });
@@ -1203,10 +1361,25 @@ defineExpose({
     <div class="wizard-topbar">
       <div class="row-wrap" style="gap: 8px">
         <span class="pill">
-          Политика мастера: <strong>Мин. стоимость (SSP)</strong>
+          Политика мастера: <strong>{{ strategyShortLabel(masterStrategy?.kind ?? activeStrategyKind) }}</strong>
           <template v-if="masterStrategy">
-            · план «Самый дешёвый» <strong class="mono">{{ formatDivShort(masterStrategy.expected_cost, divRate) }}</strong>
+            · <strong class="mono">{{ formatDivShort(masterStrategy.expected_cost, divRate) }}</strong>
           </template>
+        </span>
+        <span v-if="showWhiteBaseInHandPill" class="pill pill-base-ready">
+          База в наличии:
+          <strong>
+            {{
+              currentBaseDto
+                ? formatLabel(currentBaseDto.name_en, currentBaseDto.name_ru, modLang)
+                : formatLabel(
+                    sessionSolveResponse.best_base_name_en,
+                    sessionSolveResponse.best_base_name_ru,
+                    modLang,
+                  )
+            }}
+          </strong>
+          <span class="mono">(ilvl {{ effectiveIlvl }})</span>
         </span>
         <span class="pill">
           Шаг: <strong class="mono">{{ stepCount }}</strong>
@@ -1301,7 +1474,11 @@ defineExpose({
             <div class="poe-sep poe-sep--rare" />
 
             <div v-if="!liveItem?.affixes.length" class="muted" style="font-size: 0.81rem; padding: 6px 0">
-              Чистая база (0 модов)
+              {{
+                liveItem === null && phase === 'buy_base' && step1HasUnparsedTradeListing
+                  ? 'Ожидается купленный предмет (Ctrl+C)'
+                  : 'Чистая база (0 модов)'
+              }}
             </div>
             <div
               v-for="(aff, idx) in liveItem?.affixes ?? []"
@@ -1391,22 +1568,22 @@ defineExpose({
           </div>
 
           <!-- Real Trade2 Listing Details if present (initial purchase only, never on restart) -->
-          <div v-if="!isRestartBuy && sessionSolveResponse.step1_trade_listing" class="listing-box">
+          <div v-if="!isRestartBuy && step1TradeListing" class="listing-box">
             <div class="row-between" style="gap: 8px; margin-bottom: 5px">
               <strong>
-                {{ sessionSolveResponse.step1_trade_listing.item_name || sessionSolveResponse.step1_trade_listing.base_type }}
-                (ilvl {{ sessionSolveResponse.step1_trade_listing.ilvl }})
+                {{ step1TradeListing.item_name || step1TradeListing.base_type }}
+                (ilvl {{ step1TradeListing.ilvl }})
               </strong>
               <div class="row-wrap" style="gap: 5px">
                 <span
-                  v-if="sessionSolveResponse.step1_trade_listing.price"
+                  v-if="step1TradeListing.price"
                   class="badge badge-warn mono"
                 >
-                  {{ sessionSolveResponse.step1_trade_listing.price.amount }}
-                  {{ sessionSolveResponse.step1_trade_listing.price.currency }}
+                  {{ step1TradeListing.price.amount }}
+                  {{ step1TradeListing.price.currency }}
                 </span>
                 <span
-                  v-if="sessionSolveResponse.step1_trade_listing.price?.price_type === '~price'"
+                  v-if="step1TradeListing.price?.price_type === '~price'"
                   class="badge badge-ok"
                 >
                   BUYOUT
@@ -1414,7 +1591,7 @@ defineExpose({
               </div>
             </div>
             <div
-              v-for="(m, i) in sessionSolveResponse.step1_trade_listing.fractured_mods"
+              v-for="(m, i) in step1TradeListing.fractured_mods"
               :key="`f-${i}`"
               class="poe-mod-line fractured"
               style="text-align: left; font-size: 0.8rem"
@@ -1422,7 +1599,7 @@ defineExpose({
               [Fractured] {{ m }}
             </div>
             <div
-              v-for="(m, i) in sessionSolveResponse.step1_trade_listing.crafted_mods ?? []"
+              v-for="(m, i) in step1TradeListing.crafted_mods ?? []"
               :key="`c-${i}`"
               class="poe-mod-line"
               style="text-align: left; font-size: 0.8rem; color: #7ee3ff"
@@ -1430,7 +1607,7 @@ defineExpose({
               [Crafted] {{ m }}
             </div>
             <div
-              v-for="(m, i) in sessionSolveResponse.step1_trade_listing.explicit_mods"
+              v-for="(m, i) in step1TradeListing.explicit_mods"
               :key="`e-${i}`"
               class="poe-mod-line"
               style="text-align: left; font-size: 0.8rem"
@@ -1902,6 +2079,11 @@ defineExpose({
   padding: 9px 12px;
   background: rgba(16, 13, 10, 0.9);
   border: 1px solid #443523;
+}
+
+.pill-base-ready {
+  border-color: rgba(79, 209, 139, 0.45);
+  background: rgba(24, 52, 38, 0.45);
 }
 
 .wizard-grid {

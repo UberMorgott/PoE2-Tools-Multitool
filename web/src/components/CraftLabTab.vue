@@ -1000,6 +1000,11 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
       hist.plan?.solve_response &&
       hist.plan?.solve_request
     ) {
+      selectedStrategyKind.value =
+        hist.progress?.strategy_kind ??
+        hist.progress?.step_resp_strategy_kind ??
+        draft.selected_strategy_kind ??
+        'Cheapest';
       solveResult.value = hist.plan.solve_response;
       lastSolvedRequest.value = hist.plan.solve_request;
       restoredWizardProgress.value = hist.progress ?? null;
@@ -1062,6 +1067,11 @@ function applyServerSession(state: InitialCraftRestoreState): void {
       hist.plan?.solve_response &&
       hist.plan?.solve_request
     ) {
+      selectedStrategyKind.value =
+        hist.progress?.strategy_kind ??
+        hist.progress?.step_resp_strategy_kind ??
+        draft.selected_strategy_kind ??
+        'Cheapest';
       solveResult.value = hist.plan.solve_response;
       lastSolvedRequest.value = hist.plan.solve_request;
       restoredWizardProgress.value = hist.progress ?? null;
@@ -1107,6 +1117,11 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
       entry.plan?.solve_response &&
       entry.plan?.solve_request
     ) {
+      selectedStrategyKind.value =
+        entry.progress?.strategy_kind ??
+        entry.progress?.step_resp_strategy_kind ??
+        entry.plan.goal_draft?.selected_strategy_kind ??
+        'Cheapest';
       solveResult.value = entry.plan.solve_response;
       lastSolvedRequest.value = entry.plan.solve_request;
       restoredWizardProgress.value = entry.progress ?? null;
@@ -1855,6 +1870,10 @@ const currentSolveRequest = computed<SolveRequest | null>(() => {
   return buildSolveRequest();
 });
 
+const publishedSolveRequest = computed<SolveRequest | null>(
+  () => lastSolvedRequest.value ?? currentSolveRequest.value,
+);
+
 function handleStartSolve(): void {
   if (!required.value.length && !groups.value.length) {
     resetSolveState();
@@ -1917,19 +1936,13 @@ async function runSolve(
   solving.value = true;
   solveError.value = '';
   try {
-    const req = explicitRequest ?? buildSolveRequest();
+    const req = JSON.parse(
+      JSON.stringify(explicitRequest ?? buildSolveRequest()),
+    ) as SolveRequest;
     const res = await api.solve(req, controller.signal, solveId);
     if (reqId !== solveRequestId) return;
     cachedTradeUrls.clear();
     lastSolvedRequest.value = req;
-    if (!isBackgroundRefresh) {
-      restoredWizardProgress.value = null;
-      restoredWizardHistoryId.value = null;
-      persistenceNotice.value = '';
-      solveRunId.value += 1;
-    }
-    solveResult.value = res;
-    emit('solve-updated', res);
 
     const kinds = res.report.strategies.map((s) => s.kind);
     if (speedPriority.value <= 25 && kinds.includes('Cheapest')) {
@@ -1942,9 +1955,24 @@ async function runSolve(
       selectedStrategyKind.value = kinds[0];
     }
 
+    if (!isBackgroundRefresh) {
+      restoredWizardProgress.value = null;
+      restoredWizardHistoryId.value = null;
+      persistenceNotice.value = '';
+      solveRunId.value += 1;
+    }
+    solveResult.value = res;
+    emit('solve-updated', res);
+
     if (!isBackgroundRefresh && props.catalog) {
       const goalDraft = buildEditorDraft(props.catalog);
-      const initialProgress = buildInitialWizardProgress(req, res, craftMode.value, props.catalog);
+      const initialProgress = buildInitialWizardProgress(
+        req,
+        res,
+        craftMode.value,
+        props.catalog,
+        selectedStrategyKind.value,
+      );
       const cheapest =
         res.report.strategies.find((s) => s.kind === 'Cheapest') ?? res.report.strategies[0];
       const expectedEx = Number.isFinite(cheapest?.expected_cost)
@@ -3471,12 +3499,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <button type="button" class="btn btn-sm btn-ghost" @click="focusedWizardStep = null">✕</button>
           </div>
 
-          <section v-if="solveResult && lastSolvedRequest && catalog" class="panel">
+          <section v-if="solveResult && publishedSolveRequest && catalog" class="panel">
             <CraftMasterWizard
               ref="wizardRef"
-              :solve-request="lastSolvedRequest"
+              :solve-request="publishedSolveRequest"
               :solve-response="solveResult"
               :solve-run-id="solveRunId"
+              :active-strategy-kind="selectedStrategyKind"
               :catalog="catalog"
               :mod-lang="modLang"
               :mode="craftMode"
@@ -4352,7 +4381,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           <CraftSimulatorTab
             v-if="catalog"
             :catalog="catalog"
-            :solve-request="currentSolveRequest"
+            :solve-request="publishedSolveRequest"
             :solve-result="solveResult"
             :active-strategy-kind="selectedStrategyKind"
             :lang="modLang"
