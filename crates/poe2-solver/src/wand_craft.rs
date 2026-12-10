@@ -810,7 +810,8 @@ pub struct CraftPool {
     /// Calibrated weight multiplier for matching-tag mods under `Omen of Catalysing Exaltation`.
     #[serde(default = "default_catalyst_weight_mult")]
     pub catalyst_weight_mult: f64,
-    /// Enables opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`).
+    /// Enables opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`,
+    /// `Omen of Sinistral/Dextral Coronation` removed in Patch 0.3.0).
     #[serde(default)]
     pub allow_legacy_omens: bool,
     /// Enables Lich Omens (`Sovereign` / `Liege` / `Blackblooded`; Weapon & Jewellery only).
@@ -1205,6 +1206,110 @@ pub struct BuiltWandGraph {
     symmetry_class_of: HashMap<u16, u16>,
     /// Synthetic `Hinekora's Lock` preview states mapped to `(source_sid, preview_en, preview_ru)`.
     preview_state_meta: HashMap<u32, (u32, String, String)>,
+}
+
+impl BuiltWandGraph {
+    /// Returns the canonical action ID for CSR action index `act_idx`.
+    #[must_use]
+    pub fn action_id(&self, act_idx: usize) -> Option<&str> {
+        self.action_meta.get(act_idx).map(|m| m.id.as_str())
+    }
+
+    /// Returns `(name_en, name_ru)` for CSR action index `act_idx`.
+    #[must_use]
+    pub fn action_names(&self, act_idx: usize) -> Option<(&str, &str)> {
+        self.action_meta
+            .get(act_idx)
+            .map(|m| (m.name_en.as_str(), m.name_ru.as_str()))
+    }
+
+    /// Returns the market entry offer ID attached to `act_idx`, if any.
+    #[must_use]
+    pub fn action_entry_offer_id(&self, act_idx: usize) -> Option<&str> {
+        self.action_meta
+            .get(act_idx)
+            .and_then(|m| m.entry_offer_id.as_deref())
+    }
+
+    /// Returns the pure monetary cost (excluding non-monetary `trade_time_penalty`) for `currency_id`.
+    #[must_use]
+    pub fn currency_monetary_cost(&self, currency_id: usize) -> f64 {
+        self.currency_specs
+            .get(currency_id)
+            .map_or(0.0, |s| s.monetary_cost)
+    }
+
+    /// Returns the atomic `(CraftCurrency, qty)` components for composite `currency_id`.
+    #[must_use]
+    pub fn currency_components(&self, currency_id: usize) -> &[(CraftCurrency, f64)] {
+        self.currency_specs
+            .get(currency_id)
+            .map_or(&[], |s| s.components.as_slice())
+    }
+
+    /// Returns localized `(name_en, name_ru)` for interned `affix_id`.
+    #[must_use]
+    pub fn affix_label(&self, affix_id: AffixId) -> Option<(&str, &str)> {
+        self.affix_labels
+            .get(affix_id.as_usize())
+            .map(|(en, ru)| (en.as_str(), ru.as_str()))
+    }
+
+    /// Returns member `mod_group`s if `canon_group` is a merged Symmetry Class.
+    #[must_use]
+    pub fn symmetry_class_members(&self, canon_group: u16) -> Option<&[u16]> {
+        self.symmetry_classes
+            .get(&canon_group)
+            .map(|sc| sc.members.as_slice())
+    }
+
+    /// Returns `true` iff `state_id` is the synthetic `HUB_MARKET_STATE` restart hub.
+    #[must_use]
+    pub const fn is_hub_market_state(&self, state_id: u32) -> bool {
+        state_id == HUB_MARKET_STATE
+    }
+
+    /// Returns `true` iff `state_id` is the initial `START_STATE`.
+    #[must_use]
+    pub const fn is_start_state(&self, state_id: u32) -> bool {
+        state_id == START_STATE
+    }
+
+    /// Returns `true` iff `state_id` is the synthetic `GOAL_STATE`.
+    #[must_use]
+    pub const fn is_goal_state(&self, state_id: u32) -> bool {
+        state_id == GOAL_STATE
+    }
+
+    /// Returns `true` iff `state_id` is an internal `resolve_desecration_roll` helper state.
+    #[must_use]
+    pub fn is_resolve_desecration_roll_state(&self, state_id: u32) -> bool {
+        is_resolve_desecration_roll_state(self, state_id)
+    }
+
+    /// Sets `graph.currency_costs` to pure monetary costs (excluding `trade_time_penalty`).
+    pub fn set_monetary_costs(&mut self) {
+        for (dst, spec) in self
+            .graph
+            .currency_costs
+            .iter_mut()
+            .zip(self.currency_specs.iter())
+        {
+            *dst = spec.monetary_cost;
+        }
+    }
+
+    /// Restores `graph.currency_costs` to objective costs (`monetary_cost + trade_penalty`).
+    pub fn set_objective_costs(&mut self) {
+        for (dst, spec) in self
+            .graph
+            .currency_costs
+            .iter_mut()
+            .zip(self.currency_specs.iter())
+        {
+            *dst = spec.monetary_cost + spec.trade_penalty;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6843,7 +6948,52 @@ fn goal_progress_priority(goal: &GoalSpec, key: ItemKey, affixes: &[AffixDef]) -
     )
 }
 
-type RootFrontier = BinaryHeap<Reverse<(u8, u8, u32)>>;
+type RootFrontier = BinaryHeap<Reverse<(u8, u8, i32, u32)>>;
+
+/// Immutable zero-alloc view of `CraftNet` + admissible heuristic used to score Pass-1 frontier
+/// pushes as a tie-breaker inside `RootFrontier` without touching `h_admissible` or certification.
+#[derive(Copy, Clone)]
+struct Pass1NeuralCtx<'a> {
+    net: &'a CraftNet,
+    nctx: &'a NeuralFeatureContext,
+    heuristic: &'a AdmissibleHeuristic,
+    has_hub: bool,
+    states_scored: &'a std::cell::Cell<u64>,
+    warm_start_used: &'a std::cell::Cell<bool>,
+}
+
+impl Pass1NeuralCtx<'_> {
+    #[inline]
+    fn score_quantized(&self, goal: &GoalSpec, key: ItemKey, affix_defs: &[AffixDef]) -> i32 {
+        let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        let h_s = self.heuristic.eval_h(goal, key, affix_defs);
+        extract_neural_features_with_defs(
+            key,
+            self.nctx,
+            Some(affix_defs),
+            Some(goal),
+            h_s,
+            self.has_hub,
+            &mut feats,
+        );
+        let out = self.net.infer(&feats);
+        self.states_scored
+            .set(self.states_scored.get().saturating_add(1));
+        self.warm_start_used.set(true);
+        let v_hat = f64::from(out.v_log).exp_m1() * self.nctx.price_scale;
+        let prio_cost = if h_s.is_finite() {
+            h_s.max(v_hat)
+        } else {
+            v_hat
+        };
+        let log_prio = prio_cost.max(0.0).ln_1p();
+        if log_prio.is_finite() {
+            (log_prio * 100_000.0).clamp(0.0, f64::from(i32::MAX - 1)) as i32
+        } else {
+            i32::MAX
+        }
+    }
+}
 
 fn pop_next_best(heaps: &mut [RootFrontier], next_root: &mut usize) -> Option<(usize, u32)> {
     let n = heaps.len();
@@ -6852,7 +7002,7 @@ fn pop_next_best(heaps: &mut [RootFrontier], next_root: &mut usize) -> Option<(u
     }
     for offset in 0..n {
         let r = (*next_root + offset) % n;
-        if let Some(Reverse((_, _, sid))) = heaps[r].pop() {
+        if let Some(Reverse((_, _, _, sid))) = heaps[r].pop() {
             *next_root = (r + 1) % n;
             return Some((r, sid));
         }
@@ -7237,76 +7387,100 @@ impl NeuralFeatureContext {
             return;
         }
         for def in &affix_defs[self.affix_entries.len()..] {
-            let mut req_mask = 0u16;
-            let mut group_req_mask = 0u16;
-            let mut is_goal_match = false;
-            let mut is_goal_tier_match = false;
-            let mut matches_any_goal_group = false;
-
-            if matches!(def.special, AffixSpecial::None) && !def.id.is_empty() {
-                for (idx, req) in goal.required.iter().take(16).enumerate() {
-                    if def.mod_group == req.mod_group {
-                        matches_any_goal_group = true;
-                        if def.tier >= req.min_tier && def.tier <= req.max_tier {
-                            is_goal_tier_match = true;
-                            if req.matches(def) {
-                                is_goal_match = true;
-                                req_mask |= 1u16 << idx;
-                            }
-                        }
-                    }
-                }
-                let mut g_bit = 0usize;
-                for grp in &goal.groups {
-                    for req in &grp.requirements {
-                        if def.mod_group == req.mod_group {
-                            matches_any_goal_group = true;
-                            if def.tier >= req.min_tier && def.tier <= req.max_tier {
-                                is_goal_tier_match = true;
-                                if req.matches(def) {
-                                    is_goal_match = true;
-                                    if g_bit < 16 {
-                                        group_req_mask |= 1u16 << g_bit;
-                                    }
-                                }
-                            }
-                        }
-                        g_bit = g_bit.saturating_add(1);
-                    }
-                }
-            }
-
-            let is_pending_ancient = matches!(
-                def.special,
-                AffixSpecial::PendingDesecrate {
-                    bone: BoneTier::Ancient,
-                    ..
-                }
-            );
-            self.affix_entries.push(AffixFeatureEntry {
-                slot_is_suffix: def.slot == AffixSlot::Suffix,
-                is_goal_match,
-                is_goal_tier_match,
-                is_goal_group_low_tier: matches_any_goal_group && !is_goal_tier_match,
-                is_locked: def.is_locked(),
-                is_desecrated: def.is_desecrated(),
-                is_pending_desecrate: def.is_pending_desecrate(),
-                is_pending_ancient,
-                is_crafted: def.counts_as_crafted(),
-                is_mark: def.is_mark_of_abyssal_lord(),
-                ilvl_norm: (f32::from(def.ilvl) / 100.0).clamp(0.0, 1.5),
-                req_mask,
-                group_req_mask,
-            });
+            self.affix_entries
+                .push(compute_affix_feature_entry(def, goal));
         }
     }
 }
 
+/// Computes a single [`AffixFeatureEntry`] purely on the stack (zero heap allocations),
+/// used both during setup caching and on-the-fly for dynamically interned Fracture / Pending
+/// Desecrate / Mark affixes during Pass-1 neural scoring.
+#[inline]
+fn compute_affix_feature_entry(def: &AffixDef, goal: &GoalSpec) -> AffixFeatureEntry {
+    let mut req_mask = 0u16;
+    let mut group_req_mask = 0u16;
+    let mut is_goal_match = false;
+    let mut is_goal_tier_match = false;
+    let mut matches_any_goal_group = false;
+
+    if matches!(def.special, AffixSpecial::None) && !def.id.is_empty() {
+        for (idx, req) in goal.required.iter().take(16).enumerate() {
+            if def.mod_group == req.mod_group {
+                matches_any_goal_group = true;
+                if def.tier >= req.min_tier && def.tier <= req.max_tier {
+                    is_goal_tier_match = true;
+                    if req.matches(def) {
+                        is_goal_match = true;
+                        req_mask |= 1u16 << idx;
+                    }
+                }
+            }
+        }
+        let mut g_bit = 0usize;
+        for grp in &goal.groups {
+            for req in &grp.requirements {
+                if def.mod_group == req.mod_group {
+                    matches_any_goal_group = true;
+                    if def.tier >= req.min_tier && def.tier <= req.max_tier {
+                        is_goal_tier_match = true;
+                        if req.matches(def) {
+                            is_goal_match = true;
+                            if g_bit < 16 {
+                                group_req_mask |= 1u16 << g_bit;
+                            }
+                        }
+                    }
+                }
+                g_bit = g_bit.saturating_add(1);
+            }
+        }
+    }
+
+    let is_pending_ancient = matches!(
+        def.special,
+        AffixSpecial::PendingDesecrate {
+            bone: BoneTier::Ancient,
+            ..
+        }
+    );
+    AffixFeatureEntry {
+        slot_is_suffix: def.slot == AffixSlot::Suffix,
+        is_goal_match,
+        is_goal_tier_match,
+        is_goal_group_low_tier: matches_any_goal_group && !is_goal_tier_match,
+        is_locked: def.is_locked(),
+        is_desecrated: def.is_desecrated(),
+        is_pending_desecrate: def.is_pending_desecrate(),
+        is_pending_ancient,
+        is_crafted: def.counts_as_crafted(),
+        is_mark: def.is_mark_of_abyssal_lord(),
+        ilvl_norm: (f32::from(def.ilvl) / 100.0).clamp(0.0, 1.5),
+        req_mask,
+        group_req_mask,
+    }
+}
+
 /// Zero-allocation extraction of all 64 normalized `f32` [`CraftNet`] features from `ItemKey(u128)`.
-#[allow(clippy::too_many_lines)]
 pub fn extract_neural_features(
     key: ItemKey,
     ctx: &NeuralFeatureContext,
+    h_admissible: f64,
+    has_restart: bool,
+    out: &mut [f32; CRAFT_NET_INPUT_DIM],
+) {
+    extract_neural_features_with_defs(key, ctx, None, None, h_admissible, has_restart, out);
+}
+
+/// Zero-allocation 64-feature extraction that also resolves any dynamically interned `AffixId`
+/// (e.g. Fracture / Pending Desecrate / Mark) directly from `(affix_defs, goal)` on the stack when
+/// not yet appended to `ctx.affix_entries`.
+#[allow(clippy::too_many_lines)]
+pub fn extract_neural_features_with_defs(
+    key: ItemKey,
+    ctx: &NeuralFeatureContext,
+    affix_defs: Option<&[AffixDef]>,
+    goal: Option<&GoalSpec>,
     h_admissible: f64,
     has_restart: bool,
     out: &mut [f32; CRAFT_NET_INPUT_DIM],
@@ -7345,7 +7519,13 @@ pub fn extract_neural_features(
         if id.is_empty() {
             continue;
         }
-        let Some(&entry) = ctx.affix_entries.get(id.as_usize()) else {
+        let entry = if let Some(&cached) = ctx.affix_entries.get(id.as_usize()) {
+            cached
+        } else if let (Some(defs), Some(g)) = (affix_defs, goal)
+            && let Some(def) = defs.get(id.as_usize())
+        {
+            compute_affix_feature_entry(def, g)
+        } else {
             continue;
         };
         matched_req_mask |= entry.req_mask;
@@ -7518,7 +7698,15 @@ pub fn rerank_fringe_zero_alloc(
         let key = states[sid as usize];
         let (m, j) = goal_progress_priority(goal, key, affix_defs);
         let h_s = eval_h(sid, key);
-        extract_neural_features(key, nctx, h_s, has_hub, feats_buf);
+        extract_neural_features_with_defs(
+            key,
+            nctx,
+            Some(affix_defs),
+            Some(goal),
+            h_s,
+            has_hub,
+            feats_buf,
+        );
         let out = net.infer(feats_buf);
         guide_stats.states_scored = guide_stats.states_scored.saturating_add(1);
         let v_hat = f64::from(out.v_log).exp_m1() * nctx.price_scale;
@@ -7824,7 +8012,8 @@ fn build_wand_craft_graph_core(
                                key_to_state: &mut HashMap<ItemKey, u32>,
                                heaps: &mut Vec<RootFrontier>,
                                truncated: &mut bool,
-                               affix_defs: &[AffixDef]|
+                               affix_defs: &[AffixDef],
+                               pass1_neural: Option<Pass1NeuralCtx<'_>>|
      -> Option<u32> {
         if pool.goal.is_satisfied(key, affix_defs) {
             return Some(GOAL_STATE);
@@ -7842,10 +8031,13 @@ fn build_wand_craft_graph_core(
         states.push(key);
         key_to_state.insert(key, sid);
         let (missing, junk) = goal_progress_priority(&pool.goal, key, affix_defs);
+        let neural_score_q = pass1_neural.map_or(0, |neural_ctx| {
+            neural_ctx.score_quantized(&pool.goal, key, affix_defs)
+        });
         if heaps.len() <= root_idx {
             heaps.resize_with(root_idx + 1, BinaryHeap::new);
         }
-        heaps[root_idx].push(Reverse((missing, junk, sid)));
+        heaps[root_idx].push(Reverse((missing, junk, neural_score_q, sid)));
         Some(sid)
     };
 
@@ -7871,6 +8063,7 @@ fn build_wand_craft_graph_core(
             heaps,
             truncated,
             affix_defs,
+            None,
         )
     };
 
@@ -8294,6 +8487,11 @@ fn build_wand_craft_graph_core(
         fringe_reranks: 0,
         neural_warm_start_used: false,
     };
+    let pass1_scored_cell = std::cell::Cell::new(0u64);
+    let pass1_warm_cell = std::cell::Cell::new(false);
+    if let Some(ref mut nctx) = neural_ctx {
+        nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+    }
 
     // Sync state-tracking arrays for all registered root states.
     if state_expanded.len() < states.len() {
@@ -8528,6 +8726,21 @@ fn build_wand_craft_graph_core(
                 continue;
             }
 
+            let pass1_neural = if !seed_done || !lao_mode {
+                match (neural_net, neural_ctx.as_ref()) {
+                    (Some(net), Some(nctx)) => Some(Pass1NeuralCtx {
+                        net,
+                        nctx,
+                        heuristic: &heuristic,
+                        has_hub,
+                        states_scored: &pass1_scored_cell,
+                        warm_start_used: &pass1_warm_cell,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut push_stochastic =
                 |dist: Vec<(ItemKey, f64)>,
                  comps: &[(CraftCurrency, f64)],
@@ -8680,6 +8893,7 @@ fn build_wand_craft_graph_core(
                             heaps,
                             truncated,
                             affix_defs,
+                            pass1_neural,
                         );
                         if reg.is_none() {
                             any_refused = true;
@@ -9081,60 +9295,64 @@ fn build_wand_craft_graph_core(
                             }
                         }
 
-                        // Omen of Sinistral Coronation (Regal adds strictly Prefix on Rare).
-                        let rem_cap = dist_cap(states.len());
-                        if let Some(dist_sc) = cat.add_one_mod_distribution_bounded(
-                            rare_key,
-                            Some(AffixSlot::Prefix),
-                            min_ilvl,
-                            None,
-                            3,
-                            rem_cap,
-                            &key_to_state,
-                            &pool.goal,
-                        ) {
-                            push_stochastic(
-                                dist_sc,
-                                &[(CraftCurrency::OmenSinistralCoronation, 1.0), (orb, 1.0)],
-                                format!("sinistral_coronation_{slug}"),
-                                format!("Omen of Sinistral Coronation + {en}"),
-                                format!("Предзн. левой коронации + {ru}"),
-                                &mut states,
-                                &mut key_to_state,
-                                &mut heaps,
-                                &mut truncated,
-                                &cat.affix_defs,
-                            );
-                        } else {
-                            truncated = true;
-                        }
+                        // Omen of Sinistral / Dextral Coronation (removed in Patch 0.3.0; gated
+                        // behind `allow_legacy_omens`).
+                        if pool.allow_legacy_omens {
+                            // Omen of Sinistral Coronation (Regal adds strictly Prefix on Rare).
+                            let rem_cap = dist_cap(states.len());
+                            if let Some(dist_sc) = cat.add_one_mod_distribution_bounded(
+                                rare_key,
+                                Some(AffixSlot::Prefix),
+                                min_ilvl,
+                                None,
+                                3,
+                                rem_cap,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                push_stochastic(
+                                    dist_sc,
+                                    &[(CraftCurrency::OmenSinistralCoronation, 1.0), (orb, 1.0)],
+                                    format!("sinistral_coronation_{slug}"),
+                                    format!("Omen of Sinistral Coronation + {en}"),
+                                    format!("Предзн. левой коронации + {ru}"),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            } else {
+                                truncated = true;
+                            }
 
-                        // Omen of Dextral Coronation (Regal adds strictly Suffix on Rare).
-                        let rem_cap = dist_cap(states.len());
-                        if let Some(dist_dc) = cat.add_one_mod_distribution_bounded(
-                            rare_key,
-                            Some(AffixSlot::Suffix),
-                            min_ilvl,
-                            None,
-                            3,
-                            rem_cap,
-                            &key_to_state,
-                            &pool.goal,
-                        ) {
-                            push_stochastic(
-                                dist_dc,
-                                &[(CraftCurrency::OmenDextralCoronation, 1.0), (orb, 1.0)],
-                                format!("dextral_coronation_{slug}"),
-                                format!("Omen of Dextral Coronation + {en}"),
-                                format!("Предзн. правой коронации + {ru}"),
-                                &mut states,
-                                &mut key_to_state,
-                                &mut heaps,
-                                &mut truncated,
-                                &cat.affix_defs,
-                            );
-                        } else {
-                            truncated = true;
+                            // Omen of Dextral Coronation (Regal adds strictly Suffix on Rare).
+                            let rem_cap = dist_cap(states.len());
+                            if let Some(dist_dc) = cat.add_one_mod_distribution_bounded(
+                                rare_key,
+                                Some(AffixSlot::Suffix),
+                                min_ilvl,
+                                None,
+                                3,
+                                rem_cap,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                push_stochastic(
+                                    dist_dc,
+                                    &[(CraftCurrency::OmenDextralCoronation, 1.0), (orb, 1.0)],
+                                    format!("dextral_coronation_{slug}"),
+                                    format!("Omen of Dextral Coronation + {en}"),
+                                    format!("Предзн. правой коронации + {ru}"),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            } else {
+                                truncated = true;
+                            }
                         }
 
                         // Plain Regal.
@@ -9323,6 +9541,7 @@ fn build_wand_craft_graph_core(
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
+                                            pass1_neural,
                                         ) {
                                             (ns, ns)
                                         } else {
@@ -9370,6 +9589,7 @@ fn build_wand_craft_graph_core(
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
+                                                    pass1_neural,
                                                 ) {
                                                     (s, s)
                                                 } else {
@@ -11250,6 +11470,21 @@ fn build_wand_craft_graph_core(
                 .iter()
                 .any(|a| a.meta.id == "fracturing_orb");
             let mut local_extra_trunc: Vec<(f64, u32)> = Vec::new();
+            let extra_neural = if lao_mode {
+                None
+            } else {
+                match (neural_net, neural_ctx.as_ref()) {
+                    (Some(net), Some(nctx)) => Some(Pass1NeuralCtx {
+                        net,
+                        nctx,
+                        heuristic: &heuristic,
+                        has_hub,
+                        states_scored: &pass1_scored_cell,
+                        warm_start_used: &pass1_warm_cell,
+                    }),
+                    _ => None,
+                }
+            };
             let mut push_extra = |dist: Vec<(ItemKey, f64)>,
                                   comps: &[(CraftCurrency, f64)],
                                   id: String,
@@ -11369,6 +11604,7 @@ fn build_wand_craft_graph_core(
                         heaps,
                         truncated,
                         affix_defs,
+                        extra_neural,
                     );
                     if reg.is_none() {
                         any_refused = true;
@@ -11850,6 +12086,21 @@ fn build_wand_craft_graph_core(
                 AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &cat.affix_defs);
             let mut local_broad_trunc: Vec<(f64, u32)> = Vec::new();
             let mut broad_else_trunc: Vec<(f64, u32)> = Vec::new();
+            let broad_neural = if lao_mode {
+                None
+            } else {
+                match (neural_net, neural_ctx.as_ref()) {
+                    (Some(net), Some(nctx)) => Some(Pass1NeuralCtx {
+                        net,
+                        nctx,
+                        heuristic: &heuristic,
+                        has_hub,
+                        states_scored: &pass1_scored_cell,
+                        warm_start_used: &pass1_warm_cell,
+                    }),
+                    _ => None,
+                }
+            };
             let mut push_broad = |dist: Vec<(ItemKey, f64)>,
                                   comps: &[(CraftCurrency, f64)],
                                   id: String,
@@ -11979,6 +12230,7 @@ fn build_wand_craft_graph_core(
                             heaps,
                             truncated,
                             &cat.affix_defs,
+                            broad_neural,
                         );
                         if r.is_some() {
                             broad_registered += 1;
@@ -13294,6 +13546,11 @@ fn build_wand_craft_graph_core(
             has_hub,
         });
     }
+
+    neural_stats.states_scored = neural_stats
+        .states_scored
+        .saturating_add(pass1_scored_cell.get());
+    neural_stats.neural_warm_start_used |= pass1_warm_cell.get();
 
     Ok(BuiltWandGraph {
         explored_states: n_states,
@@ -14671,6 +14928,15 @@ fn evaluate_strategy(
     )
 }
 
+/// Computes the canonical initial entropic risk-aversion parameter `theta` from the Cheapest
+/// strategy's trade-adjusted baseline cost (`expected_cost_with_trade_penalty`).
+/// Shared between `/api/solve` and the Auto-Tester simulator for exact `RiskAverse` / `BudgetSafe`
+/// policy parity.
+#[must_use]
+pub fn initial_risk_averse_theta(baseline_cost_with_trade_penalty: f64) -> f64 {
+    0.5 / baseline_cost_with_trade_penalty.abs().max(1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_risk_averse_strategy(
     built: &mut BuiltWandGraph,
@@ -14695,8 +14961,7 @@ fn evaluate_risk_averse_strategy(
     {
         *dst = spec.monetary_cost + spec.trade_penalty;
     }
-    let base_scale = baseline_expected_cost.abs().max(1.0);
-    let mut theta = 0.5 / base_scale;
+    let mut theta = initial_risk_averse_theta(baseline_expected_cost);
     let risk_cfg = SspConfig {
         tolerance: config.ssp_config.tolerance.max(1e-7),
         max_iters: config.ssp_config.max_iters,
@@ -14878,43 +15143,162 @@ fn compute_entry_break_evens(
         });
     }
 
-    // Evaluate symbolic-only fractured candidates in parallel across `rayon_pool` in isolated
-    // SSP graphs (never sharing the main graph's `max_states`, Budget DP table, or Risk/MC policy!).
+    // Evaluate symbolic-only starter-base candidates:
+    // 1. Fast path: if the exact starting state is ALREADY expanded inside `built.graph` with a
+    //    real crafting path (`full_values[sid] < v_hub_baseline`), reuse its exact `V*(s)` in O(N)
+    //    without rebuilding a separate graph! (Covers most 1-mod Magic / 2-mod Magic / 2-mod Rare.)
+    // 2. Fallback: evaluate remaining symbolic candidates (e.g. Fractured bases) in parallel across
+    //    `rayon_pool` in isolated bounded SSP graphs.
     let v_start_baseline = full_values[START_STATE as usize];
     let v_hub_baseline = full_values[HUB_MARKET_STATE as usize];
+    let find_existing_state_value = |offer: &EntryBaseOffer| -> Option<f64> {
+        let want_astrid = offer.augment_socket_state == AugmentSocketState::AstridSocketed;
+        let want_usable = offer.augment_socket_state == AugmentSocketState::UsableSocket;
+        let want_can_add = offer.augment_socket_state == AugmentSocketState::CanAddSocket;
+        let n_want = offer.affixes.len();
+        for (sid, &key) in built
+            .graph
+            .states
+            .iter()
+            .enumerate()
+            .skip(FIRST_ITEM_STATE as usize)
+        {
+            if key.raw() == 0 {
+                continue;
+            }
+            let fl = key.flags();
+            if fl.rarity() != offer.rarity
+                || fl.is_corrupted()
+                || fl.is_mirrored()
+                || fl.has_unrevealed_desecrated()
+                || key.total_affix_count() != n_want
+            {
+                continue;
+            }
+            if pool.allow_astrids_creativity
+                && (key.is_astrid_socketed() != want_astrid
+                    || key.has_usable_augment_socket() != want_usable
+                    || key.can_add_augment_socket() != want_can_add)
+            {
+                continue;
+            }
+            let p = key.prefixes();
+            let s = key.suffixes();
+            let mut present: [Option<&AffixDef>; 6] = [None; 6];
+            let mut plen = 0usize;
+            for aid in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+                if !aid.is_empty()
+                    && let Some(d) = built.affix_defs.get(aid.as_usize())
+                {
+                    present[plen] = Some(d);
+                    plen += 1;
+                }
+            }
+            if plen != n_want {
+                continue;
+            }
+            let mut matched_mask = 0u8;
+            let mut all_ok = true;
+            for want in &offer.affixes {
+                let mut found = false;
+                for (pi, d_opt) in present[..plen].iter().enumerate() {
+                    if let Some(d) = d_opt
+                        && (matched_mask & (1u8 << pi)) == 0
+                        && matches!(d.special, AffixSpecial::None)
+                        && d.mod_group == want.mod_group
+                        && d.tier == want.tier
+                        && d.roll_class == want.roll_class
+                        && d.provenance == want.provenance
+                        && d.is_crafted == want.is_crafted
+                    {
+                        matched_mask |= 1u8 << pi;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let v = full_values[sid];
+                if v.is_finite() && (!v_hub_baseline.is_finite() || v < v_hub_baseline - 1e-6) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    };
+
     let sym_offers: Vec<&EntryBaseOffer> = pool
         .entry_bases
         .iter()
         .filter(|o| o.symbolic_only && o.kind == EntryBaseKind::PartialBase)
         .collect();
     if !sym_offers.is_empty() {
-        use rayon::prelude::*;
-        let sym_results: Vec<EntryBreakEven> = rayon_pool.install(|| {
-            sym_offers
-                .par_iter()
-                .map(|offer| {
-                    let trade_pen = if offer.requires_trade {
-                        config.trade_time_penalty
-                    } else {
-                        0.0
-                    };
-                    let mut sym_pool = pool.clone();
-                    sym_pool.current_item = None;
-                    sym_pool.current_item_affixes.clear();
-                    sym_pool
-                        .entry_bases
-                        .retain(|o| !o.symbolic_only && o.repeatable);
-                    let mut forced_entry = (*offer).clone();
-                    forced_entry.price = 0.0;
-                    forced_entry.repeatable = false;
-                    forced_entry.requires_trade = false;
-                    forced_entry.symbolic_only = false;
-                    sym_pool.entry_bases.push(forced_entry);
+        let mut isolated_sym_offers: Vec<&EntryBaseOffer> = Vec::new();
+        for &offer in &sym_offers {
+            let trade_pen = if offer.requires_trade {
+                config.trade_time_penalty
+            } else {
+                0.0
+            };
+            if let Some(v_base) = find_existing_state_value(offer) {
+                let one_shot = v_start_baseline
+                    .is_finite()
+                    .then_some(v_start_baseline - v_base - trade_pen);
+                let repeatable = v_hub_baseline
+                    .is_finite()
+                    .then_some(v_hub_baseline - v_base - trade_pen);
+                results.push(EntryBreakEven {
+                    offer_id: offer.id.clone(),
+                    name_en: offer.name_en.clone(),
+                    name_ru: offer.name_ru.clone(),
+                    current_offer_price: 0.0,
+                    base_reachable: true,
+                    one_shot_max_price: one_shot,
+                    repeatable_max_price: repeatable,
+                    profitable_at_offer_price: false,
+                    is_symbolic: true,
+                });
+            } else {
+                isolated_sym_offers.push(offer);
+            }
+        }
+        if !isolated_sym_offers.is_empty() {
+            use rayon::prelude::*;
+            let mut sym_cfg = config.clone();
+            sym_cfg.max_states = (config.max_states / 2).clamp(config.max_states.min(1_000), 4_000);
+            sym_cfg.max_build_ms = if config.max_build_ms == 0 {
+                0
+            } else {
+                config.max_build_ms.min(10_000)
+            };
+            let sym_results: Vec<EntryBreakEven> = rayon_pool.install(|| {
+                isolated_sym_offers
+                    .par_iter()
+                    .map(|offer| {
+                        let trade_pen = if offer.requires_trade {
+                            config.trade_time_penalty
+                        } else {
+                            0.0
+                        };
+                        let mut sym_pool = pool.clone();
+                        sym_pool.current_item = None;
+                        sym_pool.current_item_affixes.clear();
+                        sym_pool
+                            .entry_bases
+                            .retain(|o| !o.symbolic_only && o.repeatable);
+                        let mut forced_entry = (*offer).clone();
+                        forced_entry.price = 0.0;
+                        forced_entry.repeatable = false;
+                        forced_entry.requires_trade = false;
+                        forced_entry.symbolic_only = false;
+                        sym_pool.entry_bases.push(forced_entry);
 
-                    let v_base_opt =
-                        build_wand_craft_graph(&sym_pool, config)
-                            .ok()
-                            .and_then(|sym_built| {
+                        let v_base_opt = build_wand_craft_graph(&sym_pool, &sym_cfg).ok().and_then(
+                            |sym_built| {
                                 let target_sid = sym_built
                                     .entry_offer_links
                                     .iter()
@@ -14929,53 +15313,56 @@ fn compute_entry_break_evens(
                                 let _ = solve_ssp(
                                     &sym_built.graph,
                                     0.0,
-                                    config.ssp_config,
+                                    sym_cfg.ssp_config,
                                     &mut sym_scratch,
                                 )
                                 .ok()?;
                                 let v = sym_scratch.values(sym_built.graph.num_states())
                                     [target_sid as usize];
                                 v.is_finite().then_some(v)
-                            });
+                            },
+                        );
 
-                    if let Some(v_base) = v_base_opt {
-                        let one_shot = v_start_baseline
-                            .is_finite()
-                            .then_some(v_start_baseline - v_base - trade_pen);
-                        let repeatable = v_hub_baseline
-                            .is_finite()
-                            .then_some(v_hub_baseline - v_base - trade_pen);
-                        EntryBreakEven {
-                            offer_id: offer.id.clone(),
-                            name_en: offer.name_en.clone(),
-                            name_ru: offer.name_ru.clone(),
-                            current_offer_price: 0.0,
-                            base_reachable: true,
-                            one_shot_max_price: one_shot,
-                            repeatable_max_price: repeatable,
-                            profitable_at_offer_price: false,
-                            is_symbolic: true,
+                        if let Some(v_base) = v_base_opt {
+                            let one_shot = v_start_baseline
+                                .is_finite()
+                                .then_some(v_start_baseline - v_base - trade_pen);
+                            let repeatable = v_hub_baseline
+                                .is_finite()
+                                .then_some(v_hub_baseline - v_base - trade_pen);
+                            EntryBreakEven {
+                                offer_id: offer.id.clone(),
+                                name_en: offer.name_en.clone(),
+                                name_ru: offer.name_ru.clone(),
+                                current_offer_price: 0.0,
+                                base_reachable: true,
+                                one_shot_max_price: one_shot,
+                                repeatable_max_price: repeatable,
+                                profitable_at_offer_price: false,
+                                is_symbolic: true,
+                            }
+                        } else {
+                            EntryBreakEven {
+                                offer_id: offer.id.clone(),
+                                name_en: offer.name_en.clone(),
+                                name_ru: offer.name_ru.clone(),
+                                current_offer_price: 0.0,
+                                base_reachable: false,
+                                one_shot_max_price: None,
+                                repeatable_max_price: None,
+                                profitable_at_offer_price: false,
+                                is_symbolic: true,
+                            }
                         }
-                    } else {
-                        EntryBreakEven {
-                            offer_id: offer.id.clone(),
-                            name_en: offer.name_en.clone(),
-                            name_ru: offer.name_ru.clone(),
-                            current_offer_price: 0.0,
-                            base_reachable: false,
-                            one_shot_max_price: None,
-                            repeatable_max_price: None,
-                            profitable_at_offer_price: false,
-                            is_symbolic: true,
-                        }
-                    }
-                })
-                .collect()
-        });
-        results.extend(sym_results);
+                    })
+                    .collect()
+            });
+            results.extend(sym_results);
+        }
     }
 
-    // Sort reachable, highest break-even bases first; dead-end bases sort last. Keep Top 3.
+    // Sort reachable, highest break-even bases first; dead-end bases sort last.
+    // Deduplicate by `offer_id` and keep Top 6 for full starter-base gradation.
     results.sort_unstable_by(|a, b| {
         b.base_reachable.cmp(&a.base_reachable).then_with(|| {
             let score_a =
@@ -14997,7 +15384,9 @@ fn compute_entry_break_evens(
             score_b.total_cmp(&score_a)
         })
     });
-    results.truncate(3);
+    let mut seen_offer_ids = std::collections::HashSet::with_capacity(results.len());
+    results.retain(|r| seen_offer_ids.insert(r.offer_id.clone()));
+    results.truncate(6);
     results
 }
 
@@ -18230,8 +18619,6 @@ mod tests {
             "perfect_augment",
             "greater_regal",
             "perfect_regal",
-            "sinistral_coronation_regal",
-            "dextral_coronation_regal",
             "greater_chaos",
             "perfect_chaos",
             "sinistral_erasure_chaos",
@@ -18249,6 +18636,20 @@ mod tests {
                 "missing expected PoE 2 action_id `{expected_id}` in built graph"
             );
         }
+        // Removed in Patch 0.3.0: Sinistral/Dextral Coronation must NOT be emitted by default.
+        assert!(!ids.contains("sinistral_coronation_regal"));
+        assert!(!ids.contains("dextral_coronation_regal"));
+
+        // Opt-in `allow_legacy_omens = true` re-enables Sinistral/Dextral Coronation.
+        pool.allow_legacy_omens = true;
+        let built_legacy = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let legacy_ids: std::collections::HashSet<&str> = built_legacy
+            .action_meta
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(legacy_ids.contains("sinistral_coronation_regal"));
+        assert!(legacy_ids.contains("dextral_coronation_regal"));
     }
 
     #[test]
@@ -18661,7 +19062,7 @@ mod tests {
         //   Step 2: Keep ONLY if hit +All Spell Skills T1 (mod 200) OR Spell Dmg T1-T2 (mod 100) OR Chaos Dmg T1-T2 (mod 101)
         //           -> Perfect Augment (2.5 Ex, min_ilvl 70) for the missing side (Prefix or Suffix)
         //   Step 3: If Magic item has (+All Spell Skills T1 AND one of {Spell Dmg T1-T2, Chaos Dmg T1-T2}),
-        //           apply Omen of Sinistral Coronation (10 Ex) + Perfect Regal (12 Ex, min_ilvl 50) -> hit the 2nd required Prefix!
+        //           apply Perfect Regal (12 Ex, min_ilvl 50) -> hit the 2nd required Prefix!
         //           Otherwise restart!
         let cat = CanonicalCatalog::build(&pool).unwrap();
         let white_magic = ItemKey::new(
@@ -18697,15 +19098,9 @@ mod tests {
                 let d_aug = cat.add_one_mod_distribution(k1, None, 70, None, 1);
                 for (k2, p2) in d_aug {
                     if is_target_p(k2).is_some() && is_target_s(k2) {
-                        e_attempt += p1 * p2 * (10.0 + 12.0); // Sinistral Coronation + Perfect Regal
+                        e_attempt += p1 * p2 * 12.0; // Perfect Regal (no legacy Coronation omen)
                         let rare2 = k2.with_flags(k2.flags().set_rarity(Rarity::Rare));
-                        let d_reg = cat.add_one_mod_distribution(
-                            rare2,
-                            Some(AffixSlot::Prefix),
-                            50,
-                            None,
-                            3,
-                        );
+                        let d_reg = cat.add_one_mod_distribution(rare2, None, 50, None, 3);
                         for (k3, p3) in d_reg {
                             if pool.goal.is_satisfied(k3, &cat.affix_defs) {
                                 p_success += p1 * p2 * p3;
@@ -21729,6 +22124,12 @@ mod tests {
                     | "greater_dextral_annul"
                     | "sinistral_alchemy"
                     | "dextral_alchemy"
+                    | "sinistral_coronation_regal"
+                    | "dextral_coronation_regal"
+                    | "sinistral_coronation_greater_regal"
+                    | "dextral_coronation_greater_regal"
+                    | "sinistral_coronation_perfect_regal"
+                    | "dextral_coronation_perfect_regal"
             )
         }));
 
@@ -25903,6 +26304,76 @@ mod tests {
         assert_eq!(
             multi_merged[2].summary_en,
             "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 50)]"
+        );
+    }
+
+    #[test]
+    fn pass1_neural_features_resolve_dynamically_interned_fracture_and_pending_desecrate() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = true;
+        pool.allow_desecration = true;
+        // Start from white base only so fractured & pending-desecrate variants are NOT pre-interned
+        // before `NeuralFeatureContext::from_catalog` runs (mirroring Pass-1 dynamic interning).
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+
+        let mut cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
+        // Build NeuralFeatureContext BEFORE dynamically interning Fracture / Pending Desecrate,
+        // mirroring Pass-1 graph expansion at `wand_craft.rs:8447`.
+        let nctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+        let initial_cached = nctx.affix_entries.len();
+
+        // Pick a tracked goal prefix affix from `cat` and dynamically intern BOTH its fractured
+        // variant AND a PendingDesecrate (Ancient Bone) suffix AFTER `nctx` was frozen.
+        let goal_req = pool.goal.required[0];
+        let base_goal_id = cat
+            .affix_defs
+            .iter()
+            .find(|d| d.mod_group == goal_req.mod_group && goal_req.matches(d))
+            .expect("tracked goal affix must exist")
+            .id;
+        let frac_id = cat.intern_fractured_variant(&pool, base_goal_id).unwrap();
+        let pend_id = cat
+            .intern_pending_desecrate(AffixSlot::Suffix, BoneTier::Ancient, LichTarget::None)
+            .unwrap();
+        assert!(
+            frac_id.as_usize() >= initial_cached && pend_id.as_usize() >= initial_cached,
+            "both dynamically interned affixes must lie beyond initial cached table"
+        );
+
+        let flags = ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::HAS_FRACTURED, true);
+        let base_key = ItemKey::new([AffixId::EMPTY; 3], [AffixId::EMPTY; 3], flags);
+        let dyn_key = base_key
+            .with_added_affix(cat.affix_defs[frac_id.as_usize()].slot, frac_id)
+            .unwrap()
+            .with_added_affix(AffixSlot::Suffix, pend_id)
+            .unwrap();
+
+        let mut stale_feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(dyn_key, &nctx, 10.0, true, &mut stale_feats);
+
+        let mut live_feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features_with_defs(
+            dyn_key,
+            &nctx,
+            Some(&cat.affix_defs),
+            Some(&pool.goal),
+            10.0,
+            true,
+            &mut live_feats,
+        );
+
+        let mut synced_ctx = nctx.clone();
+        synced_ctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+        let mut synced_feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(dyn_key, &synced_ctx, 10.0, true, &mut synced_feats);
+
+        // On-the-fly Pass-1 feature extraction MUST match a fully synced context bit-for-bit
+        // AND strictly differ from the stale pre-fix extraction that silently skipped both affixes!
+        assert_eq!(live_feats, synced_feats);
+        assert_ne!(
+            live_feats, stale_feats,
+            "dynamically interned Fracture & PendingDesecrate affixes must contribute to neural features"
         );
     }
 }

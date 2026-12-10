@@ -10,10 +10,10 @@ use crate::error::{MarketError, Result};
 const USER_AGENT: &str = "poe2-craft/0.1.0 (+https://github.com/UberMorgott/poe2-craft)";
 const DEFAULT_DIVINE_TO_EXALTED: f64 = 120.0;
 /// Live `poe.ninja` `PoE` 2 exchange overview categories: Omens live under `Ritual`,
-/// Abyssal Desecration bones under `Abyss`, Breach Catalysts and Runes (`Astrid's Creativity`)
-/// optionally under `Breach` and `Runes`.
+/// Abyssal Desecration bones under `Abyss`, Breach Catalysts, Runes (`Astrid's Creativity`),
+/// and Verisium Alloys (`Celestial Alloy`, etc.) optionally under `Breach`, `Runes`, and `Verisium`.
 const POE_NINJA_CATEGORIES: &[&str] = &["Currency", "Ritual", "Essences", "Abyss"];
-const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach", "Runes"];
+const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach", "Runes", "Verisium"];
 
 /// Provenance of normalized market prices.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -21,6 +21,14 @@ pub enum PriceSource {
     PoeNinja,
     Poe2Scout,
     BuiltinFallback,
+}
+
+/// Original quote currency unit of a `poe.ninja` batch before cross-category merge resolves the
+/// unified `divine_to_exalted` rate.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub enum PrimaryCurrencyUnit {
+    Exalted,
+    Divine,
 }
 
 /// Normalized market price entry for a currency, omen, essence, or crafting material.
@@ -32,6 +40,8 @@ pub struct CurrencyPriceEntry {
     pub exalted_value: f64,
     pub divine_value: f64,
     pub volume: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_unit: Option<PrimaryCurrencyUnit>,
 }
 
 /// Normalized league-wide currency/omen/essence market price snapshot.
@@ -132,260 +142,588 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[derive(Copy, Clone, Debug)]
+enum FallbackQuote {
+    /// Baseline price in Exalted Orbs at `DEFAULT_DIVINE_TO_EXALTED` (120 Ex/Div).
+    ExAt120(f64),
+    /// Price denominated directly in Divine Orbs (scales linearly with live `divine_to_exalted`).
+    Div(f64),
+}
+
+impl FallbackQuote {
+    fn to_exalted(self, divine_to_exalted: f64) -> f64 {
+        let safe_div = if divine_to_exalted.is_finite() && divine_to_exalted > 0.0 {
+            divine_to_exalted
+        } else {
+            DEFAULT_DIVINE_TO_EXALTED
+        };
+        match self {
+            Self::Div(d) => d * safe_div,
+            Self::ExAt120(ex) => ex * (safe_div / DEFAULT_DIVINE_TO_EXALTED).max(1.0),
+        }
+    }
+
+    fn to_divines(self) -> f64 {
+        match self {
+            Self::Div(d) => d,
+            Self::ExAt120(ex) => ex / DEFAULT_DIVINE_TO_EXALTED,
+        }
+    }
+}
+
+const FALLBACK_PRICE_ROWS: &[(&str, &str, &str, FallbackQuote)] = &[
+    (
+        "exalted",
+        "Exalted Orb",
+        "Currency",
+        FallbackQuote::ExAt120(1.0),
+    ),
+    ("divine", "Divine Orb", "Currency", FallbackQuote::Div(1.0)),
+    (
+        "chaos",
+        "Chaos Orb",
+        "Currency",
+        FallbackQuote::ExAt120(1.5),
+    ),
+    (
+        "greater-chaos-orb",
+        "Greater Chaos Orb",
+        "Currency",
+        FallbackQuote::ExAt120(18.0),
+    ),
+    (
+        "perfect-chaos-orb",
+        "Perfect Chaos Orb",
+        "Currency",
+        FallbackQuote::ExAt120(75.0),
+    ),
+    (
+        "annul",
+        "Orb of Annulment",
+        "Currency",
+        FallbackQuote::ExAt120(12.0),
+    ),
+    (
+        "regal",
+        "Regal Orb",
+        "Currency",
+        FallbackQuote::ExAt120(0.35),
+    ),
+    (
+        "greater-regal-orb",
+        "Greater Regal Orb",
+        "Currency",
+        FallbackQuote::ExAt120(3.0),
+    ),
+    (
+        "perfect-regal-orb",
+        "Perfect Regal Orb",
+        "Currency",
+        FallbackQuote::ExAt120(12.0),
+    ),
+    (
+        "alchemy",
+        "Orb of Alchemy",
+        "Currency",
+        FallbackQuote::ExAt120(0.40),
+    ),
+    (
+        "transmute",
+        "Orb of Transmutation",
+        "Currency",
+        FallbackQuote::ExAt120(0.05),
+    ),
+    (
+        "greater-orb-of-transmutation",
+        "Greater Orb of Transmutation",
+        "Currency",
+        FallbackQuote::ExAt120(0.50),
+    ),
+    (
+        "perfect-orb-of-transmutation",
+        "Perfect Orb of Transmutation",
+        "Currency",
+        FallbackQuote::ExAt120(2.50),
+    ),
+    (
+        "augment",
+        "Orb of Augmentation",
+        "Currency",
+        FallbackQuote::ExAt120(0.05),
+    ),
+    (
+        "greater-orb-of-augmentation",
+        "Greater Orb of Augmentation",
+        "Currency",
+        FallbackQuote::ExAt120(0.50),
+    ),
+    (
+        "perfect-orb-of-augmentation",
+        "Perfect Orb of Augmentation",
+        "Currency",
+        FallbackQuote::ExAt120(2.50),
+    ),
+    (
+        "greater-exalted-orb",
+        "Greater Exalted Orb",
+        "Currency",
+        FallbackQuote::ExAt120(18.0),
+    ),
+    (
+        "perfect-exalted-orb",
+        "Perfect Exalted Orb",
+        "Currency",
+        FallbackQuote::ExAt120(85.0),
+    ),
+    (
+        "fracturing-orb",
+        "Fracturing Orb",
+        "Currency",
+        FallbackQuote::ExAt120(240.0),
+    ),
+    (
+        "hinekoras-lock",
+        "Hinekora's Lock",
+        "Currency",
+        FallbackQuote::ExAt120(60_000.0),
+    ),
+    (
+        "blessed-orb",
+        "Blessed Orb",
+        "Currency",
+        FallbackQuote::ExAt120(1.0),
+    ),
+    (
+        "artificers-orb",
+        "Artificer's Orb",
+        "Currency",
+        FallbackQuote::ExAt120(15.0),
+    ),
+    (
+        "astrids-creativity",
+        "Astrid's Creativity",
+        "Runes",
+        FallbackQuote::ExAt120(1_500.0),
+    ),
+    (
+        "gnawed-jawbone",
+        "Gnawed Jawbone",
+        "Abyss",
+        FallbackQuote::ExAt120(3.0),
+    ),
+    (
+        "preserved-jawbone",
+        "Preserved Jawbone",
+        "Abyss",
+        FallbackQuote::ExAt120(15.0),
+    ),
+    (
+        "ancient-jawbone",
+        "Ancient Jawbone",
+        "Abyss",
+        FallbackQuote::ExAt120(220.0),
+    ),
+    (
+        "gnawed-rib",
+        "Gnawed Rib",
+        "Abyss",
+        FallbackQuote::ExAt120(3.0),
+    ),
+    (
+        "preserved-rib",
+        "Preserved Rib",
+        "Abyss",
+        FallbackQuote::ExAt120(15.0),
+    ),
+    (
+        "ancient-rib",
+        "Ancient Rib",
+        "Abyss",
+        FallbackQuote::ExAt120(220.0),
+    ),
+    (
+        "gnawed-collarbone",
+        "Gnawed Collarbone",
+        "Abyss",
+        FallbackQuote::ExAt120(3.0),
+    ),
+    (
+        "preserved-collarbone",
+        "Preserved Collarbone",
+        "Abyss",
+        FallbackQuote::ExAt120(15.0),
+    ),
+    (
+        "ancient-collarbone",
+        "Ancient Collarbone",
+        "Abyss",
+        FallbackQuote::ExAt120(220.0),
+    ),
+    (
+        "omen-of-sinistral-exaltation",
+        "Omen of Sinistral Exaltation",
+        "Omens",
+        FallbackQuote::ExAt120(35.0),
+    ),
+    (
+        "omen-of-dextral-exaltation",
+        "Omen of Dextral Exaltation",
+        "Omens",
+        FallbackQuote::ExAt120(35.0),
+    ),
+    (
+        "omen-of-greater-exaltation",
+        "Omen of Greater Exaltation",
+        "Omens",
+        FallbackQuote::ExAt120(45.0),
+    ),
+    (
+        "omen-of-homogenising-exaltation",
+        "Omen of Homogenising Exaltation",
+        "Omens",
+        FallbackQuote::ExAt120(95.0),
+    ),
+    (
+        "omen-of-sinistral-coronation",
+        "Omen of Sinistral Coronation",
+        "Omens",
+        FallbackQuote::ExAt120(10.0),
+    ),
+    (
+        "omen-of-dextral-coronation",
+        "Omen of Dextral Coronation",
+        "Omens",
+        FallbackQuote::ExAt120(10.0),
+    ),
+    (
+        "omen-of-homogenising-coronation",
+        "Omen of Homogenising Coronation",
+        "Omens",
+        FallbackQuote::ExAt120(45.0),
+    ),
+    (
+        "omen-of-sinistral-annulment",
+        "Omen of Sinistral Annulment",
+        "Omens",
+        FallbackQuote::ExAt120(55.0),
+    ),
+    (
+        "omen-of-dextral-annulment",
+        "Omen of Dextral Annulment",
+        "Omens",
+        FallbackQuote::ExAt120(55.0),
+    ),
+    (
+        "omen-of-light",
+        "Omen of Light",
+        "Omens",
+        FallbackQuote::ExAt120(80.0),
+    ),
+    (
+        "omen-of-sinistral-crystallisation",
+        "Omen of Sinistral Crystallisation",
+        "Omens",
+        FallbackQuote::ExAt120(35.0),
+    ),
+    (
+        "omen-of-dextral-crystallisation",
+        "Omen of Dextral Crystallisation",
+        "Omens",
+        FallbackQuote::ExAt120(35.0),
+    ),
+    (
+        "omen-of-sinistral-necromancy",
+        "Omen of Sinistral Necromancy",
+        "Omens",
+        FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "omen-of-dextral-necromancy",
+        "Omen of Dextral Necromancy",
+        "Omens",
+        FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "omen-of-abyssal-echoes",
+        "Omen of Abyssal Echoes",
+        "Omens",
+        FallbackQuote::ExAt120(30.0),
+    ),
+    (
+        "omen-of-sinistral-erasure",
+        "Omen of Sinistral Erasure",
+        "Omens",
+        FallbackQuote::ExAt120(110.0),
+    ),
+    (
+        "omen-of-dextral-erasure",
+        "Omen of Dextral Erasure",
+        "Omens",
+        FallbackQuote::ExAt120(110.0),
+    ),
+    (
+        "omen-of-whittling",
+        "Omen of Whittling",
+        "Omens",
+        FallbackQuote::ExAt120(140.0),
+    ),
+    (
+        "omen-of-the-sovereign",
+        "Omen of the Sovereign",
+        "Omens",
+        FallbackQuote::ExAt120(85.0),
+    ),
+    (
+        "omen-of-the-liege",
+        "Omen of the Liege",
+        "Omens",
+        FallbackQuote::ExAt120(85.0),
+    ),
+    (
+        "omen-of-the-blackblooded",
+        "Omen of the Blackblooded",
+        "Omens",
+        FallbackQuote::ExAt120(85.0),
+    ),
+    (
+        "omen-of-catalysing-exaltation",
+        "Omen of Catalysing Exaltation",
+        "Omens",
+        FallbackQuote::ExAt120(95.0),
+    ),
+    (
+        "omen-of-greater-annulment",
+        "Omen of Greater Annulment",
+        "Omens",
+        FallbackQuote::ExAt120(60.0),
+    ),
+    (
+        "omen-of-sinistral-alchemy",
+        "Omen of Sinistral Alchemy",
+        "Omens",
+        FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "omen-of-dextral-alchemy",
+        "Omen of Dextral Alchemy",
+        "Omens",
+        FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "essence-of-the-abyss",
+        "Essence of the Abyss",
+        "Essences",
+        FallbackQuote::ExAt120(120.0),
+    ),
+    (
+        "reaver-catalyst",
+        "Reaver Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "adaptive-catalyst",
+        "Adaptive Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "sibilant-catalyst",
+        "Sibilant Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "chayulas-catalyst",
+        "Chayula's Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "tuls-catalyst",
+        "Tul's Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "carapace-catalyst",
+        "Carapace Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "xophs-catalyst",
+        "Xoph's Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "flesh-catalyst",
+        "Flesh Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "eshs-catalyst",
+        "Esh's Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "neural-catalyst",
+        "Neural Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "necrotic-catalyst",
+        "Necrotic Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "uul-netols-catalyst",
+        "Uul-Netol's Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "skittering-catalyst",
+        "Skittering Catalyst",
+        "Breach",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
+        "greater-essence-of-sorcery",
+        "Greater Essence of Sorcery",
+        "Essences",
+        FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "greater-essence-of-electricity",
+        "Greater Essence of Electricity",
+        "Essences",
+        FallbackQuote::ExAt120(22.0),
+    ),
+    (
+        "greater-essence-of-haste",
+        "Greater Essence of Haste",
+        "Essences",
+        FallbackQuote::ExAt120(30.0),
+    ),
+    (
+        "celestial-alloy",
+        "Celestial Alloy",
+        "Verisium",
+        FallbackQuote::Div(30.0),
+    ),
+    (
+        "the-runebinders-alloy",
+        "The Runebinder's Alloy",
+        "Verisium",
+        FallbackQuote::Div(6.0),
+    ),
+    (
+        "the-runefathers-alloy",
+        "The Runefather's Alloy",
+        "Verisium",
+        FallbackQuote::Div(4.0),
+    ),
+    (
+        "transcendent-alloy",
+        "Transcendent Alloy",
+        "Verisium",
+        FallbackQuote::Div(3.0),
+    ),
+    (
+        "sovereign-alloy",
+        "Sovereign Alloy",
+        "Verisium",
+        FallbackQuote::Div(2.0),
+    ),
+    (
+        "mystic-alloy",
+        "Mystic Alloy",
+        "Verisium",
+        FallbackQuote::Div(1.0),
+    ),
+    (
+        "prismatic-alloy",
+        "Prismatic Alloy",
+        "Verisium",
+        FallbackQuote::Div(1.0),
+    ),
+    (
+        "cyclonic-alloy",
+        "Cyclonic Alloy",
+        "Verisium",
+        FallbackQuote::Div(1.0),
+    ),
+    (
+        "runic-alloy",
+        "Runic Alloy",
+        "Verisium",
+        FallbackQuote::Div(0.5),
+    ),
+    (
+        "adaptive-alloy",
+        "Adaptive Alloy",
+        "Verisium",
+        FallbackQuote::Div(0.5),
+    ),
+    (
+        "protective-alloy",
+        "Protective Alloy",
+        "Verisium",
+        FallbackQuote::Div(0.5),
+    ),
+    (
+        "expansive-alloy",
+        "Expansive Alloy",
+        "Verisium",
+        FallbackQuote::Div(0.5),
+    ),
+    (
+        "swift-alloy",
+        "Swift Alloy",
+        "Verisium",
+        FallbackQuote::Div(0.5),
+    ),
+];
+
+/// Looks up the canonical offline fallback price in Divine Orbs for a currency/alloy/essence slug
+/// or display name.
+#[must_use]
+pub fn offline_fallback_price_div(key_or_name: &str) -> Option<f64> {
+    let norm = normalize_key(key_or_name);
+    FALLBACK_PRICE_ROWS
+        .iter()
+        .find_map(|&(id, name, _, quote)| {
+            (normalize_key(id) == norm || normalize_key(name) == norm).then(|| quote.to_divines())
+        })
+}
+
+/// Looks up the canonical offline fallback price in Exalted Orbs scaled to the live league's
+/// `divine_to_exalted` exchange rate (so partial SQLite caches missing e.g. `Verisium` use the
+/// exact same Divine-denominated fallback as [`default_fallback_prices`]).
+#[must_use]
+pub fn fallback_price_ex_for_currency(key_or_name: &str, divine_to_exalted: f64) -> Option<f64> {
+    let norm = normalize_key(key_or_name);
+    FALLBACK_PRICE_ROWS
+        .iter()
+        .find_map(|&(id, name, _, quote)| {
+            (normalize_key(id) == norm || normalize_key(name) == norm)
+                .then(|| quote.to_exalted(divine_to_exalted))
+        })
+}
+
 /// Deterministic built-in fallback `PoE` 2 crafting prices for offline use.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn default_fallback_prices(league: &str) -> MarketPrices {
     let div_ratio = DEFAULT_DIVINE_TO_EXALTED;
-    let rows: &[(&str, &str, &str, f64)] = &[
-        ("exalted", "Exalted Orb", "Currency", 1.0),
-        ("divine", "Divine Orb", "Currency", div_ratio),
-        ("chaos", "Chaos Orb", "Currency", 1.5),
-        ("greater-chaos-orb", "Greater Chaos Orb", "Currency", 18.0),
-        ("perfect-chaos-orb", "Perfect Chaos Orb", "Currency", 75.0),
-        ("annul", "Orb of Annulment", "Currency", 12.0),
-        ("regal", "Regal Orb", "Currency", 0.35),
-        ("greater-regal-orb", "Greater Regal Orb", "Currency", 3.0),
-        ("perfect-regal-orb", "Perfect Regal Orb", "Currency", 12.0),
-        ("alchemy", "Orb of Alchemy", "Currency", 0.40),
-        ("transmute", "Orb of Transmutation", "Currency", 0.05),
-        (
-            "greater-orb-of-transmutation",
-            "Greater Orb of Transmutation",
-            "Currency",
-            0.50,
-        ),
-        (
-            "perfect-orb-of-transmutation",
-            "Perfect Orb of Transmutation",
-            "Currency",
-            2.50,
-        ),
-        ("augment", "Orb of Augmentation", "Currency", 0.05),
-        (
-            "greater-orb-of-augmentation",
-            "Greater Orb of Augmentation",
-            "Currency",
-            0.50,
-        ),
-        (
-            "perfect-orb-of-augmentation",
-            "Perfect Orb of Augmentation",
-            "Currency",
-            2.50,
-        ),
-        (
-            "greater-exalted-orb",
-            "Greater Exalted Orb",
-            "Currency",
-            18.0,
-        ),
-        (
-            "perfect-exalted-orb",
-            "Perfect Exalted Orb",
-            "Currency",
-            85.0,
-        ),
-        ("fracturing-orb", "Fracturing Orb", "Currency", 240.0),
-        ("hinekoras-lock", "Hinekora's Lock", "Currency", 60_000.0),
-        ("blessed-orb", "Blessed Orb", "Currency", 1.0),
-        ("artificers-orb", "Artificer's Orb", "Currency", 15.0),
-        (
-            "astrids-creativity",
-            "Astrid's Creativity",
-            "Runes",
-            1_500.0,
-        ),
-        ("gnawed-jawbone", "Gnawed Jawbone", "Abyss", 3.0),
-        ("preserved-jawbone", "Preserved Jawbone", "Abyss", 15.0),
-        ("ancient-jawbone", "Ancient Jawbone", "Abyss", 220.0),
-        ("gnawed-rib", "Gnawed Rib", "Abyss", 3.0),
-        ("preserved-rib", "Preserved Rib", "Abyss", 15.0),
-        ("ancient-rib", "Ancient Rib", "Abyss", 220.0),
-        ("gnawed-collarbone", "Gnawed Collarbone", "Abyss", 3.0),
-        (
-            "preserved-collarbone",
-            "Preserved Collarbone",
-            "Abyss",
-            15.0,
-        ),
-        ("ancient-collarbone", "Ancient Collarbone", "Abyss", 220.0),
-        (
-            "omen-of-sinistral-exaltation",
-            "Omen of Sinistral Exaltation",
-            "Omens",
-            35.0,
-        ),
-        (
-            "omen-of-dextral-exaltation",
-            "Omen of Dextral Exaltation",
-            "Omens",
-            35.0,
-        ),
-        (
-            "omen-of-greater-exaltation",
-            "Omen of Greater Exaltation",
-            "Omens",
-            45.0,
-        ),
-        (
-            "omen-of-homogenising-exaltation",
-            "Omen of Homogenising Exaltation",
-            "Omens",
-            95.0,
-        ),
-        (
-            "omen-of-sinistral-coronation",
-            "Omen of Sinistral Coronation",
-            "Omens",
-            10.0,
-        ),
-        (
-            "omen-of-dextral-coronation",
-            "Omen of Dextral Coronation",
-            "Omens",
-            10.0,
-        ),
-        (
-            "omen-of-homogenising-coronation",
-            "Omen of Homogenising Coronation",
-            "Omens",
-            45.0,
-        ),
-        (
-            "omen-of-sinistral-annulment",
-            "Omen of Sinistral Annulment",
-            "Omens",
-            55.0,
-        ),
-        (
-            "omen-of-dextral-annulment",
-            "Omen of Dextral Annulment",
-            "Omens",
-            55.0,
-        ),
-        ("omen-of-light", "Omen of Light", "Omens", 80.0),
-        (
-            "omen-of-sinistral-crystallisation",
-            "Omen of Sinistral Crystallisation",
-            "Omens",
-            35.0,
-        ),
-        (
-            "omen-of-dextral-crystallisation",
-            "Omen of Dextral Crystallisation",
-            "Omens",
-            35.0,
-        ),
-        (
-            "omen-of-sinistral-necromancy",
-            "Omen of Sinistral Necromancy",
-            "Omens",
-            25.0,
-        ),
-        (
-            "omen-of-dextral-necromancy",
-            "Omen of Dextral Necromancy",
-            "Omens",
-            25.0,
-        ),
-        (
-            "omen-of-abyssal-echoes",
-            "Omen of Abyssal Echoes",
-            "Omens",
-            30.0,
-        ),
-        (
-            "omen-of-sinistral-erasure",
-            "Omen of Sinistral Erasure",
-            "Omens",
-            110.0,
-        ),
-        (
-            "omen-of-dextral-erasure",
-            "Omen of Dextral Erasure",
-            "Omens",
-            110.0,
-        ),
-        ("omen-of-whittling", "Omen of Whittling", "Omens", 140.0),
-        (
-            "omen-of-the-sovereign",
-            "Omen of the Sovereign",
-            "Omens",
-            85.0,
-        ),
-        ("omen-of-the-liege", "Omen of the Liege", "Omens", 85.0),
-        (
-            "omen-of-the-blackblooded",
-            "Omen of the Blackblooded",
-            "Omens",
-            85.0,
-        ),
-        (
-            "omen-of-catalysing-exaltation",
-            "Omen of Catalysing Exaltation",
-            "Omens",
-            95.0,
-        ),
-        (
-            "omen-of-greater-annulment",
-            "Omen of Greater Annulment",
-            "Omens",
-            60.0,
-        ),
-        (
-            "omen-of-sinistral-alchemy",
-            "Omen of Sinistral Alchemy",
-            "Omens",
-            25.0,
-        ),
-        (
-            "omen-of-dextral-alchemy",
-            "Omen of Dextral Alchemy",
-            "Omens",
-            25.0,
-        ),
-        (
-            "essence-of-the-abyss",
-            "Essence of the Abyss",
-            "Essences",
-            120.0,
-        ),
-        ("reaver-catalyst", "Reaver Catalyst", "Breach", 2.0),
-        ("adaptive-catalyst", "Adaptive Catalyst", "Breach", 2.0),
-        ("sibilant-catalyst", "Sibilant Catalyst", "Breach", 2.0),
-        ("chayulas-catalyst", "Chayula's Catalyst", "Breach", 2.0),
-        ("tuls-catalyst", "Tul's Catalyst", "Breach", 2.0),
-        ("carapace-catalyst", "Carapace Catalyst", "Breach", 2.0),
-        ("xophs-catalyst", "Xoph's Catalyst", "Breach", 2.0),
-        ("flesh-catalyst", "Flesh Catalyst", "Breach", 2.0),
-        ("eshs-catalyst", "Esh's Catalyst", "Breach", 2.0),
-        ("neural-catalyst", "Neural Catalyst", "Breach", 2.0),
-        ("necrotic-catalyst", "Necrotic Catalyst", "Breach", 2.0),
-        ("uul-netols-catalyst", "Uul-Netol's Catalyst", "Breach", 2.0),
-        ("skittering-catalyst", "Skittering Catalyst", "Breach", 2.0),
-        (
-            "greater-essence-of-sorcery",
-            "Greater Essence of Sorcery",
-            "Essences",
-            25.0,
-        ),
-        (
-            "greater-essence-of-electricity",
-            "Greater Essence of Electricity",
-            "Essences",
-            22.0,
-        ),
-        (
-            "greater-essence-of-haste",
-            "Greater Essence of Haste",
-            "Essences",
-            30.0,
-        ),
-    ];
-
     let mut items = BTreeMap::new();
-    for &(id, name, category, ex_val) in rows {
+    for &(id, name, category, quote) in FALLBACK_PRICE_ROWS {
+        let ex_val = quote.to_exalted(div_ratio);
         items.insert(
             normalize_key(id),
             CurrencyPriceEntry {
@@ -395,6 +733,7 @@ pub fn default_fallback_prices(league: &str) -> MarketPrices {
                 exalted_value: ex_val,
                 divine_value: ex_val / div_ratio,
                 volume: 0.0,
+                primary_unit: None,
             },
         );
     }
@@ -418,6 +757,15 @@ pub fn default_fallback_prices(league: &str) -> MarketPrices {
 pub fn parse_poe_ninja_exchange_overview(
     json: &str,
     category: &str,
+) -> Result<(Vec<CurrencyPriceEntry>, Option<f64>)> {
+    parse_poe_ninja_exchange_overview_with_rate(json, category, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_poe_ninja_exchange_overview_with_rate(
+    json: &str,
+    category: &str,
+    fallback_divine_to_exalted: Option<f64>,
 ) -> Result<(Vec<CurrencyPriceEntry>, Option<f64>)> {
     let root: Value = serde_json::from_str(json).map_err(|e| MarketError::Json(e.to_string()))?;
 
@@ -498,7 +846,9 @@ pub fn parse_poe_ninja_exchange_overview(
         }
     }
 
-    let ratio = divine_to_exalted.unwrap_or(DEFAULT_DIVINE_TO_EXALTED);
+    let ratio = divine_to_exalted
+        .or_else(|| fallback_divine_to_exalted.filter(|r| r.is_finite() && *r > 0.0))
+        .unwrap_or(DEFAULT_DIVINE_TO_EXALTED);
     let mut entries = Vec::with_capacity(lines.len());
 
     for line in lines {
@@ -533,15 +883,18 @@ pub fn parse_poe_ninja_exchange_overview(
             })
             .unwrap_or_else(|| raw_id.to_owned());
 
-        let (exalted_value, divine_value) = if primary_id == "exalted" {
-            (pv, pv / ratio)
+        let (exalted_value, divine_value, primary_unit) = if primary_id == "exalted" {
+            (pv, pv / ratio, PrimaryCurrencyUnit::Exalted)
         } else if primary_id == "divine" {
-            (pv * ratio, pv)
+            (pv * ratio, pv, PrimaryCurrencyUnit::Divine)
         } else if let Some(ex_rate) = rate_exalted {
             let ex = pv * ex_rate;
-            (ex, ex / ratio)
+            (ex, ex / ratio, PrimaryCurrencyUnit::Exalted)
+        } else if let Some(div_rate_local) = rate_divine {
+            let div = pv * div_rate_local;
+            (div * ratio, div, PrimaryCurrencyUnit::Divine)
         } else {
-            (pv * ratio, pv)
+            (pv * ratio, pv, PrimaryCurrencyUnit::Divine)
         };
 
         entries.push(CurrencyPriceEntry {
@@ -551,6 +904,7 @@ pub fn parse_poe_ninja_exchange_overview(
             exalted_value,
             divine_value,
             volume,
+            primary_unit: Some(primary_unit),
         });
     }
 
@@ -578,17 +932,37 @@ pub fn merge_poe_ninja_categories(
         .unwrap_or(DEFAULT_DIVINE_TO_EXALTED);
 
     let mut items = BTreeMap::new();
-    for (entries, _) in batches {
+    for (entries, batch_rate) in batches {
+        let has_own_rate = batch_rate.is_some_and(|r| r.is_finite() && r > 0.0);
         for mut entry in entries {
-            // Re-normalize divine_value against the final unified divine_to_exalted ratio.
-            entry.divine_value = entry.exalted_value / divine_to_exalted;
+            match entry.primary_unit {
+                Some(PrimaryCurrencyUnit::Exalted) => {
+                    // Preserve exact original Exalted quote; re-derive divine_value from unified rate.
+                    entry.divine_value = entry.exalted_value / divine_to_exalted;
+                }
+                Some(PrimaryCurrencyUnit::Divine) => {
+                    // Preserve exact original Divine quote; re-derive exalted_value from unified rate.
+                    entry.exalted_value = entry.divine_value * divine_to_exalted;
+                }
+                None => {
+                    if has_own_rate {
+                        entry.divine_value = entry.exalted_value / divine_to_exalted;
+                    } else {
+                        entry.exalted_value = entry.divine_value * divine_to_exalted;
+                    }
+                }
+            }
             items.insert(normalize_key(&entry.id), entry);
         }
     }
 
-    // Ensure canonical Exalted and Divine entries exist.
+    // Ensure canonical Exalted (clamped to exact 1.0 Ex) and Divine entries exist.
     items
         .entry("exalted".to_owned())
+        .and_modify(|e| {
+            e.exalted_value = 1.0;
+            e.divine_value = 1.0 / divine_to_exalted;
+        })
         .or_insert_with(|| CurrencyPriceEntry {
             id: "exalted".to_owned(),
             name: "Exalted Orb".to_owned(),
@@ -596,6 +970,7 @@ pub fn merge_poe_ninja_categories(
             exalted_value: 1.0,
             divine_value: 1.0 / divine_to_exalted,
             volume: 0.0,
+            primary_unit: Some(PrimaryCurrencyUnit::Exalted),
         });
     items
         .entry("divine".to_owned())
@@ -606,6 +981,7 @@ pub fn merge_poe_ninja_categories(
             exalted_value: divine_to_exalted,
             divine_value: 1.0,
             volume: 0.0,
+            primary_unit: Some(PrimaryCurrencyUnit::Divine),
         });
 
     MarketPrices {
@@ -721,6 +1097,7 @@ pub fn parse_poe2scout_currency_response(
                 exalted_value: ex_val,
                 divine_value: ex_val / ratio,
                 volume,
+                primary_unit: Some(PrimaryCurrencyUnit::Exalted),
             },
         );
     }
@@ -831,7 +1208,13 @@ impl EconomyClient {
                 )
             }));
         }
-        // Best-effort optional categories (e.g. Breach Catalysts): never fail the core sync.
+        // Best-effort optional categories (Breach Catalysts, Runes, Verisium Alloys): never fail
+        // the core sync, and pass the authoritative Currency `divine_to_exalted` rate so categories
+        // omitting `core.rates.exalted` never silently fall back to 120.0 Ex/Div.
+        let auth_div_rate = batches
+            .iter()
+            .find_map(|(_, r)| *r)
+            .filter(|r| r.is_finite() && *r > 0.0);
         for &category in POE_NINJA_OPTIONAL_CATEGORIES {
             let url = format!(
                 "{}?league={enc_league}&type={}",
@@ -841,7 +1224,8 @@ impl EconomyClient {
             if let Ok(resp) = self.http.get(&url).send().await
                 && (200..300).contains(&resp.status().as_u16())
                 && let Ok(body) = resp.text().await
-                && let Ok(parsed) = parse_poe_ninja_exchange_overview(&body, category)
+                && let Ok(parsed) =
+                    parse_poe_ninja_exchange_overview_with_rate(&body, category, auth_div_rate)
             {
                 batches.push(parsed);
             }
@@ -945,6 +1329,45 @@ mod tests {
             fallback.price_in_exalted("astrids-creativity"),
             Some(1_500.0)
         );
+        assert_eq!(fallback.price_in_divines("celestial-alloy"), Some(30.0));
+        assert_eq!(fallback.price_in_divines("transcendent-alloy"), Some(3.0));
+        assert_eq!(
+            fallback.price_in_divines("the-runebinders-alloy"),
+            Some(6.0)
+        );
+
+        // Optional category lacking `core.rates.exalted` (e.g. `Verisium`) must convert its
+        // authoritative `primaryValue` (Divines) with Currency's `divine_to_exalted`, not 120.0,
+        // and `exalted` must clamp cleanly to 1.0 Ex.
+        let cur_1300 = r#"{
+            "core": {"primary": "divine", "rates": {"exalted": 1300.0, "divine": 1.0}},
+            "items": [{"id": "exalted", "name": "Exalted Orb"}],
+            "lines": [{"id": "exalted", "primaryValue": 0.0008, "volumePrimaryValue": 5000.0}]
+        }"#;
+        let verisium_no_rate = r#"{
+            "core": {"primary": "divine"},
+            "items": [
+                {"id": "celestial-alloy", "name": "Celestial Alloy"},
+                {"id": "the-runebinders-alloy", "name": "The Runebinder's Alloy"}
+            ],
+            "lines": [
+                {"id": "celestial-alloy", "primaryValue": 41.07, "volumePrimaryValue": 120.0},
+                {"id": "the-runebinders-alloy", "primaryValue": 8.43, "volumePrimaryValue": 80.0}
+            ]
+        }"#;
+        let bc = parse_poe_ninja_exchange_overview(cur_1300, "Currency").unwrap();
+        let bv = parse_poe_ninja_exchange_overview(verisium_no_rate, "Verisium").unwrap();
+        assert!(bv.1.is_none());
+        let merged = merge_poe_ninja_categories("Fate of the Vaal", 1_700_000_000, vec![bc, bv]);
+        assert!((merged.price_in_exalted("exalted").unwrap() - 1.0).abs() < 1e-9);
+        assert!((merged.price_in_divines("celestial-alloy").unwrap() - 41.07).abs() < 1e-9);
+        assert!(
+            (merged.price_in_exalted("celestial-alloy").unwrap() - 41.07 * 1300.0).abs() < 1e-6
+        );
+        assert!(
+            (merged.price_in_exalted("The Runebinder's Alloy").unwrap() - 8.43 * 1300.0).abs()
+                < 1e-6
+        );
 
         // Missing divine rate or unusable rows must fail rather than return an empty/synthetic rate.
         assert!(
@@ -958,6 +1381,42 @@ mod tests {
         assert!(
             parse_poe2scout_currency_response(r#"{"items":[{"apiId":"bad"}]}"#, "Standard", 1)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn exalted_primary_batch_without_divine_rate_preserves_exalted_value_on_merge() {
+        let cur_1915 = r#"{
+            "core": {"primary": "divine", "rates": {"exalted": 1915.0, "divine": 1.0}},
+            "items": [{"id": "divine", "name": "Divine Orb"}],
+            "lines": [{"id": "divine", "primaryValue": 1.0, "volumePrimaryValue": 1000.0}]
+        }"#;
+        let ess_exalted_no_rate = r#"{
+            "core": {"primary": "exalted"},
+            "items": [{"id": "greater-essence-of-haste", "name": "Greater Essence of Haste"}],
+            "lines": [{"id": "greater-essence-of-haste", "primaryValue": 10.0, "volumePrimaryValue": 250.0}]
+        }"#;
+
+        let bc = parse_poe_ninja_exchange_overview(cur_1915, "Currency").unwrap();
+        let be = parse_poe_ninja_exchange_overview(ess_exalted_no_rate, "Essences").unwrap();
+        assert!(be.1.is_none());
+
+        let merged = merge_poe_ninja_categories("Fate of the Vaal", 1_700_000_000, vec![bc, be]);
+        assert!((merged.divine_to_exalted - 1915.0).abs() < 1e-9);
+        assert!(
+            (merged.price_in_exalted("greater-essence-of-haste").unwrap() - 10.0).abs() < 1e-9,
+            "exalted-denominated batch must stay 10.0 Ex, not be rescaled by live_rate/120"
+        );
+        assert!(
+            (merged.price_in_divines("greater-essence-of-haste").unwrap() - (10.0 / 1915.0)).abs()
+                < 1e-9
+        );
+
+        // Unified canonical Alloy fallback lookup scales directly by live divine_to_exalted.
+        assert_eq!(offline_fallback_price_div("celestial-alloy"), Some(30.0));
+        assert_eq!(
+            fallback_price_ex_for_currency("Celestial Alloy", 1915.0),
+            Some(30.0 * 1915.0)
         );
     }
 }

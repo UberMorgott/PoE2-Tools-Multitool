@@ -821,6 +821,7 @@ async fn ui_assets_route_status_allowlist_and_market_startup_sync_policy() {
             exalted_value: 1112.0,
             divine_value: 1.0,
             volume: 5000.0,
+            primary_unit: None,
         },
     );
     {
@@ -1992,6 +1993,1728 @@ async fn invalid_portable_craft_net_falls_back_cleanly_on_startup() {
         .await
         .unwrap();
     assert_eq!(status.status().as_u16(), 200);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn interactive_simulator_manual_flow_and_auth() {
+    let dir = fresh_temp_dir("sim_manual");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let white_wand = json!({
+        "rarity": "Normal",
+        "base_id": 1,
+        "ilvl": 82,
+        "affixes": [],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+
+    // 1. Auth enforced on simulator endpoints (401 without session token).
+    let unauth = client
+        .post(format!("{base}/api/simulator/actions"))
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": white_wand
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // 2. List actions on white wand: transmute legal, exalt illegal, reveal_well illegal.
+    let acts: Value = client
+        .post(format!("{base}/api/simulator/actions"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": white_wand,
+            "allow_astrids_creativity": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let action_list = acts["actions"].as_array().unwrap();
+    assert!(
+        action_list
+            .iter()
+            .any(|a| a["action_id"] == "transmute" && a["legal"] == true)
+    );
+    assert!(
+        action_list
+            .iter()
+            .any(|a| a["action_id"] == "exalt" && a["legal"] == false)
+    );
+    assert!(
+        action_list
+            .iter()
+            .any(|a| a["action_id"] == "reveal_well" && a["legal"] == false)
+    );
+
+    // Deterministic manual flow:
+    // transmute -> augment -> regal -> preserved_bone -> reveal_well (3 choices) -> unveil 0 -> light_annul
+    let s1: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": white_wand,
+            "action_id": "transmute",
+            "seed": 42001
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s1["next_item"]["rarity"], "Magic");
+    assert_eq!(s1["next_item"]["affixes"].as_array().unwrap().len(), 1);
+    assert!(s1["affix_lines"][0]["rolled_value"].as_i64().is_some());
+    assert_eq!(s1["seed_used"].as_str(), Some("42001"));
+
+    // JS-safe u64 (> 2^53 - 1) passed as JSON decimal string survives round-trip as a JSON string.
+    let big_seed = (u64::MAX - 42).to_string();
+    let s1_big: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": white_wand,
+            "action_id": "transmute",
+            "seed": big_seed
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        s1_big["seed_used"].is_string(),
+        "seed_used must serialize as JSON string to avoid IEEE-754 precision loss"
+    );
+    assert_eq!(s1_big["seed_used"].as_str(), Some(big_seed.as_str()));
+
+    let s2: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s1["next_item"],
+            "action_id": "augment",
+            "seed": 42002
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s2["next_item"]["rarity"], "Magic");
+    assert_eq!(s2["next_item"]["affixes"].as_array().unwrap().len(), 2);
+
+    let s3: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s2["next_item"],
+            "action_id": "regal",
+            "seed": 42003
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s3["next_item"]["rarity"], "Rare");
+    assert_eq!(s3["next_item"]["affixes"].as_array().unwrap().len(), 3);
+
+    let s4: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s3["next_item"],
+            "action_id": "preserved_bone",
+            "seed": 42004
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s4["next_item"]["affixes"].as_array().unwrap().len(), 4);
+
+    let s5: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s4["next_item"],
+            "action_id": "reveal_well",
+            "seed": 42005
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let choices = s5["pending_unveil"]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    let offer_token_str = s5["pending_unveil"]["offer_token"]
+        .as_str()
+        .expect("offer_token must serialize as JSON decimal string");
+    assert_ne!(offer_token_str.parse::<u64>().unwrap(), 0);
+    // All 3 offered families must be distinct (sampling without replacement).
+    let mg0 = choices[0]["mod_group"].as_u64().unwrap();
+    let mg1 = choices[1]["mod_group"].as_u64().unwrap();
+    let mg2 = choices[2]["mod_group"].as_u64().unwrap();
+    assert!(mg0 != mg1 && mg1 != mg2 && mg0 != mg2);
+
+    // Repeated `reveal_well` without `pending_unveil` must return the exact same server-stored offer.
+    let s5_repeat: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s4["next_item"],
+            "action_id": "reveal_well",
+            "seed": 999_999
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        s5_repeat["pending_unveil"]["offer_token"],
+        s5["pending_unveil"]["offer_token"]
+    );
+    assert_eq!(
+        s5_repeat["pending_unveil"]["choices"][0]["mod_group"],
+        s5["pending_unveil"]["choices"][0]["mod_group"]
+    );
+
+    // Forged `offer_token: 0` must be rejected with 400 Bad Request over HTTP.
+    let mut forged_pending = s5["pending_unveil"].clone();
+    forged_pending["offer_token"] = json!(0);
+    forged_pending["choices"][0]["tier"] = json!(255);
+    forged_pending["choices"][0]["rolled_value"] = json!(2_147_483_647);
+    let forged_resp = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s5["next_item"],
+            "action_id": "reveal_well",
+            "pending_unveil": forged_pending,
+            "unveil_choice_index": 0,
+            "seed": 42006
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Mismatched `req.ilvl != current_item.ilvl` must be rejected with 400 Bad Request over HTTP.
+    let ilvl_mismatch_resp = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": {
+                "rarity": "Normal",
+                "base_id": 1,
+                "ilvl": 50,
+                "affixes": []
+            },
+            "action_id": "perfect_transmute",
+            "seed": 42006
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ilvl_mismatch_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // Mismatched `req.base_id != current_item.base_id` must be rejected with 400 Bad Request.
+    let base_mismatch_resp = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": {
+                "rarity": "Normal",
+                "base_id": 2,
+                "ilvl": 82,
+                "affixes": []
+            },
+            "action_id": "transmute",
+            "seed": "42006"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        base_mismatch_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // Spoofed `affix.slot` (mismatching catalog Prefix/Suffix) must be rejected with 400 Bad Request.
+    let mut spoofed_item = s1["next_item"].clone();
+    let orig_slot = spoofed_item["affixes"][0]["slot"]
+        .as_str()
+        .unwrap_or("Prefix");
+    spoofed_item["affixes"][0]["slot"] = json!(if orig_slot == "Prefix" {
+        "Suffix"
+    } else {
+        "Prefix"
+    });
+    let slot_spoof_resp = client
+        .post(format!("{base}/api/simulator/actions"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": spoofed_item
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slot_spoof_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let s6: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s5["next_item"],
+            "action_id": "reveal_well",
+            "pending_unveil": s5["pending_unveil"],
+            "unveil_choice_index": 0,
+            "seed": 42006
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(s6["pending_unveil"].is_null());
+    assert_eq!(s6["next_item"]["affixes"].as_array().unwrap().len(), 4);
+    assert!(
+        s6["next_item"]["affixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["provenance"] == "Desecrated" && a["mod_group"].as_u64().unwrap() == mg0)
+    );
+
+    let s7: Value = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": 1,
+            "ilvl": 82,
+            "current_item": s6["next_item"],
+            "action_id": "light_annul",
+            "seed": 42007
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s7["next_item"]["affixes"].as_array().unwrap().len(), 3);
+    assert!(
+        s7["next_item"]["affixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["provenance"] != "Desecrated")
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn strategy_auto_tester_single_trace_and_batch_converge() {
+    let dir = fresh_temp_dir("sim_strategy");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // Fetch Wand catalog to locate real mod_group IDs.
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_dmg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+    let cast_speed = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+
+    let solve_req = json!({
+        "item_class": "Wand",
+        "ilvl": 82,
+        "required": [
+            { "mod_group": spell_dmg, "min_tier": 1, "max_tier": 3 },
+            { "mod_group": cast_speed, "min_tier": 1, "max_tier": 3 }
+        ],
+        "groups": [],
+        "budget": 50.0,
+        "budget_unit": "div",
+        "auto_ilvl": false,
+        "auto_base": false,
+        "max_states": 4000
+    });
+
+    // 1. SingleTrace mode (with > 2^53-1 decimal string seed & max_states > 32,000 parity check)
+    let large_seed_str = (u64::MAX - 42).to_string();
+    let mut deep_solve_req = solve_req.clone();
+    deep_solve_req["max_states"] = json!(48_000);
+    let single: Value = client
+        .post(format!("{base}/api/simulator/test-strategy"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": deep_solve_req,
+            "strategy_kind": "Cheapest",
+            "mode": "SingleTrace",
+            "seed": large_seed_str
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single["seed_used"].as_str(), Some(large_seed_str.as_str()));
+    assert_eq!(single["graph_max_states"].as_u64(), Some(48_000));
+    assert!(single["graph_states_used"].as_u64().unwrap_or(0) > 0);
+    assert!(single["graph_truncated"].is_boolean());
+    let st = &single["single_trace"];
+    assert_eq!(st["goal_achieved"], true);
+    assert_eq!(st["hit_step_limit"], false);
+    assert_ne!(st["trace"].as_array().unwrap().len(), 0);
+    assert!(st["trace"].as_array().unwrap().len() <= 200);
+    assert_eq!(
+        st["trace"].as_array().unwrap().last().unwrap()["is_goal"],
+        true
+    );
+    assert_ne!(st["final_affix_lines"].as_array().unwrap().len(), 0);
+    assert!(st["total_cost_ex"].as_f64().unwrap() > 0.0);
+    assert!(single["theoretical_expected_ex"].as_f64().unwrap() > 0.0);
+
+    // 2. Batch { runs: 20 } mode
+    let batch_resp: Value = client
+        .post(format!("{base}/api/simulator/test-strategy"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "strategy_kind": "Cheapest",
+            "mode": { "Batch": { "runs": 20 } },
+            "seed": 777_002
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b = &batch_resp["batch"];
+    let theo = batch_resp["theoretical_expected_ex"].as_f64().unwrap();
+    let mean = b["mean_ex"].as_f64().unwrap();
+    assert_eq!(b["completed_runs"].as_u64().unwrap(), 20);
+    assert_eq!(b["censored_runs"].as_u64().unwrap(), 0);
+    assert!(b["min_ex"].as_f64().unwrap() <= b["p50_ex"].as_f64().unwrap());
+    assert!(b["p50_ex"].as_f64().unwrap() <= b["p90_ex"].as_f64().unwrap());
+    assert!(b["p90_ex"].as_f64().unwrap() <= b["max_ex"].as_f64().unwrap());
+    assert_ne!(b["luckiest_final_affixes"].as_array().unwrap().len(), 0);
+    assert_ne!(b["currency_avg_spent"].as_array().unwrap().len(), 0);
+    // 20-run sample mean should be in the same ballpark as exact theoretical expected cost.
+    assert!(
+        mean > theo * 0.25 && mean < theo * 4.0,
+        "batch mean={mean} vs theoretical={theo}"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn round3_p1_simulator_validation_fractured_mark_and_break_even_trade_filters_http_api() {
+    let dir = fresh_temp_dir("round3_p1_http");
+    {
+        let mut cat = poe2_data::build_fallback_wand_catalog();
+        cat.base_items.push(poe2_data::BaseItemRecord {
+            id: "Metadata/Items/Currency/CurrencyEssenceAbyss".to_owned(),
+            item_class_id: "StackableCurrency".to_owned(),
+            name_en: "Essence of the Abyss".to_owned(),
+            name_ru: Some("Сущность Бездны".to_owned()),
+            inherits_from: "Metadata/Items/Currency/AbstractCurrency".to_owned(),
+            drop_level: 1,
+            mod_domain: 0,
+            tags: vec!["default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        cat.essences.push(poe2_data::EssenceRecord {
+            base_item_id: "Metadata/Items/Currency/CurrencyEssenceAbyss".to_owned(),
+            name_en: "Essence of the Abyss".to_owned(),
+            name_ru: Some("Сущность Бездны".to_owned()),
+            tier: 1,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        let mut store = poe2_data::CatalogStore::open(&dir).unwrap();
+        store
+            .publish_snapshot("test-round3-abyss-fp", "test-fixture", "0.5.0", &cat)
+            .unwrap();
+    }
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_dmg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+    let cast_fam = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap();
+    let cast_speed = cast_fam["mod_group"].as_u64().unwrap();
+
+    // 1. Finding #3: bogus mod_group 65531 -> 400 Bad Request on BOTH /actions and /step
+    let bogus_group_item = json!({
+        "rarity": "Rare",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [{
+            "mod_group": 65531,
+            "tier": 1,
+            "roll_class": 0,
+            "provenance": "Normal",
+            "slot": "Prefix"
+        }]
+    });
+    let r_act_grp = client
+        .post(format!("{base}/api/simulator/actions"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "current_item": bogus_group_item
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_act_grp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_step_grp = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "current_item": bogus_group_item,
+            "action_id": "exalt",
+            "seed": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_step_grp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Finding #3: bogus tier 250 -> 400 Bad Request on BOTH /actions and /step
+    let bogus_tier_item = json!({
+        "rarity": "Rare",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [{
+            "mod_group": spell_dmg,
+            "tier": 250,
+            "roll_class": 0,
+            "provenance": "Normal",
+            "slot": "Prefix"
+        }]
+    });
+    let r_act_tier = client
+        .post(format!("{base}/api/simulator/actions"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "current_item": bogus_tier_item
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_act_tier.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_step_tier = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "current_item": bogus_tier_item,
+            "action_id": "exalt",
+            "seed": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_step_tier.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Finding #2: Rare with Astrid + Fractured Mark -> Essence of the Abyss disabled on /actions & 400 on /step
+    let fractured_mark_item = json!({
+        "rarity": "Rare",
+        "base_id": base_id,
+        "ilvl": 82,
+        "astrid_socketed": true,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": false,
+        "affixes": [
+            {
+                "mod_group": spell_dmg,
+                "tier": 2,
+                "roll_class": 0,
+                "provenance": "Normal",
+                "slot": "Prefix"
+            },
+            {
+                "mod_group": 0,
+                "tier": 1,
+                "roll_class": 0,
+                "provenance": "Fractured",
+                "is_crafted": true,
+                "special": "MarkOfAbyssalLord",
+                "slot": "Suffix"
+            }
+        ]
+    });
+    let listed: Value = client
+        .post(format!("{base}/api/simulator/actions"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "allow_astrids_creativity": true,
+            "current_item": fractured_mark_item
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let abyss_act = listed["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| {
+            a["action_id"]
+                .as_str()
+                .unwrap_or("")
+                .contains("essence-of-the-abyss")
+        })
+        .unwrap();
+    assert_eq!(
+        abyss_act["legal"], false,
+        "Essence of the Abyss must be disabled on Rare with Fractured Mark"
+    );
+    let abyss_id = abyss_act["action_id"].as_str().unwrap();
+
+    let r_abyss_step = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "allow_astrids_creativity": true,
+            "current_item": fractured_mark_item,
+            "action_id": abyss_id,
+            "seed": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_abyss_step.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Finding #4: /api/solve with exact T2 Cast Speed emits min+max bounds and 1-mod Fractured Rare shape
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "allowed_base_ids": [base_id],
+            "ilvl": 82,
+            "required": [{ "mod_group": cast_speed, "min_tier": 2, "max_tier": 2 }],
+            "groups": [],
+            "budget": 50.0,
+            "budget_unit": "div",
+            "auto_ilvl": false,
+            "auto_base": false,
+            "check_trade_bases": false,
+            "max_states": 4000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let frac_key = format!("fractured_mod_{cast_speed}");
+    let frac_filter = &solved["break_even_trade_filters"][&frac_key];
+    assert_eq!(frac_filter["rarity"], "rare");
+    assert_eq!(frac_filter["exact_rarity"], "rare");
+    assert_eq!(frac_filter["max_explicit_mods"], 1);
+    assert_eq!(frac_filter["direct_trade_url_supported"], false);
+    assert!(frac_filter["stat_filters"][0]["min"].as_f64().is_some());
+    assert!(frac_filter["stat_filters"][0]["max"].as_f64().is_some());
+    assert!(
+        frac_filter["expected_affixes"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1 && arr[0]["require_fractured"] == true),
+        "fractured_mod break-even filter must include expected_affixes"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn round4_p1_2_simulator_rejects_out_of_range_rolls_and_duplicate_specials_http_api() {
+    let dir = fresh_temp_dir("round4_p1_2_http");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_dmg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+    let cast_speed = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+
+    let invalid_cases: Vec<(&str, Value)> = vec![
+        (
+            "roll_value i32::MAX",
+            json!({
+                "rarity": "Rare",
+                "base_id": base_id,
+                "ilvl": 82,
+                "affixes": [{
+                    "mod_group": spell_dmg,
+                    "tier": 1,
+                    "roll_class": 0,
+                    "provenance": "Normal",
+                    "rolled_value": i32::MAX,
+                    "slot": "Prefix"
+                }]
+            }),
+        ),
+        (
+            "two MarkOfAbyssalLord",
+            json!({
+                "rarity": "Rare",
+                "base_id": base_id,
+                "ilvl": 82,
+                "astrid_socketed": true,
+                "affixes": [
+                    {
+                        "mod_group": 0,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Essence",
+                        "is_crafted": true,
+                        "special": "MarkOfAbyssalLord",
+                        "slot": "Prefix"
+                    },
+                    {
+                        "mod_group": 0,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Essence",
+                        "is_crafted": true,
+                        "special": "MarkOfAbyssalLord",
+                        "slot": "Suffix"
+                    }
+                ]
+            }),
+        ),
+        (
+            "two Fractured affixes",
+            json!({
+                "rarity": "Rare",
+                "base_id": base_id,
+                "ilvl": 82,
+                "affixes": [
+                    {
+                        "mod_group": spell_dmg,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Fractured",
+                        "slot": "Prefix"
+                    },
+                    {
+                        "mod_group": cast_speed,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Fractured",
+                        "slot": "Suffix"
+                    }
+                ]
+            }),
+        ),
+        (
+            "PendingDesecrate on Magic",
+            json!({
+                "rarity": "Magic",
+                "base_id": base_id,
+                "ilvl": 82,
+                "affixes": [{
+                    "mod_group": 0,
+                    "tier": 0,
+                    "roll_class": 0,
+                    "provenance": "Desecrated",
+                    "special": { "PendingDesecrate": { "bone": "Preserved", "lich": "None" } },
+                    "slot": "Prefix"
+                }]
+            }),
+        ),
+        (
+            "two crafted mods without Astrid",
+            json!({
+                "rarity": "Rare",
+                "base_id": base_id,
+                "ilvl": 82,
+                "astrid_socketed": false,
+                "affixes": [
+                    {
+                        "mod_group": spell_dmg,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Essence",
+                        "is_crafted": true,
+                        "slot": "Prefix"
+                    },
+                    {
+                        "mod_group": cast_speed,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Essence",
+                        "is_crafted": true,
+                        "slot": "Suffix"
+                    }
+                ]
+            }),
+        ),
+    ];
+
+    for (label, item) in invalid_cases {
+        let r_act = client
+            .post(format!("{base}/api/simulator/actions"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "item_class": "Wand",
+                "base_id": base_id,
+                "ilvl": 82,
+                "allow_astrids_creativity": true,
+                "current_item": item
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_act.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{label}: /api/simulator/actions must return 400"
+        );
+
+        let r_step = client
+            .post(format!("{base}/api/simulator/step"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "item_class": "Wand",
+                "base_id": base_id,
+                "ilvl": 82,
+                "allow_astrids_creativity": true,
+                "current_item": item,
+                "action_id": "exalt",
+                "seed": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_step.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{label}: /api/simulator/step must return 400"
+        );
+    }
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn round4_p1_3_trade_preview_rejects_hybrid_fractured_and_accepts_pure_http_api() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::routing::{get, post};
+    use axum::{Json as AxumJson, Router};
+
+    let dir = fresh_temp_dir("round4_p1_3_trade_http");
+    {
+        let mut cat = poe2_data::build_fallback_wand_catalog();
+        cat.mods.push(poe2_data::ModRecord {
+            id: "SpellDamageOnWeapon2".to_owned(),
+            name_en: "Apprentice's".to_owned(),
+            name_ru: Some("Ученический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 15,
+            families: vec!["WeaponCasterDamagePrefix".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 25,
+                max: 34,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        cat.mods.push(poe2_data::ModRecord {
+            id: "SpellDamageAndManaOnWeapon4".to_owned(),
+            name_en: "Mage's".to_owned(),
+            name_ru: Some("Магический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 20,
+            families: vec!["SpellDamageAndMana".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned(), "mana".to_owned()],
+            stats: vec![
+                poe2_data::ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 30,
+                    max: 34,
+                },
+                poe2_data::ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 28,
+                    max: 32,
+                },
+            ],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        let mut store = poe2_data::CatalogStore::open(&dir).unwrap();
+        store
+            .publish_snapshot("test-round4-hybrid-fp", "test-fixture", "0.5.0", &cat)
+            .unwrap();
+    }
+
+    // Local mock Trade2 API returning both:
+    //  1) synthetic 1-mod Fractured Rare with hybrid 31% Spell Damage / +31 Mana
+    //  2) synthetic 1-mod Fractured Rare with pure 31% Spell Damage
+    let mock_trade_router = Router::new()
+        .route(
+            "/search/poe2/{league}",
+            post(|| async {
+                AxumJson(json!({
+                    "id": "mocksearch1",
+                    "result": ["hybrid-fractured-31", "pure-fractured-31"],
+                    "total": 2
+                }))
+            }),
+        )
+        .route(
+            "/fetch/{ids}",
+            get(|| async {
+                AxumJson(json!({
+                    "result": [
+                        {
+                            "id": "hybrid-fractured-31",
+                            "listing": { "price": { "type": "~price", "amount": 1.0, "currency": "divine" } },
+                            "item": {
+                                "name": "Hybrid Spell Mana Rare",
+                                "baseType": "Withered Wand",
+                                "ilvl": 82,
+                                "frameType": 2,
+                                "identified": true,
+                                "fractured": true,
+                                "corrupted": false,
+                                "fracturedMods": ["31% increased Spell Damage", "+31 to maximum Mana"],
+                                "explicitMods": [],
+                                "extended": {
+                                    "hashes": {
+                                        "fractured": [
+                                            ["fractured.stat_2974417149", [0]],
+                                            ["fractured.stat_1050105434", [0]]
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "id": "pure-fractured-31",
+                            "listing": { "price": { "type": "~price", "amount": 1.5, "currency": "divine" } },
+                            "item": {
+                                "name": "Pure Spell Damage Rare",
+                                "baseType": "Withered Wand",
+                                "ilvl": 82,
+                                "frameType": 2,
+                                "identified": true,
+                                "fractured": true,
+                                "corrupted": false,
+                                "fracturedMods": ["31% increased Spell Damage"],
+                                "explicitMods": [],
+                                "extended": {
+                                    "hashes": {
+                                        "fractured": [
+                                            ["fractured.stat_2974417149", [0]]
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_trade_router).await;
+    });
+
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let token = poe2_app::generate_session_token().unwrap();
+    let mut app_state =
+        poe2_app::AppState::initialize(dir.clone(), token.clone(), app_addr.port(), None).unwrap();
+    Arc::get_mut(&mut app_state).unwrap().trade2_client = poe2_market::Trade2Client::new(
+        poe2_market::RateLimiter::new(Duration::ZERO, Duration::ZERO),
+    )
+    .unwrap()
+    .with_api_base(format!("http://127.0.0.1:{}", mock_addr.port()));
+    let app_router = poe2_app::build_router(Arc::clone(&app_state));
+    let app_handle = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, app_router).await;
+    });
+
+    let base = format!("http://127.0.0.1:{}", app_addr.port());
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let pure_spell_fam = catalog["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["primary_stat_id"] == "spell_damage_+%"
+                && f["tiers"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().all(|t| t["stats"].as_array().unwrap().len() == 1))
+        })
+        .unwrap();
+    let spell_mg = pure_spell_fam["mod_group"].as_u64().unwrap();
+    let target_tier = pure_spell_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["stats"][0]["min"] == 25 && t["stats"][0]["max"] == 34)
+        .unwrap()["tier"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Solve for exact pure Spell Damage 25-34% -> inspect emitted break_even_trade_filters
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "allowed_base_ids": [base_id],
+            "ilvl": 82,
+            "required": [{ "mod_group": spell_mg, "min_tier": target_tier, "max_tier": target_tier }],
+            "groups": [],
+            "budget": 50.0,
+            "budget_unit": "div",
+            "auto_ilvl": false,
+            "auto_base": false,
+            "check_trade_bases": false,
+            "max_states": 4000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let frac_key = format!("fractured_mod_{spell_mg}");
+    let frac_filter = &solved["break_even_trade_filters"][&frac_key];
+    assert_eq!(
+        frac_filter["expected_affixes"][0]["family_key"],
+        pure_spell_fam["family_key"]
+    );
+    assert_eq!(frac_filter["expected_affixes"][0]["roll_min"], 25);
+    assert_eq!(frac_filter["expected_affixes"][0]["roll_max"], 34);
+    assert_eq!(
+        frac_filter["expected_affixes"][0]["require_fractured"],
+        true
+    );
+
+    // 2. Forward the emitted break-even filter to POST /api/trade/preview
+    let preview: Value = client
+        .post(format!("{base}/api/trade/preview"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "league": "Standard",
+            "item_class": "Wand",
+            "trade_category": frac_filter["trade_category"],
+            "base_name": frac_filter["base_name"],
+            "rarity": frac_filter["rarity"],
+            "fractured_only": frac_filter["fractured_only"],
+            "fractured_mod": frac_filter["fractured_mod"],
+            "fractured_min_value": frac_filter["fractured_min_value"],
+            "stat_filters": frac_filter["stat_filters"],
+            "expected_affixes": frac_filter["expected_affixes"],
+            "require_uncorrupted": frac_filter["require_uncorrupted"],
+            "max_explicit_mods": frac_filter["max_explicit_mods"],
+            "exact_rarity": frac_filter["exact_rarity"],
+            "direct_trade_url_supported": frac_filter["direct_trade_url_supported"],
+            "min_ilvl": frac_filter["min_ilvl"],
+            "max_lots": 6,
+            "online_only": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(preview["direct_trade_url_supported"], false);
+    assert_eq!(preview["browser_url"], "");
+    let listings = preview["listings"].as_array().unwrap();
+    assert_eq!(
+        listings.len(),
+        1,
+        "ONLY the pure 31% Spell Damage lot must survive; hybrid 31% Spell Damage / +31 Mana must be rejected, got: {listings:?}"
+    );
+    assert_eq!(listings[0]["listing_id"], "pure-fractured-31");
+
+    app_handle.abort();
+    mock_handle.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn round5_p1_1_http_simulator_rejects_spoofed_roll_class_without_rolled_value() {
+    let dir = fresh_temp_dir("round5_p1_1_http_roll_class");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let spell_fam = catalog["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap();
+    let spell_mg = spell_fam["mod_group"].as_u64().unwrap();
+    let t1 = spell_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tier"] == 1)
+        .unwrap();
+    let t1_min = t1["stats"][0]["min"].as_i64().unwrap();
+    let t1_max = t1["stats"][0]["max"].as_i64().unwrap();
+    assert!(t1_min < t1_max);
+
+    let call_actions = |rolled_value: Option<i64>, roll_class: u8| {
+        let client = client.clone();
+        let url = format!("{base}/api/simulator/actions");
+        let token = token.clone();
+        async move {
+            client
+                .post(&url)
+                .header("X-Session-Token", &token)
+                .json(&json!({
+                    "item_class": "Wand",
+                    "base_id": base_id,
+                    "ilvl": 82,
+                    "current_item": {
+                        "rarity": "Magic",
+                        "base_id": base_id,
+                        "ilvl": 82,
+                        "affixes": [{
+                            "mod_group": spell_mg,
+                            "tier": 1,
+                            "roll_class": roll_class,
+                            "provenance": "Normal",
+                            "rolled_value": rolled_value,
+                            "is_crafted": false,
+                            "special": "None",
+                            "slot": "Prefix"
+                        }],
+                        "corrupted": false,
+                        "mirrored": false,
+                        "astrid_socketed": false,
+                        "has_open_augment_socket": false,
+                        "can_add_augment_socket": true
+                    },
+                    "goal_required": [{
+                        "mod_group": spell_mg,
+                        "min_tier": 1,
+                        "max_tier": 1,
+                        "min_roll_value": t1_max
+                    }],
+                    "goal_groups": []
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Spoofed roll_class=255 with rolled_value=null MUST return goal_achieved == false.
+    let forged_null = call_actions(None, 255).await;
+    assert_eq!(
+        forged_null["goal_achieved"], false,
+        "HTTP /api/simulator/actions MUST NOT forge goal completion for rolled_value: null, roll_class: 255"
+    );
+
+    // Spoofed roll_class=255 with rolled_value below min_roll_value MUST return goal_achieved == false.
+    let forged_low = call_actions(Some(t1_min), 255).await;
+    assert_eq!(forged_low["goal_achieved"], false);
+
+    // Valid rolled_value >= min_roll_value with roll_class=0 MUST return goal_achieved == true.
+    let valid_high = call_actions(Some(t1_max), 0).await;
+    assert_eq!(valid_high["goal_achieved"], true);
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn round6_p1_test_strategy_ignores_spoofed_roll_class_and_handles_i32_min_threshold() {
+    let dir = fresh_temp_dir("round6_p1_http");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let spell_fam = catalog["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap();
+    let spell_mg = spell_fam["mod_group"].as_u64().unwrap();
+    let cast_fam = catalog["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["primary_stat_id"] == "base_cast_speed_+%")
+        .unwrap();
+    let cast_mg = cast_fam["mod_group"].as_u64().unwrap();
+    let cast_t1_min = cast_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tier"] == 1)
+        .unwrap()["stats"][0]["min"]
+        .as_i64()
+        .unwrap();
+    let t1 = spell_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tier"] == 1)
+        .unwrap();
+    let t1_min = t1["stats"][0]["min"].as_i64().unwrap();
+    let t1_max = t1["stats"][0]["max"].as_i64().unwrap();
+    assert!(t1_min < t1_max);
+
+    // 1. Finding 1: `/api/simulator/test-strategy` with `rolled_value: null, roll_class: 255`
+    //    MUST NOT report `goal_achieved = true` for `0 Ex` — must match `roll_class: 0`.
+    let run_test_strategy = |rolled_value: Option<i64>, roll_class: u8| {
+        let client = client.clone();
+        let url = format!("{base}/api/simulator/test-strategy");
+        let token = token.clone();
+        async move {
+            client
+                .post(&url)
+                .header("X-Session-Token", &token)
+                .json(&json!({
+                    "solve_request": {
+                        "item_class": "Wand",
+                        "base_id": base_id,
+                        "ilvl": 82,
+                        "auto_ilvl": false,
+                        "auto_base": false,
+                        "required": [{
+                            "mod_group": spell_mg,
+                            "min_tier": 1,
+                            "max_tier": 1,
+                            "min_roll_value": t1_max
+                        }],
+                        "groups": [],
+                        "budget": 500.0,
+                        "budget_unit": "div",
+                        "max_states": 4096,
+                        "current_item": {
+                            "rarity": "Rare",
+                            "base_id": base_id,
+                            "ilvl": 82,
+                            "affixes": [{
+                                "mod_group": spell_mg,
+                                "tier": 1,
+                                "roll_class": roll_class,
+                                "provenance": "Normal",
+                                "rolled_value": rolled_value,
+                                "is_crafted": false,
+                                "special": "None",
+                                "slot": "Prefix"
+                            }],
+                            "corrupted": false,
+                            "mirrored": false,
+                            "astrid_socketed": false,
+                            "has_open_augment_socket": false,
+                            "can_add_augment_socket": true
+                        }
+                    },
+                    "strategy_kind": "Cheapest",
+                    "mode": "SingleTrace",
+                    "seed": 123_456
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    let spoofed = run_test_strategy(None, 255).await;
+    let honest_unknown = run_test_strategy(None, 0).await;
+    let honest_max = run_test_strategy(Some(t1_max), 0).await;
+
+    let spoofed_theo = spoofed["theoretical_expected_ex"].as_f64().unwrap();
+    let honest_theo = honest_unknown["theoretical_expected_ex"].as_f64().unwrap();
+    assert!(
+        spoofed_theo > 0.0,
+        "spoofed roll_class=255 with rolled_value=null MUST require crafting (expected > 0 Ex, got {spoofed_theo})"
+    );
+    assert!(
+        (spoofed_theo - honest_theo).abs() < 1e-9,
+        "spoofed roll_class=255 ({spoofed_theo}) MUST match roll_class=0 ({honest_theo})"
+    );
+    assert!(
+        spoofed["single_trace"]["total_cost_ex"].as_f64().unwrap() > 0.0,
+        "spoofed roll_class=255 MUST NOT achieve goal for 0 Ex"
+    );
+    assert_eq!(
+        spoofed["single_trace"]["total_cost_ex"],
+        honest_unknown["single_trace"]["total_cost_ex"]
+    );
+    assert_eq!(honest_max["single_trace"]["goal_achieved"], true);
+    assert_eq!(honest_max["theoretical_expected_ex"].as_f64().unwrap(), 0.0);
+    assert_eq!(
+        honest_max["single_trace"]["total_cost_ex"]
+            .as_f64()
+            .unwrap(),
+        0.0
+    );
+
+    // 2. Finding 2: `min_roll_value: i32::MIN` (`-2_147_483_648`) MUST succeed without HTTP 500 or
+    //    integer overflow on both `/api/simulator/step` (`greater_exaltation_exalt`) and
+    //    `/api/simulator/test-strategy`.
+    let step_resp = client
+        .post(format!("{base}/api/simulator/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "action_id": "greater_exaltation_exalt",
+            "seed": 999,
+            "current_item": {
+                "rarity": "Rare",
+                "base_id": base_id,
+                "ilvl": 82,
+                "affixes": [{
+                    "mod_group": cast_mg,
+                    "tier": 1,
+                    "roll_class": 0,
+                    "provenance": "Normal",
+                    "rolled_value": cast_t1_min,
+                    "is_crafted": false,
+                    "special": "None",
+                    "slot": "Suffix"
+                }],
+                "corrupted": false,
+                "mirrored": false,
+                "astrid_socketed": false,
+                "has_open_augment_socket": false,
+                "can_add_augment_socket": true
+            },
+            "goal_required": [
+                {
+                    "mod_group": spell_mg,
+                    "min_tier": 1,
+                    "max_tier": 3,
+                    "min_roll_value": i32::MIN
+                },
+                {
+                    "mod_group": cast_mg,
+                    "min_tier": 1,
+                    "max_tier": 3
+                }
+            ],
+            "goal_groups": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        step_resp.status(),
+        reqwest::StatusCode::OK,
+        "greater_exaltation_exalt with min_roll_value=i32::MIN MUST return 200 OK"
+    );
+
+    let strategy_i32_min = client
+        .post(format!("{base}/api/simulator/test-strategy"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": {
+                "item_class": "Wand",
+                "base_id": base_id,
+                "ilvl": 82,
+                "auto_ilvl": false,
+                "auto_base": false,
+                "required": [
+                    {
+                        "mod_group": spell_mg,
+                        "min_tier": 1,
+                        "max_tier": 3,
+                        "min_roll_value": i32::MIN
+                    },
+                    {
+                        "mod_group": cast_mg,
+                        "min_tier": 1,
+                        "max_tier": 3
+                    }
+                ],
+                "groups": [],
+                "budget": 50.0,
+                "budget_unit": "div",
+                "max_states": 4096,
+                "current_item": {
+                    "rarity": "Rare",
+                    "base_id": base_id,
+                    "ilvl": 82,
+                    "affixes": [{
+                        "mod_group": cast_mg,
+                        "tier": 1,
+                        "roll_class": 0,
+                        "provenance": "Normal",
+                        "rolled_value": cast_t1_min,
+                        "is_crafted": false,
+                        "special": "None",
+                        "slot": "Suffix"
+                    }],
+                    "corrupted": false,
+                    "mirrored": false,
+                    "astrid_socketed": false,
+                    "has_open_augment_socket": false,
+                    "can_add_augment_socket": true
+                }
+            },
+            "strategy_kind": "Cheapest",
+            "mode": "SingleTrace",
+            "seed": 777
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        strategy_i32_min.status(),
+        reqwest::StatusCode::OK,
+        "test-strategy with min_roll_value=i32::MIN MUST return 200 OK without overflow"
+    );
+    let strategy_json: Value = strategy_i32_min.json().await.unwrap();
+    assert_eq!(strategy_json["single_trace"]["goal_achieved"], true);
+
+    // 4. Round-7 P1: `/api/solve` MUST reject out-of-range `rolled_value: i32::MAX` with 400
+    //    before `already_on_item` / `continue_current` can accept it for 0 Ex.
+    let solve_oob_roll = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "item_class": "Wand",
+            "base_id": base_id,
+            "ilvl": 82,
+            "auto_ilvl": false,
+            "auto_base": false,
+            "selected_base_ids": [base_id],
+            "required": [{
+                "mod_group": spell_mg,
+                "min_tier": 1,
+                "max_tier": 1,
+                "min_roll_value": t1_max
+            }],
+            "groups": [],
+            "budget": 50.0,
+            "budget_unit": "div",
+            "max_states": 4096,
+            "current_item": {
+                "rarity": "Magic",
+                "base_id": base_id,
+                "ilvl": 82,
+                "affixes": [{
+                    "mod_group": spell_mg,
+                    "tier": 1,
+                    "roll_class": 0,
+                    "provenance": "Normal",
+                    "rolled_value": i32::MAX,
+                    "is_crafted": false,
+                    "special": "None",
+                    "slot": "Prefix"
+                }],
+                "corrupted": false,
+                "mirrored": false,
+                "astrid_socketed": false,
+                "has_open_augment_socket": false,
+                "can_add_augment_socket": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        solve_oob_roll.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "/api/solve MUST reject out-of-range rolled_value=i32::MAX with 400 Bad Request"
+    );
 
     server.state.request_shutdown();
     let _ = server.join_handle.await;

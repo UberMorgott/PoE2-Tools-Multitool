@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use poe2_core::{
@@ -42,7 +42,8 @@ pub struct ItemClassSpec {
     pub clipboard_aliases: &'static [&'static str],
 }
 
-/// Realistic ilvl-tiered Exalted white-base defaults when the user did not supply a custom price.
+/// Realistic ilvl-tiered Exalted white-base defaults (calibrated at 120 Ex/Div baseline)
+/// when the user did not supply a custom price.
 #[must_use]
 pub const fn default_white_base_price_ex(ilvl: u8) -> f64 {
     if ilvl <= 78 {
@@ -52,6 +53,22 @@ pub const fn default_white_base_price_ex(ilvl: u8) -> f64 {
     } else {
         15.0
     }
+}
+
+/// Scales baseline (120 Ex/Div) fallback defaults proportionally to the live league's Divine ratio.
+#[must_use]
+pub fn fallback_div_scale(div_rate: f64) -> f64 {
+    if div_rate.is_finite() && div_rate > 0.0 {
+        (div_rate / 120.0).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// League-scaled ilvl-tiered white-base fallback price in Exalted Orbs.
+#[must_use]
+pub fn scaled_default_white_base_price_ex(ilvl: u8, div_rate: f64) -> f64 {
+    default_white_base_price_ex(ilvl) * fallback_div_scale(div_rate)
 }
 
 const JAWBONE_KEYS: &[&str] = &["preserved-jawbone", "gnawed-jawbone", "ancient-jawbone"];
@@ -304,6 +321,18 @@ pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
     })
 }
 
+/// Looks up a craftable item class specification by its Trade2 category string (e.g. `weapon.wand`).
+#[must_use]
+pub fn find_item_class_spec_by_trade_category(raw: &str) -> Option<&'static ItemClassSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ITEM_CLASS_SPECS
+        .iter()
+        .find(|s| s.trade_category.eq_ignore_ascii_case(trimmed))
+}
+
 /// Summary of an available craftable item class returned by `GET /api/catalog/classes`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemClassSummaryDto {
@@ -486,6 +515,27 @@ pub struct CustomEntryOfferInput {
     pub mirrored: bool,
 }
 
+/// Expected catalog affix requirement for verifying Trade2 starter break-even lots
+/// (exact grouped family identity, slot, tier range, primary roll bounds, provenance,
+/// and crafted status).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedTradeAffixDto {
+    pub family_key: String,
+    pub slot: AffixSlot,
+    pub min_tier: u8,
+    pub max_tier: u8,
+    #[serde(default)]
+    pub roll_min: Option<i32>,
+    #[serde(default)]
+    pub roll_max: Option<i32>,
+    #[serde(default)]
+    pub require_fractured: bool,
+    #[serde(default)]
+    pub expected_provenance: Option<Provenance>,
+    #[serde(default)]
+    pub expected_is_crafted: bool,
+}
+
 /// Exact Trade2 search filter matching a Break-Even candidate offer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BreakEvenTradeFilterDto {
@@ -497,6 +547,18 @@ pub struct BreakEvenTradeFilterDto {
     pub fractured_only: bool,
     pub fractured_mod: Option<String>,
     pub fractured_min_value: Option<f64>,
+    #[serde(default)]
+    pub stat_filters: Vec<poe2_market::TradeStatFilter>,
+    #[serde(default)]
+    pub expected_affixes: Vec<ExpectedTradeAffixDto>,
+    #[serde(default)]
+    pub require_uncorrupted: bool,
+    #[serde(default)]
+    pub max_explicit_mods: Option<usize>,
+    #[serde(default)]
+    pub exact_rarity: Option<String>,
+    #[serde(default = "default_true")]
+    pub direct_trade_url_supported: bool,
     pub max_price_divine: Option<f64>,
 }
 
@@ -1933,7 +1995,8 @@ fn build_currency_dtos(
             };
             (v, v / div_rate, status)
         } else if let Some(est) = common_orb_estimated_fallback_ex(slug) {
-            (est, est / div_rate, PriceStatus::Estimated)
+            let scaled = est * fallback_div_scale(div_rate);
+            (scaled, scaled / div_rate, PriceStatus::Estimated)
         } else {
             (0.0, 0.0, PriceStatus::Unavailable)
         }
@@ -2288,7 +2351,12 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
     if action_id.starts_with("buy_")
         || matches!(
             action_id,
-            "enter_market" | "continue_current" | "restart" | "sell_and_restart"
+            "enter_market"
+                | "continue_current"
+                | "restart"
+                | "sell_and_restart"
+                | "new_white_base"
+                | "scour"
         )
     {
         if let Some(icon) = best_base_icon {
@@ -2424,11 +2492,11 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
             push_slug_icon(&mut out, currency_icons, "omen-of-abyssal-echoes");
             push_slug_icon(&mut out, currency_icons, preserved_bone_slug);
         }
-        id if id.starts_with("abyssal_echoes_reveal_") => {
+        id if id == "abyssal_echoes_reveal" || id.starts_with("abyssal_echoes_reveal_") => {
             // Bone and optional Lich Omen were already consumed on the Desecrate step; only Echoes is spent here.
             push_slug_icon(&mut out, currency_icons, "omen-of-abyssal-echoes");
         }
-        id if id.starts_with("reveal_well_") => {}
+        id if id == "reveal_well" || id.starts_with("reveal_well_") => {}
         id if id.starts_with("sinistral_necromancy_")
             || id.starts_with("dextral_necromancy_")
             || id.starts_with("sovereign_")
@@ -2500,7 +2568,7 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
             }
             push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
         }
-        id if id.starts_with("greater_omen_") => {
+        id if id.starts_with("greater_omen_") || id.starts_with("greater_exaltation_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
             push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
         }
@@ -2567,6 +2635,7 @@ fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) ->
             "orb-of-transmutation" => prices.price_in_exalted("transmute"),
             "orb-of-augmentation" => prices.price_in_exalted("augment"),
             "artificers-orb" => prices.price_in_exalted("artificers"),
+            "blessed-orb" => prices.price_in_exalted("blessed"),
             _ => None,
         })
 }
@@ -2581,6 +2650,12 @@ pub fn market_to_price_table_for_class(
 ) -> CurrencyPriceTable {
     let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
     let def = CurrencyPriceTable::default();
+    let div_rate = if prices.divine_to_exalted.is_finite() && prices.divine_to_exalted > 0.0 {
+        prices.divine_to_exalted
+    } else {
+        def.divine_to_exalted
+    };
+    let div_scale = fallback_div_scale(div_rate);
     let get = |keys: &[&str], fallback: f64| -> f64 {
         for &k in keys {
             if let Some(v) = prices.price_in_exalted(k)
@@ -2590,12 +2665,7 @@ pub fn market_to_price_table_for_class(
                 return v;
             }
         }
-        fallback
-    };
-    let div_rate = if prices.divine_to_exalted.is_finite() && prices.divine_to_exalted > 0.0 {
-        prices.divine_to_exalted
-    } else {
-        def.divine_to_exalted
+        fallback * div_scale
     };
 
     CurrencyPriceTable {
@@ -2622,14 +2692,22 @@ pub fn market_to_price_table_for_class(
         greater_regal: get(&["greater-regal-orb", "greater-regal"], def.greater_regal),
         perfect_regal: get(&["perfect-regal-orb", "perfect-regal"], def.perfect_regal),
         alchemy: get(&["alchemy", "orb-of-alchemy"], def.alchemy),
-        exalted: get(&["exalted", "exalted-orb"], def.exalted),
+        exalted: prices
+            .price_in_exalted("exalted")
+            .or_else(|| prices.price_in_exalted("exalted-orb"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(def.exalted),
         greater_exalted: get(&["greater-exalted-orb"], def.greater_exalted),
         perfect_exalted: get(&["perfect-exalted-orb"], def.perfect_exalted),
         chaos: get(&["chaos", "chaos-orb"], def.chaos),
         greater_chaos: get(&["greater-chaos-orb", "greater-chaos"], def.greater_chaos),
         perfect_chaos: get(&["perfect-chaos-orb", "perfect-chaos"], def.perfect_chaos),
         annul: get(&["annul", "orb-of-annulment"], def.annul),
-        divine: get(&["divine", "divine-orb"], div_rate),
+        divine: prices
+            .price_in_exalted("divine")
+            .or_else(|| prices.price_in_exalted("divine-orb"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(div_rate),
         fracturing: get(&["fracturing-orb"], def.fracturing),
         omen_sinistral_exalt: get(&["omen-of-sinistral-exaltation"], def.omen_sinistral_exalt),
         omen_dextral_exalt: get(&["omen-of-dextral-exaltation"], def.omen_dextral_exalt),
@@ -2814,6 +2892,53 @@ pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &
     }
 }
 
+/// Returns sorted, deduplicated display names of currencies/essences/alloys used in `report`
+/// whose price came from an offline or scaled fallback instead of a live `poe.ninja`/`poe2scout`
+/// quote.
+#[must_use]
+pub fn collect_fallback_price_currencies(
+    report: &poe2_solver::CraftReport,
+    prices: &MarketPrices,
+    item_class_id: &str,
+) -> Vec<String> {
+    let mut fallback_names: BTreeSet<String> = BTreeSet::new();
+    let is_builtin = prices.source == PriceSource::BuiltinFallback;
+    for strategy in &report.strategies {
+        for usage in &strategy.breakdown {
+            if usage.expected_qty <= 1e-12 {
+                continue;
+            }
+            match usage.currency {
+                CraftCurrency::EntryBase(_) | CraftCurrency::SalvageCredit => {}
+                CraftCurrency::Exalted | CraftCurrency::Divine => {
+                    if is_builtin {
+                        fallback_names.insert(usage.name_en.clone());
+                    }
+                }
+                CraftCurrency::Essence(_) => {
+                    let slug = normalize_currency_key(&usage.name_en);
+                    let has_live = !is_builtin
+                        && lookup_currency_price_ex(prices, &slug, &usage.name_en)
+                            .is_some_and(|p| p.is_finite() && p > 0.0);
+                    if !has_live {
+                        fallback_names.insert(usage.name_en.clone());
+                    }
+                }
+                c => {
+                    let slug = craft_currency_slug_for_class(c, item_class_id);
+                    let has_live = !is_builtin
+                        && lookup_currency_price_ex(prices, slug, &usage.name_en)
+                            .is_some_and(|p| p.is_finite() && p > 0.0);
+                    if !has_live {
+                        fallback_names.insert(usage.name_en.clone());
+                    }
+                }
+            }
+        }
+    }
+    fallback_names.into_iter().collect()
+}
+
 /// Resolves canonical sorted target base IDs for a [`SolveRequest`].
 /// Prefers stable string `allowed_base_keys` over numeric `allowed_base_ids`.
 /// If `current_item` specifies a `base_id`, only that actual item's base is solved.
@@ -2932,15 +3057,15 @@ fn is_essence_of_the_abyss(ess: &poe2_data::EssenceRecord, slug: &str) -> bool {
     ess.base_item_id.contains("CorruptedEssenceAbyss") || slug == "essence-of-the-abyss"
 }
 
-struct BasePoolBundle {
-    solver_families: Vec<ModFamilySpec>,
-    essences: Vec<EssenceSpec>,
-    split_families: HashSet<u16>,
-    roll_thresholds: HashMap<u16, Vec<i32>>,
+pub(crate) struct BasePoolBundle {
+    pub(crate) solver_families: Vec<ModFamilySpec>,
+    pub(crate) essences: Vec<EssenceSpec>,
+    pub(crate) split_families: HashSet<u16>,
+    pub(crate) roll_thresholds: HashMap<u16, Vec<i32>>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn build_base_families_and_essences<S: std::hash::BuildHasher>(
+pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
     req: &SolveRequest,
     class_spec: &ItemClassSpec,
     selected_base_tags: &[String],
@@ -3051,6 +3176,7 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
 
     // Build Essences targeting mods for this item class, inspecting BOTH `mod_id` and
     // ALL `outcome_mod_ids` so multi-outcome essences preserve their class-specific mod.
+    let div_scale = fallback_div_scale(prices.divine_to_exalted);
     let mut essences = Vec::new();
     let mut seen_ess_targets: HashSet<(String, u16, u8)> = HashSet::new();
     for em in &catalog.essence_mods {
@@ -3080,7 +3206,16 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
         let is_abyss = is_essence_of_the_abyss(ess, &slug);
         let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
             .filter(|p| p.is_finite() && *p > 0.0)
-            .unwrap_or(if is_replace { 75.0 } else { 25.0 });
+            .or_else(|| {
+                poe2_market::fallback_price_ex_for_currency(&slug, prices.divine_to_exalted)
+                    .or_else(|| {
+                        poe2_market::fallback_price_ex_for_currency(
+                            &ess.name_en,
+                            prices.divine_to_exalted,
+                        )
+                    })
+            })
+            .unwrap_or((if is_replace { 75.0 } else { 25.0 }) * div_scale);
 
         if is_abyss {
             if seen_ess_targets.insert((slug.clone(), 0, 1)) {
@@ -3156,7 +3291,16 @@ fn build_base_families_and_essences<S: std::hash::BuildHasher>(
         if is_essence_of_the_abyss(ess, &slug) && seen_ess_targets.insert((slug.clone(), 0, 1)) {
             let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
                 .filter(|p| p.is_finite() && *p > 0.0)
-                .unwrap_or(120.0);
+                .or_else(|| {
+                    poe2_market::fallback_price_ex_for_currency(&slug, prices.divine_to_exalted)
+                        .or_else(|| {
+                            poe2_market::fallback_price_ex_for_currency(
+                                &ess.name_en,
+                                prices.divine_to_exalted,
+                            )
+                        })
+                })
+                .unwrap_or(120.0 * div_scale);
             essences.push(EssenceSpec {
                 id: slug,
                 name_en: ess.name_en.clone(),
@@ -3287,9 +3431,9 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         groups: req
             .groups
             .iter()
-            .filter(|g| g.required_count > 0 && !g.requirements.is_empty())
+            .filter(|g| !g.requirements.is_empty())
             .map(|g| AffixGroupReq {
-                required_count: g.required_count,
+                required_count: g.required_count.max(1),
                 requirements: g.requirements.iter().map(to_mod_req).collect(),
             })
             .collect(),
@@ -3315,6 +3459,22 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         }
     }
 
+    // Encode optional current item (`Ctrl+C`) into `ItemKey` + `AffixDef` table BEFORE goal
+    // feasibility checks so invalid `rolled_value` / unknown affixes / exclusion conflicts are
+    // always rejected with `400 Bad Request` before `already_on_item` can run.
+    let (current_item, current_item_affixes) = if let Some(ref cur) = req.current_item {
+        encode_current_item(
+            cur,
+            class_spec.id,
+            class_spec.name_ru,
+            Some(dto),
+            &solver_families,
+            &roll_thresholds,
+        )?
+    } else {
+        (None, Vec::new())
+    };
+
     // Joint feasibility validation: required mods + K-of-N groups must jointly fit (<=3P, <=3S,
     // disjoint exclusion_groups) and be rollable on this base at `effective_ilvl`, unless a
     // verified `FinishedItem` entry offer genuinely satisfies `goal` directly.
@@ -3336,7 +3496,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     let div_rate = price_table.divine_to_exalted.max(1.0);
     let white_base_price_ex = req
         .white_base_price_ex
-        .unwrap_or_else(|| default_white_base_price_ex(effective_ilvl));
+        .unwrap_or_else(|| scaled_default_white_base_price_ex(effective_ilvl, div_rate));
 
     // Pure craft-from-scratch baseline (White Base) + symbolic-only fractured break-even targets
     // (NEVER injecting fake hardcoded 12 Div / 6 Div purchasable offers!).
@@ -3372,14 +3532,11 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             .affixes
             .iter()
             .map(|a| {
-                let rc = if split_families.contains(&a.mod_group) {
-                    if let (Some(rolled), Some(ts)) =
+                let rc = if split_families.contains(&a.mod_group)
+                    && let (Some(rolled), Some(ts)) =
                         (a.rolled_value, roll_thresholds.get(&a.mod_group))
-                    {
-                        roll_class_for_value(rolled, ts)
-                    } else {
-                        a.roll_class
-                    }
+                {
+                    roll_class_for_value(rolled, ts)
                 } else {
                     0
                 };
@@ -3421,20 +3578,6 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             augment_socket_state: offer_socket_state,
         });
     }
-
-    // Encode optional current item (`Ctrl+C`) into `ItemKey` + `AffixDef` table with exact
-    // `roll_class` against goal thresholds and multi-family exclusion validation.
-    let (current_item, current_item_affixes) = if let Some(ref cur) = req.current_item {
-        encode_current_item(
-            cur,
-            class_spec.id,
-            class_spec.name_ru,
-            &solver_families,
-            &roll_thresholds,
-        )?
-    } else {
-        (None, Vec::new())
-    };
 
     let pool = CraftPool {
         item_ilvl: effective_ilvl,
@@ -3536,42 +3679,15 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
     let max_t = r.max_tier.max(min_t);
 
     // Already satisfied on `current_item` -> allowed even if base wouldn't roll it anew.
-    // Match `encode_current_item` semantics: either explicit `rolled_value >= min_v` OR a
-    // pre-classified Copilot `roll_class` meeting the family's threshold rank.
-    let mut fam_thresholds: Vec<i32> = Vec::new();
-    if let Some(mv) = r.min_roll_value {
-        for r2 in &req.required {
-            if r2.mod_group == r.mod_group
-                && let Some(v) = r2.min_roll_value
-            {
-                fam_thresholds.push(v);
-            }
-        }
-        for g in &req.groups {
-            for r2 in &g.requirements {
-                if r2.mod_group == r.mod_group
-                    && let Some(v) = r2.min_roll_value
-                {
-                    fam_thresholds.push(v);
-                }
-            }
-        }
-        fam_thresholds.push(mv);
-        fam_thresholds.sort_unstable();
-        fam_thresholds.dedup();
-    }
-    let min_rc_needed = min_roll_class_for_threshold(r.min_roll_value, Some(&fam_thresholds));
+    // Match `encode_current_item` semantics: require explicit `rolled_value >= min_v` (never
+    // trust client-supplied `roll_class` when `rolled_value` is `None`).
     let already_on_item = req.current_item.as_ref().is_some_and(|cur| {
         cur.affixes.iter().any(|a| {
             a.mod_group == r.mod_group
                 && a.tier >= min_t
                 && a.tier <= max_t
-                && r.min_roll_value.is_none_or(|min_v| {
-                    a.rolled_value
-                        .map_or(a.roll_class >= min_rc_needed && min_rc_needed > 0, |v| {
-                            v >= min_v
-                        })
-                })
+                && r.min_roll_value
+                    .is_none_or(|min_v| a.rolled_value.is_some_and(|v| v >= min_v))
         })
     });
     if already_on_item {
@@ -3961,6 +4077,11 @@ pub(crate) fn validate_global_required_structure(
                 "too many candidates in one K-of-N group (max 24)".to_owned(),
             ));
         }
+        if g.required_count == 0 && !g.requirements.is_empty() {
+            return Err(AppError::BadRequest(
+                "Группа «K из N» должна требовать хотя бы K >= 1 мод.".to_owned(),
+            ));
+        }
         if g.required_count > 0 && g.requirements.is_empty() {
             return Err(AppError::Unreachable(
                 "Группа «K из N» требует K > 0, но список модов пуст.".to_owned(),
@@ -4058,6 +4179,9 @@ pub fn validate_joint_goal_on_base<S: std::hash::BuildHasher>(
     mod_by_id: &HashMap<&str, &ModRecord, S>,
     weights: &[WeightEntry],
 ) -> Result<(), AppError> {
+    if let Some(ref cur) = req.current_item {
+        validate_current_item_roll_bounds(cur, dto)?;
+    }
     let (mut assigned, p_cnt, s_cnt) = validate_global_required_structure(req, dto)?;
 
     for slot in &assigned {
@@ -4110,34 +4234,33 @@ pub fn validate_joint_goal_on_base<S: std::hash::BuildHasher>(
 }
 
 fn roll_class_weights_for_thresholds(stat: &ModStatBound, thresholds: &[i32]) -> Vec<f64> {
+    let min_v = i64::from(stat.min.min(stat.max));
+    let max_v = i64::from(stat.min.max(stat.max));
     let mut weights = Vec::with_capacity(thresholds.len() + 1);
     for idx in 0..=thresholds.len() {
         let lo = if idx == 0 {
-            stat.min
+            min_v
         } else {
-            stat.min.max(thresholds[idx - 1])
+            min_v.max(i64::from(thresholds[idx - 1]))
         };
         let hi = if idx == thresholds.len() {
-            stat.max
+            max_v
         } else {
-            stat.max.min(thresholds[idx].saturating_sub(1))
+            max_v.min(i64::from(thresholds[idx]) - 1)
         };
-        let count = if lo <= hi {
-            f64::from(hi.saturating_sub(lo).saturating_add(1))
-        } else {
-            0.0
-        };
+        #[allow(clippy::cast_precision_loss)]
+        let count = if lo <= hi { (hi - lo + 1) as f64 } else { 0.0 };
         weights.push(count);
     }
     weights
 }
 
-fn roll_class_for_value(rolled: i32, thresholds: &[i32]) -> u8 {
+pub(crate) fn roll_class_for_value(rolled: i32, thresholds: &[i32]) -> u8 {
     let passed = thresholds.iter().take_while(|&&t| rolled >= t).count();
     u8::try_from(passed).unwrap_or(u8::MAX)
 }
 
-fn min_roll_class_for_threshold(min_val: Option<i32>, thresholds: Option<&[i32]>) -> u8 {
+pub(crate) fn min_roll_class_for_threshold(min_val: Option<i32>, thresholds: Option<&[i32]>) -> u8 {
     let (Some(v), Some(ts)) = (min_val, thresholds) else {
         return 0;
     };
@@ -4147,8 +4270,125 @@ fn min_roll_class_for_threshold(min_val: Option<i32>, thresholds: Option<&[i32]>
         .unwrap_or(0)
 }
 
+fn family_stat_max_cap(
+    fam: &WandModFamilyDto,
+    tier_num: u8,
+    stat_idx: usize,
+    stat_max: i32,
+) -> Option<f64> {
+    let fam_top_max = fam
+        .tiers
+        .iter()
+        .filter_map(|t| t.stats.get(stat_idx))
+        .map(|s| s.max)
+        .max();
+    if tier_num > 1 || fam_top_max.is_some_and(|top| stat_max < top) {
+        Some(f64::from(stat_max))
+    } else {
+        None
+    }
+}
+
+fn resolve_break_even_mod_filters(
+    mg: u16,
+    fractured: bool,
+    dto: &WandCatalogDto,
+    req: &SolveRequest,
+) -> Option<(
+    String,
+    Option<f64>,
+    Vec<poe2_market::TradeStatFilter>,
+    ExpectedTradeAffixDto,
+)> {
+    let fam = dto.families.iter().find(|f| f.mod_group == mg)?;
+    let matched_req = req
+        .required
+        .iter()
+        .chain(req.groups.iter().flat_map(|g| g.requirements.iter()))
+        .find(|r| r.mod_group == mg);
+    let tier_num = matched_req.map_or(1, |r| r.min_tier.max(1));
+    let tier_dto = fam.tiers.iter().find(|t| t.tier == tier_num);
+    let tier_primary = tier_dto.and_then(|t| t.stats.first());
+    let tier_min = tier_primary.map(|s| s.min);
+    let roll_min_i32 = match (matched_req.and_then(|r| r.min_roll_value), tier_min) {
+        (Some(req_min), Some(t_min)) => Some(req_min.max(t_min)),
+        (Some(req_min), None) => Some(req_min),
+        (None, Some(t_min)) => Some(t_min),
+        (None, None) => None,
+    };
+    let effective_min = roll_min_i32.map(f64::from);
+    let roll_max_i32 = tier_primary.map(|s| s.max);
+
+    let stat_filters = if let Some(t) = tier_dto
+        && t.stats.len() > 1
+    {
+        let comps: Vec<(&str, Option<f64>)> = t
+            .stats
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let mv = if idx == 0 {
+                    effective_min
+                } else {
+                    Some(f64::from(s.min))
+                };
+                (s.stat_id.as_str(), mv)
+            })
+            .collect();
+        let mut filters = if fractured {
+            poe2_market::map_fractured_mod_stats_to_trade_filters(&comps)?
+        } else {
+            poe2_market::map_explicit_mod_stats_to_trade_filters(&comps)?
+        };
+        for (idx, (flt, s)) in filters.iter_mut().zip(t.stats.iter()).enumerate() {
+            flt.max = family_stat_max_cap(fam, tier_num, idx, s.max);
+        }
+        filters
+    } else {
+        let mut single = if fractured {
+            poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)?
+        } else {
+            poe2_market::map_explicit_mod_to_trade_stat(&fam.primary_stat_id, effective_min)?
+        };
+        if let Some(s) = tier_primary {
+            single.max = family_stat_max_cap(fam, tier_num, 0, s.max);
+        }
+        vec![single]
+    };
+
+    if stat_filters.is_empty() {
+        return None;
+    }
+    let expected = ExpectedTradeAffixDto {
+        family_key: fam.family_key.clone(),
+        slot: fam.slot,
+        min_tier: tier_num,
+        max_tier: tier_num,
+        roll_min: roll_min_i32,
+        roll_max: roll_max_i32,
+        require_fractured: fractured,
+        expected_provenance: Some(if fractured {
+            Provenance::Fractured
+        } else {
+            Provenance::Normal
+        }),
+        expected_is_crafted: false,
+    };
+    Some((
+        fam.primary_stat_id.clone(),
+        effective_min,
+        stat_filters,
+        expected,
+    ))
+}
+
 /// Builds the exact Trade2 filter matching each Break-Even offer produced by the solver.
+///
+/// For any partial/starter offer (`fractured_mod_*`, `magic_1mod_*`, `magic_2mod_*`, `rare_2mod_*`),
+/// every required affix MUST map to verified Trade2 stat filters; if any affix cannot be mapped,
+/// that offer is omitted instead of emitting a misleading filterless link with a break-even price cap.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn build_break_even_trade_filters(
     break_evens: &[poe2_solver::EntryBreakEven],
     best_base_name_en: &str,
@@ -4175,59 +4415,112 @@ pub fn build_break_even_trade_filters(
                     fractured_only: false,
                     fractured_mod: None,
                     fractured_min_value: None,
+                    stat_filters: Vec::new(),
+                    expected_affixes: Vec::new(),
+                    require_uncorrupted: true,
+                    max_explicit_mods: Some(0),
+                    exact_rarity: Some("normal".to_owned()),
+                    direct_trade_url_supported: true,
                     max_price_divine,
                 },
             );
         } else if let Some(mg_str) = be.offer_id.strip_prefix("fractured_mod_")
             && let Ok(mg) = mg_str.parse::<u16>()
-            && let Some(fam) = dto.families.iter().find(|f| f.mod_group == mg)
         {
-            let matched_req = req.required.iter().find(|r| r.mod_group == mg);
-            let tier_num = matched_req.map_or(1, |r| r.min_tier.max(1));
-            let tier_min = fam
-                .tiers
-                .iter()
-                .find(|t| t.tier == tier_num)
-                .and_then(|t| t.stats.first())
-                .map(|s| s.min);
-            let effective_min = match (matched_req.and_then(|r| r.min_roll_value), tier_min) {
-                (Some(req_min), Some(t_min)) => Some(f64::from(req_min.max(t_min))),
-                (Some(req_min), None) => Some(f64::from(req_min)),
-                (None, Some(t_min)) => Some(f64::from(t_min)),
-                (None, None) => None,
-            };
-            let (fractured_mod, fractured_min_value) =
-                if poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)
-                    .is_some()
-                {
-                    (Some(fam.primary_stat_id.clone()), effective_min)
+            if let Some((primary_stat, effective_min, stat_filters, expected)) =
+                resolve_break_even_mod_filters(mg, true, dto, req)
+            {
+                let (fractured_mod, fractured_min_value) = if stat_filters.len() == 1 {
+                    (Some(primary_stat), effective_min)
                 } else {
                     (None, None)
                 };
+                map.insert(
+                    be.offer_id.clone(),
+                    BreakEvenTradeFilterDto {
+                        trade_category: Some(dto.trade_category.clone()),
+                        base_name: Some(best_base_name_en.to_owned()),
+                        rarity: Some("rare".to_owned()),
+                        min_ilvl: effective_ilvl,
+                        fractured_only: true,
+                        fractured_mod,
+                        fractured_min_value,
+                        stat_filters,
+                        expected_affixes: vec![expected],
+                        require_uncorrupted: true,
+                        // Symbolic `fractured_mod_*` is modeled by the solver as a clean 1-mod
+                        // Fractured Rare (0 junk mods). Trade2 search API cannot enforce <= 1
+                        // explicit mod on a Rare item, so direct Trade2 URL is suppressed.
+                        max_explicit_mods: Some(1),
+                        exact_rarity: Some("rare".to_owned()),
+                        direct_trade_url_supported: false,
+                        max_price_divine,
+                    },
+                );
+            }
+        } else if let Some(mg_str) = be.offer_id.strip_prefix("magic_1mod_")
+            && let Ok(mg) = mg_str.parse::<u16>()
+        {
+            if let Some((_, _, stat_filters, expected)) =
+                resolve_break_even_mod_filters(mg, false, dto, req)
+            {
+                map.insert(
+                    be.offer_id.clone(),
+                    BreakEvenTradeFilterDto {
+                        trade_category: Some(dto.trade_category.clone()),
+                        base_name: Some(best_base_name_en.to_owned()),
+                        rarity: Some("magic".to_owned()),
+                        min_ilvl: effective_ilvl,
+                        fractured_only: false,
+                        fractured_mod: None,
+                        fractured_min_value: None,
+                        stat_filters,
+                        expected_affixes: vec![expected],
+                        require_uncorrupted: true,
+                        max_explicit_mods: Some(1),
+                        exact_rarity: Some("magic".to_owned()),
+                        // Trade2 search API has no `<= 1 explicit mod` filter for Magic items.
+                        direct_trade_url_supported: false,
+                        max_price_divine,
+                    },
+                );
+            }
+        } else if let Some((rarity_str, pair_str)) = be
+            .offer_id
+            .strip_prefix("magic_2mod_")
+            .map(|rest| ("magic", rest))
+            .or_else(|| {
+                be.offer_id
+                    .strip_prefix("rare_2mod_")
+                    .map(|rest| ("rare", rest))
+            })
+            && let Some((a_str, b_str)) = pair_str.split_once('_')
+            && let (Ok(mg1), Ok(mg2)) = (a_str.parse::<u16>(), b_str.parse::<u16>())
+            && let (Some((_, _, mut f1, exp1)), Some((_, _, f2, exp2))) = (
+                resolve_break_even_mod_filters(mg1, false, dto, req),
+                resolve_break_even_mod_filters(mg2, false, dto, req),
+            )
+        {
+            f1.extend(f2);
             map.insert(
                 be.offer_id.clone(),
                 BreakEvenTradeFilterDto {
                     trade_category: Some(dto.trade_category.clone()),
                     base_name: Some(best_base_name_en.to_owned()),
-                    rarity: None,
+                    rarity: Some(rarity_str.to_owned()),
                     min_ilvl: effective_ilvl,
-                    fractured_only: true,
-                    fractured_mod,
-                    fractured_min_value,
-                    max_price_divine,
-                },
-            );
-        } else {
-            map.insert(
-                be.offer_id.clone(),
-                BreakEvenTradeFilterDto {
-                    trade_category: Some(dto.trade_category.clone()),
-                    base_name: Some(best_base_name_en.to_owned()),
-                    rarity: None,
-                    min_ilvl: effective_ilvl,
-                    fractured_only: be.offer_id.starts_with("fractured_"),
+                    fractured_only: false,
                     fractured_mod: None,
                     fractured_min_value: None,
+                    stat_filters: f1,
+                    expected_affixes: vec![exp1, exp2],
+                    require_uncorrupted: true,
+                    max_explicit_mods: Some(2),
+                    exact_rarity: Some(rarity_str.to_owned()),
+                    // Trade2's raw numeric URL filters cannot distinguish pure vs hybrid families
+                    // or natural vs desecrated/crafted provenance, so direct URL is suppressed for
+                    // every affix-filtered starter (both `magic_2mod_*` and `rare_2mod_*`).
+                    direct_trade_url_supported: false,
                     max_price_divine,
                 },
             );
@@ -4236,7 +4529,7 @@ pub fn build_break_even_trade_filters(
     map
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_default_entry_offers(
     base_en: &str,
     base_ru: &str,
@@ -4248,6 +4541,14 @@ fn build_default_entry_offers(
     roll_thresholds: &HashMap<u16, Vec<i32>>,
     white_base_price_ex: f64,
 ) -> Vec<EntryBaseOffer> {
+    struct RollableGoalCand<'a> {
+        weight: f64,
+        idx: usize,
+        fam: &'a WandModFamilyDto,
+        tier_num: u8,
+        offer_rc: u8,
+    }
+
     let mut offers = vec![EntryBaseOffer {
         id: "white_base".to_owned(),
         name_en: format!("Normal {base_en} (ilvl {effective_ilvl})"),
@@ -4262,9 +4563,14 @@ fn build_default_entry_offers(
         augment_socket_state: AugmentSocketState::CanAddSocket,
     }];
 
-    // Rank rollable required mods by rarest natural weight first and expose up to 2 as
-    // SYMBOLIC-ONLY break-even targets (NEVER injecting fake 12 Div / 6 Div purchasable offers!).
-    let mut scored: Vec<(f64, usize, &SolveModReqInput, &WandModFamilyDto, u8)> = Vec::new();
+    // Rank rollable required mods by rarest natural weight first and expose a full buyable
+    // starter-base gradation as SYMBOLIC-ONLY break-even targets (NEVER injecting fake
+    // purchasable offers!):
+    //   1. Top 2 rarest 1-mod Fractured Rare bases
+    //   2. 1-mod Magic (rarest rollable goal mod)
+    //   3. 2-mod Magic (rarest rollable goal Prefix + rarest rollable goal Suffix)
+    //   4. 2-mod Rare (top 2 rarest non-conflicting rollable goal mods)
+    let mut scored: Vec<RollableGoalCand<'_>> = Vec::new();
     for (idx, r) in req.required.iter().enumerate() {
         let Some(fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
             continue;
@@ -4276,12 +4582,11 @@ fn build_default_entry_offers(
         if tier_dto.ilvl_req > effective_ilvl {
             continue;
         }
-        let Some(nat_weight) = solver_families
+        let Some(stier) = solver_families
             .iter()
             .find(|f| f.mod_group == fam.mod_group)
             .and_then(|f| f.tiers.iter().find(|t| t.tier == tier_num))
-            .map(|t| t.weight)
-            .filter(|&w| w > 0.0)
+            .filter(|t| t.weight > 0.0)
         else {
             continue;
         };
@@ -4290,11 +4595,6 @@ fn build_default_entry_offers(
         {
             continue;
         }
-        scored.push((nat_weight, idx, r, fam, tier_num));
-    }
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, _, r, fam, tier_num) in scored.into_iter().take(2) {
         let min_rc = if split_families.contains(&fam.mod_group) {
             min_roll_class_for_threshold(
                 r.min_roll_value,
@@ -4306,13 +4606,6 @@ fn build_default_entry_offers(
         // Clamp symbolic offer roll class to the lowest achievable positive-weight roll class
         // of this tier (e.g. if tier.min=110 > threshold=80, class 1 has weight 0 and class 2 has >0).
         let offer_rc = if split_families.contains(&fam.mod_group) {
-            let Some(stier) = solver_families
-                .iter()
-                .find(|f| f.mod_group == fam.mod_group)
-                .and_then(|f| f.tiers.iter().find(|t| t.tier == tier_num))
-            else {
-                continue;
-            };
             if stier.roll_class_weights.is_empty() {
                 min_rc
             } else {
@@ -4330,25 +4623,129 @@ fn build_default_entry_offers(
         } else {
             0
         };
+        scored.push(RollableGoalCand {
+            weight: stier.weight,
+            idx,
+            fam,
+            tier_num,
+            offer_rc,
+        });
+    }
+    scored.sort_by(|a, b| {
+        a.weight
+            .total_cmp(&b.weight)
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+
+    let make_affix = |c: &RollableGoalCand<'_>, prov: Provenance| StartingAffixSpec {
+        mod_group: c.fam.mod_group,
+        tier: c.tier_num,
+        roll_class: c.offer_rc,
+        provenance: prov,
+        is_crafted: false,
+    };
+
+    // 1. Top 2 rarest 1-mod Fractured Rare bases.
+    for c in scored.iter().take(2) {
         offers.push(EntryBaseOffer {
-            id: format!("fractured_mod_{}", fam.mod_group),
-            name_en: format!("Fractured T{tier_num} {} ({base_en})", fam.label_en),
-            name_ru: format!("Расколотый T{tier_num} {} ({base_ru})", fam.label_ru),
+            id: format!("fractured_mod_{}", c.fam.mod_group),
+            name_en: format!("Fractured T{} {} ({base_en})", c.tier_num, c.fam.label_en),
+            name_ru: format!("Расколотый T{} {} ({base_ru})", c.tier_num, c.fam.label_ru),
             kind: EntryBaseKind::PartialBase,
             rarity: Rarity::Rare,
-            affixes: vec![StartingAffixSpec {
-                mod_group: fam.mod_group,
-                tier: tier_num,
-                roll_class: offer_rc,
-                provenance: Provenance::Fractured,
-                is_crafted: false,
-            }],
+            affixes: vec![make_affix(c, Provenance::Fractured)],
             price: 0.0,
             repeatable: true,
             requires_trade: true,
             symbolic_only: true,
             augment_socket_state: AugmentSocketState::CanAddSocket,
         });
+    }
+
+    // 2. 1-mod Magic base (rarest rollable goal mod — cheap buyable magic base).
+    if let Some(c0) = scored.first() {
+        offers.push(EntryBaseOffer {
+            id: format!("magic_1mod_{}", c0.fam.mod_group),
+            name_en: format!(
+                "Magic 1-mod T{} {} ({base_en})",
+                c0.tier_num, c0.fam.label_en
+            ),
+            name_ru: format!(
+                "Волшебный (1 мод) T{} {} ({base_ru})",
+                c0.tier_num, c0.fam.label_ru
+            ),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Magic,
+            affixes: vec![make_affix(c0, Provenance::Normal)],
+            price: 0.0,
+            repeatable: true,
+            requires_trade: true,
+            symbolic_only: true,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+    }
+
+    // 3. 2-mod Magic base (1P + 1S: rarest rollable goal Prefix + rarest rollable goal Suffix).
+    if let (Some(cp), Some(cs)) = (
+        scored.iter().find(|c| c.fam.slot == AffixSlot::Prefix),
+        scored.iter().find(|c| c.fam.slot == AffixSlot::Suffix),
+    ) {
+        offers.push(EntryBaseOffer {
+            id: format!("magic_2mod_{}_{}", cp.fam.mod_group, cs.fam.mod_group),
+            name_en: format!(
+                "Magic 2-mod T{} {} + T{} {} ({base_en})",
+                cp.tier_num, cp.fam.label_en, cs.tier_num, cs.fam.label_en
+            ),
+            name_ru: format!(
+                "Волшебный (2 мода) T{} {} + T{} {} ({base_ru})",
+                cp.tier_num, cp.fam.label_ru, cs.tier_num, cs.fam.label_ru
+            ),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Magic,
+            affixes: vec![
+                make_affix(cp, Provenance::Normal),
+                make_affix(cs, Provenance::Normal),
+            ],
+            price: 0.0,
+            repeatable: true,
+            requires_trade: true,
+            symbolic_only: true,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+    }
+
+    // 4. 2-mod Rare base (top 2 rarest non-conflicting rollable goal mods).
+    if let Some(c0) = scored.first() {
+        let excl0 = exclusion_groups_of(c0.fam);
+        if let Some(c1) = scored.iter().skip(1).find(|c| {
+            c.fam.mod_group != c0.fam.mod_group
+                && !exclusion_groups_of(c.fam)
+                    .iter()
+                    .any(|eg| excl0.contains(eg))
+        }) {
+            offers.push(EntryBaseOffer {
+                id: format!("rare_2mod_{}_{}", c0.fam.mod_group, c1.fam.mod_group),
+                name_en: format!(
+                    "Rare 2-mod T{} {} + T{} {} ({base_en})",
+                    c0.tier_num, c0.fam.label_en, c1.tier_num, c1.fam.label_en
+                ),
+                name_ru: format!(
+                    "Редкий (2 мода) T{} {} + T{} {} ({base_ru})",
+                    c0.tier_num, c0.fam.label_ru, c1.tier_num, c1.fam.label_ru
+                ),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    make_affix(c0, Provenance::Normal),
+                    make_affix(c1, Provenance::Normal),
+                ],
+                price: 0.0,
+                repeatable: true,
+                requires_trade: true,
+                symbolic_only: true,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            });
+        }
     }
 
     offers
@@ -5213,6 +5610,7 @@ pub struct FracturedTradeCandidate {
     pub label_ru: String,
     pub primary_stat_id: String,
     pub min_value: Option<f64>,
+    pub stat_filters: Vec<poe2_market::TradeStatFilter>,
 }
 
 /// Returns up to 2 rarest rollable required mods that have a verified Trade2 `fractured.stat_*`
@@ -5272,11 +5670,38 @@ pub fn rarest_mappable_fractured_candidates(
             (None, Some(tm)) => Some(f64::from(tm)),
             (None, None) => None,
         };
-        if poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)
-            .is_none()
-        {
-            continue;
-        }
+        let stat_filters = if tier_dto.stats.len() > 1 {
+            let comps: Vec<(&str, Option<f64>)> = tier_dto
+                .stats
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let mv = if i == 0 {
+                        effective_min
+                    } else {
+                        Some(f64::from(s.min))
+                    };
+                    (s.stat_id.as_str(), mv)
+                })
+                .collect();
+            let Some(mut fs) = poe2_market::map_fractured_mod_stats_to_trade_filters(&comps) else {
+                continue;
+            };
+            for (idx, (flt, s)) in fs.iter_mut().zip(tier_dto.stats.iter()).enumerate() {
+                flt.max = family_stat_max_cap(fam, tier_num, idx, s.max);
+            }
+            fs
+        } else {
+            let Some(mut f) =
+                poe2_market::map_fractured_mod_to_trade_stat(&fam.primary_stat_id, effective_min)
+            else {
+                continue;
+            };
+            if let Some(s) = tier_dto.stats.first() {
+                f.max = family_stat_max_cap(fam, tier_num, 0, s.max);
+            }
+            vec![f]
+        };
         scored.push((
             nat_weight,
             idx,
@@ -5287,11 +5712,72 @@ pub fn rarest_mappable_fractured_candidates(
                 label_ru: fam.label_ru.clone(),
                 primary_stat_id: fam.primary_stat_id.clone(),
                 min_value: effective_min,
+                stat_filters,
             },
         ));
     }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().take(2).map(|(_, _, c)| c).collect()
+}
+
+/// Attempts to combine 2 mod lines (e.g. Celestial Alloy's `+1 to Level of all Spell Skills` +
+/// `+165 to Maximum Mana` or hybrid `Spell Damage + Mana`) into a single multi-stat hybrid
+/// `(fam, tier, primary_rolled_value)`.
+fn match_hybrid_mod_pair<'a>(
+    line_a: &str,
+    line_b: &str,
+    dto: &'a WandCatalogDto,
+    strict_tiers: bool,
+) -> Option<(&'a WandModFamilyDto, &'a WandModTierDto, Option<i32>)> {
+    let hints_a = infer_stat_ids_from_mod_line(line_a);
+    let hints_b = infer_stat_ids_from_mod_line(line_b);
+    if hints_a.is_empty() || hints_b.is_empty() {
+        return None;
+    }
+    let val_a = extract_integers(line_a).first().copied();
+    let val_b = extract_integers(line_b).first().copied();
+
+    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Option<i32>)> = Vec::new();
+    for fam in &dto.families {
+        for tier in &fam.tiers {
+            if tier.stats.len() != 2 {
+                continue;
+            }
+            let s0 = &tier.stats[0];
+            let s1 = &tier.stats[1];
+            let fits = |hints: &[&str], val: Option<i32>, st: &ModStatBound| -> bool {
+                hints.contains(&st.stat_id.as_str())
+                    && val.is_none_or(|v| v >= st.min && v <= st.max)
+            };
+            if fits(hints_a, val_a, s0) && fits(hints_b, val_b, s1) {
+                candidates.push((fam, tier, val_a));
+            } else if fits(hints_b, val_b, s0) && fits(hints_a, val_a, s1) {
+                candidates.push((fam, tier, val_b));
+            }
+        }
+    }
+
+    candidates.sort_by_key(|(_, t, _)| (t.is_essence_only, t.tier));
+    let mut distinct: Vec<(&WandModFamilyDto, &WandModTierDto, Option<i32>)> = Vec::new();
+    for c in candidates {
+        if !distinct
+            .iter()
+            .any(|(f, t, _)| f.mod_group == c.0.mod_group && t.tier == c.1.tier)
+        {
+            distinct.push(c);
+        }
+    }
+    match distinct.as_slice() {
+        [single] => Some(*single),
+        many if !strict_tiers
+            && many
+                .iter()
+                .all(|(f, _, _)| f.mod_group == many[0].0.mod_group) =>
+        {
+            Some(many[0])
+        }
+        _ => None,
+    }
 }
 
 /// Parses a single Trade2 mod line into `(mod_group, tier, rolled_value)` against `dto.families`.
@@ -5363,6 +5849,307 @@ fn match_single_mod_line<'a>(
     }
 }
 
+/// Parses all explicit, fractured, desecrated, and crafted mod lines on a fetched Trade2 listing
+/// into grouped catalog affixes (`CurrentAffixInput`), honoring `extended.hashes` group indices
+/// and newline-joined hybrid mods.
+///
+/// Returns `None` if the listing is unidentified or any line / multi-line hybrid group cannot be
+/// unambiguously resolved against `dto`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn parse_trade_listing_affixes(
+    listing: &poe2_market::TradeListingPreview,
+    dto: &WandCatalogDto,
+) -> Option<Vec<CurrentAffixInput>> {
+    if !listing.identified {
+        return None;
+    }
+    let mut parsed_affixes: Vec<CurrentAffixInput> = Vec::new();
+    let parse_group = |lines: &[String],
+                       mod_groups: &[Vec<usize>],
+                       crafted_flags: &[bool],
+                       prov: Provenance,
+                       out: &mut Vec<CurrentAffixInput>|
+     -> bool {
+        let mut flat: Vec<(String, Option<&[usize]>, bool)> = Vec::with_capacity(lines.len());
+        for (raw_idx, raw) in lines.iter().enumerate() {
+            let clean = clean_trade2_mod_markup(raw);
+            if clean.is_empty() {
+                continue;
+            }
+            let grp_opt = mod_groups
+                .get(raw_idx)
+                .map(Vec::as_slice)
+                .filter(|g| !g.is_empty());
+            let line_crafted = crafted_flags.get(raw_idx).copied().unwrap_or(false);
+            if clean.contains('\n') {
+                let sub: Vec<&str> = clean
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if sub.len() == 2 {
+                    let Some((fam, tier, rolled)) =
+                        match_hybrid_mod_pair(sub[0], sub[1], dto, true)
+                    else {
+                        return false;
+                    };
+                    out.push(CurrentAffixInput {
+                        mod_group: fam.mod_group,
+                        tier: tier.tier,
+                        roll_class: 0,
+                        provenance: prov,
+                        rolled_value: rolled,
+                        is_crafted: prov == Provenance::Essence
+                            || tier.is_essence_only
+                            || line_crafted,
+                        special: AffixSpecial::None,
+                        slot: Some(fam.slot),
+                    });
+                    continue;
+                }
+                if sub.len() > 2 {
+                    return false;
+                }
+                if let Some(&single) = sub.first() {
+                    flat.push((single.to_owned(), grp_opt, line_crafted));
+                }
+            } else {
+                flat.push((clean, grp_opt, line_crafted));
+            }
+        }
+
+        let mut gid_counts: HashMap<usize, usize> = HashMap::new();
+        for (_, grp, _) in &flat {
+            if let Some(g) = grp {
+                for &id in *g {
+                    *gid_counts.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut used = vec![false; flat.len()];
+
+        // Only merge two separate lines into a hybrid mod when Trade2 `extended` provenance
+        // explicitly confirms both lines share the same underlying mod index (single `\n`-joined
+        // mod entries are already handled directly above).
+        let should_merge_pair = |a: usize, b: usize| -> bool {
+            matches!(
+                (flat[a].1, flat[b].1),
+                (Some(ga), Some(gb)) if ga.iter().any(|id| gb.contains(id))
+            )
+        };
+
+        // Pass A: combine adjacent confirmed multi-line hybrid pairs.
+        let mut i = 0usize;
+        while i + 1 < flat.len() {
+            if !used[i]
+                && !used[i + 1]
+                && should_merge_pair(i, i + 1)
+                && let Some((fam, tier, rolled)) =
+                    match_hybrid_mod_pair(&flat[i].0, &flat[i + 1].0, dto, true)
+            {
+                used[i] = true;
+                used[i + 1] = true;
+                out.push(CurrentAffixInput {
+                    mod_group: fam.mod_group,
+                    tier: tier.tier,
+                    roll_class: 0,
+                    provenance: prov,
+                    rolled_value: rolled,
+                    is_crafted: prov == Provenance::Essence
+                        || tier.is_essence_only
+                        || flat[i].2
+                        || flat[i + 1].2,
+                    special: AffixSpecial::None,
+                    slot: Some(fam.slot),
+                });
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+
+        // Pass B: combine non-adjacent confirmed multi-line hybrid pairs (Trade2 may sort
+        // `explicitMods` by stat display order rather than mod grouping).
+        for a in 0..flat.len() {
+            if used[a] {
+                continue;
+            }
+            for b in (a + 1)..flat.len() {
+                if used[b] || !should_merge_pair(a, b) {
+                    continue;
+                }
+                if let Some((fam, tier, rolled)) =
+                    match_hybrid_mod_pair(&flat[a].0, &flat[b].0, dto, true)
+                {
+                    used[a] = true;
+                    used[b] = true;
+                    out.push(CurrentAffixInput {
+                        mod_group: fam.mod_group,
+                        tier: tier.tier,
+                        roll_class: 0,
+                        provenance: prov,
+                        rolled_value: rolled,
+                        is_crafted: prov == Provenance::Essence
+                            || tier.is_essence_only
+                            || flat[a].2
+                            || flat[b].2,
+                        special: AffixSpecial::None,
+                        slot: Some(fam.slot),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // PoE 2 items can only have 1 Fractured mod; ungrouped multi-line fractured entries
+        // are hybrid/malformed and must never be split into separate single-stat fractured mods.
+        if prov == Provenance::Fractured && flat.len() > 1 && used.iter().any(|&u| !u) {
+            return false;
+        }
+
+        // Pass C: parse all remaining unconsumed lines strictly as single-stat mods.
+        // Any line belonging to a multi-line `extended.hashes` group that failed hybrid matching
+        // MUST be rejected rather than falling back to pure single-stat parsing.
+        for (idx, (line, grp, line_crafted)) in flat.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            if grp.is_some_and(|g| {
+                g.iter()
+                    .any(|id| gid_counts.get(id).copied().unwrap_or(0) > 1)
+            }) {
+                return false;
+            }
+            match match_single_mod_line(line, dto, true) {
+                LineMatch::Matched(fam, tier, nums) => {
+                    out.push(CurrentAffixInput {
+                        mod_group: fam.mod_group,
+                        tier: tier.tier,
+                        roll_class: 0,
+                        provenance: prov,
+                        rolled_value: nums.first().copied(),
+                        is_crafted: prov == Provenance::Essence
+                            || tier.is_essence_only
+                            || *line_crafted,
+                        special: AffixSpecial::None,
+                        slot: Some(fam.slot),
+                    });
+                }
+                LineMatch::Unmatched | LineMatch::Ambiguous(_) => return false,
+            }
+        }
+        true
+    };
+    if !parse_group(
+        &listing.fractured_mods,
+        &listing.fractured_mod_groups,
+        &listing.fractured_mod_crafted,
+        Provenance::Fractured,
+        &mut parsed_affixes,
+    ) || !parse_group(
+        &listing.desecrated_mods,
+        &listing.desecrated_mod_groups,
+        &[],
+        Provenance::Desecrated,
+        &mut parsed_affixes,
+    ) || !parse_group(
+        &listing.crafted_mods,
+        &listing.crafted_mod_groups,
+        &[],
+        Provenance::Essence,
+        &mut parsed_affixes,
+    ) || !parse_group(
+        &listing.explicit_mods,
+        &listing.explicit_mod_groups,
+        &[],
+        Provenance::Normal,
+        &mut parsed_affixes,
+    ) {
+        return None;
+    }
+    Some(parsed_affixes)
+}
+
+/// Verifies that a fetched Trade2 listing satisfies every expected starter affix requirement
+/// against `dto`: exact catalog `family_key` (preventing hybrid mods from matching pure mods),
+/// `slot`, `min_tier..=max_tier`, primary `roll_min..=roll_max`, exact `provenance`, and
+/// `is_crafted` status. Also rejects any listing containing unexpected Desecrated, Fractured,
+/// or Crafted/Essence mods that consume craft slots absent from the modeled starter.
+///
+/// Listings whose grouped affixes cannot be unambiguously confirmed against `dto` are rejected.
+#[must_use]
+pub fn listing_matches_expected_affixes(
+    listing: &poe2_market::TradeListingPreview,
+    expected_affixes: &[ExpectedTradeAffixDto],
+    dto: &WandCatalogDto,
+) -> bool {
+    if expected_affixes.is_empty() {
+        return true;
+    }
+    let Some(parsed) = parse_trade_listing_affixes(listing, dto) else {
+        return false;
+    };
+    let expects_any_fractured = expected_affixes
+        .iter()
+        .any(|e| e.require_fractured || e.expected_provenance == Some(Provenance::Fractured));
+    if listing.fractured && !expects_any_fractured {
+        return false;
+    }
+    let mut used = vec![false; parsed.len()];
+    for exp in expected_affixes {
+        let expected_prov = exp.expected_provenance.unwrap_or(if exp.require_fractured {
+            Provenance::Fractured
+        } else {
+            Provenance::Normal
+        });
+        if exp.require_fractured && expected_prov != Provenance::Fractured {
+            return false;
+        }
+        let mut matched_idx = None;
+        for (idx, aff) in parsed.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let Some(fam) = dto.families.iter().find(|f| f.mod_group == aff.mod_group) else {
+                continue;
+            };
+            if fam.family_key != exp.family_key || fam.slot != exp.slot {
+                continue;
+            }
+            if aff.provenance != expected_prov || aff.is_crafted != exp.expected_is_crafted {
+                continue;
+            }
+            if aff.tier < exp.min_tier || aff.tier > exp.max_tier {
+                continue;
+            }
+            if let Some(rmin) = exp.roll_min
+                && aff.rolled_value.is_none_or(|v| v < rmin)
+            {
+                continue;
+            }
+            if let Some(rmax) = exp.roll_max
+                && aff.rolled_value.is_none_or(|v| v > rmax)
+            {
+                continue;
+            }
+            matched_idx = Some(idx);
+            break;
+        }
+        let Some(idx) = matched_idx else {
+            return false;
+        };
+        used[idx] = true;
+    }
+    // Reject any unmatched mod that carries special provenance (Desecrated/Fractured/Essence)
+    // or crafted status, consuming a craft/special slot absent from the modeled starter.
+    !parsed
+        .iter()
+        .enumerate()
+        .any(|(idx, aff)| !used[idx] && (aff.provenance != Provenance::Normal || aff.is_crafted))
+}
+
 /// Verified Trade2 listing converted into a concrete one-shot offer along with its exact base,
 /// actual `ilvl`, and whether its crafting pool matches the Phase 1 winning `(base, ilvl)`.
 #[derive(Clone, Debug)]
@@ -5427,51 +6214,7 @@ pub fn parse_trade_listing_to_offer(
 
     // Parse all actual explicit/fractured/desecrated mods on the listing strictly (rejecting
     // ambiguous overlapping tiers so GoalSpec never evaluates a wrongly tiered item).
-    let mut parsed_affixes: Vec<CurrentAffixInput> = Vec::new();
-    let parse_group =
-        |lines: &[String], prov: Provenance, out: &mut Vec<CurrentAffixInput>| -> bool {
-            for raw in lines {
-                let clean = clean_trade2_mod_markup(raw);
-                if clean.is_empty() {
-                    continue;
-                }
-                match match_single_mod_line(&clean, dto, true) {
-                    LineMatch::Matched(fam, tier, nums) => {
-                        out.push(CurrentAffixInput {
-                            mod_group: fam.mod_group,
-                            tier: tier.tier,
-                            roll_class: 0,
-                            provenance: prov,
-                            rolled_value: nums.first().copied(),
-                            is_crafted: prov == Provenance::Essence || tier.is_essence_only,
-                            special: AffixSpecial::None,
-                            slot: None,
-                        });
-                    }
-                    LineMatch::Unmatched | LineMatch::Ambiguous(_) => return false,
-                }
-            }
-            true
-        };
-    if !parse_group(
-        &listing.fractured_mods,
-        Provenance::Fractured,
-        &mut parsed_affixes,
-    ) || !parse_group(
-        &listing.desecrated_mods,
-        Provenance::Desecrated,
-        &mut parsed_affixes,
-    ) || !parse_group(
-        &listing.crafted_mods,
-        Provenance::Essence,
-        &mut parsed_affixes,
-    ) || !parse_group(
-        &listing.explicit_mods,
-        Provenance::Normal,
-        &mut parsed_affixes,
-    ) {
-        return None;
-    }
+    let parsed_affixes = parse_trade_listing_affixes(listing, dto)?;
 
     let rarity = match listing.rarity.trim().to_ascii_lowercase().as_str() {
         "normal" => Rarity::Normal,
@@ -5756,12 +6499,35 @@ pub fn evaluate_copilot_step(
                         .into_iter()
                         .map(|a| {
                             if a.special == AffixSpecial::None {
+                                let real_tier = resolve_real_tier(a.mod_group, a.tier, a.ilvl);
+                                let rolled_value = if a.roll_class > 0 {
+                                    roll_thresholds
+                                        .get(&a.mod_group)
+                                        .and_then(|ts| {
+                                            ts.get(usize::from(a.roll_class - 1)).copied()
+                                        })
+                                        .map(|threshold| {
+                                            dto.families
+                                                .iter()
+                                                .find(|f| f.mod_group == a.mod_group)
+                                                .and_then(|f| {
+                                                    f.tiers.iter().find(|t| t.tier == real_tier)
+                                                })
+                                                .and_then(|t| t.stats.first())
+                                                .map_or(threshold, |s| {
+                                                    threshold
+                                                        .clamp(s.min.min(s.max), s.min.max(s.max))
+                                                })
+                                        })
+                                } else {
+                                    None
+                                };
                                 CurrentAffixInput {
                                     mod_group: a.mod_group,
-                                    tier: resolve_real_tier(a.mod_group, a.tier, a.ilvl),
+                                    tier: real_tier,
                                     roll_class: a.roll_class,
                                     provenance: a.provenance,
-                                    rolled_value: None,
+                                    rolled_value,
                                     is_crafted: a.is_crafted,
                                     special: AffixSpecial::None,
                                     slot: None,
@@ -6000,14 +6766,67 @@ fn verify_finished_offer_against_goal(
     goal.is_satisfied(key, &defs)
 }
 
+/// Validates that every `rolled_value` supplied on `cur.affixes` lies strictly within the
+/// catalog tier's `[min, max]` range (and rejects numeric rolls on special placeholders).
+fn validate_current_item_roll_bounds(
+    cur: &CurrentItemInput,
+    dto: &WandCatalogDto,
+) -> Result<(), AppError> {
+    for a in &cur.affixes {
+        if a.special != AffixSpecial::None {
+            if let Some(rolled) = a.rolled_value {
+                return Err(AppError::BadRequest(format!(
+                    "Специальный аффикс {:?} не может иметь числовое значение ролла ({rolled}).",
+                    a.special
+                )));
+            }
+            continue;
+        }
+        let Some(rolled) = a.rolled_value else {
+            continue;
+        };
+        let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
+            return Err(AppError::BadRequest(format!(
+                "unknown current_item affix mod_group {}",
+                a.mod_group
+            )));
+        };
+        let Some(dto_tier) = dto_fam.tiers.iter().find(|t| t.tier == a.tier) else {
+            return Err(AppError::BadRequest(format!(
+                "unknown tier T{} for current_item affix mod_group {}",
+                a.tier, a.mod_group
+            )));
+        };
+        let Some(stat) = dto_tier.stats.first() else {
+            return Err(AppError::BadRequest(format!(
+                "Для мода #{} T{} не задан числовой диапазон ролла, но передано значение {rolled}.",
+                a.mod_group, a.tier
+            )));
+        };
+        let lo = stat.min.min(stat.max);
+        let hi = stat.min.max(stat.max);
+        if rolled < lo || rolled > hi {
+            return Err(AppError::BadRequest(format!(
+                "Значение ролла {rolled} для мода #{} T{} выходит за пределы каталога ({lo}..={hi}).",
+                a.mod_group, a.tier
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn encode_current_item(
     cur: &CurrentItemInput,
     class_id: &str,
     class_name_ru: &str,
+    dto: Option<&WandCatalogDto>,
     families: &[ModFamilySpec],
     roll_thresholds: &HashMap<u16, Vec<i32>>,
 ) -> Result<(Option<ItemKey>, Vec<AffixDef>), AppError> {
+    if let Some(catalog_dto) = dto {
+        validate_current_item_roll_bounds(cur, catalog_dto)?;
+    }
     let supports_astrid = item_class_supports_astrid(class_id);
     if cur.astrid_socketed && !supports_astrid {
         return Err(AppError::BadRequest(format!(
@@ -6030,12 +6849,27 @@ fn encode_current_item(
                 .ok()
                 .and_then(AffixId::new)
                 .ok_or_else(|| AppError::Internal("affix id overflow".to_owned()))?;
-            let (mod_group, provenance) = match a.special {
+            let (mod_group, provenance, locked, is_crafted) = match a.special {
                 AffixSpecial::PendingDesecrate { .. } => {
                     has_unrevealed_desecrated = true;
-                    (u16::MAX, Provenance::Desecrated)
+                    (u16::MAX, Provenance::Desecrated, false, false)
                 }
-                AffixSpecial::MarkOfAbyssalLord => (u16::MAX - 1, Provenance::Essence),
+                AffixSpecial::MarkOfAbyssalLord => {
+                    let is_frac = a.provenance == Provenance::Fractured;
+                    if is_frac {
+                        has_fractured = true;
+                    }
+                    (
+                        u16::MAX - 1,
+                        if is_frac {
+                            Provenance::Fractured
+                        } else {
+                            Provenance::Essence
+                        },
+                        is_frac,
+                        true,
+                    )
+                }
                 AffixSpecial::None => unreachable!(),
             };
             defs.push(AffixDef {
@@ -6047,8 +6881,8 @@ fn encode_current_item(
                 ilvl: 1,
                 tag_mask: 0,
                 provenance,
-                locked: false,
-                is_crafted: false,
+                locked,
+                is_crafted,
                 special: a.special,
             });
             match slot {
@@ -6099,15 +6933,14 @@ fn encode_current_item(
             )));
         };
         let ilvl = tier_spec.ilvl_req;
-        let roll_class = if let Some(ts) = roll_thresholds.get(&a.mod_group) {
-            if let Some(rolled) = a.rolled_value {
+        // Never trust client-supplied `a.roll_class`: when `rolled_value` is unknown (`None`),
+        // `roll_class` MUST be `0` (matching `SimContext::compute_roll_class`).
+        let roll_class =
+            if let (Some(rolled), Some(ts)) = (a.rolled_value, roll_thresholds.get(&a.mod_group)) {
                 roll_class_for_value(rolled, ts)
             } else {
-                a.roll_class
-            }
-        } else {
-            0
-        };
+                0
+            };
         let raw_id = u32::try_from(defs.len())
             .ok()
             .and_then(AffixId::new)
@@ -7661,6 +8494,11 @@ mod tests {
                 "102% increased Spell Damage".to_owned(),
                 "26% increased Cast Speed".to_owned(),
             ],
+            fractured_mod_groups: Vec::new(),
+            fractured_mod_crafted: Vec::new(),
+            desecrated_mod_groups: Vec::new(),
+            crafted_mod_groups: Vec::new(),
+            explicit_mod_groups: Vec::new(),
             augment_sockets: 0,
             has_socket_bound_augment: false,
             has_usable_augment_socket: false,
@@ -8060,6 +8898,7 @@ mod tests {
                 exalted_value: 0.0017,
                 divine_value: 0.0017 / 1_307.0,
                 volume: 50_000.0,
+                primary_unit: None,
             },
         );
         live_prices.items.remove("transmute");
@@ -8073,14 +8912,16 @@ mod tests {
             .unwrap();
         assert_eq!(aug_dto.price_status, PriceStatus::Live);
         assert!((aug_dto.price_ex - 0.0017).abs() < 1e-9);
-        // Common orb (Transmute) missing live quote uses unified `0.05 Ex` (`Estimated`) in BOTH Wallet & Solver!
+        // Common orb (Transmute) missing live quote uses unified scaled fallback (`0.05 * div_scale`)
+        // in BOTH Wallet & Solver!
+        let expected_div_scale = (1_307.0 / 120.0_f64).max(1.0);
         let trans_dto = dto_live
             .currencies
             .iter()
             .find(|c| c.id == "orb-of-transmutation")
             .unwrap();
         assert_eq!(trans_dto.price_status, PriceStatus::Estimated);
-        assert!((trans_dto.price_ex - 0.05).abs() < 1e-9);
+        assert!((trans_dto.price_ex - 0.05 * expected_div_scale).abs() < 1e-9);
         // Non-common unquoted item (e.g. Omen of Light removed) reports `Unavailable` (`Нет котировки`)!
         let light_dto = dto_live
             .currencies
@@ -8097,9 +8938,15 @@ mod tests {
             pt.augment
         );
         assert!(
-            (pt.transmute - 0.05).abs() < 1e-9,
-            "missing Transmute quote must fall back cleanly to 0.05 Ex, got {}",
+            (pt.transmute - 0.05 * expected_div_scale).abs() < 1e-9,
+            "missing Transmute quote must scale cleanly by div_scale, got {}",
             pt.transmute
+        );
+        assert!(
+            (pt.omen_light - CurrencyPriceTable::default().omen_light * expected_div_scale).abs()
+                < 1e-9,
+            "missing Omen of Light fallback must scale cleanly by div_scale, got {}",
+            pt.omen_light
         );
 
         // Fallback prices must report `Estimated` status.
@@ -8196,9 +9043,32 @@ mod tests {
         )
         .unwrap();
         assert!(
-            (pool.entry_bases[0].price - 15.0).abs() < 1e-9,
-            "ilvl 81 white base must default to 15.0 Ex, got {}",
+            (pool.entry_bases[0].price - 15.0 * expected_div_scale).abs() < 1e-9,
+            "ilvl 81 white base must default to 15.0 * div_scale Ex, got {}",
             pool.entry_bases[0].price
+        );
+        // Verify starter-base gradation symbolic entries are generated alongside White Base:
+        // White + 1-mod Fractured + 1-mod Magic + 2-mod Magic (1P+1S) + 2-mod Rare.
+        assert!(pool.entry_bases.iter().any(|o| o.id == "white_base"));
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.id.starts_with("fractured_mod_") && o.symbolic_only)
+        );
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.id.starts_with("magic_1mod_") && o.symbolic_only)
+        );
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.id.starts_with("magic_2mod_") && o.symbolic_only)
+        );
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.id.starts_with("rare_2mod_") && o.symbolic_only)
         );
         let rep = poe2_solver::solve_wand_craft(&pool, &cfg).unwrap();
         let cheapest = &rep.strategies[0];
@@ -9138,6 +10008,7 @@ mod tests {
             &cur_special,
             "Wand",
             "Жезлы",
+            None,
             &pool.families,
             &HashMap::new(),
         )
@@ -9527,13 +10398,21 @@ mod tests {
             can_add_augment_socket: false,
         };
         let ring_err =
-            encode_current_item(&cur_astrid, "Ring", "Кольца", &[], &HashMap::new()).unwrap_err();
+            encode_current_item(&cur_astrid, "Ring", "Кольца", None, &[], &HashMap::new())
+                .unwrap_err();
         assert!(
             matches!(ring_err, AppError::BadRequest(ref msg) if msg.contains("Изобретательность Астрид")),
             "expected BadRequest Astrid error for Ring, got: {ring_err:?}"
         );
-        let (sceptre_key, _) =
-            encode_current_item(&cur_astrid, "Sceptre", "Скипетры", &[], &HashMap::new()).unwrap();
+        let (sceptre_key, _) = encode_current_item(
+            &cur_astrid,
+            "Sceptre",
+            "Скипетры",
+            None,
+            &[],
+            &HashMap::new(),
+        )
+        .unwrap();
         assert!(sceptre_key.unwrap().is_astrid_socketed());
 
         let wand_clip = "\
@@ -9624,7 +10503,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             "socket-bound 1-socket wand must disable both usable socket and adding socket"
         );
         let (bound_key, _) =
-            encode_current_item(start_bound, "Wand", "Жезлы", &[], &HashMap::new()).unwrap();
+            encode_current_item(start_bound, "Wand", "Жезлы", None, &[], &HashMap::new()).unwrap();
         assert_eq!(
             bound_key.unwrap().augment_socket_state(),
             AugmentSocketState::CannotSocket
@@ -9694,6 +10573,11 @@ Socket-bound: +15% increased Spell Damage (rune)
             rune_mods: vec!["Adds 10 to 20 Fire Damage".to_owned()],
             crafted_mods: Vec::new(),
             explicit_mods: Vec::new(),
+            fractured_mod_groups: Vec::new(),
+            fractured_mod_crafted: Vec::new(),
+            desecrated_mod_groups: Vec::new(),
+            crafted_mod_groups: Vec::new(),
+            explicit_mod_groups: Vec::new(),
             augment_sockets: 1,
             has_socket_bound_augment: false,
             has_usable_augment_socket: true,
@@ -9952,5 +10836,1205 @@ Socket-bound: +15% increased Spell Damage (rune)
         assert_eq!(parsed.next_action_id, None);
         assert_eq!(parsed.next_action_en, None);
         assert_eq!(parsed.next_action_ru, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::expect_used)]
+    fn phase1a_k_zero_validation_hybrid_trade_parse_and_fallback_provenance() {
+        let mut cat = build_fallback_wand_catalog();
+        // Also inject a standalone `+1 to Level of all Spell Skills` Suffix tier (mirrors real
+        // Steam catalog T5) so separate `+1 Spell` + `+150 Mana` are both independently valid mods.
+        cat.mods.push(ModRecord {
+            id: "GlobalSpellGemsLevelWeapon1".to_owned(),
+            name_en: "Mage's".to_owned(),
+            name_ru: Some("Мага".to_owned()),
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_SUFFIX,
+            level: 1,
+            spawn_level_override: 0,
+            is_essence_only: false,
+            families: vec!["IncreaseSocketedGemLevel".to_owned()],
+            tags: vec!["caster".to_owned(), "gem".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "spell_skill_gem_level_+".to_owned(),
+                min: 1,
+                max: 1,
+            }],
+            spawn_weights: Vec::new(),
+        });
+        // Inject a synthetic Celestial Alloy multi-stat hybrid Prefix (`base_maximum_mana` + `spell_skill_gem_level_+`).
+        cat.mods.push(ModRecord {
+            id: "AlloySpellLevelManaHybrid1".to_owned(),
+            name_en: "Verisium".to_owned(),
+            name_ru: Some("Веризиум".to_owned()),
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_PREFIX,
+            level: 1,
+            spawn_level_override: 0,
+            is_essence_only: true,
+            families: vec!["AlloySpellMana".to_owned()],
+            tags: vec!["caster".to_owned(), "mana".to_owned()],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 142,
+                    max: 188,
+                },
+                ModStatBound {
+                    stat_id: "spell_skill_gem_level_+".to_owned(),
+                    min: 1,
+                    max: 1,
+                },
+            ],
+            spawn_weights: Vec::new(),
+        });
+        cat.essences.push(poe2_data::EssenceRecord {
+            base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+            name_en: "Celestial Alloy".to_owned(),
+            name_ru: Some("Небесный сплав".to_owned()),
+            tier: 1,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        cat.essence_mods.push(poe2_data::EssenceModRecord {
+            essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+            target_category_id: "Wand".to_owned(),
+            mod_id: Some("AlloySpellLevelManaHybrid1".to_owned()),
+            display_mod_id: None,
+            text_en: String::new(),
+            text_ru: None,
+            outcome_mod_ids: vec!["AlloySpellLevelManaHybrid1".to_owned()],
+            outcome_mod_weights: None,
+            target_item_classes: vec!["Wand".to_owned()],
+        });
+
+        let weights = default_wand_weight_overlay().entries;
+        let mut live_prices = default_fallback_prices("Fate of the Vaal");
+        live_prices.source = PriceSource::PoeNinja;
+        live_prices.divine_to_exalted = 1_300.0;
+        // Remove Celestial Alloy quote to verify fallback provenance tracking.
+        live_prices.items.remove("celestial-alloy");
+        let dto = build_wand_catalog_dto(&cat, &weights, &live_prices, Path::new("."));
+        let withered = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Withered Wand")
+            .unwrap();
+        let alloy_fam = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "AlloySpellLevelManaHybrid1")
+            })
+            .unwrap();
+        let cast_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+
+        // 1. K = 0 in a non-empty K-of-N group must return BadRequest instead of being silently dropped.
+        let mut req_k0: SolveRequest = serde_json::from_str("{}").unwrap();
+        req_k0.groups.push(SolveGroupReqInput {
+            required_count: 0,
+            requirements: vec![SolveModReqInput {
+                mod_group: cast_fam.mod_group,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_value: None,
+            }],
+        });
+        assert!(matches!(
+            validate_global_required_structure(&req_k0, &dto),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // 2. Hybrid multi-line Trade2 finished wand listing (both adjacent AND separated lines)
+        //    must combine `+1 to Level of all Spell Skills` + `+165 to Maximum Mana` into the
+        //    single Celestial Alloy Prefix and pass strict `GoalSpec::is_satisfied`!
+        let mut req_hybrid: SolveRequest = serde_json::from_str("{}").unwrap();
+        req_hybrid.allowed_base_ids = vec![withered.base_id];
+        req_hybrid.ilvl = 81;
+        req_hybrid.max_states = 1_500;
+        req_hybrid.mc_rollouts = 200;
+        req_hybrid.sensitivity_pct = 0.0;
+        req_hybrid.required = vec![
+            SolveModReqInput {
+                mod_group: alloy_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+            SolveModReqInput {
+                mod_group: cast_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+        let listing = TradeListingPreview {
+            listing_id: "hybrid-finished-1".to_owned(),
+            item_name: "Miracle Spire".to_owned(),
+            base_type: "Withered Wand".to_owned(),
+            rarity: "Rare".to_owned(),
+            identified: true,
+            ilvl: 81,
+            fractured: false,
+            corrupted: false,
+            mirrored: false,
+            price: Some(poe2_market::TradePrice {
+                amount: 120.0,
+                currency: "divine".to_owned(),
+                price_type: "~price".to_owned(),
+            }),
+            implicit_mods: Vec::new(),
+            fractured_mods: Vec::new(),
+            desecrated_mods: Vec::new(),
+            enchant_mods: Vec::new(),
+            rune_mods: Vec::new(),
+            crafted_mods: Vec::new(),
+            explicit_mods: vec![
+                "+165 to Maximum Mana".to_owned(),
+                "27% increased Cast Speed".to_owned(),
+                "+1 to Level of all Spell Skills".to_owned(),
+            ],
+            fractured_mod_groups: Vec::new(),
+            fractured_mod_crafted: Vec::new(),
+            desecrated_mod_groups: Vec::new(),
+            crafted_mod_groups: Vec::new(),
+            // Trade2 `extended.hashes.explicit`: lines 0 & 2 share mod index 0 (single hybrid mod).
+            explicit_mod_groups: vec![vec![0], vec![1], vec![0]],
+            augment_sockets: 1,
+            has_socket_bound_augment: false,
+            has_usable_augment_socket: true,
+            astrid_socketed: false,
+            granted_skills: Vec::new(),
+            seller_account: Some("tester".to_owned()),
+        };
+        let parsed = parse_trade_listing_to_offer(
+            &listing,
+            EntryBaseKind::FinishedItem,
+            "trade_finished_hybrid",
+            "Finished Wand",
+            "Готовый жезл",
+            withered.base_id,
+            81,
+            &req_hybrid,
+            &cat,
+            &weights,
+            &live_prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(parsed.matches_target_pool);
+        assert!(
+            parsed
+                .offer
+                .affixes
+                .iter()
+                .any(|a| a.mod_group == alloy_fam.mod_group && a.rolled_value == Some(165)),
+            "expected combined Celestial Alloy affix with primary mana roll 165, got {:?}",
+            parsed.offer.affixes
+        );
+
+        // 3. Fallback price provenance reports unquoted Celestial Alloy when live prices miss it.
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req_hybrid,
+            withered.base_id,
+            Some(81),
+            &cat,
+            &weights,
+            &live_prices,
+            &dto,
+        )
+        .unwrap();
+        let rep = poe2_solver::solve_wand_craft(&pool, &cfg).unwrap();
+        let fb = collect_fallback_price_currencies(&rep, &live_prices, "Wand");
+        assert!(
+            fb.iter().any(|n| n == "Celestial Alloy"),
+            "expected Celestial Alloy in fallback_price_currencies, got {fb:?}"
+        );
+
+        // 4. Unified Alloy fallback price: partial live cache missing Verisium MUST price
+        //    Celestial Alloy at 30.0 * live_div_rate (30 Div), NOT 0.625 Div!
+        let cel_ess = pool
+            .essences
+            .iter()
+            .find(|e| e.name_en == "Celestial Alloy")
+            .expect("Celestial Alloy must be present in solver essence pool");
+        assert!(
+            (cel_ess.price - 30.0 * 1_300.0).abs() < 1e-6,
+            "expected Celestial Alloy fallback = 30 Div ({}), got {}",
+            30.0 * 1_300.0,
+            cel_ess.price
+        );
+
+        // 5. Two SEPARATE non-hybrid explicit mods (`+1 Spell Skills` + `+150 Mana`) MUST NOT be
+        //    merged into Celestial Alloy (both with explicit disjoint `extended` hashes AND without
+        //    `extended` metadata)!
+        let separate_json = r#"{
+            "result": [{
+                "id": "sep-1",
+                "listing": {"price": {"amount": 5, "currency": "divine", "type": "~price"}},
+                "item": {
+                    "name": "Fake Hybrid",
+                    "baseType": "Withered Wand",
+                    "rarity": "Rare",
+                    "identified": true,
+                    "ilvl": 81,
+                    "explicitMods": [
+                        "+150 to Maximum Mana",
+                        "27% increased Cast Speed",
+                        "+1 to Level of all Spell Skills"
+                    ],
+                    "extended": {
+                        "mods": {
+                            "explicit": [
+                                {"name": "Sapphire", "tier": "P2", "magnitudes": [{"hash": "explicit.stat_1050105434", "min": "140", "max": "154"}]},
+                                {"name": "of Skill", "tier": "S1", "magnitudes": [{"hash": "explicit.stat_2891184298", "min": "25", "max": "29"}]},
+                                {"name": "Mage's", "tier": "P5", "magnitudes": [{"hash": "explicit.stat_124131830", "min": "1", "max": "1"}]}
+                            ]
+                        },
+                        "hashes": {
+                            "explicit": [
+                                ["explicit.stat_1050105434", [0]],
+                                ["explicit.stat_2891184298", [1]],
+                                ["explicit.stat_124131830", [2]]
+                            ]
+                        }
+                    }
+                }
+            }]
+        }"#;
+        let sep_listing = poe2_market::parse_trade2_fetch_response(separate_json)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            sep_listing.explicit_mod_groups,
+            vec![vec![0], vec![1], vec![2]]
+        );
+        // Must NOT match the Celestial Alloy finished-item goal!
+        assert!(
+            parse_trade_listing_to_offer(
+                &sep_listing,
+                EntryBaseKind::FinishedItem,
+                "sep_finished",
+                "Sep",
+                "Раздельные",
+                withered.base_id,
+                81,
+                &req_hybrid,
+                &cat,
+                &weights,
+                &live_prices,
+                &dto,
+            )
+            .is_none(),
+            "separate +1 Spell + +150 Mana with disjoint extended hashes must NOT merge into Celestial Alloy"
+        );
+        // Even without `extended` metadata, two valid standalone mods must NOT merge into Celestial Alloy.
+        let mut sep_no_ext = sep_listing;
+        sep_no_ext.explicit_mod_groups.clear();
+        assert!(
+            parse_trade_listing_to_offer(
+                &sep_no_ext,
+                EntryBaseKind::FinishedItem,
+                "sep_no_ext",
+                "Sep",
+                "Раздельные",
+                withered.base_id,
+                81,
+                &req_hybrid,
+                &cat,
+                &weights,
+                &live_prices,
+                &dto,
+            )
+            .is_none(),
+            "separate +1 Spell + +150 Mana without extended metadata must NOT merge into Celestial Alloy"
+        );
+
+        // 6. Starter-base Trade2 filters: `magic_2mod_*` and `rare_2mod_*` emit exact stat_filters
+        //    when all affixes map, and are OMITTED (never filterless!) when any affix is unmappable.
+        let spell_dmg_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let mut req_starter: SolveRequest = serde_json::from_str("{}").unwrap();
+        req_starter.required = vec![
+            SolveModReqInput {
+                mod_group: spell_dmg_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+            SolveModReqInput {
+                mod_group: cast_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+        let be_list = vec![
+            poe2_solver::EntryBreakEven {
+                offer_id: format!(
+                    "magic_2mod_{}_{}",
+                    spell_dmg_fam.mod_group, cast_fam.mod_group
+                ),
+                name_en: "Magic 2-mod".to_owned(),
+                name_ru: "Маг 2-мод".to_owned(),
+                current_offer_price: 0.0,
+                one_shot_max_price: Some(1_300.0),
+                repeatable_max_price: Some(1_300.0),
+                base_reachable: true,
+                profitable_at_offer_price: true,
+                is_symbolic: true,
+            },
+            poe2_solver::EntryBreakEven {
+                offer_id: format!(
+                    "rare_2mod_{}_{}",
+                    spell_dmg_fam.mod_group, cast_fam.mod_group
+                ),
+                name_en: "Rare 2-mod".to_owned(),
+                name_ru: "Редк 2-мод".to_owned(),
+                current_offer_price: 0.0,
+                one_shot_max_price: Some(2_600.0),
+                repeatable_max_price: Some(2_600.0),
+                base_reachable: true,
+                profitable_at_offer_price: true,
+                is_symbolic: true,
+            },
+            poe2_solver::EntryBreakEven {
+                offer_id: format!("rare_2mod_{}_65500", spell_dmg_fam.mod_group),
+                name_en: "Unmappable Rare 2-mod".to_owned(),
+                name_ru: "Несопоставляемый".to_owned(),
+                current_offer_price: 0.0,
+                one_shot_max_price: Some(5_000.0),
+                repeatable_max_price: Some(5_000.0),
+                base_reachable: true,
+                profitable_at_offer_price: true,
+                is_symbolic: true,
+            },
+        ];
+        let filters = build_break_even_trade_filters(
+            &be_list,
+            "Withered Wand",
+            81,
+            1_300.0,
+            &dto,
+            &req_starter,
+        );
+        let m2 = filters
+            .get(&format!(
+                "magic_2mod_{}_{}",
+                spell_dmg_fam.mod_group, cast_fam.mod_group
+            ))
+            .expect("mappable magic_2mod must emit Trade2 filter");
+        assert_eq!(m2.rarity.as_deref(), Some("magic"));
+        assert_eq!(m2.stat_filters.len(), 2);
+        assert!(m2.require_uncorrupted);
+        assert_eq!(m2.max_explicit_mods, Some(2));
+        assert_eq!(m2.exact_rarity.as_deref(), Some("magic"));
+        assert!(
+            !m2.direct_trade_url_supported,
+            "magic_2mod requires local family/provenance verification so direct Trade2 URL must be suppressed"
+        );
+        let r2 = filters
+            .get(&format!(
+                "rare_2mod_{}_{}",
+                spell_dmg_fam.mod_group, cast_fam.mod_group
+            ))
+            .expect("mappable rare_2mod must emit Trade2 filter");
+        assert_eq!(r2.rarity.as_deref(), Some("rare"));
+        assert_eq!(r2.stat_filters.len(), 2);
+        assert!(r2.require_uncorrupted);
+        assert_eq!(r2.max_explicit_mods, Some(2));
+        assert_eq!(r2.exact_rarity.as_deref(), Some("rare"));
+        assert!(
+            !r2.direct_trade_url_supported,
+            "rare_2mod cannot enforce <= 2 explicit mods in a direct Trade2 URL"
+        );
+        assert!(
+            !filters.contains_key(&format!("rare_2mod_{}_65500", spell_dmg_fam.mod_group)),
+            "unmappable starter candidate must NOT emit a filterless Trade2 link"
+        );
+    }
+
+    #[test]
+    fn fractured_mark_of_abyssal_lord_preserves_locked_and_provenance_across_solver_encoding() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir();
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let spell_dmg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![dto.bases[0].base_id];
+        req.ilvl = 82;
+        req.required = vec![SolveModReqInput {
+            mod_group: spell_dmg.mod_group,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: None,
+        }];
+        req.current_item = Some(CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(dto.bases[0].base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: spell_dmg.mod_group,
+                    tier: 3,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: None,
+                    is_crafted: true,
+                    special: AffixSpecial::MarkOfAbyssalLord,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        });
+
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            dto.bases[0].base_id,
+            Some(82),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let key = pool.current_item.unwrap();
+        assert!(
+            key.flags().has_fractured(),
+            "HAS_FRACTURED flag must be set when MarkOfAbyssalLord is fractured"
+        );
+        let mark_def = pool
+            .current_item_affixes
+            .iter()
+            .find(|d| d.special == AffixSpecial::MarkOfAbyssalLord)
+            .unwrap();
+        assert_eq!(mark_def.provenance, Provenance::Fractured);
+        assert!(mark_def.locked);
+        assert!(mark_def.is_crafted);
+
+        let built = poe2_solver::build_wand_craft_graph(&pool, &cfg).unwrap();
+        let cont_act = (0..built.graph.actions.len())
+            .find(|&ai| built.action_id(ai) == Some("continue_current"))
+            .unwrap();
+        let curr_sid = built.graph.action_outcomes(&built.graph.actions[cont_act])[0].next_state;
+        let graph_key = built.graph.states[curr_sid as usize];
+        assert!(graph_key.flags().has_fractured());
+        let graph_mark_def = graph_key
+            .suffixes()
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .map(|id| built.affix_defs[id.as_usize()])
+            .find(|d| d.special == AffixSpecial::MarkOfAbyssalLord)
+            .unwrap();
+        assert_eq!(graph_mark_def.provenance, Provenance::Fractured);
+        assert!(graph_mark_def.locked);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn round3_p1_4_exact_t2_stat_bounds_and_fractured_1mod_starter_filter_contract() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir();
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let cast_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+        let t2 = cast_fam.tiers.iter().find(|t| t.tier == 2).unwrap();
+        let t2_min = f64::from(t2.stats[0].min);
+        let t2_max = f64::from(t2.stats[0].max);
+        let t1 = cast_fam.tiers.iter().find(|t| t.tier == 1).unwrap();
+        assert!(
+            t1.stats[0].max > t2.stats[0].max,
+            "T1 max must exceed T2 max for cap check"
+        );
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![SolveModReqInput {
+            mod_group: cast_fam.mod_group,
+            min_tier: 2,
+            max_tier: 2,
+            min_roll_value: None,
+        }];
+
+        let be_list = vec![
+            poe2_solver::EntryBreakEven {
+                offer_id: format!("fractured_mod_{}", cast_fam.mod_group),
+                name_en: "Fractured T2 Cast Speed".to_owned(),
+                name_ru: "Расколотый T2".to_owned(),
+                current_offer_price: 0.0,
+                one_shot_max_price: Some(600.0),
+                repeatable_max_price: Some(600.0),
+                base_reachable: true,
+                profitable_at_offer_price: true,
+                is_symbolic: true,
+            },
+            poe2_solver::EntryBreakEven {
+                offer_id: format!("magic_1mod_{}", cast_fam.mod_group),
+                name_en: "Magic 1-mod T2 Cast Speed".to_owned(),
+                name_ru: "Волшебный 1-мод T2".to_owned(),
+                current_offer_price: 0.0,
+                one_shot_max_price: Some(240.0),
+                repeatable_max_price: Some(240.0),
+                base_reachable: true,
+                profitable_at_offer_price: true,
+                is_symbolic: true,
+            },
+        ];
+
+        let filters =
+            build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
+
+        // 1. Symbolic `fractured_mod_*`: exact 1-mod Fractured Rare + T2 min/max + direct URL suppressed.
+        let frac = filters
+            .get(&format!("fractured_mod_{}", cast_fam.mod_group))
+            .unwrap();
+        assert_eq!(frac.rarity.as_deref(), Some("rare"));
+        assert_eq!(frac.exact_rarity.as_deref(), Some("rare"));
+        assert!(frac.fractured_only);
+        assert!(frac.require_uncorrupted);
+        assert_eq!(frac.max_explicit_mods, Some(1));
+        assert!(
+            !frac.direct_trade_url_supported,
+            "1-mod Fractured Rare cannot enforce <= 1 explicit mod in a direct Trade2 URL"
+        );
+        assert_eq!(frac.stat_filters.len(), 1);
+        assert_eq!(frac.stat_filters[0].min, Some(t2_min));
+        assert_eq!(frac.stat_filters[0].max, Some(t2_max));
+
+        // 2. Magic 1-mod T2 Cast Speed: carries both min & max bounds and rejects T1 overshoot.
+        let m1 = filters
+            .get(&format!("magic_1mod_{}", cast_fam.mod_group))
+            .unwrap();
+        assert_eq!(m1.stat_filters.len(), 1);
+        assert_eq!(m1.stat_filters[0].min, Some(t2_min));
+        assert_eq!(m1.stat_filters[0].max, Some(t2_max));
+        assert!(!m1.direct_trade_url_supported);
+
+        // 3. Verify `filter_listings_by_shape` built from `frac` rejects BOTH T1 overshoot & 6-mod Rare.
+        let shape = poe2_market::TradeLotShapeFilter {
+            exact_rarity: frac.exact_rarity.clone(),
+            require_uncorrupted: frac.require_uncorrupted,
+            max_explicit_mods: frac.max_explicit_mods,
+            require_fractured: frac.fractured_only,
+            required_stat_filters: frac.stat_filters.clone(),
+        };
+        let make_lot =
+            |id: &str, frac_val: i32, extra_explicit: usize| poe2_market::TradeListingPreview {
+                listing_id: id.to_owned(),
+                item_name: id.to_owned(),
+                base_type: "Withered Wand".to_owned(),
+                rarity: "Rare".to_owned(),
+                identified: true,
+                ilvl: 82,
+                fractured: true,
+                corrupted: false,
+                mirrored: false,
+                price: Some(poe2_market::TradePrice {
+                    amount: 1.0,
+                    currency: "divine".to_owned(),
+                    price_type: "~price".to_owned(),
+                }),
+                implicit_mods: Vec::new(),
+                fractured_mods: vec![format!("{frac_val}% increased Cast Speed")],
+                desecrated_mods: Vec::new(),
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                crafted_mods: Vec::new(),
+                explicit_mods: (0..extra_explicit)
+                    .map(|i| format!("+{} to Intelligence", 10 + i))
+                    .collect(),
+                fractured_mod_groups: Vec::new(),
+                fractured_mod_crafted: Vec::new(),
+                desecrated_mod_groups: Vec::new(),
+                crafted_mod_groups: Vec::new(),
+                explicit_mod_groups: Vec::new(),
+                augment_sockets: 0,
+                has_socket_bound_augment: false,
+                has_usable_augment_socket: false,
+                astrid_socketed: false,
+                granted_skills: Vec::new(),
+                seller_account: None,
+            };
+        let t2_val = t2.stats[0].min;
+        let t1_val = t1.stats[0].max;
+        let kept = poe2_market::filter_listings_by_shape(
+            vec![
+                make_lot("ok-1mod-t2", t2_val, 0),
+                make_lot("reject-t1-overshoot", t1_val, 0),
+                make_lot("reject-6mod-rare", t2_val, 5),
+            ],
+            &shape,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].listing_id, "ok-1mod-t2");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::expect_used)]
+    fn round4_p1_3_expected_affixes_rejects_hybrid_spell_mana_and_accepts_pure_spell_damage() {
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        // Add matching 25-34% pure Spell Damage tier and 30-34% Spell Damage / +28-32 Mana hybrid tier
+        // to reproduce the exact Round-4 finding (`31% Spell Damage / +31 Mana` vs pure `25-34%`).
+        catalog.mods.push(ModRecord {
+            id: "SpellDamageOnWeapon2".to_owned(),
+            name_en: "Apprentice's".to_owned(),
+            name_ru: Some("Ученический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 15,
+            families: vec!["WeaponCasterDamagePrefix".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 25,
+                max: 34,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        catalog.mods.push(ModRecord {
+            id: "SpellDamageAndManaOnWeapon4".to_owned(),
+            name_en: "Mage's".to_owned(),
+            name_ru: Some("Магический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 20,
+            families: vec!["SpellDamageAndMana".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned(), "mana".to_owned()],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 30,
+                    max: 34,
+                },
+                ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 28,
+                    max: 32,
+                },
+            ],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_round4_p1_3_hybrid_vs_pure");
+        let _ = std::fs::create_dir_all(&tmp);
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+
+        let pure_spell_fam = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.primary_stat_id == "spell_damage_+%" && f.tiers.iter().all(|t| t.stats.len() == 1)
+            })
+            .expect("pure Spell Damage family");
+        let target_tier = pure_spell_fam
+            .tiers
+            .iter()
+            .find(|t| t.stats[0].min == 25 && t.stats[0].max == 34)
+            .expect("pure 25-34% Spell Damage tier");
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![SolveModReqInput {
+            mod_group: pure_spell_fam.mod_group,
+            min_tier: target_tier.tier,
+            max_tier: target_tier.tier,
+            min_roll_value: None,
+        }];
+        let be_list = vec![poe2_solver::EntryBreakEven {
+            offer_id: format!("fractured_mod_{}", pure_spell_fam.mod_group),
+            name_en: "Fractured Spell Damage 25-34%".to_owned(),
+            name_ru: "Расколотый урон от чар 25-34%".to_owned(),
+            current_offer_price: 0.0,
+            one_shot_max_price: Some(600.0),
+            repeatable_max_price: Some(600.0),
+            base_reachable: true,
+            profitable_at_offer_price: true,
+            is_symbolic: true,
+        }];
+
+        let filters =
+            build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
+        let frac = filters
+            .get(&format!("fractured_mod_{}", pure_spell_fam.mod_group))
+            .expect("fractured_mod filter");
+        assert_eq!(frac.expected_affixes.len(), 1);
+        assert_eq!(
+            frac.expected_affixes[0].family_key,
+            pure_spell_fam.family_key
+        );
+        assert_eq!(frac.expected_affixes[0].slot, AffixSlot::Prefix);
+        assert_eq!(frac.expected_affixes[0].min_tier, target_tier.tier);
+        assert_eq!(frac.expected_affixes[0].max_tier, target_tier.tier);
+        assert_eq!(frac.expected_affixes[0].roll_min, Some(25));
+        assert_eq!(frac.expected_affixes[0].roll_max, Some(34));
+        assert!(frac.expected_affixes[0].require_fractured);
+
+        let mk_lot =
+            |id: &str,
+             frac_mods: Vec<String>,
+             frac_groups: Vec<Vec<usize>>,
+             expl_mods: Vec<String>| poe2_market::TradeListingPreview {
+                listing_id: id.to_owned(),
+                item_name: id.to_owned(),
+                base_type: "Withered Wand".to_owned(),
+                rarity: "Rare".to_owned(),
+                identified: true,
+                ilvl: 82,
+                fractured: !frac_mods.is_empty(),
+                corrupted: false,
+                mirrored: false,
+                price: None,
+                implicit_mods: Vec::new(),
+                fractured_mods: frac_mods,
+                desecrated_mods: Vec::new(),
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                crafted_mods: Vec::new(),
+                explicit_mods: expl_mods,
+                fractured_mod_groups: frac_groups,
+                fractured_mod_crafted: Vec::new(),
+                desecrated_mod_groups: Vec::new(),
+                crafted_mod_groups: Vec::new(),
+                explicit_mod_groups: Vec::new(),
+                augment_sockets: 0,
+                has_socket_bound_augment: false,
+                has_usable_augment_socket: false,
+                astrid_socketed: false,
+                granted_skills: Vec::new(),
+                seller_account: None,
+            };
+
+        let hybrid_grouped = mk_lot(
+            "hybrid-grouped",
+            vec![
+                "31% increased Spell Damage".to_owned(),
+                "+31 to maximum Mana".to_owned(),
+            ],
+            vec![vec![0], vec![0]],
+            Vec::new(),
+        );
+        let hybrid_newline = mk_lot(
+            "hybrid-newline",
+            vec!["31% increased Spell Damage\n+31 to maximum Mana".to_owned()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let hybrid_ungrouped = mk_lot(
+            "hybrid-ungrouped",
+            vec![
+                "31% increased Spell Damage".to_owned(),
+                "+31 to maximum Mana".to_owned(),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let wrong_prov_explicit = mk_lot(
+            "explicit-not-fractured",
+            Vec::new(),
+            Vec::new(),
+            vec!["31% increased Spell Damage".to_owned()],
+        );
+        let pure_ok = mk_lot(
+            "pure-fractured-31",
+            vec!["31% increased Spell Damage".to_owned()],
+            vec![vec![0]],
+            Vec::new(),
+        );
+
+        assert!(
+            !listing_matches_expected_affixes(&hybrid_grouped, &frac.expected_affixes, &dto),
+            "grouped hybrid 31% Spell Damage / +31 Mana MUST be rejected under pure Spell Damage"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&hybrid_newline, &frac.expected_affixes, &dto),
+            "newline hybrid 31% Spell Damage / +31 Mana MUST be rejected under pure Spell Damage"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&hybrid_ungrouped, &frac.expected_affixes, &dto),
+            "ungrouped 2-line fractured mod MUST be rejected"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&wrong_prov_explicit, &frac.expected_affixes, &dto),
+            "non-fractured pure Spell Damage MUST be rejected when require_fractured=true"
+        );
+        assert!(
+            listing_matches_expected_affixes(&pure_ok, &frac.expected_affixes, &dto),
+            "pure 1-mod Fractured 31% Spell Damage MUST be accepted"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn round5_p1_3_and_4_exact_provenance_and_direct_url_suppression_for_starters() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_round5_p1_3_4_starters");
+        let _ = std::fs::create_dir_all(&tmp);
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let spell_fam = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.primary_stat_id == "spell_damage_+%" && f.tiers.iter().all(|t| t.stats.len() == 1)
+            })
+            .unwrap();
+        let cast_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+        let spell_t1 = spell_fam.tiers.iter().find(|t| t.tier == 1).unwrap();
+        let cast_t1 = cast_fam.tiers.iter().find(|t| t.tier == 1).unwrap();
+        let spell_roll = spell_t1.stats[0].min;
+        let cast_roll = cast_t1.stats[0].min;
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![
+            SolveModReqInput {
+                mod_group: spell_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+            SolveModReqInput {
+                mod_group: cast_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+
+        let mk_be = |offer_id: String| poe2_solver::EntryBreakEven {
+            offer_id,
+            name_en: "starter".to_owned(),
+            name_ru: "заготовка".to_owned(),
+            current_offer_price: 0.0,
+            one_shot_max_price: Some(2_000.0),
+            repeatable_max_price: Some(2_000.0),
+            base_reachable: true,
+            profitable_at_offer_price: true,
+            is_symbolic: true,
+        };
+        let frac_id = format!("fractured_mod_{}", spell_fam.mod_group);
+        let m1_id = format!("magic_1mod_{}", spell_fam.mod_group);
+        let m2_id = format!("magic_2mod_{}_{}", spell_fam.mod_group, cast_fam.mod_group);
+        let r2_id = format!("rare_2mod_{}_{}", spell_fam.mod_group, cast_fam.mod_group);
+        let be_list = vec![
+            mk_be("white_base".to_owned()),
+            mk_be(frac_id.clone()),
+            mk_be(m1_id.clone()),
+            mk_be(m2_id.clone()),
+            mk_be(r2_id.clone()),
+        ];
+
+        let filters =
+            build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
+
+        // P1-4: ONLY plain white_base has direct_trade_url_supported == true;
+        // every affix-filtered starter MUST have direct_trade_url_supported == false.
+        assert!(filters["white_base"].direct_trade_url_supported);
+        assert_eq!(filters["white_base"].expected_affixes.len(), 0);
+        for id in [&frac_id, &m1_id, &m2_id, &r2_id] {
+            let f = filters.get(id).unwrap();
+            assert!(
+                !f.expected_affixes.is_empty(),
+                "{id} must carry expected_affixes"
+            );
+            assert!(
+                !f.direct_trade_url_supported,
+                "{id} MUST suppress direct_trade_url_supported"
+            );
+        }
+
+        // P1-3: rare_2mod_* expects Provenance::Normal and is_crafted == false on both affixes.
+        let r2 = &filters[&r2_id];
+        assert_eq!(r2.expected_affixes.len(), 2);
+        for exp in &r2.expected_affixes {
+            assert_eq!(exp.expected_provenance, Some(Provenance::Normal));
+            assert!(!exp.expected_is_crafted);
+        }
+
+        let spell_line = format!("{spell_roll}% increased Spell Damage");
+        let cast_line = format!("{cast_roll}% increased Cast Speed");
+        let mk_rare =
+            |id: &str,
+             explicit: Vec<String>,
+             desecrated: Vec<String>,
+             crafted: Vec<String>,
+             fractured: Vec<String>| poe2_market::TradeListingPreview {
+                listing_id: id.to_owned(),
+                item_name: id.to_owned(),
+                base_type: "Withered Wand".to_owned(),
+                rarity: "Rare".to_owned(),
+                identified: true,
+                ilvl: 82,
+                fractured: !fractured.is_empty(),
+                corrupted: false,
+                mirrored: false,
+                price: None,
+                implicit_mods: Vec::new(),
+                fractured_mods: fractured,
+                desecrated_mods: desecrated,
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                crafted_mods: crafted,
+                explicit_mods: explicit,
+                fractured_mod_groups: Vec::new(),
+                fractured_mod_crafted: Vec::new(),
+                desecrated_mod_groups: Vec::new(),
+                crafted_mod_groups: Vec::new(),
+                explicit_mod_groups: Vec::new(),
+                augment_sockets: 0,
+                has_socket_bound_augment: false,
+                has_usable_augment_socket: false,
+                astrid_socketed: false,
+                granted_skills: Vec::new(),
+                seller_account: None,
+            };
+
+        let natural_ok = mk_rare(
+            "natural-2mod-ok",
+            vec![spell_line.clone(), cast_line.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let one_desecrated = mk_rare(
+            "desecrated-1-of-2",
+            vec![spell_line.clone()],
+            vec![cast_line.clone()],
+            Vec::new(),
+            Vec::new(),
+        );
+        let one_crafted = mk_rare(
+            "crafted-1-of-2",
+            vec![spell_line.clone()],
+            Vec::new(),
+            vec![cast_line.clone()],
+            Vec::new(),
+        );
+        let one_fractured = mk_rare(
+            "fractured-1-of-2",
+            vec![cast_line.clone()],
+            Vec::new(),
+            Vec::new(),
+            vec![spell_line.clone()],
+        );
+        let extra_desecrated = mk_rare(
+            "natural-plus-extra-desecrated",
+            vec![spell_line, cast_line],
+            vec!["+100 to maximum Mana".to_owned()],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(
+            listing_matches_expected_affixes(&natural_ok, &r2.expected_affixes, &dto),
+            "natural non-crafted 2-mod Rare MUST be accepted"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&one_desecrated, &r2.expected_affixes, &dto),
+            "2-mod Rare where 1 mod is Desecrated MUST be rejected under natural rare_2mod_*"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&one_crafted, &r2.expected_affixes, &dto),
+            "2-mod Rare where 1 mod is Crafted/Essence MUST be rejected under natural rare_2mod_*"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&one_fractured, &r2.expected_affixes, &dto),
+            "2-mod Rare where 1 mod is Fractured MUST be rejected under natural rare_2mod_*"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&extra_desecrated, &r2.expected_affixes, &dto),
+            "Rare with an extra unexpected Desecrated mod MUST be rejected"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fractured_crafted_spell_damage_sets_is_crafted_and_rejected_by_pure_fractured_break_even() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_round6_p1_3_fractured_crafted");
+        let _ = std::fs::create_dir_all(&tmp);
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let spell = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.primary_stat_id == "spell_damage_+%" && f.tiers.iter().all(|t| t.stats.len() == 1)
+            })
+            .unwrap();
+        let cast = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+        let spell_t2 = spell.tiers.iter().find(|t| t.tier == 2).unwrap();
+        let spell_t2_roll = spell_t2.stats[0].min;
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![
+            SolveModReqInput {
+                mod_group: spell.mod_group,
+                min_tier: 2,
+                max_tier: 2,
+                min_roll_value: None,
+            },
+            SolveModReqInput {
+                mod_group: cast.mod_group,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_value: None,
+            },
+        ];
+
+        let frac_id = format!("fractured_mod_{}", spell.mod_group);
+        let be_list = vec![poe2_solver::EntryBreakEven {
+            offer_id: frac_id.clone(),
+            name_en: "fractured starter".to_owned(),
+            name_ru: "расколотая заготовка".to_owned(),
+            current_offer_price: 0.0,
+            one_shot_max_price: Some(2_000.0),
+            repeatable_max_price: Some(2_000.0),
+            base_reachable: true,
+            profitable_at_offer_price: true,
+            is_symbolic: true,
+        }];
+        let filters =
+            build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
+        let frac_filter = &filters[&frac_id];
+        assert_eq!(frac_filter.expected_affixes.len(), 1);
+        assert_eq!(
+            frac_filter.expected_affixes[0].expected_provenance,
+            Some(Provenance::Fractured)
+        );
+        assert!(!frac_filter.expected_affixes[0].expected_is_crafted);
+
+        let fetch_json = format!(
+            r#"{{
+                "result": [
+                    {{
+                        "id": "frac-crafted-spell-t2",
+                        "listing": {{"price": {{"type": "~price", "amount": 1.0, "currency": "divine"}}}},
+                        "item": {{
+                            "name": "Fractured Crafted Spell Wand",
+                            "baseType": "Withered Wand",
+                            "ilvl": 82,
+                            "frameType": 2,
+                            "fractured": true,
+                            "corrupted": false,
+                            "fracturedMods": [
+                                {{"description": "{spell_t2_roll}% increased Spell Damage", "flags": {{"crafted": true}}}}
+                            ],
+                            "explicitMods": []
+                        }}
+                    }},
+                    {{
+                        "id": "frac-natural-spell-t2",
+                        "listing": {{"price": {{"type": "~price", "amount": 1.0, "currency": "divine"}}}},
+                        "item": {{
+                            "name": "Fractured Natural Spell Wand",
+                            "baseType": "Withered Wand",
+                            "ilvl": 82,
+                            "frameType": 2,
+                            "fractured": true,
+                            "corrupted": false,
+                            "fracturedMods": [
+                                {{"description": "{spell_t2_roll}% increased Spell Damage", "flags": {{"crafted": false}}}}
+                            ],
+                            "explicitMods": []
+                        }}
+                    }}
+                ]
+            }}"#
+        );
+        let lots = poe2_market::parse_trade2_fetch_response(&fetch_json).unwrap();
+        assert_eq!(lots.len(), 2);
+
+        let crafted_affixes = parse_trade_listing_affixes(&lots[0], &dto).unwrap();
+        assert_eq!(crafted_affixes.len(), 1);
+        assert_eq!(crafted_affixes[0].provenance, Provenance::Fractured);
+        assert!(
+            crafted_affixes[0].is_crafted,
+            "fractured mod with flags.crafted=true MUST parse with is_crafted=true"
+        );
+        assert!(
+            !listing_matches_expected_affixes(&lots[0], &frac_filter.expected_affixes, &dto),
+            "fractured crafted mod MUST be rejected under pure non-crafted fractured break-even"
+        );
+
+        let natural_affixes = parse_trade_listing_affixes(&lots[1], &dto).unwrap();
+        assert_eq!(natural_affixes.len(), 1);
+        assert_eq!(natural_affixes[0].provenance, Provenance::Fractured);
+        assert!(!natural_affixes[0].is_crafted);
+        assert!(
+            listing_matches_expected_affixes(&lots[1], &frac_filter.expected_affixes, &dto),
+            "natural non-crafted fractured mod MUST be accepted"
+        );
     }
 }

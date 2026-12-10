@@ -293,7 +293,13 @@ pub fn solve_risk_sensitive_ssp(
                     max_scaled_diff = d;
                 }
             }
-            if !policy_changed && max_scaled_diff <= stop_tol {
+            // Stop cleanly if policy stabilized, OR if BOTH the Bellman residual and exact
+            // policy re-evaluation delta are 1000x tighter than `stop_tol` (prevents BiCGSTAB
+            // ~1e-11 tie-breaking oscillation across symmetric actions from hitting `pi_cap`).
+            let tight_tol = (stop_tol * 1e-3).min(1e-10);
+            if (!policy_changed && max_scaled_diff <= stop_tol)
+                || (max_scaled_gap <= tight_tol && max_scaled_diff <= tight_tol)
+            {
                 converged = true;
                 break;
             }

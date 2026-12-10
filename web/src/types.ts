@@ -241,6 +241,24 @@ export interface CustomEntryOfferInput {
   can_add_augment_socket?: boolean;
 }
 
+export interface TradeStatFilter {
+  stat_id: string;
+  min?: number | null;
+  max?: number | null;
+}
+
+export interface ExpectedTradeAffixDto {
+  family_key: string;
+  slot: AffixSlot;
+  min_tier: number;
+  max_tier: number;
+  roll_min?: number | null;
+  roll_max?: number | null;
+  require_fractured?: boolean;
+  expected_provenance?: Provenance | null;
+  expected_is_crafted?: boolean;
+}
+
 export interface BreakEvenTradeFilterDto {
   trade_category?: string;
   base_name: string | null;
@@ -249,7 +267,30 @@ export interface BreakEvenTradeFilterDto {
   fractured_only: boolean;
   fractured_mod: string | null;
   fractured_min_value: number | null;
+  stat_filters?: TradeStatFilter[];
+  expected_affixes?: ExpectedTradeAffixDto[];
+  require_uncorrupted?: boolean;
+  max_explicit_mods?: number | null;
+  exact_rarity?: string | null;
+  direct_trade_url_supported?: boolean;
   max_price_divine: number | null;
+}
+
+export interface PendingTradeSearch {
+  tradeCategory?: string;
+  baseName?: string;
+  rarity?: string;
+  fracturedOnly?: boolean;
+  fracturedMod?: string;
+  fracturedMinValue?: number;
+  statFilters?: TradeStatFilter[];
+  expectedAffixes?: ExpectedTradeAffixDto[];
+  requireUncorrupted?: boolean;
+  maxExplicitMods?: number;
+  exactRarity?: string;
+  directTradeUrlSupported?: boolean;
+  ilvl: number;
+  breakEvenDiv: number | null;
 }
 
 export interface SolveRequest {
@@ -616,6 +657,7 @@ export interface TradePreviewResponse {
   cached: boolean;
   search_id: string | null;
   browser_url: string;
+  direct_trade_url_supported?: boolean;
   total_matches: number;
   listings: TradeListingPreview[];
   status_message: string;

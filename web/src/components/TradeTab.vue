@@ -9,13 +9,16 @@ import {
 import type {
   CustomEntryOfferInput,
   EntryBreakEven,
+  ExpectedTradeAffixDto,
   ItemClassSummaryDto,
   ModLangMode,
+  PendingTradeSearch,
   Rarity,
   SolveResponse,
   TradeFilterDraft,
   TradeListingPreview,
   TradePreviewResponse,
+  TradeStatFilter,
   TradeStatusOption,
   WandCatalogDto,
 } from '../types';
@@ -29,16 +32,7 @@ const props = defineProps<{
   modLang: ModLangMode;
   sessionReady: boolean;
   initialFilterDraft: TradeFilterDraft | null;
-  pendingSearch: {
-    tradeCategory?: string;
-    baseName?: string;
-    rarity?: string;
-    fracturedOnly?: boolean;
-    fracturedMod?: string;
-    fracturedMinValue?: number;
-    ilvl: number;
-    breakEvenDiv: number | null;
-  } | null;
+  pendingSearch: PendingTradeSearch | null;
 }>();
 
 const emit = defineEmits<{
@@ -65,6 +59,18 @@ const fracturedOnly = ref(true);
 const maxPriceDiv = ref<number | null>(null);
 const overrideTradeCategory = ref<string | null>(null);
 const statusOption = ref<TradeStatusOption>('available');
+const activeStatFilters = ref<TradeStatFilter[]>([]);
+const activeExpectedAffixes = ref<ExpectedTradeAffixDto[]>([]);
+const activeRequireUncorrupted = ref(false);
+const activeMaxExplicitMods = ref<number | undefined>(undefined);
+const activeExactRarity = ref<string | undefined>(undefined);
+const activeDirectUrlSupported = ref(true);
+const canShowDirectTradeUrl = computed(
+  () =>
+    activeDirectUrlSupported.value &&
+    activeExpectedAffixes.value.length === 0 &&
+    preview.value?.direct_trade_url_supported !== false,
+);
 
 const syncing = ref(false);
 const syncMsg = ref('');
@@ -167,10 +173,24 @@ watch(
       baseName.value = '';
       overrideTradeCategory.value = null;
     }
+    clearStarterShapeConstraints();
     preview.value = null;
     tradeError.value = '';
   },
 );
+
+function clearStarterShapeConstraints(): void {
+  activeStatFilters.value = [];
+  activeExpectedAffixes.value = [];
+  activeRequireUncorrupted.value = false;
+  activeMaxExplicitMods.value = undefined;
+  activeExactRarity.value = undefined;
+  activeDirectUrlSupported.value = true;
+}
+
+function hasServerBreakEvenFilter(offerId: string): boolean {
+  return Boolean(props.lastSolve?.break_even_trade_filters?.[offerId]);
+}
 
 defineExpose({
   getFilterDraft: buildFilterDraft,
@@ -189,6 +209,7 @@ watch(
   (req) => {
     if (!req) {
       overrideTradeCategory.value = null;
+      clearStarterShapeConstraints();
       return;
     }
     overrideTradeCategory.value = req.tradeCategory ?? null;
@@ -200,33 +221,43 @@ watch(
     fracturedOnly.value = req.fracturedOnly ?? Boolean(req.fracturedMod);
     maxPriceDiv.value =
       req.breakEvenDiv !== null && req.breakEvenDiv > 0 ? req.breakEvenDiv : null;
+    activeStatFilters.value = req.statFilters ? [...req.statFilters] : [];
+    activeExpectedAffixes.value = req.expectedAffixes ? [...req.expectedAffixes] : [];
+    activeRequireUncorrupted.value = req.requireUncorrupted ?? false;
+    activeMaxExplicitMods.value = req.maxExplicitMods;
+    activeExactRarity.value = req.exactRarity;
+    activeDirectUrlSupported.value =
+      req.directTradeUrlSupported !== false && activeExpectedAffixes.value.length === 0;
     void runTradePreview();
   },
 );
 
 function applyBreakEvenSearch(be: EntryBreakEven): void {
   const f = props.lastSolve?.break_even_trade_filters?.[be.offer_id];
-  if (f) {
-    baseName.value = f.base_name ?? '';
-    rarityFilter.value = f.rarity ?? '';
-    minIlvl.value = f.min_ilvl;
-    fracturedOnly.value = f.fractured_only;
-    fracturedModHint.value = f.fractured_mod ?? '';
-    fracturedMinValue.value = f.fractured_min_value;
-    maxPriceDiv.value =
-      f.max_price_divine !== null && f.max_price_divine > 0 ? f.max_price_divine : null;
-  } else {
-    baseName.value = props.lastSolve?.best_base_name_en ?? '';
-    rarityFilter.value = be.offer_id === 'white_base' ? 'normal' : '';
-    fracturedOnly.value = be.offer_id.startsWith('fractured_');
-    fracturedModHint.value = '';
-    fracturedMinValue.value = null;
-    const divRate = props.lastSolve?.divine_to_exalted ?? 120;
-    maxPriceDiv.value =
-      be.one_shot_max_price !== null && be.one_shot_max_price > 0
-        ? be.one_shot_max_price / divRate
-        : null;
+  if (!f) {
+    return;
   }
+  overrideTradeCategory.value = f.trade_category ?? null;
+  baseName.value = f.base_name ?? '';
+  rarityFilter.value = f.rarity ?? '';
+  minIlvl.value = f.min_ilvl;
+  fracturedOnly.value = f.fractured_only;
+  fracturedModHint.value = f.fractured_mod ?? '';
+  fracturedMinValue.value = f.fractured_min_value;
+  maxPriceDiv.value =
+    f.max_price_divine !== null && f.max_price_divine > 0 ? f.max_price_divine : null;
+  activeStatFilters.value = f.stat_filters ? [...f.stat_filters] : [];
+  activeExpectedAffixes.value = f.expected_affixes ? [...f.expected_affixes] : [];
+  activeRequireUncorrupted.value = f.require_uncorrupted ?? false;
+  activeMaxExplicitMods.value = f.max_explicit_mods ?? undefined;
+  activeExactRarity.value = f.exact_rarity ?? undefined;
+  activeDirectUrlSupported.value =
+    f.direct_trade_url_supported !== false && activeExpectedAffixes.value.length === 0;
+  void runTradePreview();
+}
+
+function runManualTradePreview(): void {
+  clearStarterShapeConstraints();
   void runTradePreview();
 }
 
@@ -259,6 +290,14 @@ async function runTradePreview(): Promise<void> {
       fractured_mod: fracturedModHint.value.trim() || undefined,
       fractured_min_value: fracturedMinValue.value ?? undefined,
       fractured_only: fracturedOnly.value,
+      stat_filters: activeStatFilters.value.length ? activeStatFilters.value : undefined,
+      expected_affixes: activeExpectedAffixes.value.length
+        ? activeExpectedAffixes.value
+        : undefined,
+      require_uncorrupted: activeRequireUncorrupted.value || undefined,
+      max_explicit_mods: activeMaxExplicitMods.value,
+      exact_rarity: activeExactRarity.value,
+      direct_trade_url_supported: activeDirectUrlSupported.value,
       min_ilvl: minIlvl.value,
       max_price_divine:
         maxPriceDiv.value !== null && maxPriceDiv.value > 0 ? maxPriceDiv.value : undefined,
@@ -499,9 +538,14 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               <span v-else class="muted">—</span>
             </td>
             <td>
-              <button class="btn btn-sm" @click="applyBreakEvenSearch(be)">
+              <button
+                v-if="hasServerBreakEvenFilter(be.offer_id)"
+                class="btn btn-sm"
+                @click="applyBreakEvenSearch(be)"
+              >
                 Проверить лоты
               </button>
+              <span v-else class="muted" style="font-size: 0.78rem">—</span>
             </td>
           </tr>
         </tbody>
@@ -513,6 +557,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       <div class="panel-header">
         <h3>Предпросмотр реальных лотов Trade2</h3>
         <a
+          v-if="canShowDirectTradeUrl"
           class="btn btn-sm"
           :href="preview?.browser_url || `https://www.pathofexile.com/trade2/search/poe2/${encodeURIComponent(leagueInput || 'Standard')}`"
           target="_blank"
@@ -520,6 +565,9 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         >
           Купить на Trade2 ↗
         </a>
+        <span v-else class="muted" style="font-size: 0.78rem">
+          Проверка формы заготовки выполняется локально (прямая ссылка Trade2 скрыта)
+        </span>
       </div>
 
       <div class="row-wrap" style="margin-bottom: 12px">
@@ -576,7 +624,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           style="width: 220px"
           placeholder="Fractured-мод (напр. Lightning Spell)..."
         />
-        <button class="btn btn-primary" :disabled="searching" @click="runTradePreview">
+        <button class="btn btn-primary" :disabled="searching" @click="runManualTradePreview">
           {{ searching ? 'Запрос к Trade2...' : 'Проверить реальные лоты (Read-Only)' }}
         </button>
       </div>
@@ -605,15 +653,21 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               !preview.ok
                 ? 'Не удалось загрузить список лотов с PoE2 Trade'
                 : preview.total_matches > 0
-                  ? `Найдено ${preview.total_matches} лотов, но карточки временно недоступны — откройте поиск на Trade2 ↗`
+                  ? canShowDirectTradeUrl
+                    ? `Найдено ${preview.total_matches} лотов, но карточки временно недоступны — откройте поиск на Trade2 ↗`
+                    : `Найдено ${preview.total_matches} лотов на Trade2, но подходящих под точную форму заготовки нет`
                   : 'По текущим фильтрам лоты не найдены'
             }}
           </div>
           <div class="muted" style="font-size: 0.82rem">
             {{
               preview.ok && preview.total_matches > 0
-                ? 'Карточки лотов могли временно исчезнуть или быть ограничены API PoE2 Trade. Откройте отфильтрованный поиск напрямую на Trade2.'
-                : 'Попробуйте расширить статус до всех продавцов (включая оффлайн), снять фильтр конкретной базы или открыть этот запрос напрямую на Trade2.'
+                ? canShowDirectTradeUrl
+                  ? 'Карточки лотов могли временно исчезнуть или быть ограничены API PoE2 Trade. Откройте отфильтрованный поиск напрямую на Trade2.'
+                  : 'Ни один из проверенных лотов не соответствует точной форме заготовки (числу модов, тиру/роллу, расколу или редкости). Прямая ссылка Trade2 скрыта, чтобы избежать неверной покупки.'
+                : canShowDirectTradeUrl
+                  ? 'Попробуйте расширить статус до всех продавцов (включая оффлайн), снять фильтр конкретной базы или открыть этот запрос напрямую на Trade2.'
+                  : 'Попробуйте расширить статус до всех продавцов (включая оффлайн) или снять фильтр конкретной базы.'
             }}
           </div>
           <div class="row-wrap" style="margin-top: 8px; gap: 8px">
@@ -634,7 +688,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               Снять фильтр базы
             </button>
             <a
-              v-if="preview.browser_url"
+              v-if="canShowDirectTradeUrl && preview.browser_url"
               :href="preview.browser_url"
               target="_blank"
               rel="noopener noreferrer"

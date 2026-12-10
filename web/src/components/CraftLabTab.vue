@@ -30,6 +30,7 @@ import type {
   ItemClassSummaryDto,
   ModBlockInfo,
   ModLangMode,
+  PendingTradeSearch,
   PlanStep,
   RuleProfile,
   SavedGoal,
@@ -72,18 +73,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'select-class': [classId: string];
   'goals-changed': [];
-  'check-trade': [
-    payload: {
-      tradeCategory?: string;
-      baseName?: string;
-      rarity?: string;
-      fracturedOnly?: boolean;
-      fracturedMod?: string;
-      fracturedMinValue?: number;
-      ilvl: number;
-      breakEvenDiv: number | null;
-    },
-  ];
+  'check-trade': [payload: PendingTradeSearch];
   'solve-updated': [resp: SolveResponse | null];
   'clipboard-updated': [parsed: ClipboardMatchResponse];
   'catalog-remapped': [];
@@ -2246,49 +2236,65 @@ function deepenAndResolve(targetDepth: number): void {
   void runSolve(false, false, nextReq);
 }
 
-function breakEvenTradeParams(be: EntryBreakEven): {
-  tradeCategory?: string;
-  baseName?: string;
-  rarity?: string;
-  fracturedOnly?: boolean;
-  fracturedMod?: string;
-  fracturedMinValue?: number;
-  ilvl: number;
-  breakEvenDiv: number | null;
-} {
+function hasBreakEvenTradeFilter(be: EntryBreakEven): boolean {
+  return Boolean(solveResult.value?.break_even_trade_filters?.[be.offer_id]);
+}
+
+function canOpenDirectBreakEvenTrade2(be: EntryBreakEven): boolean {
+  const f = solveResult.value?.break_even_trade_filters?.[be.offer_id];
+  return Boolean(
+    f && f.direct_trade_url_supported !== false && !(f.expected_affixes?.length ?? 0),
+  );
+}
+
+function breakEvenTradeParams(be: EntryBreakEven): PendingTradeSearch | null {
   const serverFilter = solveResult.value?.break_even_trade_filters?.[be.offer_id];
-  if (serverFilter) {
-    return {
-      tradeCategory: serverFilter.trade_category ?? props.catalog?.trade_category,
-      baseName: serverFilter.base_name ?? undefined,
-      rarity: serverFilter.rarity ?? undefined,
-      fracturedOnly: serverFilter.fractured_only,
-      fracturedMod: serverFilter.fractured_mod ?? undefined,
-      fracturedMinValue: serverFilter.fractured_min_value ?? undefined,
-      ilvl: serverFilter.min_ilvl,
-      breakEvenDiv: serverFilter.max_price_divine,
-    };
+  if (!serverFilter) {
+    return null;
   }
-  const bestBase =
-    props.catalog?.bases.find((b) => b.id === solveResult.value?.best_base_key) ??
-    props.catalog?.bases.find((b) => b.id === selectedBaseKeys.value[0]);
-  const rawDiv =
-    be.one_shot_max_price !== null && be.one_shot_max_price > 0
-      ? be.one_shot_max_price / divRate.value
-      : null;
+  const hasExpectedAffixes = Boolean(serverFilter.expected_affixes?.length);
   return {
-    tradeCategory: props.catalog?.trade_category,
-    baseName: bestBase?.name_en,
-    rarity: be.offer_id === 'white_base' ? 'normal' : undefined,
-    fracturedOnly: be.offer_id.startsWith('fractured_'),
-    ilvl: solveResult.value?.auto_ilvl_chosen ?? ilvl.value,
-    breakEvenDiv: rawDiv,
+    tradeCategory: serverFilter.trade_category ?? props.catalog?.trade_category,
+    baseName: serverFilter.base_name ?? undefined,
+    rarity: serverFilter.rarity ?? undefined,
+    fracturedOnly: serverFilter.fractured_only,
+    fracturedMod: serverFilter.fractured_mod ?? undefined,
+    fracturedMinValue: serverFilter.fractured_min_value ?? undefined,
+    statFilters: serverFilter.stat_filters ?? [],
+    expectedAffixes: serverFilter.expected_affixes ?? [],
+    requireUncorrupted: serverFilter.require_uncorrupted ?? false,
+    maxExplicitMods: serverFilter.max_explicit_mods ?? undefined,
+    exactRarity: serverFilter.exact_rarity ?? undefined,
+    directTradeUrlSupported:
+      serverFilter.direct_trade_url_supported !== false && !hasExpectedAffixes,
+    ilvl: serverFilter.min_ilvl,
+    breakEvenDiv: serverFilter.max_price_divine,
   };
+}
+
+function checkBreakEvenLots(be: EntryBreakEven): void {
+  const params = breakEvenTradeParams(be);
+  if (!params) return;
+  emit('check-trade', params);
 }
 
 async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
   const params = breakEvenTradeParams(be);
-  const cacheKey = `${props.league}:${params.tradeCategory ?? ''}:${be.offer_id}:${params.baseName ?? ''}:${params.rarity ?? ''}:${params.ilvl}:${params.fracturedMod ?? ''}:${params.fracturedMinValue ?? ''}:${params.breakEvenDiv ?? ''}`;
+  if (!params) return;
+  if (params.directTradeUrlSupported === false || (params.expectedAffixes?.length ?? 0) > 0) {
+    emit('check-trade', params);
+    return;
+  }
+  const statsKey = (params.statFilters ?? [])
+    .map((s) => `${s.stat_id}:${s.min ?? ''}:${s.max ?? ''}`)
+    .join(',');
+  const expectedKey = (params.expectedAffixes ?? [])
+    .map(
+      (a) =>
+        `${a.family_key}:${a.slot}:${a.min_tier}-${a.max_tier}:${a.roll_min ?? ''}-${a.roll_max ?? ''}:${Boolean(a.require_fractured)}:${a.expected_provenance ?? ''}:${Boolean(a.expected_is_crafted)}`,
+    )
+    .join(',');
+  const cacheKey = `${props.league}:${params.tradeCategory ?? ''}:${be.offer_id}:${params.baseName ?? ''}:${params.rarity ?? ''}:${params.ilvl}:${params.fracturedMod ?? ''}:${params.fracturedMinValue ?? ''}:${statsKey}:${expectedKey}:${params.requireUncorrupted ?? false}:${params.maxExplicitMods ?? ''}:${params.breakEvenDiv ?? ''}`;
   const cached = cachedTradeUrls.get(cacheKey);
   if (cached) {
     window.open(cached, '_blank', 'noopener,noreferrer');
@@ -2308,6 +2314,12 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
       fractured_mod: params.fracturedMod,
       fractured_min_value: params.fracturedMinValue,
       fractured_only: params.fracturedOnly ?? Boolean(params.fracturedMod),
+      stat_filters: params.statFilters?.length ? params.statFilters : undefined,
+      expected_affixes: params.expectedAffixes?.length ? params.expectedAffixes : undefined,
+      require_uncorrupted: params.requireUncorrupted,
+      max_explicit_mods: params.maxExplicitMods,
+      exact_rarity: params.exactRarity,
+      direct_trade_url_supported: params.directTradeUrlSupported,
       min_ilvl: params.ilvl,
       max_price_divine:
         params.breakEvenDiv !== null && params.breakEvenDiv > 0 ? params.breakEvenDiv : undefined,
@@ -2315,13 +2327,19 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
       online_only: true,
       status_option: 'available',
     });
-    const url = res.browser_url;
+    const url =
+      res.direct_trade_url_supported === false || (params.expectedAffixes?.length ?? 0) > 0
+        ? ''
+        : res.browser_url;
     if (res.search_id && url) {
       cachedTradeUrls.set(cacheKey, url);
     }
-    if (popup && !popup.closed) {
+    if (!url) {
+      if (popup && !popup.closed) popup.close();
+      emit('check-trade', params);
+    } else if (popup && !popup.closed) {
       popup.location.href = url;
-    } else if (url) {
+    } else {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
   } catch {
@@ -3788,12 +3806,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   </div>
                   <div class="row-wrap">
                     <button
+                      v-if="hasBreakEvenTradeFilter(be)"
                       class="btn btn-sm"
-                      @click="emit('check-trade', breakEvenTradeParams(be))"
+                      @click="checkBreakEvenLots(be)"
                     >
                       Лоты
                     </button>
                     <button
+                      v-if="canOpenDirectBreakEvenTrade2(be)"
                       class="btn btn-sm btn-ghost"
                       :disabled="openingTradeOfferId === be.offer_id"
                       @click="openBreakEvenTrade2(be)"

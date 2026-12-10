@@ -31,6 +31,7 @@ import type {
   InitialCraftRestoreState,
   ItemClassSummaryDto,
   ModLangMode,
+  PendingTradeSearch,
   SavedGoal,
   SolveProgressDto,
   SolveResponse,
@@ -70,16 +71,7 @@ const liveClipboard = ref<ClipboardMatchResponse | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
 const customOffersVersion = ref(0);
-const pendingTradeSearch = ref<{
-  tradeCategory?: string;
-  baseName?: string;
-  rarity?: string;
-  fracturedOnly?: boolean;
-  fracturedMod?: string;
-  fracturedMinValue?: number;
-  ilvl: number;
-  breakEvenDiv: number | null;
-} | null>(null);
+const pendingTradeSearch = ref<PendingTradeSearch | null>(null);
 const sseConnected = ref(false);
 const sseBgSynced = ref(false);
 const marketRevision = ref(0);
@@ -519,16 +511,7 @@ async function handleLeagueSynced(): Promise<void> {
   await refreshCatalogOnly();
 }
 
-function handleCheckTrade(payload: {
-  tradeCategory?: string;
-  baseName?: string;
-  rarity?: string;
-  fracturedOnly?: boolean;
-  fracturedMod?: string;
-  fracturedMinValue?: number;
-  ilvl: number;
-  breakEvenDiv: number | null;
-}): void {
+function handleCheckTrade(payload: PendingTradeSearch): void {
   pendingTradeSearch.value = { ...payload };
   setActiveTab('trade');
 }

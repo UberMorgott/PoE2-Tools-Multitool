@@ -3,6 +3,7 @@ pub mod error;
 pub mod hotkey;
 pub mod portable;
 pub mod server;
+pub mod simulator;
 pub mod tray;
 pub mod win_hooks;
 

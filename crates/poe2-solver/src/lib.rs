@@ -48,9 +48,9 @@ pub use wand_craft::{
     MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport, NeuralFeatureContext,
     NeuralGuideStats, PlanStep, SolveProgressShared, StartingAffixSpec, StrategyKind,
     StrategyReport, WeightSensitivityReport, build_wand_craft_graph, extract_neural_features,
-    extract_training_samples, rerank_fringe_zero_alloc, solve_copilot_recommendation,
-    solve_wand_craft, solve_wand_craft_min_cost, solve_wand_craft_min_cost_info,
-    solve_wand_craft_with_progress,
+    extract_neural_features_with_defs, extract_training_samples, initial_risk_averse_theta,
+    rerank_fringe_zero_alloc, solve_copilot_recommendation, solve_wand_craft,
+    solve_wand_craft_min_cost, solve_wand_craft_min_cost_info, solve_wand_craft_with_progress,
 };
 
 #[cfg(test)]

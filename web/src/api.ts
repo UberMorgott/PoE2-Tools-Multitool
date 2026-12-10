@@ -5,6 +5,7 @@ import type {
   CraftHistoryEntryDto,
   CraftHistorySummary,
   CreateHistoryRequest,
+  ExpectedTradeAffixDto,
   HistoryClearResponse,
   HistoryDeleteResponse,
   HistoryMutationResponse,
@@ -18,6 +19,7 @@ import type {
   SolveResponse,
   StatusResponse,
   TradePreviewResponse,
+  TradeStatFilter,
   TradeStatusOption,
   WalletScanResponse,
   WandCatalogDto,
@@ -210,6 +212,12 @@ export const api = {
     fractured_mod?: string;
     fractured_min_value?: number;
     fractured_only?: boolean;
+    stat_filters?: TradeStatFilter[];
+    expected_affixes?: ExpectedTradeAffixDto[];
+    require_uncorrupted?: boolean;
+    max_explicit_mods?: number;
+    exact_rarity?: string;
+    direct_trade_url_supported?: boolean;
     min_ilvl?: number;
     max_price_divine?: number;
     max_lots?: number;

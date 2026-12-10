@@ -397,6 +397,9 @@ pub struct WandTradeFilter {
     pub min_ilvl: Option<u8>,
     pub max_ilvl: Option<u8>,
     pub fractured: Option<bool>,
+    /// Optional corrupted filter (`Some(false)` emits `misc_filters.filters.corrupted = { "option": "false" }`).
+    #[serde(default)]
+    pub corrupted: Option<bool>,
     /// Optional rarity filter (e.g., `"normal"`, `"magic"`, `"rare"`, `"nonunique"`).
     pub rarity: Option<String>,
     pub stat_filters: Vec<TradeStatFilter>,
@@ -480,6 +483,12 @@ pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) ->
         misc_filters.insert(
             "fractured_item".to_owned(),
             json!({ "option": if frac { "true" } else { "false" } }),
+        );
+    }
+    if let Some(corrupted) = filter.corrupted {
+        misc_filters.insert(
+            "corrupted".to_owned(),
+            json!({ "option": if corrupted { "true" } else { "false" } }),
         );
     }
 
@@ -629,6 +638,20 @@ pub struct TradeListingPreview {
     #[serde(default)]
     pub crafted_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
+    /// Per-line mod-index provenance parsed from `item.extended.hashes.<group>` (or single-mod
+    /// `extended.mods.<group>`), aligned 1-to-1 with the corresponding `*_mods` vector when present.
+    #[serde(default)]
+    pub fractured_mod_groups: Vec<Vec<usize>>,
+    /// Per-line crafted flag aligned 1-to-1 with `fractured_mods` (from `flags.crafted` /
+    /// `crafted` on structured `fracturedMods` entries or `extended.mods.fractured` metadata).
+    #[serde(default)]
+    pub fractured_mod_crafted: Vec<bool>,
+    #[serde(default)]
+    pub desecrated_mod_groups: Vec<Vec<usize>>,
+    #[serde(default)]
+    pub crafted_mod_groups: Vec<Vec<usize>>,
+    #[serde(default)]
+    pub explicit_mod_groups: Vec<Vec<usize>>,
     #[serde(default)]
     pub augment_sockets: u8,
     #[serde(default)]
@@ -644,6 +667,333 @@ pub struct TradeListingPreview {
 
 const fn default_identified() -> bool {
     true
+}
+
+/// Client-side / preview-side shape verification constraints for starter-base Trade2 listings.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TradeLotShapeFilter {
+    /// Expected rarity (`"normal"`, `"magic"`, `"rare"`, `"nonunique"`).
+    #[serde(default)]
+    pub exact_rarity: Option<String>,
+    /// Rejects corrupted or mirrored listings (uncraftable).
+    #[serde(default)]
+    pub require_uncorrupted: bool,
+    /// Maximum allowed total explicit-slot mods (explicit + fractured + desecrated + crafted).
+    #[serde(default)]
+    pub max_explicit_mods: Option<usize>,
+    /// Requires the listing to be fractured with at least one fractured affix line.
+    #[serde(default)]
+    pub require_fractured: bool,
+    /// Required stat filters (with `min` and optional `max` roll bounds) verified directly against
+    /// the listing's parsed mod lines (checking `fractured_mods` for `fractured.*` filters).
+    #[serde(default)]
+    pub required_stat_filters: Vec<TradeStatFilter>,
+}
+
+impl TradeLotShapeFilter {
+    /// Returns `true` if any shape constraint is active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.require_uncorrupted
+            || self.require_fractured
+            || self.max_explicit_mods.is_some()
+            || !self.required_stat_filters.is_empty()
+            || self
+                .exact_rarity
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+    }
+}
+
+fn is_known_trade2_stat_hash(hash: &str) -> bool {
+    matches!(
+        hash,
+        "stat_1545858329"
+            | "stat_2254480358"
+            | "stat_591105508"
+            | "stat_4226189338"
+            | "stat_1600707273"
+            | "stat_124131830"
+            | "stat_2891184298"
+            | "stat_737908626"
+            | "stat_3556824919"
+            | "stat_3278136794"
+            | "stat_2505884597"
+            | "stat_3015669065"
+            | "stat_3398787959"
+            | "stat_2974417149"
+            | "stat_2231156303"
+            | "stat_3291658075"
+            | "stat_3962278098"
+            | "stat_736967255"
+            | "stat_3141070085"
+            | "stat_789117908"
+            | "stat_1050105434"
+            | "stat_328541901"
+    )
+}
+
+fn extract_line_numeric_value(line: &str) -> Option<f64> {
+    let bytes = line.as_bytes();
+    let mut nums: Vec<f64> = Vec::with_capacity(2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_sign = (bytes[i] == b'+' || bytes[i] == b'-')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit();
+        if bytes[i].is_ascii_digit() || is_sign {
+            let start = i;
+            i += 1;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.'
+                    && !seen_dot
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = line[start..i].parse::<f64>()
+                && v.is_finite()
+            {
+                nums.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match nums.as_slice() {
+        [] => None,
+        [single] => Some(*single),
+        [lo, hi] => Some(f64::midpoint(*lo, *hi)),
+        [first, ..] => Some(*first),
+    }
+}
+
+fn mod_line_stat_hash(line: &str) -> Option<String> {
+    let mapped = map_fractured_mod_to_trade_stat(line, None)?;
+    let hash = mapped
+        .stat_id
+        .strip_prefix("fractured.")
+        .or_else(|| mapped.stat_id.strip_prefix("explicit."))
+        .unwrap_or(mapped.stat_id.as_str());
+    Some(hash.to_owned())
+}
+
+fn collect_pool_mod_groups(mods: &[String], groups: &[Vec<usize>]) -> Vec<Vec<String>> {
+    let has_groups = groups.len() == mods.len() && groups.iter().any(|g| !g.is_empty());
+    let mut grouped_by_id: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut out: Vec<Vec<String>> = Vec::with_capacity(mods.len());
+
+    for (raw_idx, raw_entry) in mods.iter().enumerate() {
+        let clean = clean_trade2_mod_markup(raw_entry);
+        let sub: Vec<String> = clean
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if sub.is_empty() {
+            continue;
+        }
+        if sub.len() > 1 {
+            out.push(sub);
+            continue;
+        }
+        let line = sub.into_iter().next().unwrap_or_default();
+        if has_groups
+            && let Some(gids) = groups.get(raw_idx)
+            && let Some(&first_gid) = gids.first()
+        {
+            if let Some((_, bucket)) = grouped_by_id.iter_mut().find(|(id, _)| *id == first_gid) {
+                bucket.push(line);
+            } else {
+                grouped_by_id.push((first_gid, vec![line]));
+            }
+        } else {
+            out.push(vec![line]);
+        }
+    }
+    for (_, bucket) in grouped_by_id {
+        out.push(bucket);
+    }
+    out
+}
+
+fn listing_satisfies_stat_filter(
+    lot: &TradeListingPreview,
+    sf: &TradeStatFilter,
+    all_required_filters: &[TradeStatFilter],
+) -> bool {
+    let sid = sf.stat_id.trim();
+    if sid.is_empty() {
+        return true;
+    }
+    let (is_fractured_filter, stat_hash) = if let Some(rest) = sid.strip_prefix("fractured.") {
+        (true, rest)
+    } else if let Some(rest) = sid.strip_prefix("explicit.") {
+        (false, rest)
+    } else {
+        return true;
+    };
+    if !is_known_trade2_stat_hash(stat_hash) {
+        return lot.identified || (sf.min.is_none() && sf.max.is_none());
+    }
+    if !lot.identified {
+        return false;
+    }
+    let pools: &[(&[String], &[Vec<usize>])] = if is_fractured_filter {
+        if !lot.fractured && lot.fractured_mods.is_empty() {
+            return false;
+        }
+        &[(&lot.fractured_mods, &lot.fractured_mod_groups)]
+    } else {
+        &[
+            (&lot.explicit_mods, &lot.explicit_mod_groups),
+            (&lot.desecrated_mods, &lot.desecrated_mod_groups),
+            (&lot.crafted_mods, &lot.crafted_mod_groups),
+        ]
+    };
+    let expected_prefix = if is_fractured_filter {
+        "fractured."
+    } else {
+        "explicit."
+    };
+    let req_hashes: Vec<&str> = all_required_filters
+        .iter()
+        .filter_map(|f| f.stat_id.trim().strip_prefix(expected_prefix))
+        .collect();
+
+    let mut matched_any = false;
+    let mut total_val = 0.0f64;
+    let mut has_numeric = false;
+    for &(mods, mod_groups) in pools {
+        for group_lines in collect_pool_mod_groups(mods, mod_groups) {
+            if group_lines.len() > 1 {
+                let all_siblings_requested = group_lines.iter().all(|line| {
+                    mod_line_stat_hash(line).is_some_and(|h| req_hashes.contains(&h.as_str()))
+                });
+                if !all_siblings_requested {
+                    continue;
+                }
+            }
+            for sub in &group_lines {
+                if mod_line_stat_hash(sub).as_deref() == Some(stat_hash) {
+                    matched_any = true;
+                    if let Some(v) = extract_line_numeric_value(sub) {
+                        total_val += v;
+                        has_numeric = true;
+                    }
+                }
+            }
+        }
+    }
+    if !matched_any {
+        return false;
+    }
+    if let Some(mn) = sf.min.filter(|v| v.is_finite())
+        && (!has_numeric || total_val + 1e-6 < mn)
+    {
+        return false;
+    }
+    if let Some(mx) = sf.max.filter(|v| v.is_finite())
+        && (!has_numeric || total_val - 1e-6 > mx)
+    {
+        return false;
+    }
+    true
+}
+
+fn count_mod_pool(mods: &[String], groups: &[Vec<usize>]) -> usize {
+    if mods.is_empty() {
+        return 0;
+    }
+    if groups.len() != mods.len() || groups.iter().all(Vec::is_empty) {
+        return mods.len();
+    }
+    let mut distinct_ids: Vec<usize> = Vec::with_capacity(mods.len());
+    let mut ungrouped = 0usize;
+    for g in groups {
+        if g.is_empty() {
+            ungrouped += 1;
+        } else {
+            for &id in g {
+                if !distinct_ids.contains(&id) {
+                    distinct_ids.push(id);
+                }
+            }
+        }
+    }
+    distinct_ids.len() + ungrouped
+}
+
+/// Counts total explicit-slot mods on a fetched listing (merging multi-line hybrid mods when
+/// `extended.hashes` group indices are present).
+#[must_use]
+pub fn count_listing_explicit_mods(lot: &TradeListingPreview) -> usize {
+    count_mod_pool(&lot.explicit_mods, &lot.explicit_mod_groups)
+        + count_mod_pool(&lot.fractured_mods, &lot.fractured_mod_groups)
+        + count_mod_pool(&lot.desecrated_mods, &lot.desecrated_mod_groups)
+        + count_mod_pool(&lot.crafted_mods, &lot.crafted_mod_groups)
+}
+
+/// Checks whether a fetched Trade2 listing satisfies the requested starter-item shape constraints.
+#[must_use]
+pub fn listing_matches_shape(lot: &TradeListingPreview, shape: &TradeLotShapeFilter) -> bool {
+    if shape.require_uncorrupted && (lot.corrupted || lot.mirrored) {
+        return false;
+    }
+    if let Some(ref raw_rarity) = shape.exact_rarity {
+        let expected = raw_rarity.trim();
+        if !expected.is_empty() {
+            let rarity_ok = if expected.eq_ignore_ascii_case("nonunique") {
+                !lot.rarity.eq_ignore_ascii_case("unique")
+            } else {
+                lot.rarity.eq_ignore_ascii_case(expected)
+            };
+            if !rarity_ok {
+                return false;
+            }
+        }
+    }
+    if shape.require_fractured && (!lot.fractured || lot.fractured_mods.is_empty()) {
+        return false;
+    }
+    if let Some(max_mods) = shape.max_explicit_mods {
+        if max_mods > 0 && !lot.identified {
+            return false;
+        }
+        if count_listing_explicit_mods(lot) > max_mods {
+            return false;
+        }
+    }
+    for sf in &shape.required_stat_filters {
+        if !listing_satisfies_stat_filter(lot, sf, &shape.required_stat_filters) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filters fetched Trade2 listings down to those matching `shape`.
+#[must_use]
+pub fn filter_listings_by_shape(
+    listings: Vec<TradeListingPreview>,
+    shape: &TradeLotShapeFilter,
+) -> Vec<TradeListingPreview> {
+    if !shape.is_active() {
+        return listings;
+    }
+    listings
+        .into_iter()
+        .filter(|lot| listing_matches_shape(lot, shape))
+        .collect()
 }
 
 /// Cleans `PoE` 2 Trade2 inline bracket markup in mod descriptions:
@@ -760,6 +1110,7 @@ pub fn map_fractured_mod_to_trade_stat(
     } else if low.contains("spell_critical_strike_damage")
         || low.contains("critical_strike_multiplier")
         || low.contains("critical damage bonus")
+        || (low.contains("critical") && low.contains("damage bonus"))
         || trimmed.contains("бонус крит")
     {
         Some("fractured.stat_3556824919")
@@ -846,6 +1197,85 @@ pub fn map_explicit_mod_to_trade_stat(hint: &str, min_val: Option<f64>) -> Optio
         filter.stat_id = format!("explicit.{rest}");
     }
     Some(filter)
+}
+
+/// Splits a composite multi-stat signature like `base_maximum_mana+spell_skill_gem_level_+`
+/// on `+` delimiters preceded by an ASCII alphanumeric or `%` (leaving stat suffixes `_+` / `_+%`
+/// intact).
+fn split_composite_stat_signature(sig: &str) -> Vec<&str> {
+    let bytes = sig.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        if bytes[i] == b'+' && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'%') {
+            let seg = sig[start..i].trim();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            start = i + 1;
+        }
+    }
+    let tail = sig[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Maps a single or composite hybrid mod's `(stat_id, min_val)` components into verified
+/// `PoE` 2 Trade2 `fractured.stat_*` filters. Returns `None` if ANY component cannot be mapped.
+#[must_use]
+pub fn map_fractured_mod_stats_to_trade_filters(
+    components: &[(&str, Option<f64>)],
+) -> Option<Vec<TradeStatFilter>> {
+    if components.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(components.len());
+    for &(stat_id, min_val) in components {
+        out.push(map_fractured_mod_to_trade_stat(stat_id, min_val)?);
+    }
+    Some(out)
+}
+
+/// Maps a single or composite hybrid mod's `(stat_id, min_val)` components into verified
+/// `PoE` 2 Trade2 `explicit.stat_*` filters for finished-item queries.
+/// Returns `None` if ANY component cannot be mapped.
+#[must_use]
+pub fn map_explicit_mod_stats_to_trade_filters(
+    components: &[(&str, Option<f64>)],
+) -> Option<Vec<TradeStatFilter>> {
+    if components.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(components.len());
+    for &(stat_id, min_val) in components {
+        out.push(map_explicit_mod_to_trade_stat(stat_id, min_val)?);
+    }
+    Some(out)
+}
+
+/// Maps either a single-stat hint or a composite hybrid signature (e.g.
+/// `base_maximum_mana+spell_skill_gem_level_+`) into one or more verified `explicit.stat_*`
+/// Trade2 filters.
+#[must_use]
+pub fn map_explicit_mod_to_trade_stats(
+    hint: &str,
+    primary_min_val: Option<f64>,
+) -> Option<Vec<TradeStatFilter>> {
+    let parts = split_composite_stat_signature(hint.trim());
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 {
+        return map_explicit_mod_to_trade_stat(parts[0], primary_min_val).map(|f| vec![f]);
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.into_iter().enumerate() {
+        let mv = if idx == 0 { primary_min_val } else { None };
+        out.push(map_explicit_mod_to_trade_stat(part, mv)?);
+    }
+    Some(out)
 }
 
 /// Converts a Trade2 listing [`TradePrice`] into Exalted Orbs using `prices`.
@@ -1059,15 +1489,124 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let extract_extended_hashes = |group: &str, expected_len: usize| -> Vec<Vec<usize>> {
+            if let Some(arr) = item
+                .pointer(&format!("/extended/hashes/{group}"))
+                .and_then(Value::as_array)
+                && arr.len() == expected_len
+            {
+                let groups: Vec<Vec<usize>> = arr
+                    .iter()
+                    .map(|pair| {
+                        pair.as_array()
+                            .and_then(|p| p.get(1))
+                            .and_then(Value::as_array)
+                            .map(|indices| {
+                                indices
+                                    .iter()
+                                    .filter_map(|v| {
+                                        v.as_u64().and_then(|n| usize::try_from(n).ok())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                if groups.iter().any(|g| !g.is_empty()) {
+                    return groups;
+                }
+            }
+            if let Some(mods) = item
+                .pointer(&format!("/extended/mods/{group}"))
+                .and_then(Value::as_array)
+                && mods.len() == expected_len
+                && mods.iter().all(|m| {
+                    m.get("magnitudes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|mags| mags.len() <= 1)
+                })
+            {
+                return (0..expected_len).map(|idx| vec![idx]).collect();
+            }
+            Vec::new()
+        };
+
+        let is_mod_entry_crafted = |v: &Value| -> bool {
+            if v.pointer("/flags/crafted")
+                .and_then(Value::as_bool)
+                .or_else(|| v.get("crafted").and_then(Value::as_bool))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            v.get("tier").and_then(Value::as_str).is_some_and(|t| {
+                let t = t.trim();
+                t.eq_ignore_ascii_case("crafted")
+                    || t == "C"
+                    || (t.starts_with('C')
+                        && t.len() >= 2
+                        && t[1..].bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+
         let implicit_mods = extract_mod_arr("implicitMods");
-        let fractured_mods = extract_mod_arr("fracturedMods");
+        let mut fractured_mods: Vec<String> = Vec::new();
+        let mut fractured_mod_groups: Vec<Vec<usize>> = Vec::new();
+        let mut fractured_mod_crafted: Vec<bool> = Vec::new();
+        let raw_fractured_arr = item.get("fracturedMods").and_then(Value::as_array);
+        let raw_fractured_hashes = raw_fractured_arr
+            .map_or_else(Vec::new, |a| extract_extended_hashes("fractured", a.len()));
+        let ext_fractured_mods = item
+            .pointer("/extended/mods/fractured")
+            .and_then(Value::as_array);
+        if let Some(arr) = raw_fractured_arr {
+            for (raw_idx, v) in arr.iter().enumerate() {
+                let Some(raw) = v.as_str().or_else(|| {
+                    v.get("description")
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                }) else {
+                    continue;
+                };
+                let cleaned = clean_trade2_mod_markup(raw);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let grp = raw_fractured_hashes
+                    .get(raw_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                let ext_crafted = ext_fractured_mods.is_some_and(|mods| {
+                    if !grp.is_empty() {
+                        grp.iter()
+                            .any(|&mi| mods.get(mi).is_some_and(is_mod_entry_crafted))
+                    } else if mods.len() == arr.len() {
+                        mods.get(raw_idx).is_some_and(is_mod_entry_crafted)
+                    } else {
+                        false
+                    }
+                });
+                let entry_crafted = is_mod_entry_crafted(v) || ext_crafted;
+                fractured_mods.push(cleaned);
+                if !raw_fractured_hashes.is_empty() {
+                    fractured_mod_groups.push(grp);
+                }
+                fractured_mod_crafted.push(entry_crafted);
+            }
+        }
         let desecrated_mods = extract_mod_arr("desecratedMods");
         let enchant_mods = extract_mod_arr("enchantMods");
         let rune_mods = extract_mod_arr("runeMods");
         let mut crafted_mods = extract_mod_arr("craftedMods");
+        let desecrated_mod_groups = extract_extended_hashes("desecrated", desecrated_mods.len());
+        let mut crafted_mod_groups = extract_extended_hashes("crafted", crafted_mods.len());
         let mut explicit_mods: Vec<String> = Vec::new();
-        if let Some(arr) = item.get("explicitMods").and_then(Value::as_array) {
-            for v in arr {
+        let mut explicit_mod_groups: Vec<Vec<usize>> = Vec::new();
+        let raw_explicit_arr = item.get("explicitMods").and_then(Value::as_array);
+        let raw_explicit_hashes = raw_explicit_arr
+            .map_or_else(Vec::new, |a| extract_extended_hashes("explicit", a.len()));
+        if let Some(arr) = raw_explicit_arr {
+            for (raw_idx, v) in arr.iter().enumerate() {
                 let Some(raw) = v.as_str().or_else(|| {
                     v.get("description")
                         .or_else(|| v.get("text"))
@@ -1084,10 +1623,23 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
                     .and_then(Value::as_bool)
                     .or_else(|| v.get("crafted").and_then(Value::as_bool))
                     .unwrap_or(false);
+                let grp = raw_explicit_hashes
+                    .get(raw_idx)
+                    .cloned()
+                    .unwrap_or_default();
                 if is_crafted {
                     crafted_mods.push(cleaned);
+                    if !crafted_mod_groups.is_empty() || !grp.is_empty() {
+                        if crafted_mod_groups.len() + 1 < crafted_mods.len() {
+                            crafted_mod_groups.resize_with(crafted_mods.len() - 1, Vec::new);
+                        }
+                        crafted_mod_groups.push(grp);
+                    }
                 } else {
                     explicit_mods.push(cleaned);
+                    if !raw_explicit_hashes.is_empty() {
+                        explicit_mod_groups.push(grp);
+                    }
                 }
             }
         }
@@ -1275,6 +1827,11 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             rune_mods,
             crafted_mods,
             explicit_mods,
+            fractured_mod_groups,
+            fractured_mod_crafted,
+            desecrated_mod_groups,
+            crafted_mod_groups,
+            explicit_mod_groups,
             augment_sockets,
             has_socket_bound_augment,
             has_usable_augment_socket,
@@ -1317,6 +1874,13 @@ impl Trade2Client {
             limiter,
             api_base: "https://www.pathofexile.com/api/trade2".to_owned(),
         })
+    }
+
+    /// Overrides the Trade2 API base URL (used in offline integration tests with a local mock).
+    #[must_use]
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
     }
 
     /// Executes a rate-limited read-only anonymous search and fetches up to `max_lots` (`1..=10`)
@@ -1482,7 +2046,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
     use reqwest::header::HeaderValue;
 
@@ -1525,6 +2089,7 @@ mod tests {
             min_ilvl: Some(81),
             max_ilvl: None,
             fractured: Some(true),
+            corrupted: Some(false),
             rarity: Some("rare".to_owned()),
             stat_filters: vec![TradeStatFilter {
                 stat_id: "fractured.stat_lightning_skill_level".to_owned(),
@@ -1576,6 +2141,13 @@ mod tests {
                 .pointer("/query/filters/misc_filters/filters/fractured_item/option")
                 .and_then(Value::as_str),
             Some("true")
+        );
+        assert_eq!(
+            query
+                .payload
+                .pointer("/query/filters/misc_filters/filters/corrupted/option")
+                .and_then(Value::as_str),
+            Some("false")
         );
 
         let search_json = r#"{
@@ -1695,6 +2267,27 @@ mod tests {
             map_fractured_mod_to_trade_stat("Increased Spell Damage & Maximum Mana", None)
                 .is_none()
         );
+        // Composite multi-stat hybrid signatures (e.g. Celestial Alloy, Spell Damage + Mana) map
+        // cleanly to ALL component `explicit.stat_*` filters for finished-item searches.
+        let alloy_filters = map_explicit_mod_stats_to_trade_filters(&[
+            ("base_maximum_mana", Some(142.0)),
+            ("spell_skill_gem_level_+", Some(1.0)),
+        ])
+        .unwrap();
+        assert_eq!(alloy_filters.len(), 2);
+        assert_eq!(alloy_filters[0].stat_id, "explicit.stat_1050105434");
+        assert_eq!(alloy_filters[0].min, Some(142.0));
+        assert_eq!(alloy_filters[1].stat_id, "explicit.stat_124131830");
+        assert_eq!(alloy_filters[1].min, Some(1.0));
+
+        let sig_filters = map_explicit_mod_to_trade_stats(
+            "base_maximum_mana+spell_skill_gem_level_+",
+            Some(142.0),
+        )
+        .unwrap();
+        assert_eq!(sig_filters.len(), 2);
+        assert_eq!(sig_filters[0].stat_id, "explicit.stat_1050105434");
+        assert_eq!(sig_filters[1].stat_id, "explicit.stat_124131830");
     }
 
     #[tokio::test]
@@ -1941,5 +2534,379 @@ mod tests {
             lots[0].explicit_mods,
             vec!["20% increased Cast Speed", "+10 to Intelligence"]
         );
+    }
+
+    #[test]
+    fn trade2_starter_query_corrupted_false_and_shape_verification() {
+        let starter_filter = WandTradeFilter {
+            category: Some("weapon.wand".to_owned()),
+            base_type: Some("Withered Wand".to_owned()),
+            min_ilvl: Some(81),
+            max_ilvl: None,
+            fractured: Some(false),
+            corrupted: Some(false),
+            rarity: Some("rare".to_owned()),
+            stat_filters: vec![
+                TradeStatFilter {
+                    stat_id: "explicit.stat_2974417149".to_owned(),
+                    min: Some(100.0),
+                    max: None,
+                },
+                TradeStatFilter {
+                    stat_id: "explicit.stat_2891184298".to_owned(),
+                    min: Some(25.0),
+                    max: None,
+                },
+            ],
+            count_groups: Vec::new(),
+            max_price_divine: Some(2.0),
+            online_only: true,
+            status_option: Some("available".to_owned()),
+        };
+        let q = build_item_trade_query("weapon.wand", &starter_filter);
+        assert_eq!(
+            q.payload
+                .pointer("/query/filters/misc_filters/filters/corrupted/option")
+                .and_then(Value::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            q.payload
+                .pointer("/query/filters/type_filters/filters/rarity/option")
+                .and_then(Value::as_str),
+            Some("rare")
+        );
+
+        let fetch_json = r#"{
+            "result": [
+                {
+                    "id": "clean-2mod-rare",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Clean Starter",
+                        "baseType": "Withered Wand",
+                        "ilvl": 81,
+                        "frameType": 2,
+                        "corrupted": false,
+                        "explicitMods": ["105% increased Spell Damage", "27% increased Cast Speed"]
+                    }
+                },
+                {
+                    "id": "six-mod-rare",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Full 6-Mod Rare",
+                        "baseType": "Withered Wand",
+                        "ilvl": 81,
+                        "frameType": 2,
+                        "corrupted": false,
+                        "explicitMods": [
+                            "105% increased Spell Damage",
+                            "27% increased Cast Speed",
+                            "+15 to Intelligence",
+                            "+40 to Maximum Mana",
+                            "20% increased Mana Regeneration Rate",
+                            "12% increased Light Radius"
+                        ]
+                    }
+                },
+                {
+                    "id": "corrupted-2mod-rare",
+                    "listing": {"price": {"type": "~price", "amount": 0.5, "currency": "divine"}},
+                    "item": {
+                        "name": "Corrupted Starter",
+                        "baseType": "Withered Wand",
+                        "ilvl": 81,
+                        "frameType": 2,
+                        "corrupted": true,
+                        "explicitMods": ["105% increased Spell Damage", "27% increased Cast Speed"]
+                    }
+                },
+                {
+                    "id": "magic-wrong-rarity",
+                    "listing": {"price": {"type": "~price", "amount": 0.5, "currency": "divine"}},
+                    "item": {
+                        "name": "Magic Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 81,
+                        "frameType": 1,
+                        "corrupted": false,
+                        "explicitMods": ["105% increased Spell Damage", "27% increased Cast Speed"]
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(fetch_json).unwrap();
+        assert_eq!(lots.len(), 4);
+
+        let shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(2),
+            ..TradeLotShapeFilter::default()
+        };
+        let kept = filter_listings_by_shape(lots, &shape);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].listing_id, "clean-2mod-rare");
+    }
+
+    #[test]
+    fn exact_tier_cap_and_fractured_1mod_shape_reject_t1_overshoot_and_6mod_rare() {
+        let fetch_json = r#"{
+            "result": [
+                {
+                    "id": "exact-t2-1mod-fractured-rare",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Clean 1-Mod Fractured T2",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["31% increased Cast Speed"],
+                        "explicitMods": []
+                    }
+                },
+                {
+                    "id": "t1-overshoot-1mod-fractured-rare",
+                    "listing": {"price": {"type": "~price", "amount": 3.0, "currency": "divine"}},
+                    "item": {
+                        "name": "T1 Overshoot Fractured",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["35% increased Cast Speed"],
+                        "explicitMods": []
+                    }
+                },
+                {
+                    "id": "six-mod-fractured-t2-rare",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "6-Mod Fractured T2",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["30% increased Cast Speed"],
+                        "explicitMods": [
+                            "40% increased Spell Damage",
+                            "+15 to Intelligence",
+                            "+40 to Maximum Mana",
+                            "20% increased Mana Regeneration Rate",
+                            "12% increased Light Radius"
+                        ]
+                    }
+                },
+                {
+                    "id": "wrong-fractured-mod-t2-explicit",
+                    "listing": {"price": {"type": "~price", "amount": 1.5, "currency": "divine"}},
+                    "item": {
+                        "name": "Explicit Cast Speed Wrong Fracture",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["+15 to Intelligence"],
+                        "explicitMods": ["30% increased Cast Speed"]
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(fetch_json).unwrap();
+        assert_eq!(lots.len(), 4);
+
+        let t2_cast_filter = TradeStatFilter {
+            stat_id: "fractured.stat_2891184298".to_owned(),
+            min: Some(29.0),
+            max: Some(32.0),
+        };
+        let shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(1),
+            require_fractured: true,
+            required_stat_filters: vec![t2_cast_filter],
+        };
+        let kept = filter_listings_by_shape(lots, &shape);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].listing_id, "exact-t2-1mod-fractured-rare");
+    }
+
+    #[test]
+    fn shape_stat_fallback_rejects_hybrid_fractured_mod_under_pure_single_stat_filter() {
+        let fetch_json = r#"{
+            "result": [
+                {
+                    "id": "hybrid-fractured-groups",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Hybrid Spell Mana Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["31% increased Spell Damage", "+31 to maximum Mana"],
+                        "explicitMods": [],
+                        "extended": {
+                            "hashes": {
+                                "fractured": [
+                                    ["fractured.stat_2974417149", [0]],
+                                    ["fractured.stat_1050105434", [0]]
+                                ]
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "hybrid-fractured-newline",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Hybrid Newline Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["31% increased Spell Damage\n+31 to maximum Mana"],
+                        "explicitMods": []
+                    }
+                },
+                {
+                    "id": "pure-fractured-spell-dmg",
+                    "listing": {"price": {"type": "~price", "amount": 1.5, "currency": "divine"}},
+                    "item": {
+                        "name": "Pure Spell Damage Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "corrupted": false,
+                        "fracturedMods": ["31% increased Spell Damage"],
+                        "explicitMods": []
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(fetch_json).unwrap();
+        assert_eq!(lots.len(), 3);
+
+        // Pure single-stat filter: MUST reject both hybrid representations and keep ONLY pure.
+        let pure_shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(1),
+            require_fractured: true,
+            required_stat_filters: vec![TradeStatFilter {
+                stat_id: "fractured.stat_2974417149".to_owned(),
+                min: Some(25.0),
+                max: Some(34.0),
+            }],
+        };
+        let kept_pure = filter_listings_by_shape(lots.clone(), &pure_shape);
+        assert_eq!(kept_pure.len(), 1);
+        assert_eq!(kept_pure[0].listing_id, "pure-fractured-spell-dmg");
+
+        // Hybrid two-stat filter: accepts BOTH hybrid representations and rejects pure.
+        let hybrid_shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(1),
+            require_fractured: true,
+            required_stat_filters: vec![
+                TradeStatFilter {
+                    stat_id: "fractured.stat_2974417149".to_owned(),
+                    min: Some(25.0),
+                    max: Some(34.0),
+                },
+                TradeStatFilter {
+                    stat_id: "fractured.stat_1050105434".to_owned(),
+                    min: Some(28.0),
+                    max: Some(34.0),
+                },
+            ],
+        };
+        let kept_hybrid = filter_listings_by_shape(lots, &hybrid_shape);
+        assert_eq!(kept_hybrid.len(), 2);
+        assert!(
+            kept_hybrid
+                .iter()
+                .all(|l| l.listing_id.starts_with("hybrid-"))
+        );
+    }
+
+    #[test]
+    fn parse_trade2_preserves_fractured_crafted_flags() {
+        let json = r#"{
+            "result": [
+                {
+                    "id": "fractured-crafted-structured",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Fractured Crafted Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "fracturedMods": [
+                            {"description": "80% increased Spell Damage", "flags": {"crafted": true}}
+                        ],
+                        "explicitMods": []
+                    }
+                },
+                {
+                    "id": "fractured-crafted-extended",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Fractured Crafted Ext Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "fracturedMods": ["80% increased Spell Damage"],
+                        "explicitMods": [],
+                        "extended": {
+                            "mods": {
+                                "fractured": [
+                                    {"name": "", "tier": "C1", "flags": {"crafted": true}}
+                                ]
+                            },
+                            "hashes": {
+                                "fractured": [["fractured.stat_2974417149", [0]]]
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "fractured-natural",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Fractured Natural Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "fractured": true,
+                        "fracturedMods": [
+                            {"description": "80% increased Spell Damage", "flags": {"crafted": false}}
+                        ],
+                        "explicitMods": []
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(json).unwrap();
+        assert_eq!(lots.len(), 3);
+        assert_eq!(lots[0].fractured_mods, vec!["80% increased Spell Damage"]);
+        assert_eq!(lots[0].fractured_mod_crafted, vec![true]);
+        assert_eq!(lots[1].fractured_mods, vec!["80% increased Spell Damage"]);
+        assert_eq!(lots[1].fractured_mod_crafted, vec![true]);
+        assert_eq!(lots[2].fractured_mods, vec!["80% increased Spell Damage"]);
+        assert_eq!(lots[2].fractured_mod_crafted, vec![false]);
     }
 }

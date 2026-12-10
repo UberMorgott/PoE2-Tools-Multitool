@@ -24,8 +24,10 @@ use poe2_data::{
 };
 use poe2_market::{
     EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
-    TradeStatCountGroup, WandTradeFilter, build_browser_url, build_item_trade_query,
-    default_fallback_prices, map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat,
+    TradeLotShapeFilter, TradeStatCountGroup, TradeStatFilter, WandTradeFilter, build_browser_url,
+    build_item_trade_query, default_fallback_prices, filter_listings_by_shape,
+    map_explicit_mod_stats_to_trade_filters, map_explicit_mod_to_trade_stat,
+    map_fractured_mod_to_trade_stat,
 };
 use poe2_solver::{
     CraftNet, CraftReport, EntryBaseKind, NeuralGuideStats, SolveProgressShared,
@@ -40,11 +42,13 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::catalog_bridge::{
     AutoSelectionResult, BreakEvenTradeFilterDto, ClipboardMatchResponse, CopilotStepRequest,
-    CopilotStepResponse, ItemClassSummaryDto, SolveRequest, WandCatalogDto,
+    CopilotStepResponse, ExpectedTradeAffixDto, ItemClassSummaryDto, SolveRequest, WandCatalogDto,
     build_break_even_trade_filters, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
-    build_wand_catalog_dto, craft_currency_slug_for_class, decode_base64_png,
-    evaluate_copilot_step, find_item_class_spec, list_craftable_classes, normalize_currency_key,
-    parse_and_match_clipboard, parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
+    build_wand_catalog_dto, collect_fallback_price_currencies, craft_currency_slug_for_class,
+    decode_base64_png, evaluate_copilot_step, find_item_class_spec,
+    find_item_class_spec_by_trade_category, list_craftable_classes,
+    listing_matches_expected_affixes, normalize_currency_key, parse_and_match_clipboard,
+    parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
     resolve_action_icons_for_class, select_optimal_base_and_ilvl_with_progress,
     validate_global_required_structure, wand_bases_sorted,
 };
@@ -56,6 +60,11 @@ use crate::hotkey::{
 use crate::portable::{
     constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, list_extracted_ui_assets,
     validate_asset_filename,
+};
+use crate::simulator::{
+    SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyRequest,
+    SimStrategyResponse, SimulatorOfferStore, execute_simulator_step, list_simulator_actions,
+    run_strategy_simulation_resolved,
 };
 
 const DEFAULT_LEAGUE: &str = "Standard";
@@ -135,6 +144,7 @@ pub struct AppState {
     dump_lock: Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
     solve_semaphore: Arc<tokio::sync::Semaphore>,
+    pub simulator_offers: Arc<Mutex<SimulatorOfferStore>>,
 }
 
 struct ProgressTickerGuard {
@@ -266,6 +276,7 @@ impl AppState {
             dump_lock: Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
             solve_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            simulator_offers: Arc::new(Mutex::new(SimulatorOfferStore::new())),
         }))
     }
 
@@ -924,6 +935,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/trade/preview", post(handle_trade_preview))
         .route("/solve", post(handle_solve))
         .route("/copilot/step", post(handle_copilot_step))
+        .route("/simulator/actions", post(handle_simulator_actions))
+        .route("/simulator/step", post(handle_simulator_step))
+        .route(
+            "/simulator/test-strategy",
+            post(handle_simulator_test_strategy),
+        )
         .route("/goals", get(handle_list_goals).post(handle_save_goal))
         .route("/goals/{id}", delete(handle_delete_goal))
         .route(
@@ -1691,6 +1708,18 @@ struct TradePreviewRequest {
     fractured_min_value: Option<f64>,
     #[serde(default)]
     fractured_only: Option<bool>,
+    #[serde(default)]
+    stat_filters: Vec<TradeStatFilter>,
+    #[serde(default)]
+    expected_affixes: Vec<ExpectedTradeAffixDto>,
+    #[serde(default)]
+    require_uncorrupted: Option<bool>,
+    #[serde(default)]
+    max_explicit_mods: Option<usize>,
+    #[serde(default)]
+    exact_rarity: Option<String>,
+    #[serde(default)]
+    direct_trade_url_supported: Option<bool>,
     min_ilvl: Option<u8>,
     max_price_divine: Option<f64>,
     #[serde(default = "default_max_lots")]
@@ -1714,9 +1743,152 @@ struct TradePreviewResponse {
     cached: bool,
     search_id: Option<String>,
     browser_url: String,
+    #[serde(default = "default_true_flag")]
+    direct_trade_url_supported: bool,
     total_matches: u64,
     listings: Vec<TradeListingPreview>,
     status_message: String,
+}
+
+fn shape_allows_direct_trade_url(
+    shape: &TradeLotShapeFilter,
+    expected_affixes: &[ExpectedTradeAffixDto],
+) -> bool {
+    if !expected_affixes.is_empty() {
+        return false;
+    }
+    match (shape.max_explicit_mods, shape.exact_rarity.as_deref()) {
+        (Some(0), Some(r)) if r.eq_ignore_ascii_case("normal") => true,
+        (Some(_), _) => false,
+        (None, _) => true,
+    }
+}
+
+fn finalize_trade_preview_ok(
+    preview: poe2_market::TradeSearchPreview,
+    shape: &TradeLotShapeFilter,
+    expected_affixes: &[ExpectedTradeAffixDto],
+    catalog_dto: Option<&WandCatalogDto>,
+    direct_url_supported: bool,
+) -> TradePreviewResponse {
+    let direct_url_supported = direct_url_supported && expected_affixes.is_empty();
+    let has_warn = preview.fetch_warning.is_some();
+    let fetched_count = preview.listings.len();
+    let shape_filtered = filter_listings_by_shape(preview.listings, shape);
+    let filtered_listings = if expected_affixes.is_empty() {
+        shape_filtered
+    } else if let Some(dto) = catalog_dto {
+        shape_filtered
+            .into_iter()
+            .filter(|lot| listing_matches_expected_affixes(lot, expected_affixes, dto))
+            .collect()
+    } else {
+        // Fail closed when expected catalog affixes were requested but no catalog DTO was resolved.
+        Vec::new()
+    };
+    let rejected_by_shape = fetched_count.saturating_sub(filtered_listings.len());
+    let status_message = if let Some(ref warn) = preview.fetch_warning {
+        if direct_url_supported {
+            format!(
+                "Поиск Trade2 создан (найдено: {}), но загрузка карточек лотов временно ограничена ({warn}). Кнопка «Купить на Trade2» ведёт прямо на отфильтрованный поиск.",
+                preview.total_matches
+            )
+        } else {
+            format!(
+                "Найдено {} лотов на Trade2, но загрузка карточек для локальной проверки формы заготовки временно ограничена ({warn}).",
+                preview.total_matches
+            )
+        }
+    } else if preview.total_matches == 0 {
+        "По заданным фильтрам найдено 0 лотов. Попробуйте выбрать статус «Все (вкл. оффлайн)», снять конкретную базу или увеличить макс. цену.".to_owned()
+    } else if fetched_count == 0 {
+        if direct_url_supported {
+            format!(
+                "Найдено {} лотов на Trade2, но карточки уже исчезли или временно недоступны — откройте поиск напрямую на Trade2 ↗.",
+                preview.total_matches
+            )
+        } else {
+            format!(
+                "Найдено {} лотов на Trade2, но карточки уже исчезли или временно недоступны для локальной проверки формы заготовки.",
+                preview.total_matches
+            )
+        }
+    } else if filtered_listings.is_empty() && rejected_by_shape > 0 {
+        format!(
+            "Найдено {} лотов на Trade2, но все {} проверенных лотов не подошли под форму и тир заготовки (лишние моды, неверный тир/ролл, осквернение или редкость).",
+            preview.total_matches, fetched_count
+        )
+    } else if rejected_by_shape > 0 {
+        format!(
+            "Найдено {} лотов на Trade2 (подходящих по форме заготовки: {} из {}, Read-Only)",
+            preview.total_matches,
+            filtered_listings.len(),
+            fetched_count
+        )
+    } else {
+        format!(
+            "Найдено {} лотов на Trade2 (показано {}, Read-Only)",
+            preview.total_matches,
+            filtered_listings.len()
+        )
+    };
+    TradePreviewResponse {
+        ok: !has_warn,
+        cached: false,
+        search_id: direct_url_supported.then_some(preview.search_id),
+        browser_url: if direct_url_supported {
+            preview.browser_url
+        } else {
+            String::new()
+        },
+        direct_trade_url_supported: direct_url_supported,
+        total_matches: preview.total_matches,
+        listings: filtered_listings,
+        status_message,
+    }
+}
+
+fn finalize_trade_preview_err(
+    err: &poe2_market::MarketError,
+    fallback_browser_url: String,
+    direct_url_supported: bool,
+) -> TradePreviewResponse {
+    let msg = match err {
+        poe2_market::MarketError::RateLimited { retry_after_secs } => {
+            if direct_url_supported {
+                format!(
+                    "Trade2 временно ограничил частоту запросов (повтор через {retry_after_secs}с). Можно открыть поиск в браузере."
+                )
+            } else {
+                format!(
+                    "Trade2 временно ограничил частоту запросов (повтор через {retry_after_secs}с). Повторите локальную проверку формы заготовки позже."
+                )
+            }
+        }
+        other => {
+            if direct_url_supported {
+                format!(
+                    "Предпросмотр Trade2 недоступен ({other}). Используйте кнопку «Открыть на Trade2» в браузере."
+                )
+            } else {
+                format!("Предпросмотр Trade2 недоступен ({other}).")
+            }
+        }
+    };
+    TradePreviewResponse {
+        ok: false,
+        cached: false,
+        search_id: None,
+        browser_url: if direct_url_supported {
+            fallback_browser_url
+        } else {
+            String::new()
+        },
+        direct_trade_url_supported: direct_url_supported,
+        total_matches: 0,
+        listings: Vec::new(),
+        status_message: msg,
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1729,6 +1901,16 @@ async fn handle_trade_preview(
         return Err(AppError::BadRequest("league must not be empty".to_owned()));
     }
     let mut stat_filters = Vec::new();
+    for sf in &req.stat_filters {
+        let sid = sf.stat_id.trim();
+        if !sid.is_empty() {
+            stat_filters.push(TradeStatFilter {
+                stat_id: sid.to_owned(),
+                min: sf.min.filter(|v| v.is_finite()),
+                max: sf.max.filter(|v| v.is_finite()),
+            });
+        }
+    }
     if let Some(ref frac_hint) = req.fractured_mod {
         let trimmed_hint = frac_hint.trim();
         if !trimmed_hint.is_empty() {
@@ -1739,7 +1921,12 @@ async fn handle_trade_preview(
                     "Не удалось сопоставить fractured-мод «{trimmed_hint}» с фильтром Trade2 (укажите явный fractured.stat_* или стандартный мод жезла)."
                 )));
             };
-            stat_filters.push(stat_filter);
+            if !stat_filters
+                .iter()
+                .any(|existing| existing.stat_id == stat_filter.stat_id)
+            {
+                stat_filters.push(stat_filter);
+            }
         }
     }
     let resolved_category = req
@@ -1759,12 +1946,33 @@ async fn handle_trade_preview(
     let fractured = req
         .fractured_only
         .or_else(|| req.fractured_mod.as_ref().map(|s| !s.trim().is_empty()));
+    let require_uncorrupted = req.require_uncorrupted.unwrap_or(false);
+    let shape = TradeLotShapeFilter {
+        exact_rarity: req
+            .exact_rarity
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if require_uncorrupted || req.max_explicit_mods.is_some() {
+                    req.rarity.clone().filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                }
+            }),
+        require_uncorrupted,
+        max_explicit_mods: req.max_explicit_mods,
+        require_fractured: fractured.unwrap_or(false),
+        required_stat_filters: stat_filters.clone(),
+    };
+    let direct_url_supported = req.direct_trade_url_supported.unwrap_or(true)
+        && shape_allows_direct_trade_url(&shape, &req.expected_affixes);
     let filter = WandTradeFilter {
         category: Some(resolved_category.clone()),
         base_type: req.base_name.clone().filter(|s| !s.trim().is_empty()),
         min_ilvl: req.min_ilvl,
         max_ilvl: None,
         fractured,
+        corrupted: require_uncorrupted.then_some(false),
         rarity: req.rarity.clone().filter(|s| !s.trim().is_empty()),
         stat_filters,
         count_groups: Vec::new(),
@@ -1772,11 +1980,53 @@ async fn handle_trade_preview(
         online_only: req.online_only,
         status_option: req.status_option.clone(),
     };
+    let catalog_dto = if req.expected_affixes.is_empty() {
+        None
+    } else {
+        let class_spec = req
+            .item_class
+            .as_deref()
+            .and_then(find_item_class_spec)
+            .or_else(|| find_item_class_spec_by_trade_category(&resolved_category));
+        if let Some(spec) = class_spec {
+            let weights = CatalogStore::open(&state.data_dir)
+                .ok()
+                .and_then(|store| store.load_weights(None).ok())
+                .unwrap_or_default();
+            let catalog_guard = state
+                .catalog
+                .read()
+                .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?;
+            let prices_guard = state
+                .market_prices
+                .read()
+                .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?;
+            Some(build_item_catalog_dto(
+                spec.id,
+                &catalog_guard,
+                &weights,
+                &prices_guard,
+                &state.data_dir,
+            ))
+        } else {
+            None
+        }
+    };
+
     let max_lots = req.max_lots.clamp(1, 10);
     let query = build_item_trade_query(&resolved_category, &filter);
+    let expected_key = serde_json::to_string(&req.expected_affixes).unwrap_or_default();
     let cache_key = format!(
-        "trade2v4:{resolved_category}:{max_lots}:{}:{}",
+        "trade2v8:{resolved_category}:{max_lots}:{}:{}:{}:{}:{}:{}:{}:{}",
         req.fractured_mod.as_deref().unwrap_or(""),
+        shape.require_uncorrupted,
+        shape.require_fractured,
+        direct_url_supported,
+        shape.exact_rarity.as_deref().unwrap_or(""),
+        shape
+            .max_explicit_mods
+            .map_or_else(String::new, |m| m.to_string()),
+        expected_key,
         query.payload
     );
 
@@ -1787,6 +2037,11 @@ async fn handle_trade_preview(
         && let Ok(mut parsed) = serde_json::from_str::<TradePreviewResponse>(&cached.payload_json)
     {
         parsed.cached = true;
+        if !direct_url_supported {
+            parsed.browser_url.clear();
+            parsed.search_id = None;
+            parsed.direct_trade_url_supported = false;
+        }
         return Ok(Json(parsed));
     }
 
@@ -1798,34 +2053,13 @@ async fn handle_trade_preview(
     {
         Ok(preview) => {
             let has_warn = preview.fetch_warning.is_some();
-            let status_message = if let Some(ref warn) = preview.fetch_warning {
-                format!(
-                    "Поиск Trade2 создан (найдено: {}), но загрузка карточек лотов временно ограничена ({warn}). Кнопка «Купить на Trade2» ведёт прямо на отфильтрованный поиск.",
-                    preview.total_matches
-                )
-            } else if preview.total_matches == 0 {
-                "По заданным фильтрам найдено 0 лотов. Попробуйте выбрать статус «Все (вкл. оффлайн)», снять конкретную базу или увеличить макс. цену.".to_owned()
-            } else if preview.listings.is_empty() {
-                format!(
-                    "Найдено {} лотов на Trade2, но карточки уже исчезли или временно недоступны — откройте поиск напрямую на Trade2 ↗.",
-                    preview.total_matches
-                )
-            } else {
-                format!(
-                    "Найдено {} лотов на Trade2 (показано {}, Read-Only)",
-                    preview.total_matches,
-                    preview.listings.len()
-                )
-            };
-            let resp = TradePreviewResponse {
-                ok: !has_warn,
-                cached: false,
-                search_id: Some(preview.search_id),
-                browser_url: preview.browser_url,
-                total_matches: preview.total_matches,
-                listings: preview.listings,
-                status_message,
-            };
+            let resp = finalize_trade_preview_ok(
+                preview,
+                &shape,
+                &req.expected_affixes,
+                catalog_dto.as_ref(),
+                direct_url_supported,
+            );
             if !has_warn
                 && let Ok(mut store) = CatalogStore::open(&state.data_dir)
                 && let Ok(json) = serde_json::to_string(&resp)
@@ -1834,25 +2068,11 @@ async fn handle_trade_preview(
             }
             Ok(Json(resp))
         }
-        Err(err) => {
-            let msg = match err {
-                poe2_market::MarketError::RateLimited { retry_after_secs } => format!(
-                    "Trade2 временно ограничил частоту запросов (повтор через {retry_after_secs}с). Можно открыть поиск в браузере."
-                ),
-                other => format!(
-                    "Предпросмотр Trade2 недоступен ({other}). Используйте кнопку «Открыть на Trade2» в браузере."
-                ),
-            };
-            Ok(Json(TradePreviewResponse {
-                ok: false,
-                cached: false,
-                search_id: None,
-                browser_url: fallback_browser_url,
-                total_matches: 0,
-                listings: Vec::new(),
-                status_message: msg,
-            }))
-        }
+        Err(err) => Ok(Json(finalize_trade_preview_err(
+            &err,
+            fallback_browser_url,
+            direct_url_supported,
+        ))),
     }
 }
 
@@ -1908,6 +2128,8 @@ struct SolveResponse {
     step1_trade_browser_url: Option<String>,
     step1_trade_listing: Option<TradeListingPreview>,
     divine_to_exalted: f64,
+    #[serde(default)]
+    fallback_price_currencies: Vec<String>,
     unknown_weight_tiers: usize,
     currency_icons: HashMap<String, String>,
     currency_slugs: HashMap<String, String>,
@@ -1949,6 +2171,7 @@ async fn execute_cached_trade2_query(
         cached: false,
         search_id: Some(preview.search_id),
         browser_url: preview.browser_url,
+        direct_trade_url_supported: true,
         total_matches: preview.total_matches,
         listings: preview.listings,
         status_message: preview
@@ -1962,6 +2185,798 @@ async fn execute_cached_trade2_query(
         let _ = store.put_market_cache(league, &cache_key, &json);
     }
     Ok(resp)
+}
+
+struct PreparedSolveTarget {
+    final_req: SolveRequest,
+    best_base_id: u16,
+    effective_ilvl: u8,
+    sel: AutoSelectionResult,
+    trade_market_checks: Vec<TradeCandidateCheckDto>,
+    offer_trade_meta: HashMap<String, (String, TradeListingPreview)>,
+}
+
+/// Shared Phase 1 (multi-base & ilvl selection) + Phase 1.5 (`check_trade_bases` live/cached
+/// Trade2 offer injection) pipeline used identically by BOTH `POST /api/solve` and
+/// `POST /api/simulator/test-strategy`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn prepare_solve_with_trade(
+    state: &Arc<AppState>,
+    req: &SolveRequest,
+    class_spec: &crate::catalog_bridge::ItemClassSpec,
+    catalog: &CatalogData,
+    weights: &[poe2_data::WeightEntry],
+    prices: &MarketPrices,
+    dto: &WandCatalogDto,
+    solve_progress: Option<&Arc<SolveProgressShared>>,
+) -> Result<PreparedSolveTarget, AppError> {
+    // Phase 1: Joint feasibility + Auto-Best Base + Auto-Optimal ilvl selection.
+    // When `check_trade_bases == true`, do not abort before checking FinishedItem on Trade2
+    // if crafting from scratch / continuing `current_item` failed.
+    let phase1_res = {
+        let req_p1 = req.clone();
+        let cat_p1 = catalog.clone();
+        let w_p1 = weights.to_vec();
+        let p_p1 = prices.clone();
+        let dto_p1 = dto.clone();
+        let prog_p1 = solve_progress.map(Arc::clone);
+        tokio::task::spawn_blocking(move || {
+            select_optimal_base_and_ilvl_with_progress(
+                &req_p1,
+                &cat_p1,
+                &w_p1,
+                &p_p1,
+                &dto_p1,
+                prog_p1.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("base/ilvl selection task failed: {e}")))?
+    };
+    let (mut sel_opt, phase1_err) = match phase1_res {
+        Ok(s) => (Some(s), None),
+        Err(err) => {
+            if !req.check_trade_bases {
+                return Err(err);
+            }
+            (None, Some(err))
+        }
+    };
+
+    let mut best_base_id = sel_opt.as_ref().map_or(0, |s| s.chosen_base_id);
+    let mut effective_ilvl = sel_opt
+        .as_ref()
+        .map_or_else(|| req.ilvl.clamp(1, 100), |s| s.auto_ilvl_chosen);
+    let div_rate = if prices.divine_to_exalted.is_finite() && prices.divine_to_exalted > 0.0 {
+        prices.divine_to_exalted
+    } else {
+        120.0
+    };
+
+    // Optional Phase 1.5: Live rate-limited Trade2 Buy-vs-Craft check (only when explicitly enabled).
+    let mut final_req = req.clone();
+    let mut trade_market_checks: Vec<TradeCandidateCheckDto> = Vec::new();
+    let mut offer_trade_meta: HashMap<String, (String, TradeListingPreview)> = HashMap::new();
+    let mut finished_trade_offers: Vec<crate::catalog_bridge::CustomEntryOfferInput> = Vec::new();
+    let mut best_finished_meta: Option<(f64, u16, u8)> = None;
+    let mut alt_partial_candidates: Vec<(
+        crate::catalog_bridge::ParsedTradeOffer,
+        String,
+        TradeListingPreview,
+    )> = Vec::new();
+
+    // Build exact per-base vs category-wide Trade2 search targets:
+    // - `current_item` active with no explicit base override: search the pasted item's base.
+    // - No explicit base restrictions ("Любая база"): single category-wide query (`base_type: None`).
+    // - Any explicit allowed base list (1 or more bases): query each allowed base directly with
+    //   server-side `base_type` so cheaper disallowed bases can never crowd out allowed bases.
+    let explicit_allowed_bases: Vec<&crate::catalog_bridge::WandBaseDto> =
+        if req.allowed_base_keys.is_empty() && req.allowed_base_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut list: Vec<&crate::catalog_bridge::WandBaseDto> = dto
+                .bases
+                .iter()
+                .filter(|b| {
+                    let key_ok = req.allowed_base_keys.is_empty()
+                        || req.allowed_base_keys.iter().any(|k| {
+                            let kt = k.trim();
+                            b.id == kt || b.name_en.eq_ignore_ascii_case(kt)
+                        });
+                    let id_ok = req.allowed_base_ids.is_empty()
+                        || req.allowed_base_ids.contains(&b.base_id);
+                    key_ok && id_ok
+                })
+                .collect();
+            if best_base_id != 0 {
+                list.sort_by_key(|b| u8::from(b.base_id != best_base_id));
+            }
+            list
+        };
+    let trade_base_targets: Vec<(Option<String>, String, String)> =
+        if req.current_item.is_some() && explicit_allowed_bases.is_empty() {
+            if let Some(ref sel) = sel_opt {
+                vec![(
+                    Some(sel.chosen_base_name_en.clone()),
+                    sel.chosen_base_name_en.clone(),
+                    sel.chosen_base_name_ru.clone(),
+                )]
+            } else if let Some(b) = req
+                .current_item
+                .as_ref()
+                .and_then(|c| c.base_id)
+                .and_then(|bid| dto.bases.iter().find(|b| b.base_id == bid))
+            {
+                vec![(
+                    Some(b.name_en.clone()),
+                    b.name_en.clone(),
+                    b.name_ru.clone(),
+                )]
+            } else {
+                vec![(
+                    None,
+                    class_spec.name_en.to_owned(),
+                    class_spec.name_ru.to_owned(),
+                )]
+            }
+        } else if explicit_allowed_bases.is_empty() {
+            vec![(
+                None,
+                class_spec.name_en.to_owned(),
+                class_spec.name_ru.to_owned(),
+            )]
+        } else {
+            explicit_allowed_bases
+                .iter()
+                .map(|b| {
+                    (
+                        Some(b.name_en.clone()),
+                        b.name_en.clone(),
+                        b.name_ru.clone(),
+                    )
+                })
+                .collect()
+        };
+
+    if req.check_trade_bases {
+        if let Some(prog) = solve_progress {
+            prog.set(SolveProgressShared::STAGE_TRADE, 0, 1, 22);
+        }
+        let league = if prices.league.trim().is_empty() {
+            DEFAULT_LEAGUE.to_owned()
+        } else {
+            prices.league.trim().to_owned()
+        };
+        let trade_category = dto.trade_category.clone();
+        let min_possible_ilvl: u8 = {
+            let req_min = req
+                .required
+                .iter()
+                .filter_map(|r| {
+                    let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
+                    let tier_num = r.max_tier.max(r.min_tier.max(1));
+                    fam.tiers
+                        .iter()
+                        .filter(|t| t.tier <= tier_num)
+                        .map(|t| t.ilvl_req)
+                        .min()
+                })
+                .max()
+                .unwrap_or(1);
+            let grp_min = req
+                .groups
+                .iter()
+                .filter_map(|g| {
+                    let mut reqs: Vec<u8> = g
+                        .requirements
+                        .iter()
+                        .filter_map(|r| {
+                            let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
+                            let tier_num = r.max_tier.max(r.min_tier.max(1));
+                            fam.tiers
+                                .iter()
+                                .filter(|t| t.tier <= tier_num)
+                                .map(|t| t.ilvl_req)
+                                .min()
+                        })
+                        .collect();
+                    reqs.sort_unstable();
+                    let k = usize::from(g.required_count);
+                    if k == 0 || k > reqs.len() {
+                        None
+                    } else {
+                        Some(reqs[k - 1])
+                    }
+                })
+                .max()
+                .unwrap_or(1);
+            req_min.max(grp_min).clamp(1, 100)
+        };
+        let frac_min_ilvl = if req.auto_ilvl || req.current_item.is_some() {
+            min_possible_ilvl
+        } else {
+            effective_ilvl
+        };
+
+        // Candidate 1 & 2: Top rarest fractured required mods with verified Trade2 mapping
+        // (only when Phase 1 succeeded so crafting from a partial base is feasible).
+        if sel_opt.is_some() {
+            let max_frac_mods = if trade_base_targets.len() > 1 { 1 } else { 2 };
+            let frac_candidates: Vec<_> = rarest_mappable_fractured_candidates(
+                req,
+                best_base_id,
+                effective_ilvl,
+                catalog,
+                weights,
+                prices,
+                dto,
+            )
+            .into_iter()
+            .take(max_frac_mods)
+            .collect();
+            for cand in frac_candidates {
+                if cand.stat_filters.is_empty() {
+                    continue;
+                }
+                for (target_idx, (base_type, target_en, target_ru)) in
+                    trade_base_targets.iter().enumerate()
+                {
+                    let filter = WandTradeFilter {
+                        category: Some(trade_category.clone()),
+                        base_type: base_type.clone(),
+                        min_ilvl: Some(frac_min_ilvl),
+                        max_ilvl: None,
+                        fractured: Some(true),
+                        corrupted: Some(false),
+                        rarity: Some("nonunique".to_owned()),
+                        stat_filters: cand.stat_filters.clone(),
+                        count_groups: Vec::new(),
+                        max_price_divine: None,
+                        online_only: true,
+                        status_option: Some("available".to_owned()),
+                    };
+                    let label_en =
+                        format!("Fractured T{} {} ({target_en})", cand.tier, cand.label_en);
+                    let label_ru =
+                        format!("Расколотый T{} {} ({target_ru})", cand.tier, cand.label_ru);
+                    let offer_id = format!("trade_fractured_{}_{target_idx}", cand.mod_group);
+
+                    match execute_cached_trade2_query(state, &league, &trade_category, &filter, 10)
+                        .await
+                    {
+                        Ok(preview) => {
+                            let total_listings =
+                                u32::try_from(preview.total_matches).unwrap_or(u32::MAX);
+                            if preview.total_matches == 0 {
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FracturedBase,
+                                    status: TradeCandidateStatus::NoListings,
+                                    total_listings: 0,
+                                    lowest_price_ex: None,
+                                    lowest_price_div: None,
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings: Vec::new(),
+                                    offer_id: None,
+                                });
+                            } else if preview.listings.is_empty() {
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FracturedBase,
+                                    status: TradeCandidateStatus::Unavailable,
+                                    total_listings,
+                                    lowest_price_ex: None,
+                                    lowest_price_div: None,
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings: Vec::new(),
+                                    offer_id: None,
+                                });
+                            } else {
+                                let mut injected_id = None;
+                                let mut lowest_verified_ex: Option<f64> = None;
+                                let mut verified_lots: Vec<TradeListingPreview> = Vec::new();
+                                for (lot_idx, lot) in preview.listings.iter().enumerate() {
+                                    let lot_offer_id = format!("{offer_id}_{lot_idx}");
+                                    if let Some(parsed) = parse_trade_listing_to_offer(
+                                        lot,
+                                        EntryBaseKind::PartialBase,
+                                        &lot_offer_id,
+                                        &label_en,
+                                        &label_ru,
+                                        best_base_id,
+                                        effective_ilvl,
+                                        req,
+                                        catalog,
+                                        weights,
+                                        prices,
+                                        dto,
+                                    ) {
+                                        lowest_verified_ex = Some(
+                                            lowest_verified_ex
+                                                .map_or(parsed.offer.price_ex, |cur| {
+                                                    cur.min(parsed.offer.price_ex)
+                                                }),
+                                        );
+                                        offer_trade_meta.insert(
+                                            parsed.offer.id.clone(),
+                                            (preview.browser_url.clone(), lot.clone()),
+                                        );
+                                        if injected_id.is_none() {
+                                            injected_id = Some(parsed.offer.id.clone());
+                                        }
+                                        if verified_lots.len() < 3 {
+                                            verified_lots.push(lot.clone());
+                                        }
+                                        if parsed.matches_target_pool {
+                                            final_req.entry_offers.push(parsed.offer);
+                                        } else {
+                                            alt_partial_candidates.push((
+                                                parsed,
+                                                preview.browser_url.clone(),
+                                                lot.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                let top_listings = if verified_lots.is_empty()
+                                    && explicit_allowed_bases.is_empty()
+                                {
+                                    preview.listings.into_iter().take(3).collect()
+                                } else {
+                                    verified_lots
+                                };
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FracturedBase,
+                                    status: if lowest_verified_ex.is_some() {
+                                        TradeCandidateStatus::Found
+                                    } else {
+                                        TradeCandidateStatus::NoListings
+                                    },
+                                    total_listings,
+                                    lowest_price_ex: lowest_verified_ex,
+                                    lowest_price_div: lowest_verified_ex.map(|ex| ex / div_rate),
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings,
+                                    offer_id: injected_id,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            trade_market_checks.push(TradeCandidateCheckDto {
+                                label_ru,
+                                label_en,
+                                kind: TradeCandidateKind::FracturedBase,
+                                status: TradeCandidateStatus::Unavailable,
+                                total_listings: 0,
+                                lowest_price_ex: None,
+                                lowest_price_div: None,
+                                browser_url: None,
+                                top_listings: Vec::new(),
+                                offer_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Candidate 3: Finished target item (when ALL required mods & K-of-N groups map cleanly
+        // to Trade2 explicit stats, including multi-stat hybrid families like Celestial Alloy).
+        // Runs even if Phase 1 crafting failed so Buy-Finished still works!
+        if !req.required.is_empty() || !req.groups.is_empty() {
+            let map_req_to_explicit_list =
+                |r: &crate::catalog_bridge::SolveModReqInput| -> Option<Vec<TradeStatFilter>> {
+                    let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
+                    let tier_num = r.max_tier.max(r.min_tier.max(1));
+                    let matched_tier = fam
+                        .tiers
+                        .iter()
+                        .filter(|t| t.tier <= tier_num)
+                        .max_by_key(|t| t.tier);
+                    let tier_min = matched_tier.and_then(|t| t.stats.first()).map(|s| s.min);
+                    let eff_min = match (r.min_roll_value, tier_min) {
+                        (Some(rv), Some(tm)) => Some(f64::from(rv.max(tm))),
+                        (Some(rv), None) => Some(f64::from(rv)),
+                        (None, Some(tm)) => Some(f64::from(tm)),
+                        (None, None) => None,
+                    };
+                    if let Some(t) = matched_tier
+                        && t.stats.len() > 1
+                    {
+                        let comps: Vec<(&str, Option<f64>)> = t
+                            .stats
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                let mv = if i == 0 {
+                                    eff_min
+                                } else {
+                                    Some(f64::from(s.min))
+                                };
+                                (s.stat_id.as_str(), mv)
+                            })
+                            .collect();
+                        return map_explicit_mod_stats_to_trade_filters(&comps);
+                    }
+                    map_explicit_mod_to_trade_stat(&fam.primary_stat_id, eff_min).map(|f| vec![f])
+                };
+
+            let mut explicit_filters: Vec<TradeStatFilter> = Vec::with_capacity(req.required.len());
+            let mut count_groups = Vec::with_capacity(req.groups.len());
+            let mut all_mapped = true;
+            for r in &req.required {
+                if let Some(sfs) = map_req_to_explicit_list(r) {
+                    for sf in sfs {
+                        // In PoE 2 Trade2, explicit stat filters match the summed stat value across
+                        // all explicit mods on the item (e.g. pure Spell Damage + hybrid Spell Damage/Mana).
+                        if let Some(existing) = explicit_filters
+                            .iter_mut()
+                            .find(|e| e.stat_id == sf.stat_id)
+                        {
+                            existing.min = match (existing.min, sf.min) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                        } else {
+                            explicit_filters.push(sf);
+                        }
+                    }
+                } else {
+                    all_mapped = false;
+                    break;
+                }
+            }
+            if all_mapped {
+                for g in &req.groups {
+                    if g.requirements.is_empty() {
+                        continue;
+                    }
+                    let mut group_filters = Vec::with_capacity(g.requirements.len());
+                    for r in &g.requirements {
+                        if let Some(sfs) = map_req_to_explicit_list(r) {
+                            // Inside Trade2 `count` groups each slot is 1 filter; prefer the most
+                            // distinguishing stat (e.g. `+Spell Skills` over generic `Maximum Mana`).
+                            let picked = sfs
+                                .iter()
+                                .find(|f| f.stat_id != "explicit.stat_1050105434")
+                                .cloned()
+                                .or_else(|| sfs.into_iter().next());
+                            if let Some(sf) = picked {
+                                group_filters.push(sf);
+                            } else {
+                                all_mapped = false;
+                                break;
+                            }
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                    if !all_mapped {
+                        break;
+                    }
+                    count_groups.push(TradeStatCountGroup {
+                        min: g.required_count.max(1),
+                        filters: group_filters,
+                    });
+                }
+            }
+
+            if all_mapped && (!explicit_filters.is_empty() || !count_groups.is_empty()) {
+                for (target_idx, (base_type, target_en, target_ru)) in
+                    trade_base_targets.iter().enumerate()
+                {
+                    let filter = WandTradeFilter {
+                        category: Some(trade_category.clone()),
+                        base_type: base_type.clone(),
+                        min_ilvl: None,
+                        max_ilvl: None,
+                        fractured: None,
+                        corrupted: None,
+                        rarity: Some("nonunique".to_owned()),
+                        stat_filters: explicit_filters.clone(),
+                        count_groups: count_groups.clone(),
+                        max_price_divine: None,
+                        online_only: true,
+                        status_option: Some("available".to_owned()),
+                    };
+                    let label_en = format!("Finished {target_en} (target mods)");
+                    let label_ru = if base_type.is_none() {
+                        format!("Готовый предмет: {target_ru} (целевые моды)")
+                    } else {
+                        format!("Готовый {target_ru} (целевые моды)")
+                    };
+                    let offer_id = format!("trade_finished_item_{target_idx}");
+
+                    match execute_cached_trade2_query(state, &league, &trade_category, &filter, 10)
+                        .await
+                    {
+                        Ok(preview) => {
+                            let total_listings =
+                                u32::try_from(preview.total_matches).unwrap_or(u32::MAX);
+                            if preview.total_matches == 0 {
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FinishedItem,
+                                    status: TradeCandidateStatus::NoListings,
+                                    total_listings: 0,
+                                    lowest_price_ex: None,
+                                    lowest_price_div: None,
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings: Vec::new(),
+                                    offer_id: None,
+                                });
+                            } else if preview.listings.is_empty() {
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FinishedItem,
+                                    status: TradeCandidateStatus::Unavailable,
+                                    total_listings,
+                                    lowest_price_ex: None,
+                                    lowest_price_div: None,
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings: Vec::new(),
+                                    offer_id: None,
+                                });
+                            } else {
+                                let mut injected_id = None;
+                                let mut lowest_verified_ex: Option<f64> = None;
+                                let mut verified_lots: Vec<TradeListingPreview> = Vec::new();
+                                for (lot_idx, lot) in preview.listings.iter().enumerate() {
+                                    let lot_offer_id = format!("{offer_id}_{lot_idx}");
+                                    if let Some(parsed) = parse_trade_listing_to_offer(
+                                        lot,
+                                        EntryBaseKind::FinishedItem,
+                                        &lot_offer_id,
+                                        &label_en,
+                                        &label_ru,
+                                        best_base_id,
+                                        effective_ilvl,
+                                        req,
+                                        catalog,
+                                        weights,
+                                        prices,
+                                        dto,
+                                    ) {
+                                        lowest_verified_ex = Some(
+                                            lowest_verified_ex
+                                                .map_or(parsed.offer.price_ex, |cur| {
+                                                    cur.min(parsed.offer.price_ex)
+                                                }),
+                                        );
+                                        if best_finished_meta
+                                            .is_none_or(|(p, _, _)| parsed.offer.price_ex < p)
+                                        {
+                                            best_finished_meta = Some((
+                                                parsed.offer.price_ex,
+                                                parsed.base_id,
+                                                parsed.ilvl,
+                                            ));
+                                        }
+                                        offer_trade_meta.insert(
+                                            parsed.offer.id.clone(),
+                                            (preview.browser_url.clone(), lot.clone()),
+                                        );
+                                        if injected_id.is_none() {
+                                            injected_id = Some(parsed.offer.id.clone());
+                                        }
+                                        if verified_lots.len() < 3 {
+                                            verified_lots.push(lot.clone());
+                                        }
+                                        finished_trade_offers.push(parsed.offer.clone());
+                                        final_req.entry_offers.push(parsed.offer);
+                                    }
+                                }
+                                let top_listings = if verified_lots.is_empty()
+                                    && explicit_allowed_bases.is_empty()
+                                {
+                                    preview.listings.into_iter().take(3).collect()
+                                } else {
+                                    verified_lots
+                                };
+                                trade_market_checks.push(TradeCandidateCheckDto {
+                                    label_ru,
+                                    label_en,
+                                    kind: TradeCandidateKind::FinishedItem,
+                                    status: if lowest_verified_ex.is_some() {
+                                        TradeCandidateStatus::Found
+                                    } else {
+                                        TradeCandidateStatus::NoListings
+                                    },
+                                    total_listings,
+                                    lowest_price_ex: lowest_verified_ex,
+                                    lowest_price_div: lowest_verified_ex.map(|ex| ex / div_rate),
+                                    browser_url: Some(preview.browser_url),
+                                    top_listings,
+                                    offer_id: injected_id,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            trade_market_checks.push(TradeCandidateCheckDto {
+                                label_ru,
+                                label_en,
+                                kind: TradeCandidateKind::FinishedItem,
+                                status: TradeCandidateStatus::Unavailable,
+                                total_listings: 0,
+                                lowest_price_ex: None,
+                                lowest_price_div: None,
+                                browser_url: None,
+                                top_listings: Vec::new(),
+                                offer_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve Phase 1 fallback when crafting failed but a verified FinishedItem exists on Trade2.
+    let sel = if let Some(s) = sel_opt.take() {
+        s
+    } else if let Some((_, fin_bid, fin_ilvl)) = best_finished_meta {
+        best_base_id = fin_bid;
+        effective_ilvl = fin_ilvl;
+        final_req.current_item = None;
+        let base_dto = dto.bases.iter().find(|b| b.base_id == fin_bid);
+        let b_key = base_dto.map_or_else(String::new, |b| b.id.clone());
+        let b_en = base_dto.map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
+        let b_ru = base_dto.map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
+        AutoSelectionResult {
+            chosen_base_id: fin_bid,
+            chosen_base_key: b_key,
+            chosen_base_name_en: b_en.clone(),
+            chosen_base_name_ru: b_ru.clone(),
+            auto_ilvl_chosen: fin_ilvl,
+            junk_tiers_cut_vs_82: 0,
+            considered_bases_count: dto.bases.len(),
+            evaluated_archetypes_count: 1,
+            evaluated_ilvl_points: 1,
+            selection_explanation_ru: format!(
+                "Крафт с нуля недоступен при текущих ограничениях — найден готовый предмет {b_ru} (ilvl {fin_ilvl}) на Trade2"
+            ),
+            selection_explanation_en: format!(
+                "Crafting from scratch is infeasible under current constraints — found a ready {b_en} (ilvl {fin_ilvl}) on Trade2"
+            ),
+        }
+    } else {
+        return Err(phase1_err.unwrap_or_else(|| {
+            AppError::Unreachable("no craftable base or finished Trade2 item found".to_owned())
+        }));
+    };
+
+    // Evaluate any valid `PartialBase` Trade2 listings whose actual `(base_id, ilvl)` differs from
+    // `(best_base_id, effective_ilvl)` under their TRUE `(base_id, ilvl)` pool; if one strictly
+    // beats the Phase 2 baseline cost, adopt its `(base_id, ilvl)` + real one-shot offer!
+    if !alt_partial_candidates.is_empty() {
+        let base_req_eval = final_req.clone();
+        let clean_req_eval = req.clone();
+        let finished_eval = finished_trade_offers.clone();
+        let cat_eval = catalog.clone();
+        let w_eval = weights.to_vec();
+        let p_eval = prices.clone();
+        let dto_eval = dto.clone();
+        let cur_bid = best_base_id;
+        let cur_ilvl = effective_ilvl;
+        if let Ok(Some((win_bid, win_ilvl, win_offer))) = tokio::task::spawn_blocking(move || {
+            let screen_states = base_req_eval.max_states.clamp(256, 3_000);
+            let screen_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
+            let full_states = base_req_eval.max_states.clamp(256, 16_000);
+            let full_ms = crate::catalog_bridge::build_ms_for_max_states(full_states);
+
+            let eval_baseline = |budget_states: usize, budget_ms: u64| {
+                build_solve_inputs_for_base_at_ilvl(
+                    &base_req_eval,
+                    cur_bid,
+                    Some(cur_ilvl),
+                    &cat_eval,
+                    &w_eval,
+                    &p_eval,
+                    &dto_eval,
+                )
+                .ok()
+                .and_then(|(p, mut c)| {
+                    // Disable salvage resale credit during alternative comparison so truncated graphs
+                    // cannot over-credit salvage and bias base selection; the winning base's final
+                    // solve below still honors `req.salvage_good_miss_ex`.
+                    c.max_states = budget_states;
+                    c.max_build_ms = budget_ms;
+                    c.salvage_good_miss_ex = 0.0;
+                    solve_wand_craft_min_cost_info(&p, &c).ok()
+                })
+            };
+
+            let (baseline_opt, eval_states, eval_ms) = match eval_baseline(screen_states, screen_ms)
+            {
+                Some(info) => (Some(info), screen_states, screen_ms),
+                None if full_states > screen_states || full_ms > screen_ms => {
+                    (eval_baseline(full_states, full_ms), full_states, full_ms)
+                }
+                None => (None, screen_states, screen_ms),
+            };
+            // Never replace the chosen base with an alternative Trade2 lot if the baseline itself
+            // could not be evaluated (avoid treating an unknown baseline as `∞`).
+            let baseline = baseline_opt?;
+            let baseline_cost = baseline.expected_cost;
+            let baseline_trunc = baseline.truncated;
+
+            let mut best_alt: Option<(
+                bool,
+                f64,
+                u16,
+                u8,
+                crate::catalog_bridge::CustomEntryOfferInput,
+            )> = None;
+            for (parsed, _, _) in alt_partial_candidates {
+                let mut alt_req = clean_req_eval.clone();
+                // Always clear `current_item` so `parsed.ilvl` is honored verbatim and the
+                // candidate is solved strictly as buying & finishing `parsed` on its true pool.
+                alt_req.current_item = None;
+                alt_req.entry_offers.extend(finished_eval.iter().cloned());
+                alt_req.entry_offers.push(parsed.offer.clone());
+                if let Ok((p, c)) = build_solve_inputs_for_base_at_ilvl(
+                    &alt_req,
+                    parsed.base_id,
+                    Some(parsed.ilvl),
+                    &cat_eval,
+                    &w_eval,
+                    &p_eval,
+                    &dto_eval,
+                )
+                .map(|(p, mut c)| {
+                    c.max_states = eval_states;
+                    c.max_build_ms = eval_ms;
+                    c.salvage_good_miss_ex = 0.0;
+                    (p, c)
+                }) && let Ok(info) = solve_wand_craft_min_cost_info(&p, &c)
+                    && (info.expected_cost + 1e-6 < baseline_cost
+                        || ((info.expected_cost - baseline_cost).abs() <= 1e-6
+                            && !info.truncated
+                            && baseline_trunc))
+                    && best_alt.as_ref().is_none_or(|(bt, bc, _, _, _)| {
+                        info.expected_cost + 1e-6 < *bc
+                            || ((info.expected_cost - *bc).abs() <= 1e-6 && !info.truncated && *bt)
+                    })
+                {
+                    best_alt = Some((
+                        info.truncated,
+                        info.expected_cost,
+                        parsed.base_id,
+                        parsed.ilvl,
+                        parsed.offer,
+                    ));
+                }
+            }
+            best_alt.map(|(_, _, bid, lv, off)| (bid, lv, off))
+        })
+        .await
+        {
+            best_base_id = win_bid;
+            effective_ilvl = win_ilvl;
+            final_req = req.clone();
+            final_req.current_item = None;
+            final_req.entry_offers.extend(finished_trade_offers);
+            final_req.entry_offers.push(win_offer);
+        }
+    }
+
+    Ok(PreparedSolveTarget {
+        final_req,
+        best_base_id,
+        effective_ilvl,
+        sel,
+        trade_market_checks,
+        offer_trade_meta,
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2091,715 +3106,24 @@ async fn handle_solve(
         started: total_started,
     };
 
-    // Phase 1: Joint feasibility + Auto-Best Base + Auto-Optimal ilvl selection.
-    // When `check_trade_bases == true`, do not abort before checking FinishedItem on Trade2
-    // if crafting from scratch / continuing `current_item` failed.
-    let phase1_res = {
-        let req_p1 = req.clone();
-        let cat_p1 = catalog.clone();
-        let w_p1 = weights.clone();
-        let p_p1 = prices.clone();
-        let dto_p1 = dto.clone();
-        let prog_p1 = Arc::clone(&solve_progress);
-        tokio::task::spawn_blocking(move || {
-            select_optimal_base_and_ilvl_with_progress(
-                &req_p1,
-                &cat_p1,
-                &w_p1,
-                &p_p1,
-                &dto_p1,
-                Some(&prog_p1),
-            )
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("base/ilvl selection task failed: {e}")))?
-    };
-    let (mut sel_opt, phase1_err) = match phase1_res {
-        Ok(s) => (Some(s), None),
-        Err(err) => {
-            if !req.check_trade_bases {
-                return Err(err);
-            }
-            (None, Some(err))
-        }
-    };
-
-    let mut best_base_id = sel_opt.as_ref().map_or(0, |s| s.chosen_base_id);
-    let mut effective_ilvl = sel_opt
-        .as_ref()
-        .map_or_else(|| req.ilvl.clamp(1, 100), |s| s.auto_ilvl_chosen);
-    let div_rate = if prices.divine_to_exalted.is_finite() && prices.divine_to_exalted > 0.0 {
-        prices.divine_to_exalted
-    } else {
-        120.0
-    };
-
-    // Optional Phase 1.5: Live rate-limited Trade2 Buy-vs-Craft check (only when explicitly enabled).
-    let mut final_req = req.clone();
-    let mut trade_market_checks: Vec<TradeCandidateCheckDto> = Vec::new();
-    let mut offer_trade_meta: HashMap<String, (String, TradeListingPreview)> = HashMap::new();
-    let mut finished_trade_offers: Vec<crate::catalog_bridge::CustomEntryOfferInput> = Vec::new();
-    let mut best_finished_meta: Option<(f64, u16, u8)> = None;
-    let mut alt_partial_candidates: Vec<(
-        crate::catalog_bridge::ParsedTradeOffer,
-        String,
-        TradeListingPreview,
-    )> = Vec::new();
-
-    // Build exact per-base vs category-wide Trade2 search targets:
-    // - `current_item` active with no explicit base override: search the pasted item's base.
-    // - No explicit base restrictions ("Любая база"): single category-wide query (`base_type: None`).
-    // - Any explicit allowed base list (1 or more bases): query each allowed base directly with
-    //   server-side `base_type` so cheaper disallowed bases can never crowd out allowed bases.
-    let explicit_allowed_bases: Vec<&crate::catalog_bridge::WandBaseDto> =
-        if req.allowed_base_keys.is_empty() && req.allowed_base_ids.is_empty() {
-            Vec::new()
-        } else {
-            let mut list: Vec<&crate::catalog_bridge::WandBaseDto> = dto
-                .bases
-                .iter()
-                .filter(|b| {
-                    let key_ok = req.allowed_base_keys.is_empty()
-                        || req.allowed_base_keys.iter().any(|k| {
-                            let kt = k.trim();
-                            b.id == kt || b.name_en.eq_ignore_ascii_case(kt)
-                        });
-                    let id_ok = req.allowed_base_ids.is_empty()
-                        || req.allowed_base_ids.contains(&b.base_id);
-                    key_ok && id_ok
-                })
-                .collect();
-            if best_base_id != 0 {
-                list.sort_by_key(|b| u8::from(b.base_id != best_base_id));
-            }
-            list
-        };
-    let trade_base_targets: Vec<(Option<String>, String, String)> =
-        if req.current_item.is_some() && explicit_allowed_bases.is_empty() {
-            if let Some(ref sel) = sel_opt {
-                vec![(
-                    Some(sel.chosen_base_name_en.clone()),
-                    sel.chosen_base_name_en.clone(),
-                    sel.chosen_base_name_ru.clone(),
-                )]
-            } else if let Some(b) = req
-                .current_item
-                .as_ref()
-                .and_then(|c| c.base_id)
-                .and_then(|bid| dto.bases.iter().find(|b| b.base_id == bid))
-            {
-                vec![(
-                    Some(b.name_en.clone()),
-                    b.name_en.clone(),
-                    b.name_ru.clone(),
-                )]
-            } else {
-                vec![(
-                    None,
-                    class_spec.name_en.to_owned(),
-                    class_spec.name_ru.to_owned(),
-                )]
-            }
-        } else if explicit_allowed_bases.is_empty() {
-            vec![(
-                None,
-                class_spec.name_en.to_owned(),
-                class_spec.name_ru.to_owned(),
-            )]
-        } else {
-            explicit_allowed_bases
-                .iter()
-                .map(|b| {
-                    (
-                        Some(b.name_en.clone()),
-                        b.name_en.clone(),
-                        b.name_ru.clone(),
-                    )
-                })
-                .collect()
-        };
-
-    if req.check_trade_bases {
-        solve_progress.set(SolveProgressShared::STAGE_TRADE, 0, 1, 22);
-        let league = if prices.league.trim().is_empty() {
-            DEFAULT_LEAGUE.to_owned()
-        } else {
-            prices.league.trim().to_owned()
-        };
-        let trade_category = dto.trade_category.clone();
-        let min_possible_ilvl: u8 = {
-            let req_min = req
-                .required
-                .iter()
-                .filter_map(|r| {
-                    let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
-                    let tier_num = r.max_tier.max(r.min_tier.max(1));
-                    fam.tiers
-                        .iter()
-                        .filter(|t| t.tier <= tier_num)
-                        .map(|t| t.ilvl_req)
-                        .min()
-                })
-                .max()
-                .unwrap_or(1);
-            let grp_min = req
-                .groups
-                .iter()
-                .filter_map(|g| {
-                    let mut reqs: Vec<u8> = g
-                        .requirements
-                        .iter()
-                        .filter_map(|r| {
-                            let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
-                            let tier_num = r.max_tier.max(r.min_tier.max(1));
-                            fam.tiers
-                                .iter()
-                                .filter(|t| t.tier <= tier_num)
-                                .map(|t| t.ilvl_req)
-                                .min()
-                        })
-                        .collect();
-                    reqs.sort_unstable();
-                    let k = usize::from(g.required_count);
-                    if k == 0 || k > reqs.len() {
-                        None
-                    } else {
-                        Some(reqs[k - 1])
-                    }
-                })
-                .max()
-                .unwrap_or(1);
-            req_min.max(grp_min).clamp(1, 100)
-        };
-        let frac_min_ilvl = if req.auto_ilvl || req.current_item.is_some() {
-            min_possible_ilvl
-        } else {
-            effective_ilvl
-        };
-
-        // Candidate 1 & 2: Top rarest fractured required mods with verified Trade2 mapping
-        // (only when Phase 1 succeeded so crafting from a partial base is feasible).
-        if sel_opt.is_some() {
-            let max_frac_mods = if trade_base_targets.len() > 1 { 1 } else { 2 };
-            let frac_candidates: Vec<_> = rarest_mappable_fractured_candidates(
-                &req,
-                best_base_id,
-                effective_ilvl,
-                &catalog,
-                &weights,
-                &prices,
-                &dto,
-            )
-            .into_iter()
-            .take(max_frac_mods)
-            .collect();
-            for cand in frac_candidates {
-                let Some(stat_filter) =
-                    map_fractured_mod_to_trade_stat(&cand.primary_stat_id, cand.min_value)
-                else {
-                    continue;
-                };
-                for (target_idx, (base_type, target_en, target_ru)) in
-                    trade_base_targets.iter().enumerate()
-                {
-                    let filter = WandTradeFilter {
-                        category: Some(trade_category.clone()),
-                        base_type: base_type.clone(),
-                        min_ilvl: Some(frac_min_ilvl),
-                        max_ilvl: None,
-                        fractured: Some(true),
-                        rarity: Some("nonunique".to_owned()),
-                        stat_filters: vec![stat_filter.clone()],
-                        count_groups: Vec::new(),
-                        max_price_divine: None,
-                        online_only: true,
-                        status_option: Some("available".to_owned()),
-                    };
-                    let label_en =
-                        format!("Fractured T{} {} ({target_en})", cand.tier, cand.label_en);
-                    let label_ru =
-                        format!("Расколотый T{} {} ({target_ru})", cand.tier, cand.label_ru);
-                    let offer_id = format!("trade_fractured_{}_{target_idx}", cand.mod_group);
-
-                    match execute_cached_trade2_query(&state, &league, &trade_category, &filter, 10)
-                        .await
-                    {
-                        Ok(preview) => {
-                            let total_listings =
-                                u32::try_from(preview.total_matches).unwrap_or(u32::MAX);
-                            if preview.total_matches == 0 {
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FracturedBase,
-                                    status: TradeCandidateStatus::NoListings,
-                                    total_listings: 0,
-                                    lowest_price_ex: None,
-                                    lowest_price_div: None,
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings: Vec::new(),
-                                    offer_id: None,
-                                });
-                            } else if preview.listings.is_empty() {
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FracturedBase,
-                                    status: TradeCandidateStatus::Unavailable,
-                                    total_listings,
-                                    lowest_price_ex: None,
-                                    lowest_price_div: None,
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings: Vec::new(),
-                                    offer_id: None,
-                                });
-                            } else {
-                                let mut injected_id = None;
-                                let mut lowest_verified_ex: Option<f64> = None;
-                                let mut verified_lots: Vec<TradeListingPreview> = Vec::new();
-                                for (lot_idx, lot) in preview.listings.iter().enumerate() {
-                                    let lot_offer_id = format!("{offer_id}_{lot_idx}");
-                                    if let Some(parsed) = parse_trade_listing_to_offer(
-                                        lot,
-                                        EntryBaseKind::PartialBase,
-                                        &lot_offer_id,
-                                        &label_en,
-                                        &label_ru,
-                                        best_base_id,
-                                        effective_ilvl,
-                                        &req,
-                                        &catalog,
-                                        &weights,
-                                        &prices,
-                                        &dto,
-                                    ) {
-                                        lowest_verified_ex = Some(
-                                            lowest_verified_ex
-                                                .map_or(parsed.offer.price_ex, |cur| {
-                                                    cur.min(parsed.offer.price_ex)
-                                                }),
-                                        );
-                                        offer_trade_meta.insert(
-                                            parsed.offer.id.clone(),
-                                            (preview.browser_url.clone(), lot.clone()),
-                                        );
-                                        if injected_id.is_none() {
-                                            injected_id = Some(parsed.offer.id.clone());
-                                        }
-                                        if verified_lots.len() < 3 {
-                                            verified_lots.push(lot.clone());
-                                        }
-                                        if parsed.matches_target_pool {
-                                            final_req.entry_offers.push(parsed.offer);
-                                        } else {
-                                            alt_partial_candidates.push((
-                                                parsed,
-                                                preview.browser_url.clone(),
-                                                lot.clone(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                let top_listings = if verified_lots.is_empty()
-                                    && explicit_allowed_bases.is_empty()
-                                {
-                                    preview.listings.into_iter().take(3).collect()
-                                } else {
-                                    verified_lots
-                                };
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FracturedBase,
-                                    status: if lowest_verified_ex.is_some() {
-                                        TradeCandidateStatus::Found
-                                    } else {
-                                        TradeCandidateStatus::NoListings
-                                    },
-                                    total_listings,
-                                    lowest_price_ex: lowest_verified_ex,
-                                    lowest_price_div: lowest_verified_ex.map(|ex| ex / div_rate),
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings,
-                                    offer_id: injected_id,
-                                });
-                            }
-                        }
-                        Err(_) => {
-                            trade_market_checks.push(TradeCandidateCheckDto {
-                                label_ru,
-                                label_en,
-                                kind: TradeCandidateKind::FracturedBase,
-                                status: TradeCandidateStatus::Unavailable,
-                                total_listings: 0,
-                                lowest_price_ex: None,
-                                lowest_price_div: None,
-                                browser_url: None,
-                                top_listings: Vec::new(),
-                                offer_id: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Candidate 3: Finished target item (when ALL required mods & K-of-N groups map cleanly
-        // to Trade2 explicit stats). Runs even if Phase 1 crafting failed so Buy-Finished still works!
-        if !req.required.is_empty() || !req.groups.is_empty() {
-            let map_req_to_explicit = |r: &crate::catalog_bridge::SolveModReqInput| {
-                let fam = dto.families.iter().find(|f| f.mod_group == r.mod_group)?;
-                let tier_num = r.max_tier.max(r.min_tier.max(1));
-                let tier_min = fam
-                    .tiers
-                    .iter()
-                    .filter(|t| t.tier <= tier_num)
-                    .max_by_key(|t| t.tier)
-                    .and_then(|t| t.stats.first())
-                    .map(|s| s.min);
-                let eff_min = match (r.min_roll_value, tier_min) {
-                    (Some(rv), Some(tm)) => Some(f64::from(rv.max(tm))),
-                    (Some(rv), None) => Some(f64::from(rv)),
-                    (None, Some(tm)) => Some(f64::from(tm)),
-                    (None, None) => None,
-                };
-                map_explicit_mod_to_trade_stat(&fam.primary_stat_id, eff_min)
-            };
-
-            let mut explicit_filters = Vec::with_capacity(req.required.len());
-            let mut count_groups = Vec::with_capacity(req.groups.len());
-            let mut all_mapped = true;
-            for r in &req.required {
-                if let Some(sf) = map_req_to_explicit(r) {
-                    explicit_filters.push(sf);
-                } else {
-                    all_mapped = false;
-                    break;
-                }
-            }
-            if all_mapped {
-                for g in &req.groups {
-                    if g.required_count == 0 || g.requirements.is_empty() {
-                        continue;
-                    }
-                    let mut group_filters = Vec::with_capacity(g.requirements.len());
-                    for r in &g.requirements {
-                        if let Some(sf) = map_req_to_explicit(r) {
-                            group_filters.push(sf);
-                        } else {
-                            all_mapped = false;
-                            break;
-                        }
-                    }
-                    if !all_mapped {
-                        break;
-                    }
-                    count_groups.push(TradeStatCountGroup {
-                        min: g.required_count,
-                        filters: group_filters,
-                    });
-                }
-            }
-
-            if all_mapped && (!explicit_filters.is_empty() || !count_groups.is_empty()) {
-                for (target_idx, (base_type, target_en, target_ru)) in
-                    trade_base_targets.iter().enumerate()
-                {
-                    let filter = WandTradeFilter {
-                        category: Some(trade_category.clone()),
-                        base_type: base_type.clone(),
-                        min_ilvl: None,
-                        max_ilvl: None,
-                        fractured: None,
-                        rarity: Some("nonunique".to_owned()),
-                        stat_filters: explicit_filters.clone(),
-                        count_groups: count_groups.clone(),
-                        max_price_divine: None,
-                        online_only: true,
-                        status_option: Some("available".to_owned()),
-                    };
-                    let label_en = format!("Finished {target_en} (target mods)");
-                    let label_ru = if base_type.is_none() {
-                        format!("Готовый предмет: {target_ru} (целевые моды)")
-                    } else {
-                        format!("Готовый {target_ru} (целевые моды)")
-                    };
-                    let offer_id = format!("trade_finished_item_{target_idx}");
-
-                    match execute_cached_trade2_query(&state, &league, &trade_category, &filter, 10)
-                        .await
-                    {
-                        Ok(preview) => {
-                            let total_listings =
-                                u32::try_from(preview.total_matches).unwrap_or(u32::MAX);
-                            if preview.total_matches == 0 {
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FinishedItem,
-                                    status: TradeCandidateStatus::NoListings,
-                                    total_listings: 0,
-                                    lowest_price_ex: None,
-                                    lowest_price_div: None,
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings: Vec::new(),
-                                    offer_id: None,
-                                });
-                            } else if preview.listings.is_empty() {
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FinishedItem,
-                                    status: TradeCandidateStatus::Unavailable,
-                                    total_listings,
-                                    lowest_price_ex: None,
-                                    lowest_price_div: None,
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings: Vec::new(),
-                                    offer_id: None,
-                                });
-                            } else {
-                                let mut injected_id = None;
-                                let mut lowest_verified_ex: Option<f64> = None;
-                                let mut verified_lots: Vec<TradeListingPreview> = Vec::new();
-                                for (lot_idx, lot) in preview.listings.iter().enumerate() {
-                                    let lot_offer_id = format!("{offer_id}_{lot_idx}");
-                                    if let Some(parsed) = parse_trade_listing_to_offer(
-                                        lot,
-                                        EntryBaseKind::FinishedItem,
-                                        &lot_offer_id,
-                                        &label_en,
-                                        &label_ru,
-                                        best_base_id,
-                                        effective_ilvl,
-                                        &req,
-                                        &catalog,
-                                        &weights,
-                                        &prices,
-                                        &dto,
-                                    ) {
-                                        lowest_verified_ex = Some(
-                                            lowest_verified_ex
-                                                .map_or(parsed.offer.price_ex, |cur| {
-                                                    cur.min(parsed.offer.price_ex)
-                                                }),
-                                        );
-                                        if best_finished_meta
-                                            .is_none_or(|(p, _, _)| parsed.offer.price_ex < p)
-                                        {
-                                            best_finished_meta = Some((
-                                                parsed.offer.price_ex,
-                                                parsed.base_id,
-                                                parsed.ilvl,
-                                            ));
-                                        }
-                                        offer_trade_meta.insert(
-                                            parsed.offer.id.clone(),
-                                            (preview.browser_url.clone(), lot.clone()),
-                                        );
-                                        if injected_id.is_none() {
-                                            injected_id = Some(parsed.offer.id.clone());
-                                        }
-                                        if verified_lots.len() < 3 {
-                                            verified_lots.push(lot.clone());
-                                        }
-                                        finished_trade_offers.push(parsed.offer.clone());
-                                        final_req.entry_offers.push(parsed.offer);
-                                    }
-                                }
-                                let top_listings = if verified_lots.is_empty()
-                                    && explicit_allowed_bases.is_empty()
-                                {
-                                    preview.listings.into_iter().take(3).collect()
-                                } else {
-                                    verified_lots
-                                };
-                                trade_market_checks.push(TradeCandidateCheckDto {
-                                    label_ru,
-                                    label_en,
-                                    kind: TradeCandidateKind::FinishedItem,
-                                    status: if lowest_verified_ex.is_some() {
-                                        TradeCandidateStatus::Found
-                                    } else {
-                                        TradeCandidateStatus::NoListings
-                                    },
-                                    total_listings,
-                                    lowest_price_ex: lowest_verified_ex,
-                                    lowest_price_div: lowest_verified_ex.map(|ex| ex / div_rate),
-                                    browser_url: Some(preview.browser_url),
-                                    top_listings,
-                                    offer_id: injected_id,
-                                });
-                            }
-                        }
-                        Err(_) => {
-                            trade_market_checks.push(TradeCandidateCheckDto {
-                                label_ru,
-                                label_en,
-                                kind: TradeCandidateKind::FinishedItem,
-                                status: TradeCandidateStatus::Unavailable,
-                                total_listings: 0,
-                                lowest_price_ex: None,
-                                lowest_price_div: None,
-                                browser_url: None,
-                                top_listings: Vec::new(),
-                                offer_id: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Resolve Phase 1 fallback when crafting failed but a verified FinishedItem exists on Trade2.
-    let sel = if let Some(s) = sel_opt.take() {
-        s
-    } else if let Some((_, fin_bid, fin_ilvl)) = best_finished_meta {
-        best_base_id = fin_bid;
-        effective_ilvl = fin_ilvl;
-        final_req.current_item = None;
-        let base_dto = dto.bases.iter().find(|b| b.base_id == fin_bid);
-        let b_key = base_dto.map_or_else(String::new, |b| b.id.clone());
-        let b_en = base_dto.map_or_else(|| class_spec.name_en.to_owned(), |b| b.name_en.clone());
-        let b_ru = base_dto.map_or_else(|| class_spec.name_ru.to_owned(), |b| b.name_ru.clone());
-        AutoSelectionResult {
-            chosen_base_id: fin_bid,
-            chosen_base_key: b_key,
-            chosen_base_name_en: b_en.clone(),
-            chosen_base_name_ru: b_ru.clone(),
-            auto_ilvl_chosen: fin_ilvl,
-            junk_tiers_cut_vs_82: 0,
-            considered_bases_count: dto.bases.len(),
-            evaluated_archetypes_count: 1,
-            evaluated_ilvl_points: 1,
-            selection_explanation_ru: format!(
-                "Крафт с нуля недоступен при текущих ограничениях — найден готовый предмет {b_ru} (ilvl {fin_ilvl}) на Trade2"
-            ),
-            selection_explanation_en: format!(
-                "Crafting from scratch is infeasible under current constraints — found a ready {b_en} (ilvl {fin_ilvl}) on Trade2"
-            ),
-        }
-    } else {
-        return Err(phase1_err.unwrap_or_else(|| {
-            AppError::Unreachable("no craftable base or finished Trade2 item found".to_owned())
-        }));
-    };
-
-    // Evaluate any valid `PartialBase` Trade2 listings whose actual `(base_id, ilvl)` differs from
-    // `(best_base_id, effective_ilvl)` under their TRUE `(base_id, ilvl)` pool; if one strictly
-    // beats the Phase 2 baseline cost, adopt its `(base_id, ilvl)` + real one-shot offer!
-    if !alt_partial_candidates.is_empty() {
-        let base_req_eval = final_req.clone();
-        let clean_req_eval = req.clone();
-        let finished_eval = finished_trade_offers.clone();
-        let cat_eval = catalog.clone();
-        let w_eval = weights.clone();
-        let p_eval = prices.clone();
-        let dto_eval = dto.clone();
-        let cur_bid = best_base_id;
-        let cur_ilvl = effective_ilvl;
-        if let Ok(Some((win_bid, win_ilvl, win_offer))) = tokio::task::spawn_blocking(move || {
-            let screen_states = base_req_eval.max_states.clamp(256, 3_000);
-            let screen_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
-            let full_states = base_req_eval.max_states.clamp(256, 16_000);
-            let full_ms = crate::catalog_bridge::build_ms_for_max_states(full_states);
-
-            let eval_baseline = |budget_states: usize, budget_ms: u64| {
-                build_solve_inputs_for_base_at_ilvl(
-                    &base_req_eval,
-                    cur_bid,
-                    Some(cur_ilvl),
-                    &cat_eval,
-                    &w_eval,
-                    &p_eval,
-                    &dto_eval,
-                )
-                .ok()
-                .and_then(|(p, mut c)| {
-                    // Disable salvage resale credit during alternative comparison so truncated graphs
-                    // cannot over-credit salvage and bias base selection; the winning base's final
-                    // solve below still honors `req.salvage_good_miss_ex`.
-                    c.max_states = budget_states;
-                    c.max_build_ms = budget_ms;
-                    c.salvage_good_miss_ex = 0.0;
-                    solve_wand_craft_min_cost_info(&p, &c).ok()
-                })
-            };
-
-            let (baseline_opt, eval_states, eval_ms) = match eval_baseline(screen_states, screen_ms)
-            {
-                Some(info) => (Some(info), screen_states, screen_ms),
-                None if full_states > screen_states || full_ms > screen_ms => {
-                    (eval_baseline(full_states, full_ms), full_states, full_ms)
-                }
-                None => (None, screen_states, screen_ms),
-            };
-            // Never replace the chosen base with an alternative Trade2 lot if the baseline itself
-            // could not be evaluated (avoid treating an unknown baseline as `∞`).
-            let baseline = baseline_opt?;
-            let baseline_cost = baseline.expected_cost;
-            let baseline_trunc = baseline.truncated;
-
-            let mut best_alt: Option<(
-                bool,
-                f64,
-                u16,
-                u8,
-                crate::catalog_bridge::CustomEntryOfferInput,
-            )> = None;
-            for (parsed, _, _) in alt_partial_candidates {
-                let mut alt_req = clean_req_eval.clone();
-                // Always clear `current_item` so `parsed.ilvl` is honored verbatim and the
-                // candidate is solved strictly as buying & finishing `parsed` on its true pool.
-                alt_req.current_item = None;
-                alt_req.entry_offers.extend(finished_eval.iter().cloned());
-                alt_req.entry_offers.push(parsed.offer.clone());
-                if let Ok((p, c)) = build_solve_inputs_for_base_at_ilvl(
-                    &alt_req,
-                    parsed.base_id,
-                    Some(parsed.ilvl),
-                    &cat_eval,
-                    &w_eval,
-                    &p_eval,
-                    &dto_eval,
-                )
-                .map(|(p, mut c)| {
-                    c.max_states = eval_states;
-                    c.max_build_ms = eval_ms;
-                    c.salvage_good_miss_ex = 0.0;
-                    (p, c)
-                }) && let Ok(info) = solve_wand_craft_min_cost_info(&p, &c)
-                    && (info.expected_cost + 1e-6 < baseline_cost
-                        || ((info.expected_cost - baseline_cost).abs() <= 1e-6
-                            && !info.truncated
-                            && baseline_trunc))
-                    && best_alt.as_ref().is_none_or(|(bt, bc, _, _, _)| {
-                        info.expected_cost + 1e-6 < *bc
-                            || ((info.expected_cost - *bc).abs() <= 1e-6 && !info.truncated && *bt)
-                    })
-                {
-                    best_alt = Some((
-                        info.truncated,
-                        info.expected_cost,
-                        parsed.base_id,
-                        parsed.ilvl,
-                        parsed.offer,
-                    ));
-                }
-            }
-            best_alt.map(|(_, _, bid, lv, off)| (bid, lv, off))
-        })
-        .await
-        {
-            best_base_id = win_bid;
-            effective_ilvl = win_ilvl;
-            final_req = req.clone();
-            final_req.current_item = None;
-            final_req.entry_offers.extend(finished_trade_offers);
-            final_req.entry_offers.push(win_offer);
-        }
-    }
+    let PreparedSolveTarget {
+        final_req,
+        best_base_id,
+        effective_ilvl,
+        sel,
+        trade_market_checks,
+        offer_trade_meta,
+    } = prepare_solve_with_trade(
+        &state,
+        &req,
+        class_spec,
+        &catalog,
+        &weights,
+        &prices,
+        &dto,
+        Some(&solve_progress),
+    )
+    .await?;
 
     // Phase 2: Full exact solve on the winning `(best_base_id, effective_ilvl)` (with any real
     // one-shot Trade2 offers injected when `check_trade_bases == true`).
@@ -2945,6 +3269,8 @@ async fn handle_solve(
     );
 
     let neural_stats = report.neural_stats;
+    let fallback_price_currencies =
+        collect_fallback_price_currencies(&report, &prices, item_class_id);
 
     Ok(Json(SolveResponse {
         report,
@@ -2964,6 +3290,7 @@ async fn handle_solve(
         step1_trade_browser_url,
         step1_trade_listing,
         divine_to_exalted: final_div_rate,
+        fallback_price_currencies,
         unknown_weight_tiers,
         currency_icons,
         currency_slugs,
@@ -3001,6 +3328,130 @@ async fn handle_copilot_step(
     })
     .await
     .map_err(|e| AppError::Internal(format!("copilot step task failed: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+async fn handle_simulator_actions(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SimActionsRequest>,
+) -> Result<Json<SimActionsResponse>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
+        .clone();
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+        .clone();
+    let data_dir = state.data_dir.clone();
+
+    let resp = tokio::task::spawn_blocking(move || {
+        list_simulator_actions(&req, &catalog, &weights, &prices, &data_dir)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("simulator actions task failed: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+async fn handle_simulator_step(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SimStepRequest>,
+) -> Result<Json<SimStepResponse>, AppError> {
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
+        .clone();
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+        .clone();
+    let data_dir = state.data_dir.clone();
+    let offer_store = Arc::clone(&state.simulator_offers);
+
+    let resp = tokio::task::spawn_blocking(move || {
+        execute_simulator_step(&req, &catalog, &weights, &prices, &data_dir, &offer_store)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("simulator step task failed: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+async fn handle_simulator_test_strategy(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SimStrategyRequest>,
+) -> Result<Json<SimStrategyResponse>, AppError> {
+    let _solve_permit = state
+        .solve_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::ServiceUnavailable("solver semaphore closed".to_owned()))?;
+    let class_spec = match req
+        .solve_request
+        .item_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => find_item_class_spec(raw).ok_or_else(|| {
+            AppError::BadRequest(format!("unsupported craftable item class `{raw}`"))
+        })?,
+        None => find_item_class_spec("Wand")
+            .ok_or_else(|| AppError::Internal("default Wand class missing".to_owned()))?,
+    };
+    let store = CatalogStore::open(&state.data_dir)?;
+    let weights = store.load_weights(None)?;
+    let catalog = state
+        .catalog
+        .read()
+        .map_err(|_| AppError::Internal("catalog lock poisoned".to_owned()))?
+        .clone();
+    let prices = state
+        .market_prices
+        .read()
+        .map_err(|_| AppError::Internal("market lock poisoned".to_owned()))?
+        .clone();
+    let data_dir = state.data_dir.clone();
+    let dto = build_item_catalog_dto(class_spec.id, &catalog, &weights, &prices, &data_dir);
+
+    let prepared = prepare_solve_with_trade(
+        &state,
+        &req.solve_request,
+        class_spec,
+        &catalog,
+        &weights,
+        &prices,
+        &dto,
+        None,
+    )
+    .await?;
+
+    let resp = tokio::task::spawn_blocking(move || {
+        run_strategy_simulation_resolved(
+            &req,
+            Some((
+                prepared.best_base_id,
+                prepared.effective_ilvl,
+                &prepared.final_req,
+            )),
+            &catalog,
+            &weights,
+            &prices,
+            &data_dir,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("simulator strategy task failed: {e}")))??;
 
     Ok(Json(resp))
 }
@@ -3724,3 +4175,425 @@ p { color:#b3a286; line-height:1.5; margin:.5rem 0; font-family:system-ui,sans-s
 </div>
 </body>
 </html>"#;
+
+#[cfg(test)]
+mod trade_preview_tests {
+    use super::*;
+
+    #[test]
+    fn round3_p1_4_trade_preview_suppresses_url_and_filters_exact_t2_and_1mod_fractured() {
+        let shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(1),
+            require_fractured: true,
+            required_stat_filters: vec![TradeStatFilter {
+                stat_id: "fractured.stat_2891184298".to_owned(),
+                min: Some(29.0),
+                max: Some(32.0),
+            }],
+        };
+        assert!(
+            !shape_allows_direct_trade_url(&shape, &[]),
+            "1-mod Fractured Rare cannot be enforced by a direct Trade2 URL"
+        );
+        assert!(
+            !shape_allows_direct_trade_url(
+                &TradeLotShapeFilter {
+                    exact_rarity: Some("magic".to_owned()),
+                    max_explicit_mods: Some(2),
+                    ..TradeLotShapeFilter::default()
+                },
+                &[],
+            ),
+            "magic_2mod requires local family/provenance verification so direct Trade2 URL is suppressed"
+        );
+        assert!(shape_allows_direct_trade_url(
+            &TradeLotShapeFilter {
+                exact_rarity: Some("normal".to_owned()),
+                max_explicit_mods: Some(0),
+                ..TradeLotShapeFilter::default()
+            },
+            &[],
+        ));
+
+        let mk_lot = |id: &str, cast: i32, extra_mods: usize| TradeListingPreview {
+            listing_id: id.to_owned(),
+            item_name: id.to_owned(),
+            base_type: "Withered Wand".to_owned(),
+            rarity: "Rare".to_owned(),
+            identified: true,
+            ilvl: 82,
+            fractured: true,
+            corrupted: false,
+            mirrored: false,
+            price: None,
+            implicit_mods: Vec::new(),
+            fractured_mods: vec![format!("{cast}% increased Cast Speed")],
+            desecrated_mods: Vec::new(),
+            enchant_mods: Vec::new(),
+            rune_mods: Vec::new(),
+            crafted_mods: Vec::new(),
+            explicit_mods: (0..extra_mods)
+                .map(|i| format!("+{} to Intelligence", 10 + i))
+                .collect(),
+            fractured_mod_groups: Vec::new(),
+            fractured_mod_crafted: Vec::new(),
+            desecrated_mod_groups: Vec::new(),
+            crafted_mod_groups: Vec::new(),
+            explicit_mod_groups: Vec::new(),
+            augment_sockets: 0,
+            has_socket_bound_augment: false,
+            has_usable_augment_socket: false,
+            astrid_socketed: false,
+            granted_skills: Vec::new(),
+            seller_account: None,
+        };
+
+        let preview = poe2_market::TradeSearchPreview {
+            search_id: "abc123".to_owned(),
+            browser_url: "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"
+                .to_owned(),
+            total_matches: 3,
+            listings: vec![
+                mk_lot("ok-t2-1mod", 30, 0),
+                mk_lot("reject-t1-35", 35, 0),
+                mk_lot("reject-6mod", 30, 5),
+            ],
+            fetch_warning: None,
+        };
+
+        let resp_ok = finalize_trade_preview_ok(preview, &shape, &[], None, false);
+        assert!(!resp_ok.direct_trade_url_supported);
+        assert!(
+            resp_ok.browser_url.is_empty(),
+            "browser_url MUST be empty when direct_trade_url_supported == false"
+        );
+        assert!(resp_ok.search_id.is_none());
+        assert_eq!(resp_ok.listings.len(), 1);
+        assert_eq!(resp_ok.listings[0].listing_id, "ok-t2-1mod");
+
+        let resp_err = finalize_trade_preview_err(
+            &poe2_market::MarketError::RateLimited {
+                retry_after_secs: 10,
+            },
+            "https://www.pathofexile.com/trade2/search/poe2/Standard/".to_owned(),
+            false,
+        );
+        assert!(!resp_err.direct_trade_url_supported);
+        assert!(
+            resp_err.browser_url.is_empty(),
+            "fallback browser_url MUST also be suppressed when direct_trade_url_supported == false"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::unwrap_used)]
+    fn round4_p1_3_finalize_trade_preview_verifies_expected_affix_family_and_fails_closed() {
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "SpellDamageOnWeapon2".to_owned(),
+            name_en: "Apprentice's".to_owned(),
+            name_ru: Some("Ученический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 15,
+            families: vec!["WeaponCasterDamagePrefix".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 25,
+                max: 34,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "SpellDamageAndManaOnWeapon4".to_owned(),
+            name_en: "Mage's".to_owned(),
+            name_ru: Some("Магический".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 20,
+            families: vec!["SpellDamageAndMana".to_owned()],
+            tags: vec!["caster".to_owned(), "damage".to_owned(), "mana".to_owned()],
+            stats: vec![
+                poe2_data::ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 30,
+                    max: 34,
+                },
+                poe2_data::ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 28,
+                    max: 32,
+                },
+            ],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_round4_p1_3_server_preview");
+        let _ = std::fs::create_dir_all(&tmp);
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let pure_fam = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.primary_stat_id == "spell_damage_+%" && f.tiers.iter().all(|t| t.stats.len() == 1)
+            })
+            .unwrap();
+        let target_tier = pure_fam
+            .tiers
+            .iter()
+            .find(|t| t.stats[0].min == 25 && t.stats[0].max == 34)
+            .unwrap();
+        let expected = vec![ExpectedTradeAffixDto {
+            family_key: pure_fam.family_key.clone(),
+            slot: poe2_core::AffixSlot::Prefix,
+            min_tier: target_tier.tier,
+            max_tier: target_tier.tier,
+            roll_min: Some(25),
+            roll_max: Some(34),
+            require_fractured: true,
+            expected_provenance: Some(poe2_core::Provenance::Fractured),
+            expected_is_crafted: false,
+        }];
+        let shape = TradeLotShapeFilter {
+            exact_rarity: Some("rare".to_owned()),
+            require_uncorrupted: true,
+            max_explicit_mods: Some(1),
+            require_fractured: true,
+            required_stat_filters: vec![TradeStatFilter {
+                stat_id: "fractured.stat_2974417149".to_owned(),
+                min: Some(25.0),
+                max: Some(34.0),
+            }],
+        };
+
+        let mk_lot =
+            |id: &str, frac_mods: Vec<String>, frac_groups: Vec<Vec<usize>>| TradeListingPreview {
+                listing_id: id.to_owned(),
+                item_name: id.to_owned(),
+                base_type: "Withered Wand".to_owned(),
+                rarity: "Rare".to_owned(),
+                identified: true,
+                ilvl: 82,
+                fractured: true,
+                corrupted: false,
+                mirrored: false,
+                price: None,
+                implicit_mods: Vec::new(),
+                fractured_mods: frac_mods,
+                desecrated_mods: Vec::new(),
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                crafted_mods: Vec::new(),
+                explicit_mods: Vec::new(),
+                fractured_mod_groups: frac_groups,
+                fractured_mod_crafted: Vec::new(),
+                desecrated_mod_groups: Vec::new(),
+                crafted_mod_groups: Vec::new(),
+                explicit_mod_groups: Vec::new(),
+                augment_sockets: 0,
+                has_socket_bound_augment: false,
+                has_usable_augment_socket: false,
+                astrid_socketed: false,
+                granted_skills: Vec::new(),
+                seller_account: None,
+            };
+        let listings = vec![
+            mk_lot(
+                "hybrid-spell-mana-31",
+                vec![
+                    "31% increased Spell Damage".to_owned(),
+                    "+31 to maximum Mana".to_owned(),
+                ],
+                vec![vec![0], vec![0]],
+            ),
+            mk_lot(
+                "pure-spell-31",
+                vec!["31% increased Spell Damage".to_owned()],
+                vec![vec![0]],
+            ),
+        ];
+
+        let resp = finalize_trade_preview_ok(
+            poe2_market::TradeSearchPreview {
+                search_id: "s1".to_owned(),
+                browser_url: "https://example.invalid/s1".to_owned(),
+                total_matches: 2,
+                listings: listings.clone(),
+                fetch_warning: None,
+            },
+            &shape,
+            &expected,
+            Some(&dto),
+            false,
+        );
+        assert_eq!(resp.listings.len(), 1);
+        assert_eq!(resp.listings[0].listing_id, "pure-spell-31");
+
+        // Fail closed when expected_affixes is non-empty but catalog_dto is None.
+        let resp_no_dto = finalize_trade_preview_ok(
+            poe2_market::TradeSearchPreview {
+                search_id: "s1".to_owned(),
+                browser_url: "https://example.invalid/s1".to_owned(),
+                total_matches: 2,
+                listings,
+                fetch_warning: None,
+            },
+            &shape,
+            &expected,
+            None,
+            false,
+        );
+        assert_eq!(resp_no_dto.listings.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn round5_p1_4_magic_2mod_and_all_affix_starters_suppress_direct_url_and_browser_url() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_round5_p1_4_server_direct_url");
+        let _ = std::fs::create_dir_all(&tmp);
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
+        let spell_fam = dto
+            .families
+            .iter()
+            .find(|f| {
+                f.primary_stat_id == "spell_damage_+%" && f.tiers.iter().all(|t| t.stats.len() == 1)
+            })
+            .unwrap();
+        let cast_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![
+            crate::catalog_bridge::SolveModReqInput {
+                mod_group: spell_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+            crate::catalog_bridge::SolveModReqInput {
+                mod_group: cast_fam.mod_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+
+        let mk_be = |offer_id: String| poe2_solver::EntryBreakEven {
+            offer_id,
+            name_en: "starter".to_owned(),
+            name_ru: "заготовка".to_owned(),
+            current_offer_price: 0.0,
+            one_shot_max_price: Some(1_000.0),
+            repeatable_max_price: Some(1_000.0),
+            base_reachable: true,
+            profitable_at_offer_price: true,
+            is_symbolic: true,
+        };
+        let ids = [
+            format!("fractured_mod_{}", spell_fam.mod_group),
+            format!("magic_1mod_{}", spell_fam.mod_group),
+            format!("magic_2mod_{}_{}", spell_fam.mod_group, cast_fam.mod_group),
+            format!("rare_2mod_{}_{}", spell_fam.mod_group, cast_fam.mod_group),
+        ];
+        let mut be_list = vec![mk_be("white_base".to_owned())];
+        be_list.extend(ids.iter().cloned().map(mk_be));
+        let filters =
+            build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
+
+        // Plain white base allows direct URL.
+        let wb = &filters["white_base"];
+        let wb_shape = TradeLotShapeFilter {
+            exact_rarity: wb.exact_rarity.clone(),
+            require_uncorrupted: wb.require_uncorrupted,
+            max_explicit_mods: wb.max_explicit_mods,
+            require_fractured: wb.fractured_only,
+            required_stat_filters: wb.stat_filters.clone(),
+        };
+        assert!(wb.direct_trade_url_supported);
+        assert!(shape_allows_direct_trade_url(
+            &wb_shape,
+            &wb.expected_affixes
+        ));
+
+        // All affix-filtered starters MUST suppress direct_trade_url_supported AND browser_url.
+        for id in &ids {
+            let f = &filters[id];
+            assert!(
+                !f.direct_trade_url_supported,
+                "{id} must suppress direct URL"
+            );
+            let shape = TradeLotShapeFilter {
+                exact_rarity: f.exact_rarity.clone(),
+                require_uncorrupted: f.require_uncorrupted,
+                max_explicit_mods: f.max_explicit_mods,
+                require_fractured: f.fractured_only,
+                required_stat_filters: f.stat_filters.clone(),
+            };
+            assert!(
+                !shape_allows_direct_trade_url(&shape, &f.expected_affixes),
+                "shape_allows_direct_trade_url MUST return false for {id}"
+            );
+            // Even if caller passes direct_url_supported = true, finalize_trade_preview_ok
+            // MUST suppress browser_url and search_id whenever expected_affixes is non-empty.
+            let resp = finalize_trade_preview_ok(
+                poe2_market::TradeSearchPreview {
+                    search_id: "s-starter".to_owned(),
+                    browser_url:
+                        "https://www.pathofexile.com/trade2/search/poe2/Standard/s-starter"
+                            .to_owned(),
+                    total_matches: 1,
+                    listings: Vec::new(),
+                    fetch_warning: None,
+                },
+                &shape,
+                &f.expected_affixes,
+                Some(&dto),
+                true,
+            );
+            assert!(
+                !resp.direct_trade_url_supported,
+                "{id} preview must report direct_trade_url_supported == false"
+            );
+            assert!(
+                resp.browser_url.is_empty(),
+                "{id} preview MUST NOT emit browser_url"
+            );
+            assert!(
+                resp.search_id.is_none(),
+                "{id} preview MUST NOT emit search_id"
+            );
+        }
+    }
+}
