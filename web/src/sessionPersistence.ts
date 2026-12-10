@@ -98,7 +98,7 @@ export function computeLiveItemSig(item: CurrentItemInput | null | undefined): s
       return `${a.mod_group}:${a.tier}:${a.roll_class}:${a.provenance}:${a.rolled_value ?? ''}:${a.is_crafted ? 1 : 0}:${spec}:${a.slot ?? ''}`;
     })
     .join(';');
-  return `${item.rarity}|${item.base_id ?? ''}|${item.ilvl ?? ''}|${item.corrupted ? 1 : 0}|${item.mirrored ? 1 : 0}|${affs}`;
+  return `${item.rarity}|${item.base_id ?? ''}|${item.ilvl ?? ''}|${item.corrupted ? 1 : 0}|${item.mirrored ? 1 : 0}|${item.astrid_socketed ? 1 : 0}|${item.has_open_augment_socket ? 1 : 0}|${item.can_add_augment_socket === false ? 0 : 1}|${affs}`;
 }
 
 export function encodePersistedModRef(
@@ -339,6 +339,9 @@ export function buildInitialWizardProgress(
     affixes: [],
     corrupted: false,
     mirrored: false,
+    astrid_socketed: false,
+    has_open_augment_socket: false,
+    can_add_augment_socket: true,
   });
 
   let phase: WizardPhase = 'crafting';
@@ -368,6 +371,9 @@ export function buildInitialWizardProgress(
         affixes: matchedOffer.affixes.map((a) => ({ ...a })),
         corrupted: false,
         mirrored: false,
+        astrid_socketed: matchedOffer.astrid_socketed ?? false,
+        has_open_augment_socket: matchedOffer.has_open_augment_socket ?? false,
+        can_add_augment_socket: matchedOffer.can_add_augment_socket ?? true,
       };
     }
   }

@@ -41,13 +41,17 @@ pub fn solve_budget_risk(
     if buckets == 0 {
         return Err(SolverError::InvalidInput("buckets must be positive"));
     }
-    if !scratch.can_fit_budget(graph, buckets) {
+    if !scratch.can_fit_graph(graph) {
         return Err(SolverError::ScratchTooSmall);
     }
 
     let n = graph.num_states();
     let start = graph.start_state as usize;
-    let total_entries = (buckets + 1) * n;
+    let total_entries = buckets
+        .checked_add(1)
+        .and_then(|rows| rows.checked_mul(n))
+        .ok_or(SolverError::InvalidInput("budget DP table size overflow"))?;
+    scratch.ensure_budget_dp_capacity(n, buckets);
     scratch.budget_dp[..total_entries].fill(0.0);
 
     for b in 0..=buckets {

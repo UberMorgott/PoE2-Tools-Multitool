@@ -43,7 +43,7 @@ impl McScratch {
             hit_step_limit: vec![0; max_rollouts],
             max_steps_per_rollout: 100_000,
             echo_thresholds: vec![f64::INFINITY; graph.num_states()],
-            desecration: DesecrationScratch::with_capacity(graph.max_outcomes_per_action()),
+            desecration: DesecrationScratch::with_capacity(graph.max_desecration_outcomes()),
         }
     }
 
@@ -224,7 +224,7 @@ pub fn run_monte_carlo_with_theta(
         if mc_scratch.echo_thresholds.len() < n_states {
             mc_scratch.echo_thresholds.resize(n_states, f64::INFINITY);
         }
-        let max_out = graph.max_outcomes_per_action();
+        let max_out = graph.max_desecration_outcomes();
         if mc_scratch.desecration.capacity() < max_out {
             mc_scratch.desecration = DesecrationScratch::with_capacity(max_out);
         }

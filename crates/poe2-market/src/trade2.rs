@@ -624,7 +624,19 @@ pub struct TradeListingPreview {
     pub desecrated_mods: Vec<String>,
     #[serde(default)]
     pub enchant_mods: Vec<String>,
+    #[serde(default)]
+    pub rune_mods: Vec<String>,
+    #[serde(default)]
+    pub crafted_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
+    #[serde(default)]
+    pub augment_sockets: u8,
+    #[serde(default)]
+    pub has_socket_bound_augment: bool,
+    #[serde(default)]
+    pub has_usable_augment_socket: bool,
+    #[serde(default)]
+    pub astrid_socketed: bool,
     #[serde(default)]
     pub granted_skills: Vec<String>,
     pub seller_account: Option<String>,
@@ -1051,8 +1063,194 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
         let fractured_mods = extract_mod_arr("fracturedMods");
         let desecrated_mods = extract_mod_arr("desecratedMods");
         let enchant_mods = extract_mod_arr("enchantMods");
-        let explicit_mods = extract_mod_arr("explicitMods");
+        let rune_mods = extract_mod_arr("runeMods");
+        let mut crafted_mods = extract_mod_arr("craftedMods");
+        let mut explicit_mods: Vec<String> = Vec::new();
+        if let Some(arr) = item.get("explicitMods").and_then(Value::as_array) {
+            for v in arr {
+                let Some(raw) = v.as_str().or_else(|| {
+                    v.get("description")
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                }) else {
+                    continue;
+                };
+                let cleaned = clean_trade2_mod_markup(raw);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let is_crafted = v
+                    .pointer("/flags/crafted")
+                    .and_then(Value::as_bool)
+                    .or_else(|| v.get("crafted").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if is_crafted {
+                    crafted_mods.push(cleaned);
+                } else {
+                    explicit_mods.push(cleaned);
+                }
+            }
+        }
         let fractured = fractured || !fractured_mods.is_empty();
+
+        let rune_socket_indices: Vec<usize> = item
+            .get("sockets")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.get("type")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("rune"))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let augment_sockets = rune_socket_indices.len().min(usize::from(u8::MAX)) as u8;
+        let is_astrid_text = |text: &str| -> bool {
+            let low = text.to_lowercase();
+            low.contains("astrid's creativity")
+                || low.contains("astrids creativity")
+                || low.contains("additional crafted modifier")
+                || low.contains("изобретательность астрид")
+                || low.contains("дополнительное ремесленное свойство")
+                || low.contains("дополнительный ремесленный модификатор")
+        };
+        let is_socket_bound_text = |text: &str| -> bool {
+            let low = text.to_lowercase();
+            low.contains("cannot be retrieved or replaced")
+                || low.contains("cannot be replaced")
+                || low.contains("socket-bound")
+                || low.contains("socket bound")
+                || low.contains("serle's triumph")
+                || low.contains("serles triumph")
+                || low.contains("thrud's might")
+                || low.contains("thruds might")
+                || low.contains("привязано к гнезду")
+                || low.contains("привязан к гнезду")
+                || low.contains("привязаны к гнезду")
+                || low.contains("нельзя извлечь или заменить")
+                || low.contains("нельзя заменить")
+                || low.contains("не может быть заменен")
+                || low.contains("не может быть заменён")
+        };
+        let mut astrid_socketed = rune_mods.iter().any(|m| is_astrid_text(m));
+        let rune_has_bound = rune_mods.iter().any(|m| is_socket_bound_text(m));
+        let sock_items = item.get("socketedItems").and_then(Value::as_array);
+        let mut occupied_rune_indices: Vec<usize> = Vec::new();
+        let mut unindexed_rune_items = 0usize;
+        let mut bound_count = 0usize;
+        if let Some(sock_items) = sock_items {
+            for si in sock_items {
+                // Match socketed item to its socket index when present; skip non-rune sockets
+                // (e.g. jewel / gem / abyss sockets).
+                let sock_idx = si
+                    .get("socket")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                if let Some(idx) = sock_idx {
+                    if !rune_socket_indices.contains(&idx) {
+                        continue;
+                    }
+                    if !occupied_rune_indices.contains(&idx) {
+                        occupied_rune_indices.push(idx);
+                    }
+                } else {
+                    if rune_socket_indices.is_empty() {
+                        continue;
+                    }
+                    unindexed_rune_items += 1;
+                }
+                let mut item_is_bound = false;
+                for key in ["baseType", "typeLine", "name", "descrText", "secDescrText"] {
+                    if let Some(s) = si.get(key).and_then(Value::as_str) {
+                        if is_astrid_text(s) {
+                            astrid_socketed = true;
+                        }
+                        if is_socket_bound_text(s) {
+                            item_is_bound = true;
+                        }
+                    }
+                }
+                for mod_field in [
+                    "explicitMods",
+                    "runeMods",
+                    "implicitMods",
+                    "enchantMods",
+                    "fracturedMods",
+                ] {
+                    if let Some(arr) = si.get(mod_field).and_then(Value::as_array) {
+                        for m in arr.iter().filter_map(Value::as_str) {
+                            if is_astrid_text(m) {
+                                astrid_socketed = true;
+                            }
+                            if is_socket_bound_text(m) {
+                                item_is_bound = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(props) = si.get("properties").and_then(Value::as_array) {
+                    for prop in props {
+                        if let Some(name) = prop.get("name").and_then(Value::as_str) {
+                            if is_astrid_text(name) {
+                                astrid_socketed = true;
+                            }
+                            if is_socket_bound_text(name) {
+                                item_is_bound = true;
+                            }
+                        }
+                        if let Some(vals) = prop.get("values").and_then(Value::as_array) {
+                            for pair in vals {
+                                if let Some(v) = pair
+                                    .as_array()
+                                    .and_then(|p| p.first())
+                                    .and_then(Value::as_str)
+                                {
+                                    if is_astrid_text(v) {
+                                        astrid_socketed = true;
+                                    }
+                                    if is_socket_bound_text(v) {
+                                        item_is_bound = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if item_is_bound {
+                    bound_count += 1;
+                }
+            }
+        }
+        let total_sockets = usize::from(augment_sockets);
+        let filled_from_items =
+            (occupied_rune_indices.len() + unindexed_rune_items).min(total_sockets);
+        let (has_socket_bound_augment, has_usable_augment_socket) = if filled_from_items > 0 {
+            let effective_bound = if bound_count == 0 && rune_has_bound {
+                1.min(filled_from_items)
+            } else {
+                bound_count.min(filled_from_items)
+            };
+            let empty_sockets = total_sockets.saturating_sub(filled_from_items);
+            let replaceable_socketed = filled_from_items.saturating_sub(effective_bound);
+            (
+                effective_bound > 0 || rune_has_bound,
+                !astrid_socketed && (empty_sockets + replaceable_socketed) > 0,
+            )
+        } else if !rune_mods.is_empty() {
+            // Trade2 payload reported `runeMods` without `socketedItems` metadata (e.g.
+            // Thrud's Might "Can roll Destruction modifiers"): conservatively treat filled
+            // unknown rune sockets as not proven usable (matching clipboard parsing).
+            (rune_has_bound, false)
+        } else {
+            (
+                rune_has_bound,
+                !astrid_socketed && total_sockets > 0 && !rune_has_bound,
+            )
+        };
 
         let seller_account = listing
             .pointer("/account/name")
@@ -1074,7 +1272,13 @@ pub fn parse_trade2_fetch_response(json: &str) -> Result<Vec<TradeListingPreview
             fractured_mods,
             desecrated_mods,
             enchant_mods,
+            rune_mods,
+            crafted_mods,
             explicit_mods,
+            augment_sockets,
+            has_socket_bound_augment,
+            has_usable_augment_socket,
+            astrid_socketed,
             granted_skills,
             seller_account,
         });
@@ -1538,5 +1742,204 @@ mod tests {
         assert!(lots[0].price.is_none());
         assert!(validate_path_segment("..", "league").is_err());
         assert!(validate_path_segment("a/b", "league").is_err());
+    }
+
+    #[test]
+    fn parses_trade2_augment_sockets_astrid_and_socket_bound() {
+        let json = r#"{
+            "result": [
+                {
+                    "id": "open1",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Open Wand",
+                        "baseType": "Siphoning Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}],
+                        "runeMods": ["Adds 10 to 20 Fire Damage", "15% increased Ignite Chance"],
+                        "socketedItems": [
+                            {"socket": 0, "baseType": "Iron Rune", "explicitMods": ["Adds 10 to 20 Fire Damage"]}
+                        ]
+                    }
+                },
+                {
+                    "id": "astrid1",
+                    "listing": {"price": {"type": "~price", "amount": 3.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Astrid Wand",
+                        "baseType": "Siphoning Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}],
+                        "runeMods": ["Can have 1 additional Crafted Modifier"]
+                    }
+                },
+                {
+                    "id": "bound1",
+                    "listing": {"price": {"type": "~price", "amount": 1.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Bound Wand",
+                        "baseType": "Siphoning Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}],
+                        "socketedItems": [{
+                            "baseType": "Serle's Triumph",
+                            "descrText": "Place into an empty Rune Socket. Cannot be retrieved or replaced."
+                        }]
+                    }
+                },
+                {
+                    "id": "two_sock_one_bound_one_empty",
+                    "listing": {"price": {"type": "~price", "amount": 4.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Hybrid Staff",
+                        "baseType": "Voltaic Staff",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}, {"group": 0, "type": "rune"}],
+                        "socketedItems": [{
+                            "typeLine": "Serle's Triumph",
+                            "descrText": "Cannot be retrieved or replaced"
+                        }]
+                    }
+                },
+                {
+                    "id": "two_sock_one_bound_one_normal",
+                    "listing": {"price": {"type": "~price", "amount": 5.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Mixed Armour",
+                        "baseType": "Vile Robe",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}, {"group": 0, "type": "rune"}],
+                        "socketedItems": [
+                            {"baseType": "Serle's Triumph", "descrText": "Cannot be retrieved or replaced"},
+                            {"baseType": "Iron Rune", "explicitMods": ["+20% increased Armour"]}
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(json).unwrap();
+        assert_eq!(lots.len(), 5);
+        assert_eq!(lots[0].augment_sockets, 1);
+        assert!(!lots[0].astrid_socketed);
+        assert!(!lots[0].has_socket_bound_augment);
+        assert!(lots[0].has_usable_augment_socket);
+
+        assert_eq!(lots[1].augment_sockets, 1);
+        assert!(lots[1].astrid_socketed);
+        assert!(!lots[1].has_socket_bound_augment);
+        assert!(!lots[1].has_usable_augment_socket);
+
+        // 1-socket wand with Serle's Triumph -> empty=0, replaceable=0 -> has_usable=false
+        assert_eq!(lots[2].augment_sockets, 1);
+        assert!(!lots[2].astrid_socketed);
+        assert!(lots[2].has_socket_bound_augment);
+        assert!(!lots[2].has_usable_augment_socket);
+
+        // 2-socket staff with 1 Serle's Triumph + 1 empty socket -> has_usable=true
+        assert_eq!(lots[3].augment_sockets, 2);
+        assert!(!lots[3].astrid_socketed);
+        assert!(lots[3].has_socket_bound_augment);
+        assert!(lots[3].has_usable_augment_socket);
+
+        // 2-socket armour with 1 Serle's Triumph + 1 replaceable rune -> has_usable=true
+        assert_eq!(lots[4].augment_sockets, 2);
+        assert!(!lots[4].astrid_socketed);
+        assert!(lots[4].has_socket_bound_augment);
+        assert!(lots[4].has_usable_augment_socket);
+    }
+
+    #[test]
+    fn parse_trade2_sockets_rejects_jewel_sockets_and_unknown_filled_rune_mods() {
+        let json = r#"{
+            "result": [
+                {
+                    "id": "thrud-no-socketed-items",
+                    "listing": {"price": {"type": "~price", "amount": 4.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Destruction Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "rune"}],
+                        "runeMods": ["Can roll Destruction modifiers"]
+                    }
+                },
+                {
+                    "id": "jewel-socket-only",
+                    "listing": {"price": {"type": "~price", "amount": 2.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Jewel Belt",
+                        "baseType": "Heavy Belt",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "jewel"}]
+                    }
+                },
+                {
+                    "id": "jewel-plus-rune-indexed",
+                    "listing": {"price": {"type": "~price", "amount": 6.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Mixed Indexed",
+                        "baseType": "Withered Wand",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "sockets": [{"group": 0, "type": "jewel"}, {"group": 1, "type": "rune"}],
+                        "socketedItems": [
+                            {"socket": 0, "baseType": "Sapphire", "descrText": "Cannot be retrieved or replaced"}
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(json).unwrap();
+        assert_eq!(lots.len(), 3);
+
+        // Filled runeMods without socketedItems metadata -> conservatively NOT proven usable.
+        assert_eq!(lots[0].augment_sockets, 1);
+        assert!(!lots[0].has_usable_augment_socket);
+
+        // Jewel socket is NOT an augment/rune socket.
+        assert_eq!(lots[1].augment_sockets, 0);
+        assert!(!lots[1].has_usable_augment_socket);
+
+        // Socket 0 is a jewel socket (ignored), socket 1 is an empty rune socket -> usable.
+        assert_eq!(lots[2].augment_sockets, 1);
+        assert!(!lots[2].has_socket_bound_augment);
+        assert!(lots[2].has_usable_augment_socket);
+    }
+
+    #[test]
+    fn parse_trade2_preserves_structured_explicit_crafted_flag() {
+        let json = r#"{
+            "result": [
+                {
+                    "id": "structured-crafted",
+                    "listing": {"price": {"type": "~price", "amount": 3.0, "currency": "divine"}},
+                    "item": {
+                        "name": "Crafted Wand",
+                        "baseType": "Withered Wand",
+                        "ilvl": 81,
+                        "frameType": 2,
+                        "explicitMods": [
+                            {"description": "80% increased Spell Damage", "flags": {"crafted": true}},
+                            {"description": "20% increased Cast Speed", "flags": {"crafted": false}},
+                            "+10 to Intelligence"
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let lots = parse_trade2_fetch_response(json).unwrap();
+        assert_eq!(lots.len(), 1);
+        assert_eq!(lots[0].crafted_mods, vec!["80% increased Spell Damage"]);
+        assert_eq!(
+            lots[0].explicit_mods,
+            vec!["20% increased Cast Speed", "+10 to Intelligence"]
+        );
     }
 }

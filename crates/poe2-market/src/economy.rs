@@ -10,9 +10,10 @@ use crate::error::{MarketError, Result};
 const USER_AGENT: &str = "poe2-craft/0.1.0 (+https://github.com/UberMorgott/poe2-craft)";
 const DEFAULT_DIVINE_TO_EXALTED: f64 = 120.0;
 /// Live `poe.ninja` `PoE` 2 exchange overview categories: Omens live under `Ritual`,
-/// Abyssal Desecration bones under `Abyss`, Breach Catalysts optionally under `Breach`.
+/// Abyssal Desecration bones under `Abyss`, Breach Catalysts and Runes (`Astrid's Creativity`)
+/// optionally under `Breach` and `Runes`.
 const POE_NINJA_CATEGORIES: &[&str] = &["Currency", "Ritual", "Essences", "Abyss"];
-const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach"];
+const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach", "Runes"];
 
 /// Provenance of normalized market prices.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -188,6 +189,13 @@ pub fn default_fallback_prices(league: &str) -> MarketPrices {
         ("fracturing-orb", "Fracturing Orb", "Currency", 240.0),
         ("hinekoras-lock", "Hinekora's Lock", "Currency", 60_000.0),
         ("blessed-orb", "Blessed Orb", "Currency", 1.0),
+        ("artificers-orb", "Artificer's Orb", "Currency", 15.0),
+        (
+            "astrids-creativity",
+            "Astrid's Creativity",
+            "Runes",
+            1_500.0,
+        ),
         ("gnawed-jawbone", "Gnawed Jawbone", "Abyss", 3.0),
         ("preserved-jawbone", "Preserved Jawbone", "Abyss", 15.0),
         ("ancient-jawbone", "Ancient Jawbone", "Abyss", 220.0),
@@ -932,6 +940,11 @@ mod tests {
         assert_eq!(fallback.source, PriceSource::BuiltinFallback);
         assert!(fallback.price_in_exalted("Omen of Whittling").is_some());
         assert!(fallback.price_in_exalted("Fracturing Orb").is_some());
+        assert_eq!(fallback.price_in_exalted("artificers-orb"), Some(15.0));
+        assert_eq!(
+            fallback.price_in_exalted("astrids-creativity"),
+            Some(1_500.0)
+        );
 
         // Missing divine rate or unusable rows must fail rather than return an empty/synthetic rate.
         assert!(

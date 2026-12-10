@@ -68,13 +68,63 @@ pub struct SolverScratch {
     max_budget_buckets: usize,
 }
 
+impl Default for SolverScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SolverScratch {
-    /// Pre-allocates all solver buffers for `graph` and up to `max_budget_buckets` budget steps.
+    /// Creates an empty reusable workspace with zero heap allocations (`budget_dp` is lazy).
     #[must_use]
-    pub fn for_graph(graph: &CraftGraph, max_budget_buckets: usize) -> Self {
+    pub fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            prev_values: Vec::new(),
+            policy: Vec::new(),
+            safe: Vec::new(),
+            dist: Vec::new(),
+            tarjan_index: Vec::new(),
+            tarjan_lowlink: Vec::new(),
+            tarjan_on_stack: Vec::new(),
+            tarjan_stack: Vec::new(),
+            tarjan_frames: Vec::new(),
+            scc_nodes: Vec::new(),
+            scc_offsets: Vec::new(),
+            reachable: Vec::new(),
+            can_hit_goal: Vec::new(),
+            bfs_queue: Vec::new(),
+            visits: Vec::new(),
+            residual: Vec::new(),
+            next_residual: Vec::new(),
+            bicg_r0: Vec::new(),
+            bicg_p: Vec::new(),
+            bicg_v: Vec::new(),
+            bicg_t: Vec::new(),
+            bicg_rhs: Vec::new(),
+            bicg_x: Vec::new(),
+            policy_desec_offsets: Vec::new(),
+            policy_desec_probs: Vec::new(),
+            policy_scc_nodes: Vec::new(),
+            policy_scc_offsets: Vec::new(),
+            currency_totals: Vec::new(),
+            budget_dp: Vec::new(),
+            desecration: DesecrationScratch::default(),
+            num_states: 0,
+            max_budget_buckets: 0,
+        }
+    }
+
+    /// Resets logical state counts while retaining SSP buffer capacities; releases lazy `budget_dp`.
+    pub fn reset(&mut self) {
+        self.budget_dp = Vec::new();
+        self.max_budget_buckets = 0;
+    }
+
+    /// Computes total fixed-policy Desecration winner-probability cache slots needed for `graph`.
+    #[must_use]
+    fn required_policy_desec_cap(graph: &CraftGraph) -> usize {
         let n = graph.num_states();
-        let max_out = graph.max_outcomes_per_action();
-        let dp_len = (max_budget_buckets + 1).saturating_mul(n);
         let mut desec_cap = 0usize;
         for s in 0..n {
             let mut max_s_desec = 0usize;
@@ -88,48 +138,84 @@ impl SolverScratch {
             }
             desec_cap = desec_cap.saturating_add(max_s_desec);
         }
+        desec_cap
+    }
 
-        Self {
-            values: vec![0.0; n],
-            prev_values: vec![0.0; n],
-            policy: vec![ACTION_NONE; n],
-            safe: vec![false; n],
-            dist: vec![u32::MAX; n],
-            tarjan_index: vec![u32::MAX; n],
-            tarjan_lowlink: vec![0; n],
-            tarjan_on_stack: vec![false; n],
-            tarjan_stack: vec![0; n],
-            tarjan_frames: vec![TarjanFrame::default(); n],
-            scc_nodes: vec![0; n],
-            scc_offsets: vec![0; n + 1],
-            reachable: vec![false; n],
-            can_hit_goal: vec![false; n],
-            bfs_queue: vec![0; n],
-            visits: vec![0.0; n],
-            residual: vec![0.0; n],
-            next_residual: vec![0.0; n],
-            bicg_r0: vec![0.0; n],
-            bicg_p: vec![0.0; n],
-            bicg_v: vec![0.0; n],
-            bicg_t: vec![0.0; n],
-            bicg_rhs: vec![0.0; n],
-            bicg_x: vec![0.0; n],
-            policy_desec_offsets: vec![u32::MAX; n],
-            policy_desec_probs: vec![0.0; desec_cap],
-            policy_scc_nodes: vec![0; n],
-            policy_scc_offsets: vec![0; n + 1],
-            currency_totals: vec![0.0; graph.num_currencies()],
-            budget_dp: vec![0.0; dp_len],
-            desecration: DesecrationScratch::with_capacity(max_out),
-            num_states: n,
-            max_budget_buckets,
+    /// Ensures SSP, Breakdown, Risk, and Desecration buffers fit `graph`, reusing existing
+    /// capacities across growing LAO* graphs while keeping `budget_dp` lazy (0 bytes allocated).
+    pub fn prepare_for_graph(&mut self, graph: &CraftGraph) {
+        let n = graph.num_states();
+        let max_desec = graph.max_desecration_outcomes();
+        let desec_cap = Self::required_policy_desec_cap(graph);
+        let num_cur = graph.num_currencies();
+
+        if self.num_states < n {
+            self.values.resize(n, 0.0);
+            self.prev_values.resize(n, 0.0);
+            self.policy.resize(n, ACTION_NONE);
+            self.safe.resize(n, false);
+            self.dist.resize(n, u32::MAX);
+            self.tarjan_index.resize(n, u32::MAX);
+            self.tarjan_lowlink.resize(n, 0);
+            self.tarjan_on_stack.resize(n, false);
+            self.tarjan_stack.resize(n, 0);
+            self.tarjan_frames.resize(n, TarjanFrame::default());
+            self.scc_nodes.resize(n, 0);
+            self.scc_offsets.resize(n + 1, 0);
+            self.reachable.resize(n, false);
+            self.can_hit_goal.resize(n, false);
+            self.bfs_queue.resize(n, 0);
+            self.visits.resize(n, 0.0);
+            self.residual.resize(n, 0.0);
+            self.next_residual.resize(n, 0.0);
+            self.bicg_r0.resize(n, 0.0);
+            self.bicg_p.resize(n, 0.0);
+            self.bicg_v.resize(n, 0.0);
+            self.bicg_t.resize(n, 0.0);
+            self.bicg_rhs.resize(n, 0.0);
+            self.bicg_x.resize(n, 0.0);
+            self.policy_desec_offsets.resize(n, u32::MAX);
+            self.policy_scc_nodes.resize(n, 0);
+            self.policy_scc_offsets.resize(n + 1, 0);
+            self.num_states = n;
         }
+        if self.policy_desec_probs.len() < desec_cap {
+            self.policy_desec_probs.resize(desec_cap, 0.0);
+        }
+        if self.currency_totals.len() < num_cur {
+            self.currency_totals.resize(num_cur, 0.0);
+        }
+        self.desecration.ensure_capacity(max_desec);
+    }
+
+    /// Lazily ensures `budget_dp` has capacity for `(buckets + 1) * num_states` entries.
+    /// Zero allocations when already sized sufficiently.
+    pub fn ensure_budget_dp_capacity(&mut self, num_states: usize, buckets: usize) {
+        let required = buckets.saturating_add(1).saturating_mul(num_states);
+        if self.budget_dp.len() < required {
+            self.budget_dp.resize(required, 0.0);
+        }
+        if self.max_budget_buckets < buckets {
+            self.max_budget_buckets = buckets;
+        }
+    }
+
+    /// Pre-allocates solver buffers for `graph` and optional `max_budget_buckets` budget steps.
+    /// Passing `max_budget_buckets == 0` keeps `budget_dp` completely lazy (0 bytes allocated).
+    #[must_use]
+    pub fn for_graph(graph: &CraftGraph, max_budget_buckets: usize) -> Self {
+        let mut scratch = Self::new();
+        scratch.prepare_for_graph(graph);
+        if max_budget_buckets > 0 {
+            scratch.ensure_budget_dp_capacity(graph.num_states(), max_budget_buckets);
+        }
+        scratch
     }
 
     #[must_use]
     pub fn can_fit_graph(&self, graph: &CraftGraph) -> bool {
         self.num_states >= graph.num_states()
-            && self.desecration.capacity() >= graph.max_outcomes_per_action()
+            && self.desecration.capacity() >= graph.max_desecration_outcomes()
     }
 
     #[must_use]
@@ -142,6 +228,19 @@ impl SolverScratch {
         self.can_fit_graph(graph)
             && self.max_budget_buckets >= buckets
             && self.budget_dp.len() >= (buckets + 1).saturating_mul(graph.num_states())
+    }
+
+    /// Allocated length of the lazy `budget_dp` table (0 until `solve_budget_risk` or
+    /// `for_graph(..., buckets > 0)`).
+    #[must_use]
+    pub fn budget_dp_len(&self) -> usize {
+        self.budget_dp.len()
+    }
+
+    /// Allocated capacity of the internal Desecration scratch workspace.
+    #[must_use]
+    pub fn desecration_capacity(&self) -> usize {
+        self.desecration.capacity()
     }
 
     /// Optimal state values populated by the most recent `solve_ssp`.

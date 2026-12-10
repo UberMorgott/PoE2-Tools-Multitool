@@ -2315,6 +2315,102 @@ mod tests {
             "free self-loop with 1e-18 exit must not cancel to 0; got {}",
             bud8.prob_within_budget
         );
+
+        // 9. Cyclic multi-state SCC containing DesecrationChoose3Echo with high retry weight
+        //    must converge cleanly (SCC linear-solver residual must not trigger false PI cycling).
+        let cyclic_desec = CraftGraph {
+            states: blank_states(5), // 0=hub, 1=step1, 2=desec_state, 3=brick->hub, 4=GOAL
+            is_goal: vec![false, false, false, false, true],
+            salvage_value: vec![NO_SALVAGE; 5],
+            state_action_offsets: vec![0, 1, 2, 3, 4, 4],
+            actions: vec![
+                // 0 -> 1 (cost 15.0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 1,
+                },
+                // 1 -> 0.90*hub + 0.10*desec (cost 20.0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 1,
+                    outcome_end: 3,
+                },
+                // 2 -> DesecrationChoose3Echo over {GOAL w=1, brick w=5, brick w=5, hub w=5} (cost 30.0)
+                Action {
+                    kind: ActionKind::DesecrationChoose3Echo,
+                    currency_id: CurrencyId(2),
+                    currency_qty: 1.0,
+                    outcome_start: 3,
+                    outcome_end: 7,
+                },
+                // 3 -> hub (cost 1.0)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(3),
+                    currency_qty: 1.0,
+                    outcome_start: 7,
+                    outcome_end: 8,
+                },
+            ],
+            outcomes: vec![
+                Outcome {
+                    next_state: 1,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 0.90,
+                },
+                Outcome {
+                    next_state: 2,
+                    weight: 0.10,
+                },
+                Outcome {
+                    next_state: 4,
+                    weight: 1.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 5.0,
+                },
+                Outcome {
+                    next_state: 3,
+                    weight: 5.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 5.0,
+                },
+                Outcome {
+                    next_state: 0,
+                    weight: 1.0,
+                },
+            ],
+            currency_costs: vec![15.0, 20.0, 30.0, 1.0],
+            start_state: 0,
+            goal_state: 4,
+        };
+        let mut sc9 = SolverScratch::for_graph(&cyclic_desec, 4);
+        let neutral9 = solve_ssp(&cyclic_desec, 0.0, SspConfig::default(), &mut sc9).unwrap();
+        let sol9 = solve_risk_sensitive_ssp(
+            &cyclic_desec,
+            0.5 / neutral9.expected_cost,
+            0.0,
+            SspConfig::default(),
+            &mut sc9,
+        )
+        .unwrap();
+        assert!(sol9.certainty_equivalent_cost.is_finite());
+        assert!(
+            sol9.iterations <= 16,
+            "cyclic Desecration risk SSP must not cycle on solver noise; took {} iters",
+            sol9.iterations
+        );
     }
 
     #[test]

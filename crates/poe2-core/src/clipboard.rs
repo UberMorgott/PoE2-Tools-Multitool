@@ -13,6 +13,7 @@ pub enum ModLineKind {
     Rune,
     Fractured,
     Desecrated,
+    Crafted,
 }
 
 /// Single modifier line extracted from clipboard text (with trailing tag stripped).
@@ -24,6 +25,7 @@ pub struct ParsedModLine {
 
 /// Parsed representation of a `PoE` 2 item copied via `Ctrl+C`.
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ParsedClipboardItem {
     pub item_class: String,
     pub rarity: Option<Rarity>,
@@ -35,6 +37,12 @@ pub struct ParsedClipboardItem {
     pub corrupted: bool,
     pub mirrored: bool,
     pub unidentified: bool,
+    #[serde(default)]
+    pub augment_sockets: u8,
+    #[serde(default)]
+    pub has_socket_bound_augment: bool,
+    #[serde(default)]
+    pub has_open_augment_socket: bool,
     pub mods: Vec<ParsedModLine>,
 }
 
@@ -120,6 +128,8 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
 
     let mut item_level = None;
     let mut stack_size = None;
+    let mut augment_sockets = 0u8;
+    let mut has_socket_bound_augment = false;
     let mut corrupted = false;
     let mut mirrored = false;
     let mut unidentified = false;
@@ -131,6 +141,12 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         }
         if let Some(ilvl) = extract_item_level(section) {
             item_level = Some(ilvl);
+        }
+        if let Some(sockets) = extract_augment_sockets(section) {
+            augment_sockets = augment_sockets.max(sockets);
+        }
+        if section.iter().any(|&line| is_socket_bound_line(line)) {
+            has_socket_bound_augment = true;
         }
         if section.len() == 1 {
             match section[0] {
@@ -162,6 +178,12 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         }
     }
 
+    // PoE 2 Ctrl+C omits rune descriptions ("cannot be retrieved or replaced") and merges
+    // identical rune lines, so only a provably empty socket (no `(rune)` lines) is usable.
+    let has_any_rune_mod = mods.iter().any(|m| m.kind == ModLineKind::Rune);
+    let has_open_augment_socket =
+        augment_sockets > 0 && !has_any_rune_mod && !has_socket_bound_augment;
+
     Ok(ParsedClipboardItem {
         item_class,
         rarity,
@@ -173,6 +195,9 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         corrupted,
         mirrored,
         unidentified,
+        augment_sockets,
+        has_socket_bound_augment,
+        has_open_augment_socket,
         mods,
     })
 }
@@ -243,6 +268,67 @@ fn extract_item_level(section: &[&str]) -> Option<u8> {
             && let Ok(v) = rest.trim().parse::<u8>()
         {
             return Some(v);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff a rune modifier line belongs to `Astrid's Creativity` (EN or RU).
+#[must_use]
+pub fn is_astrids_creativity_rune_line(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("astrid's creativity")
+        || low.contains("astrids creativity")
+        || low.contains("additional crafted modifier")
+        || text.contains("Изобретательность Астрид")
+        || text.contains("изобретательность астрид")
+        || text.contains("дополнительное ремесленное свойство")
+        || text.contains("дополнительный ремесленный модификатор")
+}
+
+/// Returns `true` iff a clipboard/item line indicates a socket-bound augment that cannot be replaced.
+#[must_use]
+pub fn is_socket_bound_line(line: &str) -> bool {
+    let low = line.to_lowercase();
+    low.contains("cannot be retrieved or replaced")
+        || low.contains("cannot be replaced")
+        || low.contains("socket-bound")
+        || low.contains("socket bound")
+        || low.contains("serle's triumph")
+        || low.contains("serles triumph")
+        || low.contains("thrud's might")
+        || low.contains("thruds might")
+        || low.contains("привязано к гнезду")
+        || low.contains("привязан к гнезду")
+        || low.contains("привязаны к гнезду")
+        || low.contains("нельзя извлечь или заменить")
+        || low.contains("нельзя заменить")
+        || low.contains("не может быть заменен")
+        || low.contains("не может быть заменён")
+}
+
+fn extract_augment_sockets(section: &[&str]) -> Option<u8> {
+    for &line in section {
+        if let Some(rest) = line
+            .strip_prefix("Sockets:")
+            .or_else(|| line.strip_prefix("Гнёзда:"))
+            .or_else(|| line.strip_prefix("Гнезда:"))
+        {
+            let count = rest
+                .split(|c: char| c.is_whitespace() || c == '-')
+                .filter(|tok| {
+                    let t = tok.trim();
+                    t.eq_ignore_ascii_case("S")
+                        || t.eq_ignore_ascii_case("A")
+                        || t.starts_with("S(")
+                        || t.starts_with("s(")
+                        || t.starts_with("A(")
+                        || t.starts_with("a(")
+                })
+                .count();
+            if count > 0 {
+                return Some(count.min(usize::from(u8::MAX)) as u8);
+            }
         }
     }
     None
@@ -377,6 +463,10 @@ fn classify_mod_line(line: &str) -> ParsedModLine {
         (" (desecrated)", ModLineKind::Desecrated),
         (" (осквернённый)", ModLineKind::Desecrated),
         (" (оскверненный)", ModLineKind::Desecrated),
+        (" (crafted)", ModLineKind::Crafted),
+        (" (ремесленное)", ModLineKind::Crafted),
+        (" (ремесленный)", ModLineKind::Crafted),
+        (" (создано)", ModLineKind::Crafted),
         (" (implicit)", ModLineKind::Implicit),
         (" (собственный)", ModLineKind::Implicit),
         (" (enchant)", ModLineKind::Enchant),
@@ -441,6 +531,7 @@ Corrupted\r\n";
         assert_eq!(parsed.stack_size, None);
         assert!(parsed.corrupted);
         assert!(!parsed.mirrored);
+        assert!(parsed.has_open_augment_socket);
         assert_eq!(
             parsed.mods,
             vec![
@@ -553,5 +644,114 @@ Item Level: 80
                 kind: ModLineKind::Explicit,
             }]
         );
+    }
+
+    #[test]
+    fn parses_astrids_creativity_rune_lines_en_and_ru() {
+        let wand_en = "\
+Item Class: Wands
+Rarity: Rare
+Storm Weaver
+Siphoning Wand
+--------
+Sockets: S
+--------
+Item Level: 82
+--------
+Can have 1 additional Crafted Modifier (rune)
+--------
+84% increased Spell Damage
+";
+        let parsed_en = parse_clipboard_item(wand_en).unwrap();
+        assert!(!parsed_en.has_open_augment_socket);
+        assert!(parsed_en.mods.iter().any(|m| {
+            m.kind == ModLineKind::Rune && m.text.contains("additional Crafted Modifier")
+        }));
+
+        let wand_ru = "\
+Класс предмета: Жезлы
+Редкость: Редкий
+Ткач бурь
+Вытягивающий жезл
+--------
+Гнёзда: S
+--------
+Уровень предмета: 82
+--------
+Изобретательность Астрид: может иметь 1 дополнительное ремесленное свойство (руна)
+--------
+84% увеличение урона от чар
+";
+        let parsed_ru = parse_clipboard_item(wand_ru).unwrap();
+        assert_eq!(parsed_ru.augment_sockets, 1);
+        assert!(!parsed_ru.has_open_augment_socket);
+        assert!(parsed_ru.mods.iter().any(|m| {
+            m.kind == ModLineKind::Rune && m.text.contains("Изобретательность Астрид")
+        }));
+    }
+
+    #[test]
+    fn filled_unknown_rune_socket_is_conservative_and_socket_bound_is_detected() {
+        let filled_unknown_rune_wand = "\
+Item Class: Wands
+Rarity: Rare
+Ember Spire
+Siphoning Wand
+--------
+Sockets: S
+--------
+Item Level: 82
+--------
+Adds 10 to 20 Fire Damage (rune)
+15% increased Ignite Chance (rune)
+--------
+84% increased Spell Damage
+";
+        let parsed = parse_clipboard_item(filled_unknown_rune_wand).unwrap();
+        assert_eq!(parsed.augment_sockets, 1);
+        assert!(!parsed.has_socket_bound_augment);
+        assert!(
+            !parsed.has_open_augment_socket,
+            "filled unknown rune socket on Ctrl+C must NOT claim has_open_augment_socket=true"
+        );
+
+        let bound_en = "\
+Item Class: Wands
+Rarity: Rare
+Bound Spire
+Siphoning Wand
+--------
+Sockets: S
+--------
+Item Level: 82
+--------
+Serle's Triumph: Cannot be retrieved or replaced (rune)
+";
+        let parsed_bound_en = parse_clipboard_item(bound_en).unwrap();
+        assert_eq!(parsed_bound_en.augment_sockets, 1);
+        assert!(parsed_bound_en.has_socket_bound_augment);
+        assert!(!parsed_bound_en.has_open_augment_socket);
+
+        let bound_ru = "\
+Класс предмета: Жезлы
+Редкость: Редкий
+Привязанный шпиль
+Вытягивающий жезл
+--------
+Гнёзда: S
+--------
+Уровень предмета: 82
+--------
+Нельзя извлечь или заменить: +15% увеличение урона от чар (руна)
+";
+        let parsed_bound_ru = parse_clipboard_item(bound_ru).unwrap();
+        assert_eq!(parsed_bound_ru.augment_sockets, 1);
+        assert!(parsed_bound_ru.has_socket_bound_augment);
+        assert!(!parsed_bound_ru.has_open_augment_socket);
+
+        assert!(is_socket_bound_line("Cannot be retrieved or replaced"));
+        assert!(is_socket_bound_line("Socket-bound"));
+        assert!(is_socket_bound_line("Не может быть заменен"));
+        assert!(is_socket_bound_line("Привязано к гнезду"));
     }
 }

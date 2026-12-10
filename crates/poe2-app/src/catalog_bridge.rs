@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use poe2_core::{
-    AffixDef, AffixGroupReq, AffixId, AffixSlot, AffixSpecial, GoalSpec, ItemFlags, ItemKey,
-    LichTarget, ModLineKind, ModRequirement, ParsedClipboardItem, Provenance, Rarity, RuleProfile,
-    parse_clipboard_item,
+    AffixDef, AffixGroupReq, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, GoalSpec,
+    ItemFlags, ItemKey, LichTarget, ModLineKind, ModRequirement, ParsedClipboardItem, Provenance,
+    Rarity, RuleProfile, is_astrids_creativity_rune_line, parse_clipboard_item,
 };
 use poe2_data::{
     BaseItemRecord, CatalogData, ModRecord, ModStatBound, ResolvedWeight, WeightConfidence,
@@ -223,6 +223,70 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
     },
 ];
 
+/// Returns the maximum number of natural `Artificer's Orb` augment sockets for `class_id` (`0` for
+/// non-socketable classes such as Rings, Amulets, Belts, Quivers, Jewels, Charms, and Flasks;
+/// `1` for one-handed weapons, Wands, Sceptres, Foci, Shields, Helmets, Gloves, and Boots;
+/// `2` for two-handed weapons and Body Armours).
+#[must_use]
+pub fn item_class_max_augment_sockets(class_id: &str) -> u8 {
+    const TWO_SOCKET_CLASSES: &[&str] = &[
+        "Body Armour",
+        "BodyArmour",
+        "Staff",
+        "Bow",
+        "Crossbow",
+        "Warstaff",
+        "Quarterstaff",
+        "TwoHandSword",
+        "Two Hand Sword",
+        "TwoHandAxe",
+        "Two Hand Axe",
+        "TwoHandMace",
+        "Two Hand Mace",
+        "Talisman",
+    ];
+    const ONE_SOCKET_CLASSES: &[&str] = &[
+        "Wand",
+        "Sceptre",
+        "Focus",
+        "Helmet",
+        "Gloves",
+        "Boots",
+        "Shield",
+        "OneHandSword",
+        "OneHandAxe",
+        "OneHandMace",
+        "One Hand Sword",
+        "One Hand Axe",
+        "One Hand Mace",
+        "Spear",
+        "Flail",
+        "Claw",
+        "Dagger",
+    ];
+    let trimmed = class_id.trim();
+    if TWO_SOCKET_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(trimmed))
+    {
+        2
+    } else {
+        u8::from(
+            ONE_SOCKET_CLASSES
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(trimmed)),
+        )
+    }
+}
+
+/// Returns `true` iff `class_id` is socketable equipment that can hold `Astrid's Creativity` rune
+/// (`+1` max crafted/alloy modifier; `PoE` 2 `0.5.3`). Rings, Amulets, Belts, Quivers,
+/// Jewels, Charms, and Flasks do not have augment sockets (Sceptres DO support augment sockets).
+#[must_use]
+pub fn item_class_supports_astrid(class_id: &str) -> bool {
+    item_class_max_augment_sockets(class_id) > 0
+}
+
 /// Looks up a craftable item class specification by canonical ID, English/Russian name, or alias.
 #[must_use]
 pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
@@ -394,6 +458,7 @@ pub struct SolveGroupReqInput {
 
 /// Custom entry base offer supplied by the user (or substituted from Trade2 preview).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CustomEntryOfferInput {
     pub id: String,
     pub name_en: String,
@@ -409,6 +474,16 @@ pub struct CustomEntryOfferInput {
     pub price_ex: f64,
     #[serde(default = "default_true")]
     pub repeatable: bool,
+    #[serde(default)]
+    pub astrid_socketed: bool,
+    #[serde(default)]
+    pub has_open_augment_socket: bool,
+    #[serde(default = "default_true")]
+    pub can_add_augment_socket: bool,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// Exact Trade2 search filter matching a Break-Even candidate offer.
@@ -446,6 +521,7 @@ pub struct CurrentAffixInput {
 
 /// Optional starting item state (e.g. from `Ctrl+C` clipboard parser).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CurrentItemInput {
     pub rarity: Rarity,
     #[serde(default)]
@@ -458,6 +534,12 @@ pub struct CurrentItemInput {
     pub corrupted: bool,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub astrid_socketed: bool,
+    #[serde(default)]
+    pub has_open_augment_socket: bool,
+    #[serde(default = "default_true")]
+    pub can_add_augment_socket: bool,
 }
 
 /// Request body for `POST /api/solve`.
@@ -515,6 +597,9 @@ pub struct SolveRequest {
     /// Opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`).
     #[serde(default)]
     pub allow_legacy_omens: bool,
+    /// Allow socketing `Astrid's Creativity` rune (`+1` crafted/alloy mod cap on socketable equipment; 0.5.3).
+    #[serde(default)]
+    pub allow_astrids_creativity: bool,
     #[serde(default = "default_true")]
     pub auto_ilvl: bool,
     #[serde(default = "default_true")]
@@ -628,7 +713,7 @@ const fn default_max_states() -> usize {
 }
 
 /// Scales the wall-clock LAO* build guard to the requested state budget in release builds
-/// (`10s / 25s / 60s / 120s`), while keeping debug test builds unlimited for determinism.
+/// (`10s / 25s / 60s / 120s / 180s`), while keeping debug test builds unlimited for determinism.
 #[must_use]
 pub(crate) const fn build_ms_for_max_states(clamped_max_states: usize) -> u64 {
     if cfg!(debug_assertions) {
@@ -639,8 +724,10 @@ pub(crate) const fn build_ms_for_max_states(clamped_max_states: usize) -> u64 {
         25_000
     } else if clamped_max_states <= 48_000 {
         60_000
-    } else {
+    } else if clamped_max_states <= 96_000 {
         120_000
+    } else {
+        180_000
     }
 }
 
@@ -1935,6 +2022,23 @@ fn build_currency_dtos(
         });
     }
 
+    // Ensure `Astrid's Creativity` rune (`Runes` category) is always exposed in Wallet / UI DTOs.
+    if seen_ids.insert("astrids-creativity".to_owned()) {
+        let (price_ex, price_div, price_status) =
+            resolve_quote("astrids-creativity", "Astrid's Creativity");
+        out.push(CatalogCurrencyDto {
+            id: "astrids-creativity".to_owned(),
+            base_item_id: "Metadata/Items/SoulCores/AstridsCreativity".to_owned(),
+            name_en: "Astrid's Creativity".to_owned(),
+            name_ru: "Изобретательность Астрид".to_owned(),
+            category: "Runes".to_owned(),
+            icon_file: None,
+            price_ex,
+            price_div,
+            price_status,
+        });
+    }
+
     out.sort_by(|a, b| {
         currency_sort_rank(a)
             .cmp(&currency_sort_rank(b))
@@ -2050,6 +2154,8 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
         "orb-of-chance" => (0, 21),
         "blessed-orb" => (0, 22),
         "hinekoras-lock" => (0, 23),
+        "astrids-creativity" => (0, 24),
+        "artificers-orb" => (0, 25),
         "omen-of-sinistral-exaltation" => (1, 1),
         "omen-of-dextral-exaltation" => (1, 2),
         "omen-of-greater-exaltation" => (1, 3),
@@ -2089,6 +2195,7 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
             "Omens" => (1, 100),
             "Abyss" => (2, 100),
             "Breach" => (2, 150),
+            "Runes" => (2, 175),
             "Essences" => (3, 100),
             _ => (4, 100),
         },
@@ -2155,6 +2262,13 @@ pub fn resolve_action_icon_for_class<S: std::hash::BuildHasher>(
         "fracturing_orb" => Some("fracturing-orb"),
         "divine" => Some("divine-orb"),
         "lock_reject_reset" => Some("blessed-orb"),
+        "socket_astrids_creativity" => {
+            if currency_icons.contains_key("astrids-creativity") {
+                Some("astrids-creativity")
+            } else {
+                Some("artificers-orb")
+            }
+        }
         "abyssal_desecration" | "resolve_desecration_roll" => Some(preserved_bone_slug),
         "abyssal_echoes_desecration" => Some("omen-of-abyssal-echoes"),
         id if id.starts_with("hinekora_lock_") => Some("hinekoras-lock"),
@@ -2230,6 +2344,7 @@ fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) ->
             "orb-of-alchemy" => prices.price_in_exalted("alchemy"),
             "orb-of-transmutation" => prices.price_in_exalted("transmute"),
             "orb-of-augmentation" => prices.price_in_exalted("augment"),
+            "artificers-orb" => prices.price_in_exalted("artificers"),
             _ => None,
         })
 }
@@ -2366,6 +2481,14 @@ pub fn market_to_price_table_for_class(
         omen_dextral_alchemy: get(&["omen-of-dextral-alchemy"], def.omen_dextral_alchemy),
         hinekoras_lock: get(&["hinekoras-lock", "hinekora-s-lock"], def.hinekoras_lock),
         blessed_orb: get(&["blessed-orb", "blessed"], def.blessed_orb),
+        artificers_orb: get(
+            &["artificers-orb", "artificers", "Artificer's Orb"],
+            def.artificers_orb,
+        ),
+        astrids_creativity: get(
+            &["astrids-creativity", "Astrid's Creativity"],
+            def.astrids_creativity,
+        ),
         catalysts: {
             let mut arr = def.catalysts;
             for kind in CatalystKind::ALL {
@@ -2436,6 +2559,8 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::OmenDextralAlchemy => "omen-of-dextral-alchemy",
         CraftCurrency::HinekorasLock => "hinekoras-lock",
         CraftCurrency::BlessedOrb => "blessed-orb",
+        CraftCurrency::ArtificersOrb => "artificers-orb",
+        CraftCurrency::AstridsCreativity => "astrids-creativity",
         CraftCurrency::Catalyst(kind) => kind.slug(),
         CraftCurrency::Essence(_) => "essence",
         CraftCurrency::EntryBase(_) => "entry-base",
@@ -3045,6 +3170,21 @@ pub fn build_solve_inputs_for_base_at_ilvl(
                 }
             })
             .collect();
+        if o.corrupted || o.mirrored {
+            continue;
+        }
+        let offer_supports_astrid = item_class_supports_astrid(class_spec.id);
+        let offer_socket_state = if o.astrid_socketed && offer_supports_astrid {
+            AugmentSocketState::AstridSocketed
+        } else if !offer_supports_astrid {
+            AugmentSocketState::CanAddSocket
+        } else if o.has_open_augment_socket {
+            AugmentSocketState::UsableSocket
+        } else if o.can_add_augment_socket {
+            AugmentSocketState::CanAddSocket
+        } else {
+            AugmentSocketState::CannotSocket
+        };
         entry_bases.push(EntryBaseOffer {
             id: o.id.clone(),
             name_en: o.name_en.clone(),
@@ -3056,13 +3196,20 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             repeatable: o.repeatable,
             requires_trade: true,
             symbolic_only: false,
+            augment_socket_state: offer_socket_state,
         });
     }
 
     // Encode optional current item (`Ctrl+C`) into `ItemKey` + `AffixDef` table with exact
     // `roll_class` against goal thresholds and multi-family exclusion validation.
     let (current_item, current_item_affixes) = if let Some(ref cur) = req.current_item {
-        encode_current_item(cur, &solver_families, &roll_thresholds)?
+        encode_current_item(
+            cur,
+            class_spec.id,
+            class_spec.name_ru,
+            &solver_families,
+            &roll_thresholds,
+        )?
     } else {
         (None, Vec::new())
     };
@@ -3088,6 +3235,8 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         rule_profile: req.rule_profile,
         allow_hinekora_lock: req.allow_hinekora_lock,
         has_rerollable_implicit,
+        allow_astrids_creativity: req.allow_astrids_creativity
+            && item_class_supports_astrid(class_spec.id),
         allow_catalysing: req.allow_catalysing && matches!(class_spec.id, "Ring" | "Amulet"),
         catalyst_weight_mult: 5.0,
         allow_legacy_omens: req.allow_legacy_omens,
@@ -3115,13 +3264,21 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             "salvage_good_miss_ex must be finite and non-negative".to_owned(),
         ));
     }
-    let clamped_max_states = req.max_states.clamp(256, 96_000);
+    let clamped_max_states = req.max_states.clamp(256, 256_000);
     let max_build_ms = build_ms_for_max_states(clamped_max_states);
+    let max_outcomes = if clamped_max_states <= 48_000 {
+        12_000_000
+    } else if clamped_max_states <= 96_000 {
+        18_000_000
+    } else {
+        32_000_000
+    };
     let config = CraftSolveConfig {
         budget: budget_ex,
         budget_buckets: 80,
         trade_time_penalty: req.trade_time_penalty.max(0.0),
         max_states: clamped_max_states,
+        max_outcomes,
         max_build_ms,
         mc_rollouts: req.mc_rollouts.clamp(500, 30_000),
         mc_seed: 0x5EED_CAFE_1234_5678,
@@ -3879,6 +4036,7 @@ fn build_default_entry_offers(
         repeatable: true,
         requires_trade: true,
         symbolic_only: false,
+        augment_socket_state: AugmentSocketState::CanAddSocket,
     }];
 
     // Rank rollable required mods by rarest natural weight first and expose up to 2 as
@@ -3966,6 +4124,7 @@ fn build_default_entry_offers(
             repeatable: true,
             requires_trade: true,
             symbolic_only: true,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
         });
     }
 
@@ -4340,6 +4499,14 @@ pub fn select_optimal_base_and_ilvl_with_progress(
         return Err(AppError::BadRequest(format!(
             "В каталоге нет доступных баз класса «{}».",
             class_spec.name_ru
+        )));
+    }
+    if req.current_item.as_ref().is_some_and(|c| c.astrid_socketed)
+        && !item_class_supports_astrid(class_spec.id)
+    {
+        return Err(AppError::BadRequest(format!(
+            "Изобретательность Астрид нельзя вставить в предметы класса «{}» ({}) — нет гнёзд усилений",
+            class_spec.name_ru, class_spec.id
         )));
     }
     let considered_bases_count = candidate_bases.len();
@@ -5072,6 +5239,10 @@ pub fn parse_trade_listing_to_offer(
         Provenance::Desecrated,
         &mut parsed_affixes,
     ) || !parse_group(
+        &listing.crafted_mods,
+        Provenance::Essence,
+        &mut parsed_affixes,
+    ) || !parse_group(
         &listing.explicit_mods,
         Provenance::Normal,
         &mut parsed_affixes,
@@ -5086,6 +5257,16 @@ pub fn parse_trade_listing_to_offer(
         _ => Rarity::Rare,
     };
 
+    let max_class_sockets = item_class_max_augment_sockets(&dto.item_class_id);
+    let supports_astrid_class = max_class_sockets > 0;
+    let listing_astrid_socketed = supports_astrid_class && listing.astrid_socketed;
+    let listing_has_open_socket =
+        supports_astrid_class && !listing_astrid_socketed && listing.has_usable_augment_socket;
+    let listing_can_add_socket = supports_astrid_class
+        && !listing_astrid_socketed
+        && !listing.corrupted
+        && listing.augment_sockets < max_class_sockets;
+
     let listing_item = CurrentItemInput {
         rarity,
         base_id: Some(effective_base_id),
@@ -5093,6 +5274,9 @@ pub fn parse_trade_listing_to_offer(
         affixes: parsed_affixes.clone(),
         corrupted: listing.corrupted,
         mirrored: listing.mirrored,
+        astrid_socketed: listing_astrid_socketed,
+        has_open_augment_socket: listing_has_open_socket,
+        can_add_augment_socket: listing_can_add_socket,
     };
 
     // Build goal/pool for this listing's actual base & actual ilvl and verify strictly.
@@ -5152,6 +5336,11 @@ pub fn parse_trade_listing_to_offer(
         affixes: parsed_affixes,
         price_ex,
         repeatable: false,
+        astrid_socketed: listing_astrid_socketed,
+        has_open_augment_socket: listing_has_open_socket,
+        can_add_augment_socket: listing_can_add_socket,
+        corrupted: listing.corrupted,
+        mirrored: listing.mirrored,
     };
 
     Some(ParsedTradeOffer {
@@ -5368,6 +5557,9 @@ pub fn evaluate_copilot_step(
                         .collect(),
                     corrupted: o.next_corrupted,
                     mirrored: o.next_mirrored,
+                    astrid_socketed: o.next_astrid_socketed,
+                    has_open_augment_socket: o.next_has_open_augment_socket,
+                    can_add_augment_socket: o.next_can_add_augment_socket,
                 })
             };
             CopilotOutcomeOption {
@@ -5564,9 +5756,17 @@ fn verify_finished_offer_against_goal(
 #[allow(clippy::too_many_lines)]
 fn encode_current_item(
     cur: &CurrentItemInput,
+    class_id: &str,
+    class_name_ru: &str,
     families: &[ModFamilySpec],
     roll_thresholds: &HashMap<u16, Vec<i32>>,
 ) -> Result<(Option<ItemKey>, Vec<AffixDef>), AppError> {
+    let supports_astrid = item_class_supports_astrid(class_id);
+    if cur.astrid_socketed && !supports_astrid {
+        return Err(AppError::BadRequest(format!(
+            "Изобретательность Астрид нельзя вставить в предметы класса «{class_name_ru}» ({class_id}) — нет гнёзд усилений"
+        )));
+    }
     let mut defs = vec![AffixDef::EMPTY];
     let mut prefixes = [AffixId::EMPTY; 3];
     let mut suffixes = [AffixId::EMPTY; 3];
@@ -5716,7 +5916,19 @@ fn encode_current_item(
     if has_unrevealed_desecrated {
         raw_flags |= ItemFlags::HAS_UNREVEALED_DESECRATED;
     }
-    let key = ItemKey::new(prefixes, suffixes, ItemFlags::from_raw(raw_flags));
+    let socket_state = if cur.astrid_socketed {
+        AugmentSocketState::AstridSocketed
+    } else if !supports_astrid {
+        AugmentSocketState::CanAddSocket
+    } else if cur.has_open_augment_socket {
+        AugmentSocketState::UsableSocket
+    } else if cur.can_add_augment_socket && !cur.corrupted {
+        AugmentSocketState::CanAddSocket
+    } else {
+        AugmentSocketState::CannotSocket
+    };
+    let flags = ItemFlags::from_raw(raw_flags).with_augment_socket_state(socket_state);
+    let key = ItemKey::new(prefixes, suffixes, flags);
     Ok((Some(key), defs))
 }
 
@@ -5798,18 +6010,24 @@ pub fn parse_and_match_clipboard(
     let mut matched_affixes = Vec::new();
     let mut unmatched_mods = Vec::new();
     let mut ambiguous_mods = Vec::new();
+    let mut astrid_socketed = false;
 
     for line in &parsed.mods {
-        // Implicit, enchant, and rune lines do not occupy explicit crafting affix slots.
-        if matches!(
-            line.kind,
-            ModLineKind::Implicit | ModLineKind::Enchant | ModLineKind::Rune
-        ) {
+        // Detect socketed `Astrid's Creativity` rune lines before skipping non-explicit lines.
+        if line.kind == ModLineKind::Rune {
+            if is_astrids_creativity_rune_line(&line.text) {
+                astrid_socketed = true;
+            }
+            continue;
+        }
+        // Implicit and enchant lines do not occupy explicit crafting affix slots.
+        if matches!(line.kind, ModLineKind::Implicit | ModLineKind::Enchant) {
             continue;
         }
         let provenance = match line.kind {
             ModLineKind::Fractured => Provenance::Fractured,
             ModLineKind::Desecrated => Provenance::Desecrated,
+            ModLineKind::Crafted => Provenance::Essence,
             _ => Provenance::Normal,
         };
         match match_single_mod_line(&line.text, &dto, false) {
@@ -5869,6 +6087,15 @@ pub fn parse_and_match_clipboard(
     };
 
     let can_use_as_start = block_reason.is_none();
+    let max_class_sockets = item_class_max_augment_sockets(target_class_id);
+    let supports_astrid_class = max_class_sockets > 0;
+    let start_astrid = astrid_socketed && supports_astrid_class;
+    let start_usable_socket =
+        parsed.has_open_augment_socket && supports_astrid_class && !start_astrid;
+    let start_can_add_socket = supports_astrid_class
+        && !start_astrid
+        && !parsed.corrupted
+        && parsed.augment_sockets < max_class_sockets;
     let starting_item = if can_use_as_start {
         Some(CurrentItemInput {
             rarity: parsed.rarity.unwrap_or(Rarity::Rare),
@@ -5889,6 +6116,9 @@ pub fn parse_and_match_clipboard(
                 .collect(),
             corrupted: parsed.corrupted,
             mirrored: parsed.mirrored,
+            astrid_socketed: start_astrid,
+            has_open_augment_socket: start_usable_socket,
+            can_add_augment_socket: start_can_add_socket,
         })
     } else {
         None
@@ -6239,7 +6469,10 @@ pub(crate) fn diagnose_goal_unreachable_error(
     valid_base_names: &[&str],
     used_states: usize,
 ) -> AppError {
-    let max_crafted = req.rule_profile.max_crafted_mods();
+    let class_id = req.item_class.as_deref().unwrap_or(&dto.item_class_id);
+    let supports_astrid = item_class_supports_astrid(class_id);
+    let effective_astrid = req.allow_astrids_creativity && supports_astrid;
+    let max_crafted = req.rule_profile.max_crafted_mods_for_item(effective_astrid);
     let mut crafted_only_names: Vec<String> = Vec::new();
     let mut req_crafted_groups: Vec<u16> = Vec::new();
     let mut seen_groups: Vec<u16> = Vec::new();
@@ -6308,6 +6541,15 @@ pub(crate) fn diagnose_goal_unreachable_error(
     }
 
     if min_total_crafted > max_crafted && crafted_only_names.len() >= 2 {
+        if !req.allow_astrids_creativity
+            && supports_astrid
+            && min_total_crafted <= req.rule_profile.max_crafted_mods_for_item(true)
+        {
+            return AppError::Unreachable(format!(
+                "Невозможно получить оба крафтовых мода одновременно: «{}» и «{}». По правилам PoE 2 (Patch 0.5/1.0) без руны лимит — {} крафтовый мод (Сплав / Сущность). Включите опцию «Изобретательность Астрид (2 сплава / 0.5.3)», чтобы поднять лимит до 2, либо замените один из них на обычный или осквернённый мод.",
+                crafted_only_names[0], crafted_only_names[1], max_crafted
+            ));
+        }
         return AppError::Unreachable(format!(
             "Невозможно получить оба крафтовых мода одновременно: «{}» и «{}». По правилам PoE 2 (Patch 0.5/1.0) на одном предмете может быть не более {} крафтового мода (Сплав / Сущность). Замените один из них на обычный или осквернённый мод.",
             crafted_only_names[0], crafted_only_names[1], max_crafted
@@ -6326,7 +6568,7 @@ pub(crate) fn diagnose_goal_unreachable_error(
         )
     };
     AppError::Unreachable(format!(
-        "Не удалось построить маршрут до цели на подходящих базах ({bases_label}) за {used_states} состояний графа. Попробуйте увеличить «Глубину LAO*» (16k / 48k / 96k) или временно отключить лишние опции."
+        "Не удалось построить маршрут до цели на подходящих базах ({bases_label}) за {used_states} состояний графа. Попробуйте увеличить «Глубину LAO*» (16k / 48k / 96k / 256k) или временно отключить лишние опции."
     ))
 }
 
@@ -6466,6 +6708,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -6654,6 +6897,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -6820,6 +7064,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: true,
             auto_base: false,
             check_trade_bases: false,
@@ -6890,6 +7135,9 @@ mod tests {
             affixes: Vec::new(),
             corrupted: false,
             mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
         });
         let locked_sel =
             select_optimal_base_and_ilvl(&locked_req, &cat, &weights, &prices, &dto).unwrap();
@@ -6945,6 +7193,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
@@ -7126,6 +7375,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -7153,10 +7403,16 @@ mod tests {
             fractured_mods: Vec::new(),
             desecrated_mods: Vec::new(),
             enchant_mods: Vec::new(),
+            rune_mods: Vec::new(),
+            crafted_mods: Vec::new(),
             explicit_mods: vec![
                 "102% increased Spell Damage".to_owned(),
                 "26% increased Cast Speed".to_owned(),
             ],
+            augment_sockets: 0,
+            has_socket_bound_augment: false,
+            has_usable_augment_socket: false,
+            astrid_socketed: false,
             granted_skills: Vec::new(),
             seller_account: Some("seller1".to_owned()),
         };
@@ -7669,6 +7925,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -7812,6 +8069,7 @@ mod tests {
                     allow_hinekora_lock: true,
                     allow_catalysing: true,
                     allow_legacy_omens: false,
+                    allow_astrids_creativity: false,
                     auto_ilvl: false,
                     auto_base: false,
                     check_trade_bases: false,
@@ -8076,6 +8334,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -8413,6 +8672,7 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -8614,9 +8874,18 @@ mod tests {
             ],
             corrupted: false,
             mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
         };
-        let (enc_key, enc_defs) =
-            encode_current_item(&cur_special, &pool.families, &HashMap::new()).unwrap();
+        let (enc_key, enc_defs) = encode_current_item(
+            &cur_special,
+            "Wand",
+            "Жезлы",
+            &pool.families,
+            &HashMap::new(),
+        )
+        .unwrap();
         let enc_key = enc_key.unwrap();
         assert_eq!((enc_key.prefix_count(), enc_key.suffix_count()), (1, 1));
         assert!(enc_key.flags().has_unrevealed_desecrated());
@@ -8889,6 +9158,7 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             allow_legacy_omens: false,
+            allow_astrids_creativity: false,
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
@@ -8969,6 +9239,350 @@ mod tests {
         assert!(
             err_conflict.contains("Ни одна из"),
             "expected class-wide incompatibility message, got: {err_conflict}"
+        );
+
+        // Case 4: Astrid's Creativity socketable class filter, diagnostic hint, clipboard detection, and 256k clamp.
+        assert!(item_class_supports_astrid("Wand"));
+        assert!(item_class_supports_astrid("Sceptre"));
+        assert!(item_class_supports_astrid("Body Armour"));
+        assert!(item_class_supports_astrid("BodyArmour"));
+        assert!(item_class_supports_astrid("OneHandSword"));
+        assert!(!item_class_supports_astrid("Ring"));
+        assert!(!item_class_supports_astrid("Amulet"));
+        assert!(!item_class_supports_astrid("Belt"));
+        assert!(!item_class_supports_astrid("Quiver"));
+        assert!(!item_class_supports_astrid("Jewel"));
+        assert!(
+            err_crafted.contains("Изобретательность Астрид (2 сплава / 0.5.3)"),
+            "socketable class with 2 crafted mods and astrid=false must recommend Astrid, got: {err_crafted}"
+        );
+        // Server validation: Ring with `astrid_socketed = true` MUST fail with BadRequest (400),
+        // while Sceptre with `astrid_socketed = true` MUST be accepted!
+        let cur_astrid = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: None,
+            ilvl: Some(82),
+            affixes: Vec::new(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: true,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+        };
+        let ring_err =
+            encode_current_item(&cur_astrid, "Ring", "Кольца", &[], &HashMap::new()).unwrap_err();
+        assert!(
+            matches!(ring_err, AppError::BadRequest(ref msg) if msg.contains("Изобретательность Астрид")),
+            "expected BadRequest Astrid error for Ring, got: {ring_err:?}"
+        );
+        let (sceptre_key, _) =
+            encode_current_item(&cur_astrid, "Sceptre", "Скипетры", &[], &HashMap::new()).unwrap();
+        assert!(sceptre_key.unwrap().is_astrid_socketed());
+
+        let wand_clip = "\
+Item Class: Wands
+Rarity: Rare
+Astrid Test
+Withered Wand
+--------
+Sockets: S
+--------
+Item Level: 81
+--------
+Can have 1 additional Crafted Modifier (rune)
+";
+        let clip_match =
+            parse_and_match_clipboard(wand_clip, &catalog, &[], &prices, Path::new(".")).unwrap();
+        let start_filled = clip_match.starting_item.as_ref().unwrap();
+        assert!(
+            start_filled.astrid_socketed && !start_filled.has_open_augment_socket,
+            "clipboard Astrid rune occupying sole socket must set astrid_socketed=true, has_open_augment_socket=false"
+        );
+
+        let open_sock_clip = "\
+Item Class: Wands
+Rarity: Rare
+Open Socket Wand
+Withered Wand
+--------
+Sockets: S
+--------
+Item Level: 81
+";
+        let open_match =
+            parse_and_match_clipboard(open_sock_clip, &catalog, &[], &prices, Path::new("."))
+                .unwrap();
+        let start_open = open_match.starting_item.as_ref().unwrap();
+        assert!(
+            !start_open.astrid_socketed && start_open.has_open_augment_socket,
+            "clipboard empty `Sockets: S` must set has_open_augment_socket=true"
+        );
+
+        // Filled unknown rune on 1-socket wand is conservative: Ctrl+C omits rune descriptions,
+        // so it must NOT claim `has_open_augment_socket = true` and cannot add another socket.
+        let filled_rune_clip = "\
+Item Class: Wands
+Rarity: Rare
+Multi Rune Wand
+Withered Wand
+--------
+Sockets: S
+--------
+Item Level: 81
+--------
+Adds 10 to 20 Fire Damage (rune)
+15% increased Ignite Chance (rune)
+";
+        let filled_match =
+            parse_and_match_clipboard(filled_rune_clip, &catalog, &[], &prices, Path::new("."))
+                .unwrap();
+        let start_filled_rune = filled_match.starting_item.as_ref().unwrap();
+        assert!(
+            !start_filled_rune.astrid_socketed
+                && !start_filled_rune.has_open_augment_socket
+                && !start_filled_rune.can_add_augment_socket,
+            "filled unknown rune on 1-socket wand must stay conservative (no usable socket, max sockets reached)"
+        );
+
+        // Socket-bound augment on 1-socket wand -> `CannotSocket` (no usable socket, cannot add).
+        let bound_clip = "\
+Item Class: Wands
+Rarity: Rare
+Bound Socket Wand
+Withered Wand
+--------
+Sockets: S
+--------
+Item Level: 81
+--------
+Socket-bound: +15% increased Spell Damage (rune)
+";
+        let bound_match =
+            parse_and_match_clipboard(bound_clip, &catalog, &[], &prices, Path::new(".")).unwrap();
+        let start_bound = bound_match.starting_item.as_ref().unwrap();
+        assert!(
+            !start_bound.astrid_socketed
+                && !start_bound.has_open_augment_socket
+                && !start_bound.can_add_augment_socket,
+            "socket-bound 1-socket wand must disable both usable socket and adding socket"
+        );
+        let (bound_key, _) =
+            encode_current_item(start_bound, "Wand", "Жезлы", &[], &HashMap::new()).unwrap();
+        assert_eq!(
+            bound_key.unwrap().augment_socket_state(),
+            AugmentSocketState::CannotSocket
+        );
+
+        // Trade2 offer preserves socket flags cleanly (`open/replaceable`, `astrid`, `socket-bound`).
+        let withered = dto
+            .bases
+            .iter()
+            .find(|b| b.name_en.eq_ignore_ascii_case("Withered Wand"))
+            .unwrap();
+        let base_req = SolveRequest {
+            item_class: Some("Wand".to_owned()),
+            allowed_base_keys: Vec::new(),
+            allowed_base_ids: Vec::new(),
+            ilvl: 81,
+            required: vec![SolveModReqInput {
+                mod_group: chaos_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            }],
+            groups: Vec::new(),
+            current_item: None,
+            entry_offers: Vec::new(),
+            budget: 100.0,
+            budget_unit: "div".to_owned(),
+            trade_time_penalty: 0.0,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.0,
+            white_base_price_ex: None,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            allow_legacy_omens: false,
+            allow_astrids_creativity: true,
+            auto_ilvl: false,
+            auto_base: false,
+            check_trade_bases: false,
+            mc_rollouts: 16,
+            max_states: 512,
+        };
+        let trade_open = TradeListingPreview {
+            listing_id: "trade-open".to_owned(),
+            item_name: "Open Spire".to_owned(),
+            base_type: "Withered Wand".to_owned(),
+            rarity: "Rare".to_owned(),
+            identified: true,
+            ilvl: 81,
+            fractured: false,
+            corrupted: false,
+            mirrored: false,
+            price: Some(poe2_market::TradePrice {
+                amount: 2.0,
+                currency: "divine".to_owned(),
+                price_type: "~price".to_owned(),
+            }),
+            implicit_mods: Vec::new(),
+            fractured_mods: Vec::new(),
+            desecrated_mods: Vec::new(),
+            enchant_mods: Vec::new(),
+            rune_mods: vec!["Adds 10 to 20 Fire Damage".to_owned()],
+            crafted_mods: Vec::new(),
+            explicit_mods: Vec::new(),
+            augment_sockets: 1,
+            has_socket_bound_augment: false,
+            has_usable_augment_socket: true,
+            astrid_socketed: false,
+            granted_skills: Vec::new(),
+            seller_account: None,
+        };
+        let parsed_open = parse_trade_listing_to_offer(
+            &trade_open,
+            EntryBaseKind::PartialBase,
+            "trade_open",
+            "Open Trade",
+            "Открытый трейд",
+            withered.base_id,
+            81,
+            &base_req,
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(!parsed_open.offer.astrid_socketed);
+        assert!(parsed_open.offer.has_open_augment_socket);
+        assert!(parsed_open.listing_item.has_open_augment_socket);
+
+        let mut trade_astrid = trade_open.clone();
+        trade_astrid.listing_id = "trade-astrid".to_owned();
+        trade_astrid.astrid_socketed = true;
+        trade_astrid.has_usable_augment_socket = false;
+        let parsed_astrid = parse_trade_listing_to_offer(
+            &trade_astrid,
+            EntryBaseKind::PartialBase,
+            "trade_astrid",
+            "Astrid Trade",
+            "Трейд с Астрид",
+            withered.base_id,
+            81,
+            &base_req,
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(parsed_astrid.offer.astrid_socketed);
+        assert!(!parsed_astrid.offer.has_open_augment_socket);
+        assert!(parsed_astrid.listing_item.astrid_socketed);
+
+        let mut trade_bound = trade_open;
+        trade_bound.listing_id = "trade-bound".to_owned();
+        trade_bound.has_socket_bound_augment = true;
+        trade_bound.has_usable_augment_socket = false;
+        let parsed_bound = parse_trade_listing_to_offer(
+            &trade_bound,
+            EntryBaseKind::PartialBase,
+            "trade_bound",
+            "Bound Trade",
+            "Привязанный трейд",
+            withered.base_id,
+            81,
+            &base_req,
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(!parsed_bound.offer.astrid_socketed);
+        assert!(!parsed_bound.offer.has_open_augment_socket);
+        assert!(!parsed_bound.offer.can_add_augment_socket);
+
+        let mut trade_hybrid_bound = trade_bound;
+        trade_hybrid_bound.listing_id = "trade-hybrid-bound".to_owned();
+        trade_hybrid_bound.augment_sockets = 2;
+        trade_hybrid_bound.has_socket_bound_augment = true;
+        trade_hybrid_bound.has_usable_augment_socket = true;
+        let parsed_hybrid = parse_trade_listing_to_offer(
+            &trade_hybrid_bound,
+            EntryBaseKind::PartialBase,
+            "trade_hybrid",
+            "Hybrid Bound Trade",
+            "Гибридный привязанный трейд",
+            withered.base_id,
+            81,
+            &base_req,
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(!parsed_hybrid.offer.astrid_socketed);
+        assert!(parsed_hybrid.offer.has_open_augment_socket);
+
+        let mut offer_req = base_req;
+        offer_req.entry_offers = vec![
+            parsed_open.offer,
+            parsed_astrid.offer,
+            parsed_bound.offer,
+            parsed_hybrid.offer,
+        ];
+        let (offer_pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &offer_req,
+            withered.base_id,
+            Some(81),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert_eq!(
+            offer_pool
+                .entry_bases
+                .iter()
+                .find(|o| o.id == "trade_open")
+                .unwrap()
+                .augment_socket_state,
+            AugmentSocketState::UsableSocket
+        );
+        assert_eq!(
+            offer_pool
+                .entry_bases
+                .iter()
+                .find(|o| o.id == "trade_astrid")
+                .unwrap()
+                .augment_socket_state,
+            AugmentSocketState::AstridSocketed
+        );
+        assert_eq!(
+            offer_pool
+                .entry_bases
+                .iter()
+                .find(|o| o.id == "trade_bound")
+                .unwrap()
+                .augment_socket_state,
+            AugmentSocketState::CannotSocket
+        );
+        assert_eq!(
+            offer_pool
+                .entry_bases
+                .iter()
+                .find(|o| o.id == "trade_hybrid")
+                .unwrap()
+                .augment_socket_state,
+            AugmentSocketState::UsableSocket
         );
     }
 }

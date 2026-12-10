@@ -288,10 +288,77 @@ function clearBaseFilterAndSearch(): void {
   void runTradePreview();
 }
 
+const TWO_SOCKET_CLASSES = new Set([
+  'body armour',
+  'bodyarmour',
+  'staff',
+  'bow',
+  'crossbow',
+  'warstaff',
+  'quarterstaff',
+  'twohandsword',
+  'two hand sword',
+  'twohandaxe',
+  'two hand axe',
+  'twohandmace',
+  'two hand mace',
+  'talisman',
+]);
+const ONE_SOCKET_CLASSES = new Set([
+  'wand',
+  'sceptre',
+  'focus',
+  'helmet',
+  'gloves',
+  'boots',
+  'shield',
+  'onehandsword',
+  'onehandaxe',
+  'onehandmace',
+  'one hand sword',
+  'one hand axe',
+  'one hand mace',
+  'spear',
+  'flail',
+  'claw',
+  'dagger',
+]);
+
+function maxAugmentSocketsForClass(classId: string): number {
+  const key = classId.trim().toLowerCase();
+  if (TWO_SOCKET_CLASSES.has(key)) return 2;
+  return ONE_SOCKET_CLASSES.has(key) ? 1 : 0;
+}
+
+function listingSocketFields(lot: TradeListingPreview, classId: string) {
+  const maxClassSockets = maxAugmentSocketsForClass(classId);
+  const supportsAstrid = maxClassSockets > 0;
+  const astridSocketed = supportsAstrid && Boolean(lot.astrid_socketed);
+  const usableFromLot =
+    typeof lot.has_usable_augment_socket === 'boolean'
+      ? lot.has_usable_augment_socket
+      : (lot.augment_sockets ?? 0) > 0 && !lot.has_socket_bound_augment;
+  const hasOpenAugmentSocket = supportsAstrid && !astridSocketed && usableFromLot;
+  const canAddAugmentSocket =
+    supportsAstrid &&
+    !astridSocketed &&
+    !lot.corrupted &&
+    (lot.augment_sockets ?? 0) < maxClassSockets;
+  return {
+    astrid_socketed: astridSocketed,
+    has_open_augment_socket: hasOpenAugmentSocket,
+    can_add_augment_socket: canAddAugmentSocket,
+  };
+}
+
 async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
   tradeError.value = '';
   if (!lot.identified) {
     tradeError.value = 'Неопознанный лот нельзя подставить в решатель.';
+    return;
+  }
+  if (lot.corrupted || lot.mirrored) {
+    tradeError.value = 'Осквернённый или зеркальный лот нельзя использовать как крафтовую заготовку.';
     return;
   }
   const divRate = props.catalog?.divine_to_exalted ?? 120;
@@ -315,9 +382,16 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
     return;
   }
 
+  const overrideClassId = overrideTradeCategory.value
+    ? props.itemClasses.find((c) => c.trade_category === overrideTradeCategory.value)?.id
+    : undefined;
+  const fallbackClassId =
+    overrideClassId || props.catalog?.item_class_id || props.selectedClassId || 'Wand';
+
   const allMods = [
     ...lot.fractured_mods.map((m) => `${m} (fractured)`),
     ...lot.desecrated_mods.map((m) => `${m} (desecrated)`),
+    ...(lot.crafted_mods ?? []).map((m) => `${m} (crafted)`),
     ...lot.explicit_mods,
   ];
   if (allMods.length === 0) {
@@ -333,6 +407,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       affixes: [],
       price_ex: priceEx,
       repeatable: false,
+      ...listingSocketFields(lot, fallbackClassId),
     });
     return;
   }
@@ -369,9 +444,11 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         roll_class: a.roll_class,
         provenance: a.provenance,
         rolled_value: a.rolled_value ?? null,
+        is_crafted: a.is_crafted ?? a.provenance === 'Essence',
       })),
       price_ex: priceEx,
       repeatable: false,
+      ...listingSocketFields(lot, parsed.detected_item_class || fallbackClassId),
     });
   } catch (err) {
     tradeError.value = err instanceof Error ? err.message : String(err);
@@ -625,6 +702,13 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
                     {{ m }} (enchant)
                   </div>
                   <div
+                    v-for="(m, i) in lot.crafted_mods ?? []"
+                    :key="`c-${i}`"
+                    style="color: #7ee3ff; font-size: 0.8rem"
+                  >
+                    {{ m }} (crafted)
+                  </div>
+                  <div
                     v-for="(m, i) in lot.explicit_mods.slice(0, 6)"
                     :key="`e-${i}`"
                     style="color: var(--text-magic); font-size: 0.8rem"
@@ -637,6 +721,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
                       !lot.desecrated_mods.length &&
                       !lot.implicit_mods.length &&
                       !lot.enchant_mods.length &&
+                      !(lot.crafted_mods?.length) &&
                       !lot.explicit_mods.length
                     "
                     class="muted"
@@ -660,7 +745,18 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               </td>
               <td class="muted">{{ lot.seller_account ?? '—' }}</td>
               <td>
-                <button class="btn btn-sm" @click="useListingInSolver(lot)">
+                <button
+                  class="btn btn-sm"
+                  :disabled="!lot.identified || lot.corrupted || lot.mirrored"
+                  :title="
+                    lot.corrupted || lot.mirrored
+                      ? 'Осквернённый или зеркальный предмет нельзя докрафтить'
+                      : !lot.identified
+                        ? 'Неопознанный предмет нельзя подставить'
+                        : 'Подставить цену и свойства этой заготовки в решатель'
+                  "
+                  @click="useListingInSolver(lot)"
+                >
                   Подставить цену в решатель
                 </button>
               </td>

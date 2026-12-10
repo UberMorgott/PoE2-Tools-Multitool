@@ -149,6 +149,7 @@ pub fn solve_risk_sensitive_ssp(
 
     // 2. Howard Policy Iteration in shifted log-domain:
     //    Monotonically decreases `J_theta` from the finite-MGF initial policy until exact fixed point.
+    let stop_tol = cfg.tolerance.max(1e-7);
     let pi_cap = cfg.max_iters.min(64);
     let mut total_iters = 0u32;
     let mut converged = false;
@@ -204,8 +205,10 @@ pub fn solve_risk_sensitive_ssp(
                 if scaled_gap > max_scaled_gap {
                     max_scaled_gap = scaled_gap;
                 }
-                // Shift-invariant improvement threshold: immune to huge additive offsets (e.g. `1e9 Ex`)
-                // while still filtering pure IEEE-754 rounding jitter (`4 * eps * |v|`).
+                // Keep the tight action-switch threshold (`1e-12 / theta`) so tiny per-step
+                // improvements across long low-exit-probability cycles are never missed; SCC
+                // linear-solver noise on unchanged Desecration actions is filtered below by
+                // checking whether ranked winner probabilities actually changed.
                 let tol_improve = (1e-12 / theta).max(4.0 * f64::EPSILON * prev_v.abs());
                 if best_act != prev_act {
                     if best_q + tol_improve < prev_v {
@@ -217,11 +220,33 @@ pub fn solve_risk_sensitive_ssp(
                     && graph.actions[prev_act as usize].kind.is_desecration()
                     && best_q + tol_improve < prev_v
                 {
-                    // Only flag an internal Desecration/Echo improvement when `best_q` strictly
-                    // improves beyond `tol_improve`; equal-value sibling tie-flips from BiCGSTAB
-                    // noise (`~1e-12`) must not cause Howard PI cycling. Any non-trivial stale
-                    // cache mismatch already keeps `max_scaled_gap > tol` and triggers re-eval.
-                    policy_changed = true;
+                    // Flag an internal Desecration/Echo improvement only when its cached winner
+                    // probabilities actually changed; otherwise the gap is SCC solver noise.
+                    let off = scratch.policy_desec_offsets[s];
+                    let probs_changed = if off == u32::MAX {
+                        scaled_gap > stop_tol
+                    } else {
+                        let prev_action = &graph.actions[prev_act as usize];
+                        let outcomes = graph.action_outcomes(prev_action);
+                        risk_desecration_probs_ranked(
+                            prev_action.kind,
+                            outcomes,
+                            &scratch.prev_values,
+                            Some(&scratch.dist),
+                            theta,
+                            &mut scratch.desecration,
+                        );
+                        let new_probs = scratch.desecration.probs(outcomes.len());
+                        let cached = &scratch.policy_desec_probs
+                            [off as usize..off as usize + outcomes.len()];
+                        new_probs
+                            .iter()
+                            .zip(cached.iter())
+                            .any(|(&a, &b)| (a - b).abs() > 1e-15)
+                    };
+                    if probs_changed {
+                        policy_changed = true;
+                    }
                 }
             } else {
                 // Unreachable state previously had +inf under an unused divergent branch,
@@ -231,7 +256,7 @@ pub fn solve_risk_sensitive_ssp(
             }
         }
 
-        if !policy_changed && max_scaled_gap <= cfg.tolerance.max(1e-7) {
+        if !policy_changed && max_scaled_gap <= stop_tol {
             converged = true;
             break;
         }
@@ -268,7 +293,7 @@ pub fn solve_risk_sensitive_ssp(
                     max_scaled_diff = d;
                 }
             }
-            if !policy_changed && max_scaled_diff <= cfg.tolerance.max(1e-7) {
+            if !policy_changed && max_scaled_diff <= stop_tol {
                 converged = true;
                 break;
             }

@@ -279,6 +279,9 @@ function makeFreshWhiteBase(): CurrentItemInput {
     affixes: [],
     corrupted: false,
     mirrored: false,
+    astrid_socketed: false,
+    has_open_augment_socket: false,
+    can_add_augment_socket: true,
   };
 }
 
@@ -298,6 +301,9 @@ function makeItemFromOffer(offer: CustomEntryOfferInput): CurrentItemInput {
     affixes: offer.affixes.map((a) => ({ ...a })),
     corrupted: false,
     mirrored: false,
+    astrid_socketed: offer.astrid_socketed ?? false,
+    has_open_augment_socket: offer.has_open_augment_socket ?? false,
+    can_add_augment_socket: offer.can_add_augment_socket ?? true,
   };
 }
 
@@ -1359,6 +1365,14 @@ defineExpose({
               style="text-align: left; font-size: 0.8rem"
             >
               [Fractured] {{ m }}
+            </div>
+            <div
+              v-for="(m, i) in sessionSolveResponse.step1_trade_listing.crafted_mods ?? []"
+              :key="`c-${i}`"
+              class="poe-mod-line"
+              style="text-align: left; font-size: 0.8rem; color: #7ee3ff"
+            >
+              [Crafted] {{ m }}
             </div>
             <div
               v-for="(m, i) in sessionSolveResponse.step1_trade_listing.explicit_mods"

@@ -142,8 +142,37 @@ const allowHinekoraLock = ref(true);
 const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
 const allowLegacy = ref(false);
+const allowAstridsCreativity = ref(false);
 const ruleProfile = ref<RuleProfile>('Patch05');
 const maxStatesDepth = ref<number>(4000);
+
+const ASTRID_SOCKETABLE_CLASSES = new Set([
+  'Wand',
+  'Staff',
+  'Sceptre',
+  'Bow',
+  'Crossbow',
+  'Warstaff',
+  'Quarterstaff',
+  'Focus',
+  'Helmet',
+  'Body Armour',
+  'BodyArmour',
+  'Gloves',
+  'Boots',
+  'Shield',
+  'OneHandSword',
+  'TwoHandSword',
+  'OneHandAxe',
+  'TwoHandAxe',
+  'OneHandMace',
+  'TwoHandMace',
+  'Spear',
+  'Flail',
+  'Claw',
+  'Dagger',
+  'Talisman',
+]);
 
 const activeClassId = computed(() => props.catalog?.item_class_id || props.selectedClassId || 'Wand');
 const activeClassNameRu = computed(() => props.catalog?.item_class_name_ru || 'Жезлы');
@@ -151,6 +180,9 @@ const activeClassNameEn = computed(() => props.catalog?.item_class_name_en || 'W
 const isWandClass = computed(() => activeClassId.value === 'Wand');
 const isJewelleryCatalystClass = computed(
   () => activeClassId.value === 'Ring' || activeClassId.value === 'Amulet',
+);
+const isAstridSocketableClass = computed(() =>
+  ASTRID_SOCKETABLE_CLASSES.has(activeClassId.value),
 );
 
 // Clipboard state
@@ -296,7 +328,9 @@ const modAvailability = computed<{
   let reqSuffixCount = 0;
   const reqByGroup = new Map<number, SolveModReqInput>();
   const exclBlocker = new Map<number, { modGroup: number; label: string }>();
-  let craftedBlocker: { modGroup: number; label: string } | null = null;
+  const maxCraftedMods =
+    allowAstridsCreativity.value && isAstridSocketableClass.value ? 2 : 1;
+  const craftedBlockers: Array<{ modGroup: number; label: string }> = [];
   for (const r of required.value) {
     reqByGroup.set(r.mod_group, r);
     const rf = familyByGroup(r.mod_group);
@@ -309,10 +343,10 @@ const modAvailability = computed<{
         exclBlocker.set(eg, { modGroup: rf.mod_group, label });
       }
     }
-    if (craftMode.value === 'scratch' && craftedBlocker === null) {
+    if (craftMode.value === 'scratch') {
       const selectedTiers = rf.tiers.filter((t) => t.tier >= r.min_tier && t.tier <= r.max_tier);
       if (selectedTiers.length > 0 && selectedTiers.every((t) => t.is_essence_only)) {
-        craftedBlocker = { modGroup: rf.mod_group, label };
+        craftedBlockers.push({ modGroup: rf.mod_group, label });
       }
     }
   }
@@ -362,15 +396,24 @@ const modAvailability = computed<{
     }
 
     if (
-      craftedBlocker !== null &&
-      craftedBlocker.modGroup !== fam.mod_group &&
+      craftedBlockers.length >= maxCraftedMods &&
+      !craftedBlockers.some((b) => b.modGroup === fam.mod_group) &&
       fam.tiers.length > 0 &&
       fam.tiers.every((t) => t.is_essence_only)
     ) {
+      const joinedLabels = craftedBlockers.map((b) => b.label).join(', ');
       blockedMap[fam.mod_group] = {
         kind: 'exclusion',
-        reasonShort: `Лимит 1 крафтового мода (${craftedBlocker.label})`,
-        reasonTitle: `По правилам PoE 2 (0.5/1.0) на предмете может быть не более 1 мода от Сплава/Сущности — уже выбран «${craftedBlocker.label}»`,
+        reasonShort:
+          maxCraftedMods === 2
+            ? `Лимит 2 крафтовых модов (Астрид)`
+            : `Лимит 1 крафтового мода (${joinedLabels})`,
+        reasonTitle:
+          maxCraftedMods === 2
+            ? `С руной Astrid's Creativity на предмете может быть не более 2 модов от Сплава/Сущности — уже выбраны: ${joinedLabels}`
+            : isAstridSocketableClass.value
+              ? `По базовым правилам PoE 2 (0.5/1.0) лимит — 1 мод от Сплава/Сущности (уже выбран «${joinedLabels}»). Включите «Изобретательность Астрид (до 2 сплавов / 0.5.3)», чтобы выбрать 2-й сплав.`
+              : `По правилам PoE 2 (0.5/1.0) на предмете может быть не более 1 мода от Сплава/Сущности — уже выбран «${joinedLabels}»`,
       };
       continue;
     }
@@ -732,6 +775,7 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     allow_catalysing: allowCatalysing.value,
     allow_whittling: allowWhittling.value,
     allow_legacy: allowLegacy.value,
+    allow_astrids_creativity: allowAstridsCreativity.value,
     rule_profile: ruleProfile.value,
     max_states_depth: maxStatesDepth.value,
     results_tab: resultsTab.value,
@@ -770,6 +814,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
     typeof draft.allow_catalysing === 'boolean' ? draft.allow_catalysing : true;
   allowWhittling.value = Boolean(draft.allow_whittling);
   allowLegacy.value = Boolean(draft.allow_legacy);
+  allowAstridsCreativity.value = Boolean(draft.allow_astrids_creativity);
   ruleProfile.value = draft.rule_profile === 'Patch10' ? 'Patch10' : 'Patch05';
   maxStatesDepth.value =
     Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
@@ -1074,6 +1119,7 @@ watch(
     allowCatalysing,
     allowWhittling,
     allowLegacy,
+    allowAstridsCreativity,
     ruleProfile,
     maxStatesDepth,
     resultsTab,
@@ -1511,6 +1557,7 @@ function buildSolveRequest(): SolveRequest {
     allow_hinekora_lock: allowHinekoraLock.value,
     allow_catalysing: allowCatalysing.value,
     allow_legacy_omens: allowLegacy.value,
+    allow_astrids_creativity: allowAstridsCreativity.value && isAstridSocketableClass.value,
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
@@ -1946,6 +1993,7 @@ const nextDeepenDepth = computed<number | null>(() => {
   if (solvedDepth < 16000) return 16000;
   if (solvedDepth < 48000) return 48000;
   if (solvedDepth < 96000) return 96000;
+  if (solvedDepth < 256000) return 256000;
   return null;
 });
 
@@ -2561,6 +2609,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <option :value="16000">16k (Стандарт)</option>
                   <option :value="48000">48k (Глубоко)</option>
                   <option :value="96000">96k (Максимум)</option>
+                  <option :value="256000">256k (Авто-масштаб / Экстрим)</option>
                 </select>
               </div>
 
@@ -2620,6 +2669,21 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 title="Omen of Catalysing Exaltation + 20% Breach Catalysts для колец и амулетов."
               >
                 <input v-model="allowCatalysing" type="checkbox" /> Катализ
+              </label>
+              <label
+                :class="{ muted: !isAstridSocketableClass }"
+                :title="
+                  isAstridSocketableClass
+                    ? 'Руна Astrid\'s Creativity (+ Сфера ремесленника): повышает лимит крафтовых модов (Сплавы / Сущности) с 1 до 2 (мета PoE 2 0.5.3).'
+                    : 'Недоступно для этого класса: кольца, амулеты, пояса, колчаны и скипетры не имеют гнёзд под руны.'
+                "
+              >
+                <input
+                  v-model="allowAstridsCreativity"
+                  type="checkbox"
+                  :disabled="!isAstridSocketableClass"
+                />
+                Изобретательность Астрид (до 2 сплавов / 0.5.3)
               </label>
               <label
                 title="Предзнаменование стачивания (Chaos удаляет самый низкоуровневый мод). При выключении граф сжимается в 50–200× без потери точности."
@@ -2936,6 +3000,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       class="lot-mod lot-mod--frac"
                     >
                       [Frac] {{ m }}
+                    </span>
+                    <span
+                      v-for="(m, mi) in lot.crafted_mods ?? []"
+                      :key="`lc-${mi}`"
+                      class="lot-mod"
+                      style="color: #7ee3ff"
+                    >
+                      [Crafted] {{ m }}
                     </span>
                     <span
                       v-for="(m, mi) in lot.explicit_mods.slice(0, 3)"

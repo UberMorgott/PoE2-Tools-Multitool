@@ -185,6 +185,34 @@ impl CraftGraph {
         max_len
     }
 
+    /// Maximum number of outcomes on any Desecration unveil action in the graph.
+    #[must_use]
+    pub fn max_desecration_outcomes(&self) -> usize {
+        let mut max_len = 0usize;
+        for a in &self.actions {
+            if a.kind.is_desecration() {
+                let len = (a.outcome_end.saturating_sub(a.outcome_start)) as usize;
+                if len > max_len {
+                    max_len = len;
+                }
+            }
+        }
+        max_len
+    }
+
+    /// Clears all CSR buffers while retaining allocated capacities for zero-realloc reuse.
+    pub fn clear(&mut self) {
+        self.states.clear();
+        self.is_goal.clear();
+        self.salvage_value.clear();
+        self.state_action_offsets.clear();
+        self.actions.clear();
+        self.outcomes.clear();
+        self.currency_costs.clear();
+        self.start_state = 0;
+        self.goal_state = 0;
+    }
+
     /// Zero-allocation structural validation of the CSR graph.
     ///
     /// # Errors

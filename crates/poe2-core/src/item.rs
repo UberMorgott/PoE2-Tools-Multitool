@@ -100,6 +100,33 @@ impl Rarity {
     }
 }
 
+/// Augment socket state packed into bits `6..=7` of [`ItemFlags`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AugmentSocketState {
+    /// No usable augment socket yet, but can add one via `Artificer's Orb` (if uncorrupted).
+    #[default]
+    CanAddSocket = 0,
+    /// `Astrid's Creativity` rune is already socketed (`+1` max crafted/alloy modifier; `PoE` 2 `0.5.3`).
+    AstridSocketed = 1,
+    /// Has an empty augment socket or replaceable (non-socket-bound) augment (`0` `Artificer's Orb` cost).
+    UsableSocket = 2,
+    /// No usable socket and cannot add another socket (e.g. corrupted or full of socket-bound augments).
+    CannotSocket = 3,
+}
+
+impl AugmentSocketState {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0 => Self::CanAddSocket,
+            1 => Self::AstridSocketed,
+            2 => Self::UsableSocket,
+            _ => Self::CannotSocket,
+        }
+    }
+}
+
 /// 8-bit item metadata packed into bits `120..128` of [`ItemKey`].
 #[derive(
     Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Default, Serialize, Deserialize,
@@ -112,6 +139,14 @@ impl ItemFlags {
     pub const MIRRORED: u8 = 1 << 3;
     pub const HAS_UNREVEALED_DESECRATED: u8 = 1 << 4;
     pub const HAS_FRACTURED: u8 = 1 << 5;
+    /// 2-bit [`AugmentSocketState`] mask in bits `6..=7`.
+    pub const AUGMENT_SOCKET_MASK: u8 = 0b1100_0000;
+    /// Socketed `Astrid's Creativity` rune (`+1` max crafted/alloy modifier; `PoE` 2 `0.5.3`).
+    pub const ASTRID_SOCKETED: u8 = (AugmentSocketState::AstridSocketed as u8) << 6;
+    /// Item already has a usable Augment Socket (empty or replaceable augment; `0` `Artificer's Orb` cost).
+    pub const HAS_OPEN_AUGMENT_SOCKET: u8 = (AugmentSocketState::UsableSocket as u8) << 6;
+    /// Item has no usable Augment Socket and cannot add one (`SocketAstridsCreativity` illegal).
+    pub const CANNOT_SOCKET_ASTRID: u8 = (AugmentSocketState::CannotSocket as u8) << 6;
 
     #[must_use]
     pub const fn from_raw(raw: u8) -> Self {
@@ -159,6 +194,68 @@ impl ItemFlags {
     }
 
     #[must_use]
+    pub const fn augment_socket_state(self) -> AugmentSocketState {
+        AugmentSocketState::from_bits(self.0 >> 6)
+    }
+
+    #[must_use]
+    pub const fn with_augment_socket_state(self, state: AugmentSocketState) -> Self {
+        Self((self.0 & !Self::AUGMENT_SOCKET_MASK) | ((state as u8) << 6))
+    }
+
+    #[must_use]
+    pub const fn is_astrid_socketed(self) -> bool {
+        matches!(
+            self.augment_socket_state(),
+            AugmentSocketState::AstridSocketed
+        )
+    }
+
+    #[must_use]
+    pub const fn with_astrid_socketed(self, enabled: bool) -> Self {
+        if enabled {
+            self.with_augment_socket_state(AugmentSocketState::AstridSocketed)
+        } else if self.is_astrid_socketed() {
+            self.with_augment_socket_state(AugmentSocketState::CanAddSocket)
+        } else {
+            self
+        }
+    }
+
+    #[must_use]
+    pub const fn has_open_augment_socket(self) -> bool {
+        matches!(
+            self.augment_socket_state(),
+            AugmentSocketState::UsableSocket
+        )
+    }
+
+    #[must_use]
+    pub const fn has_usable_augment_socket(self) -> bool {
+        self.has_open_augment_socket()
+    }
+
+    #[must_use]
+    pub const fn can_add_augment_socket(self) -> bool {
+        !self.is_corrupted()
+            && matches!(
+                self.augment_socket_state(),
+                AugmentSocketState::CanAddSocket
+            )
+    }
+
+    #[must_use]
+    pub const fn with_open_augment_socket(self, enabled: bool) -> Self {
+        if enabled {
+            self.with_augment_socket_state(AugmentSocketState::UsableSocket)
+        } else if self.has_open_augment_socket() {
+            self.with_augment_socket_state(AugmentSocketState::CanAddSocket)
+        } else {
+            self
+        }
+    }
+
+    #[must_use]
     pub const fn with_flag(self, flag: u8, enabled: bool) -> Self {
         if enabled {
             Self(self.0 | flag)
@@ -187,6 +284,13 @@ impl RuleProfile {
         match self {
             Self::Patch05 | Self::Patch10 => 1,
         }
+    }
+
+    /// Maximum number of crafted (Essence / Alloy) modifiers allowed on an item, accounting for
+    /// a socketed `Astrid's Creativity` rune (`+1` crafted modifier cap).
+    #[must_use]
+    pub const fn max_crafted_mods_for_item(self, has_astrid: bool) -> usize {
+        self.max_crafted_mods() + if has_astrid { 1 } else { 0 }
     }
 
     /// Whether unrevealed/desecrated modifiers count toward Fracturing Orb's 4-mod minimum
@@ -458,6 +562,46 @@ impl ItemKey {
         Self(cleared | ((flags.raw() as u128) << 120))
     }
 
+    #[must_use]
+    pub const fn augment_socket_state(self) -> AugmentSocketState {
+        self.flags().augment_socket_state()
+    }
+
+    #[must_use]
+    pub const fn with_augment_socket_state(self, state: AugmentSocketState) -> Self {
+        self.with_flags(self.flags().with_augment_socket_state(state))
+    }
+
+    #[must_use]
+    pub const fn is_astrid_socketed(self) -> bool {
+        self.flags().is_astrid_socketed()
+    }
+
+    #[must_use]
+    pub const fn with_astrid_socketed(self, enabled: bool) -> Self {
+        self.with_flags(self.flags().with_astrid_socketed(enabled))
+    }
+
+    #[must_use]
+    pub const fn has_open_augment_socket(self) -> bool {
+        self.flags().has_open_augment_socket()
+    }
+
+    #[must_use]
+    pub const fn has_usable_augment_socket(self) -> bool {
+        self.flags().has_usable_augment_socket()
+    }
+
+    #[must_use]
+    pub const fn can_add_augment_socket(self) -> bool {
+        self.flags().can_add_augment_socket()
+    }
+
+    #[must_use]
+    pub const fn with_open_augment_socket(self, enabled: bool) -> Self {
+        self.with_flags(self.flags().with_open_augment_socket(enabled))
+    }
+
     /// Returns a new `ItemKey` with `id` inserted into `slot`, or `None` if `id` is empty
     /// or all 3 slots on that side are already occupied.
     #[must_use]
@@ -626,6 +770,40 @@ mod tests {
         assert!(k1.flags().is_corrupted());
         assert!(!k1.flags().is_mirrored());
         assert!(k1.flags().has_unrevealed_desecrated());
+        assert!(!k1.is_astrid_socketed());
+
+        let k_astrid = k1.with_astrid_socketed(true);
+        assert!(k_astrid.is_astrid_socketed());
+        assert!(k_astrid.flags().is_astrid_socketed());
+        assert_eq!(
+            k_astrid.augment_socket_state(),
+            AugmentSocketState::AstridSocketed
+        );
+        assert!(!k_astrid.has_usable_augment_socket());
+        assert_eq!(k_astrid.prefixes(), k1.prefixes());
+        assert_eq!(k_astrid.suffixes(), k1.suffixes());
+        assert_eq!(k_astrid.with_astrid_socketed(false), k1);
+
+        let k_usable = k1.with_open_augment_socket(true);
+        assert!(k_usable.has_usable_augment_socket());
+        assert!(!k_usable.is_astrid_socketed());
+        assert_eq!(
+            k_usable.with_astrid_socketed(true).augment_socket_state(),
+            AugmentSocketState::AstridSocketed
+        );
+        let k_cannot = k1.with_augment_socket_state(AugmentSocketState::CannotSocket);
+        assert_eq!(
+            k_cannot.augment_socket_state(),
+            AugmentSocketState::CannotSocket
+        );
+        assert!(!k_cannot.is_astrid_socketed());
+        assert!(!k_cannot.has_usable_augment_socket());
+        assert!(!k_cannot.can_add_augment_socket());
+        assert_eq!(std::mem::size_of::<ItemKey>(), 16);
+        assert_eq!(RuleProfile::Patch05.max_crafted_mods_for_item(false), 1);
+        assert_eq!(RuleProfile::Patch05.max_crafted_mods_for_item(true), 2);
+        assert_eq!(RuleProfile::Patch10.max_crafted_mods_for_item(false), 1);
+        assert_eq!(RuleProfile::Patch10.max_crafted_mods_for_item(true), 2);
     }
 
     #[test]

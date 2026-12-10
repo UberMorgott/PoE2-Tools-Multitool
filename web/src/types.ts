@@ -220,6 +220,9 @@ export interface CurrentItemInput {
   affixes: CurrentAffixInput[];
   corrupted: boolean;
   mirrored: boolean;
+  astrid_socketed?: boolean;
+  has_open_augment_socket?: boolean;
+  can_add_augment_socket?: boolean;
 }
 
 export interface CustomEntryOfferInput {
@@ -233,6 +236,9 @@ export interface CustomEntryOfferInput {
   affixes: CurrentAffixInput[];
   price_ex: number;
   repeatable: boolean;
+  astrid_socketed?: boolean;
+  has_open_augment_socket?: boolean;
+  can_add_augment_socket?: boolean;
 }
 
 export interface BreakEvenTradeFilterDto {
@@ -269,6 +275,7 @@ export interface SolveRequest {
   allow_hinekora_lock?: boolean;
   allow_catalysing?: boolean;
   allow_legacy_omens?: boolean;
+  allow_astrids_creativity?: boolean;
   auto_ilvl?: boolean;
   auto_base?: boolean;
   check_trade_bases?: boolean;
@@ -521,6 +528,9 @@ export interface ClipboardMatchResponse {
     corrupted: boolean;
     mirrored: boolean;
     unidentified: boolean;
+    augment_sockets?: number;
+    has_socket_bound_augment?: boolean;
+    has_open_augment_socket?: boolean;
   };
   is_wand: boolean;
   detected_item_class?: string | null;
@@ -570,7 +580,13 @@ export interface TradeListingPreview {
   fractured_mods: string[];
   desecrated_mods: string[];
   enchant_mods: string[];
+  rune_mods?: string[];
+  crafted_mods?: string[];
   explicit_mods: string[];
+  augment_sockets?: number;
+  has_socket_bound_augment?: boolean;
+  has_usable_augment_socket?: boolean;
+  astrid_socketed?: boolean;
   granted_skills: string[];
   seller_account: string | null;
 }
@@ -633,6 +649,7 @@ export interface CraftEditorDraft {
   allow_catalysing: boolean;
   allow_whittling: boolean;
   allow_legacy: boolean;
+  allow_astrids_creativity?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
   results_tab: 'wizard' | 'plan';

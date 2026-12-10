@@ -32,6 +32,18 @@ impl DesecrationScratch {
         self.indices.len()
     }
 
+    /// Grows internal scratch buffers if needed so they can hold `max_outcomes` candidates.
+    pub fn ensure_capacity(&mut self, max_outcomes: usize) {
+        if self.indices.len() < max_outcomes {
+            self.indices.resize(max_outcomes, 0);
+            self.weights.resize(max_outcomes, 0.0);
+            self.prefix_sum.resize(max_outcomes, 0.0);
+            self.suffix_sum.resize(max_outcomes, 0.0);
+            self.tmp_suffix.resize(max_outcomes, 0.0);
+            self.probs.resize(max_outcomes, 0.0);
+        }
+    }
+
     /// Winner probabilities computed by the most recent [`desecration_winner_probs`] call,
     /// indexed by original outcome index `0..outcomes.len()`.
     #[must_use]

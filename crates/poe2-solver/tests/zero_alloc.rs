@@ -3,9 +3,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use poe2_core::{AffixSlot, CurrencyId, GoalSpec, ItemKey, ModRequirement, Provenance, Rarity};
+use poe2_core::{
+    AffixSlot, AugmentSocketState, CurrencyId, GoalSpec, ItemKey, ModRequirement, Provenance,
+    Rarity,
+};
 use poe2_solver::{
     Action, ActionKind, CraftGraph, CraftPool, CraftSolveConfig, CurrencyPriceTable,
     DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec,
@@ -25,6 +29,7 @@ thread_local! {
 }
 
 static ALLOC_EVENTS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
 // SAFETY: Delegates directly to `std::alloc::System` with identical layouts/pointers,
 // adding only lock-free TLS-guarded atomic counting before forwarding.
@@ -68,6 +73,9 @@ fn set_thread_counting(enabled: bool) {
 }
 
 fn measure_zero_alloc<T>(label: &str, f: impl FnOnce() -> T) -> T {
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ALLOC_EVENTS.store(0, Ordering::SeqCst);
     set_thread_counting(true);
     let out = black_box(f());
@@ -459,6 +467,7 @@ fn verify_built_wand_graph_zero_alloc() {
             repeatable: true,
             requires_trade: false,
             symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
         }],
         goal: GoalSpec {
             required: vec![
@@ -495,6 +504,7 @@ fn verify_built_wand_graph_zero_alloc() {
         allow_legacy_omens: false,
         allow_lich_omens: true,
         has_rerollable_implicit: true,
+        allow_astrids_creativity: false,
     };
 
     let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
@@ -721,6 +731,9 @@ fn verify_rayon_monte_carlo_zero_alloc(
     };
     assert_eq!(warmup.rollouts_completed, 1_024);
 
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let workers_armed = AtomicUsize::new(0);
     pool.broadcast(|_| {
         set_thread_counting(true);
@@ -934,5 +947,149 @@ fn forced_lich_echo_and_lock_preview_perform_zero_heap_allocations() {
         &risk_values,
         Some(theta),
         ssp.expected_cost,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn monte_carlo_echo_zero_alloc_on_first_call_with_wide_stochastic_action() {
+    // Regression test for Codex P1:
+    // Graph contains a 256-outcome regular Stochastic action AND a 3-outcome Echo reveal.
+    // `McScratch::for_graph` pre-sizes `desecration` by `max_desecration_outcomes()` (= 3), NOT
+    // `max_outcomes_per_action()` (= 256). The VERY FIRST `run_monte_carlo_with_theta` call MUST
+    // perform 0 heap allocations (no resizing `DesecrationScratch` up to 256!).
+    let mut outcomes = Vec::with_capacity(256 + 1 + 3);
+    for i in 0..256u32 {
+        outcomes.push(Outcome {
+            next_state: if i == 0 { 2 } else { 0 },
+            weight: 1.0 / 256.0,
+        });
+    }
+    // Action 1 at state 0: deterministic step to state 1 (cost 1.0)
+    outcomes.push(Outcome {
+        next_state: 1,
+        weight: 1.0,
+    });
+    // Action 2 at state 1: 3-outcome DesecrationChoose3Echo (cost 2.0)
+    outcomes.push(Outcome {
+        next_state: 0,
+        weight: 30.0,
+    });
+    outcomes.push(Outcome {
+        next_state: 1,
+        weight: 30.0,
+    });
+    outcomes.push(Outcome {
+        next_state: 2,
+        weight: 40.0,
+    });
+
+    let graph = CraftGraph {
+        states: vec![ItemKey::default(); 3],
+        is_goal: vec![false, false, true],
+        salvage_value: vec![NO_SALVAGE; 3],
+        state_action_offsets: vec![0, 2, 3, 3],
+        actions: vec![
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(0),
+                currency_qty: 1.0,
+                outcome_start: 0,
+                outcome_end: 256,
+            },
+            Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(1),
+                currency_qty: 1.0,
+                outcome_start: 256,
+                outcome_end: 257,
+            },
+            Action {
+                kind: ActionKind::DesecrationChoose3Echo,
+                currency_id: CurrencyId(2),
+                currency_qty: 1.0,
+                outcome_start: 257,
+                outcome_end: 260,
+            },
+        ],
+        outcomes,
+        currency_costs: vec![100.0, 1.0, 2.0],
+        start_state: 0,
+        goal_state: 2,
+    };
+
+    assert_eq!(graph.max_outcomes_per_action(), 256);
+    assert_eq!(graph.max_desecration_outcomes(), 3);
+
+    let mut scratch = SolverScratch::for_graph(&graph, 16);
+    let ssp = solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap();
+    let policy = scratch.policy(3).to_vec();
+    let values = scratch.values(3).to_vec();
+    assert_eq!(policy[0], 1);
+    assert_eq!(policy[1], 2);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    // Pre-warm rayon worker threads (without touching `mc_scratch`!).
+    let mut dummy_scratch = McScratch::with_capacity(64);
+    let _ = run_monte_carlo(
+        &graph,
+        &[1, 0, 0],
+        &values,
+        0,
+        1,
+        20.0,
+        &pool,
+        &mut dummy_scratch,
+    );
+    pool.install(|| {
+        rayon::prelude::ParallelIterator::for_each(
+            rayon::prelude::IntoParallelIterator::into_par_iter(0..64usize),
+            |x| {
+                let _ = black_box(x);
+            },
+        );
+    });
+
+    // Fresh `McScratch::for_graph` — NO warmup call on `mc_scratch` before counting!
+    let num_rollouts = 2_048;
+    let mut mc_scratch = McScratch::for_graph(num_rollouts, &graph);
+    assert_eq!(mc_scratch.desecration.capacity(), 3);
+
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pool.broadcast(|_| set_thread_counting(true));
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    set_thread_counting(true);
+    let first_summary = black_box(run_monte_carlo_with_theta(
+        &graph,
+        &policy,
+        &values,
+        None,
+        Some(0.05),
+        num_rollouts,
+        42,
+        50.0,
+        &pool,
+        &mut mc_scratch,
+    ));
+    set_thread_counting(false);
+    let first_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+    pool.broadcast(|_| set_thread_counting(false));
+
+    assert_eq!(
+        first_allocs, 0,
+        "VERY FIRST run_monte_carlo_with_theta with 3-outcome Echo + 256-outcome Stochastic performed {first_allocs} heap allocations"
+    );
+    assert_eq!(first_summary.rollouts_completed, num_rollouts);
+    assert_eq!(first_summary.rollouts_hit_step_limit, 0);
+    assert!(
+        (first_summary.mean - ssp.expected_cost).abs() < 1.0,
+        "unexpected MC mean {} vs expected {}",
+        first_summary.mean,
+        ssp.expected_cost
     );
 }
