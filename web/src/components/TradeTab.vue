@@ -496,7 +496,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
 </script>
 
 <template>
-  <div class="stack-v" style="margin-top: 14px">
+  <div class="tab-scroll-pane stack-v">
     <!-- Economy Sync Bar -->
     <section class="panel">
       <div class="panel-header">

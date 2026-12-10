@@ -187,7 +187,7 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
 </script>
 
 <template>
-  <div class="stack-v" style="margin-top: 14px">
+  <div class="tab-scroll-pane stack-v">
     <!-- Steam Bundles2 Dump Panel -->
     <section class="panel">
       <div class="panel-header">

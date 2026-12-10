@@ -2,15 +2,24 @@
 import { computed, ref } from 'vue';
 import { formatLabel } from '../api';
 import { matchesModQuery, pluralTiersRu } from '../modSearch';
-import type { ModBlockInfo, ModLangMode, WandModFamilyDto, WandModTierDto } from '../types';
+import type {
+  ModBlockInfo,
+  ModLangMode,
+  SolveModReqInput,
+  WandModFamilyDto,
+  WandModTierDto,
+} from '../types';
+import ModTargetRow from './ModTargetRow.vue';
 
 const props = defineProps<{
   title: string;
   slotKind: 'Prefix' | 'Suffix';
   families: WandModFamilyDto[];
   selectedGroups: Set<number>;
-  draftKofNGroups: Set<number>;
-  savedKofNGroups: Set<number>;
+  selectedReqMap: Record<number, SolveModReqInput>;
+  orGroupModSet: Set<number>;
+  orPickingActive: boolean;
+  orEligibleSet: Set<number>;
   activeBaseIds: number[];
   blockedMap: Record<number, ModBlockInfo>;
   selectedBaseWarnings?: Record<number, string>;
@@ -23,7 +32,7 @@ const emit = defineEmits<{
   (e: 'update:collapsed', value: boolean): void;
   (e: 'add-required', fam: WandModFamilyDto, minTier?: number, maxTier?: number): void;
   (e: 'remove-mod', modGroup: number): void;
-  (e: 'toggle-kofn', fam: WandModFamilyDto): void;
+  (e: 'pick-or-mod', fam: WandModFamilyDto): void;
 }>();
 
 const search = ref('');
@@ -42,6 +51,28 @@ function toggleExpand(modGroup: number): void {
 
 function isExpanded(modGroup: number): boolean {
   return expandedGroups.value.has(modGroup);
+}
+
+function isSelected(modGroup: number): boolean {
+  return props.selectedGroups.has(modGroup) || props.orGroupModSet.has(modGroup);
+}
+
+function reqFor(modGroup: number): SolveModReqInput | undefined {
+  return props.selectedReqMap[modGroup];
+}
+
+function compactReqBadge(req: SolveModReqInput): string {
+  const tierTxt = req.min_tier === req.max_tier ? `T${req.min_tier}` : `T${req.min_tier}–T${req.max_tier}`;
+  return req.min_roll_value !== null ? `${tierTxt} · ≥${req.min_roll_value}` : tierTxt;
+}
+
+function handleAddAndOpen(fam: WandModFamilyDto, minTier?: number, maxTier?: number): void {
+  emit('add-required', fam, minTier, maxTier);
+  if (minTier === undefined && maxTier === undefined) {
+    const next = new Set(expandedGroups.value);
+    next.add(fam.mod_group);
+    expandedGroups.value = next;
+  }
 }
 
 function isEssenceOnlyFamily(fam: WandModFamilyDto): boolean {
@@ -65,7 +96,7 @@ function blockInfoOf(modGroup: number): ModBlockInfo | undefined {
 }
 
 function selectedBaseWarnOf(modGroup: number): string | undefined {
-  if (!props.selectedGroups.has(modGroup)) return undefined;
+  if (!isSelected(modGroup)) return undefined;
   return props.selectedBaseWarnings?.[modGroup];
 }
 
@@ -85,7 +116,7 @@ function isTierRangeBaseBlocked(fam: WandModFamilyDto, maxTier: number): boolean
 }
 
 function isFamilyPickDisabled(modGroup: number): boolean {
-  if (props.selectedGroups.has(modGroup)) {
+  if (isSelected(modGroup)) {
     return false;
   }
   return Boolean(props.blockedMap[modGroup]);
@@ -163,15 +194,15 @@ function isFamilyPickDisabled(modGroup: number): boolean {
           class="fam-card"
           :class="{
             'fam-card--selected': selectedGroups.has(fam.mod_group),
+            'fam-card--or-member': orGroupModSet.has(fam.mod_group) && !selectedGroups.has(fam.mod_group),
             'fam-card--selected-warn': Boolean(selectedBaseWarnOf(fam.mod_group)),
-            'fam-card--base-blocked': blockInfoOf(fam.mod_group)?.kind === 'base',
+            'fam-card--base-blocked': !orPickingActive && blockInfoOf(fam.mod_group)?.kind === 'base',
             'fam-card--affix-blocked':
-              blockInfoOf(fam.mod_group)?.kind === 'exclusion' ||
-              blockInfoOf(fam.mod_group)?.kind === 'slot_full',
-            'fam-card--kofn':
-              !selectedGroups.has(fam.mod_group) &&
-              !blockInfoOf(fam.mod_group) &&
-              (draftKofNGroups.has(fam.mod_group) || savedKofNGroups.has(fam.mod_group)),
+              !orPickingActive &&
+              (blockInfoOf(fam.mod_group)?.kind === 'exclusion' ||
+                blockInfoOf(fam.mod_group)?.kind === 'slot_full'),
+            'fam-card--or-eligible': orPickingActive && orEligibleSet.has(fam.mod_group),
+            'fam-card--or-dim': orPickingActive && !isSelected(fam.mod_group) && !orEligibleSet.has(fam.mod_group),
             'fam-card--expanded': isExpanded(fam.mod_group),
           }"
         >
@@ -207,11 +238,18 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                   <span v-else-if="isEssenceOnlyFamily(fam)" class="mini-tag mini-tag--ess">Эссенция</span>
                   <span v-else-if="hasEssenceTier(fam)" class="mini-tag mini-tag--ess">+Эссенция</span>
                   <span
-                    v-if="savedKofNGroups.has(fam.mod_group) && !selectedGroups.has(fam.mod_group)"
-                    class="mini-tag mini-tag--kofn-saved"
-                    title="Используется в сохранённой группе «Любые K из N» (убирается кнопкой × внутри группы)"
+                    v-if="orGroupModSet.has(fam.mod_group)"
+                    class="mini-tag mini-tag--or-saved"
+                    title="Входит в группу альтернатив «ИЛИ»"
                   >
-                    в K/N
+                    ИЛИ
+                  </span>
+                  <span
+                    v-if="reqFor(fam.mod_group)"
+                    class="mini-tag mini-tag--tier-edit mono"
+                    title="Нажмите на строку, чтобы настроить тир и минимальный ролл"
+                  >
+                    {{ compactReqBadge(reqFor(fam.mod_group)!) }}
                   </span>
                   <span
                     v-if="selectedBaseWarnOf(fam.mod_group)"
@@ -228,7 +266,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                     {{ blockInfoOf(fam.mod_group)?.reasonShort }}
                   </span>
                   <span
-                    v-else-if="blockInfoOf(fam.mod_group)"
+                    v-else-if="!orPickingActive && blockInfoOf(fam.mod_group)"
                     class="mini-tag mini-tag--affix-blocked"
                     :title="blockInfoOf(fam.mod_group)?.reasonTitle"
                   >
@@ -239,16 +277,35 @@ function isFamilyPickDisabled(modGroup: number): boolean {
             </button>
 
             <div class="fam-actions">
-              <button
-                v-if="selectedGroups.has(fam.mod_group)"
-                type="button"
-                class="selected-toggle-btn"
-                title="Убрать аффикс из цели"
-                @click="emit('remove-mod', fam.mod_group)"
-              >
-                <span class="selected-label-default">✓ Выбран</span>
-                <span class="selected-label-hover">✕ Убрать</span>
-              </button>
+              <template v-if="isSelected(fam.mod_group)">
+                <button
+                  type="button"
+                  class="selected-toggle-btn"
+                  :class="{ 'selected-toggle-btn--or': orGroupModSet.has(fam.mod_group) }"
+                  :title="orGroupModSet.has(fam.mod_group) ? 'Убрать альтернативу из группы ИЛИ' : 'Убрать аффикс из цели'"
+                  @click="emit('remove-mod', fam.mod_group)"
+                >
+                  <span class="selected-label-default">
+                    {{ orGroupModSet.has(fam.mod_group) ? '✓ ИЛИ' : '✓ Выбран' }}
+                  </span>
+                  <span class="selected-label-hover">✕ Убрать</span>
+                </button>
+              </template>
+              <template v-else-if="orPickingActive">
+                <button
+                  type="button"
+                  class="btn btn-sm fam-or-pick-btn"
+                  :disabled="!orEligibleSet.has(fam.mod_group)"
+                  :title="
+                    orEligibleSet.has(fam.mod_group)
+                      ? 'Добавить как альтернативу («ИЛИ»)'
+                      : (blockInfoOf(fam.mod_group)?.reasonTitle ?? 'Нельзя добавить как альтернативу')
+                  "
+                  @click="emit('pick-or-mod', fam)"
+                >
+                  + Или
+                </button>
+              </template>
               <template v-else>
                 <button
                   type="button"
@@ -258,30 +315,27 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                     blockInfoOf(fam.mod_group)?.reasonTitle ??
                     'Добавить мод в обязательную цель (T1–T2)'
                   "
-                  @click="emit('add-required', fam)"
+                  @click="handleAddAndOpen(fam)"
                 >
                   + В цель
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-ghost fam-kofn-btn"
-                  :class="{ 'fam-kofn-btn--active': draftKofNGroups.has(fam.mod_group) }"
-                  :disabled="!draftKofNGroups.has(fam.mod_group) && Boolean(blockInfoOf(fam.mod_group))"
-                  :title="
-                    draftKofNGroups.has(fam.mod_group)
-                      ? 'Убрать мод из черновика группы «Любые K из N»'
-                      : (blockInfoOf(fam.mod_group)?.reasonTitle ??
-                        'Добавить мод в черновик группы «Любые K из N»')
-                  "
-                  @click="emit('toggle-kofn', fam)"
-                >
-                  {{ draftKofNGroups.has(fam.mod_group) ? 'K/N · ✕' : '+ K/N' }}
                 </button>
               </template>
             </div>
           </div>
 
-          <div v-if="isExpanded(fam.mod_group)" class="fam-tiers-wrap">
+          <!-- Inline Tier & Roll Editor when mod is selected and expanded -->
+          <div v-if="isExpanded(fam.mod_group) && reqFor(fam.mod_group)" class="fam-inline-editor">
+            <ModTargetRow
+              :req="reqFor(fam.mod_group)!"
+              :family="fam"
+              :mod-lang="modLang"
+              inline
+              @remove="emit('remove-mod', fam.mod_group)"
+            />
+          </div>
+
+          <!-- Tier reference table when mod is unselected and expanded -->
+          <div v-else-if="isExpanded(fam.mod_group)" class="fam-tiers-wrap">
             <table class="tier-table">
               <thead>
                 <tr>
@@ -364,10 +418,11 @@ function isFamilyPickDisabled(modGroup: number): boolean {
 .mod-col {
   display: flex;
   flex-direction: column;
-  padding: 12px;
+  padding: 10px;
   min-width: 0;
-  height: 760px;
-  max-height: 82vh;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .mod-col--collapsed {
@@ -488,6 +543,11 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   background: rgba(184, 148, 86, 0.09);
 }
 
+.fam-card--or-member {
+  border-color: rgba(121, 152, 248, 0.62);
+  background: rgba(121, 152, 248, 0.08);
+}
+
 .fam-card--selected-warn {
   border-color: rgba(217, 134, 62, 0.72);
   background: rgba(164, 92, 36, 0.14);
@@ -549,13 +609,25 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   color: #b88282;
 }
 
-.fam-card--kofn {
-  border-color: rgba(121, 152, 248, 0.55);
-  background: rgba(121, 152, 248, 0.06);
+.fam-card--or-eligible {
+  border-color: rgba(228, 197, 128, 0.45);
+}
+
+.fam-card--or-eligible:hover {
+  border-color: var(--border-bright);
+  background: rgba(228, 197, 128, 0.08);
+}
+
+.fam-card--or-dim {
+  opacity: 0.45;
 }
 
 .fam-card--expanded {
   border-color: var(--border-gold);
+}
+
+.fam-inline-editor {
+  border-top: 1px solid rgba(184, 148, 86, 0.35);
 }
 
 .fam-row {
@@ -656,10 +728,17 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   text-transform: none;
 }
 
-.mini-tag--kofn-saved {
+.mini-tag--or-saved {
   color: #a8c2ff;
-  border-color: rgba(121, 152, 248, 0.48);
-  background: rgba(121, 152, 248, 0.14);
+  border-color: rgba(121, 152, 248, 0.52);
+  background: rgba(121, 152, 248, 0.16);
+  text-transform: none;
+}
+
+.mini-tag--tier-edit {
+  color: var(--text-gold);
+  border-color: rgba(184, 148, 86, 0.5);
+  background: rgba(184, 148, 86, 0.14);
   text-transform: none;
 }
 
@@ -694,23 +773,24 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   white-space: nowrap;
 }
 
-.fam-kofn-btn {
-  padding: 3px 6px;
-  font-size: 0.71rem;
+.fam-or-pick-btn {
+  padding: 3px 9px;
+  font-size: 0.74rem;
+  font-weight: 700;
   white-space: nowrap;
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #684c24 0%, #3d2c15 100%);
+  color: #fff2d1;
+  box-shadow: 0 0 8px rgba(228, 197, 128, 0.25);
 }
 
-.fam-kofn-btn--active {
-  border-color: rgba(121, 152, 248, 0.7);
-  color: #b7ccff;
-  background: rgba(121, 152, 248, 0.16);
+.fam-or-pick-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #83602d 0%, #4e3819 100%);
 }
 
-.fam-kofn-btn--active:hover,
-.fam-kofn-btn--active:focus-visible {
-  border-color: rgba(217, 83, 79, 0.78);
-  color: #ffd3d2;
-  background: linear-gradient(180deg, rgba(138, 42, 42, 0.65), rgba(86, 24, 24, 0.65));
+.selected-toggle-btn--or {
+  border-color: rgba(121, 152, 248, 0.78);
+  background: linear-gradient(180deg, rgba(64, 92, 178, 0.55), rgba(34, 50, 108, 0.55));
 }
 
 .selected-toggle-btn {
@@ -852,7 +932,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   border-color: #3e3122;
 }
 
-@media (max-width: 1099px) {
+@media (max-width: 1023px) {
   .mod-col {
     height: auto;
     max-height: 440px;

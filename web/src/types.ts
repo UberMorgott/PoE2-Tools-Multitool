@@ -502,6 +502,7 @@ export interface SolveResponse {
   action_icons: Record<string, string>;
   action_icon_lists?: Record<string, string[]>;
   break_even_trade_filters: Record<string, BreakEvenTradeFilterDto>;
+  fallback_price_currencies?: string[];
 }
 
 export interface DesecrationOfferInput {
@@ -670,6 +671,8 @@ export interface SavedGoal {
   updated_at: number;
 }
 
+export type ResultsSubTab = 'wizard' | 'plan' | 'graph' | 'simulator';
+
 export type TabId = 'craft' | 'history' | 'trade' | 'wallet' | 'data';
 export type CraftHistoryStatus = 'planned' | 'in_progress' | 'completed' | 'abandoned';
 export type WizardPhase = 'buy_base' | 'crafting' | 'done';
@@ -715,7 +718,7 @@ export interface CraftEditorDraft {
   use_neural_guide?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
-  results_tab: 'wizard' | 'plan';
+  results_tab: ResultsSubTab;
   selected_strategy_kind: StrategyKind;
   manual_clipboard_text: string;
 }
@@ -888,4 +891,202 @@ export interface InitialCraftRestoreState {
   draft: CraftEditorDraft | null;
   activeHistory: CraftHistoryEntryDto | null;
   activeHistoryId: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Craft Simulator & Strategy Auto-Tester DTOs
+// ---------------------------------------------------------------------------
+
+export interface SimActionsRequest {
+  item_class?: string | null;
+  base_id?: number | null;
+  ilvl?: number | null;
+  current_item: CurrentItemInput;
+  goal_required?: SolveModReqInput[];
+  goal_groups?: SolveGroupReqInput[];
+  rule_profile?: RuleProfile;
+  allow_legacy_omens?: boolean;
+  allow_astrids_creativity?: boolean;
+  allow_whittling?: boolean;
+  allow_fracturing?: boolean;
+  allow_desecration?: boolean;
+  white_base_price_ex?: number | null;
+}
+
+export interface SimActionDto {
+  action_id: string;
+  category_ru: string;
+  name_en: string;
+  name_ru: string;
+  cost_ex: number;
+  icon_files: string[];
+  legal: boolean;
+  disabled_reason: string | null;
+}
+
+export interface SimAffixLine {
+  mod_group: number;
+  slot: AffixSlot;
+  tier: number;
+  label_en: string;
+  label_ru: string;
+  rolled_value: number | null;
+  roll_min: number | null;
+  roll_max: number | null;
+  ilvl_req: number;
+  provenance: Provenance;
+  is_crafted: boolean;
+  special: AffixSpecial;
+  matches_goal: boolean;
+}
+
+export interface SimActionsResponse {
+  item_class_id: string;
+  base_id: number;
+  base_name_en: string;
+  base_name_ru: string;
+  ilvl: number;
+  divine_to_exalted: number;
+  white_base_price_ex: number;
+  actions: SimActionDto[];
+  affix_lines: SimAffixLine[];
+  goal_achieved: boolean;
+}
+
+export interface SimUnveilChoice {
+  mod_group: number;
+  slot: AffixSlot;
+  tier: number;
+  label_en: string;
+  label_ru: string;
+  rolled_value: number | null;
+  roll_min: number | null;
+  roll_max: number | null;
+  ilvl_req: number;
+  matches_goal: boolean;
+}
+
+export interface SimPendingUnveil {
+  choices: SimUnveilChoice[];
+  can_echo_reroll: boolean;
+  used_echo: boolean;
+  slot?: AffixSlot | null;
+  bone?: string;
+  lich?: string;
+  offer_token: string;
+}
+
+export interface SimStepRequest {
+  item_class?: string | null;
+  base_id?: number | null;
+  ilvl?: number | null;
+  current_item: CurrentItemInput;
+  action_id: string;
+  goal_required?: SolveModReqInput[];
+  goal_groups?: SolveGroupReqInput[];
+  rule_profile?: RuleProfile;
+  allow_legacy_omens?: boolean;
+  allow_astrids_creativity?: boolean;
+  allow_whittling?: boolean;
+  allow_fracturing?: boolean;
+  allow_desecration?: boolean;
+  white_base_price_ex?: number | null;
+  seed?: string | null;
+  pending_unveil?: SimPendingUnveil | null;
+  unveil_choice_index?: number | null;
+}
+
+export interface SimStepResponse {
+  next_item: CurrentItemInput;
+  affix_lines: SimAffixLine[];
+  cost_ex: number;
+  icon_files: string[];
+  log_line_ru: string;
+  log_line_en: string;
+  goal_achieved: boolean;
+  pending_unveil: SimPendingUnveil | null;
+  seed_used: string;
+  divine_to_exalted: number;
+}
+
+export type SimStrategyMode = 'SingleTrace' | { Batch: { runs: number } };
+
+export interface SimStrategyRequest {
+  solve_request: SolveRequest;
+  strategy_kind?: StrategyKind | null;
+  mode?: SimStrategyMode;
+  seed?: string | null;
+  max_steps_per_run?: number | null;
+}
+
+export interface SimCurrencySpent {
+  currency_id: string;
+  name_en: string;
+  name_ru: string;
+  qty: number;
+  cost_ex: number;
+  icon_file: string | null;
+}
+
+export interface SimTraceStep {
+  step_index: number;
+  action_id: string;
+  action_name_en: string;
+  action_name_ru: string;
+  icon_files: string[];
+  step_cost_ex: number;
+  cumulative_cost_ex: number;
+  rarity: Rarity;
+  affix_lines: SimAffixLine[];
+  is_goal: boolean;
+  is_restart: boolean;
+  note_ru: string;
+}
+
+export interface SimSingleTraceSummary {
+  goal_achieved: boolean;
+  hit_step_limit: boolean;
+  attempts_total: number;
+  prior_reset_attempts: number;
+  total_steps: number;
+  total_cost_ex: number;
+  trace_truncated: boolean;
+  trace: SimTraceStep[];
+  final_affix_lines: SimAffixLine[];
+  currency_spent: SimCurrencySpent[];
+}
+
+export interface SimBatchSummary {
+  total_runs: number;
+  completed_runs: number;
+  censored_runs: number;
+  min_ex: number;
+  p50_ex: number;
+  mean_ex: number;
+  p90_ex: number;
+  max_ex: number;
+  avg_steps: number;
+  avg_attempts: number;
+  currency_avg_spent: SimCurrencySpent[];
+  luckiest_cost_ex: number | null;
+  luckiest_final_affixes: SimAffixLine[];
+}
+
+export interface SimStrategyResponse {
+  strategy_kind: StrategyKind;
+  item_class_id: string;
+  base_id: number;
+  base_name_en: string;
+  base_name_ru: string;
+  ilvl: number;
+  divine_to_exalted: number;
+  seed_used: string;
+  graph_states_used: number;
+  graph_max_states: number;
+  graph_truncated: boolean;
+  theoretical_expected_ex: number;
+  theoretical_p50_ex: number;
+  theoretical_p90_ex: number;
+  single_trace: SimSingleTraceSummary | null;
+  batch: SimBatchSummary | null;
 }

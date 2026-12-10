@@ -766,97 +766,137 @@ onUnmounted(() => {
           <polygon points="16,6 26,16 16,26 6,16" fill="none" stroke="#785c36" stroke-width="1.2" />
           <circle cx="16" cy="16" r="5" fill="#9c2c2c" stroke="#e4c580" stroke-width="1.2" />
         </svg>
-        <div>
-          <h1>PoE 2 Craft Optimizer</h1>
-          <div class="brand-sub">Оптимизатор крафта PoE 2 · Все классы · Локальный SSP / Risk-CVaR / Monte Carlo</div>
-        </div>
+        <h1>POE 2 CRAFT</h1>
       </div>
+
+      <nav class="topbar-nav" role="tablist" aria-label="Разделы приложения">
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'craft' }"
+          @click="setActiveTab('craft')"
+        >
+          Кузница
+        </button>
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'history' }"
+          @click="setActiveTab('history')"
+        >
+          История
+          <span v-if="craftHistory.length" class="tab-count-pill mono">{{ craftHistory.length }}</span>
+        </button>
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'trade' }"
+          @click="setActiveTab('trade')"
+        >
+          Рынок (Trade2)
+        </button>
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'wallet' }"
+          @click="setActiveTab('wallet')"
+        >
+          Кошелёк
+        </button>
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'data' }"
+          @click="setActiveTab('data')"
+        >
+          База и Веса
+        </button>
+      </nav>
 
       <div class="topbar-meta">
         <span v-if="backgroundLabel" class="pill syncing" role="status" aria-live="polite">
           <span class="sync-dot" aria-hidden="true" />
           {{ backgroundLabel }}
         </span>
-        <span class="pill" :class="{ live: sseConnected }">
-          {{ sseConnected ? '● Копайлот активен' : '○ Ожидание SSE' }}
+        <span
+          class="pill"
+          :class="{ live: sseConnected }"
+          :title="sseConnected ? 'Копайлот активен (SSE)' : 'Ожидание подключения SSE'"
+        >
+          {{ sseConnected ? '● Копайлот' : '○ SSE' }}
         </span>
         <span v-if="status" class="pill">
-          Лига: <strong>{{ status.league }}</strong> · 1 Div =
-          <strong>{{ status.divine_to_exalted.toFixed(0) }} Ex</strong>
+          <strong>{{ status.league }}</strong> · 1 Div =
+          <strong class="mono">{{ status.divine_to_exalted.toFixed(0) }} Ex</strong>
         </span>
-        <span v-if="status" class="pill">
-          Дамп: <strong>{{ status.source === 'steam_bundles2' ? 'Steam Live' : 'Fallback' }}</strong>
+        <span
+          v-if="status"
+          class="pill"
+          :title="status.source === 'steam_bundles2' ? 'Активный Steam-дамп Bundles2' : 'Встроенный fallback-каталог'"
+        >
+          <span
+            class="status-dot"
+            :class="status.source === 'steam_bundles2' ? 'status-dot--ok' : 'status-dot--warn'"
+            aria-hidden="true"
+          />
+          <strong>{{ status.source === 'steam_bundles2' ? 'Steam Live' : 'Fallback' }}</strong>
         </span>
         <div class="lang-toggle" title="Язык названий модов и валюты">
-          <button :class="{ active: modLang === 'ru' }" @click="setModLang('ru')">RU</button>
-          <button :class="{ active: modLang === 'en' }" @click="setModLang('en')">EN</button>
-          <button :class="{ active: modLang === 'both' }" @click="setModLang('both')">RU+EN</button>
+          <button type="button" :class="{ active: modLang === 'ru' }" @click="setModLang('ru')">RU</button>
+          <button type="button" :class="{ active: modLang === 'en' }" @click="setModLang('en')">EN</button>
+          <button type="button" :class="{ active: modLang === 'both' }" @click="setModLang('both')">RU+EN</button>
         </div>
       </div>
     </header>
 
-    <nav class="tab-bar" role="tablist">
-      <button class="tab-btn" :class="{ active: activeTab === 'craft' }" @click="setActiveTab('craft')">
-        Кузница и Решатель
-      </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'history' }" @click="setActiveTab('history')">
-        История крафтов
-        <span v-if="craftHistory.length" class="tab-count-pill mono">{{ craftHistory.length }}</span>
-      </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'trade' }" @click="setActiveTab('trade')">
-        Рынок и Заготовки (Trade2)
-      </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'wallet' }" @click="setActiveTab('wallet')">
-        Кошелёк и Скриншот
-      </button>
-      <button class="tab-btn" :class="{ active: activeTab === 'data' }" @click="setActiveTab('data')">
-        База игры и Веса
-      </button>
-    </nav>
-
-    <div v-if="bootError" class="alert alert-error" style="margin-top: 12px">
-      Ошибка подключения к локальному серверу: {{ bootError }}
-    </div>
-    <div v-if="sessionLoadError" class="alert alert-error" style="margin-top: 8px">
-      Не удалось загрузить сессию из SQLite (автосохранение заблокировано для защиты данных):
-      {{ sessionLoadError }}
-    </div>
-    <div v-if="walletLoadError" class="alert alert-error" style="margin-top: 8px">
-      Не удалось загрузить кошелёк из SQLite (сохранение заблокировано для защиты данных):
-      {{ walletLoadError }}
-    </div>
     <div
-      v-if="conflictBanner"
-      class="alert alert-warn row-between"
-      role="alert"
-      style="margin-top: 8px; gap: 10px; flex-wrap: wrap"
+      v-if="bootError || sessionLoadError || walletLoadError || conflictBanner || sessionNotice"
+      class="app-alerts-strip"
     >
-      <span>
-        <strong>Конфликт версий (ревизия #{{ conflictBanner.latest.revision }}):</strong>
-        {{ conflictBanner.message }}
-      </span>
-      <div class="row-wrap" style="gap: 8px">
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
-          :disabled="resolvingConflict"
-          @click="handleConflictReloadFromServer"
-        >
-          {{ resolvingConflict ? 'Загружаем…' : 'Загрузить актуальное с сервера' }}
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="resolvingConflict"
-          @click="handleConflictKeepLocal"
-        >
-          {{ resolvingConflict ? 'Сохраняем…' : 'Сохранить мою версию' }}
-        </button>
+      <div v-if="bootError" class="alert alert-error">
+        Ошибка подключения к локальному серверу: {{ bootError }}
       </div>
-    </div>
-    <div v-if="sessionNotice" class="alert alert-warn row-between" style="margin-top: 8px; gap: 10px">
-      <span>{{ sessionNotice }}</span>
-      <button type="button" class="btn btn-sm btn-ghost" @click="sessionNotice = ''">✕</button>
+      <div v-if="sessionLoadError" class="alert alert-error">
+        Не удалось загрузить сессию из SQLite (автосохранение заблокировано для защиты данных):
+        {{ sessionLoadError }}
+      </div>
+      <div v-if="walletLoadError" class="alert alert-error">
+        Не удалось загрузить кошелёк из SQLite (сохранение заблокировано для защиты данных):
+        {{ walletLoadError }}
+      </div>
+      <div
+        v-if="conflictBanner"
+        class="alert alert-warn row-between"
+        role="alert"
+        style="gap: 10px; flex-wrap: wrap"
+      >
+        <span>
+          <strong>Конфликт версий (ревизия #{{ conflictBanner.latest.revision }}):</strong>
+          {{ conflictBanner.message }}
+        </span>
+        <div class="row-wrap" style="gap: 8px">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="resolvingConflict"
+            @click="handleConflictReloadFromServer"
+          >
+            {{ resolvingConflict ? 'Загружаем…' : 'Загрузить актуальное с сервера' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="resolvingConflict"
+            @click="handleConflictKeepLocal"
+          >
+            {{ resolvingConflict ? 'Сохраняем…' : 'Сохранить мою версию' }}
+          </button>
+        </div>
+      </div>
+      <div v-if="sessionNotice" class="alert alert-warn row-between" style="gap: 10px">
+        <span>{{ sessionNotice }}</span>
+        <button type="button" class="btn btn-sm btn-ghost" @click="sessionNotice = ''">✕</button>
+      </div>
     </div>
 
     <main>

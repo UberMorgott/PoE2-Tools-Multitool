@@ -14,6 +14,7 @@ const props = defineProps<{
   family?: WandModFamilyDto;
   modLang: ModLangMode;
   compact?: boolean;
+  inline?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -170,8 +171,15 @@ function compactRollText(t: WandModTierDto): string {
 </script>
 
 <template>
-  <div class="target-mod-card" :class="{ 'target-mod-card--compact': compact }">
-    <div class="row-between" style="gap: 6px; align-items: flex-start">
+  <div
+    class="target-mod-card"
+    :class="{
+      'target-mod-card--compact': compact,
+      'target-mod-card--inline': inline,
+    }"
+    @click.stop
+  >
+    <div v-if="!inline" class="row-between" style="gap: 6px; align-items: flex-start">
       <div class="mod-head-left">
         <span
           class="badge"
@@ -331,6 +339,40 @@ function compactRollText(t: WandModTierDto): string {
 .target-mod-card--compact {
   padding: 7px 8px;
   border-left-color: #6a86db;
+}
+
+.target-mod-card--inline {
+  padding: 6px 8px;
+  background: rgba(12, 10, 8, 0.94);
+  border: none;
+  border-top: 1px solid rgba(184, 148, 86, 0.3);
+  border-left: none;
+  gap: 5px;
+  text-align: left;
+}
+
+.target-mod-card--inline .tier-pill {
+  padding: 2px 5px;
+  font-size: 0.69rem;
+}
+
+.target-mod-card--inline .tp-roll {
+  font-size: 0.66rem;
+}
+
+.target-mod-card--inline .roll-meta {
+  font-size: 0.71rem;
+}
+
+.target-mod-card--inline .any-roll-chip {
+  font-size: 0.7rem;
+  padding: 1px 5px;
+}
+
+.target-mod-card--inline .roll-num-input {
+  width: 60px;
+  padding: 2px 5px;
+  font-size: 0.74rem;
 }
 
 .mod-head-left {

@@ -308,7 +308,16 @@ function handleConfirmClear(): void {
 
 <style scoped>
 .history-shell {
-  margin-top: 14px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-toolbar {
+  flex-shrink: 0;
 }
 
 .history-controls {
@@ -378,9 +387,13 @@ function handleConfirmClear(): void {
 }
 
 .history-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-right: 2px;
 }
 
 .history-card {
@@ -470,6 +483,17 @@ function handleConfirmClear(): void {
   background: rgba(115, 101, 82, 0.2);
   border-color: rgba(115, 101, 82, 0.5);
   color: var(--text-muted);
+}
+
+@media (max-width: 1023px) {
+  .history-shell {
+    height: auto;
+    overflow: visible;
+  }
+
+  .history-list {
+    overflow: visible;
+  }
 }
 
 @media (max-width: 780px) {

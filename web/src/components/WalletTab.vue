@@ -251,7 +251,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
 </script>
 
 <template>
-  <div class="stack-v" style="margin-top: 14px">
+  <div class="tab-scroll-pane stack-v">
     <!-- Screenshot & Passive Capture Panel -->
     <section class="panel">
       <div class="panel-header">

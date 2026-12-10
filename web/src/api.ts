@@ -15,6 +15,12 @@ import type {
   PatchHistoryProgressRequest,
   PutSessionRequest,
   SavedGoal,
+  SimActionsRequest,
+  SimActionsResponse,
+  SimStepRequest,
+  SimStepResponse,
+  SimStrategyRequest,
+  SimStrategyResponse,
   SolveRequest,
   SolveResponse,
   StatusResponse,
@@ -237,6 +243,24 @@ export const api = {
     }),
   copilotStep: (req: CopilotStepRequest, signal?: AbortSignal) =>
     apiFetch<CopilotStepResponse>('/api/copilot/step', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    }),
+  simulatorActions: (req: SimActionsRequest, signal?: AbortSignal) =>
+    apiFetch<SimActionsResponse>('/api/simulator/actions', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    }),
+  simulatorStep: (req: SimStepRequest, signal?: AbortSignal) =>
+    apiFetch<SimStepResponse>('/api/simulator/step', {
+      method: 'POST',
+      body: JSON.stringify(req),
+      signal,
+    }),
+  simulatorTestStrategy: (req: SimStrategyRequest, signal?: AbortSignal) =>
+    apiFetch<SimStrategyResponse>('/api/simulator/test-strategy', {
       method: 'POST',
       body: JSON.stringify(req),
       signal,

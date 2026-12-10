@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import {
   api,
   formatBreakEvenCeiling,
@@ -32,6 +32,7 @@ import type {
   ModLangMode,
   PendingTradeSearch,
   PlanStep,
+  ResultsSubTab,
   RuleProfile,
   SavedGoal,
   SolveGroupReqInput,
@@ -46,11 +47,12 @@ import type {
   WandCatalogDto,
   WandModFamilyDto,
 } from '../types';
+import CraftFlowGraph from './CraftFlowGraph.vue';
 import CraftMasterWizard from './CraftMasterWizard.vue';
+import CraftSimulatorTab from './CraftSimulatorTab.vue';
 import GameIcon from './GameIcon.vue';
-import ItemTooltipCard from './ItemTooltipCard.vue';
+import ItemTooltipCard, { type OrPickingTarget } from './ItemTooltipCard.vue';
 import ModFamilyColumn from './ModFamilyColumn.vue';
-import ModTargetRow from './ModTargetRow.vue';
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
@@ -90,12 +92,15 @@ const emit = defineEmits<{
 }>();
 
 // Mode & Workbench layout state
+const workbenchView = ref<'editor' | 'results'>('editor');
 const craftMode = ref<'scratch' | 'continue'>('scratch');
 const prefixCollapsed = ref(false);
 const suffixCollapsed = ref(false);
-const kofnExpanded = ref(false);
-const resultsTab = ref<'wizard' | 'plan'>('wizard');
-const resultsAnchorRef = ref<HTMLElement | null>(null);
+const paramsExpanded = ref(false);
+const resultsTab = ref<ResultsSubTab>('wizard');
+const itemCardEl = ref<HTMLElement | null>(null);
+const focusedWizardStep = ref<PlanStep | null>(null);
+const activeGraphStateId = ref<number | null>(null);
 
 // Base & ilvl selection
 const autoBase = ref(true);
@@ -109,11 +114,10 @@ const selectedBaseIds = computed<number[]>(() => {
 });
 const ilvl = ref(82);
 
-// Target mods & K-of-N groups
+// Target mods & OR groups ("+ либо")
 const required = ref<SolveModReqInput[]>([]);
 const groups = ref<SolveGroupReqInput[]>([]);
-const newGroupK = ref(1);
-const newGroupMods = ref<number[]>([]);
+const orPickingTarget = ref<OrPickingTarget>(null);
 
 // Saved presets strip
 const selectedPresetId = ref('');
@@ -210,6 +214,118 @@ let prevGroupToFamilyKey = new Map<number, string>();
 let prevGroupTierToModId = new Map<string, string>();
 let hydrateDepth = 0;
 let suppressNextClassPreset = false;
+const isFlipping = ref(false);
+let flipGen = 0;
+let flipCleanupTimer: number | null = null;
+let flipEndHandler: ((ev: TransitionEvent) => void) | null = null;
+let flipBoundEl: HTMLElement | null = null;
+
+function clearFlipStyles(el: HTMLElement | null): void {
+  if (flipCleanupTimer !== null) {
+    window.clearTimeout(flipCleanupTimer);
+    flipCleanupTimer = null;
+  }
+  const bound = flipBoundEl ?? el;
+  if (bound && flipEndHandler) {
+    bound.removeEventListener('transitionend', flipEndHandler);
+    flipEndHandler = null;
+    flipBoundEl = null;
+  }
+  const target = el ?? bound;
+  if (target) {
+    target.style.transition = '';
+    target.style.transform = '';
+    target.style.transformOrigin = '';
+    target.style.willChange = '';
+    target.style.zIndex = '';
+    target.style.position = '';
+  }
+  isFlipping.value = false;
+}
+
+async function switchWorkbenchView(
+  next: 'editor' | 'results',
+  subTab?: ResultsSubTab,
+): Promise<void> {
+  if (subTab) {
+    resultsTab.value = subTab;
+  }
+  if (workbenchView.value === next) return;
+
+  const gen = ++flipGen;
+  const el = itemCardEl.value;
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  // Capture actual on-screen visual rect before clearing any in-flight FLIP transform
+  const first = el && !reducedMotion ? el.getBoundingClientRect() : null;
+  clearFlipStyles(el);
+
+  workbenchView.value = next;
+  if (next === 'results') {
+    orPickingTarget.value = null;
+  }
+  if (first && !reducedMotion) {
+    isFlipping.value = true;
+  }
+
+  await nextTick();
+  if (gen !== flipGen) return;
+
+  const targetEl = itemCardEl.value;
+  if (!first || !targetEl || reducedMotion || first.width <= 0 || first.height <= 0) {
+    isFlipping.value = false;
+    return;
+  }
+  const last = targetEl.getBoundingClientRect();
+  if (last.width <= 0 || last.height <= 0) {
+    isFlipping.value = false;
+    return;
+  }
+
+  const dx = first.left - last.left;
+  const dy = first.top - last.top;
+  const sx = first.width / last.width;
+  const sy = first.height / last.height;
+
+  if (
+    Math.abs(dx) < 1 &&
+    Math.abs(dy) < 1 &&
+    Math.abs(sx - 1) < 0.01 &&
+    Math.abs(sy - 1) < 0.01
+  ) {
+    isFlipping.value = false;
+    return;
+  }
+
+  targetEl.style.position = 'relative';
+  targetEl.style.zIndex = '40';
+  targetEl.style.willChange = 'transform';
+  targetEl.style.transformOrigin = 'top left';
+  targetEl.style.transition = 'none';
+  targetEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+
+  // Force synchronous layout reflow so the browser registers the inverted frame
+  targetEl.getBoundingClientRect();
+
+  targetEl.style.transition = 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1)';
+  targetEl.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+
+  const onEnd = (ev: TransitionEvent) => {
+    if (gen !== flipGen) return;
+    if (ev.target === targetEl && ev.propertyName === 'transform') {
+      clearFlipStyles(targetEl);
+    }
+  };
+  flipEndHandler = onEnd;
+  flipBoundEl = targetEl;
+  targetEl.addEventListener('transitionend', onEnd);
+  flipCleanupTimer = window.setTimeout(() => {
+    if (gen !== flipGen) return;
+    clearFlipStyles(targetEl);
+  }, 420);
+}
 
 function endHydrateOnNextTick(): void {
   void nextTick(() => {
@@ -234,14 +350,27 @@ const suffixFamilies = computed(() =>
 
 const selectedRequiredSet = computed(() => new Set(required.value.map((r) => r.mod_group)));
 
-const draftKofNGroupSet = computed(() => new Set<number>(newGroupMods.value));
-
-const savedKofNGroupSet = computed(() => {
+const orGroupModSet = computed(() => {
   const s = new Set<number>();
   for (const g of groups.value) {
     for (const r of g.requirements) s.add(r.mod_group);
   }
   return s;
+});
+
+const selectedReqMap = computed<Record<number, SolveModReqInput>>(() => {
+  const map: Record<number, SolveModReqInput> = {};
+  for (const r of required.value) {
+    map[r.mod_group] = r;
+  }
+  for (const g of groups.value) {
+    for (const r of g.requirements) {
+      if (!(r.mod_group in map)) {
+        map[r.mod_group] = r;
+      }
+    }
+  }
+  return map;
 });
 
 const activeConcreteBases = computed<WandBaseDto[]>(() => {
@@ -372,6 +501,18 @@ const modAvailability = computed<{
       continue;
     }
 
+    if (orGroupModSet.value.has(fam.mod_group)) {
+      const orReq = selectedReqMap.value[fam.mod_group];
+      if (orReq && !hasCompatibleTierInRange(fam, orReq.min_tier, orReq.max_tier)) {
+        const rangeTxt =
+          orReq.min_tier === orReq.max_tier
+            ? `T${orReq.min_tier}`
+            : `T${orReq.min_tier}–T${orReq.max_tier}`;
+        selectedBaseWarnings[fam.mod_group] =
+          `Выбранный диапазон ${rangeTxt} недоступен на выбранной базе (${concreteBaseNames}) — выберите доступный тир ниже или смените базу`;
+      }
+    }
+
     let conflictingLabel: string | null = null;
     for (const eg of fam.exclusion_groups) {
       const blocker = exclBlocker.get(eg);
@@ -430,12 +571,23 @@ const modAvailability = computed<{
   return { blockedMap, selectedBaseWarnings };
 });
 
-const workbenchGridClass = computed(() => ({
-  'wb-grid': true,
-  'wb-grid--left-collapsed': prefixCollapsed.value && !suffixCollapsed.value,
-  'wb-grid--right-collapsed': !prefixCollapsed.value && suffixCollapsed.value,
-  'wb-grid--both-collapsed': prefixCollapsed.value && suffixCollapsed.value,
-}));
+const workbenchStageClass = computed(() => {
+  if (workbenchView.value === 'results') {
+    return {
+      'wb-stage': true,
+      'wb-stage--results': true,
+      'is-flipping': isFlipping.value,
+    };
+  }
+  return {
+    'wb-stage': true,
+    'wb-stage--editor': true,
+    'wb-stage--left-collapsed': prefixCollapsed.value && !suffixCollapsed.value,
+    'wb-stage--right-collapsed': !prefixCollapsed.value && suffixCollapsed.value,
+    'wb-stage--both-collapsed': prefixCollapsed.value && suffixCollapsed.value,
+    'is-flipping': isFlipping.value,
+  };
+});
 
 const minGoalIlvl = computed<number | null>(() => {
   if (!required.value.length && !groups.value.length) return 1;
@@ -578,7 +730,7 @@ function applySorceressEndgamePreset(autoSolve = true): void {
     });
   }
   groups.value = optReqs.length >= 2 ? [{ required_count: 1, requirements: optReqs }] : [];
-  if (groups.value.length) kofnExpanded.value = true;
+  orPickingTarget.value = null;
   budget.value = 35;
   if (autoSolve) void runSolve(false);
 }
@@ -617,6 +769,7 @@ function applyStarterPreset(autoSolve = true): void {
   }
   required.value = reqs;
   groups.value = [];
+  orPickingTarget.value = null;
   budget.value = 10;
   if (autoSolve) void runSolve(false);
 }
@@ -725,6 +878,7 @@ function applyClassPreset(endgame: boolean, autoSolve = true): void {
     min_roll_value: null,
   }));
   groups.value = [];
+  orPickingTarget.value = null;
   budget.value = endgame ? 30 : 10;
   if (autoSolve && required.value.length) {
     void runSolve(false);
@@ -788,7 +942,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   ilvl.value = Number.isFinite(draft.ilvl) ? Math.max(1, Math.min(100, Math.round(draft.ilvl))) : 82;
   required.value = remapped.required;
   groups.value = remapped.groups;
-  if (groups.value.length) kofnExpanded.value = true;
+  orPickingTarget.value = null;
   checkTradeBases.value = Boolean(draft.check_trade_bases);
   budget.value = Number.isFinite(draft.budget) && draft.budget > 0 ? draft.budget : 25;
   budgetUnit.value = draft.budget_unit === 'ex' ? 'ex' : 'div';
@@ -817,7 +971,8 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
     Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
       ? draft.max_states_depth
       : 4000;
-  resultsTab.value = draft.results_tab === 'plan' ? 'plan' : 'wizard';
+  const validSubTabs: readonly ResultsSubTab[] = ['wizard', 'plan', 'graph', 'simulator'];
+  resultsTab.value = validSubTabs.includes(draft.results_tab) ? draft.results_tab : 'wizard';
   selectedStrategyKind.value = draft.selected_strategy_kind ?? 'Cheapest';
   manualClipboardText.value = typeof draft.manual_clipboard_text === 'string' ? draft.manual_clipboard_text : '';
   return remapped;
@@ -851,14 +1006,19 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
       restoredWizardHistoryId.value = hist.id;
       wizardRestoreSeq.value += 1;
       solveRunId.value += 1;
+      workbenchView.value = 'results';
       emit('solve-updated', solveResult.value);
     } else if (!remapped.exactMatch) {
+      workbenchView.value = 'editor';
       persistenceNotice.value = remapped.notice;
       resetSolveState(Boolean(state.activeHistoryId));
     } else if (hist && hist.catalog_sig !== currentSig) {
+      workbenchView.value = 'editor';
       persistenceNotice.value =
         'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».';
       resetSolveState(Boolean(state.activeHistoryId));
+    } else {
+      workbenchView.value = 'editor';
     }
   } finally {
     endHydrateOnNextTick();
@@ -908,8 +1068,10 @@ function applyServerSession(state: InitialCraftRestoreState): void {
       restoredWizardHistoryId.value = hist.id;
       wizardRestoreSeq.value += 1;
       solveRunId.value += 1;
+      workbenchView.value = 'results';
       emit('solve-updated', solveResult.value);
     } else {
+      workbenchView.value = 'editor';
       resetSolveState(false);
       if (!remapped.exactMatch) {
         persistenceNotice.value = remapped.notice;
@@ -952,9 +1114,11 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
       wizardRestoreSeq.value += 1;
       solveRunId.value += 1;
       resultsTab.value = 'wizard';
+      workbenchView.value = 'results';
       emit('solve-updated', solveResult.value);
       resumedId = entry.id;
     } else {
+      workbenchView.value = 'editor';
       resetSolveState(false);
       persistenceNotice.value =
         remapped?.notice ||
@@ -979,7 +1143,8 @@ watch(
       if (props.initialCraftState && (props.initialCraftState.draft || props.initialCraftState.activeHistory)) {
         hydrateFromInitialState(props.initialCraftState, cat);
       } else {
-        applyClassPreset(false, true);
+        workbenchView.value = 'editor';
+        applyClassPreset(false, false);
       }
       return;
     }
@@ -1002,7 +1167,8 @@ watch(
       } else {
         craftMode.value = 'scratch';
       }
-      newGroupMods.value = [];
+      orPickingTarget.value = null;
+      workbenchView.value = 'editor';
       persistenceNotice.value = '';
       if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
         const queued = pendingPresetToLoad.value.goal;
@@ -1010,7 +1176,7 @@ watch(
         applyPresetToCurrentCatalog(queued);
       } else {
         pendingPresetToLoad.value = null;
-        applyClassPreset(false, true);
+        applyClassPreset(false, false);
       }
       return;
     }
@@ -1054,7 +1220,8 @@ watch(
 
       resetSolveState(false);
       craftMode.value = 'scratch';
-      newGroupMods.value = [];
+      orPickingTarget.value = null;
+      workbenchView.value = 'editor';
       emit('catalog-remapped');
 
       let dropped = 0;
@@ -1152,6 +1319,7 @@ watch(
       initializedDefaults.value &&
       (required.value.length || groups.value.length)
     ) {
+      void switchWorkbenchView('results');
       void runSolve(false);
     }
   },
@@ -1254,84 +1422,204 @@ function addRequiredMod(fam: WandModFamilyDto, minTier?: number, maxTier?: numbe
 
 function removeRequiredMod(group: number): void {
   required.value = required.value.filter((r) => r.mod_group !== group);
+  if (orPickingTarget.value?.kind === 'required' && orPickingTarget.value.modGroup === group) {
+    orPickingTarget.value = null;
+  }
 }
 
-function toggleModForKofN(fam: WandModFamilyDto): void {
-  kofnExpanded.value = true;
-  if (newGroupMods.value.includes(fam.mod_group)) {
-    newGroupMods.value = newGroupMods.value.filter((g) => g !== fam.mod_group);
+function removeAnyMod(modGroup: number): void {
+  if (required.value.some((r) => r.mod_group === modGroup)) {
+    removeRequiredMod(modGroup);
     return;
   }
-  if (modAvailability.value.blockedMap[fam.mod_group]) {
-    return;
-  }
-  newGroupMods.value = [...newGroupMods.value, fam.mod_group];
-}
-
-const draftKofNInvalidSet = computed(() => {
-  const invalid = new Set<number>();
-  for (const mg of newGroupMods.value) {
-    const fam = familyByGroup(mg);
-    if (
-      !fam ||
-      Boolean(modAvailability.value.blockedMap[mg]) ||
-      defaultTierRangeForFamily(fam) === null
-    ) {
-      invalid.add(mg);
-    }
-  }
-  return invalid;
-});
-
-const draftKofNValidCount = computed(
-  () => newGroupMods.value.length - draftKofNInvalidSet.value.size,
-);
-
-const canCommitKofNDraft = computed(
-  () =>
-    draftKofNInvalidSet.value.size === 0 &&
-    newGroupMods.value.length >= 2 &&
-    newGroupK.value >= 1 &&
-    newGroupK.value <= draftKofNValidCount.value,
-);
-
-function addKofNGroup(): void {
-  if (!canCommitKofNDraft.value) return;
-  const reqs: SolveModReqInput[] = [];
-  for (const mg of newGroupMods.value) {
-    const fam = familyByGroup(mg);
-    const def = fam ? defaultTierRangeForFamily(fam) : null;
-    if (!fam || !def || modAvailability.value.blockedMap[mg]) {
+  for (let gi = groups.value.length - 1; gi >= 0; gi -= 1) {
+    if (groups.value[gi].requirements.some((r) => r.mod_group === modGroup)) {
+      removeModFromGroup(gi, modGroup);
       return;
     }
-    reqs.push({
-      mod_group: mg,
-      min_tier: def.lo,
-      max_tier: def.hi,
-      min_roll_value: null,
-    });
   }
-  if (reqs.length < Math.max(2, newGroupK.value)) return;
-  groups.value.push({
-    required_count: Math.min(Math.max(1, newGroupK.value), reqs.length),
-    requirements: reqs,
-  });
-  newGroupMods.value = [];
-  newGroupK.value = 1;
 }
 
-function removeGroup(idx: number): void {
-  groups.value.splice(idx, 1);
+function startOrPickRequired(modGroup: number): void {
+  if (orPickingTarget.value?.kind === 'required' && orPickingTarget.value.modGroup === modGroup) {
+    orPickingTarget.value = null;
+    return;
+  }
+  orPickingTarget.value = { kind: 'required', modGroup };
+}
+
+function isPickingGroup(grp: SolveGroupReqInput): boolean {
+  return (
+    orPickingTarget.value?.kind === 'group' &&
+    toRaw(orPickingTarget.value.groupRef) === toRaw(grp)
+  );
+}
+
+function startOrPickGroup(groupIdx: number): void {
+  const grp = groups.value[groupIdx];
+  if (!grp) return;
+  if (isPickingGroup(grp)) {
+    orPickingTarget.value = null;
+    return;
+  }
+  orPickingTarget.value = { kind: 'group', groupRef: toRaw(grp) };
+}
+
+const orAnchorLabel = computed(() => {
+  const target = orPickingTarget.value;
+  if (!target) return '';
+  if (target.kind === 'required') {
+    const fam = familyByGroup(target.modGroup);
+    return fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `#${target.modGroup}`;
+  }
+  const grp = groups.value.find((g) => toRaw(g) === toRaw(target.groupRef));
+  if (!grp) return '';
+  return grp.requirements
+    .slice(0, 2)
+    .map((r) => {
+      const f = familyByGroup(r.mod_group);
+      return f ? formatLabel(f.label_en, f.label_ru, props.modLang) : `#${r.mod_group}`;
+    })
+    .join(' / ');
+});
+
+const orEligibleFamilies = computed<WandModFamilyDto[]>(() => {
+  const target = orPickingTarget.value;
+  if (!target) return [];
+  const families = props.catalog?.families ?? [];
+  const concreteBaseIdSet = new Set(activeConcreteBases.value.map((b) => b.base_id));
+  const excludedReqGroup = target.kind === 'required' ? target.modGroup : -1;
+
+  const alreadyUsed = new Set<number>();
+  for (const r of required.value) alreadyUsed.add(r.mod_group);
+  for (const g of groups.value) {
+    for (const r of g.requirements) alreadyUsed.add(r.mod_group);
+  }
+
+  let otherPrefixes = 0;
+  let otherSuffixes = 0;
+  const otherExcl = new Set<number>();
+  for (const r of required.value) {
+    if (r.mod_group === excludedReqGroup) continue;
+    const rf = familyByGroup(r.mod_group);
+    if (!rf) continue;
+    if (rf.slot === 'Prefix') otherPrefixes += 1;
+    else if (rf.slot === 'Suffix') otherSuffixes += 1;
+    for (const eg of rf.exclusion_groups) otherExcl.add(eg);
+  }
+
+  return families.filter((fam) => {
+    if (alreadyUsed.has(fam.mod_group)) return false;
+    if (
+      concreteBaseIdSet.size > 0 &&
+      fam.compatible_base_ids &&
+      !fam.compatible_base_ids.some((bid) => concreteBaseIdSet.has(bid))
+    ) {
+      return false;
+    }
+    if (defaultTierRangeForFamily(fam) === null) return false;
+    if (fam.exclusion_groups.some((eg) => otherExcl.has(eg))) return false;
+    if (fam.slot === 'Prefix' && otherPrefixes >= 3) return false;
+    if (fam.slot === 'Suffix' && otherSuffixes >= 3) return false;
+    return true;
+  });
+});
+
+const orEligibleSet = computed(
+  () => new Set(orEligibleFamilies.value.map((f) => f.mod_group)),
+);
+
+function pickOrAlternative(fam: WandModFamilyDto): void {
+  const target = orPickingTarget.value;
+  if (!target || !orEligibleSet.value.has(fam.mod_group)) return;
+  const def = defaultTierRangeForFamily(fam);
+  if (!def) return;
+  const nextReq: SolveModReqInput = {
+    mod_group: fam.mod_group,
+    min_tier: def.lo,
+    max_tier: def.hi,
+    min_roll_value: null,
+  };
+
+  if (target.kind === 'required') {
+    const idx = required.value.findIndex((r) => r.mod_group === target.modGroup);
+    if (idx < 0) {
+      orPickingTarget.value = null;
+      return;
+    }
+    const anchorReq = { ...required.value[idx] };
+    required.value.splice(idx, 1);
+    groups.value.push({
+      required_count: 1,
+      requirements: [anchorReq, nextReq],
+    });
+    orPickingTarget.value = null;
+    return;
+  }
+
+  const grp = groups.value.find((g) => toRaw(g) === toRaw(target.groupRef));
+  if (!grp || grp.requirements.some((r) => r.mod_group === fam.mod_group)) {
+    orPickingTarget.value = null;
+    return;
+  }
+  grp.requirements.push(nextReq);
+  grp.required_count = Math.max(1, Math.min(grp.required_count, grp.requirements.length));
+  orPickingTarget.value = null;
+}
+
+function updateGroupRequiredCount(groupIdx: number, nextK: number): void {
+  const g = groups.value[groupIdx];
+  if (!g || g.requirements.length === 0) return;
+  g.required_count = Math.max(1, Math.min(Math.round(nextK) || 1, g.requirements.length));
+}
+
+function mergeStrictestModReq(target: SolveModReqInput, incoming: SolveModReqInput): boolean {
+  // Tier 1 is best (lower tier number = stricter upper bound). Only merge when the tier ranges
+  // have a non-empty intersection; if disjoint (e.g., strictly T2 vs strictly T1), return false
+  // so both constraints stay preserved for goal validation instead of silently dropping one.
+  const overlapMin = Math.max(target.min_tier, incoming.min_tier);
+  const overlapMax = Math.min(target.max_tier, incoming.max_tier);
+  if (overlapMin > overlapMax) {
+    return false;
+  }
+  target.min_tier = overlapMin;
+  target.max_tier = overlapMax;
+  if (target.min_roll_value !== null && incoming.min_roll_value !== null) {
+    target.min_roll_value = Math.max(target.min_roll_value, incoming.min_roll_value);
+  } else if (incoming.min_roll_value !== null) {
+    target.min_roll_value = incoming.min_roll_value;
+  }
+  return true;
 }
 
 function removeModFromGroup(groupIdx: number, modGroup: number): void {
   const g = groups.value[groupIdx];
   if (!g) return;
+  const wasPickingThisGroup = isPickingGroup(g);
   g.requirements = g.requirements.filter((r) => r.mod_group !== modGroup);
   if (g.requirements.length === 0) {
     groups.value.splice(groupIdx, 1);
-  } else if (g.required_count > g.requirements.length) {
-    g.required_count = g.requirements.length;
+    if (wasPickingThisGroup) orPickingTarget.value = null;
+  } else if (g.requirements.length === 1) {
+    // Auto-collapse single remaining OR member back into a normal required mod when compatible.
+    // If `required` already holds this mod with a disjoint tier range, keep the 1-member group
+    // intact so neither constraint is silently lost.
+    const solo = { ...g.requirements[0] };
+    const existing = required.value.find((r) => r.mod_group === solo.mod_group);
+    if (existing) {
+      if (mergeStrictestModReq(existing, solo)) {
+        groups.value.splice(groupIdx, 1);
+        if (wasPickingThisGroup) orPickingTarget.value = null;
+      } else {
+        g.required_count = 1;
+      }
+    } else {
+      groups.value.splice(groupIdx, 1);
+      if (wasPickingThisGroup) orPickingTarget.value = null;
+      required.value.push(solo);
+    }
+  } else {
+    g.required_count = Math.max(1, Math.min(g.required_count, g.requirements.length));
   }
 }
 
@@ -1483,15 +1771,12 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
             .filter((m): m is SolveModReqInput => m !== null),
         }))
         .filter((grp) => grp.requirements.length > 0);
-      if (groups.value.length) kofnExpanded.value = true;
+      orPickingTarget.value = null;
     }
     if (parsed.budget) budget.value = parsed.budget;
     if (parsed.budget_unit) budgetUnit.value = parsed.budget_unit;
     if (unresolved > 0) {
       solveError.value = `Часть модов пресета (${unresolved}) не найдена в текущем каталоге и была пропущена.`;
-    }
-    if (required.value.length || groups.value.length) {
-      void runSolve(false);
     }
   } catch {
     solveError.value = 'Не удалось прочитать сохранённый пресет';
@@ -1565,8 +1850,50 @@ function buildSolveRequest(): SolveRequest {
   };
 }
 
+const currentSolveRequest = computed<SolveRequest | null>(() => {
+  if (!props.catalog) return lastSolvedRequest.value;
+  return buildSolveRequest();
+});
+
+function handleStartSolve(): void {
+  if (!required.value.length && !groups.value.length) {
+    resetSolveState();
+    solveError.value = 'Выберите хотя бы один целевой мод предмета';
+    return;
+  }
+  if (craftMode.value === 'continue' && !continueModeItemValid.value) {
+    solveError.value =
+      'В режиме докрафта вставьте свой предмет через Ctrl+C (или переключитесь на режим «С нуля»).';
+    return;
+  }
+  focusedWizardStep.value = null;
+  activeGraphStateId.value = null;
+  const targetSubTab: ResultsSubTab =
+    resultsTab.value === 'simulator' ? 'wizard' : resultsTab.value;
+  void switchWorkbenchView('results', targetSubTab);
+  void runSolve(false);
+}
+
+function handleOpenSimulator(): void {
+  void switchWorkbenchView('results', 'simulator');
+}
+
+function cancelActiveSolve(): void {
+  activeSolveController?.abort();
+  activeSolveController = null;
+  solveRequestId += 1;
+  solving.value = false;
+  setActiveSolveId(null);
+}
+
+function handleJumpToWizard(step: PlanStep): void {
+  activeGraphStateId.value = step.state_id;
+  focusedWizardStep.value = step;
+  resultsTab.value = 'wizard';
+}
+
 async function runSolve(
-  scrollToResults = false,
+  _legacyScroll = false,
   isBackgroundRefresh = false,
   explicitRequest?: SolveRequest,
 ): Promise<void> {
@@ -1645,11 +1972,6 @@ async function runSolve(
         progress: initialProgress,
       });
     }
-
-    if (scrollToResults) {
-      await nextTick();
-      resultsAnchorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
   } catch (err) {
     if (reqId !== solveRequestId) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -1671,6 +1993,8 @@ async function runSolve(
 }
 
 onUnmounted(() => {
+  flipGen += 1;
+  clearFlipStyles(itemCardEl.value);
   activeSolveController?.abort();
   setActiveSolveId(null);
   hoveredBase.value = null;
@@ -2070,6 +2394,21 @@ const cheapestRouteSummary = computed<{
   return { kind: 'market_lot', costEx: strategy.expected_cost };
 });
 
+function shortStrategyTitle(kind: StrategyKind): string {
+  switch (kind) {
+    case 'Cheapest':
+      return 'Дешевле';
+    case 'Balanced':
+      return 'Баланс';
+    case 'Fastest':
+      return 'Быстрее';
+    case 'RiskAverse':
+      return 'Осторожно';
+    case 'BudgetSafe':
+      return 'В бюджет';
+  }
+}
+
 function strategyTitle(kind: StrategyKind): string {
   switch (kind) {
     case 'Cheapest':
@@ -2364,16 +2703,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 </script>
 
 <template>
-  <div class="workbench-shell">
-    <!-- 1. TOP MODE & CLASS STRIP -->
-    <div v-if="persistenceNotice" class="alert alert-warn row-between" style="gap: 10px">
+  <div class="workbench-shell" :class="{ 'is-flipping': isFlipping }">
+    <div v-if="persistenceNotice" class="alert alert-warn row-between notice-strip">
       <span>{{ persistenceNotice }}</span>
       <button type="button" class="btn btn-sm btn-ghost" @click="persistenceNotice = ''">
         Понятно
       </button>
     </div>
 
-    <section class="panel mode-strip">
+    <!-- 1. COMPACT CONSTRUCTOR SUB-TOOLBAR (~38px, only in Editor Mode) -->
+    <section v-if="workbenchView === 'editor'" class="panel mode-strip">
       <div class="mode-strip-left">
         <div class="segmented-mode" role="tablist" aria-label="Режим крафта">
           <button
@@ -2382,7 +2721,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :class="{ active: craftMode === 'scratch' }"
             @click="craftMode = 'scratch'"
           >
-            С нуля (Конструктор цели)
+            С нуля
           </button>
           <button
             type="button"
@@ -2390,7 +2729,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :class="{ active: craftMode === 'continue' }"
             @click="craftMode = 'continue'"
           >
-            Докрафтить свой предмет (Ctrl+C)
+            Докрафтить (Ctrl+C)
             <span
               v-if="liveClipboard?.can_use_as_start"
               class="clip-ready-dot"
@@ -2412,17 +2751,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           "
         >
           <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
-            {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.base_count }} баз · {{ cls.mod_count }} модов)
+            {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.base_count }} б. · {{ cls.mod_count }} м.)
           </option>
         </select>
       </div>
 
       <div class="mode-strip-right">
-        <button class="btn btn-sm btn-ghost" @click="applyClassPreset(true, false)">
-          {{ isWandClass ? '+5 Молния Endgame' : 'Топ 3-мод Endgame' }}
+        <button type="button" class="btn btn-sm btn-ghost" @click="applyClassPreset(true, false)">
+          {{ isWandClass ? '+5 Молния' : 'Endgame 3-мод' }}
         </button>
-        <button class="btn btn-sm btn-ghost" @click="applyClassPreset(false, false)">
-          {{ isWandClass ? 'Стартовый +3/+4' : 'Быстрый 2-мод Старт' }}
+        <button type="button" class="btn btn-sm btn-ghost" @click="applyClassPreset(false, false)">
+          {{ isWandClass ? 'Стартовый +3/+4' : 'Старт 2-мод' }}
         </button>
 
         <div class="preset-controls">
@@ -2439,6 +2778,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </select>
           <button
             v-if="selectedPresetId"
+            type="button"
             class="btn btn-sm btn-crimson"
             title="Удалить выбранный пресет"
             @click="removeSelectedPreset"
@@ -2447,11 +2787,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </button>
           <button
             v-if="!showSavePresetInput"
+            type="button"
             class="btn btn-sm"
             title="Сохранить текущую цель в SQLite"
             @click="showSavePresetInput = true"
           >
-            + Сохранить
+            Сохранить
           </button>
           <template v-else>
             <input
@@ -2460,25 +2801,39 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               placeholder="Имя пресета..."
               @keydown.enter="saveCurrentPreset"
             />
-            <button class="btn btn-sm" :disabled="!presetName.trim()" @click="saveCurrentPreset">
+            <button type="button" class="btn btn-sm" :disabled="!presetName.trim()" @click="saveCurrentPreset">
               OK
             </button>
-            <button class="btn btn-sm btn-ghost" @click="showSavePresetInput = false">✕</button>
+            <button type="button" class="btn btn-sm btn-ghost" @click="showSavePresetInput = false">✕</button>
           </template>
         </div>
+
+        <button
+          v-if="solveResult"
+          type="button"
+          class="btn btn-sm results-jump-btn"
+          title="Перейти к рассчитанным результатам и мастеру"
+          @click="switchWorkbenchView('results')"
+        >
+          Результаты →
+        </button>
       </div>
     </section>
 
-    <!-- 2. FULL-WIDTH 3-COLUMN CRAFT-OF-EXILE WORKBENCH -->
-    <div :class="workbenchGridClass">
-      <!-- LEFT COLUMN: ALL PREFIXES -->
+    <!-- 2. UNIFIED FULL-HEIGHT STAGE (FLIP GLIDE: Center Editor ↔ Left Docked Results Sidebar) -->
+    <div :class="workbenchStageClass">
+      <!-- LEFT COLUMN (Editor only): ALL PREFIXES -->
       <ModFamilyColumn
+        v-show="workbenchView === 'editor'"
+        class="stage-prefixes"
         title="Префиксы"
         slot-kind="Prefix"
         :families="prefixFamilies"
         :selected-groups="selectedRequiredSet"
-        :draft-kof-n-groups="draftKofNGroupSet"
-        :saved-kof-n-groups="savedKofNGroupSet"
+        :selected-req-map="selectedReqMap"
+        :or-group-mod-set="orGroupModSet"
+        :or-picking-active="Boolean(orPickingTarget)"
+        :or-eligible-set="orEligibleSet"
         :active-base-ids="activeConcreteBaseIds"
         :blocked-map="modAvailability.blockedMap"
         :selected-base-warnings="modAvailability.selectedBaseWarnings"
@@ -2487,27 +2842,30 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         :manual-ilvl="effectiveManualIlvlForHint"
         @update:collapsed="(v) => (prefixCollapsed = v)"
         @add-required="addRequiredMod"
-        @remove-mod="removeRequiredMod"
-        @toggle-kofn="toggleModForKofN"
+        @remove-mod="removeAnyMod"
+        @pick-or-mod="pickOrAlternative"
       />
 
-      <!-- CENTER COLUMN: TARGET ITEM CARD + SETTINGS + TIER/ROLL SLIDERS + CTA -->
-      <div class="wb-center stack-v">
-        <!-- Prominent Continue Mode (Ctrl+C) Card -->
-        <section v-if="craftMode === 'continue'" class="panel copilot-mode-panel">
-          <div class="panel-header" style="margin-bottom: 8px">
-            <h3>Ваш предмет для докрафта (Ctrl+C)</h3>
+      <!-- SHARED ITEM COLUMN (Center in Editor Mode, Docked Left Sidebar in Results Mode — NEVER UNMOUNTS!) -->
+      <div class="stage-item-col" :class="{ 'stage-item-col--docked': workbenchView === 'results' }">
+        <!-- Continue Mode (Ctrl+C) Card (Editor Mode only) -->
+        <section
+          v-if="workbenchView === 'editor' && craftMode === 'continue'"
+          class="panel copilot-mode-panel"
+        >
+          <div class="panel-header" style="margin-bottom: 6px; padding-bottom: 5px">
+            <h3 style="font-size: 0.88rem">Предмет для докрафта (Ctrl+C)</h3>
             <span
               class="badge"
               :class="liveClipboard?.can_use_as_start ? 'badge-ok' : 'badge-warn'"
             >
-              {{ liveClipboard?.can_use_as_start ? 'Готов к докрафту' : 'Ожидание предмета' }}
+              {{ liveClipboard?.can_use_as_start ? 'Готов' : 'Ожидание' }}
             </span>
           </div>
 
           <div v-if="liveClipboard" class="copilot-card">
             <div class="row-between">
-              <strong>
+              <strong style="font-size: 0.82rem">
                 {{
                   liveClipboard.parsed.name ??
                   liveClipboard.matched_base_name_ru ??
@@ -2515,13 +2873,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 }}
               </strong>
               <span class="badge badge-fractured mono">
-                ilvl {{ liveClipboard.parsed.item_level ?? '?' }} (зафиксирован)
+                ilvl {{ liveClipboard.parsed.item_level ?? '?' }}
               </span>
             </div>
-            <div class="muted" style="font-size: 0.78rem; margin: 3px 0 6px">
+            <div class="muted" style="font-size: 0.74rem; margin: 2px 0 5px">
               {{ liveClipboard.parsed.base_type }} · {{ liveClipboard.parsed.raw_rarity }}
             </div>
-            <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 6px">
+            <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 5px; padding: 5px 8px">
               {{ liveClipboard.block_reason }}
             </div>
             <div
@@ -2532,7 +2890,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 fractured: m.provenance === 'Fractured',
                 desecrated: m.provenance === 'Desecrated',
               }"
-              style="text-align: left; font-size: 0.81rem"
+              style="text-align: left; font-size: 0.77rem"
             >
               [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
               <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
@@ -2541,53 +2899,66 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               v-for="(u, i) in liveClipboard.unmatched_mods"
               :key="`u-${i}`"
               class="muted"
-              style="font-size: 0.77rem; color: #f39997"
+              style="font-size: 0.74rem; color: #f39997"
             >
               ? Не распознан: {{ u }}
             </div>
           </div>
-          <div v-else class="muted" style="font-size: 0.81rem; margin-bottom: 6px">
-            Нажмите <kbd>Ctrl+C</kbd> на предмете в Path of Exile 2 (подхватится по SSE автоматически) или вставьте текст ниже:
+          <div v-else class="muted" style="font-size: 0.78rem; margin-bottom: 5px">
+            Нажмите <kbd>Ctrl+C</kbd> на предмете в PoE 2 или вставьте текст ниже:
           </div>
 
           <textarea
             v-model="manualClipboardText"
             class="textarea"
-            rows="3"
-            style="width: 100%; margin-top: 6px; font-size: 0.78rem"
+            rows="2"
+            style="width: 100%; margin-top: 5px; font-size: 0.76rem"
             placeholder="Вставьте текст Ctrl+C предмета из PoE 2..."
           />
-          <div class="row-between" style="margin-top: 6px">
-            <span v-if="clipboardError" style="color: #f39997; font-size: 0.78rem">{{ clipboardError }}</span>
-            <span v-else class="muted" style="font-size: 0.74rem">Пассивный перехват (без чтения памяти)</span>
-            <button class="btn btn-sm" @click="parseManualClipboard">Разобрать предмет</button>
+          <div class="row-between" style="margin-top: 5px">
+            <span v-if="clipboardError" style="color: #f39997; font-size: 0.75rem">{{ clipboardError }}</span>
+            <span v-else class="muted" style="font-size: 0.71rem">Пассивный перехват (без чтения памяти)</span>
+            <button type="button" class="btn btn-sm" @click="parseManualClipboard">Разобрать</button>
           </div>
         </section>
 
-        <!-- Live PoE 2 Gothic Item Card -->
-        <ItemTooltipCard
-          :class-name-ru="activeClassNameRu"
-          :class-name-en="activeClassNameEn"
-          :bases="catalog?.bases ?? []"
-          :selected-base-ids="selectedBaseIds"
-          :auto-base="craftMode === 'scratch' && autoBase"
-          :resolved-base-key="solveResult?.best_base_key ?? null"
-          :ilvl="ilvl"
-          :auto-ilvl="craftMode === 'scratch' && autoIlvl"
-          :resolved-ilvl="solveResult?.auto_ilvl_chosen ?? null"
-          :min-goal-ilvl="minGoalIlvl"
-          :families="catalog?.families ?? []"
-          :required="required"
-          :groups="groups"
-          :mod-lang="modLang"
-          :mode="craftMode"
-          :live-clipboard="liveClipboard"
-          @remove-required="removeRequiredMod"
-          @remove-group-mod="removeModFromGroup"
-        />
+        <!-- SHARED FLIP TARGET: PoE 2 Gothic Target Item Card -->
+        <div ref="itemCardEl" class="target-item-card-shell">
+          <ItemTooltipCard
+            :class-name-ru="activeClassNameRu"
+            :class-name-en="activeClassNameEn"
+            :bases="catalog?.bases ?? []"
+            :selected-base-ids="selectedBaseIds"
+            :auto-base="craftMode === 'scratch' && autoBase"
+            :resolved-base-key="solveResult?.best_base_key ?? null"
+            :ilvl="ilvl"
+            :auto-ilvl="craftMode === 'scratch' && autoIlvl"
+            :resolved-ilvl="solveResult?.auto_ilvl_chosen ?? null"
+            :min-goal-ilvl="minGoalIlvl"
+            :families="catalog?.families ?? []"
+            :required="required"
+            :groups="groups"
+            :mod-lang="modLang"
+            :mode="craftMode"
+            :live-clipboard="liveClipboard"
+            :docked="workbenchView === 'results'"
+            :or-picking-target="orPickingTarget"
+            :or-anchor-label="orAnchorLabel"
+            :or-candidates="orEligibleFamilies"
+            @remove-required="removeRequiredMod"
+            @remove-group-mod="removeModFromGroup"
+            @start-or-pick-required="startOrPickRequired"
+            @start-or-pick-group="startOrPickGroup"
+            @pick-or-candidate="pickOrAlternative"
+            @cancel-or-pick="orPickingTarget = null"
+            @update-group-k="updateGroupRequiredCount"
+            @hover-base="showBaseTooltip"
+            @leave-base="hideBaseTooltip"
+          />
+        </div>
 
-        <!-- Center Settings: Auto-Base, Auto-ilvl, Target Mods with Sliders, K-of-N, Solve CTA -->
-        <section class="panel center-config-panel">
+        <!-- EDITOR MODE BELOW-CARD CONTROLS -->
+        <section v-if="workbenchView === 'editor'" class="panel center-config-panel">
           <!-- Auto-Base & Auto-ilvl Toggles -->
           <div class="auto-settings-box">
             <div class="auto-row">
@@ -2683,324 +3054,361 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </div>
           </div>
 
-          <!-- Selected Required Mods (Visual Tier Pills & Clamped Roll Sliders) -->
-          <div class="field-block" style="margin-top: 12px">
-            <div class="row-between" style="margin-bottom: 6px">
-              <span class="field-label" style="margin-bottom: 0">
-                Выбранные обязательные моды ({{ required.length }})
+          <!-- Collapsible Solver Parameters Drawer (No duplicate mod stack!) -->
+          <div class="params-drawer">
+            <button
+              type="button"
+              class="params-toggle-head"
+              :aria-expanded="paramsExpanded"
+              @click="paramsExpanded = !paramsExpanded"
+            >
+              <span>
+                {{ paramsExpanded ? '▾' : '▸' }} ⚙ Параметры расчёта
               </span>
-              <span class="muted" style="font-size: 0.72rem">
-                Клик по тиру: T1..Tk · Shift+клик: точно Tk
+              <span class="muted mono" style="font-size: 0.72rem">
+                {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} · {{ budget }}{{ budgetUnit === 'div' ? ' Div' : ' Ex' }} · LAO* {{ maxStatesDepth / 1000 }}k
+                <template v-if="allowLegacy"> · Legacy</template>
               </span>
-            </div>
+            </button>
 
-            <div v-if="!required.length" class="empty-target-hint">
-              Нажмите <strong>«+ В цель»</strong> на префиксах слева или суффиксах справа, либо выберите тир внутри семейства.
-            </div>
+            <div v-if="paramsExpanded" class="params-drawer-body">
+              <label class="trade-check-toggle">
+                <input v-model="checkTradeBases" type="checkbox" />
+                <span>
+                  <strong>Проверить реальные заготовки на PoE2 Trade</strong>
+                  <span class="muted"> (покупка vs крафт, кэш 5 мин)</span>
+                </span>
+              </label>
 
-            <div class="stack-v" style="gap: 7px">
-              <ModTargetRow
-                v-for="r in required"
-                :key="r.mod_group"
-                :req="r"
-                :family="familyByGroup(r.mod_group)"
-                :mod-lang="modLang"
-                @remove="removeRequiredMod(r.mod_group)"
+              <div class="compact-params-grid compact-params-grid--r2">
+                <div class="param-cell">
+                  <label class="field-label" for="rule-profile-select">Профиль правил</label>
+                  <select id="rule-profile-select" v-model="ruleProfile" class="select" style="padding: 4px 6px">
+                    <option value="Patch05">PoE 2 0.5 (текущий)</option>
+                    <option value="Patch10">PoE 2 1.0</option>
+                  </select>
+                </div>
+
+                <div class="param-cell">
+                  <label
+                    class="field-label"
+                    for="lao-depth-select"
+                    title="Глубина bounded LAO* поиска (больше состояний = плотнее интервал [V_lower, V_upper])"
+                  >
+                    Глубина LAO*
+                  </label>
+                  <select id="lao-depth-select" v-model.number="maxStatesDepth" class="select mono" style="padding: 4px 6px">
+                    <option :value="4000">4k (Быстро)</option>
+                    <option :value="16000">16k (Стандарт)</option>
+                    <option :value="48000">48k (Глубоко)</option>
+                    <option :value="96000">96k (Максимум)</option>
+                    <option :value="256000">256k (Экстрим)</option>
+                  </select>
+                </div>
+
+                <div class="param-cell">
+                  <label class="field-label">Бюджет</label>
+                  <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap">
+                    <input
+                      v-model.number="budget"
+                      class="input mono"
+                      type="number"
+                      min="1"
+                      step="1"
+                      style="width: 64px; padding: 4px 6px"
+                    />
+                    <select v-model="budgetUnit" class="select" style="padding: 4px 6px">
+                      <option value="div">Div</option>
+                      <option value="ex">Ex</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="param-cell">
+                  <label
+                    class="field-label"
+                    title="Оценка перепродажи удачного брака (2+ топовых мода) при рестарте"
+                  >
+                    Salvage (Ex)
+                  </label>
+                  <input
+                    v-model.number="salvageGoodMissEx"
+                    class="input mono"
+                    type="number"
+                    min="0"
+                    step="10"
+                    style="width: 72px; padding: 4px 6px"
+                  />
+                </div>
+
+                <div class="param-cell param-cell--wide">
+                  <label class="field-label">
+                    Дёшево ↔ Быстро (<span class="mono">{{ speedPriority }}%</span>)
+                  </label>
+                  <input v-model.number="speedPriority" type="range" min="0" max="100" style="width: 100%" />
+                </div>
+              </div>
+
+              <div class="mech-toggles">
+                <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
+                <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
+                <label
+                  title="Предпросмотр Hinekora's Lock с откатом через Blessed Orb на редких базах с числовым имплиситом."
+                >
+                  <input v-model="allowHinekoraLock" type="checkbox" /> Hinekora's Lock
+                </label>
+                <label
+                  v-if="isJewelleryCatalystClass"
+                  title="Omen of Catalysing Exaltation + 20% Breach Catalysts для колец и амулетов."
+                >
+                  <input v-model="allowCatalysing" type="checkbox" /> Катализ
+                </label>
+                <label
+                  :class="{ muted: !isAstridSocketableClass }"
+                  :title="
+                    isAstridSocketableClass
+                      ? 'Руна Astrid\'s Creativity (+ Сфера ремесленника): повышает лимит крафтовых модов (Сплавы / Сущности) с 1 до 2 (мета PoE 2 0.5.3).'
+                      : 'Недоступно для этого класса: кольца, амулеты, пояса, колчаны и скипетры не имеют гнёзд под руны.'
+                  "
+                >
+                  <input
+                    v-model="allowAstridsCreativity"
+                    type="checkbox"
+                    :disabled="!isAstridSocketableClass"
+                  />
+                  Астрид (до 2 сплавов)
+                </label>
+                <label
+                  title="Предзнаменование стачивания (Chaos удаляет самый низкоуровневый мод). При выключении граф сжимается в 50–200× без потери точности."
+                >
+                  <input v-model="allowWhittling" type="checkbox" /> Обтачивание (Whittling)
+                </label>
+                <label
+                  title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy). По умолчанию выключено."
+                >
+                  <input v-model="allowLegacy" type="checkbox" /> Legacy-омены (Homogenising / Greater Annul)
+                </label>
+                <label
+                  title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими."
+                >
+                  <input v-model="useNeuralGuide" type="checkbox" /> CraftNet v1
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Prominent Editor Bottom CTA Bar -->
+          <div class="editor-cta-bar">
+            <button
+              type="button"
+              class="btn btn-primary solve-cta-btn"
+              :disabled="solving"
+              @click="handleStartSolve"
+            >
+              ⚡ {{ solving ? 'РАСЧЁТ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
+            </button>
+            <button
+              type="button"
+              class="btn sim-cta-btn"
+              title="Открыть интерактивный симулятор и авто-тестер стратегий"
+              @click="handleOpenSimulator"
+            >
+              🧪 Симулятор
+            </button>
+          </div>
+
+          <div v-if="solveError" class="alert alert-error" style="margin-top: 8px">
+            {{ solveError }}
+          </div>
+        </section>
+
+        <!-- RESULTS MODE DOCKED LEFT SIDEBAR CONTROLS -->
+        <section v-else class="panel docked-sidebar-panel">
+          <div class="docked-actions-row">
+            <button
+              type="button"
+              class="btn btn-primary docked-edit-btn"
+              @click="switchWorkbenchView('editor')"
+            >
+              ✎ Изменить предмет
+            </button>
+            <button
+              type="button"
+              class="btn docked-recalc-btn"
+              :disabled="solving"
+              title="Пересчитать оптимальный маршрут с текущими параметрами"
+              @click="runSolve(false)"
+            >
+              ↻ Пересчитать
+            </button>
+          </div>
+
+          <!-- Live SSE Solve Progress + Cancel -->
+          <div
+            v-if="solving"
+            class="solve-progress-box"
+            role="progressbar"
+            :aria-valuenow="Math.round(solveProgressView.pct)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="solve-progress-meta">
+              <span class="solve-progress-stage">{{ solveProgressView.stageLabel }}</span>
+              <button
+                type="button"
+                class="btn btn-sm btn-crimson cancel-solve-btn"
+                @click="cancelActiveSolve"
+              >
+                Отмена
+              </button>
+            </div>
+            <div class="solve-progress-nums mono" style="margin-bottom: 4px">
+              <template v-if="solveProgressView.total > 0">
+                {{ solveProgressView.current.toLocaleString('ru-RU') }} /
+                {{ solveProgressView.total.toLocaleString('ru-RU') }} ·
+              </template>
+              <strong>{{ Math.round(solveProgressView.pct) }}%</strong>
+              · {{ solveProgressView.elapsedSec }} с
+            </div>
+            <div class="solve-progress-track">
+              <div
+                class="solve-progress-fill"
+                :class="{ 'solve-progress-fill--indeterminate': solveProgressView.indeterminate }"
+                :style="
+                  solveProgressView.indeterminate
+                    ? undefined
+                    : { width: `${solveProgressView.pct.toFixed(1)}%` }
+                "
               />
             </div>
           </div>
 
-          <!-- Collapsible K-of-N Groups Section -->
-          <div class="kofn-drawer">
-            <button
-              type="button"
-              class="kofn-toggle-head"
-              @click="kofnExpanded = !kofnExpanded"
-            >
-              <span>
-                {{ kofnExpanded ? '▾' : '▸' }} Группы «Любые K из N» ({{ groups.length }})
-                <span v-if="newGroupMods.length" class="badge badge-prefix" style="margin-left: 6px">
-                  черновик: {{ newGroupMods.length }}
-                </span>
-              </span>
-              <span class="muted" style="font-size: 0.73rem">
-                {{ kofnExpanded ? 'Свернуть' : 'Настроить' }}
-              </span>
-            </button>
-
-            <div v-if="kofnExpanded" class="kofn-body">
-              <!-- Draft K-of-N builder fed by "+ K/N" buttons in left/right columns -->
-              <div class="kofn-builder">
-                <div class="muted" style="font-size: 0.77rem; margin-bottom: 6px">
-                  Нажмите <strong>«+ K/N»</strong> у 2+ модов в колонках Префиксов/Суффиксов, чтобы собрать группу:
-                </div>
-                <div v-if="newGroupMods.length" class="row-wrap" style="margin-bottom: 7px; gap: 5px">
-                  <span
-                    v-for="mg in newGroupMods"
-                    :key="`draft-${mg}`"
-                    class="draft-chip"
-                    :class="{ 'draft-chip--invalid': draftKofNInvalidSet.has(mg) }"
-                    :title="modAvailability.blockedMap[mg]?.reasonTitle"
-                  >
-                    {{
-                      familyByGroup(mg)
-                        ? formatLabel(familyByGroup(mg)!.label_en, familyByGroup(mg)!.label_ru, modLang)
-                        : `#${mg}`
-                    }}
-                    <button
-                      type="button"
-                      class="draft-chip-x"
-                      @click="newGroupMods = newGroupMods.filter((x) => x !== mg)"
-                    >
-                      ✕
-                    </button>
-                  </span>
-                </div>
-                <div
-                  v-if="draftKofNInvalidSet.size > 0"
-                  class="muted"
-                  style="font-size: 0.75rem; color: #f39997; margin-bottom: 6px"
-                >
-                  Часть модов в черновике недоступна на текущей базе или конфликтует с целью — уберите их (✕), чтобы создать группу.
-                </div>
-                <div class="row-wrap" style="gap: 8px">
-                  <label class="muted" style="font-size: 0.78rem">
-                    Нужно совпадений K =
-                    <input
-                      v-model.number="newGroupK"
-                      class="input mono"
-                      type="number"
-                      min="1"
-                      :max="Math.max(1, newGroupMods.length)"
-                      style="width: 50px; padding: 3px 6px; margin-left: 4px"
-                    />
-                  </label>
-                  <button
-                    class="btn btn-sm"
-                    :disabled="!canCommitKofNDraft"
-                    @click="addKofNGroup"
-                  >
-                    + Создать группу ({{ newGroupK }} из {{ newGroupMods.length }})
-                  </button>
-                </div>
-              </div>
-
-              <!-- Active K-of-N Groups -->
-              <div v-for="(g, gi) in groups" :key="`grp-${gi}`" class="kofn-group-box">
-                <div class="row-between" style="margin-bottom: 6px">
-                  <div class="row-wrap" style="gap: 6px">
-                    <strong style="font-size: 0.82rem; color: var(--text-gold)">
-                      Любые
-                    </strong>
-                    <input
-                      v-model.number="g.required_count"
-                      class="input mono"
-                      type="number"
-                      min="1"
-                      :max="g.requirements.length"
-                      style="width: 48px; padding: 2px 5px; font-size: 0.78rem"
-                    />
-                    <strong style="font-size: 0.82rem; color: var(--text-gold)">
-                      из {{ g.requirements.length }}
-                    </strong>
-                  </div>
-                  <button class="btn btn-sm btn-crimson" @click="removeGroup(gi)">Удалить группу</button>
-                </div>
-                <div class="stack-v" style="gap: 6px">
-                  <ModTargetRow
-                    v-for="r in g.requirements"
-                    :key="`g-${gi}-${r.mod_group}`"
-                    :req="r"
-                    :family="familyByGroup(r.mod_group)"
-                    :mod-lang="modLang"
-                    compact
-                    @remove="removeModFromGroup(gi, r.mod_group)"
-                  />
-                </div>
-              </div>
-            </div>
+          <div v-if="solveError" class="alert alert-error" style="font-size: 0.78rem; padding: 7px 9px">
+            {{ solveError }}
           </div>
 
-          <!-- Compact Solver Controls + Real Buy-vs-Craft Checkbox + Primary CTA -->
-          <div class="solve-footer-box">
-            <label class="trade-check-toggle">
-              <input v-model="checkTradeBases" type="checkbox" />
-              <span>
-                <strong>Проверить реальные заготовки на PoE2 Trade</strong>
-                <span class="muted"> (покупка vs крафт, кэш 5 мин)</span>
-              </span>
-            </label>
-
-            <div class="compact-params-grid compact-params-grid--r2">
-              <div class="param-cell">
-                <label class="field-label" for="rule-profile-select">Профиль правил</label>
-                <select id="rule-profile-select" v-model="ruleProfile" class="select" style="padding: 4px 6px">
-                  <option value="Patch05">PoE 2 0.5 (текущий)</option>
-                  <option value="Patch10">PoE 2 1.0</option>
-                </select>
-              </div>
-
-              <div class="param-cell">
-                <label
-                  class="field-label"
-                  for="lao-depth-select"
-                  title="Глубина bounded LAO* поиска (больше состояний = плотнее интервал [V_lower, V_upper])"
+          <template v-if="solveResult && activeStrategy">
+            <!-- Compact 5-Strategy Switcher Pills -->
+            <div class="docked-strategy-section">
+              <div class="field-label" style="margin-bottom: 4px">Стратегия</div>
+              <div class="docked-strategy-pills">
+                <button
+                  v-for="s in solveResult.report.strategies"
+                  :key="`dp-${s.kind}`"
+                  type="button"
+                  class="docked-strategy-pill"
+                  :class="{ active: s.kind === activeStrategy.kind }"
+                  :title="`${strategyTitle(s.kind)} · ~${s.expected_steps.toFixed(1)} шагов${s.policy_distinct === false && s.same_as ? ` (= ${sameAsLabel(s.same_as)})` : ''}`"
+                  @click="selectedStrategyKind = s.kind"
                 >
-                  Глубина LAO*
-                </label>
-                <select id="lao-depth-select" v-model.number="maxStatesDepth" class="select mono" style="padding: 4px 6px">
-                  <option :value="4000">4k (Быстро)</option>
-                  <option :value="16000">16k (Стандарт)</option>
-                  <option :value="48000">48k (Глубоко)</option>
-                  <option :value="96000">96k (Максимум)</option>
-                  <option :value="256000">256k (Авто-масштаб / Экстрим)</option>
-                </select>
-              </div>
-
-              <div class="param-cell">
-                <label class="field-label">Бюджет</label>
-                <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap">
-                  <input
-                    v-model.number="budget"
-                    class="input mono"
-                    type="number"
-                    min="1"
-                    step="1"
-                    style="width: 68px; padding: 4px 6px"
-                  />
-                  <select v-model="budgetUnit" class="select" style="padding: 4px 6px">
-                    <option value="div">Div</option>
-                    <option value="ex">Ex</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="param-cell">
-                <label
-                  class="field-label"
-                  title="Оценка перепродажи удачного брака (2+ топовых мода) при рестарте"
-                >
-                  Salvage (Ex)
-                </label>
-                <input
-                  v-model.number="salvageGoodMissEx"
-                  class="input mono"
-                  type="number"
-                  min="0"
-                  step="10"
-                  style="width: 74px; padding: 4px 6px"
-                />
-              </div>
-
-              <div class="param-cell param-cell--wide">
-                <label class="field-label">
-                  Дёшево ↔ Быстро (<span class="mono">{{ speedPriority }}%</span>)
-                </label>
-                <input v-model.number="speedPriority" type="range" min="0" max="100" style="width: 100%" />
+                  <span class="dsp-name">{{ shortStrategyTitle(s.kind) }}</span>
+                  <span class="dsp-cost mono">{{ formatDivShort(s.expected_cost, divRate) }}</span>
+                </button>
               </div>
             </div>
 
-            <div class="mech-toggles">
-              <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
-              <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
-              <label
-                title="Предпросмотр Hinekora's Lock с откатом через Blessed Orb на редких базах с числовым имплиситом."
-              >
-                <input v-model="allowHinekoraLock" type="checkbox" /> Hinekora's Lock
-              </label>
-              <label
-                v-if="isJewelleryCatalystClass"
-                title="Omen of Catalysing Exaltation + 20% Breach Catalysts для колец и амулетов."
-              >
-                <input v-model="allowCatalysing" type="checkbox" /> Катализ
-              </label>
-              <label
-                :class="{ muted: !isAstridSocketableClass }"
-                :title="
-                  isAstridSocketableClass
-                    ? 'Руна Astrid\'s Creativity (+ Сфера ремесленника): повышает лимит крафтовых модов (Сплавы / Сущности) с 1 до 2 (мета PoE 2 0.5.3).'
-                    : 'Недоступно для этого класса: кольца, амулеты, пояса, колчаны и скипетры не имеют гнёзд под руны.'
-                "
-              >
-                <input
-                  v-model="allowAstridsCreativity"
-                  type="checkbox"
-                  :disabled="!isAstridSocketableClass"
-                />
-                Изобретательность Астрид (до 2 сплавов / 0.5.3)
-              </label>
-              <label
-                title="Предзнаменование стачивания (Chaos удаляет самый низкоуровневый мод). При выключении граф сжимается в 50–200× без потери точности."
-              >
-                <input v-model="allowWhittling" type="checkbox" /> Обтачивание (Whittling)
-              </label>
-              <label
-                title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy)."
-              >
-                <input v-model="allowLegacy" type="checkbox" /> Legacy (Homogenising / Greater Annul / Alchemy)
-              </label>
-              <label
-                title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими — без галлюцинаций."
-              >
-                <input v-model="useNeuralGuide" type="checkbox" /> Нейро-ускорение (CraftNet v1)
-              </label>
-            </div>
-
-            <button
-              class="btn btn-primary solve-cta-btn"
-              :disabled="solving"
-              @click="runSolve(true)"
-            >
-              {{ solving ? 'РАССЧИТЫВАЕМ ОПТИМАЛЬНЫЙ ГРАФ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
-            </button>
-
-            <div
-              v-if="solving"
-              class="solve-progress-box"
-              role="progressbar"
-              :aria-valuenow="Math.round(solveProgressView.pct)"
-              aria-valuemin="0"
-              aria-valuemax="100"
-            >
-              <div class="solve-progress-meta">
-                <span class="solve-progress-stage">{{ solveProgressView.stageLabel }}</span>
-                <span class="solve-progress-nums mono">
-                  <template v-if="solveProgressView.total > 0">
-                    {{ solveProgressView.current.toLocaleString('ru-RU') }} /
-                    {{ solveProgressView.total.toLocaleString('ru-RU') }} ·
-                  </template>
-                  <strong>{{ Math.round(solveProgressView.pct) }}%</strong>
-                  · {{ solveProgressView.elapsedSec }} с
+            <!-- Compact 2x2 KPI Grid -->
+            <div class="docked-kpi-grid">
+              <div class="docked-kpi-cell">
+                <span class="dk-label">Ожид. цена</span>
+                <strong class="dk-val mono">{{ formatDivShort(activeStrategy.expected_cost, divRate) }}</strong>
+              </div>
+              <div class="docked-kpi-cell">
+                <span class="dk-label">Медиана P50</span>
+                <strong class="dk-val mono">{{ formatDivShort(activeStrategy.monte_carlo.p50, divRate) }}</strong>
+              </div>
+              <div class="docked-kpi-cell">
+                <span class="dk-label">P90 (хвост)</span>
+                <strong class="dk-val mono">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</strong>
+              </div>
+              <div class="docked-kpi-cell">
+                <span class="dk-label">Оптимальность</span>
+                <span
+                  v-if="solveResult.report.certified_optimal"
+                  class="badge badge-ok dk-badge"
+                  title="Доказанный глобальный оптимум LAO*: V_lower == V_upper"
+                >
+                  ✓ Оптимум
                 </span>
-              </div>
-              <div class="solve-progress-track">
-                <div
-                  class="solve-progress-fill"
-                  :class="{ 'solve-progress-fill--indeterminate': solveProgressView.indeterminate }"
-                  :style="
-                    solveProgressView.indeterminate
-                      ? undefined
-                      : { width: `${solveProgressView.pct.toFixed(1)}%` }
-                  "
-                />
+                <span
+                  v-else-if="solveResult.report.lower_bound_cost != null"
+                  class="badge badge-warn dk-badge"
+                  :title="`Интервал LAO*: ${formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor')}..${formatOutwardBound(cheapestUpperCostEx, divRate, 'ceil')}`"
+                >
+                  Зазор {{ (solveResult.report.optimality_gap_pct ?? 0).toFixed(1) }}%
+                </span>
+                <span v-else-if="solveResult.report.truncated" class="badge badge-warn dk-badge">
+                  Усечён
+                </span>
+                <strong v-else class="dk-val mono" style="color: var(--text-desecrated)">
+                  {{ (activeStrategy.monte_carlo.prob_within_budget * 100).toFixed(0) }}% бюдж.
+                </strong>
               </div>
             </div>
 
-            <div v-if="solveError" class="alert alert-error" style="margin-top: 8px">
-              {{ solveError }}
+            <!-- Best Base & Deepen Row -->
+            <div class="docked-base-line">
+              <div class="row-between" style="gap: 6px">
+                <span class="muted" style="font-size: 0.74rem">
+                  База:
+                  <strong style="color: var(--text-main)">
+                    {{ formatLabel(solveResult.best_base_name_en, solveResult.best_base_name_ru, modLang) }}
+                  </strong>
+                  · <span class="mono">ilvl {{ solveResult.auto_ilvl_chosen ?? ilvl }}</span>
+                </span>
+                <button
+                  v-if="!solveResult.report.certified_optimal && nextDeepenDepth !== null"
+                  type="button"
+                  class="btn btn-sm deepen-btn"
+                  style="padding: 2px 7px; font-size: 0.7rem"
+                  :disabled="solving"
+                  @click="deepenAndResolve(nextDeepenDepth)"
+                >
+                  ↑ {{ nextDeepenDepth / 1000 }}k
+                </button>
+              </div>
+              <div v-if="(solveResult.junk_tiers_cut_vs_82 ?? 0) > 0" class="muted" style="font-size: 0.72rem; color: #7ee8ae">
+                ✓ Авто-ilvl отсёк {{ solveResult.junk_tiers_cut_vs_82 }} лишних тиров
+              </div>
             </div>
+
+            <!-- Amber Provenance Pill for Fallback Prices -->
+            <div
+              v-if="solveResult.fallback_price_currencies?.length"
+              class="fallback-price-pill"
+              :title="`Нет живой котировки poe.ninja — использованы резервные цены для: ${solveResult.fallback_price_currencies.join(', ')}`"
+            >
+              <span class="fp-icon" aria-hidden="true">⚠</span>
+              <span class="fp-text">
+                Резервные цены ({{ solveResult.fallback_price_currencies.length }}):
+                <strong>{{ solveResult.fallback_price_currencies.slice(0, 4).join(', ') }}<template v-if="solveResult.fallback_price_currencies.length > 4"> +{{ solveResult.fallback_price_currencies.length - 4 }}</template></strong>
+              </span>
+            </div>
+
+            <div v-if="solveResult.unknown_weight_tiers > 0" class="fallback-price-pill">
+              <span class="fp-icon" aria-hidden="true">⚠</span>
+              <span class="fp-text">Калибровка весов: <strong>{{ solveResult.unknown_weight_tiers }}</strong> тиров</span>
+            </div>
+          </template>
+
+          <div v-else-if="!solving" class="docked-empty-hint muted">
+            Запустите расчёт для маршрута и мастера, либо тестируйте крафт сразу в «Симуляторе крафта».
           </div>
         </section>
       </div>
 
-      <!-- RIGHT COLUMN: ALL SUFFIXES -->
+      <!-- RIGHT COLUMN (Editor only): ALL SUFFIXES -->
       <ModFamilyColumn
+        v-show="workbenchView === 'editor'"
+        class="stage-suffixes"
         title="Суффиксы"
         slot-kind="Suffix"
         :families="suffixFamilies"
         :selected-groups="selectedRequiredSet"
-        :draft-kof-n-groups="draftKofNGroupSet"
-        :saved-kof-n-groups="savedKofNGroupSet"
+        :selected-req-map="selectedReqMap"
+        :or-group-mod-set="orGroupModSet"
+        :or-picking-active="Boolean(orPickingTarget)"
+        :or-eligible-set="orEligibleSet"
         :active-base-ids="activeConcreteBaseIds"
         :blocked-map="modAvailability.blockedMap"
         :selected-base-warnings="modAvailability.selectedBaseWarnings"
@@ -3009,17 +3417,104 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         :manual-ilvl="effectiveManualIlvlForHint"
         @update:collapsed="(v) => (suffixCollapsed = v)"
         @add-required="addRequiredMod"
-        @remove-mod="removeRequiredMod"
-        @toggle-kofn="toggleModForKofN"
+        @remove-mod="removeAnyMod"
+        @pick-or-mod="pickOrAlternative"
       />
-    </div>
 
-    <!-- 3. SPACIOUS FULL-WIDTH RESULTS & INTERACTIVE MASTER BELOW WORKBENCH -->
-    <section
-      v-if="solveResult && activeStrategy"
-      ref="resultsAnchorRef"
-      class="results-section stack-v"
-    >
+      <!-- RIGHT FULL-HEIGHT 4-TAB WORKBENCH PANE (Results Mode only) -->
+      <section v-if="workbenchView === 'results'" class="stage-results-pane">
+        <div class="results-tabs-bar" role="tablist" aria-label="Режимы результатов крафта">
+          <button
+            type="button"
+            class="res-tab-btn"
+            :class="{ active: resultsTab === 'wizard' }"
+            @click="resultsTab = 'wizard'"
+          >
+            Пошаговый мастер
+          </button>
+          <button
+            type="button"
+            class="res-tab-btn"
+            :class="{ active: resultsTab === 'plan' }"
+            @click="resultsTab = 'plan'"
+          >
+            Полный план и Валюта
+          </button>
+          <button
+            type="button"
+            class="res-tab-btn"
+            :class="{ active: resultsTab === 'graph' }"
+            @click="resultsTab = 'graph'"
+          >
+            Граф крафта
+          </button>
+          <button
+            type="button"
+            class="res-tab-btn"
+            :class="{ active: resultsTab === 'simulator' }"
+            @click="resultsTab = 'simulator'"
+          >
+            Симулятор крафта
+          </button>
+        </div>
+
+        <!-- TAB 1: INTERACTIVE STEP-BY-STEP WIZARD (v-show preserves live session & Undo!) -->
+        <div v-show="resultsTab === 'wizard'" class="results-pane-scroll">
+          <div v-if="focusedWizardStep" class="alert alert-ok row-between graph-jump-banner">
+            <span>
+              <strong>Шаг из графа:</strong>
+              {{ formatLabel(focusedWizardStep.action_name_en, focusedWizardStep.action_name_ru, modLang) }}
+              <span class="muted">
+                · {{ formatLabel(focusedWizardStep.state_summary_en, focusedWizardStep.state_summary_ru, modLang) }}
+              </span>
+            </span>
+            <button type="button" class="btn btn-sm btn-ghost" @click="focusedWizardStep = null">✕</button>
+          </div>
+
+          <section v-if="solveResult && lastSolvedRequest && catalog" class="panel">
+            <CraftMasterWizard
+              ref="wizardRef"
+              :solve-request="lastSolvedRequest"
+              :solve-response="solveResult"
+              :solve-run-id="solveRunId"
+              :catalog="catalog"
+              :mod-lang="modLang"
+              :mode="craftMode"
+              :live-clipboard="liveClipboard"
+              :restored-progress="restoredWizardProgress"
+              :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
+              :restore-seq="wizardRestoreSeq"
+              @clipboard-updated="(p) => emit('clipboard-updated', p)"
+              @progress-changed="
+                (prog, st) => emit('wizard-progress-changed', prog, st, restoredWizardHistoryId)
+              "
+            />
+          </section>
+
+          <section v-else class="panel results-empty-state">
+            <h3>Пошаговый мастер ещё не рассчитан</h3>
+            <p class="muted">
+              Запустите расчёт оптимального маршрута, чтобы получить интерактивные подсказки по каждому шагу.
+            </p>
+            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+              ⚡ Рассчитать оптимальный крафт
+            </button>
+          </section>
+        </div>
+
+        <!-- TAB 2: FULL PLAN, CURRENCY BREAKDOWN, RISK, BREAK-EVENS & HIDDEN SNIPES -->
+        <div v-if="resultsTab === 'plan'" class="results-pane-scroll stack-v">
+          <section v-if="!solveResult || !activeStrategy" class="panel results-empty-state">
+            <h3>План крафта ещё не рассчитан</h3>
+            <p class="muted">
+              Нажмите «Рассчитать оптимальный крафт», чтобы увидеть IF/ELSE дерево шагов, таблицу валют и оценку риска.
+            </p>
+            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+              ⚡ Рассчитать оптимальный крафт
+            </button>
+          </section>
+
+          <template v-else>
       <!-- Auto-Selection & Market Verdict Banner -->
       <div class="panel verdict-banner">
         <div class="verdict-main">
@@ -3293,49 +3788,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         </div>
       </div>
 
-      <!-- Results View Switcher (Tab A: Interactive Master vs Tab B: Full Plan) -->
-      <div class="results-tabs-bar" role="tablist">
-        <button
-          type="button"
-          class="res-tab-btn"
-          :class="{ active: resultsTab === 'wizard' }"
-          @click="resultsTab = 'wizard'"
-        >
-          Пошаговый мастер крафта (Интерактивный)
-        </button>
-        <button
-          type="button"
-          class="res-tab-btn"
-          :class="{ active: resultsTab === 'plan' }"
-          @click="resultsTab = 'plan'"
-        >
-          Полный план, валюта и риск
-        </button>
-      </div>
-
-      <!-- TAB A: INTERACTIVE STEP-BY-STEP CRAFTING MASTER (v-show preserves live session & Undo!) -->
-      <section v-if="lastSolvedRequest && catalog" v-show="resultsTab === 'wizard'" class="panel">
-        <CraftMasterWizard
-          ref="wizardRef"
-          :solve-request="lastSolvedRequest"
-          :solve-response="solveResult"
-          :solve-run-id="solveRunId"
-          :catalog="catalog"
-          :mod-lang="modLang"
-          :mode="craftMode"
-          :live-clipboard="liveClipboard"
-          :restored-progress="restoredWizardProgress"
-          :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
-          :restore-seq="wizardRestoreSeq"
-          @clipboard-updated="(p) => emit('clipboard-updated', p)"
-          @progress-changed="
-            (prog, st) => emit('wizard-progress-changed', prog, st, restoredWizardHistoryId)
-          "
-        />
-      </section>
-
-      <!-- TAB B: FULL PLAN, CURRENCY BREAKDOWN, RISK & BREAK-EVEN -->
-      <template v-if="resultsTab === 'plan'">
         <!-- 5 Single-Row Pareto Strategy Cards -->
         <section class="strategy-grid">
           <button
@@ -3870,8 +4322,46 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </section>
           </div>
         </div>
-      </template>
-    </section>
+          </template>
+        </div>
+
+        <!-- TAB 3: INTERACTIVE CRAFT DECISION GRAPH -->
+        <div v-if="resultsTab === 'graph'" class="results-pane-canvas results-pane-canvas--graph">
+          <CraftFlowGraph
+            v-if="solveResult && activeStrategy"
+            :strategy="activeStrategy"
+            :solve-result="solveResult"
+            :lang="modLang"
+            :div-rate="divRate"
+            :active-state-id="activeGraphStateId"
+            @jump-to-wizard="handleJumpToWizard"
+          />
+          <section v-else class="panel results-empty-state">
+            <h3>Граф крафта ещё не построен</h3>
+            <p class="muted">
+              Запустите расчёт, чтобы исследовать интерактивное дерево переходов и вероятностей.
+            </p>
+            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+              ⚡ Рассчитать оптимальный крафт
+            </button>
+          </section>
+        </div>
+
+        <!-- TAB 4: INTERACTIVE CRAFT SIMULATOR & STRATEGY TESTER -->
+        <div v-if="resultsTab === 'simulator'" class="results-pane-canvas">
+          <CraftSimulatorTab
+            v-if="catalog"
+            :catalog="catalog"
+            :solve-request="currentSolveRequest"
+            :solve-result="solveResult"
+            :active-strategy-kind="selectedStrategyKind"
+            :lang="modLang"
+            :div-rate="divRate"
+            @update:strategy-kind="(k) => (selectedStrategyKind = k)"
+          />
+        </div>
+      </section>
+    </div>
 
     <!-- FLOATING BASE HOVER TOOLTIP (4K PoE 2 Header + Artwork + Implicit Mods + Restrictions) -->
     <Teleport to="body">
@@ -3944,20 +4434,32 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 <style scoped>
 .workbench-shell {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  margin-top: 14px;
+  gap: 8px;
+  overflow: hidden;
 }
 
-/* 1. Top Mode & Class Strip */
+.notice-strip {
+  flex-shrink: 0;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 0.79rem;
+}
+
+/* 1. Compact Constructor Sub-Toolbar (~38px) */
 .mode-strip {
+  flex-shrink: 0;
+  min-height: 38px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px;
+  padding: 5px 10px;
 }
 
 .mode-strip-left,
@@ -3965,7 +4467,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .segmented-mode {
@@ -3978,14 +4480,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 13px;
+  gap: 5px;
+  padding: 4px 10px;
   border: none;
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
   font-family: var(--font-display);
-  font-size: 0.84rem;
+  font-size: 0.78rem;
   letter-spacing: 0.03em;
   transition: all 0.14s ease;
 }
@@ -4009,7 +4511,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 }
 
 .strip-class-select {
-  min-width: 240px;
+  min-width: 190px;
+  padding: 3px 7px;
+  font-size: 0.8rem;
   font-weight: 600;
   color: var(--text-gold);
   border-color: var(--border-bronze);
@@ -4019,57 +4523,175 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .preset-select {
-  max-width: 175px;
-  font-size: 0.8rem;
-  padding: 4px 8px;
+  max-width: 150px;
+  font-size: 0.76rem;
+  padding: 3px 6px;
 }
 
 .preset-name-input {
-  width: 135px;
-  font-size: 0.8rem;
-  padding: 4px 7px;
+  width: 120px;
+  font-size: 0.76rem;
+  padding: 3px 6px;
 }
 
-/* 2. Full-Width 3-Column Workbench Grid */
-.wb-grid {
+.results-jump-btn {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #4f3a1c 0%, #2b1f10 100%);
+  color: #fff2d1;
+}
+
+/* 2. Unified Full-Height Stage (Editor 3-col ↔ Results 2-col via CSS Grid Areas for true FLIP) */
+.wb-stage {
+  flex: 1;
+  min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 34fr) minmax(380px, 32fr) minmax(0, 34fr);
-  gap: 14px;
-  align-items: start;
+  gap: 10px;
+  overflow: hidden;
+  align-items: stretch;
 }
 
-.wb-grid--left-collapsed {
-  grid-template-columns: 44px minmax(420px, 50fr) minmax(0, 50fr);
+.wb-stage--editor {
+  grid-template-areas: 'prefixes item suffixes';
+  grid-template-columns: minmax(0, 33fr) minmax(370px, 34fr) minmax(0, 33fr);
 }
 
-.wb-grid--right-collapsed {
-  grid-template-columns: minmax(0, 50fr) minmax(420px, 50fr) 44px;
+.wb-stage--left-collapsed {
+  grid-template-columns: 40px minmax(400px, 50fr) minmax(0, 50fr);
 }
 
-.wb-grid--both-collapsed {
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
+.wb-stage--right-collapsed {
+  grid-template-columns: minmax(0, 50fr) minmax(400px, 50fr) 40px;
 }
 
-@media (max-width: 1099px) {
-  .wb-grid,
-  .wb-grid--left-collapsed,
-  .wb-grid--right-collapsed,
-  .wb-grid--both-collapsed {
-    grid-template-columns: 1fr;
-  }
+.wb-stage--both-collapsed {
+  grid-template-columns: 40px minmax(0, 1fr) 40px;
 }
 
-.wb-center {
+.wb-stage--results {
+  grid-template-areas: 'item results';
+  grid-template-columns: 350px minmax(0, 1fr);
+}
+
+.stage-prefixes {
+  grid-area: prefixes;
+}
+
+.stage-suffixes {
+  grid-area: suffixes;
+}
+
+.stage-item-col {
+  grid-area: item;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.target-item-card-shell {
+  flex-shrink: 0;
+}
+
+.workbench-shell.is-flipping,
+.wb-stage.is-flipping,
+.wb-stage.is-flipping .stage-item-col {
+  overflow: visible !important;
+}
+
+.wb-stage.is-flipping .target-item-card-shell {
+  position: relative;
+  z-index: 40;
+}
+
+.stage-results-pane {
+  grid-area: results;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.results-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.results-pane-canvas {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.graph-jump-banner {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  font-size: 0.79rem;
+}
+
+.results-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 20px;
+  height: 100%;
+}
+
+@media (max-width: 1023px) {
+  .workbench-shell {
+    height: auto;
+    overflow: visible;
+  }
+
+  .wb-stage,
+  .wb-stage--editor,
+  .wb-stage--left-collapsed,
+  .wb-stage--right-collapsed,
+  .wb-stage--both-collapsed,
+  .wb-stage--results {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .stage-item-col,
+  .stage-results-pane,
+  .results-pane-scroll,
+  .results-pane-canvas {
+    height: auto;
+    overflow: visible;
+  }
+
+  .results-pane-canvas--graph {
+    min-height: 460px;
+    height: 60vh;
+    overflow: hidden;
+  }
 }
 
 /* Center Panel Controls */
 .center-config-panel {
-  padding: 13px 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .auto-settings-box {
@@ -4186,105 +4808,210 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   outline-offset: 2px;
 }
 
-.empty-target-hint {
-  padding: 12px 10px;
-  border: 1px dashed #4a3a26;
-  background: rgba(14, 12, 10, 0.7);
-  color: var(--text-muted);
-  font-size: 0.8rem;
-  text-align: center;
-}
-
-/* K-of-N Collapsible Drawer */
-.kofn-drawer {
-  margin-top: 10px;
+/* Collapsible Solver Parameters Drawer */
+.params-drawer {
   border: 1px solid #3d3021;
   background: #100d0b;
 }
 
-.kofn-toggle-head {
+.params-toggle-head {
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 7px 9px;
   background: transparent;
   border: none;
   color: var(--text-main);
   cursor: pointer;
-  font-size: 0.81rem;
+  font-size: 0.79rem;
   font-weight: 600;
 }
 
-.kofn-toggle-head:hover {
+.params-toggle-head:hover {
   color: var(--text-gold);
 }
 
-.kofn-body {
-  padding: 8px 10px 10px;
+.params-drawer-body {
+  padding: 8px 9px 10px;
   border-top: 1px solid rgba(90, 70, 44, 0.35);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
-.kofn-builder {
-  padding: 8px;
-  background: rgba(20, 17, 13, 0.85);
-  border: 1px dashed #4a3b27;
+/* Editor Bottom CTA Bar */
+.editor-cta-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: stretch;
 }
 
-.draft-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  background: rgba(121, 152, 248, 0.14);
-  border: 1px solid rgba(121, 152, 248, 0.5);
-  color: #cddbff;
-  font-size: 0.74rem;
+.sim-cta-btn {
+  padding: 0 12px;
+  white-space: nowrap;
+  font-size: 0.82rem;
 }
 
-.draft-chip--invalid {
-  background: rgba(140, 36, 36, 0.24);
-  border-color: rgba(196, 78, 78, 0.6);
-  color: #f3b5b5;
-}
-
-.draft-chip-x {
-  border: none;
-  background: transparent;
-  color: #f39997;
-  cursor: pointer;
-  padding: 0;
-  font-size: 0.72rem;
-}
-
-.kofn-group-box {
-  padding: 8px;
-  background: rgba(18, 15, 12, 0.9);
-  border: 1px solid #483826;
-}
-
-/* Solve Footer & CTA */
-.solve-footer-box {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(112, 88, 55, 0.45);
+/* Docked Left Results Sidebar */
+.docked-sidebar-panel {
+  padding: 10px 11px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
+}
+
+.docked-actions-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.docked-edit-btn {
+  padding: 7px 10px;
+  font-size: 0.79rem;
+  letter-spacing: 0.04em;
+}
+
+.docked-recalc-btn {
+  padding: 7px 10px;
+  font-size: 0.78rem;
+}
+
+.cancel-solve-btn {
+  padding: 1px 7px;
+  font-size: 0.7rem;
+}
+
+.docked-strategy-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.docked-strategy-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.docked-strategy-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 5px 7px;
+  background: #100d0b;
+  border: 1px solid #3f3120;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.73rem;
+  transition: all 0.14s ease;
+}
+
+.docked-strategy-pill:hover {
+  border-color: var(--border-gold);
+  color: var(--text-main);
+}
+
+.docked-strategy-pill.active {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #322618 0%, #1a140d 100%);
+  color: #fff2d1;
+  box-shadow: 0 0 8px rgba(200, 164, 100, 0.2);
+}
+
+.dsp-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsp-cost {
+  color: var(--text-gold);
+  font-size: 0.71rem;
+  flex-shrink: 0;
+}
+
+.docked-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.docked-kpi-cell {
+  background: #0f0d0b;
+  border: 1px solid #3a2e1f;
+  padding: 6px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dk-label {
+  font-size: 0.67rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.dk-val {
+  font-size: 0.86rem;
+  color: #fff2d1;
+}
+
+.dk-badge {
+  align-self: flex-start;
+  font-size: 0.66rem;
+  padding: 1px 5px;
+}
+
+.docked-base-line {
+  padding-top: 6px;
+  border-top: 1px solid rgba(90, 70, 44, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fallback-price-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  color: #f6d58f;
+  background: rgba(243, 193, 105, 0.12);
+  border: 1px solid rgba(243, 193, 105, 0.52);
+}
+
+.fp-icon {
+  flex-shrink: 0;
+  color: #f3c169;
+}
+
+.fp-text strong {
+  color: #fff0c6;
+}
+
+.docked-empty-hint {
+  font-size: 0.78rem;
+  text-align: center;
+  padding: 10px 6px;
 }
 
 .trade-check-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 9px;
+  padding: 6px 8px;
   background: rgba(184, 148, 86, 0.08);
   border: 1px solid #5a462c;
   cursor: pointer;
-  font-size: 0.81rem;
+  font-size: 0.78rem;
 }
 
 .compact-params-grid {
@@ -4414,10 +5141,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 .solve-cta-btn {
   width: 100%;
-  padding: 12px 18px;
-  font-size: 0.98rem;
-  letter-spacing: 0.07em;
-  box-shadow: 0 4px 18px rgba(184, 148, 86, 0.22), inset 0 1px 0 rgba(255, 242, 209, 0.25);
+  padding: 10px 14px;
+  font-size: 0.86rem;
+  letter-spacing: 0.05em;
+  box-shadow: 0 4px 16px rgba(184, 148, 86, 0.22), inset 0 1px 0 rgba(255, 242, 209, 0.25);
 }
 
 .solve-progress-box {
@@ -4598,19 +5325,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 }
 
 .results-tabs-bar {
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 5px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(90, 70, 44, 0.45);
 }
 
 .res-tab-btn {
-  padding: 10px 18px;
+  padding: 6px 13px;
   background: linear-gradient(180deg, #1b1611, #120f0c);
   border: 1px solid #4c3b25;
   color: var(--text-muted);
   cursor: pointer;
   font-family: var(--font-display);
-  font-size: 0.94rem;
+  font-size: 0.82rem;
   letter-spacing: 0.04em;
   transition: all 0.14s ease;
 }
@@ -4624,7 +5354,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   background: linear-gradient(180deg, #3c2e19 0%, #1e170e 100%);
   border-color: var(--border-bright);
   color: #fff2d1;
-  box-shadow: 0 0 14px rgba(200, 164, 100, 0.22);
+  box-shadow: 0 0 12px rgba(200, 164, 100, 0.22);
 }
 
 .results-two-col {
