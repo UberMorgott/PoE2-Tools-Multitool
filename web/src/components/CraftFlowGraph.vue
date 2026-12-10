@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { formatCost, formatDivShort, formatLabel } from '../api';
+import { annotateTierRangesInText, computeSummaryDiff } from '../modSearch';
 import type {
   BranchSummary,
   ModLangMode,
   PlanStep,
   SolveResponse,
   StrategyReport,
+  WandCatalogDto,
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
@@ -16,6 +18,7 @@ const props = defineProps<{
   lang: ModLangMode;
   divRate: number;
   activeStateId?: number | null;
+  catalog?: WandCatalogDto | null;
 }>();
 
 const emit = defineEmits<{
@@ -25,7 +28,7 @@ const emit = defineEmits<{
 const GOAL_NODE_ID = 'terminal:goal';
 const RESTART_NODE_ID = 'terminal:restart';
 
-const STEP_CARD_W = 296;
+const STEP_CARD_W = 332;
 const TERM_CARD_W = 248;
 const TERM_CARD_H = 114;
 const COL_GAP = 148;
@@ -104,12 +107,15 @@ interface GraphLayout {
 }
 
 const rootEl = ref<HTMLElement | null>(null);
+const worldEl = ref<HTMLElement | null>(null);
 const viewportW = ref(960);
 const viewportH = ref(560);
 
-const camX = ref(0);
-const camY = ref(0);
-const camScale = ref(1);
+// Live camera state kept outside Vue reactivity for 120Hz+ zero-lag pan & zoom.
+let liveCamX = 0;
+let liveCamY = 0;
+let liveCamScale = 1;
+const displayZoomPct = ref(100);
 
 const hideRestarts = ref(false);
 const selectedNodeId = ref<string | null>(null);
@@ -119,6 +125,8 @@ const pulseKey = ref(0);
 const navHistory = ref<string[]>([]);
 
 let rafId: number | null = null;
+let transformRafId: number | null = null;
+let zoomSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let pulseRafId: number | null = null;
 let pulseTimer: ReturnType<typeof setTimeout> | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -219,10 +227,33 @@ function compactSummary(en: string, ru: string): string {
   return ru || en;
 }
 
-function truncateText(text: string, maxLen: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxLen) return trimmed;
-  return `${trimmed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+const JUNK_DIFF_RE =
+  /мусорн(?:ый|ая|ое|ые)?\s+(?:префикс|суффикс|мод)|junk\s+(?:prefix|suffix|mod)|trash\s+(?:prefix|suffix|mod)/i;
+
+function annotateText(text: string): string {
+  const fams = props.catalog?.families;
+  if (!fams?.length || !text) return text;
+  return annotateTierRangesInText(text, fams, props.lang);
+}
+
+function stripJunkDiff(text: string): { isJunk: boolean; clean: string } {
+  if (!JUNK_DIFF_RE.test(text)) return { isJunk: false, clean: text };
+  const clean = text
+    .replace(/\s*\(ilvl\s*\d+(?:\s*[–—-]\s*\d+)?\)/gi, '')
+    .replace(/\s*[—–-]\s*[^·]+$/g, '')
+    .replace(/\s*\(#\d+\)\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { isJunk: true, clean: clean || text };
+}
+
+function branchConciseDiff(step: PlanStep, br: BranchSummary): string {
+  if (br.diff_ru || br.diff_en) {
+    return annotateText(compactSummary(br.diff_en ?? '', br.diff_ru ?? ''));
+  }
+  const diffEn = computeSummaryDiff(step.state_summary_en, br.summary_en);
+  const diffRu = computeSummaryDiff(step.state_summary_ru, br.summary_ru);
+  return annotateText(compactSummary(diffEn, diffRu));
 }
 
 function isExplicitRestartAction(actionId: string): boolean {
@@ -629,7 +660,7 @@ const layout = computed<GraphLayout>(() => {
       return b.probability - a.probability;
     });
 
-    const mapped: CardBranchPill[] = sorted.map((br, idx) => {
+    const mappedRaw = sorted.map((br, idx) => {
       const res = resolveBranchTarget(
         st,
         br,
@@ -640,26 +671,40 @@ const layout = computed<GraphLayout>(() => {
       );
       const rawTarget = res.targetId;
       let kind: EdgeKind = 'progress';
+      let rank = 2;
       if (rawTarget === GOAL_NODE_ID) {
         kind = 'goal';
+        rank = 0;
       } else if (res.isRestart) {
         kind = 'restart';
+        rank = 3;
       } else if (rawTarget) {
         const tCol = colOf.get(rawTarget) ?? 0;
         const tStep = stepByState.get(Number(rawTarget.slice(2)));
-        if (rawTarget === uId || trueBackEdges.has(`${uId}->${rawTarget}`) || tCol <= uCol) kind = 'cycle';
-        else if (tStep?.is_recovery) kind = 'recovery';
-        else kind = 'progress';
+        if (rawTarget === uId || trueBackEdges.has(`${uId}->${rawTarget}`) || tCol <= uCol) {
+          kind = 'cycle';
+          rank = 2;
+        } else if (tStep?.is_recovery) {
+          kind = 'recovery';
+          rank = 2;
+        } else {
+          kind = 'progress';
+          rank = 1;
+        }
       }
 
-      const summary = compactSummary(br.summary_en, br.summary_ru);
-      const diffTxt =
-        br.diff_ru || br.diff_en
-          ? compactSummary(br.diff_en ?? '', br.diff_ru ?? '')
-          : summary;
-      let shortTarget = truncateText(diffTxt || summary, 24);
-      if (rawTarget === GOAL_NODE_ID) shortTarget = 'Цель достигнута';
-      else if (res.isRestart) {
+      const summary = annotateText(compactSummary(br.summary_en, br.summary_ru));
+      const diffTxt = branchConciseDiff(st, br);
+      const fallbackAction =
+        br.next_action_ru || br.next_action_en
+          ? compactSummary(br.next_action_en ?? '', br.next_action_ru ?? '')
+          : '';
+      let shortTarget = diffTxt || fallbackAction || summary;
+      let fullTarget = diffTxt || summary || fallbackAction;
+      if (rawTarget === GOAL_NODE_ID) {
+        shortTarget = 'Цель достигнута';
+        fullTarget = diffTxt && diffTxt !== summary ? `Цель достигнута · ${diffTxt}` : 'Цель достигнута';
+      } else if (res.isRestart) {
         if (rawTarget === entryId) {
           shortTarget = 'Сброс → Шаг 1';
         } else if (rawTarget && rawTarget !== RESTART_NODE_ID) {
@@ -668,20 +713,64 @@ const layout = computed<GraphLayout>(() => {
         } else {
           shortTarget = 'Сброс · новая база';
         }
-      } else if (br.next_action_ru || br.next_action_en) {
-        shortTarget = truncateText(compactSummary(br.next_action_en ?? '', br.next_action_ru ?? ''), 24);
+        fullTarget = diffTxt ? `${shortTarget} (${diffTxt})` : shortTarget;
       }
 
+      const junkInfo = stripJunkDiff(shortTarget);
+      const collapseKey = junkInfo.isJunk
+        ? `${rawTarget ?? 'null'}|${kind}|junk:${junkInfo.clean.toLowerCase()}`
+        : `${rawTarget ?? 'null'}|${kind}|exact:${shortTarget.toLowerCase()}`;
+
       return {
-        key: `${uId}-br-${idx}`,
-        targetId: rawTarget,
-        probability: br.probability,
-        kind,
-        shortLabel: shortTarget,
-        fullLabel: summary || shortTarget,
-        isClickable: rawTarget !== null && !(rawTarget === RESTART_NODE_ID && hideRestarts.value),
+        pill: {
+          key: `${uId}-br-${idx}`,
+          targetId: rawTarget,
+          probability: br.probability,
+          kind,
+          shortLabel: shortTarget,
+          fullLabel: fullTarget || shortTarget,
+          isClickable: rawTarget !== null && !(rawTarget === RESTART_NODE_ID && hideRestarts.value),
+        } as CardBranchPill,
+        rank,
+        collapseKey,
+        junkInfo,
       };
     });
+
+    // Collapse identical junk or duplicate-target pills within the node and sum their probabilities.
+    const collapsedEntries: Array<{
+      pill: CardBranchPill;
+      rank: number;
+      mergedCount: number;
+      cleanJunkLabel: string | null;
+    }> = [];
+    const byCollapseKey = new Map<string, number>();
+    for (const item of mappedRaw) {
+      const prevIdx = byCollapseKey.get(item.collapseKey);
+      if (prevIdx !== undefined) {
+        const entry = collapsedEntries[prevIdx];
+        entry.pill.probability += item.pill.probability;
+        entry.mergedCount += 1;
+        if (entry.cleanJunkLabel) {
+          entry.pill.shortLabel = entry.cleanJunkLabel;
+          entry.pill.fullLabel = entry.cleanJunkLabel;
+        }
+      } else {
+        byCollapseKey.set(item.collapseKey, collapsedEntries.length);
+        collapsedEntries.push({
+          pill: { ...item.pill },
+          rank: item.rank,
+          mergedCount: 1,
+          cleanJunkLabel: item.junkInfo.isJunk ? item.junkInfo.clean : null,
+        });
+      }
+    }
+
+    collapsedEntries.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return b.pill.probability - a.pill.probability;
+    });
+    const mapped = collapsedEntries.map((e) => e.pill);
 
     const shown = mapped.slice(0, MAX_CARD_PILLS);
     const hiddenCount = Math.max(0, mapped.length - MAX_CARD_PILLS);
@@ -716,16 +805,36 @@ const layout = computed<GraphLayout>(() => {
   }
   const topLaneY = 82 + Math.min(topArcCount, 5) * 32;
 
-  // Estimate per-node height and compute uniform row Y coordinates
+  // Estimate per-node height (accounting for wrapped titles, summaries & multi-line branch pills)
   const estHeightOf = new Map<string, number>();
   const maxRowHeight = new Map<number, number>();
+  const summaryTextOf = new Map<string, string>();
 
   for (const st of steps) {
     const id = stepNodeId(st.state_id);
-    const pillCount = pillsByNode.get(id)?.pills.length ?? 0;
-    const hasMore = (pillsByNode.get(id)?.hiddenCount ?? 0) > 0;
-    // Header(30) + Icon/Action(46) + Summary(36) + Metrics(28) + Pills(27 each) + Padding(28)
-    const h = 166 + pillCount * 28 + (hasMore ? 20 : 0);
+    const pillBundle = pillsByNode.get(id);
+    const shownPills = pillBundle?.pills ?? [];
+    const hasMore = (pillBundle?.hiddenCount ?? 0) > 0;
+    const actionTitle = textForLang(st.action_name_en, st.action_name_ru);
+    const summaryText = annotateText(compactSummary(st.state_summary_en, st.state_summary_ru));
+    summaryTextOf.set(id, summaryText);
+
+    const titleLines = Math.max(1, Math.ceil(actionTitle.length / 26));
+    const summaryLines = Math.max(1, Math.ceil(summaryText.length / 38));
+    let pillsH = 0;
+    for (const p of shownPills) {
+      const pillLines = Math.max(1, Math.ceil(p.shortLabel.length / 26));
+      pillsH += 10 + pillLines * 16 + 4;
+    }
+    // Header(24) + Action + Summary + Metrics(28) + Gaps/Padding(50) + Wrapped Pills + More
+    const h =
+      24 +
+      Math.max(38, titleLines * 18) +
+      summaryLines * 16 +
+      28 +
+      50 +
+      pillsH +
+      (hasMore ? 20 : 0);
     estHeightOf.set(id, h);
     const r = rowOf.get(id) ?? 0;
     maxRowHeight.set(r, Math.max(maxRowHeight.get(r) ?? 0, h));
@@ -777,7 +886,9 @@ const layout = computed<GraphLayout>(() => {
       isEntry: id === entryId,
       icons: iconsForAction(st.action_id),
       actionTitle: textForLang(st.action_name_en, st.action_name_ru),
-      summaryText: compactSummary(st.state_summary_en, st.state_summary_ru),
+      summaryText:
+        summaryTextOf.get(id) ??
+        annotateText(compactSummary(st.state_summary_en, st.state_summary_ru)),
       pills: pillBundle.pills,
       allPills: pillBundle.allPills,
       hiddenBranchesCount: pillBundle.hiddenCount,
@@ -889,7 +1000,7 @@ const layout = computed<GraphLayout>(() => {
       else if (vNode.isRecoveryNode) kind = 'recovery';
 
       const key = `${uId}->${vId}:${kind === 'restart' ? 'restart' : 'normal'}`;
-      const brLabel = compactSummary(br.summary_en, br.summary_ru);
+      const brLabel = branchConciseDiff(st, br) || annotateText(compactSummary(br.summary_en, br.summary_ru));
       const existing = mergedMap.get(key);
       if (existing) {
         existing.probability += br.probability;
@@ -1227,11 +1338,44 @@ const selectedNode = computed<LayoutNode | null>(() => {
   return layout.value.nodeMap.get(selectedNodeId.value) ?? null;
 });
 
-const zoomPct = computed(() => `${Math.round(camScale.value * 100)}%`);
+const zoomPct = computed(() => `${displayZoomPct.value}%`);
 
-const worldTransformStyle = computed(() => ({
-  transform: `translate3d(${camX.value}px, ${camY.value}px, 0) scale(${camScale.value})`,
-}));
+function applyWorldTransformNow(): void {
+  if (worldEl.value) {
+    // 2D translate + scale (without translate3d or permanent will-change) so Chromium re-rasterizes crisp vector text.
+    worldEl.value.style.transform = `translate(${Math.round(liveCamX)}px, ${Math.round(liveCamY)}px) scale(${liveCamScale})`;
+  }
+}
+
+function scheduleWorldTransform(): void {
+  if (transformRafId !== null) return;
+  transformRafId = requestAnimationFrame(() => {
+    transformRafId = null;
+    applyWorldTransformNow();
+  });
+}
+
+function syncDisplayZoomNow(): void {
+  if (zoomSyncTimer !== null) {
+    clearTimeout(zoomSyncTimer);
+    zoomSyncTimer = null;
+  }
+  const nextPct = Math.round(liveCamScale * 100);
+  if (displayZoomPct.value !== nextPct) {
+    displayZoomPct.value = nextPct;
+  }
+}
+
+function scheduleDisplayZoomSync(): void {
+  if (zoomSyncTimer !== null) clearTimeout(zoomSyncTimer);
+  zoomSyncTimer = setTimeout(() => {
+    zoomSyncTimer = null;
+    const nextPct = Math.round(liveCamScale * 100);
+    if (displayZoomPct.value !== nextPct) {
+      displayZoomPct.value = nextPct;
+    }
+  }, 100);
+}
 
 function prefersReducedMotion(): boolean {
   return (
@@ -1246,33 +1390,41 @@ function cancelCameraAnimation(): void {
     cancelAnimationFrame(rafId);
     rafId = null;
   }
+  if (transformRafId !== null) {
+    cancelAnimationFrame(transformRafId);
+    transformRafId = null;
+  }
 }
 
 function animateCameraTo(targetX: number, targetY: number, targetScale: number, animate = true): void {
   cancelCameraAnimation();
   const clampedScale = clamp(targetScale, MIN_ZOOM, MAX_ZOOM);
   if (!animate || prefersReducedMotion()) {
-    camX.value = targetX;
-    camY.value = targetY;
-    camScale.value = clampedScale;
+    liveCamX = targetX;
+    liveCamY = targetY;
+    liveCamScale = clampedScale;
+    applyWorldTransformNow();
+    syncDisplayZoomNow();
     return;
   }
 
-  const startX = camX.value;
-  const startY = camY.value;
-  const startScale = camScale.value;
+  const startX = liveCamX;
+  const startY = liveCamY;
+  const startScale = liveCamScale;
   const t0 = performance.now();
 
   const tick = (now: number) => {
     const rawT = Math.min(1, (now - t0) / FLY_DURATION_MS);
     const ease = 1 - Math.pow(1 - rawT, 3); // cubic ease-out
-    camX.value = startX + (targetX - startX) * ease;
-    camY.value = startY + (targetY - startY) * ease;
-    camScale.value = startScale + (clampedScale - startScale) * ease;
+    liveCamX = startX + (targetX - startX) * ease;
+    liveCamY = startY + (targetY - startY) * ease;
+    liveCamScale = startScale + (clampedScale - startScale) * ease;
+    applyWorldTransformNow();
     if (rawT < 1) {
       rafId = requestAnimationFrame(tick);
     } else {
       rafId = null;
+      syncDisplayZoomNow();
     }
   };
   rafId = requestAnimationFrame(tick);
@@ -1337,7 +1489,7 @@ function flyToNode(
 
   const vw = viewportW.value;
   const vh = viewportH.value;
-  const targetScale = clamp(Math.max(camScale.value, 0.92), 0.78, 1.15);
+  const targetScale = clamp(Math.max(liveCamScale, 0.92), 0.78, 1.15);
   const cx = node.x + node.w / 2;
   const cy = node.y + node.h / 2;
   const tx = vw / 2 - cx * targetScale;
@@ -1367,17 +1519,20 @@ function zoomByStep(factor: number): void {
   const vh = viewportH.value;
   const mx = vw / 2;
   const my = vh / 2;
-  const nextScale = clamp(camScale.value * factor, MIN_ZOOM, MAX_ZOOM);
-  const ratio = nextScale / camScale.value;
-  const tx = mx - (mx - camX.value) * ratio;
-  const ty = my - (my - camY.value) * ratio;
+  const nextScale = clamp(liveCamScale * factor, MIN_ZOOM, MAX_ZOOM);
+  const ratio = nextScale / liveCamScale;
+  const tx = mx - (mx - liveCamX) * ratio;
+  const ty = my - (my - liveCamY) * ratio;
   animateCameraTo(tx, ty, nextScale, true);
 }
 
 function onWheel(e: WheelEvent): void {
   if (!rootEl.value) return;
   e.preventDefault();
-  cancelCameraAnimation();
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
 
   const rect = rootEl.value.getBoundingClientRect();
   const mx = e.clientX - rect.left;
@@ -1385,12 +1540,14 @@ function onWheel(e: WheelEvent): void {
 
   const intensity = e.ctrlKey ? 1.08 : 1.12;
   const factor = e.deltaY < 0 ? intensity : 1 / intensity;
-  const nextScale = clamp(camScale.value * factor, MIN_ZOOM, MAX_ZOOM);
-  const ratio = nextScale / camScale.value;
+  const nextScale = clamp(liveCamScale * factor, MIN_ZOOM, MAX_ZOOM);
+  const ratio = nextScale / liveCamScale;
 
-  camX.value = mx - (mx - camX.value) * ratio;
-  camY.value = my - (my - camY.value) * ratio;
-  camScale.value = nextScale;
+  liveCamX = mx - (mx - liveCamX) * ratio;
+  liveCamY = my - (my - liveCamY) * ratio;
+  liveCamScale = nextScale;
+  scheduleWorldTransform();
+  scheduleDisplayZoomSync();
 }
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
@@ -1411,8 +1568,8 @@ function onPointerDown(e: PointerEvent): void {
   dragPointerId = e.pointerId;
   dragStartX = e.clientX;
   dragStartY = e.clientY;
-  dragOriginCamX = camX.value;
-  dragOriginCamY = camY.value;
+  dragOriginCamX = liveCamX;
+  dragOriginCamY = liveCamY;
   dragMoved = false;
   hasPointerCapture = false;
 }
@@ -1425,7 +1582,10 @@ function onPointerMove(e: PointerEvent): void {
     if (Math.hypot(dx, dy) <= 5) return;
     dragMoved = true;
     isPanning.value = true;
-    cancelCameraAnimation();
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     try {
       (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
       hasPointerCapture = true;
@@ -1433,8 +1593,9 @@ function onPointerMove(e: PointerEvent): void {
       hasPointerCapture = false;
     }
   }
-  camX.value = dragOriginCamX + dx;
-  camY.value = dragOriginCamY + dy;
+  liveCamX = dragOriginCamX + dx;
+  liveCamY = dragOriginCamY + dy;
+  scheduleWorldTransform();
 }
 
 function onPointerUp(e: PointerEvent): void {
@@ -1447,6 +1608,12 @@ function onPointerUp(e: PointerEvent): void {
     }
     hasPointerCapture = false;
   }
+  if (transformRafId !== null) {
+    cancelAnimationFrame(transformRafId);
+    transformRafId = null;
+    applyWorldTransformNow();
+  }
+  syncDisplayZoomNow();
   isPanning.value = false;
   dragPointerId = null;
   if (dragMoved) {
@@ -1575,6 +1742,10 @@ watch(
   },
 );
 
+watch(worldEl, (el) => {
+  if (el) applyWorldTransformNow();
+});
+
 onMounted(() => {
   syncViewportSize();
   if (typeof ResizeObserver !== 'undefined' && rootEl.value) {
@@ -1588,12 +1759,18 @@ onMounted(() => {
     if (!hasFittedCurrentStrategy && layout.value.nodes.length > 0) {
       hasFittedCurrentStrategy = true;
       fitToView(false);
+    } else {
+      applyWorldTransformNow();
     }
   });
 });
 
 onBeforeUnmount(() => {
   cancelCameraAnimation();
+  if (zoomSyncTimer !== null) {
+    clearTimeout(zoomSyncTimer);
+    zoomSyncTimer = null;
+  }
   if (pulseRafId !== null) {
     cancelAnimationFrame(pulseRafId);
     pulseRafId = null;
@@ -1704,11 +1881,11 @@ onBeforeUnmount(() => {
       <div class="muted">Нет шагов стратегии для отображения.</div>
     </div>
 
-    <!-- Single GPU-Transformed World Viewport -->
+    <!-- Imperatively Transformed World Viewport (2D transform for crisp zoomed text) -->
     <div
       v-else
+      ref="worldEl"
       class="cfg-world"
-      :style="worldTransformStyle"
     >
       <!-- Crisp SVG Edges Layer -->
       <svg
@@ -1973,7 +2150,7 @@ onBeforeUnmount(() => {
 
       <template v-if="selectedNode.step">
         <div class="cfg-insp-summary">
-          {{ textForLang(selectedNode.step.state_summary_en, selectedNode.step.state_summary_ru) }}
+          {{ annotateText(textForLang(selectedNode.step.state_summary_en, selectedNode.step.state_summary_ru)) }}
         </div>
 
         <div class="cfg-insp-stats mono">
@@ -2070,6 +2247,12 @@ onBeforeUnmount(() => {
 
 .craft-flow-root.is-panning {
   cursor: grabbing;
+}
+
+.craft-flow-root.is-panning .cfg-node,
+.craft-flow-root.is-panning .cfg-edge-stroke,
+.craft-flow-root.is-panning .cfg-edge-pill {
+  transition: none;
 }
 
 @media (max-width: 1023px) {
@@ -2202,13 +2385,12 @@ onBeforeUnmount(() => {
   padding: 24px;
 }
 
-/* GPU-Transformed World */
+/* World Layer (no permanent will-change so Chromium re-rasterizes crisp vector text on zoom) */
 .cfg-world {
   position: absolute;
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  will-change: transform;
 }
 
 .cfg-edges-svg {
@@ -2455,12 +2637,9 @@ onBeforeUnmount(() => {
   font-family: var(--font-display);
   font-size: 0.86rem;
   font-weight: 600;
-  line-height: 1.22;
+  line-height: 1.24;
   color: var(--text-gold);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: break-word;
 }
 
 .cfg-term-body {
@@ -2494,12 +2673,9 @@ onBeforeUnmount(() => {
 
 .cfg-node-summary {
   font-size: 0.76rem;
-  line-height: 1.3;
+  line-height: 1.32;
   color: var(--text-muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: break-word;
 }
 
 .cfg-metrics-row {
@@ -2527,12 +2703,14 @@ onBeforeUnmount(() => {
 
 .cfg-branch-pill {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 5px;
   width: 100%;
-  padding: 3px 6px;
+  padding: 4px 6px;
   font-size: 0.72rem;
+  line-height: 1.28;
   text-align: left;
+  white-space: normal;
   border: 1px solid;
   background: rgba(12, 10, 9, 0.8);
   cursor: pointer;
@@ -2590,9 +2768,8 @@ onBeforeUnmount(() => {
 }
 
 .cfg-bp-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
   min-width: 0;
   flex: 1;
 }

@@ -7,7 +7,13 @@ import {
   formatDivShort,
   formatLabel,
 } from '../api';
-import { computeSummaryDiff, requiredIlvlForMod } from '../modSearch';
+import {
+  annotateTierRangesInText,
+  computeSummaryDiff,
+  deduplicateStrategies,
+  requiredIlvlForMod,
+  type DeduplicatedStrategy,
+} from '../modSearch';
 import {
   buildHistoryTitle,
   buildInitialWizardProgress,
@@ -1948,15 +1954,18 @@ async function runSolve(
     lastSolvedRequest.value = req;
 
     const kinds = res.report.strategies.map((s) => s.kind);
+    const deduped = deduplicateStrategies(res.report.strategies);
+    let preferredKind: StrategyKind = selectedStrategyKind.value;
     if (speedPriority.value <= 25 && kinds.includes('Cheapest')) {
-      selectedStrategyKind.value = 'Cheapest';
+      preferredKind = 'Cheapest';
     } else if (speedPriority.value >= 75 && kinds.includes('Fastest')) {
-      selectedStrategyKind.value = 'Fastest';
+      preferredKind = 'Fastest';
     } else if (kinds.includes('Balanced')) {
-      selectedStrategyKind.value = 'Balanced';
+      preferredKind = 'Balanced';
     } else if (kinds.length) {
-      selectedStrategyKind.value = kinds[0];
+      preferredKind = kinds[0];
     }
+    selectedStrategyKind.value = resolvePrimaryStrategyKind(preferredKind, deduped);
 
     if (!isBackgroundRefresh) {
       restoredWizardProgress.value = null;
@@ -2049,9 +2058,39 @@ defineExpose({
   },
 });
 
+const distinctStrategies = computed<DeduplicatedStrategy[]>(() =>
+  deduplicateStrategies(solveResult.value?.report.strategies ?? []),
+);
+
+function resolvePrimaryStrategyKind(
+  kind: StrategyKind,
+  groups: DeduplicatedStrategy[],
+): StrategyKind {
+  const matched = groups.find((g) => g.primary.kind === kind || g.aliases.includes(kind));
+  return matched?.primary.kind ?? groups[0]?.primary.kind ?? kind;
+}
+
+function isStrategyGroupActive(g: DeduplicatedStrategy): boolean {
+  return (
+    g.primary.kind === selectedStrategyKind.value ||
+    g.aliases.includes(selectedStrategyKind.value)
+  );
+}
+
+function strategyAliasesSubtitle(aliases: StrategyKind[]): string {
+  return aliases.length > 0 ? `= ${aliases.map(shortStrategyTitle).join(', ')}` : '';
+}
+
+function annotateText(text: string): string {
+  const fams = props.catalog?.families;
+  if (!fams?.length || !text) return text;
+  return annotateTierRangesInText(text, fams, props.modLang);
+}
+
 const activeStrategy = computed<StrategyReport | null>(() => {
-  const list = solveResult.value?.report.strategies ?? [];
-  return list.find((s) => s.kind === selectedStrategyKind.value) ?? list[0] ?? null;
+  const groups = distinctStrategies.value;
+  const matched = groups.find((g) => isStrategyGroupActive(g));
+  return matched?.primary ?? groups[0]?.primary ?? null;
 });
 
 const concretePlanSteps = computed<PlanStep[]>(() => {
@@ -2104,15 +2143,17 @@ interface ClassifiedBranch {
 
 function branchDiffText(step: PlanStep, br: BranchSummary): string {
   if (br.diff_ru || br.diff_en) {
-    return formatLabel(
-      br.diff_en ?? br.diff_ru ?? '',
-      br.diff_ru ?? br.diff_en ?? '',
-      props.modLang,
+    return annotateText(
+      formatLabel(
+        br.diff_en ?? br.diff_ru ?? '',
+        br.diff_ru ?? br.diff_en ?? '',
+        props.modLang,
+      ),
     );
   }
   const diffEn = computeSummaryDiff(step.state_summary_en, br.summary_en);
   const diffRu = computeSummaryDiff(step.state_summary_ru, br.summary_ru);
-  return formatLabel(diffEn, diffRu, props.modLang);
+  return annotateText(formatLabel(diffEn, diffRu, props.modLang));
 }
 
 function humanMissActionPrefix(actionId: string | null | undefined): string {
@@ -2220,7 +2261,7 @@ function groupGoldenStepBranches(
       isMiss = true;
     }
 
-    const summaryText = formatLabel(br.summary_en, br.summary_ru, props.modLang);
+    const summaryText = annotateText(formatLabel(br.summary_en, br.summary_ru, props.modLang));
     const diffText = branchDiffText(step, br);
 
     if (isMiss) {
@@ -2470,11 +2511,6 @@ function strategyTitle(kind: StrategyKind): string {
     case 'BudgetSafe':
       return 'Макс. шанс в бюджет';
   }
-}
-
-function sameAsLabel(sameAs: string | null | undefined): string {
-  if (!sameAs) return '';
-  return strategyTitle(sameAs as StrategyKind);
 }
 
 function iconForBreakdown(nameEn: string): string | null {
@@ -3355,21 +3391,26 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </div>
 
           <template v-if="solveResult && activeStrategy">
-            <!-- Compact 5-Strategy Switcher Pills -->
+            <!-- Compact Deduplicated Strategy Switcher Pills -->
             <div class="docked-strategy-section">
               <div class="field-label" style="margin-bottom: 4px">Стратегия</div>
               <div class="docked-strategy-pills">
                 <button
-                  v-for="s in solveResult.report.strategies"
-                  :key="`dp-${s.kind}`"
+                  v-for="g in distinctStrategies"
+                  :key="`dp-${g.primary.kind}`"
                   type="button"
                   class="docked-strategy-pill"
-                  :class="{ active: s.kind === activeStrategy.kind }"
-                  :title="`${strategyTitle(s.kind)} · ~${s.expected_steps.toFixed(1)} шагов${s.policy_distinct === false && s.same_as ? ` (= ${sameAsLabel(s.same_as)})` : ''}`"
-                  @click="selectedStrategyKind = s.kind"
+                  :class="{ active: isStrategyGroupActive(g) }"
+                  :title="`${strategyTitle(g.primary.kind)} · ~${g.primary.expected_steps.toFixed(1)} шагов${g.aliases.length ? ` (${strategyAliasesSubtitle(g.aliases)})` : ''}`"
+                  @click="selectedStrategyKind = g.primary.kind"
                 >
-                  <span class="dsp-name">{{ shortStrategyTitle(s.kind) }}</span>
-                  <span class="dsp-cost mono">{{ formatDivShort(s.expected_cost, divRate) }}</span>
+                  <span class="dsp-main-row">
+                    <span class="dsp-name">{{ shortStrategyTitle(g.primary.kind) }}</span>
+                    <span class="dsp-cost mono">{{ formatDivShort(g.primary.expected_cost, divRate) }}</span>
+                  </span>
+                  <span v-if="g.aliases.length" class="dsp-aliases">
+                    {{ strategyAliasesSubtitle(g.aliases) }}
+                  </span>
                 </button>
               </div>
             </div>
@@ -3451,11 +3492,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <strong>{{ solveResult.fallback_price_currencies.slice(0, 4).join(', ') }}<template v-if="solveResult.fallback_price_currencies.length > 4"> +{{ solveResult.fallback_price_currencies.length - 4 }}</template></strong>
               </span>
             </div>
-
-            <div v-if="solveResult.unknown_weight_tiers > 0" class="fallback-price-pill">
-              <span class="fp-icon" aria-hidden="true">⚠</span>
-              <span class="fp-text">Калибровка весов: <strong>{{ solveResult.unknown_weight_tiers }}</strong> тиров</span>
-            </div>
           </template>
 
           <div v-else-if="!solving" class="docked-empty-hint muted">
@@ -3532,7 +3568,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <strong>Шаг из графа:</strong>
               {{ formatLabel(focusedWizardStep.action_name_en, focusedWizardStep.action_name_ru, modLang) }}
               <span class="muted">
-                · {{ formatLabel(focusedWizardStep.state_summary_en, focusedWizardStep.state_summary_ru, modLang) }}
+                · {{ annotateText(formatLabel(focusedWizardStep.state_summary_en, focusedWizardStep.state_summary_ru, modLang)) }}
               </span>
             </span>
             <button type="button" class="btn btn-sm btn-ghost" @click="focusedWizardStep = null">✕</button>
@@ -3679,9 +3715,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               CraftNet v{{ activeNeuralStats.model_version || 1 }} · оценено
               {{ activeNeuralStats.states_scored.toLocaleString('ru-RU') }} сост.
               (переранжировано {{ activeNeuralStats.fringe_reranks.toLocaleString('ru-RU') }})
-            </span>
-            <span v-if="solveResult.unknown_weight_tiers > 0" class="badge badge-warn">
-              Калибровка весов: {{ solveResult.unknown_weight_tiers }} тиров
             </span>
           </div>
         </div>
@@ -3864,33 +3897,38 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         </div>
       </div>
 
-        <!-- 5 Single-Row Pareto Strategy Cards -->
+        <!-- Deduplicated Pareto Strategy Cards -->
         <section class="strategy-grid">
           <button
-            v-for="s in solveResult.report.strategies"
-            :key="s.kind"
+            v-for="g in distinctStrategies"
+            :key="g.primary.kind"
             class="strategy-card"
-            :class="{ selected: s.kind === activeStrategy.kind, 'is-risk': s.kind === 'RiskAverse' }"
-            @click="selectedStrategyKind = s.kind"
+            :class="{ selected: isStrategyGroupActive(g), 'is-risk': g.primary.kind === 'RiskAverse' }"
+            :title="
+              g.aliases.length
+                ? `${strategyTitle(g.primary.kind)} (совпадает с: ${g.aliases.map(strategyTitle).join(', ')})`
+                : strategyTitle(g.primary.kind)
+            "
+            @click="selectedStrategyKind = g.primary.kind"
           >
             <div class="row-between" style="gap: 4px">
-              <div class="title">{{ strategyTitle(s.kind) }}</div>
+              <div class="title">{{ strategyTitle(g.primary.kind) }}</div>
               <span
-                v-if="s.policy_distinct === false && s.same_as"
+                v-if="g.aliases.length"
                 class="same-policy-badge"
-                :title="`Политика совпадает со стратегией «${sameAsLabel(s.same_as)}»`"
+                :title="`Та же политика для: ${g.aliases.map(strategyTitle).join(', ')}`"
               >
-                = {{ sameAsLabel(s.same_as) }}
+                {{ strategyAliasesSubtitle(g.aliases) }}
               </span>
             </div>
-            <div class="cost">{{ formatDivShort(s.expected_cost, divRate) }}</div>
+            <div class="cost">{{ formatDivShort(g.primary.expected_cost, divRate) }}</div>
             <div class="meta">
-              ~{{ s.expected_steps.toFixed(1) }} шагов ·
-              <template v-if="s.kind === 'RiskAverse'">
-                CVaR90: <strong>{{ formatDivShort(s.monte_carlo.cvar_90, divRate) }}</strong>
+              ~{{ g.primary.expected_steps.toFixed(1) }} шагов ·
+              <template v-if="g.primary.kind === 'RiskAverse'">
+                CVaR90: <strong>{{ formatDivShort(g.primary.monte_carlo.cvar_90, divRate) }}</strong>
               </template>
               <template v-else>
-                В бюджет: <strong>{{ (s.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
+                В бюджет: <strong>{{ (g.primary.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
               </template>
             </div>
           </button>
@@ -3968,7 +4006,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   </div>
                   <div class="step-state-line">
                     <span class="step-field-label">Когда предмет в состоянии:</span>
-                    <span>{{ formatLabel(card.step.state_summary_en, card.step.state_summary_ru, modLang) }}</span>
+                    <span>{{ annotateText(formatLabel(card.step.state_summary_en, card.step.state_summary_ru, modLang)) }}</span>
                   </div>
                 </div>
                 <div class="row-wrap" style="gap: 8px">
@@ -4114,7 +4152,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                         {{ formatLabel(step.action_name_en, step.action_name_ru, modLang) }}
                       </strong>
                       <span class="muted" style="font-size: 0.8rem">
-                        Состояние: {{ formatLabel(step.state_summary_en, step.state_summary_ru, modLang) }}
+                        Состояние: {{ annotateText(formatLabel(step.state_summary_en, step.state_summary_ru, modLang)) }}
                       </span>
                     </div>
                     <div class="row-wrap" style="gap: 8px">
@@ -4129,7 +4167,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       v-for="(br, bi) in step.branches.slice(0, 5)"
                       :key="bi"
                       class="branch-item"
-                      :title="formatLabel(br.summary_en, br.summary_ru, modLang)"
+                      :title="annotateText(formatLabel(br.summary_en, br.summary_ru, modLang))"
                     >
                       <span class="mono" style="color: var(--text-gold); min-width: 48px">
                         {{ (br.probability * 100).toFixed(1) }}%
@@ -4388,7 +4426,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     </div>
                     <div class="snipe-mods-line">
                       {{
-                        (modLang === 'en' ? snipe.affix_labels_en : snipe.affix_labels_ru).join(' · ')
+                        annotateText(
+                          (modLang === 'en' ? snipe.affix_labels_en : snipe.affix_labels_ru).join(' · '),
+                        )
                       }}
                     </div>
                     <div class="muted" style="font-size: 0.79rem; margin-top: 3px">
@@ -4417,6 +4457,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :lang="modLang"
             :div-rate="divRate"
             :active-state-id="activeGraphStateId"
+            :catalog="catalog"
             @jump-to-wizard="handleJumpToWizard"
           />
           <section v-else class="panel results-empty-state">
@@ -4976,22 +5017,44 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 .docked-strategy-pills {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
   gap: 4px;
 }
 
 .docked-strategy-pill {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   padding: 5px 7px;
   background: #100d0b;
   border: 1px solid #3f3120;
   color: var(--text-muted);
   cursor: pointer;
   font-size: 0.73rem;
+  text-align: left;
   transition: all 0.14s ease;
+}
+
+.dsp-main-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dsp-aliases {
+  font-size: 0.64rem;
+  line-height: 1.2;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.docked-strategy-pill.active .dsp-aliases {
+  color: rgba(228, 197, 128, 0.72);
 }
 
 .docked-strategy-pill:hover {

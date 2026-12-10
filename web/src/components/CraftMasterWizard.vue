@@ -2,6 +2,9 @@
 import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel } from '../api';
 import {
+  annotateOutcomeDiffTierRanges,
+  annotateTierRangesInText,
+  formatTierStatsRange,
   matchesModQuery,
   stripKnownLabelsFromSummary,
   tierRollMax,
@@ -641,12 +644,17 @@ function toggleOutcomeExpand(idx: number): void {
 }
 
 function outcomeDiffLabel(out: CopilotOutcomeOption): string {
+  const families = props.catalog.families;
   if (out.diff_ru || out.diff_en) {
-    return formatLabel(
+    const raw = formatLabel(
       out.diff_en ?? out.diff_ru ?? '',
       out.diff_ru ?? out.diff_en ?? '',
       props.modLang,
     );
+    return annotateOutcomeDiffTierRanges(raw, families, props.modLang, {
+      prev: liveItem.value?.affixes ?? null,
+      next: out.next_item?.affixes ?? null,
+    });
   }
   const affixes = liveItem.value?.affixes ?? [];
   const knownEn: string[] = [];
@@ -661,11 +669,21 @@ function outcomeDiffLabel(out: CopilotOutcomeOption): string {
   }
   const diffEn = stripKnownLabelsFromSummary(knownEn, out.label_en);
   const diffRu = stripKnownLabelsFromSummary(knownRu, out.label_ru);
-  return formatLabel(diffEn, diffRu, props.modLang);
+  return annotateTierRangesInText(
+    formatLabel(diffEn, diffRu, props.modLang),
+    families,
+    props.modLang,
+    out.next_item?.affixes,
+  );
 }
 
 function outcomeFullTooltip(out: CopilotOutcomeOption): string {
-  return formatLabel(out.label_en, out.label_ru, props.modLang);
+  return annotateTierRangesInText(
+    formatLabel(out.label_en, out.label_ru, props.modLang),
+    props.catalog.families,
+    props.modLang,
+    out.next_item?.affixes,
+  );
 }
 
 function onOutcomeCardClick(out: CopilotOutcomeOption, idx: number): void {
@@ -1562,7 +1580,13 @@ function formatAffixLine(a: CurrentAffixInput): string {
   }
   const fam = familyByGroup(a.mod_group);
   const name = fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `Мод #${a.mod_group}`;
-  const val = a.rolled_value != null ? ` (${a.rolled_value})` : '';
+  let val = '';
+  if (a.rolled_value != null) {
+    val = ` (${a.rolled_value})`;
+  } else if (fam) {
+    const tierRange = formatTierStatsRange(fam, a.tier, a.tier);
+    if (tierRange) val = ` [${tierRange}]`;
+  }
   return `[T${a.tier}] ${name}${val}`;
 }
 
@@ -2211,7 +2235,16 @@ defineExpose({
                   <div>
                     <div class="row-wrap" style="gap: 6px">
                       <span v-if="rk.recommended" class="badge badge-ok">★ ЛУЧШИЙ ВЫБОР</span>
-                      <strong>{{ formatLabel(rk.label_en, rk.label_ru, modLang) }}</strong>
+                      <strong>
+                        {{
+                          annotateTierRangesInText(
+                            formatLabel(rk.label_en, rk.label_ru, modLang),
+                            catalog.families,
+                            modLang,
+                            [{ mod_group: rk.mod_group, tier: rk.tier }],
+                          )
+                        }}
+                      </strong>
                     </div>
                     <div class="muted" style="font-size: 0.78rem; margin-top: 2px">
                       <template v-if="rk.is_goal">

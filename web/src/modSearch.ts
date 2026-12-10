@@ -1,4 +1,10 @@
-import type { WandModFamilyDto, WandModTierDto } from './types';
+import type {
+  ModLangMode,
+  StrategyKind,
+  StrategyReport,
+  WandModFamilyDto,
+  WandModTierDto,
+} from './types';
 
 /**
  * Russian & English crafting slang / synonym expansion table.
@@ -304,4 +310,373 @@ export function stripKnownLabelsFromSummary(knownLabels: string[], childSummary:
     }
   }
   return added.length > 0 ? added.join(' · ') : childSummary;
+}
+
+export interface DeduplicatedStrategy {
+  primary: StrategyReport;
+  aliases: StrategyKind[];
+}
+
+/**
+ * Collapses strategies ONLY when the solver explicitly certified an identical full policy
+ * (`policy_distinct === false && same_as`). Never merges strategies marked `policy_distinct: true`
+ * even if their top-12 plan steps or expected costs happen to look close (e.g. different unveil
+ * orders or deeper branch policies).
+ */
+export function deduplicateStrategies(strategies: StrategyReport[]): DeduplicatedStrategy[] {
+  const byKind = new Map<StrategyKind, StrategyReport>();
+  for (const s of strategies) {
+    byKind.set(s.kind, s);
+  }
+
+  const resolveCanonicalKind = (kind: StrategyKind): StrategyKind => {
+    let cur = kind;
+    const visited = new Set<StrategyKind>();
+    while (!visited.has(cur)) {
+      visited.add(cur);
+      const rep = byKind.get(cur);
+      if (!rep || rep.policy_distinct !== false || !rep.same_as) {
+        return cur;
+      }
+      const target = rep.same_as as StrategyKind;
+      if (!byKind.has(target)) {
+        return cur;
+      }
+      cur = target;
+    }
+    return kind;
+  };
+
+  const groups: DeduplicatedStrategy[] = [];
+  const groupByCanonical = new Map<StrategyKind, DeduplicatedStrategy>();
+
+  for (const s of strategies) {
+    const canonical = resolveCanonicalKind(s.kind);
+    if (canonical === s.kind && !groupByCanonical.has(canonical)) {
+      const created: DeduplicatedStrategy = { primary: s, aliases: [] };
+      groups.push(created);
+      groupByCanonical.set(canonical, created);
+    }
+  }
+
+  for (const s of strategies) {
+    const canonical = resolveCanonicalKind(s.kind);
+    const group = groupByCanonical.get(canonical);
+    if (!group) {
+      const created: DeduplicatedStrategy = { primary: s, aliases: [] };
+      groups.push(created);
+      groupByCanonical.set(s.kind, created);
+      continue;
+    }
+    if (group.primary.kind !== s.kind && !group.aliases.includes(s.kind)) {
+      group.aliases.push(s.kind);
+    }
+  }
+
+  return groups;
+}
+
+/**
+ * Formats the exact numeric roll range across `[minTier..=maxTier]` for a mod family,
+ * matching `format_roll_summary` / `ItemTooltipCard.vue` formatting for single & hybrid stats.
+ */
+export function formatTierStatsRange(
+  fam: WandModFamilyDto,
+  minTier: number,
+  maxTier: number,
+): string {
+  const lo = Math.max(1, Math.min(minTier, maxTier));
+  const hi = Math.max(lo, Math.max(minTier, maxTier));
+  const tiers = fam.tiers.filter((t) => t.tier >= lo && t.tier <= hi);
+  if (tiers.length === 0) return '';
+
+  const templateStats = tiers[0].stats;
+  if (templateStats.length > 0) {
+    const parts: string[] = [];
+    for (let si = 0; si < templateStats.length; si += 1) {
+      const statId = templateStats[si].stat_id;
+      let sMin = Infinity;
+      let sMax = -Infinity;
+      for (const t of tiers) {
+        const st = t.stats.find((x) => x.stat_id === statId) ?? t.stats[si];
+        if (!st) continue;
+        const a = Math.min(st.min, st.max);
+        const b = Math.max(st.min, st.max);
+        if (a < sMin) sMin = a;
+        if (b > sMax) sMax = b;
+      }
+      if (!Number.isFinite(sMin) || !Number.isFinite(sMax)) continue;
+      if (statId.endsWith('+%')) {
+        parts.push(sMin === sMax ? `${sMin}%` : `${sMin}–${sMax}%`);
+      } else if (statId.endsWith('_+')) {
+        const fmtSigned = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+        parts.push(sMin === sMax ? fmtSigned(sMin) : `${fmtSigned(sMin)}–${fmtSigned(sMax)}`);
+      } else {
+        parts.push(sMin === sMax ? `${sMin}` : `${sMin}–${sMax}`);
+      }
+    }
+    if (parts.length > 0) return parts.join(' / ');
+  }
+
+  if (tiers.length === 1 && tiers[0].roll_summary) {
+    return tiers[0].roll_summary;
+  }
+  const bounds = rollBoundsForRange(fam, lo, hi);
+  if (bounds.min === 0 && bounds.max === 0) return '';
+  return bounds.min === bounds.max ? `${bounds.min}` : `${bounds.min}–${bounds.max}`;
+}
+
+export interface TierRangeContextAffix {
+  mod_group: number;
+  tier: number;
+  provenance?: string;
+}
+
+export interface TierRangeDiffContext {
+  prev?: readonly TierRangeContextAffix[] | null;
+  next?: readonly TierRangeContextAffix[] | null;
+}
+
+interface IndexedFamilyLabel {
+  labelLen: number;
+  labelLower: string;
+  families: WandModFamilyDto[];
+}
+
+const familyLabelIndexCache = new WeakMap<WandModFamilyDto[], Map<string, IndexedFamilyLabel[]>>();
+const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+const TIER_TOKEN_RE = /\bT(\d+)(?:\s*[–—-]\s*T?(\d+))?\s+/g;
+const EXISTING_RANGE_RE = /^\s*(?:\(|\[)\s*[+\-−]?\d/;
+
+function getFamilyLabelIndex(families: WandModFamilyDto[]): Map<string, IndexedFamilyLabel[]> {
+  const cached = familyLabelIndexCache.get(families);
+  if (cached) return cached;
+
+  const byFirstChar = new Map<string, IndexedFamilyLabel[]>();
+  const byLabel = new Map<string, IndexedFamilyLabel>();
+
+  const addLabel = (raw: string | undefined, fam: WandModFamilyDto) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    const existing = byLabel.get(lower);
+    if (existing) {
+      if (!existing.families.some((f) => f.mod_group === fam.mod_group)) {
+        existing.families.push(fam);
+      }
+      return;
+    }
+    const entry: IndexedFamilyLabel = {
+      labelLen: trimmed.length,
+      labelLower: lower,
+      families: [fam],
+    };
+    byLabel.set(lower, entry);
+    const ch = lower[0];
+    const bucket = byFirstChar.get(ch);
+    if (bucket) bucket.push(entry);
+    else byFirstChar.set(ch, [entry]);
+  };
+
+  for (const fam of families) {
+    addLabel(fam.label_ru, fam);
+    addLabel(fam.label_en, fam);
+  }
+  // Longest-label-first guarantees composite labels match before shorter prefixes.
+  for (const bucket of byFirstChar.values()) {
+    bucket.sort((a, b) => b.labelLen - a.labelLen);
+  }
+
+  familyLabelIndexCache.set(families, byFirstChar);
+  return byFirstChar;
+}
+
+function resolveUniqueTierRange(
+  candidates: WandModFamilyDto[],
+  minTier: number,
+  maxTier: number,
+): string {
+  const lo = Math.max(1, Math.min(minTier, maxTier));
+  const hi = Math.max(lo, Math.max(minTier, maxTier));
+  const withTiers = candidates.filter((fam) => fam.tiers.some((t) => t.tier >= lo && t.tier <= hi));
+  if (withTiers.length === 0) return '';
+
+  const distinctRanges = new Set<string>();
+  for (const fam of withTiers) {
+    const range = formatTierStatsRange(fam, lo, hi);
+    if (!range) return '';
+    distinctRanges.add(range);
+    if (distinctRanges.size > 1) return '';
+  }
+  return distinctRanges.size === 1 ? [...distinctRanges][0] : '';
+}
+
+function diffAffixMultiset(
+  source: readonly TierRangeContextAffix[],
+  subtract: readonly TierRangeContextAffix[],
+): TierRangeContextAffix[] {
+  const counts = new Map<string, number>();
+  for (const a of subtract) {
+    const key = `${a.mod_group}:${a.tier}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const out: TierRangeContextAffix[] = [];
+  for (const a of source) {
+    const key = `${a.mod_group}:${a.tier}`;
+    const c = counts.get(key) ?? 0;
+    if (c > 0) {
+      counts.set(key, c - 1);
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+function classifyDiffMentionClause(text: string, matchIndex: number): 'removed' | 'added' | 'fractured' | 'plain' {
+  let segStart = matchIndex;
+  while (segStart > 0) {
+    const ch = text[segStart - 1];
+    if (ch === ',' || ch === '→' || ch === '/' || ch === '·' || ch === '[' || ch === '\n') {
+      break;
+    }
+    segStart -= 1;
+  }
+  const prefix = text.slice(segStart, matchIndex).trimStart();
+  if (prefix.startsWith('\u2212') || prefix.startsWith('-')) return 'removed';
+  if (prefix.startsWith('+')) return 'added';
+  if (
+    prefix.startsWith('\u{1F512}') ||
+    prefix.startsWith('Fractured:') ||
+    prefix.startsWith('Раскололся:')
+  ) {
+    return 'fractured';
+  }
+  return 'plain';
+}
+
+function annotateTierRangesInternal(
+  text: string,
+  families: WandModFamilyDto[],
+  resolveContext: (matchIndex: number) => readonly TierRangeContextAffix[] | undefined,
+): string {
+  if (!text || families.length === 0 || !text.includes('T')) return text;
+
+  const index = getFamilyLabelIndex(families);
+  const textLower = text.toLowerCase();
+  TIER_TOKEN_RE.lastIndex = 0;
+
+  let out = '';
+  let cursor = 0;
+  let changed = false;
+  let match: RegExpExecArray | null;
+
+  while ((match = TIER_TOKEN_RE.exec(text)) !== null) {
+    const labelStart = match.index + match[0].length;
+    if (labelStart >= text.length) break;
+
+    const candidates = index.get(textLower[labelStart]);
+    if (!candidates) continue;
+
+    const t1 = Number(match[1]);
+    const t2 = match[2] !== undefined ? Number(match[2]) : t1;
+    if (!Number.isFinite(t1) || !Number.isFinite(t2) || t1 <= 0 || t2 <= 0) continue;
+
+    let matchedEntry: IndexedFamilyLabel | null = null;
+    for (const cand of candidates) {
+      if (!textLower.startsWith(cand.labelLower, labelStart)) continue;
+      const endPos = labelStart + cand.labelLen;
+      if (endPos < text.length && WORD_CHAR_RE.test(text[endPos])) continue;
+      matchedEntry = cand;
+      break;
+    }
+    if (!matchedEntry) continue;
+
+    const endPos = labelStart + matchedEntry.labelLen;
+    if (EXISTING_RANGE_RE.test(text.slice(endPos))) {
+      TIER_TOKEN_RE.lastIndex = endPos;
+      continue;
+    }
+
+    let rangeStr = resolveUniqueTierRange(matchedEntry.families, t1, t2);
+    if (!rangeStr && matchedEntry.families.length > 1) {
+      const ctxAffixes = resolveContext(match.index);
+      if (ctxAffixes && ctxAffixes.length > 0) {
+        const lo = Math.min(t1, t2);
+        const hi = Math.max(t1, t2);
+        const disambiguated = matchedEntry.families.filter((fam) =>
+          ctxAffixes.some((a) => a.mod_group === fam.mod_group && a.tier >= lo && a.tier <= hi),
+        );
+        if (disambiguated.length > 0) {
+          rangeStr = resolveUniqueTierRange(disambiguated, lo, hi);
+        }
+      }
+    }
+    if (!rangeStr) {
+      TIER_TOKEN_RE.lastIndex = endPos;
+      continue;
+    }
+
+    out += `${text.slice(cursor, endPos)} (${rangeStr})`;
+    cursor = endPos;
+    changed = true;
+    TIER_TOKEN_RE.lastIndex = endPos;
+  }
+
+  if (!changed) return text;
+  return out + text.slice(cursor);
+}
+
+/**
+ * Annotates every `T1 <Mod>` / `T1–T2 <Mod>` mention in `text` with its exact stat roll range
+ * from `families` (e.g. `T1 Скорость сотворения чар (33–35%)`), skipping any occurrence that
+ * already has an explicit numeric roll/range right after the mod name.
+ *
+ * When multiple distinct `mod_group`s share the same label (e.g. pure vs hybrid Energy Shield
+ * on Focuses), disambiguates via `contextAffixes` (exact `mod_group` + `tier`) if provided,
+ * and omits the range rather than guessing if still ambiguous.
+ */
+export function annotateTierRangesInText(
+  text: string,
+  families: WandModFamilyDto[],
+  _lang: ModLangMode,
+  contextAffixes?: readonly TierRangeContextAffix[] | null,
+): string {
+  const ctx = contextAffixes ?? undefined;
+  return annotateTierRangesInternal(text, families, () => ctx);
+}
+
+/**
+ * Diff-aware variant of `annotateTierRangesInText` for outcome transitions (`− removed → + added`,
+ * `🔒 Fractured: ...`, etc.). Uses `prev \ next` exclusively for removed mentions, `next \ prev`
+ * exclusively for added mentions, and newly fractured affixes for fracture mentions; omits range
+ * for ambiguous unprefixed mentions when `prev` is non-empty instead of guessing.
+ */
+export function annotateOutcomeDiffTierRanges(
+  text: string,
+  families: WandModFamilyDto[],
+  _lang: ModLangMode,
+  diffCtx: TierRangeDiffContext,
+): string {
+  const prev = diffCtx.prev ?? null;
+  const next = diffCtx.next ?? null;
+  const hasBoth = prev !== null && next !== null;
+  const removed = hasBoth ? diffAffixMultiset(prev, next) : undefined;
+  const added = hasBoth ? diffAffixMultiset(next, prev) : undefined;
+  const newlyFractured = hasBoth
+    ? diffAffixMultiset(
+        next.filter((a) => a.provenance === 'Fractured'),
+        prev.filter((a) => a.provenance === 'Fractured'),
+      )
+    : undefined;
+
+  return annotateTierRangesInternal(text, families, (matchIndex) => {
+    const clause = classifyDiffMentionClause(text, matchIndex);
+    if (clause === 'removed') return removed;
+    if (clause === 'added') return added;
+    if (clause === 'fractured') return newlyFractured;
+    // Plain unprefixed summary (e.g. initial base state with empty `prev`): safe to use `next`.
+    if (next && (!prev || prev.length === 0)) return next;
+    return undefined;
+  });
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel } from '../api';
+import { deduplicateStrategies } from '../modSearch';
 import type {
   AffixSpecial,
   CurrentItemInput,
@@ -75,6 +76,28 @@ const STRATEGY_OPTIONS: Array<{ kind: StrategyKind; label: string }> = [
   { kind: 'RiskAverse', label: 'Осторожно' },
   { kind: 'BudgetSafe', label: 'В бюджет' },
 ];
+
+function strategyShortLabel(kind: StrategyKind): string {
+  return STRATEGY_OPTIONS.find((o) => o.kind === kind)?.label ?? kind;
+}
+
+const visibleStrategyOptions = computed(() => {
+  const list = props.solveResult?.report.strategies;
+  if (!list || list.length === 0) {
+    return STRATEGY_OPTIONS.map((o) => ({
+      kind: o.kind,
+      aliases: [] as StrategyKind[],
+      label: o.label,
+      aliasText: '',
+    }));
+  }
+  return deduplicateStrategies(list).map((g) => ({
+    kind: g.primary.kind,
+    aliases: g.aliases,
+    label: strategyShortLabel(g.primary.kind),
+    aliasText: g.aliases.length > 0 ? `= ${g.aliases.map(strategyShortLabel).join(', ')}` : '',
+  }));
+});
 
 const BATCH_PRESETS = [10, 50, 100, 200] as const;
 
@@ -1232,15 +1255,17 @@ onBeforeUnmount(() => {
         <div class="row-wrap" style="gap: 6px">
           <div class="sim-strategy-pills">
             <button
-              v-for="opt in STRATEGY_OPTIONS"
+              v-for="opt in visibleStrategyOptions"
               :key="opt.kind"
               type="button"
               class="sim-pill-btn"
-              :class="{ active: activeStrategyKind === opt.kind }"
+              :class="{ active: activeStrategyKind === opt.kind || opt.aliases.includes(activeStrategyKind) }"
+              :title="opt.aliasText ? `${opt.label} (${opt.aliasText})` : opt.label"
               :disabled="strategyLoading"
               @click="emit('update:strategyKind', opt.kind)"
             >
-              {{ opt.label }}
+              <span>{{ opt.label }}</span>
+              <span v-if="opt.aliasText" class="sim-pill-alias">{{ opt.aliasText }}</span>
             </button>
           </div>
 
@@ -2494,6 +2519,13 @@ onBeforeUnmount(() => {
   background: rgba(184, 148, 86, 0.24);
   color: var(--text-gold);
   font-weight: 600;
+}
+
+.sim-pill-alias {
+  font-size: 0.69rem;
+  font-weight: 400;
+  opacity: 0.72;
+  margin-left: 4px;
 }
 
 .sim-seed-field {
