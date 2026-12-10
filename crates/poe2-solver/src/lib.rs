@@ -41,19 +41,20 @@ pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};
 pub use scratch::SolverScratch;
 pub use ssp::{SspConfig, SspSolution, solve_ssp};
 pub use wand_craft::{
-    BranchSummary, BuiltWandGraph, CachedStrategyPolicy, CatalystKind, CopilotAffixRaw,
-    CopilotDesecrationChoice, CopilotDesecrationEval, CopilotOutcomeRaw, CopilotStepEvaluation,
-    CraftCurrency, CraftPool, CraftReport, CraftSolveConfig, CurrencyPriceTable, CurrencyUsage,
-    DiscoveredTechnique, EntryBaseKind, EntryBaseOffer, EntryBreakEven, EssenceMode, EssenceSpec,
-    HiddenSnipeBase, MinCostSolveInfo, ModFamilySpec, ModTierSpec, MonteCarloReport,
-    NeuralFeatureContext, NeuralGuideStats, PlanStep, SolveProgressShared, SolvedWandCraftBundle,
-    StartingAffixSpec, StrategyKind, StrategyReport, WeightSensitivityReport,
-    build_wand_craft_graph, compute_echo_thresholds, extract_neural_features,
-    extract_neural_features_with_defs, extract_training_samples, initial_risk_averse_theta,
-    recommend_copilot_step_from_cached, rerank_fringe_zero_alloc, solve_copilot_recommendation,
-    solve_copilot_recommendation_for_strategy, solve_strategy_policy_for_kind, solve_wand_craft,
-    solve_wand_craft_min_cost, solve_wand_craft_min_cost_info, solve_wand_craft_with_policies,
-    solve_wand_craft_with_progress,
+    BranchSummary, BuiltWandGraph, BuiltWandGraphMeta, CachedStrategyPolicy, CatalystKind,
+    CopilotAffixRaw, CopilotDesecrationChoice, CopilotDesecrationEval, CopilotOutcomeRaw,
+    CopilotStepEvaluation, CraftCurrency, CraftPool, CraftReport, CraftSolveConfig,
+    CurrencyPriceTable, CurrencyUsage, DiscoveredTechnique, EntryBaseKind, EntryBaseOffer,
+    EntryBreakEven, EssenceMode, EssenceSpec, HiddenSnipeBase, MinCostSolveInfo, ModFamilySpec,
+    ModTierSpec, MonteCarloReport, NeuralFeatureContext, NeuralGuideStats, PersistedActionMeta,
+    PersistedCurrencySpec, PersistedEntryOfferLink, PersistedKeyMapper, PlanStep,
+    SolveProgressShared, SolvedWandCraftBundle, StartingAffixSpec, StrategyKind, StrategyReport,
+    WeightSensitivityReport, build_wand_craft_graph, compute_echo_thresholds,
+    extract_neural_features, extract_neural_features_with_defs, extract_training_samples,
+    initial_risk_averse_theta, recommend_copilot_step_from_cached, rerank_fringe_zero_alloc,
+    solve_copilot_recommendation, solve_copilot_recommendation_for_strategy,
+    solve_strategy_policy_for_kind, solve_wand_craft, solve_wand_craft_min_cost,
+    solve_wand_craft_min_cost_info, solve_wand_craft_with_policies, solve_wand_craft_with_progress,
 };
 
 #[cfg(test)]

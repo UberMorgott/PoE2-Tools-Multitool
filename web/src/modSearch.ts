@@ -180,3 +180,128 @@ export function pluralTiersRu(n: number): string {
   if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} тира`;
   return `${n} тиров`;
 }
+
+interface ParsedSummaryState {
+  rarity: string;
+  tokens: string[];
+  hasAstrid: boolean;
+}
+
+function splitTopLevelComma(inner: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if ((ch === ')' || ch === ']') && depth > 0) depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      const part = inner.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function parseSummaryState(raw: string): ParsedSummaryState | null {
+  let s = raw.trim();
+  if (!s) return null;
+  let hasAstrid = false;
+  const astridMatch = s.match(/\s*\[(Астрид|Astrid)\]$/i);
+  if (astridMatch) {
+    hasAstrid = true;
+    s = s.slice(0, astridMatch.index).trim();
+  }
+  const open = s.indexOf('[');
+  const close = s.lastIndexOf(']');
+  if (open > 0 && close === s.length - 1 && close > open + 1) {
+    return {
+      rarity: s.slice(0, open).trim(),
+      tokens: splitTopLevelComma(s.slice(open + 1, close)),
+      hasAstrid,
+    };
+  }
+  if (/\(0\s*(модов|mods)\)/i.test(s)) {
+    return {
+      rarity: s.replace(/\s*\(0\s*(модов|mods)\)/i, '').trim(),
+      tokens: [],
+      hasAstrid,
+    };
+  }
+  return null;
+}
+
+/**
+ * Computes a concise delta string between two state summaries (legacy fallback when backend `diff_*` is absent).
+ */
+export function computeSummaryDiff(parentSummary: string, childSummary: string): string {
+  const child = parseSummaryState(childSummary);
+  if (!child) return childSummary;
+  const parent = parseSummaryState(parentSummary);
+  if (!parent) return childSummary;
+
+  const pCounts = new Map<string, number>();
+  for (const tok of parent.tokens) {
+    pCounts.set(tok, (pCounts.get(tok) ?? 0) + 1);
+  }
+  const cCounts = new Map<string, number>();
+  for (const tok of child.tokens) {
+    cCounts.set(tok, (cCounts.get(tok) ?? 0) + 1);
+  }
+
+  const added: string[] = [];
+  const removed: string[] = [];
+  const remParent = new Map(pCounts);
+  for (const tok of child.tokens) {
+    const cnt = remParent.get(tok) ?? 0;
+    if (cnt > 0) {
+      remParent.set(tok, cnt - 1);
+    } else {
+      added.push(`+ ${tok}`);
+    }
+  }
+  const remChild = new Map(cCounts);
+  for (const tok of parent.tokens) {
+    const cnt = remChild.get(tok) ?? 0;
+    if (cnt > 0) {
+      remChild.set(tok, cnt - 1);
+    } else {
+      removed.push(`− ${tok}`);
+    }
+  }
+
+  const parts = [...added, ...removed];
+  if (!parent.hasAstrid && child.hasAstrid) {
+    parts.push('+ [Астрид]');
+  }
+  if (parts.length > 0) {
+    return parts.join(' · ');
+  }
+  if (child.rarity && child.rarity !== parent.rarity) {
+    return child.rarity;
+  }
+  return childSummary;
+}
+
+/**
+ * Legacy fallback for wizard outcome cards: strips tokens whose affix label is already on `liveItem`.
+ */
+export function stripKnownLabelsFromSummary(knownLabels: string[], childSummary: string): string {
+  const child = parseSummaryState(childSummary);
+  if (!child || child.tokens.length === 0) return childSummary;
+  const remainingKnown = knownLabels.map((l) => l.trim().toLowerCase()).filter(Boolean);
+  const added: string[] = [];
+  for (const tok of child.tokens) {
+    const lowTok = tok.toLowerCase();
+    const idx = remainingKnown.findIndex((lbl) => lowTok.includes(lbl));
+    if (idx >= 0) {
+      remainingKnown.splice(idx, 1);
+    } else {
+      added.push(`+ ${tok}`);
+    }
+  }
+  return added.length > 0 ? added.join(' · ') : childSummary;
+}

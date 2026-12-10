@@ -7,7 +7,7 @@ import {
   formatDivShort,
   formatLabel,
 } from '../api';
-import { requiredIlvlForMod } from '../modSearch';
+import { computeSummaryDiff, requiredIlvlForMod } from '../modSearch';
 import {
   buildHistoryTitle,
   buildInitialWizardProgress,
@@ -187,6 +187,7 @@ const clipboardError = ref('');
 // Solve results state
 const solving = ref(false);
 const solveError = ref('');
+const marketPricesStaleBanner = ref(false);
 const solveResult = ref<SolveResponse | null>(null);
 const lastSolvedRequest = ref<SolveRequest | null>(null);
 const solveRunId = ref(0);
@@ -643,6 +644,7 @@ function resetSolveState(clearActiveHistory = true): void {
   solving.value = false;
   setActiveSolveId(null);
   solveError.value = '';
+  marketPricesStaleBanner.value = false;
   solveResult.value = null;
   lastSolvedRequest.value = null;
   restoredWizardProgress.value = null;
@@ -1343,8 +1345,8 @@ watch(
 watch(
   () => props.marketRevision,
   (rev) => {
-    if (rev > 0 && initializedDefaults.value && (required.value.length || groups.value.length)) {
-      void runSolve(false, true);
+    if (rev > 0 && initializedDefaults.value && solveResult.value !== null) {
+      marketPricesStaleBanner.value = true;
     }
   },
 );
@@ -1935,6 +1937,7 @@ async function runSolve(
 
   solving.value = true;
   solveError.value = '';
+  marketPricesStaleBanner.value = false;
   try {
     const req = JSON.parse(
       JSON.stringify(explicitRequest ?? buildSolveRequest()),
@@ -2090,12 +2093,26 @@ const RESTART_BRANCH_RE = /сброс|новая база|restart/i;
 
 interface ClassifiedBranch {
   branch: BranchSummary;
+  diffText: string;
   summaryText: string;
   hintPrefix: string;
   hintActionName: string;
   targetActionId: string | null;
   targetIcons: string[];
   isGoalText: boolean;
+}
+
+function branchDiffText(step: PlanStep, br: BranchSummary): string {
+  if (br.diff_ru || br.diff_en) {
+    return formatLabel(
+      br.diff_en ?? br.diff_ru ?? '',
+      br.diff_ru ?? br.diff_en ?? '',
+      props.modLang,
+    );
+  }
+  const diffEn = computeSummaryDiff(step.state_summary_en, br.summary_en);
+  const diffRu = computeSummaryDiff(step.state_summary_ru, br.summary_ru);
+  return formatLabel(diffEn, diffRu, props.modLang);
 }
 
 function humanMissActionPrefix(actionId: string | null | undefined): string {
@@ -2204,6 +2221,7 @@ function groupGoldenStepBranches(
     }
 
     const summaryText = formatLabel(br.summary_en, br.summary_ru, props.modLang);
+    const diffText = branchDiffText(step, br);
 
     if (isMiss) {
       let hintPrefix = '→ продолжить в Пошаговом мастере';
@@ -2233,6 +2251,7 @@ function groupGoldenStepBranches(
       }
       rawMisses.push({
         branch: { ...br },
+        diffText,
         summaryText,
         hintPrefix,
         hintActionName,
@@ -2262,6 +2281,7 @@ function groupGoldenStepBranches(
       }
       rawHits.push({
         branch: { ...br },
+        diffText,
         summaryText,
         hintPrefix,
         hintActionName,
@@ -2695,7 +2715,9 @@ async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
       status_option: 'available',
     });
     const url =
-      res.direct_trade_url_supported === false || (params.expectedAffixes?.length ?? 0) > 0
+      res.direct_trade_url_supported === false ||
+      !res.search_id ||
+      (params.expectedAffixes?.length ?? 0) > 0
         ? ''
         : res.browser_url;
     if (res.search_id && url) {
@@ -2737,6 +2759,23 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
       <button type="button" class="btn btn-sm btn-ghost" @click="persistenceNotice = ''">
         Понятно
       </button>
+    </div>
+
+    <div v-if="marketPricesStaleBanner && solveResult" class="alert alert-warn row-between notice-strip">
+      <span>Цены рынка обновились — нажмите «Пересчитать» для расчёта по новым ценам</span>
+      <div class="row-wrap" style="gap: 6px">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="solving"
+          @click="runSolve(false)"
+        >
+          ↻ Пересчитать
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost" @click="marketPricesStaleBanner = false">
+          ✕
+        </button>
+      </div>
     </div>
 
     <!-- 1. COMPACT CONSTRUCTOR SUB-TOOLBAR (~38px, only in Editor Mode) -->
@@ -3510,6 +3549,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               :mod-lang="modLang"
               :mode="craftMode"
               :live-clipboard="liveClipboard"
+              :solving="solving"
               :restored-progress="restoredWizardProgress"
               :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
               :restore-seq="wizardRestoreSeq"
@@ -3775,6 +3815,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       </span>
                     </div>
                   </div>
+                  <div
+                    v-if="(lot.fractured || lot.fractured_mods.length > 0) && lot.rarity.trim().toLowerCase() === 'rare' && lot.explicit_mods.length > 0"
+                    class="badge badge-warn"
+                    style="margin-top: 4px; font-size: 0.68rem; white-space: normal"
+                  >
+                    На лоте +{{ lot.explicit_mods.length }} доп. модов · порог чистой базы как ориентир
+                  </div>
                   <div class="lot-mods">
                     <span
                       v-for="(m, mi) in lot.fractured_mods"
@@ -3950,13 +3997,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     v-for="(item, bi) in card.hits"
                     :key="`h-${bi}`"
                     class="branch-item branch-item--hit"
+                    :title="item.summaryText"
                   >
                     <span class="mono branch-prob branch-prob--hit">
                       {{ (item.branch.probability * 100).toFixed(1) }}%
                     </span>
                     <span class="branch-text">
                       <strong v-if="item.isGoalText" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                      {{ item.summaryText }}
+                      <strong class="branch-diff-primary">{{ item.diffText }}</strong>
                       <strong
                         v-if="item.hintPrefix || item.hintActionName"
                         class="branch-next-hint branch-next-hint--hit"
@@ -3987,12 +4035,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     v-for="(item, bi) in card.misses"
                     :key="`m-${bi}`"
                     class="branch-item branch-item--miss"
+                    :title="item.summaryText"
                   >
                     <span class="mono branch-prob branch-prob--miss">
                       {{ (item.branch.probability * 100).toFixed(1) }}%
                     </span>
                     <span class="branch-text">
-                      {{ item.summaryText }}
+                      <strong class="branch-diff-primary">{{ item.diffText }}</strong>
                       <strong
                         v-if="item.hintPrefix || item.hintActionName"
                         class="branch-next-hint branch-next-hint--miss"
@@ -4076,18 +4125,23 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     </div>
                   </div>
                   <div v-if="step.branches.length" class="branch-list">
-                    <div v-for="(br, bi) in step.branches.slice(0, 5)" :key="bi" class="branch-item">
+                    <div
+                      v-for="(br, bi) in step.branches.slice(0, 5)"
+                      :key="bi"
+                      class="branch-item"
+                      :title="formatLabel(br.summary_en, br.summary_ru, modLang)"
+                    >
                       <span class="mono" style="color: var(--text-gold); min-width: 48px">
                         {{ (br.probability * 100).toFixed(1) }}%
                       </span>
                       <span class="branch-text">
                         <strong v-if="br.is_goal" style="color: var(--text-desecrated)">ГОТОВО! </strong>
-                        <span v-else-if="br.is_restart" style="color: #f39997">
-                          {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
-                        </span>
-                        <template v-else>
-                          {{ formatLabel(br.summary_en, br.summary_ru, modLang) }}
-                        </template>
+                        <strong v-else-if="br.is_restart" class="branch-diff-primary" style="color: #f39997">
+                          {{ branchDiffText(step, br) }}
+                        </strong>
+                        <strong v-else class="branch-diff-primary">
+                          {{ branchDiffText(step, br) }}
+                        </strong>
                         <strong
                           v-if="spareBranchDisplay(br).hintPrefix || spareBranchDisplay(br).hintActionName"
                           class="branch-next-hint"
@@ -4386,6 +4440,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :active-strategy-kind="selectedStrategyKind"
             :lang="modLang"
             :div-rate="divRate"
+            :solving="solving"
             @update:strategy-kind="(k) => (selectedStrategyKind = k)"
           />
         </div>
@@ -5558,6 +5613,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 .branch-text {
   line-height: 1.35;
+}
+
+.branch-diff-primary {
+  font-weight: 700;
+  color: var(--text-main);
 }
 
 .branch-next-hint {

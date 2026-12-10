@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel } from '../api';
-import { matchesModQuery, tierRollMax, tierRollMin } from '../modSearch';
+import {
+  matchesModQuery,
+  stripKnownLabelsFromSummary,
+  tierRollMax,
+  tierRollMin,
+} from '../modSearch';
 import {
   computeCatalogSig,
   computeDesecFormSig,
@@ -11,6 +16,8 @@ import {
   isWhiteBasePlanStep,
 } from '../sessionPersistence';
 import type {
+  AffixSlot,
+  BoneTier,
   ClipboardMatchResponse,
   CopilotDesecrationRank,
   CopilotOutcomeOption,
@@ -34,6 +41,7 @@ import type {
   TradeListingPreview,
   WandCatalogDto,
   WandModFamilyDto,
+  WandModTierDto,
   WizardDesecSlotDraft,
   WizardPhase,
   WizardUndoEntry,
@@ -49,6 +57,7 @@ const props = defineProps<{
   modLang: ModLangMode;
   mode: 'scratch' | 'continue';
   liveClipboard: ClipboardMatchResponse | null;
+  solving?: boolean;
   restoredProgress?: CraftHistoryProgressPayload | null;
   restoredHistoryId?: string | null;
   restoreSeq?: number;
@@ -67,6 +76,8 @@ const isRestartBuy = ref(false);
 const liveItem = ref<CurrentItemInput | null>(null);
 const stepResp = ref<CopilotStepResponse | null>(null);
 const loading = ref(false);
+const isBusy = computed(() => loading.value || Boolean(props.solving));
+const expandedOutcomeIndices = ref<number[]>([]);
 const errorMsg = ref('');
 const spentEx = ref(0);
 const stepCount = ref(0);
@@ -398,6 +409,274 @@ function filteredFamiliesFor(query: string): WandModFamilyDto[] {
   return props.catalog.families.filter((f) => matchesModQuery(f, query));
 }
 
+function isPendingDesecrateAffix(a: CurrentAffixInput): boolean {
+  const sp: unknown = a.special;
+  return (
+    sp === 'PendingDesecrate' ||
+    (typeof sp === 'object' && sp !== null && 'PendingDesecrate' in sp) ||
+    a.mod_group === 65535
+  );
+}
+
+function isMarkOfAbyssalLordAffix(a: CurrentAffixInput): boolean {
+  return a.special === 'MarkOfAbyssalLord' || a.mod_group === 65534;
+}
+
+const wellSlotScope = computed<{ slots: Set<AffixSlot>; labelRu: string }>(() => {
+  const affixes = liveItem.value?.affixes ?? [];
+  for (const a of affixes) {
+    if (isPendingDesecrateAffix(a) && (a.slot === 'Prefix' || a.slot === 'Suffix')) {
+      return {
+        slots: new Set<AffixSlot>([a.slot]),
+        labelRu: a.slot === 'Prefix' ? 'Префикс' : 'Суффикс',
+      };
+    }
+  }
+
+  const actionHint = `${stepResp.value?.action_name_ru ?? ''} ${stepResp.value?.action_name_en ?? ''} ${stepResp.value?.action_id ?? ''}`;
+  const hintsPrefix = /\(префикс\)|префикс|\(prefix\)|_prefix\b|sinistral_necromancy/i.test(actionHint);
+  const hintsSuffix = /\(суффикс\)|суффикс|\(suffix\)|_suffix\b|dextral_necromancy/i.test(actionHint);
+  if (hintsPrefix && !hintsSuffix) {
+    return { slots: new Set<AffixSlot>(['Prefix']), labelRu: 'Префикс' };
+  }
+  if (hintsSuffix && !hintsPrefix) {
+    return { slots: new Set<AffixSlot>(['Suffix']), labelRu: 'Суффикс' };
+  }
+
+  let prefixCount = 0;
+  let suffixCount = 0;
+  for (const a of affixes) {
+    const slot = a.slot ?? familyByGroup(a.mod_group)?.slot ?? null;
+    if (slot === 'Prefix') prefixCount += 1;
+    else if (slot === 'Suffix') suffixCount += 1;
+  }
+  const slots = new Set<AffixSlot>();
+  if (prefixCount < 3) slots.add('Prefix');
+  if (suffixCount < 3) slots.add('Suffix');
+  if (slots.size === 1) {
+    return {
+      slots,
+      labelRu: slots.has('Prefix') ? 'Префикс' : 'Суффикс',
+    };
+  }
+  if (slots.size === 0) {
+    return { slots, labelRu: 'Нет свободных слотов' };
+  }
+  return { slots, labelRu: 'Префикс / Суффикс' };
+});
+
+const activeWellBoneTier = computed<BoneTier | null>(() => {
+  for (const a of liveItem.value?.affixes ?? []) {
+    if (
+      typeof a.special === 'object' &&
+      a.special !== null &&
+      'PendingDesecrate' in a.special &&
+      a.special.PendingDesecrate?.bone
+    ) {
+      return a.special.PendingDesecrate.bone;
+    }
+  }
+  return null;
+});
+
+const wellBoneMinIlvl = computed<number>(() =>
+  activeWellBoneTier.value === 'Ancient' ? 40 : 0,
+);
+
+function wellLegalTiersForFamily(fam: WandModFamilyDto): WandModTierDto[] {
+  const ilvlCap = effectiveIlvl.value;
+  const baseId = currentBaseDto.value?.base_id ?? liveItem.value?.base_id ?? null;
+  const desecEligible = fam.tiers.filter(
+    (t) =>
+      t.ilvl_req <= ilvlCap &&
+      t.can_desecrate !== false &&
+      (t.can_desecrate === true || !t.is_essence_only) &&
+      (baseId === null || !t.compatible_base_ids || t.compatible_base_ids.includes(baseId)),
+  );
+  if (desecEligible.length === 0) return [];
+
+  const minBoneLvl = wellBoneMinIlvl.value;
+  if (minBoneLvl <= 0) return desecEligible;
+
+  const aboveFloor = desecEligible.filter((t) => t.ilvl_req >= minBoneLvl);
+  if (aboveFloor.length > 0) return aboveFloor;
+
+  // Solver exception (wand_craft.rs:18084): when no desecration-eligible tier meets the bone floor,
+  // allow only the single highest available desecration-eligible tier of that family.
+  let best = desecEligible[0];
+  for (let i = 1; i < desecEligible.length; i += 1) {
+    const t = desecEligible[i];
+    if (t.ilvl_req > best.ilvl_req || (t.ilvl_req === best.ilvl_req && t.tier < best.tier)) {
+      best = t;
+    }
+  }
+  return [best];
+}
+
+const wellEligibleFamilies = computed<WandModFamilyDto[]>(() => {
+  const allowedSlots = wellSlotScope.value.slots;
+  if (allowedSlots.size === 0) return [];
+  const baseId = currentBaseDto.value?.base_id ?? liveItem.value?.base_id ?? null;
+
+  const existingGroups = new Set<number>();
+  const existingExcl = new Set<number>();
+  for (const a of liveItem.value?.affixes ?? []) {
+    if (isPendingDesecrateAffix(a) || isMarkOfAbyssalLordAffix(a)) continue;
+    existingGroups.add(a.mod_group);
+    const fam = familyByGroup(a.mod_group);
+    if (fam) {
+      for (const eg of fam.exclusion_groups) existingExcl.add(eg);
+    }
+  }
+
+  return props.catalog.families.filter((fam) => {
+    if (!allowedSlots.has(fam.slot)) return false;
+    if (fam.can_desecrate === false) return false;
+    if (
+      fam.can_desecrate === undefined &&
+      fam.tiers.length > 0 &&
+      fam.tiers.every((t) => t.is_essence_only)
+    ) {
+      return false;
+    }
+    if (baseId !== null && fam.compatible_base_ids && !fam.compatible_base_ids.includes(baseId)) {
+      return false;
+    }
+    if (wellLegalTiersForFamily(fam).length === 0) return false;
+    if (existingGroups.has(fam.mod_group)) return false;
+    if (fam.exclusion_groups.some((eg) => existingExcl.has(eg))) return false;
+    return true;
+  });
+});
+
+function wellFamiliesForSlot(slotIdx: number, query: string): WandModFamilyDto[] {
+  const otherSelected = new Set<number>();
+  for (let j = 0; j < desecSlots.value.length; j += 1) {
+    if (j !== slotIdx && desecSlots.value[j].mod_group > 0) {
+      otherSelected.add(desecSlots.value[j].mod_group);
+    }
+  }
+  return wellEligibleFamilies.value.filter(
+    (fam) => !otherSelected.has(fam.mod_group) && matchesModQuery(fam, query),
+  );
+}
+
+function sanitizeDesecSlots(): void {
+  const eligibleMap = new Map<number, WandModFamilyDto>();
+  for (const fam of wellEligibleFamilies.value) {
+    eligibleMap.set(fam.mod_group, fam);
+  }
+  const usedGroups = new Set<number>();
+  let changed = false;
+  for (const slot of desecSlots.value) {
+    if (slot.mod_group <= 0) continue;
+    const fam = eligibleMap.get(slot.mod_group);
+    if (!fam || usedGroups.has(slot.mod_group)) {
+      slot.mod_group = 0;
+      slot.tier = 1;
+      slot.rollText = '';
+      changed = true;
+      continue;
+    }
+    const legalTiers = wellLegalTiersForFamily(fam);
+    if (legalTiers.length === 0) {
+      slot.mod_group = 0;
+      slot.tier = 1;
+      slot.rollText = '';
+      changed = true;
+      continue;
+    }
+    if (!legalTiers.some((t) => t.tier === slot.tier)) {
+      slot.tier = legalTiers[0].tier;
+      slot.rollText = '';
+      changed = true;
+    }
+    usedGroups.add(slot.mod_group);
+  }
+  if (changed) {
+    desecFormVersion.value += 1;
+  }
+}
+
+watch(
+  () => [wellEligibleFamilies.value, wellBoneMinIlvl.value] as const,
+  () => sanitizeDesecSlots(),
+);
+
+function wellTiersForSlot(modGroup: number): WandModTierDto[] {
+  const fam = familyByGroup(modGroup);
+  if (!fam) return [];
+  return wellLegalTiersForFamily(fam);
+}
+
+function isExpandableJunkOutcome(out: CopilotOutcomeOption): boolean {
+  return (
+    !out.is_goal &&
+    !out.is_restart &&
+    out.next_item === null &&
+    Boolean(out.sub_outcomes && out.sub_outcomes.length > 0)
+  );
+}
+
+function isMissOutcome(out: CopilotOutcomeOption): boolean {
+  if (out.is_goal) return false;
+  if (out.is_restart || isExpandableJunkOutcome(out)) return true;
+  const txt = `${out.diff_ru ?? ''} ${out.diff_en ?? ''} ${out.label_ru} ${out.label_en}`;
+  return /мусор|промах|ниже цели|неподходящ|сброс|junk|trash|miss|below goal|brick|restart/i.test(
+    txt,
+  );
+}
+
+function isOutcomeExpanded(idx: number): boolean {
+  return expandedOutcomeIndices.value.includes(idx);
+}
+
+function toggleOutcomeExpand(idx: number): void {
+  if (props.solving) return;
+  if (expandedOutcomeIndices.value.includes(idx)) {
+    expandedOutcomeIndices.value = expandedOutcomeIndices.value.filter((i) => i !== idx);
+  } else {
+    expandedOutcomeIndices.value = [...expandedOutcomeIndices.value, idx];
+  }
+}
+
+function outcomeDiffLabel(out: CopilotOutcomeOption): string {
+  if (out.diff_ru || out.diff_en) {
+    return formatLabel(
+      out.diff_en ?? out.diff_ru ?? '',
+      out.diff_ru ?? out.diff_en ?? '',
+      props.modLang,
+    );
+  }
+  const affixes = liveItem.value?.affixes ?? [];
+  const knownEn: string[] = [];
+  const knownRu: string[] = [];
+  for (const a of affixes) {
+    if (isPendingDesecrateAffix(a) || isMarkOfAbyssalLordAffix(a)) continue;
+    const fam = familyByGroup(a.mod_group);
+    if (fam) {
+      if (fam.label_en) knownEn.push(fam.label_en);
+      if (fam.label_ru) knownRu.push(fam.label_ru);
+    }
+  }
+  const diffEn = stripKnownLabelsFromSummary(knownEn, out.label_en);
+  const diffRu = stripKnownLabelsFromSummary(knownRu, out.label_ru);
+  return formatLabel(diffEn, diffRu, props.modLang);
+}
+
+function outcomeFullTooltip(out: CopilotOutcomeOption): string {
+  return formatLabel(out.label_en, out.label_ru, props.modLang);
+}
+
+function onOutcomeCardClick(out: CopilotOutcomeOption, idx: number): void {
+  if (isBusy.value) return;
+  if (isExpandableJunkOutcome(out)) {
+    toggleOutcomeExpand(idx);
+    return;
+  }
+  applyOutcome(out);
+}
+
 function tierFor(modGroup: number, tierNum: number) {
   const fam = familyByGroup(modGroup);
   return fam?.tiers.find((t) => t.tier === tierNum) ?? fam?.tiers[0];
@@ -506,7 +785,8 @@ function resetDesecSlots(): void {
 }
 
 function onDesecFamilyChange(slot: DesecSlotDraft): void {
-  slot.tier = 1;
+  const legal = wellTiersForSlot(slot.mod_group);
+  slot.tier = legal[0]?.tier ?? 1;
   slot.rollText = '';
   desecFormVersion.value += 1;
   desecEvaluatedVersion.value = -1;
@@ -615,6 +895,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
 
   beginRestoreGuard();
   try {
+    expandedOutcomeIndices.value = [];
     sessionSolveRequest.value = cloneSolveRequest(props.solveRequest);
     sessionSolveResponse.value = props.solveResponse;
     sessionMode.value = prog.session_mode ?? props.mode;
@@ -638,6 +919,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
       Array.isArray(prog.desec_slots) && prog.desec_slots.length === 3
         ? prog.desec_slots.map((s) => ({ ...s }))
         : defaultDesecSlots();
+    sanitizeDesecSlots();
     desecFormVersion.value += 1;
     desecEvaluatedVersion.value = -1;
 
@@ -700,13 +982,14 @@ function setLiveItemAndBump(next: CurrentItemInput | null): void {
   itemVersion.value += 1;
   pasteSeq += 1;
   activePasteId.value = 0;
+  expandedOutcomeIndices.value = [];
   stepResp.value = null;
   stepRespVersion.value = -1;
   stepRespStrategyKind.value = null;
 }
 
 async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<void> {
-  if (!liveItem.value) return;
+  if (props.solving || !liveItem.value) return;
   if (computeCatalogSig(props.catalog) !== sessionCatalogSig) {
     errorMsg.value =
       'Каталог игры обновился (ID баз или модов изменились). Пересчитайте оптимальный крафт перед продолжением.';
@@ -743,6 +1026,7 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
       ctrl.signal,
     );
     if (
+      props.solving ||
       seq !== copilotSeq ||
       verAtCall !== itemVersion.value ||
       strategyAtCall !== props.activeStrategyKind
@@ -751,6 +1035,7 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
     }
     if (isDesecEval && formVerAtCall !== desecFormVersion.value) return;
 
+    expandedOutcomeIndices.value = [];
     stepResp.value = resp;
     stepRespVersion.value = verAtCall;
     stepRespStrategyKind.value = strategyAtCall;
@@ -779,6 +1064,7 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
 }
 
 function initSession(emitChange = false): void {
+  if (emitChange && props.solving) return;
   activeController?.abort();
   sessionVersion += 1;
   copilotSeq += 1;
@@ -840,12 +1126,14 @@ function initSession(emitChange = false): void {
 }
 
 function switchToWhiteBaseRestart(): void {
+  if (props.solving) return;
   isRestartBuy.value = true;
   restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
   emitProgressChanged(false);
 }
 
 function confirmBoughtBase(asWhiteBase = false): void {
+  if (props.solving) return;
   if ((isRestartBuy.value || asWhiteBase) && !isRestartPriceValid.value) {
     errorMsg.value =
       'Укажите цену новой белой базы в Ex (можно ввести 0, если база уже есть в сундуке).';
@@ -913,7 +1201,7 @@ function confirmBoughtBase(asWhiteBase = false): void {
 }
 
 function applyOutcome(outcome: CopilotOutcomeOption): void {
-  if (!isStepRespFresh.value || !stepResp.value) return;
+  if (props.solving || !isStepRespFresh.value || !stepResp.value) return;
   pushUndo(formatLabel(outcome.label_en, outcome.label_ru, props.modLang));
   spentEx.value += Math.max(0, stepResp.value.step_cost_ex);
   stepCount.value += 1;
@@ -958,11 +1246,33 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
 }
 
 function evaluateDesecrationOptions(): void {
+  if (props.solving) return;
   errorMsg.value = '';
+  const eligibleMap = new Map<number, WandModFamilyDto>();
+  for (const fam of wellEligibleFamilies.value) {
+    eligibleMap.set(fam.mod_group, fam);
+  }
+  const seenGroups = new Set<number>();
   const choices: DesecrationOfferInput[] = [];
   for (let i = 0; i < desecSlots.value.length; i += 1) {
     const s = desecSlots.value[i];
     if (s.mod_group <= 0) continue;
+    const fam = eligibleMap.get(s.mod_group);
+    if (!fam) {
+      errorMsg.value = `Вариант #${i + 1}: этот мод недоступен в пуле Колодца Душ для текущего предмета.`;
+      return;
+    }
+    if (seenGroups.has(s.mod_group)) {
+      errorMsg.value = `Вариант #${i + 1}: Колодец Душ не может предложить один и тот же мод дважды.`;
+      return;
+    }
+    seenGroups.add(s.mod_group);
+    const legalTiers = wellLegalTiersForFamily(fam);
+    const matchedTier = legalTiers.find((t) => t.tier === s.tier);
+    if (!matchedTier) {
+      errorMsg.value = `Вариант #${i + 1}: тир T${s.tier} недоступен для текущей кости и ilvl предмета.`;
+      return;
+    }
     const raw = s.rollText.trim();
     let rolledValue: number | null = null;
     if (raw !== '') {
@@ -971,20 +1281,17 @@ function evaluateDesecrationOptions(): void {
         return;
       }
       const parsed = Number(raw);
-      const t = tierFor(s.mod_group, s.tier);
-      if (t) {
-        const lo = Math.min(tierRollMin(t), tierRollMax(t));
-        const hi = Math.max(tierRollMin(t), tierRollMax(t));
-        if (parsed < lo || parsed > hi) {
-          errorMsg.value = `Вариант #${i + 1}: ролл ${parsed} вне диапазона T${t.tier} (${lo}–${hi}).`;
-          return;
-        }
+      const lo = Math.min(tierRollMin(matchedTier), tierRollMax(matchedTier));
+      const hi = Math.max(tierRollMin(matchedTier), tierRollMax(matchedTier));
+      if (parsed < lo || parsed > hi) {
+        errorMsg.value = `Вариант #${i + 1}: ролл ${parsed} вне диапазона T${matchedTier.tier} (${lo}–${hi}).`;
+        return;
       }
       rolledValue = parsed;
     }
     choices.push({
       mod_group: s.mod_group,
-      tier: Math.max(1, s.tier),
+      tier: matchedTier.tier,
       rolled_value: rolledValue,
     });
   }
@@ -996,7 +1303,12 @@ function evaluateDesecrationOptions(): void {
 }
 
 function applyDesecrationRank(rank: CopilotDesecrationRank): void {
-  if (!isStepRespFresh.value || !stepResp.value || desecEvaluatedVersion.value !== desecFormVersion.value) {
+  if (
+    props.solving ||
+    !isStepRespFresh.value ||
+    !stepResp.value ||
+    desecEvaluatedVersion.value !== desecFormVersion.value
+  ) {
     return;
   }
   if (!rank.is_goal && !rank.next_item) {
@@ -1042,7 +1354,9 @@ function applyDesecrationRank(rank: CopilotDesecrationRank): void {
 }
 
 function recordCurrentStepCostManually(): void {
-  if (!isStepRespFresh.value || !stepResp.value || stepResp.value.step_cost_ex <= 0) return;
+  if (props.solving || !isStepRespFresh.value || !stepResp.value || stepResp.value.step_cost_ex <= 0) {
+    return;
+  }
   pushUndo('Учёт расхода текущего шага');
   spentEx.value += Math.max(0, stepResp.value.step_cost_ex);
   stepCount.value += 1;
@@ -1050,6 +1364,7 @@ function recordCurrentStepCostManually(): void {
 }
 
 function undoStep(): void {
+  if (props.solving) return;
   const prev = history.value.pop();
   if (!prev) return;
   phase.value = prev.phase;
@@ -1066,6 +1381,7 @@ function undoStep(): void {
 }
 
 function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
+  if (props.solving) return false;
   if (!clip.can_use_as_start || !clip.starting_item) return false;
   const rawClip = toRaw(clip);
   if (phase.value === 'buy_base' && isRestartBuy.value && !isRestartPriceValid.value) {
@@ -1103,6 +1419,7 @@ function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
 }
 
 function applyPendingClipboardItem(): void {
+  if (props.solving) return;
   const clip = pendingClipboardItem.value;
   if (!clip) return;
   if (applyClipboardItem(clip)) {
@@ -1111,6 +1428,7 @@ function applyPendingClipboardItem(): void {
 }
 
 async function parseAndApplyPaste(): Promise<void> {
+  if (props.solving) return;
   pasteError.value = '';
   if (!pasteText.value.trim()) return;
   const sessAtStart = sessionVersion;
@@ -1144,7 +1462,7 @@ async function parseAndApplyPaste(): Promise<void> {
 }
 
 function addManualAffixToLiveItem(): void {
-  if (!liveItem.value || !manualModGroup.value) return;
+  if (props.solving || !liveItem.value || !manualModGroup.value) return;
   const fam = familyByGroup(manualModGroup.value);
   if (!fam) return;
   const clampedTier = Math.max(1, Math.min(manualModTier.value, fam.tiers.length));
@@ -1200,7 +1518,7 @@ function addManualAffixToLiveItem(): void {
 }
 
 function removeAffixFromLiveItem(idx: number): void {
-  if (!liveItem.value) return;
+  if (props.solving || !liveItem.value) return;
   pushUndo('Удаление мода вручную');
   const next = cloneItem(liveItem.value)!;
   next.affixes.splice(idx, 1);
@@ -1212,7 +1530,7 @@ function removeAffixFromLiveItem(idx: number): void {
 }
 
 function setLiveRarity(rarity: Rarity): void {
-  if (!liveItem.value || liveItem.value.rarity === rarity) return;
+  if (props.solving || !liveItem.value || liveItem.value.rarity === rarity) return;
   pushUndo(`Редкость: ${rarity}`);
   const next = cloneItem(liveItem.value)!;
   next.rarity = rarity;
@@ -1224,6 +1542,24 @@ function setLiveRarity(rarity: Rarity): void {
 }
 
 function formatAffixLine(a: CurrentAffixInput): string {
+  if (isPendingDesecrateAffix(a)) {
+    const ru =
+      a.slot === 'Prefix'
+        ? 'Нераскрытый осквернённый префикс (Колодец Душ)'
+        : a.slot === 'Suffix'
+          ? 'Нераскрытый осквернённый суффикс (Колодец Душ)'
+          : 'Нераскрытый осквернённый префикс / суффикс (Колодец Душ)';
+    const en =
+      a.slot === 'Prefix'
+        ? 'Unrevealed Desecrated Prefix (Well of Souls)'
+        : a.slot === 'Suffix'
+          ? 'Unrevealed Desecrated Suffix (Well of Souls)'
+          : 'Unrevealed Desecrated Prefix / Suffix (Well of Souls)';
+    return formatLabel(en, ru, props.modLang);
+  }
+  if (isMarkOfAbyssalLordAffix(a)) {
+    return formatLabel('Mark of the Abyssal Lord', 'Метка повелителя Бездны', props.modLang);
+  }
   const fam = familyByGroup(a.mod_group);
   const name = fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `Мод #${a.mod_group}`;
   const val = a.rolled_value != null ? ` (${a.rolled_value})` : '';
@@ -1255,11 +1591,31 @@ watch(
 );
 
 watch(
+  () => props.solving,
+  (isSolving, wasSolving) => {
+    if (isSolving) {
+      activeController?.abort();
+      activeController = null;
+      copilotSeq += 1;
+      loading.value = false;
+    } else if (
+      wasSolving &&
+      phase.value === 'crafting' &&
+      liveItem.value !== null &&
+      !isStepRespFresh.value &&
+      !loading.value
+    ) {
+      void fetchStep();
+    }
+  },
+);
+
+watch(
   () => props.activeStrategyKind,
   (nextKind) => {
     if (nextKind === lastHandledStrategyKind) return;
     lastHandledStrategyKind = nextKind;
-    if (phase.value === 'done') return;
+    if (props.solving || phase.value === 'done') return;
 
     const hasCraftedOrCustomItem = Boolean(
       sessionSolveRequest.value.current_item ||
@@ -1320,7 +1676,7 @@ watch(
       rawNext.detected_item_class === props.catalog.item_class_id;
     if (!sameClass || !rawNext.can_use_as_start || !rawNext.starting_item) return;
 
-    if (autoSyncClipboard.value) {
+    if (autoSyncClipboard.value && !props.solving) {
       applyClipboardItem(rawNext);
     } else {
       pendingClipboardNotice.value =
@@ -1387,6 +1743,13 @@ defineExpose({
         <span class="pill">
           Потрачено: <strong class="mono">{{ formatCost(spentEx, divRate) }}</strong>
         </span>
+        <span
+          v-if="isStepRespFresh && stepResp?.used_current_prices"
+          class="pill pill-price-recalc"
+          title="Кэш исходного расчёта недоступен — шаг пересчитан с актуальными ценами рынка"
+        >
+          Подсказка пересчитана по текущим ценам рынка
+        </span>
         <label class="row-wrap muted" style="font-size: 0.78rem; cursor: pointer; gap: 5px">
           <input v-model="autoSyncClipboard" type="checkbox" />
           <span>Автообновлять из Ctrl+C</span>
@@ -1396,27 +1759,33 @@ defineExpose({
       <div class="row-wrap" style="gap: 6px">
         <button
           class="btn btn-sm btn-ghost"
-          :disabled="!history.length || loading"
+          :disabled="!history.length || isBusy"
           @click="undoStep"
         >
           ↶ Назад (Undo{{ history.length ? ` · ${history.length}` : '' }})
         </button>
-        <button class="btn btn-sm btn-crimson" :disabled="loading" @click="initSession(true)">
+        <button class="btn btn-sm btn-crimson" :disabled="isBusy" @click="initSession(true)">
           ↺ Сбросить сессию
         </button>
       </div>
     </div>
 
+    <div v-if="solving" class="alert alert-warn wizard-solving-banner">
+      Идёт расчёт стратегии — шаги мастера откроются сразу после завершения
+    </div>
+
     <div v-if="marketRefreshPending" class="alert row-between">
       <span>Цены рынка обновились в фоне. Текущий прогресс крафта сохранён.</span>
-      <button class="btn btn-sm" @click="initSession(true)">Перезапустить сессию с новыми ценами</button>
+      <button class="btn btn-sm" :disabled="isBusy" @click="initSession(true)">
+        Перезапустить сессию с новыми ценами
+      </button>
     </div>
 
     <div v-if="pendingClipboardNotice && pendingClipboardItem?.can_use_as_start" class="alert alert-ok row-between">
       <span>
         Обнаружен предмет из <strong>Ctrl+C</strong>: <strong>{{ pendingClipboardNotice }}</strong>
       </span>
-      <button class="btn btn-sm" @click="applyPendingClipboardItem">
+      <button class="btn btn-sm" :disabled="isBusy" @click="applyPendingClipboardItem">
         Применить состояние
       </button>
     </div>
@@ -1424,7 +1793,7 @@ defineExpose({
     <div v-if="errorMsg" class="alert alert-error row-between" style="flex-wrap: wrap; gap: 8px">
       <span>{{ errorMsg }}</span>
       <button
-        v-if="phase === 'crafting' && liveItem && !loading"
+        v-if="phase === 'crafting' && liveItem && !isBusy"
         class="btn btn-sm"
         @click="fetchStep()"
       >
@@ -1486,12 +1855,23 @@ defineExpose({
               class="poe-mod-line live-affix-row"
               :class="{
                 fractured: aff.provenance === 'Fractured',
-                desecrated: aff.provenance === 'Desecrated',
+                desecrated:
+                  aff.provenance === 'Desecrated' ||
+                  isPendingDesecrateAffix(aff) ||
+                  isMarkOfAbyssalLordAffix(aff),
               }"
             >
               <span>
                 {{ formatAffixLine(aff) }}
-                <span v-if="aff.provenance !== 'Normal'" class="muted" style="font-size: 0.72rem">
+                <span
+                  v-if="
+                    aff.provenance !== 'Normal' &&
+                    !isPendingDesecrateAffix(aff) &&
+                    !isMarkOfAbyssalLordAffix(aff)
+                  "
+                  class="muted"
+                  style="font-size: 0.72rem"
+                >
                   ({{ aff.provenance }})
                 </span>
               </span>
@@ -1499,6 +1879,7 @@ defineExpose({
                 v-if="showManualOverride"
                 class="tiny-x-btn"
                 title="Удалить мод"
+                :disabled="isBusy"
                 @click="removeAffixFromLiveItem(idx)"
               >
                 ✕
@@ -1628,16 +2009,17 @@ defineExpose({
             </a>
 
             <template v-if="step1IsFinishedBuy">
-              <button class="btn btn-primary" @click="confirmBoughtBase(false)">
+              <button class="btn btn-primary" :disabled="isBusy" @click="confirmBoughtBase(false)">
                 ✓ Я купил готовый предмет → Завершить
               </button>
             </template>
             <template v-else-if="step1HasUnparsedTradeListing">
-              <button class="btn btn-primary" @click="showManualOverride = true">
+              <button class="btn btn-primary" :disabled="isBusy" @click="showManualOverride = true">
                 Я купил лот → Вставить Ctrl+C из игры
               </button>
               <button
                 class="btn btn-ghost"
+                :disabled="isBusy"
                 @click="switchToWhiteBaseRestart"
               >
                 Начать с чистой белой базы (с нуля)
@@ -1646,7 +2028,7 @@ defineExpose({
             <template v-else>
               <button
                 class="btn btn-primary"
-                :disabled="isRestartBuy && !isRestartPriceValid"
+                :disabled="isBusy || (isRestartBuy && !isRestartPriceValid)"
                 @click="confirmBoughtBase(false)"
               >
                 {{ isRestartBuy ? 'Я взял новую базу → Продолжить крафт' : 'Я купил эту базу → Начать крафт' }}
@@ -1666,7 +2048,9 @@ defineExpose({
             Всего потрачено: <strong class="mono" style="color: var(--text-gold)">{{ formatCost(spentEx, divRate) }}</strong>
           </div>
           <div class="row-wrap" style="margin-top: 12px">
-            <button class="btn" @click="initSession(true)">Начать новую сессию крафта</button>
+            <button class="btn" :disabled="isBusy" @click="initSession(true)">
+              Начать новую сессию крафта
+            </button>
           </div>
         </div>
 
@@ -1730,6 +2114,7 @@ defineExpose({
               <button
                 v-if="stepResp.step_cost_ex > 0"
                 class="btn btn-sm btn-ghost"
+                :disabled="isBusy"
                 title="Записать стоимость клика вручную (например, если вы обновили предмет через Ctrl+C)"
                 @click="recordCurrentStepCostManually"
               >
@@ -1740,9 +2125,15 @@ defineExpose({
             <!-- Abyssal Desecration (Well of Souls 1-of-3) Picker -->
             <div v-if="isDesecrationPanelVisible" class="desec-panel">
               <div class="row-between" style="margin-bottom: 8px; flex-wrap: wrap; gap: 6px">
-                <strong style="color: var(--text-desecrated)">
-                  Колодец Душ (Осквернение 1-из-3): выберите 3 предложенных варианта
-                </strong>
+                <div>
+                  <strong style="color: var(--text-desecrated)">
+                    Колодец Душ (Осквернение 1-из-3): выберите 3 предложенных варианта
+                  </strong>
+                  <div class="desec-pool-counter muted">
+                    Доступно в пуле Колодца: <strong class="mono">{{ wellEligibleFamilies.length }}</strong> модов
+                    ({{ wellSlotScope.labelRu }}, ilvl ≤ <span class="mono">{{ effectiveIlvl }}</span><template v-if="wellBoneMinIlvl > 0">, кость ≥ <span class="mono">{{ wellBoneMinIlvl }}</span></template>)
+                  </div>
+                </div>
                 <span v-if="!backendActionIsDesecration" class="muted" style="font-size: 0.74rem">
                   Ручная оценка (стоимость другого рекомендованного шага списана не будет)
                 </span>
@@ -1755,16 +2146,18 @@ defineExpose({
                     v-model="slot.search"
                     class="input desec-search"
                     placeholder="Фильтр мода..."
+                    :disabled="isBusy"
                     @input="emitProgressChanged(true)"
                   />
                   <select
                     v-model.number="slot.mod_group"
                     class="select desec-mod-select"
+                    :disabled="isBusy"
                     @change="onDesecFamilyChange(slot)"
                   >
                     <option :value="0">— выберите мод —</option>
                     <option
-                      v-for="fam in filteredFamiliesFor(slot.search)"
+                      v-for="fam in wellFamiliesForSlot(si, slot.search)"
                       :key="fam.mod_group"
                       :value="fam.mod_group"
                     >
@@ -1776,10 +2169,11 @@ defineExpose({
                     v-if="slot.mod_group > 0"
                     v-model.number="slot.tier"
                     class="select desec-tier-select"
+                    :disabled="isBusy"
                     @change="onDesecTierChange(slot)"
                   >
                     <option
-                      v-for="t in familyByGroup(slot.mod_group)?.tiers ?? []"
+                      v-for="t in wellTiersForSlot(slot.mod_group)"
                       :key="t.tier"
                       :value="t.tier"
                     >
@@ -1792,6 +2186,7 @@ defineExpose({
                     type="text"
                     inputmode="numeric"
                     class="input mono desec-roll-input"
+                    :disabled="isBusy"
                     :placeholder="thresholdedModGroups.has(slot.mod_group) ? 'ролл *' : 'ролл'"
                     title="Целое число ролла первого стата в границах тира"
                     @input="onDesecRollChange"
@@ -1800,7 +2195,7 @@ defineExpose({
               </div>
 
               <div class="row-wrap" style="margin-top: 8px">
-                <button class="btn btn-primary btn-sm" :disabled="loading" @click="evaluateDesecrationOptions">
+                <button class="btn btn-primary btn-sm" :disabled="isBusy" @click="evaluateDesecrationOptions">
                   {{ loading ? 'Оцениваем...' : 'Оценить 3 варианта Колодца Душ' }}
                 </button>
               </div>
@@ -1836,7 +2231,7 @@ defineExpose({
                   <button
                     class="btn btn-sm"
                     :class="rk.recommended ? 'btn-primary' : ''"
-                    :disabled="loading || (!rk.is_goal && rk.remaining_expected_cost_ex === null)"
+                    :disabled="isBusy || (!rk.is_goal && rk.remaining_expected_cost_ex === null)"
                     @click="applyDesecrationRank(rk)"
                   >
                     Применить выбор
@@ -1853,12 +2248,14 @@ defineExpose({
                   <button
                     v-if="!isDesecrationPanelVisible"
                     class="btn btn-sm btn-ghost"
+                    :disabled="isBusy"
                     @click="forceShowDesecration = true"
                   >
                     Колодец Душ (1-из-3)
                   </button>
                   <button
                     class="btn btn-sm btn-ghost"
+                    :disabled="isBusy"
                     @click="showManualOverride = !showManualOverride"
                   >
                     {{ showManualOverride ? 'Скрыть ручной ввод' : 'Другой мод / Вставить Ctrl+C' }}
@@ -1867,50 +2264,131 @@ defineExpose({
               </div>
 
               <div v-if="stepResp.clickable_outcomes.length" class="outcomes-grid">
-                <button
+                <div
                   v-for="(out, oi) in stepResp.clickable_outcomes"
                   :key="`out-${oi}`"
-                  class="outcome-btn"
-                  :class="{
-                    'outcome-btn--goal': out.is_goal,
-                    'outcome-btn--restart': out.is_restart,
-                  }"
-                  :disabled="loading || (!out.is_goal && !out.is_restart && !out.next_item)"
-                  @click="applyOutcome(out)"
+                  class="outcome-card-wrap"
+                  :class="{ 'outcome-card-wrap--expanded': isExpandableJunkOutcome(out) && isOutcomeExpanded(oi) }"
                 >
-                  <div class="outcome-main">
-                    <div class="outcome-title-line">
-                      <span v-if="out.is_goal" class="outcome-prefix outcome-prefix--goal">✓ ГОТОВО:</span>
-                      <span v-else-if="out.is_restart" class="outcome-prefix outcome-prefix--restart">↺ РЕСТАРТ:</span>
-                      <span>{{ formatLabel(out.label_en, out.label_ru, modLang) }}</span>
-                    </div>
-                    <div
-                      v-if="!out.is_goal && (outcomeNextLabel(out) || outcomeNextIcons(out).length)"
-                      class="outcome-next-preview"
-                    >
-                      <span>дальше →</span>
-                      <span
-                        v-if="outcomeNextIcons(out).length"
-                        class="orb-icons-inline orb-icons-inline--sm"
-                      >
-                        <template
-                          v-for="(ic, ii) in outcomeNextIcons(out)"
-                          :key="`out-${oi}-ic-${ii}-${ic}`"
+                  <button
+                    type="button"
+                    class="outcome-btn"
+                    :class="{
+                      'outcome-btn--goal': out.is_goal,
+                      'outcome-btn--restart': out.is_restart,
+                      'outcome-btn--hit': !out.is_goal && !out.is_restart && !isMissOutcome(out),
+                      'outcome-btn--miss': !out.is_goal && !out.is_restart && isMissOutcome(out),
+                    }"
+                    :title="outcomeFullTooltip(out)"
+                    :disabled="
+                      isBusy ||
+                      (!out.is_goal &&
+                        !out.is_restart &&
+                        !out.next_item &&
+                        !isExpandableJunkOutcome(out))
+                    "
+                    @click="onOutcomeCardClick(out, oi)"
+                  >
+                    <div class="outcome-main">
+                      <div class="outcome-title-line">
+                        <span v-if="out.is_goal" class="outcome-prefix outcome-prefix--goal">✓ ГОТОВО:</span>
+                        <span v-else-if="out.is_restart" class="outcome-prefix outcome-prefix--restart">↺ РЕСТАРТ:</span>
+                        <span
+                          v-else-if="!isMissOutcome(out) && !outcomeDiffLabel(out).startsWith('✓')"
+                          class="outcome-prefix outcome-prefix--hit"
                         >
-                          <span v-if="ii > 0" class="orb-icons-plus">+</span>
-                          <GameIcon
-                            :icon-file="ic"
-                            :alt="outcomeNextLabel(out) || out.next_action_id || ''"
-                            :size="16"
-                            :kind="iconKindForFile(ic, out.next_action_id ?? (out.is_restart ? 'restart' : null))"
-                          />
-                        </template>
+                          ✓
+                        </span>
+                        <span
+                          v-else-if="isMissOutcome(out) && !outcomeDiffLabel(out).startsWith('✗')"
+                          class="outcome-prefix outcome-prefix--miss"
+                        >
+                          ✗
+                        </span>
+                        <strong class="outcome-diff-label">{{ outcomeDiffLabel(out) }}</strong>
+                      </div>
+                      <div
+                        v-if="!out.is_goal && (outcomeNextLabel(out) || outcomeNextIcons(out).length)"
+                        class="outcome-next-preview"
+                      >
+                        <span>дальше →</span>
+                        <span
+                          v-if="outcomeNextIcons(out).length"
+                          class="orb-icons-inline orb-icons-inline--sm"
+                        >
+                          <template
+                            v-for="(ic, ii) in outcomeNextIcons(out)"
+                            :key="`out-${oi}-ic-${ii}-${ic}`"
+                          >
+                            <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                            <GameIcon
+                              :icon-file="ic"
+                              :alt="outcomeNextLabel(out) || out.next_action_id || ''"
+                              :size="16"
+                              :kind="iconKindForFile(ic, out.next_action_id ?? (out.is_restart ? 'restart' : null))"
+                            />
+                          </template>
+                        </span>
+                        <span v-if="outcomeNextLabel(out)">{{ outcomeNextLabel(out) }}</span>
+                      </div>
+                    </div>
+                    <div class="outcome-right-col">
+                      <span class="outcome-prob mono">{{ out.probability_pct.toFixed(1) }}%</span>
+                      <span v-if="isExpandableJunkOutcome(out)" class="outcome-expand-chip">
+                        {{ isOutcomeExpanded(oi) ? '▾' : '▸' }} {{ out.sub_outcomes!.length }} илвл
                       </span>
-                      <span v-if="outcomeNextLabel(out)">{{ outcomeNextLabel(out) }}</span>
+                    </div>
+                  </button>
+
+                  <div
+                    v-if="isExpandableJunkOutcome(out) && isOutcomeExpanded(oi)"
+                    class="sub-outcomes-drawer"
+                  >
+                    <div class="sub-outcomes-hint muted">
+                      Уточните уровень выпавшего мода (или скопируйте предмет <kbd>Ctrl+C</kbd>):
+                    </div>
+                    <div class="sub-outcomes-list">
+                      <button
+                        v-for="(sub, si) in out.sub_outcomes"
+                        :key="`out-${oi}-sub-${si}`"
+                        type="button"
+                        class="sub-outcome-btn"
+                        :title="outcomeFullTooltip(sub)"
+                        :disabled="isBusy || (!sub.is_goal && !sub.is_restart && !sub.next_item)"
+                        @click="applyOutcome(sub)"
+                      >
+                        <div class="outcome-main">
+                          <strong class="sub-outcome-diff">{{ outcomeDiffLabel(sub) }}</strong>
+                          <div
+                            v-if="!sub.is_goal && (outcomeNextLabel(sub) || outcomeNextIcons(sub).length)"
+                            class="outcome-next-preview"
+                          >
+                            <span>дальше →</span>
+                            <span
+                              v-if="outcomeNextIcons(sub).length"
+                              class="orb-icons-inline orb-icons-inline--sm"
+                            >
+                              <template
+                                v-for="(ic, ii) in outcomeNextIcons(sub)"
+                                :key="`sub-${oi}-${si}-ic-${ii}-${ic}`"
+                              >
+                                <span v-if="ii > 0" class="orb-icons-plus">+</span>
+                                <GameIcon
+                                  :icon-file="ic"
+                                  :alt="outcomeNextLabel(sub) || sub.next_action_id || ''"
+                                  :size="15"
+                                  :kind="iconKindForFile(ic, sub.next_action_id ?? (sub.is_restart ? 'restart' : null))"
+                                />
+                              </template>
+                            </span>
+                            <span v-if="outcomeNextLabel(sub)">{{ outcomeNextLabel(sub) }}</span>
+                          </div>
+                        </div>
+                        <span class="outcome-prob mono">{{ sub.probability_pct.toFixed(1) }}%</span>
+                      </button>
                     </div>
                   </div>
-                  <span class="outcome-prob mono">{{ out.probability_pct.toFixed(1) }}%</span>
-                </button>
+                </div>
               </div>
               <div v-else class="muted" style="font-size: 0.82rem">
                 Нажмите <kbd>Ctrl+C</kbd> на предмете в игре после применения действия или используйте кнопку «Другой мод / Вставить Ctrl+C».
@@ -1920,7 +2398,14 @@ defineExpose({
 
           <div v-else class="muted" style="padding: 10px 0">
             Рекомендация не загружена. Исправьте предмет ниже или нажмите «Повторить расчёт шага».
-            <div style="margin-top: 8px">
+            <div class="row-wrap" style="margin-top: 8px; gap: 8px">
+              <button
+                v-if="phase === 'crafting' && liveItem && !isBusy"
+                class="btn btn-sm btn-primary"
+                @click="fetchStep()"
+              >
+                Повторить расчёт шага
+              </button>
               <button class="btn btn-sm btn-ghost" @click="showManualOverride = !showManualOverride">
                 {{ showManualOverride ? 'Скрыть ручной ввод' : 'Другой мод / Вставить Ctrl+C' }}
               </button>
@@ -1947,7 +2432,7 @@ defineExpose({
             </span>
             <button
               class="btn btn-sm"
-              :disabled="parsingPaste || !pasteText.trim()"
+              :disabled="isBusy || parsingPaste || !pasteText.trim()"
               @click="parseAndApplyPaste"
             >
               {{ parsingPaste ? 'Разбор...' : 'Применить предмет из Ctrl+C' }}
@@ -1965,6 +2450,7 @@ defineExpose({
               :key="rar"
               class="btn btn-sm"
               :class="liveItem?.rarity === rar ? '' : 'btn-ghost'"
+              :disabled="isBusy"
               @click="setLiveRarity(rar)"
             >
               {{ rar }}
@@ -2029,7 +2515,7 @@ defineExpose({
             </select>
             <button
               class="btn btn-sm"
-              :disabled="!manualModGroup"
+              :disabled="isBusy || !manualModGroup"
               @click="addManualAffixToLiveItem"
             >
               + Добавить мод
@@ -2084,6 +2570,12 @@ defineExpose({
 .pill-base-ready {
   border-color: rgba(79, 209, 139, 0.45);
   background: rgba(24, 52, 38, 0.45);
+}
+
+.pill-price-recalc {
+  color: #f3c169;
+  border-color: rgba(229, 169, 76, 0.55);
+  background: rgba(72, 50, 22, 0.45);
 }
 
 .wizard-grid {
@@ -2179,11 +2671,22 @@ defineExpose({
   gap: 8px;
 }
 
+.outcome-card-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.outcome-card-wrap--expanded {
+  grid-column: 1 / -1;
+}
+
 .outcome-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  width: 100%;
   padding: 10px 12px;
   background: linear-gradient(180deg, #1b1611 0%, #120f0c 100%);
   border: 1px solid #4d3d28;
@@ -2210,6 +2713,16 @@ defineExpose({
   background: linear-gradient(180deg, rgba(45, 130, 88, 0.26) 0%, rgba(18, 36, 26, 0.8) 100%);
 }
 
+.outcome-btn--hit {
+  border-color: rgba(79, 209, 139, 0.52);
+  background: linear-gradient(180deg, rgba(42, 92, 66, 0.22) 0%, rgba(28, 22, 14, 0.88) 100%);
+}
+
+.outcome-btn--miss {
+  border-color: rgba(212, 154, 72, 0.45);
+  background: linear-gradient(180deg, rgba(72, 50, 22, 0.22) 0%, rgba(20, 15, 11, 0.9) 100%);
+}
+
 .outcome-btn--restart {
   border-color: #8f2d2d;
   background: linear-gradient(180deg, rgba(143, 45, 45, 0.22) 0%, rgba(28, 14, 14, 0.85) 100%);
@@ -2229,6 +2742,19 @@ defineExpose({
   gap: 5px;
 }
 
+.outcome-diff-label {
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.outcome-btn--hit .outcome-diff-label {
+  color: #e9f6d4;
+}
+
+.outcome-btn--miss .outcome-diff-label {
+  color: #e7c995;
+}
+
 .outcome-next-preview {
   display: inline-flex;
   flex-wrap: wrap;
@@ -2242,12 +2768,102 @@ defineExpose({
   font-weight: 700;
 }
 
-.outcome-prefix--goal {
+.outcome-prefix--goal,
+.outcome-prefix--hit {
   color: var(--text-desecrated);
+}
+
+.outcome-prefix--miss {
+  color: #e5a94c;
 }
 
 .outcome-prefix--restart {
   color: #f39997;
+}
+
+.outcome-right-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.outcome-expand-chip {
+  font-size: 0.69rem;
+  color: #f3c169;
+  padding: 1px 5px;
+  border: 1px solid rgba(229, 169, 76, 0.45);
+  background: rgba(28, 20, 10, 0.85);
+}
+
+.sub-outcomes-drawer {
+  padding: 8px 10px;
+  background: rgba(14, 11, 9, 0.94);
+  border: 1px solid rgba(212, 154, 72, 0.45);
+  border-top: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sub-outcomes-hint {
+  font-size: 0.75rem;
+}
+
+.sub-outcomes-hint kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-input);
+  color: var(--text-gold);
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+}
+
+.sub-outcomes-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+}
+
+.sub-outcome-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: linear-gradient(180deg, #1a1510 0%, #110e0b 100%);
+  border: 1px solid #493a26;
+  color: var(--text-main);
+  cursor: pointer;
+  text-align: left;
+  font-size: 0.8rem;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.sub-outcome-btn:hover:not(:disabled) {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #282016 0%, #18130e 100%);
+}
+
+.sub-outcome-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sub-outcome-diff {
+  font-weight: 600;
+  color: #e7c995;
+}
+
+.desec-pool-counter {
+  font-size: 0.75rem;
+  margin-top: 2px;
+}
+
+.wizard-solving-banner {
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 
 .outcome-prob {

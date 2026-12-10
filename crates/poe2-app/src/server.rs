@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -64,9 +64,9 @@ use crate::portable::{
     validate_asset_filename,
 };
 use crate::simulator::{
-    SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyRequest,
-    SimStrategyResponse, SimulatorOfferStore, execute_simulator_step, list_simulator_actions,
-    run_strategy_simulation_cached, run_strategy_simulation_resolved,
+    SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyMode,
+    SimStrategyRequest, SimStrategyResponse, SimulatorOfferStore, execute_simulator_step,
+    list_simulator_actions, run_strategy_simulation_cached, run_strategy_simulation_resolved,
 };
 
 const DEFAULT_LEAGUE: &str = "Standard";
@@ -127,11 +127,51 @@ pub enum SseMessage {
 /// state and cached bundles remain 100% self-contained.
 pub struct RuntimeDataSnapshot {
     pub revision: u64,
+    pub price_revision: u64,
     pub snapshot_meta: SnapshotMeta,
     pub catalog_sig: String,
+    pub weights_hash: u64,
     pub catalog: Arc<CatalogData>,
     pub weights: Arc<Vec<poe2_data::WeightEntry>>,
     pub prices: Arc<MarketPrices>,
+}
+
+fn market_prices_differ(a: &MarketPrices, b: &MarketPrices) -> bool {
+    a.league != b.league
+        || a.divine_to_exalted.to_bits() != b.divine_to_exalted.to_bits()
+        || a.items.len() != b.items.len()
+        || a.items.iter().any(|(k, va)| {
+            b.items
+                .get(k)
+                .is_none_or(|vb| va.exalted_value.to_bits() != vb.exalted_value.to_bits())
+        })
+}
+
+/// Deterministic FNV-1a-64 hash over sorted `(mod_id, base_tag, weight.to_bits())`.
+#[must_use]
+pub(crate) fn compute_weights_hash(weights: &[poe2_data::WeightEntry]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut entries: Vec<(&str, &str, u64)> = weights
+        .iter()
+        .map(|w| (w.mod_id.as_str(), w.base_tag.as_str(), w.weight.to_bits()))
+        .collect();
+    entries.sort_unstable();
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    for (mod_id, base_tag, w_bits) in entries {
+        mix(&(mod_id.len() as u64).to_le_bytes());
+        mix(mod_id.as_bytes());
+        mix(&(base_tag.len() as u64).to_le_bytes());
+        mix(base_tag.as_bytes());
+        mix(&w_bits.to_le_bytes());
+    }
+    h
 }
 
 /// Single-slot cached solved graph + all 5 per-strategy policies captured on `/api/solve`
@@ -182,6 +222,9 @@ pub struct AppState {
     solve_semaphore: Arc<tokio::sync::Semaphore>,
     pub simulator_offers: Arc<Mutex<SimulatorOfferStore>>,
     pub solved_cache: Mutex<Option<Arc<CachedSolvedBundle>>>,
+    cache_gen: AtomicU64,
+    solve_price_revisions: Mutex<VecDeque<(String, u64)>>,
+    pub(crate) disk_cache: Arc<crate::disk_cache::DiskCacheManager>,
 }
 
 struct ProgressTickerGuard {
@@ -288,11 +331,14 @@ impl AppState {
             .unwrap_or_else(|| default_fallback_prices(&saved_league));
 
         let initial_weights = store.load_weights(None)?;
+        let initial_weights_hash = compute_weights_hash(&initial_weights);
         let initial_catalog_sig = Self::snapshot_catalog_sig(&meta);
         let initial_runtime_data = Arc::new(RuntimeDataSnapshot {
             revision: 1,
+            price_revision: 1,
             snapshot_meta: meta,
             catalog_sig: initial_catalog_sig,
+            weights_hash: initial_weights_hash,
             catalog: Arc::new(catalog),
             weights: Arc::new(initial_weights),
             prices: Arc::new(initial_prices),
@@ -322,9 +368,12 @@ impl AppState {
             dump_lock: Mutex::new(()),
             weights_lock: Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
-            solve_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            solve_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             simulator_offers: Arc::new(Mutex::new(SimulatorOfferStore::new())),
             solved_cache: Mutex::new(None),
+            cache_gen: AtomicU64::new(0),
+            solve_price_revisions: Mutex::new(VecDeque::new()),
+            disk_cache: Arc::new(crate::disk_cache::DiskCacheManager::new()),
         }))
     }
 
@@ -346,69 +395,225 @@ impl AppState {
             .map_err(|_| AppError::Internal("runtime data lock poisoned".to_owned()))
     }
 
-    /// Atomically publishes an updated `RuntimeDataSnapshot`, advances `revision`, and clears
-    /// `SolvedGraphCache` under the same write lock so no in-flight solve can publish stale data.
+    /// Atomically publishes an updated `RuntimeDataSnapshot` and advances `revision`.
+    ///
+    /// Clears RAM + disk `SolvedGraphCache` ONLY when structural crafting state changed
+    /// (`snapshot_id`, `catalog_sig`, `weights_hash`, or `league`). Same-league background
+    /// `poe.ninja` / `poe2scout` price syncs preserve the active `CachedSolvedBundle` (which
+    /// embeds its own immutable `prices`) until the user explicitly clicks Re-solve.
     fn publish_runtime_data(
         &self,
         mutate: impl FnOnce(&RuntimeDataSnapshot) -> RuntimeDataSnapshot,
     ) {
+        let mut invalidate_disk_gen: Option<u64> = None;
         if let Ok(mut data_guard) = self.runtime_data.write() {
             let mut next = mutate(&data_guard);
+            let structural_changed = next.snapshot_meta.id != data_guard.snapshot_meta.id
+                || next.catalog_sig != data_guard.catalog_sig
+                || next.weights_hash != data_guard.weights_hash
+                || next.prices.league != data_guard.prices.league;
             next.revision = data_guard.revision.wrapping_add(1);
             *data_guard = Arc::new(next);
-            if let Ok(mut cache_guard) = self.solved_cache.lock() {
-                *cache_guard = None;
+            if structural_changed {
+                if let Ok(mut cache_guard) = self.solved_cache.lock() {
+                    *cache_guard = None;
+                    self.cache_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                invalidate_disk_gen = Some(self.disk_cache.next_write_gen());
             }
+        }
+        if let Some(inv_gen) = invalidate_disk_gen {
+            let _ = self
+                .disk_cache
+                .invalidate_if_current(&self.data_dir, inv_gen);
         }
     }
 
-    /// Atomically replaces in-memory market prices, bumps `data_revision`, and clears `SolvedGraphCache`.
+    /// Atomically replaces in-memory market prices and bumps `data_revision`.
+    /// Preserves any active `SolvedGraphCache` when `league` is unchanged; clears RAM + disk
+    /// cache when switching leagues.
     pub fn update_market_prices(&self, prices: MarketPrices) {
-        self.publish_runtime_data(|cur| RuntimeDataSnapshot {
-            revision: cur.revision,
-            snapshot_meta: cur.snapshot_meta.clone(),
-            catalog_sig: cur.catalog_sig.clone(),
-            catalog: Arc::clone(&cur.catalog),
-            weights: Arc::clone(&cur.weights),
-            prices: Arc::new(prices),
+        self.publish_runtime_data(|cur| {
+            let price_revision = if market_prices_differ(&cur.prices, &prices) {
+                cur.price_revision.wrapping_add(1)
+            } else {
+                cur.price_revision
+            };
+            RuntimeDataSnapshot {
+                revision: cur.revision,
+                price_revision,
+                snapshot_meta: cur.snapshot_meta.clone(),
+                catalog_sig: cur.catalog_sig.clone(),
+                weights_hash: cur.weights_hash,
+                catalog: Arc::clone(&cur.catalog),
+                weights: Arc::clone(&cur.weights),
+                prices: Arc::new(prices),
+            }
         });
     }
 
-    /// Drops any cached solved crafting graph immediately.
+    /// Drops any cached solved crafting graph immediately (both RAM and disk).
     pub fn invalidate_solved_cache(&self) {
-        if let Ok(mut guard) = self.solved_cache.lock() {
-            *guard = None;
-        }
-    }
-
-    /// Publishes `bundle` into `SolvedGraphCache` ONLY if `bundle.data_revision` still matches
-    /// the current atomic `RuntimeDataSnapshot::revision`. Holds `runtime_data.read()` across the
-    /// `solved_cache` write so concurrent `publish_runtime_data` mutations can never interleave.
-    fn store_solved_cache(&self, bundle: Arc<CachedSolvedBundle>) -> bool {
-        let Ok(data_guard) = self.runtime_data.read() else {
-            return false;
+        let inv_gen = {
+            if let Ok(mut guard) = self.solved_cache.lock() {
+                *guard = None;
+                self.cache_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            self.disk_cache.next_write_gen()
         };
-        if data_guard.revision != bundle.data_revision {
-            return false;
-        }
-        if let Ok(mut guard) = self.solved_cache.lock() {
-            *guard = Some(bundle);
-            true
-        } else {
-            false
+        let _ = self
+            .disk_cache
+            .invalidate_if_current(&self.data_dir, inv_gen);
+    }
+
+    fn record_solve_price_revision(&self, solve_id: &str, price_revision: u64) {
+        const MAX_RECORDED_SOLVES: usize = 64;
+        if let Ok(mut hist) = self.solve_price_revisions.lock() {
+            if hist.len() >= MAX_RECORDED_SOLVES {
+                hist.pop_front();
+            }
+            hist.push_back((solve_id.to_owned(), price_revision));
         }
     }
 
-    fn lookup_valid_solved_cache(&self, solve_id: &str) -> Option<Arc<CachedSolvedBundle>> {
+    fn solve_price_revision_of(&self, solve_id: &str) -> Option<u64> {
+        let hist = self.solve_price_revisions.lock().ok()?;
+        hist.iter()
+            .rev()
+            .find(|(id, _)| id == solve_id)
+            .map(|(_, rev)| *rev)
+    }
+
+    fn runtime_matches_bundle_structure(
+        cur: &RuntimeDataSnapshot,
+        bundle: &CachedSolvedBundle,
+    ) -> bool {
+        cur.snapshot_meta.id == bundle.data_snapshot.snapshot_meta.id
+            && cur.catalog_sig == bundle.data_snapshot.catalog_sig
+            && cur.weights_hash == bundle.data_snapshot.weights_hash
+            && cur.prices.league == bundle.data_snapshot.prices.league
+    }
+
+    /// Publishes `bundle` into `SolvedGraphCache` ONLY if its structural identity
+    /// `(snapshot_id, catalog_sig, weights_hash, league)` still matches the current
+    /// `RuntimeDataSnapshot`. Holds `runtime_data.read()` across the `solved_cache` write so
+    /// concurrent `publish_runtime_data` mutations can never interleave.
+    fn store_solved_cache_with_gen(&self, bundle: Arc<CachedSolvedBundle>) -> Option<u64> {
         let data_guard = self.runtime_data.read().ok()?;
-        let cur_rev = data_guard.revision;
-        let guard = self.solved_cache.lock().ok()?;
-        let cached = guard.as_ref()?;
-        if cached.solve_id == solve_id && cached.data_revision == cur_rev {
-            Some(Arc::clone(cached))
-        } else {
-            None
+        if !Self::runtime_matches_bundle_structure(&data_guard, &bundle) {
+            return None;
         }
+        let mut guard = self.solved_cache.lock().ok()?;
+        let write_gen = self.disk_cache.next_write_gen();
+        *guard = Some(bundle);
+        self.cache_gen.fetch_add(1, Ordering::SeqCst);
+        Some(write_gen)
+    }
+
+    #[cfg(test)]
+    fn store_solved_cache(&self, bundle: Arc<CachedSolvedBundle>) -> bool {
+        self.store_solved_cache_with_gen(bundle).is_some()
+    }
+
+    /// Publishes a cold disk-loaded bundle into `self.solved_cache` ONLY if structural identity
+    /// still matches, `self.cache_gen == gen_before`, AND `self.solved_cache` is still `None`
+    /// (so a slow cold disk read of an older `solve_id` can NEVER evict a fresher in-RAM bundle).
+    fn try_hydrate_solved_cache(
+        &self,
+        gen_before: u64,
+        loaded: &Arc<CachedSolvedBundle>,
+    ) -> Option<Arc<CachedSolvedBundle>> {
+        let data_guard = self.runtime_data.read().ok()?;
+        if !Self::runtime_matches_bundle_structure(&data_guard, loaded) {
+            return None;
+        }
+        let mut guard = self.solved_cache.lock().ok()?;
+        if self.cache_gen.load(Ordering::SeqCst) == gen_before && guard.is_none() {
+            *guard = Some(Arc::clone(loaded));
+            self.cache_gen.fetch_add(1, Ordering::SeqCst);
+            return Some(Arc::clone(loaded));
+        }
+        if guard.is_some() {
+            // A fresher solve populated RAM while our cold read ran: keep the newer RAM entry
+            // untouched, while still serving `loaded` to the caller that requested its `solve_id`.
+            return Some(Arc::clone(loaded));
+        }
+        // `guard.is_none()` while `cache_gen != gen_before` means an explicit invalidation ran
+        // concurrently: do NOT revive the invalidated bundle.
+        None
+    }
+
+    /// Async lookup used by HTTP handlers: checks RAM first, and on a RAM miss moves the cold
+    /// `P2SC` disk read off the Tokio runtime via `spawn_blocking`, guarding RAM hydration with
+    /// monotonic `cache_gen`.
+    pub(crate) async fn lookup_valid_solved_cache_async(
+        &self,
+        solve_id: &str,
+    ) -> Option<Arc<CachedSolvedBundle>> {
+        let (cur_snap, gen_before) = {
+            let data_guard = self.runtime_data.read().ok()?;
+            let guard = self.solved_cache.lock().ok()?;
+            if let Some(cached) = guard.as_ref()
+                && cached.solve_id == solve_id
+                && Self::runtime_matches_bundle_structure(&data_guard, cached)
+            {
+                return Some(Arc::clone(cached));
+            }
+            let gen_before = self.cache_gen.load(Ordering::SeqCst);
+            (Arc::clone(&*data_guard), gen_before)
+        };
+
+        let expected_id = crate::disk_cache::DiskCacheIdentity {
+            solve_id: solve_id.to_owned(),
+            snapshot_id: cur_snap.snapshot_meta.id,
+            catalog_sig: cur_snap.catalog_sig.clone(),
+            weights_hash: cur_snap.weights_hash,
+            league: cur_snap.prices.league.clone(),
+        };
+        let disk_cache = Arc::clone(&self.disk_cache);
+        let data_dir = self.data_dir.clone();
+        let snap_for_io = Arc::clone(&cur_snap);
+        let loaded = tokio::task::spawn_blocking(move || {
+            disk_cache.load_matching(&data_dir, &expected_id, &snap_for_io)
+        })
+        .await
+        .ok()??;
+
+        self.try_hydrate_solved_cache(gen_before, &loaded)
+    }
+
+    /// Synchronous helper for unit tests validating `(solve_id, snapshot_id, catalog_sig,
+    /// weights_hash, league)` with identical generation-guarded RAM hydration.
+    #[cfg(test)]
+    pub(crate) fn lookup_valid_solved_cache(
+        &self,
+        solve_id: &str,
+    ) -> Option<Arc<CachedSolvedBundle>> {
+        let (cur_snap, gen_before) = {
+            let data_guard = self.runtime_data.read().ok()?;
+            let guard = self.solved_cache.lock().ok()?;
+            if let Some(cached) = guard.as_ref()
+                && cached.solve_id == solve_id
+                && Self::runtime_matches_bundle_structure(&data_guard, cached)
+            {
+                return Some(Arc::clone(cached));
+            }
+            let gen_before = self.cache_gen.load(Ordering::SeqCst);
+            (Arc::clone(&*data_guard), gen_before)
+        };
+
+        let expected_id = crate::disk_cache::DiskCacheIdentity {
+            solve_id: solve_id.to_owned(),
+            snapshot_id: cur_snap.snapshot_meta.id,
+            catalog_sig: cur_snap.catalog_sig.clone(),
+            weights_hash: cur_snap.weights_hash,
+            league: cur_snap.prices.league.clone(),
+        };
+        let loaded = self
+            .disk_cache
+            .load_matching(&self.data_dir, &expected_id, &cur_snap)?;
+
+        self.try_hydrate_solved_cache(gen_before, &loaded)
     }
 
     /// Returns the currently configured (persisted) screenshot hotkey specification.
@@ -775,13 +980,17 @@ impl AppState {
                 && let Ok(Some((meta, catalog))) = store.load_active_catalog()
             {
                 promoted_new_snapshot = prev_snapshot_id != Some(meta.id);
-                let weights = store.load_weights(None).ok().map(Arc::new);
+                let weights_vec = store.load_weights(None).ok();
+                let weights_hash = weights_vec.as_deref().map(compute_weights_hash);
+                let weights = weights_vec.map(Arc::new);
                 let catalog_sig = Self::snapshot_catalog_sig(&meta);
                 let catalog_arc = Arc::new(catalog);
                 self.publish_runtime_data(|cur| RuntimeDataSnapshot {
                     revision: cur.revision,
+                    price_revision: cur.price_revision,
                     snapshot_meta: meta,
                     catalog_sig,
+                    weights_hash: weights_hash.unwrap_or(cur.weights_hash),
                     catalog: catalog_arc,
                     weights: weights.unwrap_or_else(|| Arc::clone(&cur.weights)),
                     prices: Arc::clone(&cur.prices),
@@ -1585,10 +1794,13 @@ async fn handle_weight_override(
         );
         store.set_manual_weight_override(mod_id, base_tag, w, &patch)?;
         let updated_weights = Arc::new(store.load_weights(None)?);
+        let updated_weights_hash = compute_weights_hash(&updated_weights);
         state.publish_runtime_data(|cur| RuntimeDataSnapshot {
             revision: cur.revision,
+            price_revision: cur.price_revision,
             snapshot_meta: cur.snapshot_meta.clone(),
             catalog_sig: cur.catalog_sig.clone(),
+            weights_hash: updated_weights_hash,
             catalog: Arc::clone(&cur.catalog),
             weights: updated_weights,
             prices: Arc::clone(&cur.prices),
@@ -1602,10 +1814,13 @@ async fn handle_weight_override(
     } else {
         let _ = store.clear_manual_weight_override(mod_id, base_tag)?;
         let updated_weights = Arc::new(store.load_weights(None)?);
+        let updated_weights_hash = compute_weights_hash(&updated_weights);
         state.publish_runtime_data(|cur| RuntimeDataSnapshot {
             revision: cur.revision,
+            price_revision: cur.price_revision,
             snapshot_meta: cur.snapshot_meta.clone(),
             catalog_sig: cur.catalog_sig.clone(),
+            weights_hash: updated_weights_hash,
             catalog: Arc::clone(&cur.catalog),
             weights: updated_weights,
             prices: Arc::clone(&cur.prices),
@@ -1689,10 +1904,13 @@ async fn handle_weights_import(
     let mut store = CatalogStore::open(&state.data_dir)?;
     store.replace_weight_overlay(&overlay)?;
     let updated_weights = Arc::new(store.load_weights(None)?);
+    let updated_weights_hash = compute_weights_hash(&updated_weights);
     state.publish_runtime_data(|cur| RuntimeDataSnapshot {
         revision: cur.revision,
+        price_revision: cur.price_revision,
         snapshot_meta: cur.snapshot_meta.clone(),
         catalog_sig: cur.catalog_sig.clone(),
+        weights_hash: updated_weights_hash,
         catalog: Arc::clone(&cur.catalog),
         weights: updated_weights,
         prices: Arc::clone(&cur.prices),
@@ -2329,27 +2547,29 @@ async fn prepare_solve_with_trade(
     data_snap: &Arc<RuntimeDataSnapshot>,
     dto: &WandCatalogDto,
     solve_progress: Option<&Arc<SolveProgressShared>>,
-) -> Result<PreparedSolveTarget, AppError> {
+    solve_permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(PreparedSolveTarget, tokio::sync::OwnedSemaphorePermit), AppError> {
     let catalog = &data_snap.catalog;
     let weights = &data_snap.weights;
     let prices = &data_snap.prices;
     // Phase 1: Joint feasibility + Auto-Best Base + Auto-Optimal ilvl selection.
-    // When `check_trade_bases == true`, do not abort before checking FinishedItem on Trade2
-    // if crafting from scratch / continuing `current_item` failed.
-    let phase1_res = {
+    // Move `solve_permit` into `spawn_blocking` so even if the HTTP request is cancelled mid-task,
+    // no second heavy solve can start concurrently until this blocking task finishes!
+    let (phase1_res, mut solve_permit) = {
         let req_p1 = req.clone();
         let snap_p1 = Arc::clone(data_snap);
         let dto_p1 = dto.clone();
         let prog_p1 = solve_progress.map(Arc::clone);
         tokio::task::spawn_blocking(move || {
-            select_optimal_base_and_ilvl_with_progress(
+            let res = select_optimal_base_and_ilvl_with_progress(
                 &req_p1,
                 &snap_p1.catalog,
                 &snap_p1.weights,
                 &snap_p1.prices,
                 &dto_p1,
                 prog_p1.as_deref(),
-            )
+            );
+            (res, solve_permit)
         })
         .await
         .map_err(|e| AppError::Internal(format!("base/ilvl selection task failed: {e}")))?
@@ -2994,7 +3214,8 @@ async fn prepare_solve_with_trade(
         let dto_eval = dto.clone();
         let cur_bid = best_base_id;
         let cur_ilvl = effective_ilvl;
-        if let Ok(Some((win_bid, win_ilvl, win_offer))) = tokio::task::spawn_blocking(move || {
+        let permit_alt = solve_permit;
+        let (alt_winner, returned_permit) = tokio::task::spawn_blocking(move || {
             let screen_states = base_req_eval.max_states.clamp(256, 3_000);
             let screen_ms: u64 = if cfg!(debug_assertions) { 0 } else { 3_500 };
             let full_states = base_req_eval.max_states.clamp(256, 16_000);
@@ -3032,7 +3253,9 @@ async fn prepare_solve_with_trade(
             };
             // Never replace the chosen base with an alternative Trade2 lot if the baseline itself
             // could not be evaluated (avoid treating an unknown baseline as `∞`).
-            let baseline = baseline_opt?;
+            let Some(baseline) = baseline_opt else {
+                return (None, permit_alt);
+            };
             let baseline_cost = baseline.expected_cost;
             let baseline_trunc = baseline.truncated;
 
@@ -3083,10 +3306,15 @@ async fn prepare_solve_with_trade(
                     ));
                 }
             }
-            best_alt.map(|(_, _, bid, lv, off)| (bid, lv, off))
+            (
+                best_alt.map(|(_, _, bid, lv, off)| (bid, lv, off)),
+                permit_alt,
+            )
         })
         .await
-        {
+        .map_err(|e| AppError::Internal(format!("alt trade candidate task failed: {e}")))?;
+        solve_permit = returned_permit;
+        if let Some((win_bid, win_ilvl, win_offer)) = alt_winner {
             best_base_id = win_bid;
             effective_ilvl = win_ilvl;
             final_req = req.clone();
@@ -3096,14 +3324,17 @@ async fn prepare_solve_with_trade(
         }
     }
 
-    Ok(PreparedSolveTarget {
-        final_req,
-        best_base_id,
-        effective_ilvl,
-        sel,
-        trade_market_checks,
-        offer_trade_meta,
-    })
+    Ok((
+        PreparedSolveTarget {
+            final_req,
+            best_base_id,
+            effective_ilvl,
+            sel,
+            trade_market_checks,
+            offer_trade_meta,
+        },
+        solve_permit,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3118,9 +3349,8 @@ async fn handle_solve(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .map(str::to_owned);
-    let _solve_permit = state
-        .solve_semaphore
-        .acquire()
+    let solve_permit = Arc::clone(&state.solve_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::ServiceUnavailable("solver semaphore closed".to_owned()))?;
     let total_started = std::time::Instant::now();
@@ -3228,20 +3458,24 @@ async fn handle_solve(
         started: total_started,
     };
 
-    let PreparedSolveTarget {
-        final_req,
-        best_base_id,
-        effective_ilvl,
-        sel,
-        trade_market_checks,
-        offer_trade_meta,
-    } = prepare_solve_with_trade(
+    let (
+        PreparedSolveTarget {
+            final_req,
+            best_base_id,
+            effective_ilvl,
+            sel,
+            trade_market_checks,
+            offer_trade_meta,
+        },
+        solve_permit,
+    ) = prepare_solve_with_trade(
         &state,
         &req,
         class_spec,
         &data_snap,
         &dto,
         Some(&solve_progress),
+        solve_permit,
     )
     .await?;
 
@@ -3269,6 +3503,7 @@ async fn handle_solve(
 
     let prog_p2 = Arc::clone(&solve_progress);
     let (solve_res, pool, cfg) = tokio::task::spawn_blocking(move || {
+        let _permit = solve_permit;
         let res = solve_wand_craft_with_policies(&pool, &cfg, Some(&prog_p2));
         (res, pool, cfg)
     })
@@ -3400,6 +3635,7 @@ async fn handle_solve(
     // Publish single-slot `SolvedGraphCache` with a fresh CSPRNG `solve_id` for `<1ms`
     // `/api/copilot/step` and instant `/api/simulator/test-strategy` without rebuilding.
     let cache_solve_id = crate::portable::generate_session_token()?;
+    state.record_solve_price_revision(&cache_solve_id, data_snap.price_revision);
     if let (Ok(original_req_json), Ok(final_req_json)) = (
         serde_json::to_string(&req),
         serde_json::to_string(&final_req),
@@ -3424,7 +3660,13 @@ async fn handle_solve(
             divine_to_exalted: final_div_rate,
             policies: policies_for_cache,
         });
-        let _ = state.store_solved_cache(cached_bundle);
+        if let Some(write_gen) = state.store_solved_cache_with_gen(Arc::clone(&cached_bundle)) {
+            let disk_cache = Arc::clone(&state.disk_cache);
+            let cache_data_dir = state.data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = disk_cache.write_if_current(&cache_data_dir, write_gen, &cached_bundle);
+            });
+        }
     }
 
     Ok(Json(SolveResponse {
@@ -3467,50 +3709,76 @@ async fn handle_copilot_step(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CopilotStepRequest>,
 ) -> Result<Json<CopilotStepResponse>, AppError> {
-    // Fast `<1ms` path: resolve directly against `SolvedGraphCache` WITHOUT acquiring
-    // `solve_semaphore`, opening SQLite, or rebuilding any graph.
-    if let Some(cached_id) = req
+    let requested_cached_id = req
         .cached_solve_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Some(cached) = state.lookup_valid_solved_cache(cached_id)
-        && solve_request_matches_cache(&req.solve_request, &cached)
-        && resolve_copilot_live_base_and_ilvl(&req, &cached.dto)
-            == (cached.best_base_id, cached.effective_ilvl)
-        && let Some(class_spec) = find_item_class_spec(cached.item_class_id)
-    {
-        let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
-        if let Some(cached_policy) = cached.policies.get(&strategy_kind)
-            && let Some(resp) = evaluate_copilot_step_cached(
-                &req,
-                class_spec,
-                &cached.built,
-                &cached.pool,
-                cached_policy,
-                &cached.dto,
-                cached.best_base_id,
-                cached.effective_ilvl,
-                cached.divine_to_exalted,
-            )?
-        {
-            return Ok(Json(resp));
+        .map(str::to_owned);
+
+    // Fast `<1ms` path: resolve directly against `SolvedGraphCache` WITHOUT acquiring
+    // `solve_semaphore`, opening SQLite, or rebuilding any graph.
+    // If `cached_solve_id` resolves to a valid matching bundle but `live_item` (or Well choice) is
+    // off-graph, preserve `&cached.data_snapshot` for the fallback rebuild so the active craft
+    // NEVER silently switches to newer background prices!
+    let mut matched_cache_snapshot: Option<Arc<RuntimeDataSnapshot>> = None;
+    let mut cache_bundle_was_missing = false;
+    if let Some(ref cached_id) = requested_cached_id {
+        if let Some(cached) = state.lookup_valid_solved_cache_async(cached_id).await {
+            if solve_request_matches_cache(&req.solve_request, &cached) {
+                if resolve_copilot_live_base_and_ilvl(&req, &cached.dto)
+                    == (cached.best_base_id, cached.effective_ilvl)
+                    && let Some(class_spec) = find_item_class_spec(cached.item_class_id)
+                {
+                    let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+                    if let Some(cached_policy) = cached.policies.get(&strategy_kind)
+                        && let Some(resp) = evaluate_copilot_step_cached(
+                            &req,
+                            class_spec,
+                            &cached.built,
+                            &cached.pool,
+                            cached_policy,
+                            &cached.dto,
+                            cached.best_base_id,
+                            cached.effective_ilvl,
+                            cached.divine_to_exalted,
+                        )?
+                    {
+                        return Ok(Json(resp));
+                    }
+                }
+                matched_cache_snapshot = Some(Arc::clone(&cached.data_snapshot));
+            }
+        } else {
+            cache_bundle_was_missing = true;
         }
     }
 
-    let _solve_permit = state
-        .solve_semaphore
-        .acquire()
+    let solve_permit = Arc::clone(&state.solve_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::ServiceUnavailable("solver semaphore closed".to_owned()))?;
-    let snap = state.current_data_snapshot()?;
+    let (snap, used_current_prices) = if let Some(cached_snap) = matched_cache_snapshot {
+        (cached_snap, false)
+    } else {
+        let live_snap = state.current_data_snapshot()?;
+        let used_current = requested_cached_id.as_deref().is_some_and(|cid| {
+            cache_bundle_was_missing
+                && state
+                    .solve_price_revision_of(cid)
+                    .is_none_or(|r| r != live_snap.price_revision)
+        });
+        (live_snap, used_current)
+    };
     let data_dir = state.data_dir.clone();
 
-    let resp = tokio::task::spawn_blocking(move || {
+    let mut resp = tokio::task::spawn_blocking(move || {
+        let _permit = solve_permit;
         evaluate_copilot_step(&req, &snap.catalog, &snap.weights, &snap.prices, &data_dir)
     })
     .await
     .map_err(|e| AppError::Internal(format!("copilot step task failed: {e}")))??;
+    resp.used_current_prices = used_current_prices;
 
     Ok(Json(resp))
 }
@@ -3561,21 +3829,35 @@ async fn handle_simulator_test_strategy(
     Json(req): Json<SimStrategyRequest>,
 ) -> Result<Json<SimStrategyResponse>, AppError> {
     // Fast cached path: reuse `cached.built` + `cached.policies[strategy_kind]` + self-contained
-    // `cached.data_snapshot` directly WITHOUT acquiring `solve_semaphore`, touching SQLite,
-    // re-reading live `AppState` locks, or rebuilding/re-solving the graph.
+    // `cached.data_snapshot` directly without rebuilding/re-solving the graph.
+    // `SingleTrace` stays permit-free; parallel `Batch` acquires `solve_semaphore` so a 200-run
+    // rayon sweep never contends with a heavy `/api/solve`.
     if let Some(cached_id) = req
         .cached_solve_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Some(cached) = state.lookup_valid_solved_cache(cached_id)
+        && let Some(cached) = state.lookup_valid_solved_cache_async(cached_id).await
         && solve_request_matches_cache(&req.solve_request, &cached)
     {
         let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
         if cached.policies.contains_key(&strategy_kind) {
+            let batch_permit = if matches!(req.mode, SimStrategyMode::Batch { .. }) {
+                Some(
+                    Arc::clone(&state.solve_semaphore)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
+                            AppError::ServiceUnavailable("solver semaphore closed".to_owned())
+                        })?,
+                )
+            } else {
+                None
+            };
             let data_dir = state.data_dir.clone();
 
             let resp = tokio::task::spawn_blocking(move || {
+                let _permit = batch_permit;
                 let solved = cached
                     .policies
                     .get(&strategy_kind)
@@ -3605,9 +3887,8 @@ async fn handle_simulator_test_strategy(
         }
     }
 
-    let _solve_permit = state
-        .solve_semaphore
-        .acquire()
+    let solve_permit = Arc::clone(&state.solve_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| AppError::ServiceUnavailable("solver semaphore closed".to_owned()))?;
     let class_spec = match req
@@ -3633,17 +3914,19 @@ async fn handle_simulator_test_strategy(
         &data_dir,
     );
 
-    let prepared = prepare_solve_with_trade(
+    let (prepared, solve_permit) = prepare_solve_with_trade(
         &state,
         &req.solve_request,
         class_spec,
         &data_snap,
         &dto,
         None,
+        solve_permit,
     )
     .await?;
 
     let resp = tokio::task::spawn_blocking(move || {
+        let _permit = solve_permit;
         run_strategy_simulation_resolved(
             &req,
             Some((
@@ -3859,6 +4142,316 @@ fn validate_client_history_id(raw: &str) -> Result<&str, AppError> {
     Ok(raw)
 }
 
+/// Retroactively hydrates missing `action_icon_lists`, `action_icons`, `currency_icons`, and
+/// wizard `step_resp.icon_files` on `CraftHistoryEntryDto` entries loaded from SQLite so crafts
+/// saved before composite `[Omen] + [Orb]` icons were added display all icons immediately without
+/// requiring a full re-solve.
+#[allow(clippy::too_many_lines)]
+fn hydrate_history_entry_icons(state: &AppState, dto: &mut CraftHistoryEntryDto) {
+    let Ok(data_snap) = state.current_data_snapshot() else {
+        return;
+    };
+    let plan_class = dto
+        .plan
+        .get("solve_response")
+        .and_then(|sr| sr.get("item_class_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = dto.summary.item_class.trim();
+            (!s.is_empty()).then_some(s)
+        })
+        .unwrap_or("Wand");
+    let item_class_id = find_item_class_spec(plan_class).map_or("Wand", |s| s.id);
+    let catalog_dto = build_item_catalog_dto(
+        item_class_id,
+        &data_snap.catalog,
+        &data_snap.weights,
+        &data_snap.prices,
+        &state.data_dir,
+    );
+
+    let mut currency_icons: HashMap<String, String> = HashMap::new();
+    for c in &catalog_dto.currencies {
+        if let Some(ref icon) = c.icon_file {
+            currency_icons.insert(c.id.clone(), icon.clone());
+            currency_icons.insert(c.name_en.clone(), icon.clone());
+        }
+    }
+
+    let mut best_base_icon: Option<String> = dto
+        .plan
+        .get("solve_response")
+        .and_then(|sr| sr.get("best_base_icon_file"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    if best_base_icon.is_none() {
+        let base_id = dto
+            .plan
+            .get("solve_response")
+            .and_then(|sr| sr.get("best_base_id"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok());
+        best_base_icon = base_id.and_then(|bid| {
+            catalog_dto
+                .bases
+                .iter()
+                .find(|b| b.base_id == bid)
+                .and_then(|b| b.icon_file.clone())
+        });
+    }
+
+    if let Some(sr) = dto
+        .plan
+        .get_mut("solve_response")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if sr
+            .get("best_base_icon_file")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(ref icon) = best_base_icon
+        {
+            sr.insert(
+                "best_base_icon_file".to_owned(),
+                serde_json::Value::String(icon.clone()),
+            );
+        }
+
+        // Collect all action_ids referenced anywhere in the saved plan + breakdown currency names.
+        let mut action_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        action_ids.insert("buy_white_base".to_owned());
+        action_ids.insert("restart".to_owned());
+        action_ids.insert("sell_and_restart".to_owned());
+        if let Some(existing_icons) = sr
+            .get("action_icons")
+            .and_then(serde_json::Value::as_object)
+        {
+            for k in existing_icons.keys() {
+                if !k.is_empty() {
+                    action_ids.insert(k.clone());
+                }
+            }
+        }
+        let mut breakdown_names: Vec<String> = Vec::new();
+        if let Some(strategies) = sr
+            .get("report")
+            .and_then(|r| r.get("strategies"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for strategy in strategies {
+                if let Some(steps) = strategy
+                    .get("plan_steps")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for step in steps {
+                        if let Some(aid) = step
+                            .get("action_id")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            action_ids.insert(aid.to_owned());
+                        }
+                        if let Some(branches) =
+                            step.get("branches").and_then(serde_json::Value::as_array)
+                        {
+                            for br in branches {
+                                if let Some(next_aid) = br
+                                    .get("next_action_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    action_ids.insert(next_aid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(breakdown) = strategy
+                    .get("breakdown")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in breakdown {
+                        if let Some(name_en) = item
+                            .get("name_en")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            breakdown_names.push(name_en.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Merge live `currency_icons` into `solve_response["currency_icons"]` so breakdown & slug lookups work.
+        let slug_map: HashMap<String, String> = sr
+            .get("currency_slugs")
+            .and_then(serde_json::Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cur_icons_obj = sr
+            .entry("currency_icons".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(map) = cur_icons_obj.as_object_mut() {
+            for (k, v) in &currency_icons {
+                map.entry(k.clone())
+                    .or_insert_with(|| serde_json::Value::String(v.clone()));
+            }
+            for name_en in &breakdown_names {
+                if map.contains_key(name_en) {
+                    continue;
+                }
+                let slug = slug_map
+                    .get(name_en)
+                    .cloned()
+                    .unwrap_or_else(|| normalize_currency_key(name_en));
+                if let Some(ic) = currency_icons
+                    .get(&slug)
+                    .or_else(|| currency_icons.get(&normalize_currency_key(name_en)))
+                {
+                    map.insert(name_en.clone(), serde_json::Value::String(ic.clone()));
+                }
+            }
+        }
+
+        // Hydrate full composite `action_icon_lists` and backfill missing single `action_icons`.
+        let mut hydrated_lists: serde_json::Map<String, serde_json::Value> = sr
+            .get("action_icon_lists")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut hydrated_singles: serde_json::Map<String, serde_json::Value> = sr
+            .get("action_icons")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        for aid in &action_ids {
+            let resolved = resolve_action_icons_for_class(
+                aid,
+                item_class_id,
+                &currency_icons,
+                best_base_icon.as_deref(),
+            );
+            if !resolved.is_empty() {
+                let needs_list = hydrated_lists
+                    .get(aid)
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(|arr| arr.len() < resolved.len());
+                if needs_list {
+                    hydrated_lists.insert(
+                        aid.clone(),
+                        serde_json::Value::Array(
+                            resolved
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                if !hydrated_singles.contains_key(aid)
+                    && let Some(first) = resolved.first()
+                {
+                    hydrated_singles.insert(aid.clone(), serde_json::Value::String(first.clone()));
+                }
+            }
+        }
+        sr.insert(
+            "action_icon_lists".to_owned(),
+            serde_json::Value::Object(hydrated_lists),
+        );
+        sr.insert(
+            "action_icons".to_owned(),
+            serde_json::Value::Object(hydrated_singles),
+        );
+    }
+
+    // Also hydrate saved wizard `progress.step_resp.icon_files` & `clickable_outcomes[*].next_icon_files`.
+    if let Some(step_resp) = dto
+        .progress
+        .get_mut("step_resp")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(aid) = step_resp
+            .get("action_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        {
+            let resolved = resolve_action_icons_for_class(
+                &aid,
+                item_class_id,
+                &currency_icons,
+                best_base_icon.as_deref(),
+            );
+            if !resolved.is_empty() {
+                let needs = step_resp
+                    .get("icon_files")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(|arr| arr.len() < resolved.len());
+                if needs {
+                    step_resp.insert(
+                        "icon_files".to_owned(),
+                        serde_json::Value::Array(
+                            resolved
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(outcomes) = step_resp
+            .get_mut("clickable_outcomes")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for out in outcomes {
+                let Some(obj) = out.as_object_mut() else {
+                    continue;
+                };
+                if let Some(next_aid) = obj
+                    .get("next_action_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let resolved = resolve_action_icons_for_class(
+                        &next_aid,
+                        item_class_id,
+                        &currency_icons,
+                        best_base_icon.as_deref(),
+                    );
+                    if !resolved.is_empty() {
+                        let needs = obj
+                            .get("next_icon_files")
+                            .and_then(serde_json::Value::as_array)
+                            .is_none_or(|arr| arr.len() < resolved.len());
+                        if needs {
+                            obj.insert(
+                                "next_icon_files".to_owned(),
+                                serde_json::Value::Array(
+                                    resolved
+                                        .iter()
+                                        .cloned()
+                                        .map(serde_json::Value::String)
+                                        .collect(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn entry_to_dto(entry: CraftHistoryEntry) -> Result<CraftHistoryEntryDto, AppError> {
     let plan = serde_json::from_str(&entry.plan_json)?;
     let progress = serde_json::from_str(&entry.progress_json)?;
@@ -3977,7 +4570,11 @@ async fn handle_get_session(
 ) -> Result<Json<WorkspaceSessionResponse>, AppError> {
     let store = CatalogStore::open(&state.data_dir)?;
     let ws = store.load_workspace_state()?;
-    Ok(Json(build_session_response(&store, ws, true)?))
+    let mut resp = build_session_response(&store, ws, true)?;
+    if let Some(ref mut hist) = resp.active_history {
+        hydrate_history_entry_icons(&state, hist);
+    }
+    Ok(Json(resp))
 }
 
 async fn handle_put_session(
@@ -4018,7 +4615,9 @@ async fn handle_get_history(
     let entry = store
         .get_craft_history(&id)?
         .ok_or_else(|| AppError::NotFound(format!("craft history `{id}` not found")))?;
-    Ok(Json(entry_to_dto(entry)?))
+    let mut dto = entry_to_dto(entry)?;
+    hydrate_history_entry_icons(&state, &mut dto);
+    Ok(Json(dto))
 }
 
 async fn handle_create_history(
@@ -4884,30 +5483,42 @@ mod trade_preview_tests {
 
         let stale_bundle = make_bundle("solve-pre-gen", Arc::clone(&snap_pre));
 
-        // Simulate a concurrent data mutation (e.g. market sync / dump import / weight override)
-        // occurring while `stale_bundle` was still solving.
-        let mut new_prices = (*snap_pre.prices).clone();
-        new_prices.divine_to_exalted = 250.0;
-        state.update_market_prices(new_prices);
-        let snap_cur = state.current_data_snapshot().unwrap();
-        assert_ne!(snap_cur.revision, pre_gen);
+        // 1. Same-league background `poe.ninja` price sync MUST NOT invalidate an active
+        //    `CachedSolvedBundle`; active craft keeps its own immutable prices!
+        assert!(state.store_solved_cache(Arc::clone(&stale_bundle)));
+        let mut same_league_prices = (*snap_pre.prices).clone();
+        same_league_prices.divine_to_exalted = 250.0;
+        state.update_market_prices(same_league_prices);
+        let snap_same_league = state.current_data_snapshot().unwrap();
+        assert_ne!(snap_same_league.revision, pre_gen);
+        let kept = state.lookup_valid_solved_cache("solve-pre-gen").unwrap();
+        assert!(
+            (kept.data_snapshot.prices.divine_to_exalted - snap_pre.prices.divine_to_exalted).abs()
+                < 1e-9
+        );
 
-        // 1. Stale in-flight solve MUST NOT populate an empty cache under the newer revision.
+        // 2. Structural mutation (league switch / weight edit / dump import) MUST invalidate cache
+        //    AND reject any stale in-flight solve from publishing under the old league/weights!
+        let mut other_league_prices = (*snap_same_league.prices).clone();
+        other_league_prices.league = "Hardcore".to_owned();
+        other_league_prices.divine_to_exalted = 300.0;
+        state.update_market_prices(other_league_prices);
+        let snap_cur = state.current_data_snapshot().unwrap();
+        assert!(state.solved_cache.lock().unwrap().is_none());
         assert!(
             !state.store_solved_cache(Arc::clone(&stale_bundle)),
-            "in-flight solve with pre_gen != current_gen must be rejected"
+            "in-flight solve from previous league must be rejected"
         );
-        assert!(state.solved_cache.lock().unwrap().is_none());
         assert!(state.lookup_valid_solved_cache("solve-pre-gen").is_none());
 
-        // 2. Fresh solve at `current_gen` publishes cleanly, and a late stale solve STILL cannot
+        // 3. Fresh solve at the new league publishes cleanly, and a late stale solve STILL cannot
         //    overwrite the newer cached entry!
         let fresh_bundle = make_bundle("solve-cur-gen", Arc::clone(&snap_cur));
         assert!(state.store_solved_cache(fresh_bundle));
         assert!(!state.store_solved_cache(stale_bundle));
         let active = state.lookup_valid_solved_cache("solve-cur-gen").unwrap();
         assert_eq!(active.data_revision, snap_cur.revision);
-        assert!((active.data_snapshot.prices.divine_to_exalted - 250.0).abs() < 1e-9);
+        assert!((active.data_snapshot.prices.divine_to_exalted - 300.0).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4962,5 +5573,268 @@ mod trade_preview_tests {
         assert_eq!(lot2.listing.listing_id, "lot-2");
         assert_eq!(lot2.browser_url, "https://example.invalid/search/lot-2");
         assert_eq!(lot2.kind, Some(TradeCandidateKind::FracturedBase));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn hydrate_history_entry_icons_backfills_composite_omen_plus_orb_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_hydrate_icons_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        let icons_dir = dir.join("assets").join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+
+        let state = AppState::initialize(dir.clone(), "tok".to_owned(), 0, None).unwrap();
+        let snap = state.current_data_snapshot().unwrap();
+        let mut catalog = (*snap.catalog).clone();
+        for c in &mut catalog.currencies {
+            if c.name_en.eq_ignore_ascii_case("Perfect Exalted Orb") {
+                c.dds_icon = Some("Art/2DItems/Currency/CurrencyAddModToRare.dds".to_owned());
+            }
+        }
+        for o in &mut catalog.omens {
+            if o.name_en
+                .eq_ignore_ascii_case("Omen of Sinistral Exaltation")
+            {
+                o.dds_icon = Some("Art/2DItems/Currency/Omens/VoodooOmens2Yellow.dds".to_owned());
+            }
+        }
+        state.publish_runtime_data(|cur| RuntimeDataSnapshot {
+            revision: cur.revision + 1,
+            price_revision: cur.price_revision,
+            snapshot_meta: cur.snapshot_meta.clone(),
+            catalog_sig: cur.catalog_sig.clone(),
+            weights_hash: cur.weights_hash,
+            catalog: Arc::new(catalog),
+            weights: Arc::clone(&cur.weights),
+            prices: Arc::clone(&cur.prices),
+        });
+        let orb_png =
+            poe2_data::dds_path_to_png_filename("Art/2DItems/Currency/CurrencyAddModToRare.dds");
+        let omen_png = poe2_data::dds_path_to_png_filename(
+            "Art/2DItems/Currency/Omens/VoodooOmens2Yellow.dds",
+        );
+        std::fs::write(icons_dir.join(&orb_png), b"png").unwrap();
+        std::fs::write(icons_dir.join(&omen_png), b"png").unwrap();
+
+        let mut entry = CraftHistoryEntryDto {
+            summary: poe2_data::CraftHistorySummary {
+                id: "old-entry".to_owned(),
+                title: "Legacy".to_owned(),
+                item_class: "Wand".to_owned(),
+                base_name_ru: "Увядший жезл".to_owned(),
+                base_name_en: "Withered Wand".to_owned(),
+                ilvl: 81,
+                rule_profile: "Patch05".to_owned(),
+                status: "in_progress".to_owned(),
+                expected_cost_ex: 100.0,
+                expected_cost_div: 1.0,
+                spent_ex: 0.0,
+                steps_completed: 0,
+                snapshot_id: 1,
+                catalog_sig: "sig".to_owned(),
+                created_at: 1,
+                updated_at: 1,
+                progress_revision: 1,
+            },
+            plan: serde_json::json!({
+                "solve_response": {
+                    "item_class_id": "Wand",
+                    "action_icons": {
+                        "sinistral_perfect_exalt": omen_png
+                    },
+                    "report": {
+                        "strategies": [{
+                            "plan_steps": [{
+                                "action_id": "sinistral_perfect_exalt",
+                                "branches": []
+                            }],
+                            "breakdown": []
+                        }]
+                    }
+                }
+            }),
+            progress: serde_json::json!({
+                "step_resp": {
+                    "action_id": "sinistral_perfect_exalt",
+                    "clickable_outcomes": [{
+                        "next_action_id": "sinistral_perfect_exalt"
+                    }]
+                }
+            }),
+        };
+
+        hydrate_history_entry_icons(&state, &mut entry);
+
+        let list = entry.plan["solve_response"]["action_icon_lists"]["sinistral_perfect_exalt"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            list.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>(),
+            vec![omen_png.as_str(), orb_png.as_str()],
+            "composite Omen + Orb icons must be hydrated on legacy saved crafts"
+        );
+        let wizard_icons = entry.progress["step_resp"]["icon_files"]
+            .as_array()
+            .unwrap();
+        assert_eq!(wizard_icons.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    async fn cold_disk_hydration_never_evicts_fresher_ram_bundle_and_batch_sim_waits_for_semaphore()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_cache_gen_and_batch_sem_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        let state = AppState::initialize(dir.clone(), "tok".to_owned(), 0, None).unwrap();
+        let snap = state.current_data_snapshot().unwrap();
+        let dto = build_item_catalog_dto("Wand", &snap.catalog, &snap.weights, &snap.prices, &dir);
+        let base = &dto.bases[0];
+        let spell_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![base.base_id];
+        req.ilvl = 82;
+        req.auto_ilvl = false;
+        req.auto_base = false;
+        req.check_trade_bases = false;
+        req.allow_fracturing = false;
+        req.allow_desecration = false;
+        req.max_states = 512;
+        req.mc_rollouts = 16;
+        req.required = vec![crate::catalog_bridge::SolveModReqInput {
+            mod_group: spell_fam.mod_group,
+            min_tier: 1,
+            max_tier: 3,
+            min_roll_value: None,
+        }];
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base.base_id,
+            Some(82),
+            &snap.catalog,
+            &snap.weights,
+            &snap.prices,
+            &dto,
+        )
+        .unwrap();
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let req_json = serde_json::to_string(&req).unwrap();
+
+        let make_bundle = |solve_id: &str| {
+            Arc::new(CachedSolvedBundle {
+                solve_id: solve_id.to_owned(),
+                data_revision: snap.revision,
+                data_snapshot: Arc::clone(&snap),
+                item_class_id: "Wand",
+                original_req: req.clone(),
+                final_req: req.clone(),
+                original_req_json: req_json.clone(),
+                final_req_json: req_json.clone(),
+                built: solved.built.clone(),
+                pool: pool.clone(),
+                config: cfg.clone(),
+                dto: dto.clone(),
+                best_base_id: base.base_id,
+                best_base_name_en: base.name_en.clone(),
+                best_base_name_ru: base.name_ru.clone(),
+                effective_ilvl: 82,
+                divine_to_exalted: snap.prices.divine_to_exalted,
+                policies: solved.policies.clone(),
+            })
+        };
+
+        // 1. Finding #5: Snapshot `gen_before` while RAM is empty, publish a fresher bundle into
+        //    RAM, then simulate a delayed cold disk load trying to hydrate `old_bundle`.
+        let old_bundle = make_bundle("solve-old-disk");
+        let fresh_bundle = make_bundle("solve-fresh-ram");
+        let gen_before = state.cache_gen.load(Ordering::SeqCst);
+        assert!(state.store_solved_cache(Arc::clone(&fresh_bundle)));
+
+        let _ = state.try_hydrate_solved_cache(gen_before, &old_bundle);
+        {
+            let guard = state.solved_cache.lock().unwrap();
+            assert_eq!(
+                guard.as_ref().map(|b| b.solve_id.as_str()),
+                Some("solve-fresh-ram"),
+                "stale cold disk load MUST NEVER evict a fresher in-RAM bundle"
+            );
+        }
+
+        // Also verify concurrent explicit invalidation blocks stale hydration from reviving cache.
+        state.invalidate_solved_cache();
+        let gen_after_inv = state.cache_gen.load(Ordering::SeqCst);
+        state.invalidate_solved_cache();
+        assert!(
+            state
+                .try_hydrate_solved_cache(gen_after_inv, &old_bundle)
+                .is_none(),
+            "concurrent invalidation must prevent stale disk hydration from reviving cache"
+        );
+        assert!(state.solved_cache.lock().unwrap().is_none());
+
+        // 2. Finding #6: Cached `SingleTrace` runs WITHOUT `solve_semaphore`, whereas cached
+        //    `Batch` MUST wait for `solve_semaphore` permit and complete once released!
+        assert!(state.store_solved_cache(Arc::clone(&fresh_bundle)));
+        let held_permit = Arc::clone(&state.solve_semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let single_req = SimStrategyRequest {
+            solve_request: req.clone(),
+            strategy_kind: Some(StrategyKind::Cheapest),
+            mode: SimStrategyMode::SingleTrace,
+            seed: Some(77),
+            max_steps_per_run: Some(64),
+            cached_solve_id: Some("solve-fresh-ram".to_owned()),
+        };
+        let single_out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_simulator_test_strategy(State(Arc::clone(&state)), Json(single_req)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(single_out.0.single_trace.is_some());
+
+        let batch_req = SimStrategyRequest {
+            solve_request: req,
+            strategy_kind: Some(StrategyKind::Cheapest),
+            mode: SimStrategyMode::Batch { runs: 10 },
+            seed: Some(77),
+            max_steps_per_run: Some(64),
+            cached_solve_id: Some("solve-fresh-ram".to_owned()),
+        };
+        let mut batch_handle = tokio::spawn(handle_simulator_test_strategy(
+            State(Arc::clone(&state)),
+            Json(batch_req),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut batch_handle)
+                .await
+                .is_err(),
+            "cached Batch simulator MUST wait for solve_semaphore while permit is held"
+        );
+        drop(held_permit);
+        let batch_out = tokio::time::timeout(std::time::Duration::from_secs(10), batch_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(batch_out.0.batch.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

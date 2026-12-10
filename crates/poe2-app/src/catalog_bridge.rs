@@ -382,6 +382,12 @@ pub struct WandModTierDto {
     pub manual_override: bool,
     pub is_unknown_weight: bool,
     pub is_desecrated: bool,
+    /// `true` iff this tier can roll at the Well of Souls (`desecration_weight > 0` on at least
+    /// one base of this class, matching `wand_craft::resolve_desecration_choices`; combined with
+    /// `BoneTier::min_mod_level()`: `Gnawed = 0`, `Preserved = 0`, `Ancient = 40` with family-max
+    /// exception).
+    #[serde(default)]
+    pub can_desecrate: bool,
     pub is_essence_only: bool,
     pub essence_name_en: Option<String>,
     pub essence_name_ru: Option<String>,
@@ -406,6 +412,9 @@ pub struct WandModFamilyDto {
     pub slot: AffixSlot,
     pub tags: Vec<String>,
     pub is_desecrated: bool,
+    /// `true` iff at least one tier in this family can roll at the Well of Souls (`desecration_weight > 0`).
+    #[serde(default)]
+    pub can_desecrate: bool,
     pub primary_stat_id: String,
     #[serde(default)]
     pub compatible_base_ids: Vec<u16>,
@@ -721,6 +730,10 @@ pub struct CopilotStepRequest {
 pub struct CopilotOutcomeOption {
     pub label_en: String,
     pub label_ru: String,
+    #[serde(default)]
+    pub diff_en: String,
+    #[serde(default)]
+    pub diff_ru: String,
     pub probability_pct: f64,
     pub is_goal: bool,
     pub is_restart: bool,
@@ -733,6 +746,8 @@ pub struct CopilotOutcomeOption {
     pub next_action_ru: Option<String>,
     #[serde(default)]
     pub next_icon_files: Vec<String>,
+    #[serde(default)]
+    pub sub_outcomes: Vec<CopilotOutcomeOption>,
 }
 
 /// Ranked Well of Souls Desecration option with exact remaining expected cost `V(s ∪ {m})`.
@@ -768,6 +783,10 @@ pub struct CopilotStepResponse {
     pub clickable_outcomes: Vec<CopilotOutcomeOption>,
     pub desecration_rankings: Vec<CopilotDesecrationRank>,
     pub divine_to_exalted: f64,
+    /// `true` ONLY when the client passed `cached_solve_id`, the cached bundle was unavailable or
+    /// invalidated, AND fallback had to solve against newer/different live market prices.
+    #[serde(default)]
+    pub used_current_prices: bool,
 }
 
 const fn default_true() -> bool {
@@ -1813,6 +1832,7 @@ pub fn build_item_catalog_dto(
             }
         }
         let is_desecrated = mods.iter().all(|m| m.domain == DOMAIN_UNVEILED);
+        let mut can_desecrate = false;
 
         let mut compatible_base_ids: Vec<u16> = Vec::new();
         let mut tiers = Vec::with_capacity(mods.len());
@@ -1827,6 +1847,9 @@ pub fn build_item_catalog_dto(
                 if is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights) {
                     tier_compatible_base_ids.extend_from_slice(base_ids);
                 }
+            }
+            if has_non_essence_spawn_on_any_base {
+                can_desecrate = true;
             }
             // In PoE 2 `.datc64`, Verisium Alloys and Corrupted Essences often leave the legacy
             // `IsEssenceOnly` column `false` while having zero natural spawn weights on every base
@@ -1923,6 +1946,7 @@ pub fn build_item_catalog_dto(
                 manual_override,
                 is_unknown_weight: is_unknown,
                 is_desecrated: m.domain == DOMAIN_UNVEILED,
+                can_desecrate: has_non_essence_spawn_on_any_base,
                 is_essence_only: effective_essence_only,
                 essence_name_en: ess_names.as_ref().map(|(en, _)| en.clone()),
                 essence_name_ru: ess_names
@@ -1949,6 +1973,7 @@ pub fn build_item_catalog_dto(
             slot,
             tags: all_tags,
             is_desecrated,
+            can_desecrate,
             primary_stat_id: if rep.stats.len() > 1 {
                 stat_sig
             } else {
@@ -2353,6 +2378,17 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
     best_base_icon: Option<&str>,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut action_id = action_id;
+    loop {
+        if let Some(inner) = action_id.strip_prefix("hinekora_lock_") {
+            push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
+            action_id = inner;
+        } else if let Some(inner) = action_id.strip_prefix("lock_accept_") {
+            action_id = inner;
+        } else {
+            break;
+        }
+    }
     if action_id.starts_with("buy_")
         || matches!(
             action_id,
@@ -2371,23 +2407,6 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
     }
     if action_id == "lock_reject_reset" {
         push_slug_icon(&mut out, currency_icons, "blessed-orb");
-        return out;
-    }
-    if let Some(inner) = action_id.strip_prefix("hinekora_lock_") {
-        push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
-        for ic in
-            resolve_action_icons_for_class(inner, item_class_id, currency_icons, best_base_icon)
-        {
-            push_unique_icon(&mut out, ic);
-        }
-        return out;
-    }
-    if let Some(inner) = action_id.strip_prefix("lock_accept_") {
-        for ic in
-            resolve_action_icons_for_class(inner, item_class_id, currency_icons, best_base_icon)
-        {
-            push_unique_icon(&mut out, ic);
-        }
         return out;
     }
     if action_id.starts_with("lock_") || action_id.starts_with("hinekora_lock") {
@@ -4459,10 +4478,11 @@ pub fn build_break_even_trade_filters(
                         stat_filters,
                         expected_affixes: vec![expected],
                         require_uncorrupted: true,
-                        // Symbolic `fractured_mod_*` is modeled by the solver as a clean 1-mod
-                        // Fractured Rare (0 junk mods). Trade2 search API cannot enforce <= 1
-                        // explicit mod on a Rare item, so direct Trade2 URL is suppressed.
-                        max_explicit_mods: Some(1),
+                        // PoE 2 Fracturing Orbs require a 4-mod Rare, so real Trade2 Fractured
+                        // starters almost always have 4–6 mods. Keep strict exact-affix,
+                        // Provenance::Fractured, non-crafted, Rare, and uncorrupted validation,
+                        // while suppressing direct Trade2 URLs (cannot separate pure vs hybrid).
+                        max_explicit_mods: None,
                         exact_rarity: Some("rare".to_owned()),
                         direct_trade_url_supported: false,
                         max_price_divine,
@@ -6422,6 +6442,7 @@ pub fn evaluate_copilot_step_cached(
             clickable_outcomes: Vec::new(),
             desecration_rankings: Vec::new(),
             divine_to_exalted: div_rate.max(1.0),
+            used_current_prices: false,
         }));
     }
 
@@ -6544,6 +6565,454 @@ pub fn evaluate_copilot_step(
     ))
 }
 
+fn strip_copilot_ilvl_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(" (ilvl ") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + " (ilvl ".len()..];
+        if let Some(close) = after.find(')') {
+            let num = &after[..close];
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push_str(" (ilvl ");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_copilot_ilvl_tags(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(" (ilvl ") {
+        let after = &rest[pos + " (ilvl ".len()..];
+        if let Some(close) = after.find(')') {
+            let num = &after[..close];
+            if !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(lvl) = num.parse::<u8>()
+            {
+                out.push(lvl);
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+fn is_collapsible_junk_diff(diff_en: &str, diff_ru: &str) -> bool {
+    diff_en.contains("Junk Prefix")
+        || diff_en.contains("Junk Suffix")
+        || diff_ru.contains("Мусорный префикс")
+        || diff_ru.contains("Мусорный суффикс")
+}
+
+fn format_ilvl_runs(sorted_unique: &[u8]) -> String {
+    if sorted_unique.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut run_start = sorted_unique[0];
+    let mut run_end = run_start;
+    let mut emitted_any = false;
+    for &v in &sorted_unique[1..] {
+        if v == run_end.saturating_add(1) {
+            run_end = v;
+        } else {
+            if emitted_any {
+                out.push_str(", ");
+            }
+            if run_start == run_end {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{run_start}"));
+            } else {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("{run_start}\u{2013}{run_end}"),
+                );
+            }
+            emitted_any = true;
+            run_start = v;
+            run_end = v;
+        }
+    }
+    if emitted_any {
+        out.push_str(", ");
+    }
+    if run_start == run_end {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{run_start}"));
+    } else {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{run_start}\u{2013}{run_end}"));
+    }
+    out
+}
+
+fn format_collapsed_junk_diff(
+    stripped_en: &str,
+    stripped_ru: &str,
+    ilvls: &[u8],
+) -> (String, String) {
+    let runs = format_ilvl_runs(ilvls);
+    let range_suffix = if runs.is_empty() {
+        String::new()
+    } else {
+        format!(" (ilvl {runs})")
+    };
+    let mut en = stripped_en.to_owned();
+    if en.contains("Junk Suffix") {
+        en = en.replacen("Junk Suffix", &format!("Any junk suffix{range_suffix}"), 1);
+    } else if en.contains("Junk Prefix") {
+        en = en.replacen("Junk Prefix", &format!("Any junk prefix{range_suffix}"), 1);
+    }
+    let mut ru = stripped_ru.to_owned();
+    if ru.contains("Мусорный суффикс") {
+        ru = ru.replacen(
+            "Мусорный суффикс",
+            &format!("Любой мусорный суффикс{range_suffix}"),
+            1,
+        );
+    } else if ru.contains("Мусорный префикс") {
+        ru = ru.replacen(
+            "Мусорный префикс",
+            &format!("Любой мусорный префикс{range_suffix}"),
+            1,
+        );
+    }
+    (en, ru)
+}
+
+fn describe_affix_disambiguator(
+    a: &CurrentAffixInput,
+    dto: Option<&WandCatalogDto>,
+) -> (String, String) {
+    let (prov_en, prov_ru) = match (a.provenance, a.is_crafted) {
+        (Provenance::Fractured, true) => (" [Fractured, Crafted]", " [Расколот, Крафт]"),
+        (Provenance::Fractured, false) => (" [Fractured]", " [Расколот]"),
+        (Provenance::Desecrated, _) => (" [Desecrated]", " [Осквернён]"),
+        (Provenance::Essence, _) | (_, true) => (" [Crafted]", " [Крафт]"),
+        (Provenance::Normal, false) => ("", ""),
+    };
+    let slot_opt = a.slot.map(|s| match s {
+        AffixSlot::Prefix => ("Prefix", "Префикс"),
+        AffixSlot::Suffix => ("Suffix", "Суффикс"),
+    });
+    if let Some(fam) = dto.and_then(|d| d.families.iter().find(|f| f.mod_group == a.mod_group)) {
+        let tag_hint = fam
+            .tags
+            .iter()
+            .find(|t| !t.eq_ignore_ascii_case("default"))
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        let en = format!("T{} {}{tag_hint}{prov_en}", a.tier, fam.label_en);
+        let ru = format!("T{} {}{tag_hint}{prov_ru}", a.tier, fam.label_ru);
+        return (en, ru);
+    }
+    let (slot_en, slot_ru) = slot_opt.map_or(("", ""), |(se, sr)| (se, sr));
+    let sp_en = if slot_en.is_empty() { "" } else { " " };
+    let sp_ru = if slot_ru.is_empty() { "" } else { " " };
+    (
+        format!("{slot_en}{sp_en}mod #{} T{}{prov_en}", a.mod_group, a.tier),
+        format!("{slot_ru}{sp_ru}мод #{} T{}{prov_ru}", a.mod_group, a.tier),
+    )
+}
+
+fn describe_item_flags_disambiguator(item: &CurrentItemInput) -> (String, String) {
+    let mut flags_en = vec![format!("{:?}", item.rarity)];
+    let mut flags_ru = vec![match item.rarity {
+        Rarity::Normal => "Обычный".to_owned(),
+        Rarity::Magic => "Магический".to_owned(),
+        Rarity::Rare => "Редкий".to_owned(),
+        Rarity::Unique => "Уникальный".to_owned(),
+    }];
+    if item.corrupted {
+        flags_en.push("Corrupted".to_owned());
+        flags_ru.push("Осквернённый".to_owned());
+    }
+    if item.mirrored {
+        flags_en.push("Mirrored".to_owned());
+        flags_ru.push("Отражённый".to_owned());
+    }
+    if item.astrid_socketed {
+        flags_en.push("Socketed".to_owned());
+        flags_ru.push("С гнездом".to_owned());
+    }
+    (flags_en.join(", "), flags_ru.join(", "))
+}
+
+/// Ensures every sub-outcome inside a collapsed junk group has visibly distinct `diff_en` and
+/// `diff_ru` even when multiple canonical states share the exact same `ilvl` (e.g., distinct tags,
+/// slots, provenance, or concrete mod families).
+fn disambiguate_duplicate_sub_outcomes(
+    members: &mut [(u32, CopilotOutcomeOption)],
+    dto: Option<&WandCatalogDto>,
+) {
+    type AffixKey = (u16, u8, Provenance, bool, AffixSpecial, Option<AffixSlot>);
+    let affix_key = |a: &CurrentAffixInput| -> AffixKey {
+        (
+            a.mod_group,
+            a.tier,
+            a.provenance,
+            a.is_crafted,
+            a.special,
+            a.slot,
+        )
+    };
+
+    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (idx, (_, opt)) in members.iter().enumerate() {
+        groups
+            .entry((opt.diff_en.clone(), opt.diff_ru.clone()))
+            .or_default()
+            .push(idx);
+    }
+
+    for idxs in groups.into_values() {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let member_keys: Vec<Vec<AffixKey>> = idxs
+            .iter()
+            .map(|&i| {
+                members[i]
+                    .1
+                    .next_item
+                    .as_ref()
+                    .map_or_else(Vec::new, |item| {
+                        item.affixes.iter().map(affix_key).collect()
+                    })
+            })
+            .collect();
+        let common: Vec<AffixKey> = member_keys
+            .first()
+            .map(|first| {
+                first
+                    .iter()
+                    .copied()
+                    .filter(|k| member_keys[1..].iter().all(|other| other.contains(k)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for &i in &idxs {
+            let (hint_en, hint_ru) = if let Some(item) = members[i].1.next_item.as_ref() {
+                let mut parts_en = Vec::new();
+                let mut parts_ru = Vec::new();
+                for a in &item.affixes {
+                    if !common.contains(&affix_key(a)) {
+                        let (he, hr) = describe_affix_disambiguator(a, dto);
+                        parts_en.push(he);
+                        parts_ru.push(hr);
+                    }
+                }
+                if parts_en.is_empty() {
+                    describe_item_flags_disambiguator(item)
+                } else {
+                    (parts_en.join(", "), parts_ru.join(", "))
+                }
+            } else {
+                (String::new(), String::new())
+            };
+            if !hint_en.is_empty() {
+                members[i].1.diff_en = format!("{} — {hint_en}", members[i].1.diff_en);
+                members[i].1.diff_ru = format!("{} — {hint_ru}", members[i].1.diff_ru);
+            }
+        }
+    }
+
+    // Final guarantee: if any two sub-outcomes still share identical `diff_en` or `diff_ru`,
+    // tag them with deterministic variant ordinals so no two rows ever look identical.
+    let mut en_counts: HashMap<String, usize> = HashMap::new();
+    let mut ru_counts: HashMap<String, usize> = HashMap::new();
+    for (_, opt) in members.iter() {
+        *en_counts.entry(opt.diff_en.clone()).or_insert(0) += 1;
+        *ru_counts.entry(opt.diff_ru.clone()).or_insert(0) += 1;
+    }
+    let mut en_seen: HashMap<String, usize> = HashMap::new();
+    let mut ru_seen: HashMap<String, usize> = HashMap::new();
+    for (_, opt) in members.iter_mut() {
+        let dup_en = en_counts.get(&opt.diff_en).copied().unwrap_or(0) > 1;
+        let dup_ru = ru_counts.get(&opt.diff_ru).copied().unwrap_or(0) > 1;
+        if dup_en {
+            let n = en_seen.entry(opt.diff_en.clone()).or_insert(0);
+            *n += 1;
+            opt.diff_en = format!("{} (#{n})", opt.diff_en);
+        }
+        if dup_ru {
+            let n = ru_seen.entry(opt.diff_ru.clone()).or_insert(0);
+            *n += 1;
+            opt.diff_ru = format!("{} (#{n})", opt.diff_ru);
+        }
+    }
+}
+
+/// Collapses junk Copilot outcomes that share the exact same `(is_goal, is_restart, next_action_id,
+/// non-junk diff)` BEFORE applying the final 16-card UI limit:
+/// - Keeps ALL goal + useful outcomes plus the top collapsed junk/restart groups up to 16 cards.
+/// - Identical canonical `next_state_id` across all merged variants -> direct 1-click transition
+///   (`next_item` preserved, `sub_outcomes: []`).
+/// - Differing canonical `next_state_id`s (e.g. distinct `ilvl` for Whittling) -> `next_item: None`
+///   with concrete, visibly distinct variants placed in `sub_outcomes` so the UI never silently
+///   jumps to a wrong state.
+#[allow(clippy::too_many_lines)]
+fn collapse_copilot_junk_outcomes(
+    raw_items: Vec<(u32, u8, CopilotOutcomeOption)>,
+    dto: Option<&WandCatalogDto>,
+) -> Vec<CopilotOutcomeOption> {
+    const MAX_UI_CARDS: usize = 16;
+    type CollapseKey = (bool, bool, bool, Option<String>, String, String);
+    enum Slot {
+        Direct {
+            is_priority: bool,
+            opt: Box<CopilotOutcomeOption>,
+        },
+        Group {
+            is_priority: bool,
+            stripped_en: String,
+            stripped_ru: String,
+            members: Vec<(u32, CopilotOutcomeOption)>,
+        },
+    }
+
+    let mut slots: Vec<Slot> = Vec::with_capacity(raw_items.len());
+    let mut group_pos: HashMap<CollapseKey, usize> = HashMap::new();
+
+    for (sid, priority_tier, opt) in raw_items {
+        // Trust solver-computed `priority_tier` (`0` = goal, `1` = useful/target progress,
+        // `2` = junk/restart) so combined outcomes like "target mod + junk suffix" stay in
+        // `priority_cards` and are NEVER truncated under the junk card budget.
+        let is_priority = opt.is_goal || (priority_tier <= 1 && !opt.is_restart);
+        if !opt.is_goal && !opt.is_restart && is_collapsible_junk_diff(&opt.diff_en, &opt.diff_ru) {
+            let stripped_en = strip_copilot_ilvl_tags(&opt.diff_en);
+            let stripped_ru = strip_copilot_ilvl_tags(&opt.diff_ru);
+            let key: CollapseKey = (
+                is_priority,
+                opt.is_goal,
+                opt.is_restart,
+                opt.next_action_id.clone(),
+                stripped_en.clone(),
+                stripped_ru.clone(),
+            );
+            if let Some(&idx) = group_pos.get(&key) {
+                if let Slot::Group { members, .. } = &mut slots[idx] {
+                    members.push((sid, opt));
+                }
+            } else {
+                let idx = slots.len();
+                group_pos.insert(key, idx);
+                slots.push(Slot::Group {
+                    is_priority,
+                    stripped_en,
+                    stripped_ru,
+                    members: vec![(sid, opt)],
+                });
+            }
+        } else {
+            slots.push(Slot::Direct {
+                is_priority,
+                opt: Box::new(opt),
+            });
+        }
+    }
+
+    let mut priority_cards: Vec<CopilotOutcomeOption> = Vec::new();
+    let mut junk_cards: Vec<CopilotOutcomeOption> = Vec::new();
+    for slot in slots {
+        match slot {
+            Slot::Direct { is_priority, opt } => {
+                if is_priority {
+                    priority_cards.push(*opt);
+                } else {
+                    junk_cards.push(*opt);
+                }
+            }
+            Slot::Group {
+                is_priority,
+                stripped_en,
+                stripped_ru,
+                mut members,
+            } => {
+                if members.len() == 1 {
+                    if let Some((_, single)) = members.pop() {
+                        if is_priority {
+                            priority_cards.push(single);
+                        } else {
+                            junk_cards.push(single);
+                        }
+                    }
+                    continue;
+                }
+                let first_sid = members[0].0;
+                let all_same_state = members.iter().all(|(sid, _)| *sid == first_sid);
+                let total_prob: f64 = members
+                    .iter()
+                    .map(|(_, m)| m.probability_pct)
+                    .sum::<f64>()
+                    .clamp(0.0, 100.0);
+                let mut ilvls: Vec<u8> = Vec::new();
+                for (_, m) in &members {
+                    ilvls.extend(extract_copilot_ilvl_tags(&m.diff_ru));
+                }
+                ilvls.sort_unstable();
+                ilvls.dedup();
+                let (diff_en, diff_ru) =
+                    format_collapsed_junk_diff(&stripped_en, &stripped_ru, &ilvls);
+                let rep = members[0].1.clone();
+                let (label_en, label_ru) = format_collapsed_junk_diff(
+                    &strip_copilot_ilvl_tags(&rep.label_en),
+                    &strip_copilot_ilvl_tags(&rep.label_ru),
+                    &ilvls,
+                );
+                let (next_item, sub_outcomes) = if all_same_state {
+                    (rep.next_item, Vec::new())
+                } else {
+                    members.sort_unstable_by(|a, b| {
+                        b.1.probability_pct
+                            .total_cmp(&a.1.probability_pct)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    disambiguate_duplicate_sub_outcomes(&mut members, dto);
+                    (None, members.into_iter().map(|(_, m)| m).collect())
+                };
+                let card = CopilotOutcomeOption {
+                    label_en,
+                    label_ru,
+                    diff_en,
+                    diff_ru,
+                    probability_pct: total_prob,
+                    is_goal: rep.is_goal,
+                    is_restart: rep.is_restart,
+                    next_item,
+                    next_action_id: rep.next_action_id,
+                    next_action_en: rep.next_action_en,
+                    next_action_ru: rep.next_action_ru,
+                    next_icon_files: rep.next_icon_files,
+                    sub_outcomes,
+                };
+                if is_priority {
+                    priority_cards.push(card);
+                } else {
+                    junk_cards.push(card);
+                }
+            }
+        }
+    }
+
+    junk_cards.sort_unstable_by(|a, b| {
+        b.probability_pct
+            .total_cmp(&a.probability_pct)
+            .then_with(|| a.diff_en.cmp(&b.diff_en))
+    });
+    let junk_budget = MAX_UI_CARDS.saturating_sub(priority_cards.len());
+    junk_cards.truncate(junk_budget);
+    priority_cards.extend(junk_cards);
+    priority_cards
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn format_copilot_step_response(
     eval: CopilotStepEvaluation,
@@ -6572,6 +7041,7 @@ fn format_copilot_step_response(
             clickable_outcomes: Vec::new(),
             desecration_rankings: Vec::new(),
             divine_to_exalted: div_rate,
+            used_current_prices: false,
         };
     }
 
@@ -6617,10 +7087,11 @@ fn format_copilot_step_response(
             .map_or(1, |t| t.tier)
     };
 
-    let clickable_outcomes: Vec<CopilotOutcomeOption> = eval
+    let raw_clickable_outcomes: Vec<(u32, u8, CopilotOutcomeOption)> = eval
         .outcomes
         .into_iter()
         .map(|o| {
+            let next_state_id = o.next_state_id;
             let next_item = if o.is_goal || o.is_restart {
                 // Goal completes the craft; Restart transitions to HUB_MARKET purchase (never a free base).
                 None
@@ -6705,20 +7176,28 @@ fn format_copilot_step_response(
             } else {
                 Vec::new()
             };
-            CopilotOutcomeOption {
-                label_en: o.summary_en,
-                label_ru: o.summary_ru,
-                probability_pct: (o.probability * 100.0).clamp(0.0, 100.0),
-                is_goal: o.is_goal,
-                is_restart: o.is_restart,
-                next_item,
-                next_action_id: o.next_action_id,
-                next_action_en: o.next_action_en,
-                next_action_ru: o.next_action_ru,
-                next_icon_files,
-            }
+            (
+                next_state_id,
+                o.priority_tier,
+                CopilotOutcomeOption {
+                    label_en: o.summary_en,
+                    label_ru: o.summary_ru,
+                    diff_en: o.diff_en,
+                    diff_ru: o.diff_ru,
+                    probability_pct: (o.probability * 100.0).clamp(0.0, 100.0),
+                    is_goal: o.is_goal,
+                    is_restart: o.is_restart,
+                    next_item,
+                    next_action_id: o.next_action_id,
+                    next_action_en: o.next_action_en,
+                    next_action_ru: o.next_action_ru,
+                    next_icon_files,
+                    sub_outcomes: Vec::new(),
+                },
+            )
         })
         .collect();
+    let clickable_outcomes = collapse_copilot_junk_outcomes(raw_clickable_outcomes, Some(dto));
 
     let desecration_rankings: Vec<CopilotDesecrationRank> = eval
         .desecration_evals
@@ -6803,6 +7282,7 @@ fn format_copilot_step_response(
         clickable_outcomes,
         desecration_rankings,
         divine_to_exalted: div_rate,
+        used_current_prices: false,
     }
 }
 
@@ -10082,6 +10562,7 @@ mod tests {
             slot: AffixSlot::Prefix,
             tags: vec![],
             is_desecrated: false,
+            can_desecrate: true,
             primary_stat_id: "base_maximum_life".to_owned(),
             compatible_base_ids: vec![1],
             tiers: vec![],
@@ -11555,7 +12036,8 @@ Socket-bound: +15% increased Spell Damage (rune)
         let filters =
             build_break_even_trade_filters(&be_list, "Withered Wand", 82, 120.0, &dto, &req);
 
-        // 1. Symbolic `fractured_mod_*`: exact 1-mod Fractured Rare + T2 min/max + direct URL suppressed.
+        // 1. Symbolic `fractured_mod_*`: real 4–6-mod Fractured Rare allowed (`max_explicit_mods: None`)
+        //    with T2 min/max + strict Rare/uncorrupted/fractured/expected_affixes + direct URL suppressed.
         let frac = filters
             .get(&format!("fractured_mod_{}", cast_fam.mod_group))
             .unwrap();
@@ -11563,14 +12045,21 @@ Socket-bound: +15% increased Spell Damage (rune)
         assert_eq!(frac.exact_rarity.as_deref(), Some("rare"));
         assert!(frac.fractured_only);
         assert!(frac.require_uncorrupted);
-        assert_eq!(frac.max_explicit_mods, Some(1));
+        assert_eq!(frac.max_explicit_mods, None);
         assert!(
             !frac.direct_trade_url_supported,
-            "1-mod Fractured Rare cannot enforce <= 1 explicit mod in a direct Trade2 URL"
+            "fractured_mod_* must suppress direct Trade2 URL (cannot distinguish pure vs hybrid/crafted)"
         );
         assert_eq!(frac.stat_filters.len(), 1);
         assert_eq!(frac.stat_filters[0].min, Some(t2_min));
         assert_eq!(frac.stat_filters[0].max, Some(t2_max));
+        assert_eq!(frac.expected_affixes.len(), 1);
+        assert!(frac.expected_affixes[0].require_fractured);
+        assert_eq!(
+            frac.expected_affixes[0].expected_provenance,
+            Some(Provenance::Fractured)
+        );
+        assert!(!frac.expected_affixes[0].expected_is_crafted);
 
         // 2. Magic 1-mod T2 Cast Speed: carries both min & max bounds and rejects T1 overshoot.
         let m1 = filters
@@ -11581,7 +12070,9 @@ Socket-bound: +15% increased Spell Damage (rune)
         assert_eq!(m1.stat_filters[0].max, Some(t2_max));
         assert!(!m1.direct_trade_url_supported);
 
-        // 3. Verify `filter_listings_by_shape` built from `frac` rejects BOTH T1 overshoot & 6-mod Rare.
+        // 3. Verify `filter_listings_by_shape` + `listing_matches_expected_affixes` built from `frac`:
+        //    - Accepts a real 4-mod Fractured Rare with the right T2 fractured mod
+        //    - Rejects T1 overshoot, corrupted, crafted-fractured, and non-rare items!
         let shape = poe2_market::TradeLotShapeFilter {
             exact_rarity: frac.exact_rarity.clone(),
             require_uncorrupted: frac.require_uncorrupted,
@@ -11589,8 +12080,12 @@ Socket-bound: +15% increased Spell Damage (rune)
             require_fractured: frac.fractured_only,
             required_stat_filters: frac.stat_filters.clone(),
         };
-        let make_lot =
-            |id: &str, frac_val: i32, extra_explicit: usize| poe2_market::TradeListingPreview {
+        let make_lot = |id: &str,
+                        frac_val: i32,
+                        extra_explicit: usize,
+                        corrupted: bool,
+                        crafted_frac: bool| {
+            poe2_market::TradeListingPreview {
                 listing_id: id.to_owned(),
                 item_name: id.to_owned(),
                 base_type: "Withered Wand".to_owned(),
@@ -11598,7 +12093,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 identified: true,
                 ilvl: 82,
                 fractured: true,
-                corrupted: false,
+                corrupted,
                 mirrored: false,
                 price: Some(poe2_market::TradePrice {
                     amount: 1.0,
@@ -11611,11 +12106,17 @@ Socket-bound: +15% increased Spell Damage (rune)
                 enchant_mods: Vec::new(),
                 rune_mods: Vec::new(),
                 crafted_mods: Vec::new(),
-                explicit_mods: (0..extra_explicit)
-                    .map(|i| format!("+{} to Intelligence", 10 + i))
-                    .collect(),
+                explicit_mods: [
+                    "+32 to Intelligence",
+                    "+140 to Maximum Mana",
+                    "65% increased Mana Regeneration Rate",
+                ]
+                .into_iter()
+                .take(extra_explicit)
+                .map(str::to_owned)
+                .collect(),
                 fractured_mod_groups: Vec::new(),
-                fractured_mod_crafted: Vec::new(),
+                fractured_mod_crafted: vec![crafted_frac],
                 desecrated_mod_groups: Vec::new(),
                 crafted_mod_groups: Vec::new(),
                 explicit_mod_groups: Vec::new(),
@@ -11625,19 +12126,592 @@ Socket-bound: +15% increased Spell Damage (rune)
                 astrid_socketed: false,
                 granted_skills: Vec::new(),
                 seller_account: None,
-            };
+            }
+        };
         let t2_val = t2.stats[0].min;
         let t1_val = t1.stats[0].max;
-        let kept = poe2_market::filter_listings_by_shape(
+        let shape_kept = poe2_market::filter_listings_by_shape(
             vec![
-                make_lot("ok-1mod-t2", t2_val, 0),
-                make_lot("reject-t1-overshoot", t1_val, 0),
-                make_lot("reject-6mod-rare", t2_val, 5),
+                make_lot("ok-4mod-t2", t2_val, 3, false, false),
+                make_lot("reject-t1-overshoot", t1_val, 3, false, false),
+                make_lot("reject-corrupted", t2_val, 3, true, false),
+                make_lot("crafted-frac-candidate", t2_val, 3, false, true),
             ],
             &shape,
         );
+        let kept: Vec<_> = shape_kept
+            .into_iter()
+            .filter(|lot| listing_matches_expected_affixes(lot, &frac.expected_affixes, &dto))
+            .collect();
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].listing_id, "ok-1mod-t2");
+        assert_eq!(kept[0].listing_id, "ok-4mod-t2");
+    }
+
+    #[test]
+    fn resolve_action_icons_for_class_handles_10000_nested_hinekora_prefixes_safely() {
+        let mut icons = HashMap::new();
+        icons.insert("hinekoras-lock".to_owned(), "lock.png".to_owned());
+        icons.insert("exalted-orb".to_owned(), "exalt.png".to_owned());
+        let nested = format!("{}exalt", "hinekora_lock_".repeat(10_000));
+        let resolved = resolve_action_icons_for_class(&nested, "Wand", &icons, Some("wand.png"));
+        assert_eq!(
+            resolved,
+            vec!["lock.png".to_owned(), "exalt.png".to_owned()]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn collapse_copilot_junk_outcomes_direct_vs_sub_outcomes_and_can_desecrate_flag() {
+        let dummy_item = |tier: u8| CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: 23,
+                tier,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: None,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: None,
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        };
+        let make_opt = |diff_en: &str, diff_ru: &str, prob: f64, next_act: &str, tier: u8| {
+            CopilotOutcomeOption {
+                label_en: format!("Rare [{diff_en}]"),
+                label_ru: format!("Редкий [{diff_ru}]"),
+                diff_en: diff_en.to_owned(),
+                diff_ru: diff_ru.to_owned(),
+                probability_pct: prob,
+                is_goal: false,
+                is_restart: false,
+                next_item: Some(dummy_item(tier)),
+                next_action_id: Some(next_act.to_owned()),
+                next_action_en: Some(next_act.to_owned()),
+                next_action_ru: Some(next_act.to_owned()),
+                next_icon_files: Vec::new(),
+                sub_outcomes: Vec::new(),
+            }
+        };
+
+        // 1. Different canonical states (`ilvl 52, 64, 79`) -> collapsed with `next_item: None`
+        //    and all 3 concrete variants in `sub_outcomes`, preserving target hit at index 0!
+        let target_opt = CopilotOutcomeOption {
+            label_en: "Rare [T1 Cast Speed]".to_owned(),
+            label_ru: "Редкий [T1 Скорость сотворения чар]".to_owned(),
+            diff_en: "+ T1 Cast Speed".to_owned(),
+            diff_ru: "+ T1 Скорость сотворения чар".to_owned(),
+            probability_pct: 4.5,
+            is_goal: false,
+            is_restart: false,
+            next_item: Some(dummy_item(1)),
+            next_action_id: Some("exalt".to_owned()),
+            next_action_en: Some("Exalted Orb".to_owned()),
+            next_action_ru: Some("Сфера возвышения".to_owned()),
+            next_icon_files: Vec::new(),
+            sub_outcomes: Vec::new(),
+        };
+        let collapsed_diff = collapse_copilot_junk_outcomes(
+            vec![
+                (100, 1, target_opt),
+                (
+                    201,
+                    2,
+                    make_opt(
+                        "+ Junk Suffix (ilvl 52)",
+                        "+ Мусорный суффикс (ilvl 52)",
+                        10.0,
+                        "whittling_chaos",
+                        5,
+                    ),
+                ),
+                (
+                    202,
+                    2,
+                    make_opt(
+                        "+ Junk Suffix (ilvl 64)",
+                        "+ Мусорный суффикс (ilvl 64)",
+                        15.0,
+                        "whittling_chaos",
+                        4,
+                    ),
+                ),
+                (
+                    203,
+                    2,
+                    make_opt(
+                        "+ Junk Suffix (ilvl 79)",
+                        "+ Мусорный суффикс (ilvl 79)",
+                        12.5,
+                        "whittling_chaos",
+                        3,
+                    ),
+                ),
+            ],
+            None,
+        );
+        assert_eq!(collapsed_diff.len(), 2);
+        assert_eq!(collapsed_diff[0].diff_en, "+ T1 Cast Speed");
+        assert!(collapsed_diff[0].next_item.is_some());
+        assert!(collapsed_diff[0].sub_outcomes.is_empty());
+
+        let junk_group = &collapsed_diff[1];
+        assert!((junk_group.probability_pct - 37.5).abs() < 1e-9);
+        assert_eq!(
+            junk_group.diff_ru,
+            "+ Любой мусорный суффикс (ilvl 52, 64, 79)"
+        );
+        assert_eq!(junk_group.diff_en, "+ Any junk suffix (ilvl 52, 64, 79)");
+        assert!(
+            junk_group.next_item.is_none(),
+            "differing canonical ilvl states must NOT silently pick one state"
+        );
+        assert_eq!(junk_group.sub_outcomes.len(), 3);
+        assert!((junk_group.sub_outcomes[0].probability_pct - 15.0).abs() < 1e-9);
+
+        // 2. Identical canonical `next_state_id` -> direct 1-click transition (`next_item: Some`, `sub_outcomes: []`).
+        let collapsed_same = collapse_copilot_junk_outcomes(
+            vec![
+                (
+                    300,
+                    2,
+                    make_opt("+ Junk Suffix", "+ Мусорный суффикс", 20.0, "chaos", 5),
+                ),
+                (
+                    300,
+                    2,
+                    make_opt("+ Junk Suffix", "+ Мусорный суффикс", 15.0, "chaos", 5),
+                ),
+            ],
+            None,
+        );
+        assert_eq!(collapsed_same.len(), 1);
+        assert!((collapsed_same[0].probability_pct - 35.0).abs() < 1e-9);
+        assert!(collapsed_same[0].next_item.is_some());
+        assert!(collapsed_same[0].sub_outcomes.is_empty());
+
+        // 3. `WandModFamilyDto::can_desecrate`: `true` for normal/desecrated, `false` for essence-only.
+        let mut cat = poe2_data::build_fallback_wand_catalog();
+        cat.mods.push(ModRecord {
+            id: "EssenceOnlyWandTestMod".to_owned(),
+            name_en: "of Essence Only".to_owned(),
+            name_ru: Some("Сущностный тест".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 50,
+            families: vec!["EssenceOnlyTestFamily".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "essence_only_test_stat_+".to_owned(),
+                min: 10,
+                max: 20,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            }],
+            is_essence_only: true,
+            spawn_level_override: 0,
+        });
+        cat.essences.push(poe2_data::EssenceRecord {
+            base_item_id: "EssenceTestBase".to_owned(),
+            name_en: "Essence of Test".to_owned(),
+            name_ru: None,
+            tier: 3,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        cat.essence_mods.push(poe2_data::EssenceModRecord {
+            essence_base_item_id: "EssenceTestBase".to_owned(),
+            target_category_id: "Wand".to_owned(),
+            target_item_classes: vec!["Wand".to_owned()],
+            mod_id: Some("EssenceOnlyWandTestMod".to_owned()),
+            display_mod_id: None,
+            text_en: "Essence test".to_owned(),
+            text_ru: None,
+            outcome_mod_ids: vec!["EssenceOnlyWandTestMod".to_owned()],
+            outcome_mod_weights: None,
+        });
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &cat, &[], &prices, Path::new("."));
+        let normal_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id.contains("cast_speed"))
+            .unwrap();
+        assert!(normal_fam.can_desecrate);
+        let ess_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "essence_only_test_stat_+")
+            .unwrap();
+        assert!(!ess_fam.can_desecrate);
+        assert!(ess_fam.tiers.iter().all(|t| !t.can_desecrate));
+        assert!(normal_fam.tiers.iter().all(|t| t.can_desecrate));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn copilot_junk_collapsing_preserves_24_variants_discontinuous_ilvl_runs_and_distinct_sub_outcomes()
+     {
+        let make_item = |mod_group: u16, tier: u8, prov: Provenance| CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group,
+                tier,
+                roll_class: 0,
+                provenance: prov,
+                rolled_value: None,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: None,
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        };
+        let target_opt = CopilotOutcomeOption {
+            label_en: "Rare [T1 Cast Speed]".to_owned(),
+            label_ru: "Редкий [T1 Скорость сотворения чар]".to_owned(),
+            diff_en: "+ T1 Cast Speed".to_owned(),
+            diff_ru: "+ T1 Скорость сотворения чар".to_owned(),
+            probability_pct: 4.0,
+            is_goal: false,
+            is_restart: false,
+            next_item: Some(make_item(10, 1, Provenance::Normal)),
+            next_action_id: Some("exalt".to_owned()),
+            next_action_en: Some("Exalted Orb".to_owned()),
+            next_action_ru: Some("Сфера возвышения".to_owned()),
+            next_icon_files: Vec::new(),
+            sub_outcomes: Vec::new(),
+        };
+
+        // 1 useful outcome (4%) + 24 junk variants (4% each = 96%) spanning ilvl 52..=75,
+        // with ilvl 64 taking a DIFFERENT next action (`annul` instead of `whittling_chaos`).
+        let mut raw = vec![(100u32, 1u8, target_opt)];
+        for (idx, ilvl) in (52u8..=75u8).enumerate() {
+            let next_act = if ilvl == 64 {
+                "annul"
+            } else {
+                "whittling_chaos"
+            };
+            raw.push((
+                200 + idx as u32,
+                2u8,
+                CopilotOutcomeOption {
+                    label_en: format!("Rare [Junk Suffix (ilvl {ilvl})]"),
+                    label_ru: format!("Редкий [Мусорный суффикс (ilvl {ilvl})]"),
+                    diff_en: format!("+ Junk Suffix (ilvl {ilvl})"),
+                    diff_ru: format!("+ Мусорный суффикс (ilvl {ilvl})"),
+                    probability_pct: 4.0,
+                    is_goal: false,
+                    is_restart: false,
+                    next_item: Some(make_item(23, 5, Provenance::Normal)),
+                    next_action_id: Some(next_act.to_owned()),
+                    next_action_en: Some(next_act.to_owned()),
+                    next_action_ru: Some(next_act.to_owned()),
+                    next_icon_files: Vec::new(),
+                    sub_outcomes: Vec::new(),
+                },
+            ));
+        }
+
+        let collapsed = collapse_copilot_junk_outcomes(raw, None);
+        assert_eq!(collapsed.len(), 3, "1 useful + 2 collapsed junk groups");
+        assert_eq!(collapsed[0].diff_en, "+ T1 Cast Speed");
+        assert!((collapsed[0].probability_pct - 4.0).abs() < 1e-9);
+
+        let main_junk = &collapsed[1];
+        assert!(
+            (main_junk.probability_pct - 92.0).abs() < 1e-9,
+            "all 23 whittling junk variants must sum to 92% (not truncated at 15!)"
+        );
+        assert_eq!(
+            main_junk.diff_en,
+            "+ Any junk suffix (ilvl 52\u{2013}63, 65\u{2013}75)"
+        );
+        assert_eq!(
+            main_junk.diff_ru,
+            "+ Любой мусорный суффикс (ilvl 52\u{2013}63, 65\u{2013}75)"
+        );
+        assert_eq!(main_junk.sub_outcomes.len(), 23);
+
+        let gap_junk = &collapsed[2];
+        assert!((gap_junk.probability_pct - 4.0).abs() < 1e-9);
+        assert_eq!(gap_junk.diff_en, "+ Junk Suffix (ilvl 64)");
+        assert_eq!(gap_junk.next_action_id.as_deref(), Some("annul"));
+
+        let total_junk_prob = main_junk.probability_pct + gap_junk.probability_pct;
+        assert!(
+            (total_junk_prob - 96.0).abs() < 1e-9,
+            "100% of all 24 junk variants must be preserved (got {total_junk_prob})"
+        );
+
+        // Two distinct canonical states with the SAME ilvl (64) inside one collapsed group MUST
+        // produce visibly distinct `diff_en` and `diff_ru` on their `sub_outcomes`.
+        let cat = poe2_data::build_fallback_wand_catalog();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &cat, &[], &prices, Path::new("."));
+        let mg_a = dto.families[0].mod_group;
+        let mg_b = dto.families[1].mod_group;
+        let same_ilvl_collapsed = collapse_copilot_junk_outcomes(
+            vec![
+                (
+                    501,
+                    2,
+                    CopilotOutcomeOption {
+                        label_en: "Rare [Junk Suffix (ilvl 64)]".to_owned(),
+                        label_ru: "Редкий [Мусорный суффикс (ilvl 64)]".to_owned(),
+                        diff_en: "+ Junk Suffix (ilvl 64)".to_owned(),
+                        diff_ru: "+ Мусорный суффикс (ilvl 64)".to_owned(),
+                        probability_pct: 30.0,
+                        is_goal: false,
+                        is_restart: false,
+                        next_item: Some(make_item(mg_a, 3, Provenance::Normal)),
+                        next_action_id: Some("whittling_chaos".to_owned()),
+                        next_action_en: Some("Whittling".to_owned()),
+                        next_action_ru: Some("Whittling".to_owned()),
+                        next_icon_files: Vec::new(),
+                        sub_outcomes: Vec::new(),
+                    },
+                ),
+                (
+                    502,
+                    2,
+                    CopilotOutcomeOption {
+                        label_en: "Rare [Junk Suffix (ilvl 64)]".to_owned(),
+                        label_ru: "Редкий [Мусорный суффикс (ilvl 64)]".to_owned(),
+                        diff_en: "+ Junk Suffix (ilvl 64)".to_owned(),
+                        diff_ru: "+ Мусорный суффикс (ilvl 64)".to_owned(),
+                        probability_pct: 20.0,
+                        is_goal: false,
+                        is_restart: false,
+                        next_item: Some(make_item(mg_b, 4, Provenance::Normal)),
+                        next_action_id: Some("whittling_chaos".to_owned()),
+                        next_action_en: Some("Whittling".to_owned()),
+                        next_action_ru: Some("Whittling".to_owned()),
+                        next_icon_files: Vec::new(),
+                        sub_outcomes: Vec::new(),
+                    },
+                ),
+            ],
+            Some(&dto),
+        );
+        assert_eq!(same_ilvl_collapsed.len(), 1);
+        let subs = &same_ilvl_collapsed[0].sub_outcomes;
+        assert_eq!(subs.len(), 2);
+        assert_ne!(
+            subs[0].diff_en, subs[1].diff_en,
+            "same-ilvl sub-outcomes must have distinct diff_en"
+        );
+        assert_ne!(
+            subs[0].diff_ru, subs[1].diff_ru,
+            "same-ilvl sub-outcomes must have distinct diff_ru"
+        );
+
+        // Solver `priority_tier == 1` ("target mod + junk suffix") MUST stay in priority_cards
+        // even when 20 distinct `priority_tier == 2` junk groups fill the 16-card UI budget.
+        let mut mixed_raw: Vec<(u32, u8, CopilotOutcomeOption)> = Vec::new();
+        for i in 0..20u32 {
+            mixed_raw.push((
+                600 + i,
+                2,
+                CopilotOutcomeOption {
+                    label_en: format!("Rare [Junk Suffix (ilvl {})]", 50 + i),
+                    label_ru: format!("Редкий [Мусорный суффикс (ilvl {})]", 50 + i),
+                    diff_en: format!("+ Junk Suffix (ilvl {})", 50 + i),
+                    diff_ru: format!("+ Мусорный суффикс (ilvl {})", 50 + i),
+                    probability_pct: 4.0,
+                    is_goal: false,
+                    is_restart: false,
+                    next_item: Some(make_item(mg_a, 3, Provenance::Normal)),
+                    next_action_id: Some(format!("act_{i}")),
+                    next_action_en: Some(format!("Act {i}")),
+                    next_action_ru: Some(format!("Ход {i}")),
+                    next_icon_files: Vec::new(),
+                    sub_outcomes: Vec::new(),
+                },
+            ));
+        }
+        mixed_raw.push((
+            700,
+            1,
+            CopilotOutcomeOption {
+                label_en: "Rare [T1 Cast Speed, Junk Suffix (ilvl 55)]".to_owned(),
+                label_ru: "Редкий [T1 Скорость сотворения чар, Мусорный суффикс (ilvl 55)]"
+                    .to_owned(),
+                diff_en: "+ T1 Cast Speed, + Junk Suffix (ilvl 55)".to_owned(),
+                diff_ru: "+ T1 Скорость сотворения чар, + Мусорный суффикс (ilvl 55)".to_owned(),
+                probability_pct: 0.5,
+                is_goal: false,
+                is_restart: false,
+                next_item: Some(make_item(mg_b, 1, Provenance::Normal)),
+                next_action_id: Some("whittling_chaos".to_owned()),
+                next_action_en: Some("Whittling".to_owned()),
+                next_action_ru: Some("Whittling".to_owned()),
+                next_icon_files: Vec::new(),
+                sub_outcomes: Vec::new(),
+            },
+        ));
+        let mixed_out = collapse_copilot_junk_outcomes(mixed_raw, None);
+        assert_eq!(mixed_out.len(), 16);
+        assert!(
+            mixed_out[0].diff_en.contains("T1 Cast Speed"),
+            "solver priority_tier=1 'target + junk' must rank first and never be dropped by junk budget"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn per_tier_can_desecrate_matches_solver_desecration_weight_and_bone_tier_floors() {
+        let mut cat = poe2_data::build_fallback_wand_catalog();
+        // Create a mixed family with 1 normal tier (can desecrate) and 1 essence-only tier
+        // (cannot desecrate, higher roll so it becomes T1 while normal becomes T2).
+        cat.mods.push(ModRecord {
+            id: "MixedFamEssenceT1".to_owned(),
+            name_en: "of Essence Spike".to_owned(),
+            name_ru: Some("Сущностный пик".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 65,
+            families: vec!["MixedDesecFamily".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "mixed_desec_test_stat_+".to_owned(),
+                min: 40,
+                max: 50,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            }],
+            is_essence_only: true,
+            spawn_level_override: 0,
+        });
+        cat.mods.push(ModRecord {
+            id: "MixedFamNormalT2".to_owned(),
+            name_en: "of Normal Roll".to_owned(),
+            name_ru: Some("Обычный ролл".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 30,
+            families: vec!["MixedDesecFamily".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "mixed_desec_test_stat_+".to_owned(),
+                min: 10,
+                max: 20,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 500,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        cat.essences.push(poe2_data::EssenceRecord {
+            base_item_id: "MixedEssBase".to_owned(),
+            name_en: "Essence of Mixed".to_owned(),
+            name_ru: None,
+            tier: 3,
+            is_perfect: false,
+            dds_icon: None,
+        });
+        cat.essence_mods.push(poe2_data::EssenceModRecord {
+            essence_base_item_id: "MixedEssBase".to_owned(),
+            target_category_id: "Wand".to_owned(),
+            target_item_classes: vec!["Wand".to_owned()],
+            mod_id: Some("MixedFamEssenceT1".to_owned()),
+            display_mod_id: None,
+            text_en: "Mixed essence".to_owned(),
+            text_ru: None,
+            outcome_mod_ids: vec!["MixedFamEssenceT1".to_owned()],
+            outcome_mod_weights: None,
+        });
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &cat, &[], &prices, Path::new("."));
+        let mixed = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "mixed_desec_test_stat_+")
+            .unwrap();
+        assert!(mixed.can_desecrate, "family has one desecratable tier");
+        let t1_ess = mixed
+            .tiers
+            .iter()
+            .find(|t| t.mod_id == "MixedFamEssenceT1")
+            .unwrap();
+        let t2_norm = mixed
+            .tiers
+            .iter()
+            .find(|t| t.mod_id == "MixedFamNormalT2")
+            .unwrap();
+        assert!(
+            !t1_ess.can_desecrate,
+            "essence-only tier must expose can_desecrate == false"
+        );
+        assert!(
+            t2_norm.can_desecrate,
+            "normal tier must expose can_desecrate == true"
+        );
+
+        // Verify parity with solver `CraftPool` `desecration_weight > 0.0`.
+        let mut req: SolveRequest = serde_json::from_str("{}").unwrap();
+        req.item_class = Some("Wand".to_owned());
+        req.ilvl = 82;
+        req.required = vec![SolveModReqInput {
+            mod_group: mixed.mod_group,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: None,
+        }];
+        let (pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            dto.bases[0].base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let pool_fam = pool
+            .families
+            .iter()
+            .find(|f| f.mod_group == mixed.mod_group)
+            .unwrap();
+        for dto_tier in &mixed.tiers {
+            let pool_tier = pool_fam
+                .tiers
+                .iter()
+                .find(|t| t.tier == dto_tier.tier)
+                .unwrap();
+            assert_eq!(
+                dto_tier.can_desecrate,
+                pool_tier.desecration_weight > 0.0,
+                "WandModTierDto::can_desecrate must match solver desecration_weight > 0.0"
+            );
+        }
+
+        // Verify exact `BoneTier` floor parity with `poe2-core`.
+        assert_eq!(poe2_core::BoneTier::Gnawed.min_mod_level(), 0);
+        assert_eq!(poe2_core::BoneTier::Gnawed.max_item_ilvl(), Some(64));
+        assert_eq!(poe2_core::BoneTier::Preserved.min_mod_level(), 0);
+        assert_eq!(poe2_core::BoneTier::Preserved.max_item_ilvl(), None);
+        assert_eq!(poe2_core::BoneTier::Ancient.min_mod_level(), 40);
+        assert_eq!(poe2_core::BoneTier::Ancient.max_item_ilvl(), None);
     }
 
     #[test]

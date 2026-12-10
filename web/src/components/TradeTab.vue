@@ -65,11 +65,16 @@ const activeRequireUncorrupted = ref(false);
 const activeMaxExplicitMods = ref<number | undefined>(undefined);
 const activeExactRarity = ref<string | undefined>(undefined);
 const activeDirectUrlSupported = ref(true);
+const isDirectTradeUrlBlocked = computed(
+  () =>
+    !activeDirectUrlSupported.value ||
+    activeExpectedAffixes.value.length > 0 ||
+    preview.value?.direct_trade_url_supported === false,
+);
 const canShowDirectTradeUrl = computed(
   () =>
-    activeDirectUrlSupported.value &&
-    activeExpectedAffixes.value.length === 0 &&
-    preview.value?.direct_trade_url_supported !== false,
+    !isDirectTradeUrlBlocked.value &&
+    Boolean(preview.value?.search_id && preview.value?.browser_url),
 );
 
 const syncing = ref(false);
@@ -188,6 +193,77 @@ function clearStarterShapeConstraints(): void {
   activeDirectUrlSupported.value = true;
 }
 
+function clearActiveBreakEvenAndInvalidate(): void {
+  clearStarterShapeConstraints();
+  overrideTradeCategory.value = null;
+  rarityFilter.value = '';
+  fracturedMinValue.value = null;
+  tradePreviewSeq += 1;
+  searching.value = false;
+  preview.value = null;
+  tradeError.value = '';
+}
+
+function onClassSelectChange(classId: string): void {
+  clearActiveBreakEvenAndInvalidate();
+  emit('select-class', classId);
+}
+
+function isFracturedRareWithExtraMods(lot: TradeListingPreview): boolean {
+  return (
+    (lot.fractured || lot.fractured_mods.length > 0) &&
+    lot.rarity.trim().toLowerCase() === 'rare' &&
+    lot.explicit_mods.length > 0
+  );
+}
+
+interface AtomicBreakEvenInput {
+  tradeCategory: string | null;
+  baseName: string;
+  rarity: string;
+  minIlvl: number;
+  fracturedOnly: boolean;
+  fracturedMod: string;
+  fracturedMinValue: number | null;
+  maxPriceDiv: number | null;
+  statFilters: TradeStatFilter[];
+  expectedAffixes: ExpectedTradeAffixDto[];
+  requireUncorrupted: boolean;
+  maxExplicitMods: number | undefined;
+  exactRarity: string | undefined;
+  directTradeUrlSupported: boolean;
+}
+
+function applyBreakEvenFilterAtomic(next: AtomicBreakEvenInput): void {
+  hydratingFilters = true;
+  try {
+    tradePreviewSeq += 1;
+    preview.value = null;
+    tradeError.value = '';
+    overrideTradeCategory.value = next.tradeCategory;
+    baseName.value = next.baseName;
+    rarityFilter.value = next.rarity;
+    minIlvl.value = next.minIlvl;
+    fracturedOnly.value = next.fracturedOnly;
+    fracturedModHint.value = next.fracturedMod;
+    fracturedMinValue.value = next.fracturedMinValue;
+    maxPriceDiv.value = next.maxPriceDiv;
+    activeStatFilters.value = [...next.statFilters];
+    activeExpectedAffixes.value = [...next.expectedAffixes];
+    activeRequireUncorrupted.value = next.requireUncorrupted;
+    activeMaxExplicitMods.value = next.maxExplicitMods;
+    activeExactRarity.value = next.exactRarity;
+    activeDirectUrlSupported.value =
+      next.directTradeUrlSupported && next.expectedAffixes.length === 0;
+  } finally {
+    hydratingFilters = false;
+  }
+  if (props.sessionReady && hydratedFilters) {
+    emit('filter-draft-changed', buildFilterDraft());
+  }
+  void runTradePreview();
+}
+
 function hasServerBreakEvenFilter(offerId: string): boolean {
   return Boolean(props.lastSolve?.break_even_trade_filters?.[offerId]);
 }
@@ -212,23 +288,23 @@ watch(
       clearStarterShapeConstraints();
       return;
     }
-    overrideTradeCategory.value = req.tradeCategory ?? null;
-    baseName.value = req.baseName ?? '';
-    rarityFilter.value = req.rarity ?? '';
-    fracturedModHint.value = req.fracturedMod ?? '';
-    fracturedMinValue.value = req.fracturedMinValue ?? null;
-    minIlvl.value = req.ilvl;
-    fracturedOnly.value = req.fracturedOnly ?? Boolean(req.fracturedMod);
-    maxPriceDiv.value =
-      req.breakEvenDiv !== null && req.breakEvenDiv > 0 ? req.breakEvenDiv : null;
-    activeStatFilters.value = req.statFilters ? [...req.statFilters] : [];
-    activeExpectedAffixes.value = req.expectedAffixes ? [...req.expectedAffixes] : [];
-    activeRequireUncorrupted.value = req.requireUncorrupted ?? false;
-    activeMaxExplicitMods.value = req.maxExplicitMods;
-    activeExactRarity.value = req.exactRarity;
-    activeDirectUrlSupported.value =
-      req.directTradeUrlSupported !== false && activeExpectedAffixes.value.length === 0;
-    void runTradePreview();
+    applyBreakEvenFilterAtomic({
+      tradeCategory: req.tradeCategory ?? null,
+      baseName: req.baseName ?? '',
+      rarity: req.rarity ?? '',
+      minIlvl: req.ilvl,
+      fracturedOnly: req.fracturedOnly ?? Boolean(req.fracturedMod),
+      fracturedMod: req.fracturedMod ?? '',
+      fracturedMinValue: req.fracturedMinValue ?? null,
+      maxPriceDiv:
+        req.breakEvenDiv !== null && req.breakEvenDiv > 0 ? req.breakEvenDiv : null,
+      statFilters: req.statFilters ?? [],
+      expectedAffixes: req.expectedAffixes ?? [],
+      requireUncorrupted: req.requireUncorrupted ?? false,
+      maxExplicitMods: req.maxExplicitMods,
+      exactRarity: req.exactRarity,
+      directTradeUrlSupported: req.directTradeUrlSupported !== false,
+    });
   },
 );
 
@@ -237,27 +313,30 @@ function applyBreakEvenSearch(be: EntryBreakEven): void {
   if (!f) {
     return;
   }
-  overrideTradeCategory.value = f.trade_category ?? null;
-  baseName.value = f.base_name ?? '';
-  rarityFilter.value = f.rarity ?? '';
-  minIlvl.value = f.min_ilvl;
-  fracturedOnly.value = f.fractured_only;
-  fracturedModHint.value = f.fractured_mod ?? '';
-  fracturedMinValue.value = f.fractured_min_value;
-  maxPriceDiv.value =
-    f.max_price_divine !== null && f.max_price_divine > 0 ? f.max_price_divine : null;
-  activeStatFilters.value = f.stat_filters ? [...f.stat_filters] : [];
-  activeExpectedAffixes.value = f.expected_affixes ? [...f.expected_affixes] : [];
-  activeRequireUncorrupted.value = f.require_uncorrupted ?? false;
-  activeMaxExplicitMods.value = f.max_explicit_mods ?? undefined;
-  activeExactRarity.value = f.exact_rarity ?? undefined;
-  activeDirectUrlSupported.value =
-    f.direct_trade_url_supported !== false && activeExpectedAffixes.value.length === 0;
-  void runTradePreview();
+  applyBreakEvenFilterAtomic({
+    tradeCategory: f.trade_category ?? null,
+    baseName: f.base_name ?? '',
+    rarity: f.rarity ?? '',
+    minIlvl: f.min_ilvl,
+    fracturedOnly: f.fractured_only,
+    fracturedMod: f.fractured_mod ?? '',
+    fracturedMinValue: f.fractured_min_value,
+    maxPriceDiv:
+      f.max_price_divine !== null && f.max_price_divine > 0 ? f.max_price_divine : null,
+    statFilters: f.stat_filters ?? [],
+    expectedAffixes: f.expected_affixes ?? [],
+    requireUncorrupted: f.require_uncorrupted ?? false,
+    maxExplicitMods: f.max_explicit_mods ?? undefined,
+    exactRarity: f.exact_rarity ?? undefined,
+    directTradeUrlSupported: f.direct_trade_url_supported !== false,
+  });
 }
 
 function runManualTradePreview(): void {
   clearStarterShapeConstraints();
+  overrideTradeCategory.value = null;
+  rarityFilter.value = '';
+  fracturedMinValue.value = null;
   void runTradePreview();
 }
 
@@ -557,15 +636,15 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       <div class="panel-header">
         <h3>Предпросмотр реальных лотов Trade2</h3>
         <a
-          v-if="canShowDirectTradeUrl"
+          v-if="canShowDirectTradeUrl && preview?.browser_url"
           class="btn btn-sm"
-          :href="preview?.browser_url || `https://www.pathofexile.com/trade2/search/poe2/${encodeURIComponent(leagueInput || 'Standard')}`"
+          :href="preview.browser_url"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
         >
           Купить на Trade2 ↗
         </a>
-        <span v-else class="muted" style="font-size: 0.78rem">
+        <span v-else-if="isDirectTradeUrlBlocked" class="muted" style="font-size: 0.78rem">
           Проверка формы заготовки выполняется локально (прямая ссылка Trade2 скрыта)
         </span>
       </div>
@@ -575,21 +654,35 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           v-if="itemClasses.length"
           :value="selectedClassId"
           class="select"
-          @change="emit('select-class', ($event.target as HTMLSelectElement).value)"
+          @change="onClassSelectChange(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
             {{ formatLabel(cls.name_en, cls.name_ru, modLang) }}
           </option>
         </select>
-        <select v-model="baseName" class="select">
+        <select v-model="baseName" class="select" @change="clearActiveBreakEvenAndInvalidate">
           <option value="">Любая база ({{ catalog?.item_class_name_ru || 'Жезлы' }})</option>
+          <option
+            v-if="baseName && !(catalog?.bases ?? []).some((b) => b.name_en === baseName)"
+            :value="baseName"
+          >
+            {{ baseName }}
+          </option>
           <option v-for="b in catalog?.bases ?? []" :key="b.id" :value="b.name_en">
             {{ formatLabel(b.name_en, b.name_ru, modLang) }}
           </option>
         </select>
         <label class="muted">
           Мин. ilvl:
-          <input v-model.number="minIlvl" class="input" type="number" min="1" max="100" style="width: 68px" />
+          <input
+            v-model.number="minIlvl"
+            class="input"
+            type="number"
+            min="1"
+            max="100"
+            style="width: 68px"
+            @input="clearActiveBreakEvenAndInvalidate"
+          />
         </label>
         <label class="muted">
           Макс. Div:
@@ -604,15 +697,25 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               (ev) => {
                 const v = (ev.target as HTMLInputElement).value.trim();
                 maxPriceDiv = v === '' ? null : Number(v);
+                clearActiveBreakEvenAndInvalidate();
               }
             "
           />
         </label>
         <label class="row-wrap" style="cursor: pointer">
-          <input v-model="fracturedOnly" type="checkbox" />
+          <input
+            v-model="fracturedOnly"
+            type="checkbox"
+            @change="clearActiveBreakEvenAndInvalidate"
+          />
           <span>Только Fractured</span>
         </label>
-        <select v-model="statusOption" class="select" title="Статус продавцов на PoE2 Trade">
+        <select
+          v-model="statusOption"
+          class="select"
+          title="Статус продавцов на PoE2 Trade"
+          @change="clearActiveBreakEvenAndInvalidate"
+        >
           <option value="available">Мгновенный выкуп + Онлайн</option>
           <option value="securable">Только мгновенный выкуп</option>
           <option value="online">Только онлайн</option>
@@ -623,6 +726,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           class="input"
           style="width: 220px"
           placeholder="Fractured-мод (напр. Lightning Spell)..."
+          @input="clearActiveBreakEvenAndInvalidate"
         />
         <button class="btn btn-primary" :disabled="searching" @click="runManualTradePreview">
           {{ searching ? 'Запрос к Trade2...' : 'Проверить реальные лоты (Read-Only)' }}
@@ -715,6 +819,13 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
               <td>
                 <strong>{{ lot.item_name || lot.base_type }}</strong>
                 <div class="muted" style="font-size: 0.78rem">{{ lot.base_type }}</div>
+                <div
+                  v-if="isFracturedRareWithExtraMods(lot)"
+                  class="badge badge-warn"
+                  style="margin-top: 4px; font-size: 0.71rem; white-space: normal"
+                >
+                  На лоте +{{ lot.explicit_mods.length }} доп. модов · порог чистой базы как ориентир
+                </div>
               </td>
               <td class="mono">{{ lot.ilvl }}</td>
               <td>

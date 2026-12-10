@@ -1,4 +1,5 @@
 pub mod catalog_bridge;
+pub mod disk_cache;
 pub mod error;
 pub mod hotkey;
 pub mod portable;

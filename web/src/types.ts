@@ -119,6 +119,7 @@ export interface WandModTierDto {
   manual_override: boolean;
   is_unknown_weight: boolean;
   is_desecrated: boolean;
+  can_desecrate?: boolean;
   is_essence_only: boolean;
   essence_name_en: string | null;
   essence_name_ru: string | null;
@@ -139,6 +140,7 @@ export interface WandModFamilyDto {
   slot: AffixSlot;
   tags: string[];
   is_desecrated: boolean;
+  can_desecrate?: boolean;
   primary_stat_id: string;
   compatible_base_ids?: number[];
   tiers: WandModTierDto[];
@@ -354,6 +356,8 @@ export interface BranchSummary {
   is_restart: boolean;
   summary_en: string;
   summary_ru: string;
+  diff_en?: string;
+  diff_ru?: string;
   next_action_id?: string | null;
   next_action_en?: string | null;
   next_action_ru?: string | null;
@@ -530,10 +534,13 @@ export interface CopilotStepRequest {
 export interface CopilotOutcomeOption {
   label_en: string;
   label_ru: string;
+  diff_en?: string;
+  diff_ru?: string;
   probability_pct: number;
   is_goal: boolean;
   is_restart: boolean;
   next_item: CurrentItemInput | null;
+  sub_outcomes?: CopilotOutcomeOption[];
   next_action_id?: string | null;
   next_action_en?: string | null;
   next_action_ru?: string | null;
@@ -568,6 +575,7 @@ export interface CopilotStepResponse {
   clickable_outcomes: CopilotOutcomeOption[];
   desecration_rankings: CopilotDesecrationRank[];
   divine_to_exalted: number;
+  used_current_prices?: boolean;
 }
 
 export interface MatchedClipboardAffix {

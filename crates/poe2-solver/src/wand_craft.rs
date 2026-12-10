@@ -999,6 +999,10 @@ pub struct BranchSummary {
     pub summary_en: String,
     pub summary_ru: String,
     #[serde(default)]
+    pub diff_en: String,
+    #[serde(default)]
+    pub diff_ru: String,
+    #[serde(default)]
     pub next_action_id: Option<String>,
     #[serde(default)]
     pub next_action_en: Option<String>,
@@ -1312,6 +1316,70 @@ impl CanonicalKeyMapper {
     }
 }
 
+/// Compact persisted action metadata entry (interned table for binary graph cache).
+#[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub struct PersistedActionMeta {
+    pub id: String,
+    pub name_en: String,
+    pub name_ru: String,
+    pub entry_offer_id: Option<String>,
+}
+
+/// Compact persisted composite currency specification (`f64` stored as `to_bits()` for lossless round-trip).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedCurrencySpec {
+    pub monetary_cost_bits: u64,
+    pub trade_penalty_bits: u64,
+    pub components: Vec<(CraftCurrency, u64)>,
+}
+
+/// Compact persisted entry offer link.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedEntryOfferLink {
+    pub offer_idx: usize,
+    pub owner_state: u32,
+    pub action_idx: Option<usize>,
+    pub target_state: u32,
+    pub symbolic_only: bool,
+}
+
+/// Compact persisted read-only canonical key lookup tables.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedKeyMapper {
+    pub allow_whittling: bool,
+    pub allow_astrids_creativity: bool,
+    pub track_crafted_flag: bool,
+    pub relevant_tag_mask: u64,
+    pub tracked_lookup: Vec<(u16, u8, u8, u8, bool, u32)>,
+    pub junk_lookup: Vec<(u16, u8, u8, u64, u8, bool, u32)>,
+    pub pending_desecrate_lookup: Vec<(u8, u8, u8, u32)>,
+    pub mark_lookup: Vec<(u8, bool, u32)>,
+    pub tracked_groups: Vec<(u16, bool)>,
+    pub exclusion_map: Vec<(u16, Vec<u16>)>,
+    pub roll_weights: Vec<(u16, u8, Vec<u64>)>,
+    pub canonical_tier_map: Vec<(u16, u8, u8)>,
+}
+
+/// Pure-data metadata snapshot for binary [`BuiltWandGraph`] persistence (zero I/O in `poe2-solver`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuiltWandGraphMeta {
+    pub explored_states: usize,
+    pub truncated: bool,
+    pub certified_optimal: bool,
+    pub lower_bound_cost_bits: Option<u64>,
+    pub neural_stats: NeuralGuideStats,
+    pub affix_labels: Vec<(String, String)>,
+    pub unique_action_meta: Vec<PersistedActionMeta>,
+    pub currency_specs: Vec<PersistedCurrencySpec>,
+    pub entry_offer_links: Vec<PersistedEntryOfferLink>,
+    pub current_item_state: Option<u32>,
+    pub extra_eval_states: Vec<Vec<(u32, u64)>>,
+    pub symmetry_classes: Vec<(u16, Vec<u16>)>,
+    pub symmetry_class_of: Vec<(u16, u16)>,
+    pub preview_state_meta: Vec<(u32, u32, String, String)>,
+    pub key_mapper: PersistedKeyMapper,
+}
+
 /// Built CSR graph + metadata ready for zero-allocation solving.
 #[derive(Clone, Debug)]
 pub struct BuiltWandGraph {
@@ -1432,6 +1500,409 @@ impl BuiltWandGraph {
             .get(state_id as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Exports pure-data persistence parts for streaming binary disk cache serialization
+    /// (zero I/O in `poe2-solver`).
+    #[must_use]
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    pub fn export_persisted_parts(
+        &self,
+    ) -> (BuiltWandGraphMeta, Vec<u32>, Vec<(u128, u32)>, &[bool]) {
+        let mut unique_action_meta: Vec<PersistedActionMeta> = Vec::new();
+        let mut meta_index: HashMap<PersistedActionMeta, u32> = HashMap::new();
+        let mut action_meta_indices = Vec::with_capacity(self.action_meta.len());
+        for m in &self.action_meta {
+            let key = PersistedActionMeta {
+                id: m.id.clone(),
+                name_en: m.name_en.clone(),
+                name_ru: m.name_ru.clone(),
+                entry_offer_id: m.entry_offer_id.clone(),
+            };
+            let idx = if let Some(&existing) = meta_index.get(&key) {
+                existing
+            } else {
+                let next = u32::try_from(unique_action_meta.len()).unwrap_or(u32::MAX);
+                unique_action_meta.push(key.clone());
+                meta_index.insert(key, next);
+                next
+            };
+            action_meta_indices.push(idx);
+        }
+
+        let currency_specs = self
+            .currency_specs
+            .iter()
+            .map(|s| PersistedCurrencySpec {
+                monetary_cost_bits: s.monetary_cost.to_bits(),
+                trade_penalty_bits: s.trade_penalty.to_bits(),
+                components: s
+                    .components
+                    .iter()
+                    .map(|&(c, q)| (c, q.to_bits()))
+                    .collect(),
+            })
+            .collect();
+
+        let entry_offer_links = self
+            .entry_offer_links
+            .iter()
+            .map(|l| PersistedEntryOfferLink {
+                offer_idx: l.offer_idx,
+                owner_state: l.owner_state,
+                action_idx: l.action_idx,
+                target_state: l.target_state,
+                symbolic_only: l.symbolic_only,
+            })
+            .collect();
+
+        let extra_eval_states = self
+            .extra_eval_states
+            .iter()
+            .map(|v| v.iter().map(|&(sid, p)| (sid, p.to_bits())).collect())
+            .collect();
+
+        let symmetry_classes = self
+            .symmetry_classes
+            .iter()
+            .map(|(&k, v)| (k, v.members.clone()))
+            .collect();
+        let symmetry_class_of = self
+            .symmetry_class_of
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let preview_state_meta = self
+            .preview_state_meta
+            .iter()
+            .map(|(&sid, (src, en, ru))| (sid, *src, en.clone(), ru.clone()))
+            .collect();
+
+        let km = &self.key_mapper;
+        let key_mapper = PersistedKeyMapper {
+            allow_whittling: km.allow_whittling,
+            allow_astrids_creativity: km.allow_astrids_creativity,
+            track_crafted_flag: km.track_crafted_flag,
+            relevant_tag_mask: km.relevant_tag_mask,
+            tracked_lookup: km
+                .tracked_lookup
+                .iter()
+                .map(|(&(a, b, c, d, e), &v)| (a, b, c, d, e, v.raw()))
+                .collect(),
+            junk_lookup: km
+                .junk_lookup
+                .iter()
+                .map(|(&(a, b, c, d, e, f), &v)| (a, b, c, d, e, f, v.raw()))
+                .collect(),
+            pending_desecrate_lookup: km
+                .pending_desecrate_lookup
+                .iter()
+                .map(|(&(a, b, c), &v)| (a, b, c, v.raw()))
+                .collect(),
+            mark_lookup: km
+                .mark_lookup
+                .iter()
+                .map(|(&(a, b), &v)| (a, b, v.raw()))
+                .collect(),
+            tracked_groups: km.tracked_groups.iter().map(|(&k, &v)| (k, v)).collect(),
+            exclusion_map: km
+                .exclusion_map
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            roll_weights: km
+                .roll_weights
+                .iter()
+                .map(|(&(mg, t), ws)| (mg, t, ws.iter().map(|w| w.to_bits()).collect()))
+                .collect(),
+            canonical_tier_map: km
+                .canonical_tier_map
+                .iter()
+                .map(|(&(mg, t), &ct)| (mg, t, ct))
+                .collect(),
+        };
+
+        let key_to_state_pairs: Vec<(u128, u32)> = self
+            .key_to_state
+            .iter()
+            .map(|(&k, &sid)| (k.raw(), sid))
+            .collect();
+
+        let meta = BuiltWandGraphMeta {
+            explored_states: self.explored_states,
+            truncated: self.truncated,
+            certified_optimal: self.certified_optimal,
+            lower_bound_cost_bits: self.lower_bound_cost.map(f64::to_bits),
+            neural_stats: self.neural_stats,
+            affix_labels: self.affix_labels.clone(),
+            unique_action_meta,
+            currency_specs,
+            entry_offer_links,
+            current_item_state: self.current_item_state,
+            extra_eval_states,
+            symmetry_classes,
+            symmetry_class_of,
+            preview_state_meta,
+            key_mapper,
+        };
+        (
+            meta,
+            action_meta_indices,
+            key_to_state_pairs,
+            &self.expanded_states,
+        )
+    }
+
+    /// Reconstructs and strictly validates a [`BuiltWandGraph`] from persisted binary parts.
+    ///
+    /// # Errors
+    /// Returns [`SolverError::InvalidGraph`] if any CSR offset, state/action index, `ItemKey`,
+    /// `AffixId`, or metadata table fails bounds or structural invariants.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_persisted_parts(
+        graph: CraftGraph,
+        affix_defs: Vec<AffixDef>,
+        expanded_states: Vec<bool>,
+        action_meta_indices: &[u32],
+        key_to_state_pairs: &[(u128, u32)],
+        meta: BuiltWandGraphMeta,
+    ) -> Result<Self, SolverError> {
+        graph.validate()?;
+        let n = graph.num_states();
+        if expanded_states.len() != n {
+            return Err(SolverError::InvalidGraph("expanded_states length mismatch"));
+        }
+        if affix_defs.is_empty() || affix_defs.len() != meta.affix_labels.len() {
+            return Err(SolverError::InvalidGraph(
+                "affix_defs / affix_labels length mismatch",
+            ));
+        }
+        let num_affixes = affix_defs.len();
+        let check_item_key = |key: ItemKey| -> Result<(), SolverError> {
+            let canonical = ItemKey::new(key.prefixes(), key.suffixes(), key.flags());
+            if canonical.raw() != key.raw() {
+                return Err(SolverError::InvalidGraph("non-canonical persisted ItemKey"));
+            }
+            for id in key.prefixes().into_iter().chain(key.suffixes()) {
+                if id.as_usize() >= num_affixes {
+                    return Err(SolverError::InvalidGraph(
+                        "persisted ItemKey affix id out of bounds",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        for &key in &graph.states {
+            check_item_key(key)?;
+        }
+
+        if action_meta_indices.len() != graph.actions.len() {
+            return Err(SolverError::InvalidGraph(
+                "action_meta_indices length mismatch",
+            ));
+        }
+        let mut action_meta = Vec::with_capacity(action_meta_indices.len());
+        for &idx in action_meta_indices {
+            let entry = meta
+                .unique_action_meta
+                .get(idx as usize)
+                .ok_or(SolverError::InvalidGraph("action_meta index out of bounds"))?;
+            action_meta.push(ActionMeta {
+                id: entry.id.clone(),
+                name_en: entry.name_en.clone(),
+                name_ru: entry.name_ru.clone(),
+                entry_offer_id: entry.entry_offer_id.clone(),
+            });
+        }
+
+        if meta.currency_specs.len() != graph.currency_costs.len() {
+            return Err(SolverError::InvalidGraph("currency_specs length mismatch"));
+        }
+        let currency_specs: Vec<CompositeCurrencySpec> = meta
+            .currency_specs
+            .into_iter()
+            .map(|s| CompositeCurrencySpec {
+                monetary_cost: f64::from_bits(s.monetary_cost_bits),
+                trade_penalty: f64::from_bits(s.trade_penalty_bits),
+                components: s
+                    .components
+                    .into_iter()
+                    .map(|(c, b)| (c, f64::from_bits(b)))
+                    .collect(),
+            })
+            .collect();
+
+        let mut entry_offer_links = Vec::with_capacity(meta.entry_offer_links.len());
+        for l in meta.entry_offer_links {
+            if (l.owner_state as usize) >= n || (l.target_state as usize) >= n {
+                return Err(SolverError::InvalidGraph(
+                    "entry_offer_link state out of bounds",
+                ));
+            }
+            if let Some(aidx) = l.action_idx
+                && aidx >= graph.actions.len()
+            {
+                return Err(SolverError::InvalidGraph(
+                    "entry_offer_link action_idx out of bounds",
+                ));
+            }
+            entry_offer_links.push(EntryOfferLink {
+                offer_idx: l.offer_idx,
+                owner_state: l.owner_state,
+                action_idx: l.action_idx,
+                target_state: l.target_state,
+                symbolic_only: l.symbolic_only,
+            });
+        }
+
+        if let Some(csid) = meta.current_item_state
+            && (csid as usize) >= n
+        {
+            return Err(SolverError::InvalidGraph(
+                "current_item_state out of bounds",
+            ));
+        }
+
+        let mut extra_eval_states = Vec::with_capacity(meta.extra_eval_states.len());
+        for variants in meta.extra_eval_states {
+            let mut row = Vec::with_capacity(variants.len());
+            for (sid, bits) in variants {
+                if (sid as usize) >= n {
+                    return Err(SolverError::InvalidGraph(
+                        "extra_eval_states state out of bounds",
+                    ));
+                }
+                row.push((sid, f64::from_bits(bits)));
+            }
+            extra_eval_states.push(row);
+        }
+
+        let mut symmetry_classes = HashMap::with_capacity(meta.symmetry_classes.len());
+        for (k, members) in meta.symmetry_classes {
+            if members.is_empty() {
+                return Err(SolverError::InvalidGraph("empty symmetry class"));
+            }
+            symmetry_classes.insert(k, SymmetryClassInfo { members });
+        }
+        let symmetry_class_of: HashMap<u16, u16> = meta.symmetry_class_of.into_iter().collect();
+
+        let mut preview_state_meta = HashMap::with_capacity(meta.preview_state_meta.len());
+        for (sid, src, en, ru) in meta.preview_state_meta {
+            if (sid as usize) >= n || (src as usize) >= n {
+                return Err(SolverError::InvalidGraph(
+                    "preview_state_meta state out of bounds",
+                ));
+            }
+            preview_state_meta.insert(sid, (src, en, ru));
+        }
+
+        let mut key_to_state = HashMap::with_capacity(key_to_state_pairs.len());
+        for &(raw_key, sid) in key_to_state_pairs {
+            if (sid as usize) >= n {
+                return Err(SolverError::InvalidGraph(
+                    "key_to_state state_id out of bounds",
+                ));
+            }
+            let raw_k = ItemKey::new(
+                [
+                    AffixId::new((raw_key & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid prefix0"))?,
+                    AffixId::new(((raw_key >> 20) & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid prefix1"))?,
+                    AffixId::new(((raw_key >> 40) & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid prefix2"))?,
+                ],
+                [
+                    AffixId::new(((raw_key >> 60) & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid suffix0"))?,
+                    AffixId::new(((raw_key >> 80) & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid suffix1"))?,
+                    AffixId::new(((raw_key >> 100) & 0xF_FFFF) as u32)
+                        .ok_or(SolverError::InvalidGraph("invalid suffix2"))?,
+                ],
+                ItemFlags::from_raw((raw_key >> 120) as u8),
+            );
+            if raw_k.raw() != raw_key {
+                return Err(SolverError::InvalidGraph(
+                    "non-canonical key in key_to_state",
+                ));
+            }
+            check_item_key(raw_k)?;
+            key_to_state.insert(raw_k, sid);
+        }
+
+        let parse_affix_id = |raw: u32| -> Result<AffixId, SolverError> {
+            let id = AffixId::new(raw)
+                .ok_or(SolverError::InvalidGraph("key_mapper affix id overflow"))?;
+            if id.as_usize() >= num_affixes {
+                return Err(SolverError::InvalidGraph(
+                    "key_mapper affix id out of bounds",
+                ));
+            }
+            Ok(id)
+        };
+        let pkm = meta.key_mapper;
+        let mut tracked_lookup = HashMap::with_capacity(pkm.tracked_lookup.len());
+        for (a, b, c, d, e, raw_id) in pkm.tracked_lookup {
+            tracked_lookup.insert((a, b, c, d, e), parse_affix_id(raw_id)?);
+        }
+        let mut junk_lookup = HashMap::with_capacity(pkm.junk_lookup.len());
+        for (a, b, c, d, e, f, raw_id) in pkm.junk_lookup {
+            junk_lookup.insert((a, b, c, d, e, f), parse_affix_id(raw_id)?);
+        }
+        let mut pending_desecrate_lookup =
+            HashMap::with_capacity(pkm.pending_desecrate_lookup.len());
+        for (a, b, c, raw_id) in pkm.pending_desecrate_lookup {
+            pending_desecrate_lookup.insert((a, b, c), parse_affix_id(raw_id)?);
+        }
+        let mut mark_lookup = HashMap::with_capacity(pkm.mark_lookup.len());
+        for (a, b, raw_id) in pkm.mark_lookup {
+            mark_lookup.insert((a, b), parse_affix_id(raw_id)?);
+        }
+        let key_mapper = CanonicalKeyMapper {
+            allow_whittling: pkm.allow_whittling,
+            allow_astrids_creativity: pkm.allow_astrids_creativity,
+            track_crafted_flag: pkm.track_crafted_flag,
+            relevant_tag_mask: pkm.relevant_tag_mask,
+            tracked_lookup,
+            junk_lookup,
+            pending_desecrate_lookup,
+            mark_lookup,
+            tracked_groups: pkm.tracked_groups.into_iter().collect(),
+            exclusion_map: pkm.exclusion_map.into_iter().collect(),
+            roll_weights: pkm
+                .roll_weights
+                .into_iter()
+                .map(|(mg, t, ws)| ((mg, t), ws.into_iter().map(f64::from_bits).collect()))
+                .collect(),
+            canonical_tier_map: pkm
+                .canonical_tier_map
+                .into_iter()
+                .map(|(mg, t, ct)| ((mg, t), ct))
+                .collect(),
+        };
+
+        Ok(Self {
+            graph,
+            explored_states: meta.explored_states,
+            truncated: meta.truncated,
+            certified_optimal: meta.certified_optimal,
+            lower_bound_cost: meta.lower_bound_cost_bits.map(f64::from_bits),
+            neural_stats: meta.neural_stats,
+            affix_defs,
+            affix_labels: meta.affix_labels,
+            action_meta,
+            currency_specs,
+            entry_offer_links,
+            current_item_state: meta.current_item_state,
+            extra_eval_states,
+            symmetry_classes,
+            symmetry_class_of,
+            preview_state_meta,
+            key_to_state,
+            key_mapper,
+            expanded_states,
+        })
     }
 
     /// Sets `graph.currency_costs` to pure monetary costs (excluding `trade_time_penalty`).
@@ -14226,8 +14697,12 @@ fn merge_identical_outcome_branches(
         best_member_prob: f64,
         stripped_en: String,
         stripped_ru: String,
+        diff_stripped_en: String,
+        diff_stripped_ru: String,
         ilvl_values: Vec<Vec<u8>>,
         ilvl_values_valid: bool,
+        diff_ilvl_values: Vec<Vec<u8>>,
+        diff_ilvl_values_valid: bool,
     }
 
     type MergeGroupKey = (bool, bool, String, String, Option<String>, Option<usize>);
@@ -14238,8 +14713,11 @@ fn merge_identical_outcome_branches(
     for br in branches {
         let stripped_en = strip_junk_ilvl_suffix(&br.summary_en);
         let stripped_ru = strip_junk_ilvl_suffix(&br.summary_ru);
+        let diff_stripped_en = strip_junk_ilvl_suffix(&br.diff_en);
+        let diff_stripped_ru = strip_junk_ilvl_suffix(&br.diff_ru);
         let golden_target_step = golden_step_map.get(&br.next_state_id).copied();
         let ilvls = extract_junk_ilvls(&br.summary_ru);
+        let diff_ilvls = extract_junk_ilvls(&br.diff_ru);
         let key: MergeGroupKey = (
             br.is_goal,
             br.is_restart,
@@ -14266,10 +14744,18 @@ fn merge_identical_outcome_branches(
             } else {
                 g.ilvl_values_valid = false;
             }
+            if g.diff_ilvl_values_valid && diff_ilvls.len() == g.diff_ilvl_values.len() {
+                for (slot, lvl) in g.diff_ilvl_values.iter_mut().zip(diff_ilvls) {
+                    slot.push(lvl);
+                }
+            } else {
+                g.diff_ilvl_values_valid = false;
+            }
             g.members.push(br);
         } else {
             let idx = groups.len();
             let ilvl_values: Vec<Vec<u8>> = ilvls.into_iter().map(|v| vec![v]).collect();
+            let diff_ilvl_values: Vec<Vec<u8>> = diff_ilvls.into_iter().map(|v| vec![v]).collect();
             let best_member_prob = br.probability;
             group_idx.insert(key, idx);
             groups.push(MergedBranchGroup {
@@ -14278,8 +14764,12 @@ fn merge_identical_outcome_branches(
                 best_member_prob,
                 stripped_en,
                 stripped_ru,
+                diff_stripped_en,
+                diff_stripped_ru,
                 ilvl_values,
                 ilvl_values_valid: true,
+                diff_ilvl_values,
+                diff_ilvl_values_valid: true,
             });
         }
     }
@@ -14304,6 +14794,8 @@ fn merge_identical_outcome_branches(
         if distinct_for_base <= 1 {
             g.rep.summary_en = g.stripped_en;
             g.rep.summary_ru = g.stripped_ru;
+            g.rep.diff_en = g.diff_stripped_en;
+            g.rep.diff_ru = g.diff_stripped_ru;
             out.push(g.rep);
             continue;
         }
@@ -14316,6 +14808,14 @@ fn merge_identical_outcome_branches(
             if varying_slots <= 1 {
                 g.rep.summary_en = format_ilvl_ranges(&g.rep.summary_en, &g.ilvl_values);
                 g.rep.summary_ru = format_ilvl_ranges(&g.rep.summary_ru, &g.ilvl_values);
+                if g.diff_ilvl_values_valid && !g.diff_ilvl_values.is_empty() {
+                    for slot in &mut g.diff_ilvl_values {
+                        slot.sort_unstable();
+                        slot.dedup();
+                    }
+                    g.rep.diff_en = format_ilvl_ranges(&g.rep.diff_en, &g.diff_ilvl_values);
+                    g.rep.diff_ru = format_ilvl_ranges(&g.rep.diff_ru, &g.diff_ilvl_values);
+                }
                 out.push(g.rep);
                 continue;
             }
@@ -14347,6 +14847,268 @@ fn describe_built_state(built: &BuiltWandGraph, state_id: u32) -> (String, Strin
         return (en.clone(), ru.clone());
     }
     describe_item_state(&built.graph.states, &built.affix_labels, state_id)
+}
+
+#[derive(Default)]
+struct StateAffixDiff {
+    added: Vec<AffixId>,
+    removed: Vec<AffixId>,
+    /// Pairs of `(prev_id, next_id)` where an affix transitioned to `Provenance::Fractured`.
+    fractured: Vec<(AffixId, AffixId)>,
+}
+
+fn compute_state_affix_diff(
+    built: &BuiltWandGraph,
+    prev_key: ItemKey,
+    next_key: ItemKey,
+) -> StateAffixDiff {
+    let mut prev_ids = [AffixId::EMPTY; 6];
+    let mut prev_len = 0usize;
+    let pp = prev_key.prefixes();
+    let ps = prev_key.suffixes();
+    for id in [pp[0], pp[1], pp[2], ps[0], ps[1], ps[2]] {
+        if !id.is_empty() {
+            prev_ids[prev_len] = id;
+            prev_len += 1;
+        }
+    }
+
+    let mut next_ids = [AffixId::EMPTY; 6];
+    let mut next_len = 0usize;
+    let np = next_key.prefixes();
+    let ns = next_key.suffixes();
+    for id in [np[0], np[1], np[2], ns[0], ns[1], ns[2]] {
+        if !id.is_empty() {
+            next_ids[next_len] = id;
+            next_len += 1;
+        }
+    }
+
+    let mut used_prev = [false; 6];
+    let mut used_next = [false; 6];
+
+    // Pass 1: exact identical AffixId match (unchanged affixes — NEVER repeated in diff!).
+    for ni in 0..next_len {
+        for pi in 0..prev_len {
+            if !used_prev[pi] && prev_ids[pi] == next_ids[ni] {
+                used_prev[pi] = true;
+                used_next[ni] = true;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: Normal/Essence/Desecrated -> Fractured upgrade on the exact same mod.
+    let mut diff = StateAffixDiff::default();
+    for ni in 0..next_len {
+        if used_next[ni] {
+            continue;
+        }
+        let Some(ndef) = built.affix_defs.get(next_ids[ni].as_usize()) else {
+            continue;
+        };
+        if ndef.provenance != Provenance::Fractured {
+            continue;
+        }
+        for pi in 0..prev_len {
+            if used_prev[pi] {
+                continue;
+            }
+            if let Some(pdef) = built.affix_defs.get(prev_ids[pi].as_usize())
+                && pdef.provenance != Provenance::Fractured
+                && pdef.mod_group == ndef.mod_group
+                && pdef.tier == ndef.tier
+                && pdef.roll_class == ndef.roll_class
+                && pdef.special == ndef.special
+                && pdef.slot == ndef.slot
+            {
+                used_prev[pi] = true;
+                used_next[ni] = true;
+                diff.fractured.push((prev_ids[pi], next_ids[ni]));
+                break;
+            }
+        }
+    }
+
+    for pi in 0..prev_len {
+        if !used_prev[pi] {
+            diff.removed.push(prev_ids[pi]);
+        }
+    }
+    for ni in 0..next_len {
+        if !used_next[ni] {
+            diff.added.push(next_ids[ni]);
+        }
+    }
+    diff
+}
+
+fn is_junk_affix_id(built: &BuiltWandGraph, id: AffixId) -> bool {
+    built
+        .affix_defs
+        .get(id.as_usize())
+        .is_some_and(|d| d.special == AffixSpecial::None && d.tier == 99)
+}
+
+fn is_below_goal_affix_id(built: &BuiltWandGraph, id: AffixId) -> bool {
+    built
+        .affix_labels
+        .get(id.as_usize())
+        .is_some_and(|(en, _)| en.contains("(below goal)") || en.contains("(outside goal)"))
+}
+
+/// Formats a concise diff-only `(en, ru)` label describing ONLY what changed from `prev_sid` to
+/// `next_sid` without ever repeating unchanged existing affixes.
+fn describe_state_diff(built: &BuiltWandGraph, prev_sid: u32, next_sid: u32) -> (String, String) {
+    if let Some((_, en, ru)) = built.preview_state_meta.get(&next_sid) {
+        return (en.clone(), ru.clone());
+    }
+    if next_sid == GOAL_STATE
+        || built
+            .graph
+            .is_goal
+            .get(next_sid as usize)
+            .copied()
+            .unwrap_or(false)
+    {
+        return ("Goal achieved!".to_owned(), "Цель достигнута!".to_owned());
+    }
+    if next_sid == HUB_MARKET_STATE {
+        return (
+            "Reset & fresh base".to_owned(),
+            "Сброс и новая база".to_owned(),
+        );
+    }
+    if prev_sid == START_STATE || prev_sid == HUB_MARKET_STATE {
+        return describe_built_state(built, next_sid);
+    }
+
+    let prev_key = built.graph.states[prev_sid as usize];
+    let next_key = built.graph.states[next_sid as usize];
+    let diff = compute_state_affix_diff(built, prev_key, next_key);
+
+    let lbl_en = |id: AffixId| -> &str {
+        built
+            .affix_labels
+            .get(id.as_usize())
+            .map_or("Mod", |(en, _)| en.as_str())
+    };
+    let lbl_ru = |id: AffixId| -> &str {
+        built
+            .affix_labels
+            .get(id.as_usize())
+            .map_or("Мод", |(_, ru)| ru.as_str())
+    };
+
+    let mut en_parts: Vec<String> = Vec::new();
+    let mut ru_parts: Vec<String> = Vec::new();
+
+    if diff.removed.len() == 1 && diff.added.len() == 1 {
+        let r = diff.removed[0];
+        let a = diff.added[0];
+        en_parts.push(format!("\u{2212} {} \u{2192} + {}", lbl_en(r), lbl_en(a)));
+        ru_parts.push(format!("\u{2212} {} \u{2192} + {}", lbl_ru(r), lbl_ru(a)));
+    } else {
+        for &r in &diff.removed {
+            en_parts.push(format!("\u{2212} {}", lbl_en(r)));
+            ru_parts.push(format!("\u{2212} {}", lbl_ru(r)));
+        }
+        for &a in &diff.added {
+            en_parts.push(format!("+ {}", lbl_en(a)));
+            ru_parts.push(format!("+ {}", lbl_ru(a)));
+        }
+    }
+
+    for &(prev_id, _) in &diff.fractured {
+        en_parts.push(format!("\u{1f512} Fractured: {}", lbl_en(prev_id)));
+        ru_parts.push(format!("\u{1f512} Раскололся: {}", lbl_ru(prev_id)));
+    }
+
+    let prev_fl = prev_key.flags();
+    let next_fl = next_key.flags();
+    if prev_fl.rarity() != next_fl.rarity() {
+        let (r_en, r_ru) = match next_fl.rarity() {
+            Rarity::Normal => ("Normal", "Обычный"),
+            Rarity::Magic => ("Magic", "Волшебный"),
+            Rarity::Rare => ("Rare", "Редкий"),
+            Rarity::Unique => ("Unique", "Уникальный"),
+        };
+        en_parts.push(format!("\u{2192} {r_en}"));
+        ru_parts.push(format!("\u{2192} {r_ru}"));
+    }
+    if !prev_fl.is_astrid_socketed() && next_fl.is_astrid_socketed() {
+        en_parts.push("+ Astrid's Creativity".to_owned());
+        ru_parts.push("+ Изобретательность Астрид".to_owned());
+    } else if !prev_fl.has_open_augment_socket() && next_fl.has_open_augment_socket() {
+        en_parts.push("+ Augment Socket".to_owned());
+        ru_parts.push("+ Гнездо усиления".to_owned());
+    }
+    if !prev_fl.is_corrupted() && next_fl.is_corrupted() {
+        en_parts.push("Corrupted".to_owned());
+        ru_parts.push("Осквернён".to_owned());
+    }
+    if !prev_fl.is_mirrored() && next_fl.is_mirrored() {
+        en_parts.push("Mirrored".to_owned());
+        ru_parts.push("Отражён".to_owned());
+    }
+
+    if en_parts.is_empty() {
+        ("No change".to_owned(), "Без изменений".to_owned())
+    } else {
+        (en_parts.join(", "), ru_parts.join(", "))
+    }
+}
+
+/// Outcome priority tier for Copilot sorting before truncation:
+/// `0` = Goal reached, `1` = Useful/target non-junk progress (target/special affix added,
+/// non-junk fractured, junk removed without losing target mods, or Hinekora accept),
+/// `2` = Junk/miss/restart.
+fn copilot_outcome_priority(
+    built: &BuiltWandGraph,
+    prev_sid: u32,
+    effective_ns: u32,
+    is_goal: bool,
+    is_restart: bool,
+    is_preview_accept: bool,
+) -> u8 {
+    if is_goal {
+        return 0;
+    }
+    if is_restart {
+        return 2;
+    }
+    if is_preview_accept {
+        return 1;
+    }
+    if prev_sid < FIRST_ITEM_STATE || effective_ns < FIRST_ITEM_STATE {
+        return 1;
+    }
+    let prev_key = built.graph.states[prev_sid as usize];
+    let next_key = built.graph.states[effective_ns as usize];
+    let diff = compute_state_affix_diff(built, prev_key, next_key);
+
+    let added_useful = diff
+        .added
+        .iter()
+        .any(|&id| !is_junk_affix_id(built, id) && !is_below_goal_affix_id(built, id));
+    let fractured_useful = diff.fractured.iter().any(|&(prev_id, _)| {
+        !is_junk_affix_id(built, prev_id) && !is_below_goal_affix_id(built, prev_id)
+    });
+    let removed_junk_cleanly = diff.removed.iter().any(|&id| is_junk_affix_id(built, id))
+        && !diff
+            .removed
+            .iter()
+            .any(|&id| !is_junk_affix_id(built, id) && !is_below_goal_affix_id(built, id))
+        && !diff.added.iter().any(|&id| is_junk_affix_id(built, id));
+    let socket_progress = (!prev_key.is_astrid_socketed() && next_key.is_astrid_socketed())
+        || (!prev_key.flags().has_open_augment_socket()
+            && next_key.flags().has_open_augment_socket());
+
+    if added_useful || fractured_useful || removed_junk_cleanly || socket_progress {
+        1
+    } else {
+        2
+    }
 }
 
 fn is_restart_action_id(id: &str) -> bool {
@@ -14734,6 +15496,7 @@ fn extract_plan_steps(
         if step_is_restart {
             for (ns, prob) in edges {
                 let (en, ru) = describe_built_state(built, ns);
+                let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
                 let is_goal = built.graph.is_goal[ns as usize];
                 let is_restart = ns == HUB_MARKET_STATE;
                 let (next_action_id, next_action_en, next_action_ru) =
@@ -14745,6 +15508,8 @@ fn extract_plan_steps(
                     is_restart,
                     summary_en: en,
                     summary_ru: ru,
+                    diff_en,
+                    diff_ru,
                     next_action_id,
                     next_action_en,
                     next_action_ru,
@@ -14778,6 +15543,7 @@ fn extract_plan_steps(
                     continue;
                 }
                 let (en, ru) = describe_built_state(built, ns);
+                let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
                 let (next_action_id, next_action_en, next_action_ru) =
                     next_action_fields(ns, is_goal, false);
                 continuing.push(BranchSummary {
@@ -14787,6 +15553,8 @@ fn extract_plan_steps(
                     is_restart: false,
                     summary_en: en,
                     summary_ru: ru,
+                    diff_en,
+                    diff_ru,
                     next_action_id,
                     next_action_en,
                     next_action_ru,
@@ -14813,15 +15581,19 @@ fn extract_plan_steps(
         let max_continuing = if restart_prob > 1e-6 { 4 } else { 5 };
         continuing.truncate(max_continuing);
         if restart_prob > 1e-6 {
-            let (en, ru) = if any_salvage_miss {
+            let (en, ru, d_en, d_ru) = if any_salvage_miss {
                 (
                     "On miss → sell/reset & buy fresh base".to_owned(),
                     "При промахе → продать/сбросить и новая база".to_owned(),
+                    "Sell/reset & fresh base".to_owned(),
+                    "Продать/сбросить и новая база".to_owned(),
                 )
             } else {
                 (
                     "On miss → reset & buy fresh base".to_owned(),
                     "При промахе → сброс и новая база".to_owned(),
+                    "Reset & fresh base".to_owned(),
+                    "Сброс и новая база".to_owned(),
                 )
             };
             continuing.push(BranchSummary {
@@ -14831,6 +15603,8 @@ fn extract_plan_steps(
                 is_restart: true,
                 summary_en: en,
                 summary_ru: ru,
+                diff_en: d_en,
+                diff_ru: d_ru,
                 next_action_id: None,
                 next_action_en: None,
                 next_action_ru: None,
@@ -17180,6 +17954,13 @@ pub struct CopilotOutcomeRaw {
     pub is_restart: bool,
     pub summary_en: String,
     pub summary_ru: String,
+    #[serde(default)]
+    pub diff_en: String,
+    #[serde(default)]
+    pub diff_ru: String,
+    /// Solver priority tier (`0` = goal, `1` = useful/target progress, `2` = junk/restart).
+    #[serde(default)]
+    pub priority_tier: u8,
     pub next_rarity: Option<Rarity>,
     pub next_affixes: Vec<CopilotAffixRaw>,
     pub next_corrupted: bool,
@@ -17575,18 +18356,18 @@ fn build_copilot_eval_from_policy(
         }
     }
 
-    let mut outcomes: Vec<CopilotOutcomeRaw> = resolved_probs
+    let mut prioritized_outcomes: Vec<(u8, CopilotOutcomeRaw)> = resolved_probs
         .into_iter()
         .map(|(ns, prob)| {
             // If `ns` is a Hinekora's Lock Preview gadget state, follow its optimal policy decision
             // (`lock_accept_* -> next_sid` or `lock_reject_reset -> sid`) so Copilot NEVER hands
             // back `ItemKey::default()` (empty Normal base)!
-            let (effective_ns, summary_en, summary_ru) =
+            let (effective_ns, summary_en, summary_ru, diff_en, diff_ru, is_preview_accept) =
                 if built.preview_state_meta.contains_key(&ns) {
                     let (p_en, p_ru) = describe_built_state(built, ns);
                     let p_act = cached_policy.policy[ns as usize];
                     if p_act == ACTION_NONE || p_act == ACTION_SALVAGE {
-                        (curr_sid, p_en, p_ru)
+                        (curr_sid, p_en.clone(), p_ru.clone(), p_en, p_ru, false)
                     } else {
                         let pa = &built.graph.actions[p_act as usize];
                         let pm = &built.action_meta[p_act as usize];
@@ -17595,19 +18376,38 @@ fn build_copilot_eval_from_policy(
                             .action_outcomes(pa)
                             .first()
                             .map_or(curr_sid, |o| o.next_state);
-                        let (tag_en, tag_ru) = if pm.id == "lock_reject_reset" {
+                        let is_reject = pm.id == "lock_reject_reset";
+                        let (tag_en, tag_ru) = if is_reject {
                             (" → Reject & Reset", " → Отклонить и сбросить")
                         } else {
                             (" → Accept", " → Принять")
                         };
-                        (target, format!("{p_en}{tag_en}"), format!("{p_ru}{tag_ru}"))
+                        let full_en = format!("{p_en}{tag_en}");
+                        let full_ru = format!("{p_ru}{tag_ru}");
+                        (
+                            target,
+                            full_en.clone(),
+                            full_ru.clone(),
+                            full_en,
+                            full_ru,
+                            !is_reject,
+                        )
                     }
                 } else {
                     let (en, ru) = describe_built_state(built, ns);
-                    (ns, en, ru)
+                    let (d_en, d_ru) = describe_state_diff(built, curr_sid, ns);
+                    (ns, en, ru, d_en, d_ru, false)
                 };
             let is_goal = built.graph.is_goal[effective_ns as usize];
             let is_restart = effective_ns == HUB_MARKET_STATE;
+            let priority = copilot_outcome_priority(
+                built,
+                curr_sid,
+                effective_ns,
+                is_goal,
+                is_restart,
+                is_preview_accept,
+            );
             let (
                 next_rarity,
                 next_affixes,
@@ -17734,32 +18534,42 @@ fn build_copilot_eval_from_policy(
                         })
                 }
             };
-            CopilotOutcomeRaw {
-                next_state_id: ns,
-                probability: prob,
-                is_goal,
-                is_restart,
-                summary_en,
-                summary_ru,
-                next_rarity,
-                next_affixes,
-                next_corrupted,
-                next_mirrored,
-                next_astrid_socketed,
-                next_has_open_augment_socket,
-                next_can_add_augment_socket,
-                next_action_id,
-                next_action_en,
-                next_action_ru,
-            }
+            (
+                priority,
+                CopilotOutcomeRaw {
+                    next_state_id: effective_ns,
+                    probability: prob,
+                    is_goal,
+                    is_restart,
+                    summary_en,
+                    summary_ru,
+                    diff_en,
+                    diff_ru,
+                    priority_tier: priority,
+                    next_rarity,
+                    next_affixes,
+                    next_corrupted,
+                    next_mirrored,
+                    next_astrid_socketed,
+                    next_has_open_augment_socket,
+                    next_can_add_augment_socket,
+                    next_action_id,
+                    next_action_en,
+                    next_action_ru,
+                },
+            )
         })
         .collect();
-    outcomes.sort_unstable_by(|a, b| {
-        b.is_goal
-            .cmp(&a.is_goal)
+    // Return ALL sorted raw outcomes so `catalog_bridge` collapses and sums 100% of junk
+    // variants (including 277+ outcome `greater_omen_exalt` transitions) BEFORE applying any UI
+    // card limit.
+    prioritized_outcomes.sort_unstable_by(|(pa, a), (pb, b)| {
+        pa.cmp(pb)
             .then_with(|| b.probability.total_cmp(&a.probability))
+            .then_with(|| a.next_state_id.cmp(&b.next_state_id))
     });
-    outcomes.truncate(8);
+    let outcomes: Vec<CopilotOutcomeRaw> =
+        prioritized_outcomes.into_iter().map(|(_, o)| o).collect();
 
     // Rank any provided Well of Souls Desecration choices by the strategy's objective score:
     // - When `risk_theta` is `Some(theta)` (`theta > 0.0`, e.g. `RiskAverse` / entropic `BudgetSafe`),
@@ -27296,6 +28106,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Magic [Junk Suffix (ilvl 60)]".to_owned(),
                 summary_ru: "Волшебный [Мусорный суффикс (ilvl 60)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 60), → Magic".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 60), → Волшебный".to_owned(),
                 next_action_id: Some("greater_augment".to_owned()),
                 next_action_en: Some("Greater Orb of Augmentation".to_owned()),
                 next_action_ru: Some("Великая сфера усиления".to_owned()),
@@ -27307,6 +28119,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Magic [Junk Suffix (ilvl 79)]".to_owned(),
                 summary_ru: "Волшебный [Мусорный суффикс (ilvl 79)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 79), → Magic".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 79), → Волшебный".to_owned(),
                 next_action_id: Some("greater_augment".to_owned()),
                 next_action_en: Some("Greater Orb of Augmentation".to_owned()),
                 next_action_ru: Some("Великая сфера усиления".to_owned()),
@@ -27318,6 +28132,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Magic [Junk Suffix (ilvl 78)]".to_owned(),
                 summary_ru: "Волшебный [Мусорный суффикс (ilvl 78)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 78), → Magic".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 78), → Волшебный".to_owned(),
                 next_action_id: Some("greater_augment".to_owned()),
                 next_action_en: Some("Greater Orb of Augmentation".to_owned()),
                 next_action_ru: Some("Великая сфера усиления".to_owned()),
@@ -27345,6 +28161,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 20)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 20)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 20)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 20)".to_owned(),
                 next_action_id: Some("chaos".to_owned()),
                 next_action_en: Some("Chaos Orb".to_owned()),
                 next_action_ru: Some("Сфера хаоса".to_owned()),
@@ -27356,6 +28174,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 30)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 30)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 30)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 30)".to_owned(),
                 next_action_id: Some("annul".to_owned()),
                 next_action_en: Some("Orb of Annulment".to_owned()),
                 next_action_ru: Some("Сфера отмены".to_owned()),
@@ -27367,6 +28187,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 45)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 45)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 45)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 45)".to_owned(),
                 next_action_id: Some("chaos".to_owned()),
                 next_action_en: Some("Chaos Orb".to_owned()),
                 next_action_ru: Some("Сфера хаоса".to_owned()),
@@ -27402,6 +28224,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 22)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 22)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 22)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 22)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27413,6 +28237,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 20)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 20)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 20)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 20)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27424,6 +28250,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 21)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 21)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 21)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 21)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27435,6 +28263,8 @@ mod tests {
                 is_restart: false,
                 summary_en: "Rare [Junk Suffix (ilvl 45)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 45)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 45)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 45)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27446,6 +28276,8 @@ mod tests {
                 is_restart: true,
                 summary_en: "Rare [Junk Suffix (ilvl 79)]".to_owned(),
                 summary_ru: "Редкий [Мусорный суффикс (ilvl 79)]".to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 79)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 79)".to_owned(),
                 next_action_id: Some("restart".to_owned()),
                 next_action_en: Some("Abandon item & buy fresh base".to_owned()),
                 next_action_ru: Some("Сбросить предмет и купить новую базу".to_owned()),
@@ -27475,6 +28307,8 @@ mod tests {
                 summary_en: "Rare [Junk Prefix (ilvl 20), Junk Suffix (ilvl 50)]".to_owned(),
                 summary_ru: "Редкий [Мусорный префикс (ilvl 20), Мусорный суффикс (ilvl 50)]"
                     .to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 50)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 50)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27487,6 +28321,8 @@ mod tests {
                 summary_en: "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 20)]".to_owned(),
                 summary_ru: "Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 20)]"
                     .to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 20)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 20)".to_owned(),
                 next_action_id: Some("whittling_chaos".to_owned()),
                 next_action_en: Some("Omen of Whittling + Chaos Orb".to_owned()),
                 next_action_ru: Some("Предзн. обтачивания + Сфера хаоса".to_owned()),
@@ -27499,6 +28335,8 @@ mod tests {
                 summary_en: "Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 50)]".to_owned(),
                 summary_ru: "Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 50)]"
                     .to_owned(),
+                diff_en: "+ Junk Suffix (ilvl 50)".to_owned(),
+                diff_ru: "+ Мусорный суффикс (ilvl 50)".to_owned(),
                 next_action_id: Some("annul".to_owned()),
                 next_action_en: Some("Orb of Annulment".to_owned()),
                 next_action_ru: Some("Сфера отмены".to_owned()),
@@ -27830,5 +28668,239 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn copilot_diff_labels_omit_unchanged_and_priority_sort_keeps_target_before_junk() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_whittling = true;
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 2,
+                    min_roll_class: 0,
+                    max_roll_class: 0,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 2,
+                    min_roll_class: 0,
+                    max_roll_class: 0,
+                },
+            ],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 1200,
+            mc_rollouts: 16,
+            ..CraftSolveConfig::default()
+        };
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let mut built = solved.built.clone();
+        let mut policy = solved.policies[&StrategyKind::Cheapest].clone();
+
+        // Pick a real Rare/Magic state that already has 1 target affix (`mod_group == 10`).
+        let mut spell_aid = AffixId::EMPTY;
+        let mut cast_aid = AffixId::EMPTY;
+        let mut junk_aids: Vec<AffixId> = Vec::new();
+        for (idx, d) in built.affix_defs.iter().enumerate() {
+            let aid = AffixId::new(idx as u32).unwrap();
+            if d.mod_group == 10 && d.tier == 1 && d.provenance == Provenance::Normal {
+                spell_aid = aid;
+            }
+            if d.mod_group == 20 && d.tier == 1 && d.provenance == Provenance::Normal {
+                cast_aid = aid;
+            }
+            if d.tier == 99 && d.special == AffixSpecial::None && d.slot == AffixSlot::Suffix {
+                junk_aids.push(aid);
+            }
+        }
+        assert!(!spell_aid.is_empty() && !cast_aid.is_empty());
+
+        // Add synthetic fractured version of `cast_aid` + 10 distinct junk-ilvl affixes to verify
+        // diff labels (add/remove/replace/fracture/rarity) AND priority sort over 10+ junk variants.
+        let mut frac_def = built.affix_defs[cast_aid.as_usize()];
+        frac_def.provenance = Provenance::Fractured;
+        frac_def.locked = true;
+        let cast_frac_aid = AffixId::new(built.affix_defs.len() as u32).unwrap();
+        frac_def.id = cast_frac_aid;
+        built.affix_defs.push(frac_def);
+        built.affix_labels.push((
+            "T1 Cast Speed [Fractured]".to_owned(),
+            "T1 Скорость сотворения чар [Расколот]".to_owned(),
+        ));
+
+        while junk_aids.len() < 24 {
+            let ilvl = 52u8 + (junk_aids.len() as u8);
+            let aid = AffixId::new(built.affix_defs.len() as u32).unwrap();
+            built.affix_defs.push(AffixDef {
+                id: aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 23,
+                tier: 99,
+                roll_class: 0,
+                ilvl,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            built.affix_labels.push((
+                format!("Junk Suffix (ilvl {ilvl})"),
+                format!("Мусорный суффикс (ilvl {ilvl})"),
+            ));
+            junk_aids.push(aid);
+        }
+
+        let base_key = ItemKey::new(
+            [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Magic),
+        );
+        let hit_key = ItemKey::new(
+            [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+            [cast_aid, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let frac_key = ItemKey::new(
+            [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+            [cast_frac_aid, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::HAS_FRACTURED, true),
+        );
+
+        let push_state = |b: &mut BuiltWandGraph, pol: &mut CachedStrategyPolicy, key: ItemKey| {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            pol.policy.push(ACTION_NONE);
+            pol.values.push(10.0);
+            pol.tie_ranks.push(1);
+            pol.echo_thresholds.push(f64::INFINITY);
+            pol.monetary_values.push(10.0);
+            pol.expected_steps.push(1.0);
+            sid
+        };
+
+        let s_base = push_state(&mut built, &mut policy, base_key);
+        let s_hit = push_state(&mut built, &mut policy, hit_key);
+        let s_frac = push_state(&mut built, &mut policy, frac_key);
+        let mut s_junks = Vec::new();
+        for &ja in junk_aids.iter().take(24) {
+            let jk = ItemKey::new(
+                [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+                [ja, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            );
+            s_junks.push(push_state(&mut built, &mut policy, jk));
+        }
+
+        // Diff checks: unchanged `T1 Increased Spell Damage` MUST NOT appear!
+        let (add_en, add_ru) = describe_state_diff(&built, s_base, s_hit);
+        assert!(add_en.contains("+ T1"), "got {add_en}");
+        assert!(add_en.contains("→ Rare"), "got {add_en}");
+        assert!(
+            !add_en.contains("Spell Damage"),
+            "unchanged mod leaked: {add_en}"
+        );
+        assert!(
+            !add_ru.contains("урона от чар"),
+            "unchanged mod leaked: {add_ru}"
+        );
+
+        let (frac_en, frac_ru) = describe_state_diff(&built, s_hit, s_frac);
+        assert!(frac_en.contains("🔒 Fractured:"), "got {frac_en}");
+        assert!(frac_ru.contains("🔒 Раскололся:"), "got {frac_ru}");
+        assert!(
+            !frac_en.contains("Spell Damage"),
+            "unchanged mod leaked: {frac_en}"
+        );
+
+        let (repl_en, repl_ru) = describe_state_diff(&built, s_junks[0], s_hit);
+        assert!(
+            repl_en.contains("− Junk Suffix") && repl_en.contains("→ + T1"),
+            "got {repl_en}"
+        );
+        assert!(
+            repl_ru.contains("− Мусорный суффикс") && repl_ru.contains("→ + T1"),
+            "got {repl_ru}"
+        );
+
+        // Attach a synthetic action on `s_base` with 24 junk outcomes (0.04 each = 0.96)
+        // plus 1 low-prob target hit (0.03) and 1 ultra-low-prob GOAL (0.01).
+        let out_start = built.graph.outcomes.len() as u32;
+        for &sj in &s_junks {
+            built.graph.outcomes.push(Outcome {
+                next_state: sj,
+                weight: 0.04,
+            });
+        }
+        built.graph.outcomes.push(Outcome {
+            next_state: s_hit,
+            weight: 0.03,
+        });
+        built.graph.outcomes.push(Outcome {
+            next_state: GOAL_STATE,
+            weight: 0.01,
+        });
+        let out_end = built.graph.outcomes.len() as u32;
+        let act_idx = built.graph.actions.len() as u32;
+        built.graph.actions.push(Action {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(0),
+            currency_qty: 1.0,
+            outcome_start: out_start,
+            outcome_end: out_end,
+        });
+        built.action_meta.push(ActionMeta {
+            id: "regal".to_owned(),
+            name_en: "Regal Orb".to_owned(),
+            name_ru: "Сфера царей".to_owned(),
+            entry_offer_id: None,
+        });
+        policy.policy[s_base as usize] = act_idx;
+
+        let eval = build_copilot_eval_from_policy(
+            &built,
+            &pool,
+            &policy,
+            s_base,
+            base_key,
+            &built.affix_defs,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            eval.outcomes.len(),
+            26,
+            "all 24 junk + 1 target + 1 goal outcomes must be kept before UI collapsing"
+        );
+        assert!(
+            eval.outcomes[0].is_goal,
+            "GOAL must rank #1 despite 1% prob"
+        );
+        assert_eq!(
+            eval.outcomes[1].next_state_id, s_hit,
+            "target hit (3%) must rank #2 ahead of twenty-four 4% junk variants"
+        );
+        let total_prob: f64 = eval.outcomes.iter().map(|o| o.probability).sum();
+        assert!(
+            (total_prob - 1.0).abs() < 1e-9,
+            "probability mass must sum to 1.0 without premature truncation (got {total_prob})"
+        );
+        assert_eq!(eval.outcomes[0].diff_ru, "Цель достигнута!");
+        assert!(!eval.outcomes[1].diff_ru.contains("урона от чар"));
     }
 }

@@ -2797,7 +2797,10 @@ async fn round3_p1_simulator_validation_fractured_mark_and_break_even_trade_filt
     let frac_filter = &solved["break_even_trade_filters"][&frac_key];
     assert_eq!(frac_filter["rarity"], "rare");
     assert_eq!(frac_filter["exact_rarity"], "rare");
-    assert_eq!(frac_filter["max_explicit_mods"], 1);
+    assert!(
+        frac_filter["max_explicit_mods"].is_null(),
+        "fractured_mod_* must allow real 4-6-mod Fractured Rares"
+    );
     assert_eq!(frac_filter["direct_trade_url_supported"], false);
     assert!(frac_filter["stat_filters"][0]["min"].as_f64().is_some());
     assert!(frac_filter["stat_filters"][0]["max"].as_f64().is_some());
@@ -4145,15 +4148,22 @@ async fn solved_graph_cache_serves_copilot_and_simulator_with_exact_parity_and_i
     assert_ne!(solve_id2, solve_id, "new solve must issue a fresh solve_id");
     assert!(server.state.solved_cache.lock().unwrap().is_some());
 
-    // Simulate price/league mutation via `sync_market_prices` (bumps revision + clears cache!).
-    let _ = server
-        .state
-        .sync_market_prices("Standard", false)
-        .await
-        .unwrap();
+    // Same-league background `poe.ninja` price update MUST preserve active `SolvedGraphCache`!
+    let mut same_league_prices = (*server.state.current_data_snapshot().unwrap().prices).clone();
+    same_league_prices.divine_to_exalted += 42.0;
+    server.state.update_market_prices(same_league_prices);
+    assert!(
+        server.state.solved_cache.lock().unwrap().is_some(),
+        "same-league background price sync MUST NOT invalidate SolvedGraphCache"
+    );
+
+    // Switching to a different league MUST invalidate `SolvedGraphCache` (RAM + disk).
+    let mut other_league_prices = (*server.state.current_data_snapshot().unwrap().prices).clone();
+    other_league_prices.league = "Hardcore".to_owned();
+    server.state.update_market_prices(other_league_prices);
     assert!(
         server.state.solved_cache.lock().unwrap().is_none(),
-        "market price sync MUST invalidate SolvedGraphCache"
+        "league change MUST invalidate SolvedGraphCache"
     );
 
     server.state.request_shutdown();
@@ -4465,6 +4475,553 @@ async fn cached_copilot_step_rejects_mutated_solve_request_fields() {
     assert!(
         (no_ilvl_rem - sentinel_ex).abs() > 1.0,
         "omitted live_item.ilvl (resolving to req.ilvl=90 != cached {chosen_ilvl}) MUST miss cache"
+    );
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fractured_4mod_rare_accepted_and_p2sc_disk_cache_survives_restart_and_price_sync() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::routing::{get, post};
+
+    let dir = fresh_temp_dir("p2sc_restart_and_frac_4mod");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let base_name_en = catalog["bases"][0]["name_en"].as_str().unwrap().to_owned();
+    let cast_fam = catalog["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["primary_stat_id"]
+                .as_str()
+                .is_some_and(|s| s.contains("cast_speed"))
+        })
+        .unwrap();
+    assert_eq!(cast_fam["can_desecrate"], true);
+    let cast_mg = cast_fam["mod_group"].as_u64().unwrap();
+    let t2_tier = cast_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tier"] == 2)
+        .unwrap();
+    let t2_val = t2_tier["stats"][0]["min"].as_i64().unwrap();
+    let t1_val = cast_fam["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tier"] == 1)
+        .unwrap()["stats"][0]["max"]
+        .as_i64()
+        .unwrap();
+
+    // 1. Solve -> verify `fractured_mod_*` has `max_explicit_mods: null` and `P2SC` disk cache writes.
+    let solve_req = json!({
+        "item_class": "Wand",
+        "base_id": base_id,
+        "ilvl": 82,
+        "required": [{ "mod_group": cast_mg, "min_tier": 2, "max_tier": 2 }],
+        "groups": [],
+        "budget": 50.0,
+        "budget_unit": "div",
+        "auto_ilvl": false,
+        "auto_base": false,
+        "allow_fracturing": true,
+        "allow_desecration": false,
+        "check_trade_bases": false,
+        "max_states": 512,
+        "mc_rollouts": 16
+    });
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_id = solved["solve_id"].as_str().unwrap().to_owned();
+    let frac_filter = &solved["break_even_trade_filters"][format!("fractured_mod_{cast_mg}")];
+    assert!(frac_filter["max_explicit_mods"].is_null());
+
+    // Wait for async background P2SC disk cache write to complete (up to 5s).
+    let cache_path = poe2_app::disk_cache::DiskCacheManager::cache_path(&dir);
+    for _ in 0..100 {
+        if cache_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cache_path.exists(),
+        "P2SC disk cache file must be written after /api/solve"
+    );
+
+    // 2. Capture baseline Copilot output, then apply same-league background price sync -> cache stays valid!
+    let live_normal = json!({
+        "rarity": "Normal",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+    let cop_before: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": live_normal,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cop_before["clickable_outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["diff_ru"].is_string() && o["diff_en"].is_string())
+    );
+
+    let mut bumped_prices = (*server.state.current_data_snapshot().unwrap().prices).clone();
+    bumped_prices.divine_to_exalted = 999.0;
+    server.state.update_market_prices(bumped_prices);
+    assert!(server.state.solved_cache.lock().unwrap().is_some());
+
+    // 3. Shutdown server & start a brand-new server pointing to the same `data_dir` (simulated restart!).
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+
+    let server2 = start_server(dir.clone(), None).await.unwrap();
+    let base2 = format!("http://127.0.0.1:{}", server2.addr.port());
+    let token2 = server2.token.clone();
+    assert!(
+        server2.state.solved_cache.lock().unwrap().is_none(),
+        "fresh restart begins with empty RAM cache"
+    );
+
+    let cop_after_restart: Value = client
+        .post(format!("{base2}/api/copilot/step"))
+        .header("X-Session-Token", &token2)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": live_normal,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cop_after_restart["action_id"], cop_before["action_id"]);
+    assert!(
+        (cop_after_restart["remaining_expected_cost_ex"]
+            .as_f64()
+            .unwrap()
+            - cop_before["remaining_expected_cost_ex"].as_f64().unwrap())
+        .abs()
+            < 1e-9
+    );
+    assert!(
+        server2.state.solved_cache.lock().unwrap().is_some(),
+        "RAM cache must be lazily hydrated from P2SC disk cache after restart"
+    );
+
+    // 4. Verify `/api/trade/preview` with `frac_filter` ACCEPTS a 4-mod Fractured Rare and REJECTS
+    //    corrupted / T1-overshoot / crafted-fractured listings.
+    let base_for_mock = base_name_en.clone();
+    let mock_router = axum::Router::new()
+        .route(
+            "/search/poe2/{league}",
+            post(|| async {
+                axum::Json(json!({
+                    "id": "frac4modtest",
+                    "total": 4,
+                    "result": ["ok-4mod", "bad-corrupt", "bad-t1", "bad-crafted"]
+                }))
+            }),
+        )
+        .route(
+            "/fetch/{ids}",
+            get(move || {
+                let b = base_for_mock.clone();
+                async move {
+                    axum::Json(json!({
+                        "result": [
+                            {
+                                "id": "ok-4mod",
+                                "listing": { "price": { "type": "~price", "amount": 2.0, "currency": "divine" } },
+                                "item": {
+                                    "name": "Good 4-Mod",
+                                    "baseType": b,
+                                    "ilvl": 82,
+                                    "frameType": 2,
+                                    "identified": true,
+                                    "fractured": true,
+                                    "corrupted": false,
+                                    "fracturedMods": [format!("{t2_val}% increased Cast Speed")],
+                                    "explicitMods": [
+                                        "+32 to Intelligence",
+                                        "+140 to Maximum Mana",
+                                        "65% increased Mana Regeneration Rate"
+                                    ]
+                                }
+                            },
+                            {
+                                "id": "bad-corrupt",
+                                "listing": { "price": { "type": "~price", "amount": 1.0, "currency": "divine" } },
+                                "item": {
+                                    "name": "Corrupted",
+                                    "baseType": b,
+                                    "ilvl": 82,
+                                    "frameType": 2,
+                                    "identified": true,
+                                    "fractured": true,
+                                    "corrupted": true,
+                                    "fracturedMods": [format!("{t2_val}% increased Cast Speed")],
+                                    "explicitMods": ["+32 to Intelligence", "+140 to Maximum Mana", "65% increased Mana Regeneration Rate"]
+                                }
+                            },
+                            {
+                                "id": "bad-t1",
+                                "listing": { "price": { "type": "~price", "amount": 1.0, "currency": "divine" } },
+                                "item": {
+                                    "name": "T1 Overshoot",
+                                    "baseType": b,
+                                    "ilvl": 82,
+                                    "frameType": 2,
+                                    "identified": true,
+                                    "fractured": true,
+                                    "corrupted": false,
+                                    "fracturedMods": [format!("{t1_val}% increased Cast Speed")],
+                                    "explicitMods": ["+32 to Intelligence", "+140 to Maximum Mana", "65% increased Mana Regeneration Rate"]
+                                }
+                            },
+                            {
+                                "id": "bad-crafted",
+                                "listing": { "price": { "type": "~price", "amount": 1.0, "currency": "divine" } },
+                                "item": {
+                                    "name": "Crafted Frac",
+                                    "baseType": b,
+                                    "ilvl": 82,
+                                    "frameType": 2,
+                                    "identified": true,
+                                    "fractured": true,
+                                    "corrupted": false,
+                                    "fracturedMods": [format!("{t2_val}% increased Cast Speed")],
+                                    "explicitMods": ["+32 to Intelligence", "+140 to Maximum Mana", "65% increased Mana Regeneration Rate"],
+                                    "extended": {
+                                        "mods": {
+                                            "fractured": [{ "name": "Essence", "tier": "C1", "magnitudes": [{ "hash": "explicit.stat_2891184298", "min": t2_val, "max": t2_val }] }]
+                                        },
+                                        "hashes": { "fractured": [["explicit.stat_2891184298", [0]]] }
+                                    }
+                                }
+                            }
+                        ]
+                    }))
+                }
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    server2.state.request_shutdown();
+    let _ = server2.join_handle.await;
+
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let mut app_state =
+        poe2_app::AppState::initialize(dir.clone(), "tok3".to_owned(), app_addr.port(), None)
+            .unwrap();
+    Arc::get_mut(&mut app_state).unwrap().trade2_client = poe2_market::Trade2Client::new(
+        poe2_market::RateLimiter::new(Duration::ZERO, Duration::ZERO),
+    )
+    .unwrap()
+    .with_api_base(format!("http://127.0.0.1:{}", mock_addr.port()));
+    let app_router = poe2_app::build_router(app_state);
+    let app_handle = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, app_router).await;
+    });
+
+    let preview: Value = client
+        .post(format!(
+            "http://127.0.0.1:{}/api/trade/preview",
+            app_addr.port()
+        ))
+        .header("X-Session-Token", "tok3")
+        .json(&json!({
+            "league": "Standard",
+            "item_class": "Wand",
+            "trade_category": frac_filter["trade_category"],
+            "base_name": frac_filter["base_name"],
+            "rarity": frac_filter["rarity"],
+            "fractured_only": frac_filter["fractured_only"],
+            "fractured_mod": frac_filter["fractured_mod"],
+            "fractured_min_value": frac_filter["fractured_min_value"],
+            "stat_filters": frac_filter["stat_filters"],
+            "expected_affixes": frac_filter["expected_affixes"],
+            "require_uncorrupted": frac_filter["require_uncorrupted"],
+            "max_explicit_mods": frac_filter["max_explicit_mods"],
+            "exact_rarity": frac_filter["exact_rarity"],
+            "direct_trade_url_supported": frac_filter["direct_trade_url_supported"],
+            "min_ilvl": frac_filter["min_ilvl"],
+            "max_lots": 6,
+            "online_only": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listings = preview["listings"].as_array().unwrap();
+    assert_eq!(
+        listings.len(),
+        1,
+        "only the clean 4-mod Fractured Rare with exact T2 Cast Speed must survive, got {listings:?}"
+    );
+    assert_eq!(listings[0]["listing_id"], "ok-4mod");
+
+    app_handle.abort();
+    mock_handle.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn off_graph_copilot_fallback_preserves_cached_prices_and_flags_invalidated_price_drift() {
+    let dir = fresh_temp_dir("copilot_off_graph_cached_prices");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    // 1. Fetch catalog and solve with baseline prices (remember baseline `divine_to_exalted`).
+    let cat: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = cat["bases"][0]["base_id"].as_u64().unwrap() as u16;
+    let spell_mg = cat["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["primary_stat_id"].as_str() == Some("spell_damage_+%"))
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap() as u16;
+    let cast_mg = cat["families"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["primary_stat_id"].as_str() == Some("base_cast_speed_+%"))
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap() as u16;
+
+    let solve_req = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [base_id],
+        "ilvl": 82,
+        "auto_ilvl": false,
+        "auto_base": false,
+        "required": [{ "mod_group": spell_mg, "min_tier": 1, "max_tier": 2 }],
+        "groups": [],
+        "allow_fracturing": false,
+        "allow_desecration": false,
+        "check_trade_bases": false,
+        "max_states": 512,
+        "mc_rollouts": 16
+    });
+    let solved: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&solve_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let solve_id = solved["solve_id"].as_str().unwrap().to_owned();
+    let baseline_div = solved["divine_to_exalted"].as_f64().unwrap();
+
+    // 2. Simulate background same-league price sync with dramatically different prices.
+    let mut synced_prices = (*server.state.current_data_snapshot().unwrap().prices).clone();
+    synced_prices.divine_to_exalted = baseline_div + 432.0;
+    let bumped_div = synced_prices.divine_to_exalted;
+    server.state.update_market_prices(synced_prices);
+    assert!(
+        server.state.solved_cache.lock().unwrap().is_some(),
+        "same-league price sync must preserve active SolvedGraphCache"
+    );
+
+    // 3. Send an OFF-GRAPH live item (`ilvl: 82`, matching base, carrying a Fractured affix when
+    //    `allow_fracturing: false`, so `evaluate_copilot_step_cached` returns `None`) with
+    //    matching `cached_solve_id`: fallback rebuild MUST use `cached.data_snapshot`
+    //    (`baseline_div`), NOT silently switch to `bumped_div`, and MUST report
+    //    `used_current_prices: false`!
+    let off_graph_item = json!({
+        "rarity": "Rare",
+        "base_id": base_id,
+        "ilvl": 82,
+        "affixes": [
+            {
+                "mod_group": cast_mg,
+                "tier": 2,
+                "roll_class": 0,
+                "provenance": "Fractured",
+                "rolled_value": null,
+                "is_crafted": false,
+                "special": "None",
+                "slot": null
+            }
+        ],
+        "corrupted": false,
+        "mirrored": false,
+        "astrid_socketed": false,
+        "has_open_augment_socket": false,
+        "can_add_augment_socket": true
+    });
+    let off_graph_resp: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": off_graph_item,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        (off_graph_resp["divine_to_exalted"].as_f64().unwrap() - baseline_div).abs() < 1e-9,
+        "off-graph fallback with matching cached_solve_id MUST use cached.data_snapshot prices ({baseline_div}), got {}",
+        off_graph_resp["divine_to_exalted"]
+    );
+    assert_eq!(
+        off_graph_resp["used_current_prices"].as_bool(),
+        Some(false),
+        "used_current_prices must be false when cached.data_snapshot was used"
+    );
+
+    // 4. Invalidate cache explicitly while prices have drifted -> same `cached_solve_id` now falls
+    //    back to live `current_data_snapshot` (`bumped_div`) and sets `used_current_prices: true`!
+    server.state.invalidate_solved_cache();
+    let invalidated_resp: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": off_graph_item,
+            "desecration_choices": [],
+            "cached_solve_id": solve_id,
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        (invalidated_resp["divine_to_exalted"].as_f64().unwrap() - bumped_div).abs() < 1e-9,
+        "invalidated fallback must use live prices ({bumped_div}), got {}",
+        invalidated_resp["divine_to_exalted"]
+    );
+    assert_eq!(
+        invalidated_resp["used_current_prices"].as_bool(),
+        Some(true),
+        "used_current_prices must be true when cached_solve_id missed/invalidated after price drift"
+    );
+
+    // 5. Without `cached_solve_id`, `used_current_prices` stays `false`.
+    let no_cache_id_resp: Value = client
+        .post(format!("{base}/api/copilot/step"))
+        .header("X-Session-Token", &token)
+        .json(&json!({
+            "solve_request": solve_req,
+            "live_item": off_graph_item,
+            "desecration_choices": [],
+            "strategy_kind": "Cheapest"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        no_cache_id_resp["used_current_prices"].as_bool(),
+        Some(false)
     );
 
     server.state.request_shutdown();

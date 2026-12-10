@@ -229,32 +229,89 @@ function isExplicitRestartAction(actionId: string): boolean {
   return actionId === 'sell_and_restart' || actionId === 'restart';
 }
 
+interface ResolvedBranchTarget {
+  targetId: string | null;
+  isRestart: boolean;
+}
+
+function isRepeatableEntryStep(entryStep: PlanStep): boolean {
+  if (entryStep.action_id === 'continue_current') return false;
+  if (entryStep.action_id === 'buy_white_base' || entryStep.entry_offer_id === 'white_base') {
+    return true;
+  }
+  // Repeatable market purchases live on HUB_MARKET_STATE (1); one-shot snipes live on START_STATE (0).
+  return entryStep.action_id.startsWith('buy_') && entryStep.state_id !== 0;
+}
+
+function resolveRestartTarget(
+  branch: BranchSummary,
+  stepByState: Map<number, PlanStep>,
+  enterMarketStateId: number | null,
+  entryStep: PlanStep,
+  entryId: string,
+): string {
+  // Route directly to a distinct real hub step when it is present in the graph.
+  if (stepByState.has(branch.next_state_id) && branch.next_state_id !== entryStep.state_id) {
+    return stepNodeId(branch.next_state_id);
+  }
+  // Repeatable fresh-base starts loop cleanly back to ШАГ 1 [СТАРТ].
+  if (
+    isRepeatableEntryStep(entryStep) &&
+    (branch.next_state_id === entryStep.state_id ||
+      (enterMarketStateId !== null && branch.next_state_id === enterMarketStateId) ||
+      entryStep.action_id === 'buy_white_base' ||
+      entryStep.entry_offer_id === 'white_base')
+  ) {
+    return entryId;
+  }
+  // For continue_current or one-shot starters whose hub is not in the graph, never route resets
+  // back onto the already-consumed starting item; use the compact synthetic restart terminal.
+  return RESTART_NODE_ID;
+}
+
 function resolveBranchTarget(
   step: PlanStep,
   branch: BranchSummary,
   stepByState: Map<number, PlanStep>,
   enterMarketStateId: number | null,
-  entryStateId: number | null,
-): string | null {
-  if (branch.is_goal) return GOAL_NODE_ID;
-  // Aggregated miss branches (`is_restart` on normal crafting steps) always map to the synthetic
-  // `RESTART_NODE_ID` so they render as dashed crimson resets and respect "Скрыть сбросы" even
-  // when a market step exists in `stepByState`. Explicit `sell_and_restart` / `restart` steps
-  // still route directly to their real destination step (e.g. `buy_finished_wand`).
+  entryStep: PlanStep,
+  entryId: string,
+): ResolvedBranchTarget {
+  if (branch.is_goal) return { targetId: GOAL_NODE_ID, isRestart: false };
+  // Aggregated miss branches (`is_restart` on normal crafting steps) route as crimson dashed arcs
+  // that respect "Скрыть сбросы": back to `entryId` for repeatable fresh-base starts, to a distinct
+  // visible hub step if present, or to compact `RESTART_NODE_ID` when entry is one-shot/continue_current.
+  // Explicit `sell_and_restart` / `restart` steps still route directly to their real destination step.
   if (branch.is_restart && !isExplicitRestartAction(step.action_id)) {
-    return RESTART_NODE_ID;
+    return {
+      targetId: resolveRestartTarget(branch, stepByState, enterMarketStateId, entryStep, entryId),
+      isRestart: true,
+    };
   }
   if (stepByState.has(branch.next_state_id)) {
-    return stepNodeId(branch.next_state_id);
+    return { targetId: stepNodeId(branch.next_state_id), isRestart: false };
   }
-  if (branch.is_restart) return RESTART_NODE_ID;
+  if (branch.is_restart) {
+    return {
+      targetId: resolveRestartTarget(branch, stepByState, enterMarketStateId, entryStep, entryId),
+      isRestart: true,
+    };
+  }
   if (enterMarketStateId !== null && branch.next_state_id === enterMarketStateId) {
-    return entryStateId !== null ? stepNodeId(entryStateId) : RESTART_NODE_ID;
+    return {
+      targetId: resolveRestartTarget(branch, stepByState, enterMarketStateId, entryStep, entryId),
+      isRestart: true,
+    };
   }
   const combined = `${branch.summary_ru} ${branch.summary_en}`;
-  if (GOAL_BRANCH_RE.test(combined)) return GOAL_NODE_ID;
-  if (RESTART_BRANCH_RE.test(combined)) return RESTART_NODE_ID;
-  return null;
+  if (GOAL_BRANCH_RE.test(combined)) return { targetId: GOAL_NODE_ID, isRestart: false };
+  if (RESTART_BRANCH_RE.test(combined)) {
+    return {
+      targetId: resolveRestartTarget(branch, stepByState, enterMarketStateId, entryStep, entryId),
+      isRestart: true,
+    };
+  }
+  return { targetId: null, isRestart: false };
 }
 
 function cubicMidpoint(
@@ -317,21 +374,33 @@ const layout = computed<GraphLayout>(() => {
   const selfLoopNodes = new Set<string>();
   const backEdgeSources = new Set<string>();
   let hasGoal = false;
-  let hasRestart = false;
+  let hasRestartTerminal = false;
 
   for (const st of steps) {
     const uId = stepNodeId(st.state_id);
     const list: Array<{ toId: string; prob: number }> = [];
     for (const br of st.branches) {
-      const targetId = resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id);
-      if (!targetId) continue;
-      if (targetId === GOAL_NODE_ID) {
+      const resolved = resolveBranchTarget(
+        st,
+        br,
+        stepByState,
+        enterMarketStateId,
+        entryStep,
+        entryId,
+      );
+      if (!resolved.targetId) continue;
+      if (resolved.targetId === GOAL_NODE_ID) {
         hasGoal = true;
-      } else if (targetId === RESTART_NODE_ID) {
-        hasRestart = true;
+      } else if (resolved.isRestart) {
+        if (resolved.targetId === RESTART_NODE_ID && !hideRestarts.value) {
+          hasRestartTerminal = true;
+        }
+        // Skip miss-restart arcs from topological DAG / cycle classification so normal steps
+        // with miss resets are never mislabelled as reroll cycles.
+        continue;
       } else {
-        if (targetId === uId) selfLoopNodes.add(uId);
-        list.push({ toId: targetId, prob: br.probability });
+        if (resolved.targetId === uId) selfLoopNodes.add(uId);
+        list.push({ toId: resolved.targetId, prob: br.probability });
       }
     }
     adjSteps.set(uId, list);
@@ -499,7 +568,6 @@ const layout = computed<GraphLayout>(() => {
   }
 
   const rowOf = new Map<string, number>();
-  let maxRowUsed = 0;
   for (const [, colSteps] of cols) {
     colSteps.sort((a, b) => {
       const idA = stepNodeId(a.state_id);
@@ -515,33 +583,19 @@ const layout = computed<GraphLayout>(() => {
     colSteps.forEach((st, idx) => {
       const id = stepNodeId(st.state_id);
       rowOf.set(id, idx);
-      if (idx > maxRowUsed) maxRowUsed = idx;
     });
   }
 
-  // Place synthetic terminals
-  const showRestartNode = hasRestart && !hideRestarts.value;
+  // Place synthetic GOAL terminal and optional RESTART terminal (only for one-shot/continue_current
+  // entries whose hub step is not in the graph, and hidden when hideRestarts is enabled).
   const terminalCol = maxStepCol + 1;
   if (hasGoal) {
     colOf.set(GOAL_NODE_ID, terminalCol);
     rowOf.set(GOAL_NODE_ID, 0);
   }
-  if (showRestartNode) {
-    // Dedicated bottom lane under all step rows so crimson dashed lines sweep cleanly downward
-    const restartSourceCols: number[] = [];
-    for (const st of steps) {
-      const hasR = st.branches.some(
-        (br) => resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id) === RESTART_NODE_ID,
-      );
-      if (hasR) restartSourceCols.push(colOf.get(stepNodeId(st.state_id)) ?? 0);
-    }
-    const avgCol =
-      restartSourceCols.length > 0
-        ? Math.round(restartSourceCols.reduce((a, b) => a + b, 0) / restartSourceCols.length)
-        : 0;
-    const restartCol = clamp(avgCol + 1, 1, terminalCol);
-    colOf.set(RESTART_NODE_ID, restartCol);
-    rowOf.set(RESTART_NODE_ID, maxRowUsed + 1);
+  if (hasRestartTerminal) {
+    colOf.set(RESTART_NODE_ID, terminalCol);
+    rowOf.set(RESTART_NODE_ID, hasGoal ? 1 : 0);
   }
 
   // Pre-build branch pills for each step to estimate exact card height
@@ -556,10 +610,17 @@ const layout = computed<GraphLayout>(() => {
     // Sort branches: goal first, then forward progress, then cycle/recovery, then restart, descending prob
     const sorted = [...st.branches].sort((a, b) => {
       const rank = (br: BranchSummary): number => {
-        const tid = resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id);
-        if (tid === GOAL_NODE_ID) return 0;
-        if (tid === RESTART_NODE_ID) return 3;
-        if (tid && (colOf.get(tid) ?? 0) > uCol) return 1;
+        const res = resolveBranchTarget(
+          st,
+          br,
+          stepByState,
+          enterMarketStateId,
+          entryStep,
+          entryId,
+        );
+        if (res.targetId === GOAL_NODE_ID) return 0;
+        if (res.isRestart) return 3;
+        if (res.targetId && (colOf.get(res.targetId) ?? 0) > uCol) return 1;
         return 2;
       };
       const ra = rank(a);
@@ -569,13 +630,19 @@ const layout = computed<GraphLayout>(() => {
     });
 
     const mapped: CardBranchPill[] = sorted.map((br, idx) => {
-      const rawTarget = resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id);
-      const visibleTarget =
-        rawTarget === RESTART_NODE_ID && hideRestarts.value ? null : rawTarget;
+      const res = resolveBranchTarget(
+        st,
+        br,
+        stepByState,
+        enterMarketStateId,
+        entryStep,
+        entryId,
+      );
+      const rawTarget = res.targetId;
       let kind: EdgeKind = 'progress';
       if (rawTarget === GOAL_NODE_ID) {
         kind = 'goal';
-      } else if (rawTarget === RESTART_NODE_ID) {
+      } else if (res.isRestart) {
         kind = 'restart';
       } else if (rawTarget) {
         const tCol = colOf.get(rawTarget) ?? 0;
@@ -586,21 +653,33 @@ const layout = computed<GraphLayout>(() => {
       }
 
       const summary = compactSummary(br.summary_en, br.summary_ru);
-      let shortTarget = truncateText(summary, 24);
+      const diffTxt =
+        br.diff_ru || br.diff_en
+          ? compactSummary(br.diff_en ?? '', br.diff_ru ?? '')
+          : summary;
+      let shortTarget = truncateText(diffTxt || summary, 24);
       if (rawTarget === GOAL_NODE_ID) shortTarget = 'Цель достигнута';
-      else if (rawTarget === RESTART_NODE_ID) shortTarget = 'Сброс · Новая база';
-      else if (br.next_action_ru || br.next_action_en) {
+      else if (res.isRestart) {
+        if (rawTarget === entryId) {
+          shortTarget = 'Сброс → Шаг 1';
+        } else if (rawTarget && rawTarget !== RESTART_NODE_ID) {
+          const hubNum = stepNumberOf.get(rawTarget);
+          shortTarget = hubNum ? `Сброс → Шаг ${hubNum}` : 'Сброс → Новая база';
+        } else {
+          shortTarget = 'Сброс · новая база';
+        }
+      } else if (br.next_action_ru || br.next_action_en) {
         shortTarget = truncateText(compactSummary(br.next_action_en ?? '', br.next_action_ru ?? ''), 24);
       }
 
       return {
         key: `${uId}-br-${idx}`,
-        targetId: visibleTarget,
+        targetId: rawTarget,
         probability: br.probability,
         kind,
         shortLabel: shortTarget,
         fullLabel: summary || shortTarget,
-        isClickable: visibleTarget !== null,
+        isClickable: rawTarget !== null && !(rawTarget === RESTART_NODE_ID && hideRestarts.value),
       };
     });
 
@@ -617,8 +696,16 @@ const layout = computed<GraphLayout>(() => {
     const uRow = rowOf.get(uId) ?? 0;
     const seenTargets = new Set<string>();
     for (const br of st.branches) {
-      const vId = resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id);
-      if (!vId || vId === GOAL_NODE_ID || vId === RESTART_NODE_ID || seenTargets.has(vId)) continue;
+      const res = resolveBranchTarget(
+        st,
+        br,
+        stepByState,
+        enterMarketStateId,
+        entryStep,
+        entryId,
+      );
+      const vId = res.targetId;
+      if (!vId || vId === GOAL_NODE_ID || res.isRestart || seenTargets.has(vId)) continue;
       seenTargets.add(vId);
       const vCol = colOf.get(vId) ?? 0;
       const vRow = rowOf.get(vId) ?? 0;
@@ -647,10 +734,10 @@ const layout = computed<GraphLayout>(() => {
     estHeightOf.set(GOAL_NODE_ID, TERM_CARD_H);
     maxRowHeight.set(0, Math.max(maxRowHeight.get(0) ?? 0, TERM_CARD_H));
   }
-  if (showRestartNode) {
-    const rr = rowOf.get(RESTART_NODE_ID) ?? maxRowUsed + 1;
+  if (hasRestartTerminal) {
+    const rRow = rowOf.get(RESTART_NODE_ID) ?? (hasGoal ? 1 : 0);
     estHeightOf.set(RESTART_NODE_ID, TERM_CARD_H);
-    maxRowHeight.set(rr, Math.max(maxRowHeight.get(rr) ?? 0, TERM_CARD_H));
+    maxRowHeight.set(rRow, Math.max(maxRowHeight.get(rRow) ?? 0, TERM_CARD_H));
   }
 
   const totalRows = Math.max(...Array.from(maxRowHeight.keys()), 0) + 1;
@@ -734,9 +821,10 @@ const layout = computed<GraphLayout>(() => {
     nodeMap.set(GOAL_NODE_ID, goalNode);
   }
 
-  if (showRestartNode) {
-    const col = colOf.get(RESTART_NODE_ID) ?? 1;
-    const row = rowOf.get(RESTART_NODE_ID) ?? totalRows - 1;
+  if (hasRestartTerminal) {
+    const col = colOf.get(RESTART_NODE_ID) ?? terminalCol;
+    const row = rowOf.get(RESTART_NODE_ID) ?? (hasGoal ? 1 : 0);
+    const rowH = maxRowHeight.get(row) ?? TERM_CARD_H;
     const restartNode: LayoutNode = {
       id: RESTART_NODE_ID,
       kind: 'restart',
@@ -744,7 +832,7 @@ const layout = computed<GraphLayout>(() => {
       col,
       row,
       x: PAD_X + col * (STEP_CARD_W + COL_GAP),
-      y: rowY[row] ?? accY,
+      y: (rowY[row] ?? topLaneY) + Math.max(0, Math.round((rowH - TERM_CARD_H) / 2)),
       w: TERM_CARD_W,
       h: TERM_CARD_H,
       stepIndex: null,
@@ -752,8 +840,8 @@ const layout = computed<GraphLayout>(() => {
       isRecoveryNode: false,
       isEntry: false,
       icons: props.solveResult.best_base_icon_file ? [props.solveResult.best_base_icon_file] : [],
-      actionTitle: 'СБРОС · НОВАЯ БАЗА',
-      summaryText: 'Промах — выгоднее начать заново с чистой базы',
+      actionTitle: 'Сброс · новая база',
+      summaryText: 'Продать или сбросить попытку и начать с новой повторяемой базы',
       pills: [],
       allPills: [],
       hiddenBranchesCount: 0,
@@ -764,7 +852,7 @@ const layout = computed<GraphLayout>(() => {
     nodeMap.set(RESTART_NODE_ID, restartNode);
   }
 
-  // Merge parallel directed edges (fromId -> toId)
+  // Merge parallel directed edges (fromId -> toId, keeping restart arcs separate from cycle edges)
   interface RawMergedEdge {
     fromId: string;
     toId: string;
@@ -780,19 +868,27 @@ const layout = computed<GraphLayout>(() => {
     if (!uNode) continue;
 
     for (const br of st.branches) {
-      const vId = resolveBranchTarget(st, br, stepByState, enterMarketStateId, entryStep.state_id);
+      const res = resolveBranchTarget(
+        st,
+        br,
+        stepByState,
+        enterMarketStateId,
+        entryStep,
+        entryId,
+      );
+      const vId = res.targetId;
       if (!vId) continue;
-      if (vId === RESTART_NODE_ID && hideRestarts.value) continue;
+      if (res.isRestart && hideRestarts.value) continue;
       const vNode = nodeMap.get(vId);
       if (!vNode) continue;
 
       let kind: EdgeKind = 'progress';
       if (vId === GOAL_NODE_ID) kind = 'goal';
-      else if (vId === RESTART_NODE_ID) kind = 'restart';
+      else if (res.isRestart) kind = 'restart';
       else if (vId === uId || trueBackEdges.has(`${uId}->${vId}`) || vNode.col <= uNode.col) kind = 'cycle';
       else if (vNode.isRecoveryNode) kind = 'recovery';
 
-      const key = `${uId}->${vId}`;
+      const key = `${uId}->${vId}:${kind === 'restart' ? 'restart' : 'normal'}`;
       const brLabel = compactSummary(br.summary_en, br.summary_ru);
       const existing = mergedMap.get(key);
       if (existing) {
@@ -815,6 +911,8 @@ const layout = computed<GraphLayout>(() => {
   // Port distribution tables for forward edges so arrows never stack at card ports
   const outForward = new Map<string, RawMergedEdge[]>();
   const inForward = new Map<string, RawMergedEdge[]>();
+  const normalMerged: RawMergedEdge[] = [];
+  const restartMerged: RawMergedEdge[] = [];
 
   for (const me of mergedMap.values()) {
     const u = nodeMap.get(me.fromId);
@@ -823,8 +921,14 @@ const layout = computed<GraphLayout>(() => {
     v.incomingCount += 1;
     v.incomingProbSum += me.probability;
 
+    if (me.kind === 'restart') {
+      restartMerged.push(me);
+      continue;
+    }
+    normalMerged.push(me);
+
     const isBack = me.fromId === me.toId || v.col <= u.col;
-    if (!isBack && me.kind !== 'restart') {
+    if (!isBack) {
       const oList = outForward.get(me.fromId);
       if (oList) oList.push(me);
       else outForward.set(me.fromId, [me]);
@@ -847,10 +951,9 @@ const layout = computed<GraphLayout>(() => {
   const edges: LayoutEdge[] = [];
   let topBackLane = 0;
   let bottomBackLane = 0;
-  let restartPortIdx = 0;
-  const restartEdgesTotal = Array.from(mergedMap.values()).filter((e) => e.kind === 'restart').length;
+  let maxArcBottomY = 0;
 
-  for (const me of mergedMap.values()) {
+  for (const me of normalMerged) {
     const u = nodeMap.get(me.fromId);
     const v = nodeMap.get(me.toId);
     if (!u || !v) continue;
@@ -903,20 +1006,8 @@ const layout = computed<GraphLayout>(() => {
         const mid = cubicMidpoint(x1, y1, x1, botY, x2, botY, x2, y2, 0.5);
         pillX = mid.x;
         pillY = mid.y;
+        if (mid.y + 34 > maxArcBottomY) maxArcBottomY = mid.y + 34;
       }
-    } else if (me.kind === 'restart') {
-      // Sweep cleanly from bottom of step card down into top of RESTART_NODE
-      const idx = restartPortIdx++;
-      const frac = restartEdgesTotal <= 1 ? 0.5 : 0.16 + (0.68 * idx) / (restartEdgesTotal - 1);
-      const x1 = u.x + u.w * 0.5;
-      const y1 = u.y + u.h;
-      const x2 = v.x + v.w * frac;
-      const y2 = v.y;
-      const midY = y1 + Math.max(36, (y2 - y1) * 0.52);
-      path = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
-      const mid = cubicMidpoint(x1, y1, x1, midY, x2, midY, x2, y2, 0.46);
-      pillX = mid.x;
-      pillY = mid.y;
     } else {
       // Forward edge (left-to-right cubic Bézier with distributed ports)
       const oList = outForward.get(me.fromId) ?? [me];
@@ -956,7 +1047,7 @@ const layout = computed<GraphLayout>(() => {
     }
 
     edges.push({
-      id: `${me.fromId}=>${me.toId}`,
+      id: `${me.fromId}=>${me.toId}:n`,
       fromId: me.fromId,
       toId: me.toId,
       kind: me.kind,
@@ -967,6 +1058,124 @@ const layout = computed<GraphLayout>(() => {
       pillY,
       isBackEdge,
       isSelfLoop,
+    });
+  }
+
+  // Render crimson dashed bottom-sweep reset arcs cleanly underneath the graph directly into ШАГ 1 [СТАРТ]
+  if (restartMerged.length > 0) {
+    let graphBottomY = 0;
+    for (const n of nodes) {
+      if (n.y + n.h > graphBottomY) graphBottomY = n.y + n.h;
+    }
+    const hasNodeBelow = (col: number, row: number): boolean =>
+      nodes.some((n) => n.col === col && n.row > row);
+
+    restartMerged.sort((a, b) => {
+      const ua = nodeMap.get(a.fromId);
+      const ub = nodeMap.get(b.fromId);
+      const colDiff = (ua?.col ?? 0) - (ub?.col ?? 0);
+      if (colDiff !== 0) return colDiff;
+      return (ub?.row ?? 0) - (ua?.row ?? 0);
+    });
+
+    const corridorStartY = Math.max(graphBottomY, maxArcBottomY) + 46;
+    const totalRestarts = restartMerged.length;
+
+    restartMerged.forEach((me, idx) => {
+      const u = nodeMap.get(me.fromId);
+      const v = nodeMap.get(me.toId);
+      if (!u || !v) return;
+
+      const isSelfLoop = me.fromId === me.toId;
+      const vHasBelow = hasNodeBelow(v.col, v.row);
+      let path = '';
+      let pillX = 0;
+      let pillY = 0;
+
+      if (isSelfLoop) {
+        if (!vHasBelow) {
+          const x1 = u.x + u.w * 0.72;
+          const y1 = u.y + u.h;
+          const x2 = u.x + u.w * 0.24;
+          const y2 = u.y + u.h;
+          const drop = 56 + idx * 24;
+          const cx1 = x1 + 18;
+          const cy1 = y1 + drop;
+          const cx2 = x2 - 18;
+          const cy2 = y2 + drop;
+          path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
+          const mid = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, 0.5);
+          pillX = mid.x;
+          pillY = mid.y;
+          if (mid.y + 34 > maxArcBottomY) maxArcBottomY = mid.y + 34;
+        } else {
+          const x1 = u.x;
+          const y1 = u.y + u.h * 0.76;
+          const x2 = u.x;
+          const y2 = u.y + u.h * 0.28;
+          const lx = Math.max(12, u.x - 44 - idx * 14);
+          path = `M ${x1} ${y1} C ${lx} ${y1}, ${lx} ${y2}, ${x2} ${y2}`;
+          const mid = cubicMidpoint(x1, y1, lx, y1, lx, y2, x2, y2, 0.5);
+          pillX = mid.x;
+          pillY = mid.y;
+        }
+      } else {
+        const laneY = corridorStartY + idx * 28;
+        const uHasBelow = hasNodeBelow(u.col, u.row);
+        const startX = uHasBelow ? u.x + u.w - 18 : u.x + u.w * 0.5;
+        const startY = u.y + u.h;
+        const dropX = uHasBelow ? u.x + u.w + 26 + (idx % 3) * 10 : startX;
+
+        const frac = totalRestarts <= 1 ? 0.36 : 0.16 + (0.56 * idx) / (totalRestarts - 1);
+        const r = Math.min(34, Math.max(12, Math.abs(dropX - (v.x + v.w * frac)) * 0.22));
+
+        let prefixPath: string;
+        if (uHasBelow) {
+          const bendY = startY + 22;
+          prefixPath = `M ${startX} ${startY} C ${startX} ${bendY}, ${dropX} ${startY + 6}, ${dropX} ${bendY + 12} L ${dropX} ${laneY - r}`;
+        } else {
+          prefixPath = `M ${startX} ${startY} L ${dropX} ${laneY - r}`;
+        }
+
+        if (!vHasBelow) {
+          const x2 = v.x + v.w * frac;
+          const y2 = v.y + v.h;
+          const sweepLeft = dropX >= x2;
+          const corner1X = sweepLeft ? dropX - r : dropX + r;
+          const corner2X = sweepLeft ? x2 + r : x2 - r;
+          path = `${prefixPath} Q ${dropX} ${laneY}, ${corner1X} ${laneY} L ${corner2X} ${laneY} Q ${x2} ${laneY}, ${x2} ${laneY - r} L ${x2} ${y2}`;
+          pillX = (dropX + x2) / 2;
+          pillY = laneY;
+        } else {
+          const lx = Math.max(14, v.x - 32 - idx * 14);
+          const x2 = v.x;
+          const y2 = v.y + v.h * (0.52 + 0.3 * frac);
+          const rl = Math.min(24, Math.max(10, v.x - lx));
+          const sweepLeft = dropX >= lx;
+          const corner1X = sweepLeft ? dropX - r : dropX + r;
+          const corner2X = sweepLeft ? lx + rl : lx - rl;
+          path = `${prefixPath} Q ${dropX} ${laneY}, ${corner1X} ${laneY} L ${corner2X} ${laneY} Q ${lx} ${laneY}, ${lx} ${laneY - rl} L ${lx} ${y2 + rl} Q ${lx} ${y2}, ${x2} ${y2}`;
+          pillX = (dropX + lx) / 2;
+          pillY = laneY;
+        }
+        if (laneY + 42 > maxArcBottomY) maxArcBottomY = laneY + 42;
+      }
+
+      edges.push({
+        id: `${me.fromId}=>${me.toId}:r`,
+        fromId: me.fromId,
+        toId: me.toId,
+        kind: 'restart',
+        probability: me.probability,
+        label:
+          me.labels.slice(0, 2).join(' · ') ||
+          (me.toId === entryId ? 'Сброс → Шаг 1' : 'Сброс · новая база'),
+        path,
+        pillX,
+        pillY,
+        isBackEdge: true,
+        isSelfLoop,
+      });
     });
   }
 
@@ -992,9 +1201,9 @@ const layout = computed<GraphLayout>(() => {
     }
   }
 
-  // Compute exact world bounds (covering cards and arched back-edge lanes)
+  // Compute exact world bounds (covering cards, arched back-edges, and bottom-sweep reset lanes)
   let maxX = 480;
-  let maxY = 320;
+  let maxY = Math.max(320, maxArcBottomY + 24);
   for (const n of nodes) {
     if (n.x + n.w + PAD_X > maxX) maxX = n.x + n.w + PAD_X;
     if (n.y + n.h + PAD_BOTTOM > maxY) maxY = n.y + n.h + PAD_BOTTOM;
@@ -1351,10 +1560,7 @@ watch(
   },
 );
 
-watch(hideRestarts, (hidden) => {
-  if (hidden && selectedNodeId.value === RESTART_NODE_ID) {
-    selectedNodeId.value = null;
-  }
+watch(hideRestarts, () => {
   nextTick(() => fitToView(true));
 });
 
@@ -1819,7 +2025,9 @@ onBeforeUnmount(() => {
       <template v-else>
         <div class="cfg-insp-summary">{{ selectedNode.summaryText }}</div>
         <div class="cfg-insp-stats mono">
-          <span>Ожидаемая стоимость крафта: <strong>{{ formatCost(strategy.expected_cost, divRate) }}</strong></span>
+          <span v-if="selectedNode.kind === 'goal'">
+            Ожидаемая стоимость крафта: <strong>{{ formatCost(strategy.expected_cost, divRate) }}</strong>
+          </span>
           <span>Входящих веток: <strong>{{ selectedNode.incomingCount }}</strong></span>
         </div>
         <div class="cfg-insp-actions">

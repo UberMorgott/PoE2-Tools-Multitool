@@ -29,6 +29,7 @@ const props = defineProps<{
   activeStrategyKind: StrategyKind;
   lang: ModLangMode;
   divRate: number;
+  solving?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -719,7 +720,7 @@ function parseSeedInput(): { ok: true; value: string | null } | { ok: false; err
 }
 
 async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
-  if (!props.solveRequest || !hasGoal.value) return;
+  if (props.solving || !props.solveRequest || !hasGoal.value) return;
   const parsedSeed = parseSeedInput();
   if (!parsedSeed.ok) {
     strategyError.value = parsedSeed.error;
@@ -768,6 +769,17 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
 // ---------------------------------------------------------------------------
 // Watchers & lifecycle cleanup
 // ---------------------------------------------------------------------------
+
+watch(
+  () => props.solving,
+  (isSolving) => {
+    if (isSolving && strategyAbort) {
+      strategyAbort.abort();
+      strategyAbort = null;
+      strategyLoading.value = false;
+    }
+  },
+);
 
 watch(
   () => props.catalog.item_class_id,
@@ -1249,7 +1261,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="!hasGoal || strategyLoading"
+            :disabled="!hasGoal || strategyLoading || Boolean(solving)"
             @click="runStrategyTest('SingleTrace')"
           >
             ▶ Протестировать 1 крафт
@@ -1259,7 +1271,7 @@ onBeforeUnmount(() => {
             :key="`batch-${runs}`"
             type="button"
             class="btn btn-sm"
-            :disabled="!hasGoal || strategyLoading"
+            :disabled="!hasGoal || strategyLoading || Boolean(solving)"
             @click="runStrategyTest({ Batch: { runs } })"
           >
             {{ runs === 10 ? 'Прогнать 10×' : `${runs}×` }}
@@ -1269,6 +1281,10 @@ onBeforeUnmount(() => {
             <span>Симуляция...</span>
           </span>
         </div>
+      </div>
+
+      <div v-if="solving" class="alert alert-warn">
+        Идёт расчёт стратегии — тест стратегии откроется сразу после завершения.
       </div>
 
       <div v-if="!hasGoal" class="alert alert-warn">
@@ -1355,7 +1371,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                :disabled="strategyLoading"
+                :disabled="strategyLoading || Boolean(solving)"
                 title="Запустить новый случайный прогон стратегии"
                 @click="seedInput = ''; runStrategyTest('SingleTrace')"
               >
@@ -1444,7 +1460,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn btn-xs btn-ghost"
                 style="margin-left: 8px"
-                :disabled="strategyLoading"
+                :disabled="strategyLoading || Boolean(solving)"
                 @click="seedInput = ''; runStrategyTest('SingleTrace')"
               >
                 Попробовать ещё раз
