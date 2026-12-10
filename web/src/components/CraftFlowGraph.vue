@@ -701,25 +701,41 @@ const layout = computed<GraphLayout>(() => {
           : '';
       let shortTarget = diffTxt || fallbackAction || summary;
       let fullTarget = diffTxt || summary || fallbackAction;
+      const appendNextHint = rawTarget === null && !res.isRestart && Boolean(fallbackAction);
+      const nextHintSuffix =
+        appendNextHint && !shortTarget.toLowerCase().includes(fallbackAction.toLowerCase())
+          ? ` · далее: ${fallbackAction}`
+          : '';
+      let displayShort = shortTarget;
+      let displayFull = fullTarget;
       if (rawTarget === GOAL_NODE_ID) {
-        shortTarget = 'Цель достигнута';
-        fullTarget = diffTxt && diffTxt !== summary ? `Цель достигнута · ${diffTxt}` : 'Цель достигнута';
+        displayShort = 'Цель достигнута';
+        displayFull =
+          diffTxt && diffTxt !== summary ? `Цель достигнута · ${diffTxt}` : 'Цель достигнута';
       } else if (res.isRestart) {
         if (rawTarget === entryId) {
-          shortTarget = 'Сброс → Шаг 1';
+          displayShort = 'Сброс → Шаг 1';
         } else if (rawTarget && rawTarget !== RESTART_NODE_ID) {
           const hubNum = stepNumberOf.get(rawTarget);
-          shortTarget = hubNum ? `Сброс → Шаг ${hubNum}` : 'Сброс → Новая база';
+          displayShort = hubNum ? `Сброс → Шаг ${hubNum}` : 'Сброс → Новая база';
         } else {
-          shortTarget = 'Сброс · новая база';
+          displayShort = 'Сброс · новая база';
         }
-        fullTarget = diffTxt ? `${shortTarget} (${diffTxt})` : shortTarget;
+        displayFull = diffTxt ? `${displayShort} (${diffTxt})` : displayShort;
+      } else if (nextHintSuffix) {
+        displayShort = `${shortTarget}${nextHintSuffix}`;
+        displayFull = fullTarget.toLowerCase().includes(fallbackAction.toLowerCase())
+          ? fullTarget
+          : `${fullTarget} · далее: ${fallbackAction}`;
       }
 
       const junkInfo = stripJunkDiff(shortTarget);
+      const nextActionKey = appendNextHint ? `|next:${fallbackAction.toLowerCase()}` : '';
+      const cleanJunkWithHint =
+        junkInfo.isJunk && nextHintSuffix ? `${junkInfo.clean}${nextHintSuffix}` : junkInfo.clean;
       const collapseKey = junkInfo.isJunk
-        ? `${rawTarget ?? 'null'}|${kind}|junk:${junkInfo.clean.toLowerCase()}`
-        : `${rawTarget ?? 'null'}|${kind}|exact:${shortTarget.toLowerCase()}`;
+        ? `${rawTarget ?? 'null'}|${kind}|junk:${junkInfo.clean.toLowerCase()}${nextActionKey}`
+        : `${rawTarget ?? 'null'}|${kind}|exact:${displayShort.toLowerCase()}${nextActionKey}`;
 
       return {
         pill: {
@@ -727,13 +743,13 @@ const layout = computed<GraphLayout>(() => {
           targetId: rawTarget,
           probability: br.probability,
           kind,
-          shortLabel: shortTarget,
-          fullLabel: fullTarget || shortTarget,
+          shortLabel: displayShort,
+          fullLabel: displayFull || displayShort,
           isClickable: rawTarget !== null && !(rawTarget === RESTART_NODE_ID && hideRestarts.value),
         } as CardBranchPill,
         rank,
         collapseKey,
-        junkInfo,
+        junkInfo: { ...junkInfo, clean: cleanJunkWithHint },
       };
     });
 
@@ -1674,11 +1690,18 @@ function branchGlyph(kind: EdgeKind): string {
 function nodeBadgeText(node: LayoutNode): string {
   if (node.kind === 'goal') return 'ФИНАЛ';
   if (node.kind === 'restart') return 'СБРОС';
-  if (node.isRecoveryNode) return 'ВОССТ.';
+  if (node.isRecoveryNode) return 'ПОПЫТКА СПАСТИ';
   if (node.isCycleNode && node.stepIndex !== null) return `ШАГ ${node.stepIndex} · ЦИКЛ`;
   if (node.isCycleNode) return 'ЦИКЛ';
   if (node.stepIndex !== null) return `ШАГ ${node.stepIndex}`;
   return 'ВЕТКА';
+}
+
+function nodeBadgeTitle(node: LayoutNode): string {
+  if (node.isRecoveryNode) {
+    return 'Ветка спасения после промаха: выгоднее докрутить базу и вернуться на основной путь, чем сразу выкинуть';
+  }
+  return '';
 }
 
 function nodeBadgeClass(node: LayoutNode): string {
@@ -2036,7 +2059,11 @@ onBeforeUnmount(() => {
         <template v-else-if="node.step">
           <div class="cfg-node-head">
             <div class="cfg-head-badges">
-              <span class="cfg-badge" :class="nodeBadgeClass(node)">{{ nodeBadgeText(node) }}</span>
+              <span
+                class="cfg-badge"
+                :class="nodeBadgeClass(node)"
+                :title="nodeBadgeTitle(node)"
+              >{{ nodeBadgeText(node) }}</span>
               <span v-if="node.isEntry" class="cfg-badge cfg-badge--entry">СТАРТ</span>
               <span v-if="isActiveWizardStep(node)" class="cfg-badge cfg-badge--wizard">МАСТЕР</span>
             </div>
@@ -2122,8 +2149,12 @@ onBeforeUnmount(() => {
     >
       <div class="cfg-insp-head">
         <div class="cfg-insp-title-row">
-          <span class="cfg-badge" :class="nodeBadgeClass(selectedNode)">
-            {{ selectedNode.isRecoveryNode ? 'Ветка докрафта' : nodeBadgeText(selectedNode) }}
+          <span
+            class="cfg-badge"
+            :class="nodeBadgeClass(selectedNode)"
+            :title="nodeBadgeTitle(selectedNode)"
+          >
+            {{ selectedNode.isRecoveryNode ? 'Попытка спасти' : nodeBadgeText(selectedNode) }}
           </span>
           <span v-if="selectedNode.icons.length" class="orb-icons-inline">
             <template v-for="(ic, ii) in selectedNode.icons" :key="`insp-ic-${ii}-${ic}`">

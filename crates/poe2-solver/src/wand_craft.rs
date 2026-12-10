@@ -2331,7 +2331,6 @@ type RiskAverseOutcome = (
     )>,
     Option<(String, String)>,
 );
-type RecoverySig = (String, String, Vec<(bool, bool, String, u32)>);
 
 #[derive(Copy, Clone)]
 struct LiveAffixRecord {
@@ -15210,13 +15209,377 @@ fn resolved_policy_outcomes(
     resolved.into_iter().filter(|&(_, p)| p > 1e-12).collect()
 }
 
-/// Extracts the **Golden-Path** crafting plan under the optimal `policy`:
-/// 1. Finds the exact highest-probability winning trajectory (minimum `∑ -ln P(e)`) from the
-///    starting action all the way to `GOAL_STATE` without flooding steps with `restart` cards.
-/// 2. Appends up to 3 high-impact non-restart recovery/branch steps reachable off the main line
-///    (e.g., `Omen of Light`, `Orb of Annulment`, `Chaos` recovery).
-/// 3. On every step's `branches`, pins `GOAL` and the next Golden-Path state, and collapses ALL
-///    miss/restart outcomes into ONE clean aggregated branch (`При промахе → сброс и новая база`).
+/// Finds the highest-probability (minimum `∑ -ln(P)`) simple non-restart path from `seed` to any
+/// state in `targets` under `policy`, bounded by `max_hops` and `max_expansions`.
+///
+/// Uses `(state_id, hops)` Dijkstra state so a slightly less probable shorter path that still fits
+/// within `max_hops` is never shadowed by a longer higher-probability path that exceeds `max_hops`.
+/// Returns `Some((chain, terminal_target))` where `chain = [seed, ...]` excludes `terminal_target`
+/// and every node in `chain` is outside `included_states`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn find_recovery_chain(
+    built: &BuiltWandGraph,
+    policy: &[u32],
+    values: &[f64],
+    dist: &[u32],
+    entropic_theta: Option<f64>,
+    scratch: &mut SolverScratch,
+    trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
+    seed: u32,
+    targets: &std::collections::HashSet<u32>,
+    included_states: &std::collections::HashSet<u32>,
+    max_hops: u8,
+    max_expansions: usize,
+) -> Option<(Vec<u32>, u32)> {
+    if targets.is_empty() || max_hops == 0 {
+        return None;
+    }
+
+    let mut dist_map: HashMap<(u32, u8), f64> = HashMap::new();
+    let mut prev_map: HashMap<(u32, u8), (u32, u8)> = HashMap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, u8, u32)>> = BinaryHeap::new();
+    // Tracks best `(dist, min_hops)` seen per state so dominated `(u, larger_hops)` entries with
+    // `d_new >= d_old` are pruned immediately (also eliminates zero-weight cycles).
+    let mut dominated: HashMap<u32, (f64, u8)> = HashMap::new();
+
+    dist_map.insert((seed, 0), 0.0);
+    heap.push(Reverse((0.0f64.to_bits(), 0, seed)));
+
+    let mut pops = 0usize;
+    let mut best_goal: Option<(u32, u8)> = None;
+
+    while let Some(Reverse((d_bits, hops, u))) = heap.pop() {
+        let d = f64::from_bits(d_bits);
+        if dist_map.get(&(u, hops)).is_none_or(|&best| d > best) {
+            continue;
+        }
+        if let Some(&(prev_d, prev_h)) = dominated.get(&u)
+            && prev_d <= d
+            && prev_h < hops
+        {
+            continue;
+        }
+        dominated
+            .entry(u)
+            .and_modify(|(bd, bh)| {
+                if d < *bd || (d.to_bits() == bd.to_bits() && hops < *bh) {
+                    *bd = d;
+                    *bh = hops;
+                }
+            })
+            .or_insert((d, hops));
+
+        if hops > 0 && targets.contains(&u) {
+            best_goal = Some((u, hops));
+            break;
+        }
+        if pops >= max_expansions {
+            break;
+        }
+        pops += 1;
+
+        if hops >= max_hops {
+            continue;
+        }
+        if built.graph.is_goal[u as usize] || policy[u as usize] == ACTION_NONE {
+            continue;
+        }
+
+        let edges: &[(u32, f64)] = trans_cache.entry(u).or_insert_with(|| {
+            resolved_policy_outcomes(
+                built,
+                u as usize,
+                policy,
+                values,
+                dist,
+                entropic_theta,
+                scratch,
+            )
+        });
+
+        let next_hops = hops + 1;
+        for &(ns, p) in edges {
+            if p <= 1e-12 || ns == seed || ns == START_STATE || ns == HUB_MARKET_STATE {
+                continue;
+            }
+            let is_target = targets.contains(&ns);
+            let is_goal = built.graph.is_goal[ns as usize];
+            if !is_goal && state_is_restart_policy(built, policy, ns as usize) {
+                continue;
+            }
+            // Never step through an already-displayed non-target node (e.g. an earlier ancestor
+            // during the forward-merge pass).
+            if included_states.contains(&ns) && !is_target {
+                continue;
+            }
+            if !is_target && !is_goal && policy[ns as usize] == ACTION_NONE {
+                continue;
+            }
+            let w = (-p.clamp(1e-300, 1.0).ln()).max(0.0);
+            let next_d = d + w;
+            if let Some(&(prev_d, prev_h)) = dominated.get(&ns)
+                && prev_d <= next_d
+                && prev_h <= next_hops
+            {
+                continue;
+            }
+            let entry = dist_map.entry((ns, next_hops)).or_insert(f64::INFINITY);
+            if next_d < *entry {
+                *entry = next_d;
+                prev_map.insert((ns, next_hops), (u, hops));
+                heap.push(Reverse((next_d.to_bits(), next_hops, ns)));
+            }
+        }
+    }
+
+    let (terminal_target, end_hops) = best_goal?;
+    let mut rev_chain: Vec<u32> = Vec::with_capacity(usize::from(end_hops));
+    let mut cur = (terminal_target, end_hops);
+    while cur.1 > 0 {
+        let &prev = prev_map.get(&cur)?;
+        rev_chain.push(prev.0);
+        cur = prev;
+    }
+    if cur != (seed, 0) {
+        return None;
+    }
+    rev_chain.reverse();
+
+    // Ensure simple path (no repeated states inside the continuation chain).
+    let mut unique: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(rev_chain.len());
+    for &sid in &rev_chain {
+        if !unique.insert(sid) || included_states.contains(&sid) {
+            return None;
+        }
+    }
+
+    Some((rev_chain, terminal_target))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_single_plan_step(
+    built: &BuiltWandGraph,
+    policy: &[u32],
+    values: &[f64],
+    dist: &[u32],
+    entropic_theta: Option<f64>,
+    scratch: &mut SolverScratch,
+    trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
+    step_map: &HashMap<u32, usize>,
+    primary_step_state: u32,
+    start_is_enter_market: bool,
+    s_u32: u32,
+    display_visits: f64,
+    is_recovery: bool,
+    preferred_next: Option<u32>,
+    pinned_targets: Option<&std::collections::HashSet<u32>>,
+) -> Option<PlanStep> {
+    let s = s_u32 as usize;
+    let act_idx = policy[s];
+    if act_idx == ACTION_NONE {
+        return None;
+    }
+    let action = &built.graph.actions[act_idx as usize];
+    let meta = &built.action_meta[act_idx as usize];
+    let (state_en, state_ru) = if s_u32 == primary_step_state && start_is_enter_market {
+        ("Start".to_owned(), "Старт".to_owned())
+    } else {
+        describe_built_state(built, s_u32)
+    };
+    let edges = trans_cache
+        .entry(s_u32)
+        .or_insert_with(|| {
+            resolved_policy_outcomes(built, s, policy, values, dist, entropic_theta, scratch)
+        })
+        .clone();
+
+    let next_action_fields = |ns: u32,
+                              is_goal: bool,
+                              is_restart: bool|
+     -> (Option<String>, Option<String>, Option<String>) {
+        if is_goal || is_restart {
+            return (None, None, None);
+        }
+        let act = policy[ns as usize];
+        if act == ACTION_NONE {
+            return (None, None, None);
+        }
+        built
+            .action_meta
+            .get(act as usize)
+            .map_or((None, None, None), |m| {
+                (
+                    Some(m.id.clone()),
+                    Some(m.name_en.clone()),
+                    Some(m.name_ru.clone()),
+                )
+            })
+    };
+
+    let step_is_restart = state_is_restart_policy(built, policy, s);
+    let mut continuing: Vec<BranchSummary> = Vec::new();
+    let mut restart_stripped_ru: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut restart_prob = 0.0f64;
+    let mut any_salvage_miss = false;
+
+    if step_is_restart {
+        for (ns, prob) in edges {
+            let (en, ru) = describe_built_state(built, ns);
+            let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
+            let is_goal = built.graph.is_goal[ns as usize];
+            let is_restart = ns == HUB_MARKET_STATE;
+            let (next_action_id, next_action_en, next_action_ru) =
+                next_action_fields(ns, is_goal, is_restart);
+            continuing.push(BranchSummary {
+                next_state_id: ns,
+                probability: prob,
+                is_goal,
+                is_restart,
+                summary_en: en,
+                summary_ru: ru,
+                diff_en,
+                diff_ru,
+                next_action_id,
+                next_action_en,
+                next_action_ru,
+            });
+        }
+    } else {
+        for (ns, prob) in edges {
+            let is_goal = built.graph.is_goal[ns as usize];
+            let lands_in_restart = !is_goal
+                && Some(ns) != preferred_next
+                && ((ns == HUB_MARKET_STATE && s_u32 != START_STATE && s_u32 != HUB_MARKET_STATE)
+                    || (s_u32 != START_STATE
+                        && state_is_restart_policy(built, policy, ns as usize)));
+            if lands_in_restart {
+                restart_prob += prob;
+                if ns != HUB_MARKET_STATE {
+                    let (_, ru) = describe_built_state(built, ns);
+                    restart_stripped_ru.insert(strip_junk_ilvl_suffix(&ru));
+                }
+                let ns_act = policy[ns as usize];
+                if ns_act != ACTION_NONE
+                    && built
+                        .action_meta
+                        .get(ns_act as usize)
+                        .is_some_and(|m| m.id == "sell_and_restart")
+                {
+                    any_salvage_miss = true;
+                }
+                continue;
+            }
+            let (en, ru) = describe_built_state(built, ns);
+            let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
+            let (next_action_id, next_action_en, next_action_ru) =
+                next_action_fields(ns, is_goal, false);
+            continuing.push(BranchSummary {
+                next_state_id: ns,
+                probability: prob,
+                is_goal,
+                is_restart: false,
+                summary_en: en,
+                summary_ru: ru,
+                diff_en,
+                diff_ru,
+                next_action_id,
+                next_action_en,
+                next_action_ru,
+            });
+        }
+    }
+
+    let mut continuing = merge_identical_outcome_branches(
+        continuing,
+        step_map,
+        preferred_next,
+        &restart_stripped_ru,
+    );
+
+    let is_pinned = |ns: u32| -> bool { pinned_targets.is_some_and(|set| set.contains(&ns)) };
+
+    continuing.sort_unstable_by(|a, b| {
+        b.is_goal
+            .cmp(&a.is_goal)
+            .then_with(|| {
+                (Some(b.next_state_id) == preferred_next)
+                    .cmp(&(Some(a.next_state_id) == preferred_next))
+            })
+            .then_with(|| is_pinned(b.next_state_id).cmp(&is_pinned(a.next_state_id)))
+            .then_with(|| b.probability.total_cmp(&a.probability))
+    });
+    let base_max_continuing = if restart_prob > 1e-6 { 4 } else { 5 };
+    let pinned_count = continuing
+        .iter()
+        .filter(|b| {
+            b.is_goal || Some(b.next_state_id) == preferred_next || is_pinned(b.next_state_id)
+        })
+        .count();
+    let max_continuing = base_max_continuing.max(pinned_count);
+    continuing.truncate(max_continuing);
+    if restart_prob > 1e-6 {
+        let (en, ru, d_en, d_ru) = if any_salvage_miss {
+            (
+                "On miss → sell/reset & buy fresh base".to_owned(),
+                "При промахе → продать/сбросить и новая база".to_owned(),
+                "Sell/reset & fresh base".to_owned(),
+                "Продать/сбросить и новая база".to_owned(),
+            )
+        } else {
+            (
+                "On miss → reset & buy fresh base".to_owned(),
+                "При промахе → сброс и новая база".to_owned(),
+                "Reset & fresh base".to_owned(),
+                "Сброс и новая база".to_owned(),
+            )
+        };
+        continuing.push(BranchSummary {
+            next_state_id: HUB_MARKET_STATE,
+            probability: restart_prob,
+            is_goal: false,
+            is_restart: true,
+            summary_en: en,
+            summary_ru: ru,
+            diff_en: d_en,
+            diff_ru: d_ru,
+            next_action_id: None,
+            next_action_en: None,
+            next_action_ru: None,
+        });
+    }
+
+    let monetary_step_cost = built
+        .currency_specs
+        .get(action.currency_id.as_usize())
+        .map_or(0.0, |c| c.monetary_cost);
+
+    Some(PlanStep {
+        state_id: s_u32,
+        action_id: meta.id.clone(),
+        action_name_en: meta.name_en.clone(),
+        action_name_ru: meta.name_ru.clone(),
+        state_summary_en: state_en,
+        state_summary_ru: state_ru,
+        expected_visits: display_visits,
+        step_cost: monetary_step_cost,
+        branches: continuing,
+        entry_offer_id: meta.entry_offer_id.clone(),
+        trade_browser_url: None,
+        is_recovery,
+    })
+}
+
+/// Extracts the clean human-readable crafting plan:
+/// 1. Finds the highest-probability Golden Path (up to 12 steps) from the concrete starting action
+///    all the way to `GOAL_STATE` without flooding steps with `restart` cards.
+/// 2. Picks up to 3 high-impact recovery seeds directly from the visible branches of those Golden
+///    Path steps and appends each seed's complete continuation chain (up to 5 hops) until it merges
+///    back into a downstream displayed step or `GOAL_STATE`, so no recovery branch ends in a dead
+///    end on the flow graph.
+/// 3. On every step's `branches`, pins `GOAL` and `preferred_next`, and collapses ALL miss/restart
+///    outcomes into ONE clean aggregated branch (`При промахе → сброс и новая база`).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn extract_plan_steps(
     built: &BuiltWandGraph,
@@ -15228,6 +15591,11 @@ fn extract_plan_steps(
     scratch: &mut SolverScratch,
     max_steps: usize,
 ) -> Vec<PlanStep> {
+    const MAX_GOLDEN_STEPS: usize = 12;
+    const MAX_RECOVERY_CHAINS: usize = 3;
+    const MAX_RECOVERY_CHAIN_HOPS: u8 = 5;
+    const MAX_RECOVERY_DIJKSTRA_POPS: usize = 4096;
+
     let n = built.graph.num_states();
     // Hide the internal 0-cost `START -> HUB_MARKET` routing hop (`enter_market`) so Step 1
     // directly shows the concrete starting purchase or `continue_current` action.
@@ -15334,303 +15702,280 @@ fn extract_plan_steps(
         golden_path.push(primary_step_state);
     }
 
-    // Collect up to 3 high-impact non-restart recovery/branch steps reachable in 1 hop off the
-    // Golden Path (e.g. `Omen of Light`, `Orb of Annulment`, or secondary target hit branch),
-    // collapsing visually identical siblings ONLY when their `(action_id, state_summary_en,
-    // rounded outcome distribution)` match so differing probabilities are never silently merged!
-    let in_golden: std::collections::HashSet<u32> = golden_path.iter().copied().collect();
-    let mut recovery_by_sig: HashMap<RecoverySig, (u32, f64, f64)> = HashMap::new();
-    let mut seen_recovery: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for &u in &golden_path {
-        let edges_u: Vec<(u32, f64)> = trans_cache
-            .entry(u)
-            .or_insert_with(|| {
-                resolved_policy_outcomes(
-                    built,
-                    u as usize,
-                    policy,
-                    values,
-                    dist,
-                    entropic_theta,
-                    scratch,
-                )
-            })
-            .clone();
-        for (ns, _) in edges_u {
-            if ns == GOAL_STATE
-                || ns == START_STATE
-                || ns == HUB_MARKET_STATE
-                || in_golden.contains(&ns)
-                || !seen_recovery.insert(ns)
-            {
-                continue;
-            }
-            if state_is_restart_policy(built, policy, ns as usize)
-                || policy[ns as usize] == ACTION_NONE
-                || visits[ns as usize] <= 1e-6
-            {
-                continue;
-            }
-            let act_id = built.action_meta[policy[ns as usize] as usize].id.clone();
-            let (st_en, _) = describe_built_state(built, ns);
-            let ns_edges = trans_cache.entry(ns).or_insert_with(|| {
-                resolved_policy_outcomes(
-                    built,
-                    ns as usize,
-                    policy,
-                    values,
-                    dist,
-                    entropic_theta,
-                    scratch,
-                )
-            });
-            let mut out_buckets: BTreeMap<(bool, bool, String), f64> = BTreeMap::new();
-            for &(dst, p) in ns_edges.iter() {
-                if p <= 1e-9 {
-                    continue;
-                }
-                let dst_goal = built.graph.is_goal[dst as usize];
-                let dst_restart = !dst_goal
-                    && (dst == HUB_MARKET_STATE
-                        || state_is_restart_policy(built, policy, dst as usize));
-                let label = if dst_restart {
-                    "__restart__".to_owned()
-                } else {
-                    describe_built_state(built, dst).0
-                };
-                *out_buckets
-                    .entry((dst_goal, dst_restart, label))
-                    .or_insert(0.0) += p;
-            }
-            let out_sig: Vec<(bool, bool, String, u32)> = out_buckets
-                .into_iter()
-                .map(|((g, r, lbl), p)| (g, r, lbl, (p * 10_000.0).round() as u32))
-                .collect();
-            let v_ns = visits[ns as usize];
-            let val_ns = values[ns as usize];
-            recovery_by_sig
-                .entry((act_id, st_en, out_sig))
-                .and_modify(|(rep_sid, sum_v, best_val)| {
-                    *sum_v += v_ns;
-                    if v_ns > visits[*rep_sid as usize] {
-                        *rep_sid = ns;
-                    }
-                    if val_ns < *best_val {
-                        *best_val = val_ns;
-                    }
-                })
-                .or_insert((ns, v_ns, val_ns));
+    // Remember the complete Golden Path before truncation so a 13th+ main-route step is never
+    // mislabelled as an off-path recovery seed.
+    let full_golden_set: std::collections::HashSet<u32> = golden_path.iter().copied().collect();
+    golden_path.truncate(max_steps.min(MAX_GOLDEN_STEPS));
+
+    let mut known_step_map: HashMap<u32, usize> = golden_path
+        .iter()
+        .enumerate()
+        .map(|(i, &sid)| (sid, i + 1))
+        .collect();
+    let mut next_step_ordinal = golden_path.len() + 1;
+
+    // 1. Build all Golden Path steps first so recovery seeds are harvested strictly from the real
+    //    merged & visible outgoing branches (guaranteeing every recovery node has an incoming edge
+    //    whose `next_state_id` matches the seed).
+    let mut steps: Vec<PlanStep> = Vec::with_capacity(max_steps);
+    let mut included_states: std::collections::HashSet<u32> =
+        std::collections::HashSet::with_capacity(max_steps);
+    let mut displayed_golden_ids: Vec<u32> = Vec::with_capacity(golden_path.len());
+    let mut golden_idx_map: HashMap<u32, usize> = HashMap::with_capacity(golden_path.len());
+
+    for &sid in &golden_path {
+        if let Some(step) = build_single_plan_step(
+            built,
+            policy,
+            values,
+            dist,
+            entropic_theta,
+            scratch,
+            &mut trans_cache,
+            &known_step_map,
+            primary_step_state,
+            start_is_enter_market,
+            sid,
+            visits[sid as usize],
+            false,
+            golden_next.get(&sid).copied(),
+            None,
+        ) {
+            golden_idx_map.insert(sid, displayed_golden_ids.len());
+            included_states.insert(sid);
+            displayed_golden_ids.push(sid);
+            steps.push(step);
         }
     }
-    let mut recovery_candidates: Vec<(u32, f64, f64)> = recovery_by_sig.into_values().collect();
-    recovery_candidates.sort_unstable_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| a.2.total_cmp(&b.2))
+
+    // 2. Harvest recovery seed candidates directly from visible Golden Path branches.
+    let mut seed_candidates_map: HashMap<u32, (usize, f64, f64, f64)> = HashMap::new();
+    for (g_idx, step) in steps.iter().enumerate() {
+        for br in &step.branches {
+            if br.is_goal || br.is_restart {
+                continue;
+            }
+            let seed = br.next_state_id;
+            if seed == GOAL_STATE
+                || seed == START_STATE
+                || seed == HUB_MARKET_STATE
+                || included_states.contains(&seed)
+                || full_golden_set.contains(&seed)
+                || state_is_restart_policy(built, policy, seed as usize)
+                || policy[seed as usize] == ACTION_NONE
+                || visits[seed as usize] <= 1e-6
+            {
+                continue;
+            }
+            let v_seed = visits[seed as usize];
+            let val_seed = values[seed as usize];
+            seed_candidates_map
+                .entry(seed)
+                .and_modify(|(min_g, _, max_p, _)| {
+                    if g_idx < *min_g {
+                        *min_g = g_idx;
+                    }
+                    if br.probability > *max_p {
+                        *max_p = br.probability;
+                    }
+                })
+                .or_insert((g_idx, v_seed, br.probability, val_seed));
+        }
+    }
+    let mut seed_candidates: Vec<(u32, usize, f64, f64, f64)> = seed_candidates_map
+        .into_iter()
+        .map(|(sid, (g_idx, v, p, val))| (sid, g_idx, v, p, val))
+        .collect();
+    seed_candidates.sort_unstable_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.3.total_cmp(&a.3))
+            .then_with(|| a.4.total_cmp(&b.4))
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let mut ordered_states: Vec<(u32, f64, bool)> = golden_path
-        .into_iter()
-        .map(|s| (s, visits[s as usize], false))
-        .collect();
-    ordered_states.truncate(max_steps);
-    let golden_step_map: HashMap<u32, usize> = ordered_states
-        .iter()
-        .enumerate()
-        .map(|(i, &(sid, _, _))| (sid, i + 1))
-        .collect();
-    let recovery_slots = max_steps.saturating_sub(ordered_states.len()).min(3);
-    for (rs, sum_v, _) in recovery_candidates.into_iter().take(recovery_slots) {
-        ordered_states.push((rs, sum_v, true));
-    }
+    // 3. For up to 3 recovery seeds, find a complete continuation chain back into a downstream
+    //    displayed step (or `GOAL_STATE`) and add the chain atomically only if it fits `max_steps`.
+    let mut added_recovery_states: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
+    let mut recovery_progress_idx: HashMap<u32, usize> = HashMap::new();
+    let mut recovery_preferred_next: HashMap<u32, u32> = HashMap::new();
+    let mut accepted_recovery_seeds: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
+    // Block both already-included states AND any truncated Golden Path tail states from appearing
+    // as intermediate recovery nodes (a hidden 13th main-route step must never become "recovery").
+    let mut blocked_intermediate: std::collections::HashSet<u32> = full_golden_set;
+    let mut accepted_chains = 0usize;
 
-    let next_action_fields = |ns: u32,
-                              is_goal: bool,
-                              is_restart: bool|
-     -> (Option<String>, Option<String>, Option<String>) {
-        if is_goal || is_restart {
-            return (None, None, None);
+    for (seed, min_g_idx, _, _, _) in seed_candidates {
+        if accepted_chains >= MAX_RECOVERY_CHAINS || steps.len() >= max_steps {
+            break;
         }
-        let act = policy[ns as usize];
-        if act == ACTION_NONE {
-            return (None, None, None);
-        }
-        built
-            .action_meta
-            .get(act as usize)
-            .map_or((None, None, None), |m| {
-                (
-                    Some(m.id.clone()),
-                    Some(m.name_en.clone()),
-                    Some(m.name_ru.clone()),
-                )
-            })
-    };
-
-    let mut steps = Vec::with_capacity(ordered_states.len());
-    for (s_u32, display_visits, is_recovery) in ordered_states {
-        let s = s_u32 as usize;
-        let act_idx = policy[s];
-        if act_idx == ACTION_NONE {
+        if included_states.contains(&seed) {
             continue;
         }
-        let action = &built.graph.actions[act_idx as usize];
-        let meta = &built.action_meta[act_idx as usize];
-        let (state_en, state_ru) = if s_u32 == primary_step_state && start_is_enter_market {
-            ("Start".to_owned(), "Старт".to_owned())
-        } else {
-            describe_built_state(built, s_u32)
-        };
-        let edges = trans_cache.remove(&s_u32).unwrap_or_else(|| {
-            resolved_policy_outcomes(built, s, policy, values, dist, entropic_theta, scratch)
-        });
 
-        let step_is_restart = state_is_restart_policy(built, policy, s);
-        let preferred_next = golden_next.get(&s_u32).copied();
-        let mut continuing: Vec<BranchSummary> = Vec::new();
-        let mut restart_stripped_ru: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut restart_prob = 0.0f64;
-        let mut any_salvage_miss = false;
+        let remaining_slots = max_steps.saturating_sub(steps.len());
+        let effective_max_hops =
+            MAX_RECOVERY_CHAIN_HOPS.min(u8::try_from(remaining_slots).unwrap_or(u8::MAX));
+        if effective_max_hops == 0 {
+            break;
+        }
 
-        if step_is_restart {
-            for (ns, prob) in edges {
-                let (en, ru) = describe_built_state(built, ns);
-                let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
-                let is_goal = built.graph.is_goal[ns as usize];
-                let is_restart = ns == HUB_MARKET_STATE;
-                let (next_action_id, next_action_en, next_action_ru) =
-                    next_action_fields(ns, is_goal, is_restart);
-                continuing.push(BranchSummary {
-                    next_state_id: ns,
-                    probability: prob,
-                    is_goal,
-                    is_restart,
-                    summary_en: en,
-                    summary_ru: ru,
-                    diff_en,
-                    diff_ru,
-                    next_action_id,
-                    next_action_en,
-                    next_action_ru,
-                });
+        // First prefer forward merges into downstream Golden Path steps, already-connected
+        // recovery nodes whose own endpoint lies strictly downstream of `min_g_idx` (or `GOAL`),
+        // or `GOAL_STATE` so a high-probability backtrack to an ancestor never hides progress.
+        let mut forward_targets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        forward_targets.insert(GOAL_STATE);
+        for &gid in displayed_golden_ids.iter().skip(min_g_idx + 1) {
+            if gid != START_STATE && gid != HUB_MARKET_STATE {
+                forward_targets.insert(gid);
             }
-        } else {
-            for (ns, prob) in edges {
-                let is_goal = built.graph.is_goal[ns as usize];
-                let lands_in_restart = !is_goal
-                    && Some(ns) != preferred_next
-                    && ((ns == HUB_MARKET_STATE
-                        && s_u32 != START_STATE
-                        && s_u32 != HUB_MARKET_STATE)
-                        || (s_u32 != START_STATE
-                            && state_is_restart_policy(built, policy, ns as usize)));
-                if lands_in_restart {
-                    restart_prob += prob;
-                    if ns != HUB_MARKET_STATE {
-                        let (_, ru) = describe_built_state(built, ns);
-                        restart_stripped_ru.insert(strip_junk_ilvl_suffix(&ru));
-                    }
-                    let ns_act = policy[ns as usize];
-                    if ns_act != ACTION_NONE
-                        && built
-                            .action_meta
-                            .get(ns_act as usize)
-                            .is_some_and(|m| m.id == "sell_and_restart")
-                    {
-                        any_salvage_miss = true;
-                    }
-                    continue;
-                }
-                let (en, ru) = describe_built_state(built, ns);
-                let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
-                let (next_action_id, next_action_en, next_action_ru) =
-                    next_action_fields(ns, is_goal, false);
-                continuing.push(BranchSummary {
-                    next_state_id: ns,
-                    probability: prob,
-                    is_goal,
-                    is_restart: false,
-                    summary_en: en,
-                    summary_ru: ru,
-                    diff_en,
-                    diff_ru,
-                    next_action_id,
-                    next_action_en,
-                    next_action_ru,
-                });
+        }
+        for &rid in &added_recovery_states {
+            if recovery_progress_idx.get(&rid).copied().unwrap_or(0) > min_g_idx {
+                forward_targets.insert(rid);
             }
         }
 
-        let mut continuing = merge_identical_outcome_branches(
-            continuing,
-            &golden_step_map,
-            preferred_next,
-            &restart_stripped_ru,
-        );
-
-        continuing.sort_unstable_by(|a, b| {
-            b.is_goal
-                .cmp(&a.is_goal)
-                .then_with(|| {
-                    (Some(b.next_state_id) == preferred_next)
-                        .cmp(&(Some(a.next_state_id) == preferred_next))
-                })
-                .then_with(|| b.probability.total_cmp(&a.probability))
+        let found = find_recovery_chain(
+            built,
+            policy,
+            values,
+            dist,
+            entropic_theta,
+            scratch,
+            &mut trans_cache,
+            seed,
+            &forward_targets,
+            &blocked_intermediate,
+            effective_max_hops,
+            MAX_RECOVERY_DIJKSTRA_POPS,
+        )
+        .or_else(|| {
+            // Fallback: allow merging back into any displayed non-hub step (e.g. pure annul back
+            // to an ancestor state) when no forward merge exists within `effective_max_hops`.
+            let mut all_targets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            all_targets.insert(GOAL_STATE);
+            for &sid in &included_states {
+                if sid != START_STATE && sid != HUB_MARKET_STATE && sid != seed {
+                    all_targets.insert(sid);
+                }
+            }
+            find_recovery_chain(
+                built,
+                policy,
+                values,
+                dist,
+                entropic_theta,
+                scratch,
+                &mut trans_cache,
+                seed,
+                &all_targets,
+                &blocked_intermediate,
+                effective_max_hops,
+                MAX_RECOVERY_DIJKSTRA_POPS,
+            )
         });
-        let max_continuing = if restart_prob > 1e-6 { 4 } else { 5 };
-        continuing.truncate(max_continuing);
-        if restart_prob > 1e-6 {
-            let (en, ru, d_en, d_ru) = if any_salvage_miss {
-                (
-                    "On miss → sell/reset & buy fresh base".to_owned(),
-                    "При промахе → продать/сбросить и новая база".to_owned(),
-                    "Sell/reset & fresh base".to_owned(),
-                    "Продать/сбросить и новая база".to_owned(),
-                )
-            } else {
-                (
-                    "On miss → reset & buy fresh base".to_owned(),
-                    "При промахе → сброс и новая база".to_owned(),
-                    "Reset & fresh base".to_owned(),
-                    "Сброс и новая база".to_owned(),
-                )
-            };
-            continuing.push(BranchSummary {
-                next_state_id: HUB_MARKET_STATE,
-                probability: restart_prob,
-                is_goal: false,
-                is_restart: true,
-                summary_en: en,
-                summary_ru: ru,
-                diff_en: d_en,
-                diff_ru: d_ru,
-                next_action_id: None,
-                next_action_en: None,
-                next_action_ru: None,
+
+        let Some((chain, terminal_target)) = found else {
+            continue;
+        };
+        if steps.len() + chain.len() > max_steps {
+            continue;
+        }
+
+        let chain_progress = if terminal_target == GOAL_STATE {
+            usize::MAX
+        } else if let Some(&g_pos) = golden_idx_map.get(&terminal_target) {
+            g_pos
+        } else {
+            recovery_progress_idx
+                .get(&terminal_target)
+                .copied()
+                .unwrap_or(0)
+        };
+
+        // Reserve step ordinals for every node in this chain so the final rebuild keeps every
+        // displayed step distinct inside `merge_identical_outcome_branches`.
+        for &sid in &chain {
+            known_step_map.entry(sid).or_insert_with(|| {
+                let ord = next_step_ordinal;
+                next_step_ordinal += 1;
+                ord
             });
         }
 
-        let monetary_step_cost = built
-            .currency_specs
-            .get(action.currency_id.as_usize())
-            .map_or(0.0, |c| c.monetary_cost);
-
-        steps.push(PlanStep {
-            state_id: s_u32,
-            action_id: meta.id.clone(),
-            action_name_en: meta.name_en.clone(),
-            action_name_ru: meta.name_ru.clone(),
-            state_summary_en: state_en,
-            state_summary_ru: state_ru,
-            expected_visits: display_visits,
-            step_cost: monetary_step_cost,
-            branches: continuing,
-            entry_offer_id: meta.entry_offer_id.clone(),
-            trade_browser_url: None,
-            is_recovery,
-        });
+        for (i, &sid) in chain.iter().enumerate() {
+            let next_target = if i + 1 < chain.len() {
+                chain[i + 1]
+            } else {
+                terminal_target
+            };
+            if let Some(step) = build_single_plan_step(
+                built,
+                policy,
+                values,
+                dist,
+                entropic_theta,
+                scratch,
+                &mut trans_cache,
+                &known_step_map,
+                primary_step_state,
+                start_is_enter_market,
+                sid,
+                visits[sid as usize],
+                true,
+                Some(next_target),
+                None,
+            ) {
+                included_states.insert(sid);
+                added_recovery_states.insert(sid);
+                blocked_intermediate.insert(sid);
+                recovery_progress_idx.insert(sid, chain_progress);
+                recovery_preferred_next.insert(sid, next_target);
+                steps.push(step);
+            }
+        }
+        accepted_recovery_seeds.insert(seed);
+        accepted_chains += 1;
     }
+
+    // 4. Rebuild ALL displayed steps (both Golden Path and earlier recovery steps) against the
+    //    final `known_step_map` so any sibling outcome that originally merged into a later-added
+    //    node separates cleanly with its exact individual transition probability.
+    if !accepted_recovery_seeds.is_empty() {
+        for slot in &mut steps {
+            let sid = slot.state_id;
+            let (preferred_next, pinned) = if slot.is_recovery {
+                (recovery_preferred_next.get(&sid).copied(), None)
+            } else {
+                (
+                    golden_next.get(&sid).copied(),
+                    Some(&accepted_recovery_seeds),
+                )
+            };
+            if let Some(rebuilt) = build_single_plan_step(
+                built,
+                policy,
+                values,
+                dist,
+                entropic_theta,
+                scratch,
+                &mut trans_cache,
+                &known_step_map,
+                primary_step_state,
+                start_is_enter_market,
+                sid,
+                visits[sid as usize],
+                slot.is_recovery,
+                preferred_next,
+                pinned,
+            ) {
+                *slot = rebuilt;
+            }
+        }
+    }
+
     steps
 }
 
@@ -16128,7 +16473,7 @@ fn build_strategy_report_from_solved(
     }
 
     let plan_steps = extract_plan_steps(
-        built, policy_buf, values_buf, dist_buf, visits_buf, risk_theta, scratch, 12,
+        built, policy_buf, values_buf, dist_buf, visits_buf, risk_theta, scratch, 24,
     );
 
     let cached_policy = if capture_policy {
@@ -28703,7 +29048,7 @@ mod tests {
             ..CraftSolveConfig::default()
         };
         let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
-        let mut built = solved.built.clone();
+        let mut built = solved.built;
         let mut policy = solved.policies[&StrategyKind::Cheapest].clone();
 
         // Pick a real Rare/Magic state that already has 1 target affix (`mod_group == 10`).
@@ -28902,5 +29247,962 @@ mod tests {
         );
         assert_eq!(eval.outcomes[0].diff_ru, "Цель достигнута!");
         assert!(!eval.outcomes[1].diff_ru.contains("урона от чар"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn recovery_chains_continue_until_merge_or_goal_without_dead_ends() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: 0,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: 0,
+                },
+            ],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 1200,
+            mc_rollouts: 16,
+            ..CraftSolveConfig::default()
+        };
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+
+        // 1. Real solved report invariant: every recovery step in `plan_steps` must have BOTH an
+        //    incoming edge from another displayed step AND an outgoing non-restart branch into a
+        //    displayed step or `GOAL_STATE` (zero dangling dead-end recovery nodes).
+        for strategy in &solved.report.strategies {
+            let displayed: std::collections::HashSet<u32> =
+                strategy.plan_steps.iter().map(|s| s.state_id).collect();
+            for step in &strategy.plan_steps {
+                if !step.is_recovery {
+                    continue;
+                }
+                let has_incoming = strategy.plan_steps.iter().any(|other| {
+                    other.state_id != step.state_id
+                        && other
+                            .branches
+                            .iter()
+                            .any(|b| !b.is_restart && b.next_state_id == step.state_id)
+                });
+                assert!(
+                    has_incoming,
+                    "recovery step {} ({}) has no incoming edge from displayed steps",
+                    step.state_id, step.action_id
+                );
+                let has_outgoing_target = step
+                    .branches
+                    .iter()
+                    .any(|b| b.is_goal || (!b.is_restart && displayed.contains(&b.next_state_id)));
+                assert!(
+                    has_outgoing_target,
+                    "recovery step {} ({}) is a dead end with no continuation edge on the graph",
+                    step.state_id, step.action_id
+                );
+            }
+        }
+
+        // 2. Deterministic synthetic policy test:
+        //    Golden: HUB_MARKET -> s_white -> s_t1 -> GOAL
+        //    Recovery #1 (forward merge despite higher-prob backtrack to ancestor & rare 2.6% hit):
+        //      s_white --(0.30)--> s_junk (Greater Aug)
+        //        --(0.15)--> s_white (higher-prob ancestor backtrack — must NOT overshadow progress!)
+        //        --(0.026)--> s_t1_junk (Annul — rare 2.6% hit must be pinned & included!)
+        //        --(0.824)--> HUB_MARKET (restart)
+        //      s_t1_junk --(0.50)--> s_t1 (merges forward onto Golden Path!)
+        //                --(0.50)--> HUB_MARKET (restart)
+        //    Recovery #2 (fallback ancestor return when no forward path exists):
+        //      s_t1 --(0.20)--> s_dead_back (Annul back to s_white)
+        //      s_dead_back --(0.40)--> s_white (ancestor fallback!)
+        //                  --(0.60)--> HUB_MARKET (restart)
+        let mut built = solved.built;
+        let mut spell_aid = AffixId::EMPTY;
+        let mut junk_aid = AffixId::EMPTY;
+        for (idx, d) in built.affix_defs.iter().enumerate() {
+            let aid = AffixId::new(idx as u32).unwrap();
+            if d.mod_group == 10 && d.tier == 1 && d.provenance == Provenance::Normal {
+                spell_aid = aid;
+            }
+            if d.tier == 99 && d.special == AffixSpecial::None && d.slot == AffixSlot::Suffix {
+                junk_aid = aid;
+            }
+        }
+        assert!(!spell_aid.is_empty() && !junk_aid.is_empty());
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        let s_white = push_state(
+            &mut built,
+            ItemKey::new(
+                [AffixId::EMPTY; 3],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Normal),
+            ),
+        );
+        let s_t1 = push_state(
+            &mut built,
+            ItemKey::new(
+                [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Magic),
+            ),
+        );
+        let s_junk = push_state(
+            &mut built,
+            ItemKey::new(
+                [AffixId::EMPTY; 3],
+                [junk_aid, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Magic),
+            ),
+        );
+        let s_t1_junk = push_state(
+            &mut built,
+            ItemKey::new(
+                [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+                [junk_aid, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Magic),
+            ),
+        );
+        let s_dead_back = push_state(
+            &mut built,
+            ItemKey::new(
+                [spell_aid, AffixId::EMPTY, AffixId::EMPTY],
+                [junk_aid, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+
+        let a_enter = push_action(
+            &mut built,
+            "enter_market",
+            "Enter Market",
+            "Рынок",
+            &[(HUB_MARKET_STATE, 1.0)],
+        );
+        let a_buy = push_action(
+            &mut built,
+            "buy_white_base",
+            "Buy White Base",
+            "Купить белую базу",
+            &[(s_white, 1.0)],
+        );
+        let a_transmute = push_action(
+            &mut built,
+            "perfect_transmute",
+            "Perfect Orb of Transmutation",
+            "Совершенная сфера превращения",
+            &[(s_t1, 0.40), (s_junk, 0.30), (HUB_MARKET_STATE, 0.30)],
+        );
+        let a_aug = push_action(
+            &mut built,
+            "greater_aug",
+            "Greater Orb of Augmentation",
+            "Великая сфера усиления",
+            &[
+                (s_white, 0.15),
+                (s_t1_junk, 0.026),
+                (HUB_MARKET_STATE, 0.824),
+            ],
+        );
+        let a_annul_merge = push_action(
+            &mut built,
+            "annul",
+            "Orb of Annulment",
+            "Сфера отмены",
+            &[(s_t1, 0.50), (HUB_MARKET_STATE, 0.50)],
+        );
+        let a_finish = push_action(
+            &mut built,
+            "perfect_regal",
+            "Perfect Regal Orb",
+            "Совершенная сфера царей",
+            &[
+                (GOAL_STATE, 0.50),
+                (s_dead_back, 0.20),
+                (HUB_MARKET_STATE, 0.30),
+            ],
+        );
+        let a_annul_back = push_action(
+            &mut built,
+            "annul",
+            "Orb of Annulment",
+            "Сфера отмены",
+            &[(s_white, 0.40), (HUB_MARKET_STATE, 0.60)],
+        );
+
+        let n = built.graph.num_states();
+        let mut policy = vec![ACTION_NONE; n];
+        policy[START_STATE as usize] = a_enter;
+        policy[HUB_MARKET_STATE as usize] = a_buy;
+        policy[s_white as usize] = a_transmute;
+        policy[s_junk as usize] = a_aug;
+        policy[s_t1_junk as usize] = a_annul_merge;
+        policy[s_t1 as usize] = a_finish;
+        policy[s_dead_back as usize] = a_annul_back;
+
+        let mut values = vec![100.0; n];
+        values[GOAL_STATE as usize] = 0.0;
+        let dist = vec![1u32; n];
+        let mut visits = vec![0.0; n];
+        visits[START_STATE as usize] = 1.0;
+        visits[HUB_MARKET_STATE as usize] = 10.0;
+        visits[s_white as usize] = 10.0;
+        visits[s_junk as usize] = 3.0;
+        visits[s_t1_junk as usize] = 0.078;
+        visits[s_t1 as usize] = 4.0;
+        visits[s_dead_back as usize] = 0.8;
+
+        let mut scratch = SolverScratch::new();
+        let steps = extract_plan_steps(
+            &built,
+            &policy,
+            &values,
+            &dist,
+            &visits,
+            None,
+            &mut scratch,
+            24,
+        );
+
+        let step_by_id: HashMap<u32, &PlanStep> = steps.iter().map(|s| (s.state_id, s)).collect();
+        // Forward recovery chain: s_junk -> s_t1_junk -> s_t1 (NOT hijacked by 15% backtrack to s_white)
+        assert!(
+            step_by_id.contains_key(&s_junk),
+            "recovery seed s_junk must be emitted"
+        );
+        let junk_step = step_by_id[&s_junk];
+        assert!(junk_step.is_recovery);
+        assert!(
+            junk_step
+                .branches
+                .iter()
+                .any(|b| !b.is_restart && b.next_state_id == s_t1_junk),
+            "rare 2.6% continuation branch s_junk -> s_t1_junk must be pinned"
+        );
+
+        assert!(
+            step_by_id.contains_key(&s_t1_junk),
+            "recovery continuation s_t1_junk must be emitted"
+        );
+        let t1_junk_step = step_by_id[&s_t1_junk];
+        assert!(t1_junk_step.is_recovery);
+        assert!(
+            t1_junk_step
+                .branches
+                .iter()
+                .any(|b| !b.is_restart && b.next_state_id == s_t1),
+            "continuation s_t1_junk must merge into downstream golden step s_t1"
+        );
+
+        // Fallback ancestor return: s_dead_back -> s_white
+        assert!(
+            step_by_id.contains_key(&s_dead_back),
+            "ancestor-return recovery step s_dead_back must be emitted via fallback"
+        );
+        let back_step = step_by_id[&s_dead_back];
+        assert!(back_step.is_recovery);
+        assert!(
+            back_step
+                .branches
+                .iter()
+                .any(|b| !b.is_restart && b.next_state_id == s_white),
+            "fallback recovery s_dead_back must connect back to ancestor s_white"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines, clippy::similar_names)]
+    fn recovery_chains_preserve_exact_edge_probs_progress_ordering_budget_and_long_golden() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: 0,
+            }],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 400,
+            mc_rollouts: 8,
+            ..CraftSolveConfig::default()
+        };
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let base_built = solved.built;
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        // --- Case A (P1 #1): Merged siblings (ilvl 55 @ 20% + ilvl 70 @ 10%) must split when
+        //     ilvl 55 becomes a recovery node so the incoming arrow stays 20%, NOT inflated 30%.
+        {
+            let mut b = base_built.clone();
+            let j55_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j55_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 901,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 55,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 55)".to_owned(),
+                "Мусорный суффикс (ilvl 55)".to_owned(),
+            ));
+            let j70_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j70_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 902,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 70,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 70)".to_owned(),
+                "Мусорный суффикс (ilvl 70)".to_owned(),
+            ));
+
+            let s0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s55 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j55_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s70 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j70_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let a_enter = push_action(
+                &mut b,
+                "enter_market",
+                "Market",
+                "Рынок",
+                &[(HUB_MARKET_STATE, 1.0)],
+            );
+            let a_buy = push_action(&mut b, "buy_white_base", "Buy", "Купить", &[(s0, 1.0)]);
+            let a_trans = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[
+                    (GOAL_STATE, 0.50),
+                    (s55, 0.20),
+                    (s70, 0.10),
+                    (HUB_MARKET_STATE, 0.20),
+                ],
+            );
+            let a_aug55 = push_action(
+                &mut b,
+                "greater_aug",
+                "Greater Aug",
+                "Великое усиление",
+                &[(GOAL_STATE, 0.25), (HUB_MARKET_STATE, 0.75)],
+            );
+            let a_aug70 = push_action(
+                &mut b,
+                "greater_aug",
+                "Greater Aug",
+                "Великое усиление",
+                &[(GOAL_STATE, 0.05), (HUB_MARKET_STATE, 0.95)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s0 as usize] = a_trans;
+            pol[s55 as usize] = a_aug55;
+            pol[s70 as usize] = a_aug70;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 2.0;
+            visits[s0 as usize] = 2.0;
+            visits[s55 as usize] = 0.4;
+            visits[s70 as usize] = 0.2;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let st_s0 = steps.iter().find(|s| s.state_id == s0).unwrap();
+            let br_s55 = st_s0
+                .branches
+                .iter()
+                .find(|br| !br.is_restart && br.next_state_id == s55)
+                .unwrap();
+            assert!(
+                (br_s55.probability - 0.20).abs() < 1e-6,
+                "arrow into concrete recovery node s55 must carry exact 0.20 prob, got {}",
+                br_s55.probability
+            );
+        }
+
+        // --- Case B (P1 #2): Already-added ancestor-backtrack chain must NOT shadow forward merge
+        //     for a later recovery seed even when the backtrack transition has 80% probability.
+        {
+            let mut b = base_built.clone();
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let g1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let g2 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let r_back = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r_fwd = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "act_g0",
+                "G0",
+                "G0",
+                &[(g1, 0.90), (HUB_MARKET_STATE, 0.10)],
+            );
+            let a_g1 = push_action(
+                &mut b,
+                "act_g1",
+                "G1",
+                "G1",
+                &[
+                    (g2, 0.50),
+                    (r_back, 0.25),
+                    (r_fwd, 0.15),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_g2 = push_action(
+                &mut b,
+                "act_g2",
+                "G2",
+                "G2",
+                &[(GOAL_STATE, 0.80), (HUB_MARKET_STATE, 0.20)],
+            );
+            // r_back ONLY returns to ancestor g0 (progress index 1, <= g1's index 2)
+            let a_rback = push_action(
+                &mut b,
+                "act_rb",
+                "RB",
+                "RB",
+                &[(g0, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            // r_fwd has 80% detour into r_back (ancestor!) and 20% forward progress into g2
+            let a_rfwd = push_action(&mut b, "act_rf", "RF", "RF", &[(r_back, 0.80), (g2, 0.20)]);
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[g1 as usize] = a_g1;
+            pol[g2 as usize] = a_g2;
+            pol[r_back as usize] = a_rback;
+            pol[r_fwd as usize] = a_rfwd;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 4.0;
+            visits[g0 as usize] = 4.0;
+            visits[g1 as usize] = 3.6;
+            visits[g2 as usize] = 1.8;
+            // Give r_back higher visits so it is added BEFORE r_fwd
+            visits[r_back as usize] = 1.5;
+            visits[r_fwd as usize] = 0.5;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let rf_step = steps.iter().find(|s| s.state_id == r_fwd).unwrap();
+            assert!(
+                rf_step
+                    .branches
+                    .iter()
+                    .any(|br| !br.is_restart && br.next_state_id == g2),
+                "r_fwd must prefer forward merge into g2 over 80% ancestor-backtrack r_back"
+            );
+        }
+
+        // --- Case C (P2 #3): With only 2 remaining slots, a 2-hop recovery path must be found
+        //     even when a higher-probability 3-hop path exists.
+        {
+            let mut b = base_built.clone();
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let r_seed = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r_short = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let r_long1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r_long2 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "act_g0",
+                "G0",
+                "G0",
+                &[(GOAL_STATE, 0.60), (r_seed, 0.30), (HUB_MARKET_STATE, 0.10)],
+            );
+            // 3-hop path (0.80 * 0.90 * 0.90 = 0.648) beats 2-hop path (0.20 * 0.90 = 0.18),
+            // but only 2 slots remain (`max_steps = 4`: HUB_MARKET, g0, plus 2 slots)!
+            let a_seed = push_action(
+                &mut b,
+                "act_seed",
+                "S",
+                "S",
+                &[(r_long1, 0.80), (r_short, 0.20)],
+            );
+            let a_short = push_action(
+                &mut b,
+                "act_short",
+                "SH",
+                "SH",
+                &[(GOAL_STATE, 0.90), (HUB_MARKET_STATE, 0.10)],
+            );
+            let a_long1 = push_action(
+                &mut b,
+                "act_l1",
+                "L1",
+                "L1",
+                &[(r_long2, 0.90), (HUB_MARKET_STATE, 0.10)],
+            );
+            let a_long2 = push_action(
+                &mut b,
+                "act_l2",
+                "L2",
+                "L2",
+                &[(GOAL_STATE, 0.90), (HUB_MARKET_STATE, 0.10)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[r_seed as usize] = a_seed;
+            pol[r_short as usize] = a_short;
+            pol[r_long1 as usize] = a_long1;
+            pol[r_long2 as usize] = a_long2;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![1.0; n];
+            visits[GOAL_STATE as usize] = 0.0;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 4);
+            assert!(
+                steps.iter().any(|s| s.state_id == r_seed)
+                    && steps.iter().any(|s| s.state_id == r_short),
+                "2-hop recovery chain must be found when remaining_slots == 2"
+            );
+        }
+
+        // --- Case D & F (P2 #4 / P2 #2): 13-step Golden Path (HUB_MARKET + chain_ids[0..12])
+        //     must NOT mislabel the truncated 13th step as recovery — neither directly as a seed
+        //     nor as an intermediate node of an off-path branch (`step 12 -> side -> step 13 -> GOAL`).
+        {
+            let mut b = base_built.clone();
+            let mut chain_ids = Vec::with_capacity(13);
+            for _ in 0..13 {
+                chain_ids.push(push_state(
+                    &mut b,
+                    ItemKey::new(
+                        [AffixId::EMPTY; 3],
+                        [AffixId::EMPTY; 3],
+                        ItemFlags::with_rarity(Rarity::Rare),
+                    ),
+                ));
+            }
+            let side_branch = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let hidden_step13 = chain_ids[11];
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(chain_ids[0], 1.0)]);
+            let mut acts = Vec::with_capacity(13);
+            for i in 0..13 {
+                let dst = if i + 1 < 13 {
+                    chain_ids[i + 1]
+                } else {
+                    GOAL_STATE
+                };
+                if i == 10 {
+                    acts.push(push_action(
+                        &mut b,
+                        &format!("g_{i}"),
+                        "G",
+                        "G",
+                        &[(dst, 0.70), (side_branch, 0.30)],
+                    ));
+                } else {
+                    acts.push(push_action(
+                        &mut b,
+                        &format!("g_{i}"),
+                        "G",
+                        "G",
+                        &[(dst, 1.0)],
+                    ));
+                }
+            }
+            let a_side = push_action(
+                &mut b,
+                "side_act",
+                "Side",
+                "Боковая",
+                &[(hidden_step13, 0.90), (HUB_MARKET_STATE, 0.10)],
+            );
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            for i in 0..13 {
+                pol[chain_ids[i] as usize] = acts[i];
+            }
+            pol[side_branch as usize] = a_side;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let visits = vec![1.0; n];
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            assert!(
+                steps.iter().all(|s| s.state_id != hidden_step13),
+                "truncated 13th Golden Path step must never be emitted as a recovery node: {:?}",
+                steps
+                    .iter()
+                    .filter(|s| s.is_recovery)
+                    .map(|s| s.state_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // --- Case E (P1 #1 between recovery nodes): An earlier recovery step merging siblings
+        //     (30% + 20%) must split when the 30% state becomes a visible node in a later recovery
+        //     chain, so the arrow between recovery steps carries exact 0.30 instead of 0.50.
+        {
+            let mut b = base_built;
+            let j55_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j55_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 911,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 55,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 55)".to_owned(),
+                "Мусорный суффикс (ilvl 55)".to_owned(),
+            ));
+            let j70_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j70_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 912,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 70,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 70)".to_owned(),
+                "Мусорный суффикс (ilvl 70)".to_owned(),
+            ));
+
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let r1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r2_seed = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j55_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r2_sib = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j70_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "act_g0",
+                "G0",
+                "G0",
+                &[(GOAL_STATE, 0.50), (r1, 0.30), (r2_seed, 0.20)],
+            );
+            let a_r1 = push_action(
+                &mut b,
+                "act_r1",
+                "R1",
+                "R1",
+                &[
+                    (GOAL_STATE, 0.40),
+                    (r2_seed, 0.30),
+                    (r2_sib, 0.20),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_r2 = push_action(
+                &mut b,
+                "shared_r2",
+                "Shared R2",
+                "Общий R2",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[r1 as usize] = a_r1;
+            pol[r2_seed as usize] = a_r2;
+            pol[r2_sib as usize] = a_r2;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 2.0;
+            visits[g0 as usize] = 2.0;
+            visits[r1 as usize] = 0.9;
+            visits[r2_seed as usize] = 0.5;
+            visits[r2_sib as usize] = 0.2;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let r1_step = steps.iter().find(|s| s.state_id == r1).unwrap();
+            let br_to_r2 = r1_step
+                .branches
+                .iter()
+                .find(|br| !br.is_restart && br.next_state_id == r2_seed)
+                .unwrap();
+            assert!(
+                (br_to_r2.probability - 0.30).abs() < 1e-6,
+                "arrow from earlier recovery step r1 into later recovery step r2_seed must carry exact 0.30 prob, got {}",
+                br_to_r2.probability
+            );
+        }
     }
 }
