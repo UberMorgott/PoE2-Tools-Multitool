@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use poe2_core::{
-    AffixSlot, AugmentSocketState, CurrencyId, GoalSpec, ItemKey, ModRequirement, Provenance,
-    Rarity,
+    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, CurrencyId, GoalSpec,
+    ItemFlags, ItemKey, ModRequirement, Provenance, Rarity,
 };
 use poe2_solver::{
     Action, ActionKind, CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION,
@@ -16,13 +16,13 @@ use poe2_solver::{
     EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec, NO_SALVAGE,
     NeuralFeatureContext, NeuralGuideStats, Outcome, ParetoPoint, SanctifyTargetSpec,
     SolverScratch, SspConfig, StartingAffixSpec, build_wand_craft_graph,
-    compute_currency_breakdown, compute_currency_breakdown_from_scratch,
-    compute_currency_breakdown_from_scratch_with_theta, desecration_action_entropic_probs_ranked,
-    desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
-    desecration_echo_winner_probs_ranked, desecration_expected_min,
-    desecration_lich_winner_probs_ranked, extract_neural_features, rerank_fringe_zero_alloc,
-    run_monte_carlo, run_monte_carlo_with_theta, solve_budget_risk, solve_pareto,
-    solve_risk_sensitive_ssp, solve_ssp,
+    collect_feasible_fringe_zero_alloc, compute_currency_breakdown,
+    compute_currency_breakdown_from_scratch, compute_currency_breakdown_from_scratch_with_theta,
+    desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
+    desecration_echo_entropic_probs_ranked, desecration_echo_winner_probs_ranked,
+    desecration_expected_min, desecration_lich_winner_probs_ranked, extract_neural_features,
+    rerank_fringe_zero_alloc, run_monte_carlo, run_monte_carlo_with_theta, solve_budget_risk,
+    solve_pareto, solve_risk_sensitive_ssp, solve_ssp,
 };
 
 struct CountingAllocator;
@@ -1393,4 +1393,342 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         );
     });
     assert_eq!(small_buf.capacity(), fringe.len().saturating_sub(1));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
+    const N_FRINGE: usize = 40;
+    const FIRST_FRINGE: usize = 8;
+    const N_STATES: usize = FIRST_FRINGE + N_FRINGE;
+    const MAX_FRINGE: usize = 24;
+
+    // Exercises `collect_feasible_fringe_zero_alloc` with:
+    // 1. > 30 (40) reachable unexpanded fringe states -> bounded top-24 in-place with 0 allocs
+    //    and exact capacity 24 (no heap reallocation EVER!).
+    // 2. `DesecrationChoose3`, `DesecrationChoose3Echo`, and `DesecrationChoose3Lich { lich_count: 1 }`
+    //    where the policy deterministically selects the unique best option (prob = 1.0) and the
+    //    other unexpanded options have 0.0 actual selection probability -> MUST NOT enter fringe!
+    let goal_id = AffixId::new(1).unwrap();
+    let junk_id = AffixId::new(2).unwrap();
+    let affix_defs = vec![
+        AffixDef::EMPTY,
+        AffixDef {
+            id: goal_id,
+            slot: AffixSlot::Prefix,
+            mod_group: 10,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 80,
+            tag_mask: 0,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        },
+        AffixDef {
+            id: junk_id,
+            slot: AffixSlot::Prefix,
+            mod_group: 99,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 20,
+            tag_mask: 0,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        },
+    ];
+    let goal = GoalSpec {
+        required: vec![
+            ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+            ModRequirement {
+                mod_group: 11,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+        ],
+        groups: vec![],
+        allowed_bases: vec![1],
+    };
+    let rare_flags = ItemFlags::with_rarity(Rarity::Rare);
+    let k_root = ItemKey::new([AffixId::EMPTY; 3], [AffixId::EMPTY; 3], rare_flags);
+    // Priority (missing=1, junk=0): strictly better than (missing=2, junk=0) and (missing=2, junk=1)
+    let k_good = ItemKey::new(
+        [goal_id, AffixId::EMPTY, AffixId::EMPTY],
+        [AffixId::EMPTY; 3],
+        rare_flags,
+    );
+    // Priority (missing=2, junk=0)
+    let k_mid = ItemKey::new([AffixId::EMPTY; 3], [AffixId::EMPTY; 3], rare_flags);
+    // Priority (missing=2, junk=1)
+    let k_bad = ItemKey::new(
+        [junk_id, AffixId::EMPTY, AffixId::EMPTY],
+        [AffixId::EMPTY; 3],
+        rare_flags,
+    );
+
+    // State layout:
+    //   0 = START
+    //   1 = HUB_MARKET
+    //   2 = GOAL
+    //   3 = DesecrationChoose3* root (expanded):
+    //         options: [s4 (best, prob 1.0), s5 (unexpanded decoy, prob 0.0), s6 (unexpanded decoy, prob 0.0),
+    //                   and for Lich variant also s7 (unexpanded decoy, prob 0.0)]
+    //   4 = Fanout state (expanded): stochastic to GOAL (0.5) + 40 unexpanded fringe states 8..48!
+    //   5, 6, 7 = Unexpanded decoy states with high priority `k_good` (missing=1, junk=0) that
+    //             only restart to HUB (expensive value > s4) -> 0.0 choice prob, MUST be skipped!
+    //   8..48 = 40 unexpanded fringe states (restarting to HUB), alternating `k_bad`, `k_mid`, `k_good`
+    //           in reverse order so top-24 replacement exercises overwriting the worst element!
+
+    let mut states = vec![ItemKey::default(); N_STATES];
+    states[3] = k_root;
+    states[4] = k_root;
+    // Give zero-prob decoys `k_good` (missing=1, junk=0) + small sids 5, 6, 7 so if mistakenly
+    // traversed they would ALWAYS beat every other fringe candidate into top-24!
+    states[5] = k_good;
+    states[6] = k_good;
+    states[7] = k_good;
+    for i in 0..N_FRINGE {
+        let sid = FIRST_FRINGE + i;
+        states[sid] = match i % 3 {
+            0 => k_bad,  // (2, 1)
+            1 => k_mid,  // (2, 0)
+            _ => k_good, // (1, 0)
+        };
+    }
+
+    let mut state_expanded = vec![false; N_STATES];
+    state_expanded[0] = true;
+    state_expanded[1] = true;
+    state_expanded[2] = true;
+    state_expanded[3] = true;
+    state_expanded[4] = true;
+    let state_is_synthetic = vec![false; N_STATES];
+
+    let mut expected_top24: Vec<(u8, u8, u32)> = (0..N_FRINGE)
+        .map(|i| {
+            let sid = (FIRST_FRINGE + i) as u32;
+            let (m, j) = match i % 3 {
+                0 => (2u8, 1u8),
+                1 => (2u8, 0u8),
+                _ => (1u8, 0u8),
+            };
+            (m, j, sid)
+        })
+        .collect();
+    expected_top24.sort_unstable();
+    expected_top24.truncate(MAX_FRINGE);
+
+    let variants = [
+        (ActionKind::DesecrationChoose3, 3usize),
+        (ActionKind::DesecrationChoose3Echo, 3usize),
+        (ActionKind::DesecrationChoose3Lich { lich_count: 1 }, 4usize),
+    ];
+
+    let mut visited = vec![false; N_STATES];
+    let mut queue: Vec<u32> = Vec::with_capacity(N_STATES);
+    let mut out_fringe: Vec<(u8, u8, u32)> = Vec::with_capacity(MAX_FRINGE);
+    let mut excluded_stamp = vec![0u32; N_STATES];
+    for &(_, _, sid) in &expected_top24 {
+        excluded_stamp[sid as usize] = 1;
+    }
+    let mut expected_rest16: Vec<(u8, u8, u32)> = (0..N_FRINGE)
+        .filter_map(|i| {
+            let sid = (FIRST_FRINGE + i) as u32;
+            (excluded_stamp[sid as usize] == 0).then(|| {
+                let (m, j) = match i % 3 {
+                    0 => (2u8, 1u8),
+                    1 => (2u8, 0u8),
+                    _ => (1u8, 0u8),
+                };
+                (m, j, sid)
+            })
+        })
+        .collect();
+    expected_rest16.sort_unstable();
+    assert_eq!(expected_rest16.len(), N_FRINGE - MAX_FRINGE);
+
+    for (desec_kind, num_opts) in variants {
+        let mut state_action_offsets = Vec::with_capacity(N_STATES + 1);
+        let mut actions = Vec::new();
+        let mut outcomes = Vec::new();
+
+        // State 0 (START): 0-cost -> HUB (1)
+        state_action_offsets.push(actions.len() as u32);
+        outcomes.push(Outcome {
+            next_state: 1,
+            weight: 1.0,
+        });
+        actions.push(Action {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(0),
+            currency_qty: 1.0,
+            outcome_start: 0,
+            outcome_end: 1,
+        });
+
+        // State 1 (HUB): buy root -> s3 (cost 100.0)
+        state_action_offsets.push(actions.len() as u32);
+        let os = outcomes.len() as u32;
+        outcomes.push(Outcome {
+            next_state: 3,
+            weight: 1.0,
+        });
+        actions.push(Action {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(1),
+            currency_qty: 1.0,
+            outcome_start: os,
+            outcome_end: os + 1,
+        });
+
+        // State 2 (GOAL): terminal
+        state_action_offsets.push(actions.len() as u32);
+
+        // State 3: DesecrationChoose3* with equal weights over `[s4, s5, s6 (, s7)]`.
+        // For Lich(1), s4 is at index 0 (guaranteed Lich slot) so s4 wins with prob 1.0!
+        // For Choose3 / Echo with 3 options, all 3 are drawn and s4 is unique best -> prob 1.0!
+        state_action_offsets.push(actions.len() as u32);
+        let os = outcomes.len() as u32;
+        for opt_idx in 0..num_opts {
+            outcomes.push(Outcome {
+                next_state: (4 + opt_idx) as u32,
+                weight: 100.0,
+            });
+        }
+        actions.push(Action {
+            kind: desec_kind,
+            currency_id: CurrencyId(2),
+            currency_qty: 1.0,
+            outcome_start: os,
+            outcome_end: os + (num_opts as u32),
+        });
+
+        // State 4: Stochastic fanout -> GOAL (0.5) + all 40 unexpanded fringe states (0.5 / 40 each)
+        state_action_offsets.push(actions.len() as u32);
+        let os = outcomes.len() as u32;
+        outcomes.push(Outcome {
+            next_state: 2,
+            weight: 0.5,
+        });
+        let w_each = 0.5 / (N_FRINGE as f64);
+        for i in 0..N_FRINGE {
+            outcomes.push(Outcome {
+                next_state: (FIRST_FRINGE + i) as u32,
+                weight: w_each,
+            });
+        }
+        actions.push(Action {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(2),
+            currency_qty: 1.0,
+            outcome_start: os,
+            outcome_end: os + 1 + (N_FRINGE as u32),
+        });
+
+        // States 5..N_STATES: unexpanded, only 0-cost restart -> HUB (1)
+        for _ in 5..N_STATES {
+            state_action_offsets.push(actions.len() as u32);
+            let os = outcomes.len() as u32;
+            outcomes.push(Outcome {
+                next_state: 1,
+                weight: 1.0,
+            });
+            actions.push(Action {
+                kind: ActionKind::Stochastic,
+                currency_id: CurrencyId(0),
+                currency_qty: 1.0,
+                outcome_start: os,
+                outcome_end: os + 1,
+            });
+        }
+        state_action_offsets.push(actions.len() as u32);
+
+        let mut is_goal = vec![false; N_STATES];
+        is_goal[2] = true;
+        let graph = CraftGraph {
+            states: states.clone(),
+            is_goal,
+            salvage_value: vec![NO_SALVAGE; N_STATES],
+            state_action_offsets,
+            actions,
+            outcomes,
+            currency_costs: vec![0.0, 100.0, 1.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+        graph.validate().unwrap();
+
+        let mut scratch = SolverScratch::for_graph(&graph, 0);
+        let sol = solve_ssp(&graph, 0.0, SspConfig::default(), &mut scratch).unwrap();
+        assert!(sol.expected_cost.is_finite() && sol.expected_cost > 0.0);
+
+        // Verify strictly 0 heap allocations across repeated calls even with 40 > 24 candidates!
+        measure_zero_alloc("collect_feasible_fringe_zero_alloc_over_30_choose3", || {
+            for _ in 0..10 {
+                collect_feasible_fringe_zero_alloc(
+                    &graph,
+                    &mut scratch,
+                    &state_expanded,
+                    &state_is_synthetic,
+                    &goal,
+                    &affix_defs,
+                    &[],
+                    &excluded_stamp,
+                    0,
+                    &mut visited,
+                    &mut queue,
+                    &mut out_fringe,
+                    MAX_FRINGE,
+                );
+            }
+        });
+
+        assert_eq!(out_fringe.capacity(), MAX_FRINGE);
+        assert_eq!(queue.capacity(), N_STATES);
+        assert_eq!(
+            out_fringe, expected_top24,
+            "failed exact top-24 & zero-prob Choose3 skip for {desec_kind:?}"
+        );
+        assert!(
+            !out_fringe.iter().any(|&(_, _, sid)| (5..=7).contains(&sid)),
+            "zero-prob Choose3 decoy states 5..=7 must NEVER enter feasible_fringe for {desec_kind:?}"
+        );
+
+        // Excluding the top-24 stamped states BEFORE top-K selection must select the remaining 16
+        // unique candidates with strictly 0 heap allocations.
+        measure_zero_alloc("collect_feasible_fringe_zero_alloc_excluded_prefix", || {
+            for _ in 0..10 {
+                collect_feasible_fringe_zero_alloc(
+                    &graph,
+                    &mut scratch,
+                    &state_expanded,
+                    &state_is_synthetic,
+                    &goal,
+                    &affix_defs,
+                    &[],
+                    &excluded_stamp,
+                    1,
+                    &mut visited,
+                    &mut queue,
+                    &mut out_fringe,
+                    MAX_FRINGE,
+                );
+            }
+        });
+        assert_eq!(
+            out_fringe, expected_rest16,
+            "failed stamped-prefix exclusion before top-K selection for {desec_kind:?}"
+        );
+    }
 }

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
   api,
+  formatLabel,
   getSessionToken,
   initSessionToken,
   injectGameFonts,
@@ -68,6 +69,10 @@ const lastSolveNeuralStats = computed(
 const activeSolveId = ref<string | null>(null);
 const solveProgress = ref<SolveProgressDto | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
+const pendingClipboardSwitch = ref<{
+  payload: ClipboardMatchResponse;
+  targetClassId: string;
+} | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
 const customOffersVersion = ref(0);
@@ -100,6 +105,8 @@ const craftLabRef = ref<{
   prepareHistoryResume: () => void;
   applyPreparedHistoryResume: (entry: CraftHistoryEntryDto) => void;
   applyServerSession: (state: InitialCraftRestoreState) => void;
+  hasProtectedManualStartItem: () => boolean;
+  openClipboardSource: () => void;
   getCurrentDraft: () => CraftEditorDraft;
   flushPendingProgress: () => void;
   cancelInFlight: () => void;
@@ -401,8 +408,38 @@ function setModLang(lang: ModLangMode): void {
   syncCtrl.scheduleWorkspaceSave(true);
 }
 
+const pendingClipboardSwitchLabel = computed(() => {
+  const pending = pendingClipboardSwitch.value;
+  if (!pending) return '';
+  const cls = itemClasses.value.find((c) => c.id === pending.targetClassId);
+  const className = cls
+    ? formatLabel(cls.name_en, cls.name_ru, modLang.value)
+    : pending.targetClassId;
+  const itemName =
+    pending.payload.parsed.name ??
+    pending.payload.matched_base_name_ru ??
+    pending.payload.parsed.base_type;
+  return itemName ? `${className}: ${itemName}` : className;
+});
+
+async function confirmPendingClipboardSwitch(): Promise<void> {
+  const pending = pendingClipboardSwitch.value;
+  if (!pending) return;
+  pendingClipboardSwitch.value = null;
+  liveClipboard.value = pending.payload;
+  await handleSelectClass(pending.targetClassId, true);
+  await nextTick();
+  craftLabRef.value?.openClipboardSource?.();
+  setActiveTab('craft');
+}
+
+function dismissPendingClipboardSwitch(): void {
+  pendingClipboardSwitch.value = null;
+}
+
 async function handleSelectClass(classId: string, preserveClipboard = false): Promise<void> {
   if (!classId || classId === selectedClassId.value) return;
+  pendingClipboardSwitch.value = null;
   selectedClassId.value = classId;
   lastSolve.value = null;
   customEntryOffers.value = [];
@@ -441,11 +478,19 @@ function connectEvents(): void {
     try {
       const msg = JSON.parse((ev as MessageEvent).data) as { payload: ClipboardMatchResponse };
       if (msg.payload) {
-        liveClipboard.value = msg.payload;
         const det = msg.payload.detected_item_class;
         if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
-          void handleSelectClass(det, true);
+          if (craftLabRef.value?.hasProtectedManualStartItem()) {
+            // Protect manual starting-base builder from passive cross-class Ctrl+C wipe.
+            pendingClipboardSwitch.value = { payload: msg.payload, targetClassId: det };
+          } else {
+            pendingClipboardSwitch.value = null;
+            liveClipboard.value = msg.payload;
+            void handleSelectClass(det, true);
+          }
         } else {
+          pendingClipboardSwitch.value = null;
+          liveClipboard.value = msg.payload;
           syncCtrl.scheduleWorkspaceSave(true);
         }
       }
@@ -523,13 +568,14 @@ function handleSolveIdChanged(id: string | null): void {
   }
 }
 
-function handleCatalogResetState(): void {
+function handleCatalogResetState(persist = true): void {
   lastSolve.value = null;
   customEntryOffers.value = [];
-  syncCtrl.detachActiveHistory(true);
+  syncCtrl.detachActiveHistory(persist);
 }
 
 function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
+  pendingClipboardSwitch.value = null;
   liveClipboard.value = parsed;
   const det = parsed.detected_item_class;
   if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
@@ -546,6 +592,17 @@ function handleApplyOfferPrice(offer: CustomEntryOfferInput): void {
   ];
   customOffersVersion.value += 1;
   setActiveTab('craft');
+}
+
+function handleRemoveCustomOffer(offerId: string): void {
+  customEntryOffers.value = customEntryOffers.value.filter((o) => o.id !== offerId);
+  syncCtrl.scheduleWorkspaceSave(true);
+}
+
+function handleClearCustomOffers(): void {
+  if (!customEntryOffers.value.length) return;
+  customEntryOffers.value = [];
+  syncCtrl.scheduleWorkspaceSave(true);
 }
 
 function handleHotkeyUpdated(res: HotkeySettingsResponse): void {
@@ -850,7 +907,14 @@ onUnmounted(() => {
     </header>
 
     <div
-      v-if="bootError || sessionLoadError || walletLoadError || conflictBanner || sessionNotice"
+      v-if="
+        bootError ||
+        sessionLoadError ||
+        walletLoadError ||
+        conflictBanner ||
+        pendingClipboardSwitch ||
+        sessionNotice
+      "
       class="app-alerts-strip"
     >
       <div v-if="bootError" class="alert alert-error">
@@ -893,6 +957,33 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
+      <div
+        v-if="pendingClipboardSwitch"
+        class="alert alert-warn row-between"
+        role="status"
+        style="gap: 10px; flex-wrap: wrap"
+      >
+        <span>
+          <strong>В буфере предмет другого класса ({{ pendingClipboardSwitchLabel }})</strong> —
+          переключить класс и импортировать? Текущая база в «Конструкторе базы» сохранена.
+        </span>
+        <div class="row-wrap" style="gap: 8px">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            @click="confirmPendingClipboardSwitch"
+          >
+            Переключить и импортировать
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            @click="dismissPendingClipboardSwitch"
+          >
+            Остаться
+          </button>
+        </div>
+      </div>
       <div v-if="sessionNotice" class="alert alert-warn row-between" style="gap: 10px">
         <span>{{ sessionNotice }}</span>
         <button type="button" class="btn btn-sm btn-ghost" @click="sessionNotice = ''">✕</button>
@@ -930,6 +1021,8 @@ onUnmounted(() => {
         @active-history-cleared="handleActiveHistoryCleared"
         @history-resumed="handleHistoryResumed"
         @solve-id-changed="handleSolveIdChanged"
+        @remove-custom-offer="handleRemoveCustomOffer"
+        @clear-custom-offers="handleClearCustomOffers"
       />
 
       <HistoryTab

@@ -1,21 +1,28 @@
 import { ApiError, SessionConflictError, api, getSessionToken } from './api';
+import { tierRollMax, tierRollMin } from './modSearch';
 import type {
+  AffixSlot,
+  AffixSpecial,
   CraftEditorDraft,
   CraftHistoryEntryDto,
   CraftHistoryProgressPayload,
   CraftHistoryStatus,
   CraftHistorySummary,
   CreateHistoryRequest,
+  CurrentAffixInput,
   CurrentItemInput,
   ModLangMode,
   PersistedModRef,
   PlanStep,
+  Provenance,
+  Rarity,
   SolveGroupReqInput,
   SolveModReqInput,
   SolveRequest,
   SolveResponse,
   StrategyKind,
   WandCatalogDto,
+  WandModTierDto,
   WizardDesecSlotDraft,
   WizardPhase,
   WorkspaceSessionResponse,
@@ -119,6 +126,322 @@ export function encodePersistedModRef(
     min_tier_mod_id: minTierObj?.mod_id ?? null,
     max_tier_mod_id: maxTierObj?.mod_id ?? null,
     min_roll_value: req.min_roll_value ?? null,
+  };
+}
+
+// Rust `f64::round` rounds half away from zero (JS `Math.round` rounds half up).
+function roundHalfAway(x: number): number {
+  return Math.sign(x) * Math.round(Math.abs(x));
+}
+
+/** Mirrors Rust `validate_current_item_roll_bounds` (Sanctification widening on corrupted, non-fractured mods). */
+export function startAffixRollBounds(
+  t: WandModTierDto,
+  corrupted: boolean,
+  provenance: Provenance,
+): [number, number] {
+  const lo = Math.min(tierRollMin(t), tierRollMax(t));
+  const hi = Math.max(tierRollMin(t), tierRollMax(t));
+  if (!corrupted || provenance === 'Fractured') return [lo, hi];
+  return [
+    Math.min(lo, roundHalfAway(lo * 0.78), roundHalfAway(lo * 1.22)),
+    Math.max(hi, roundHalfAway(hi * 0.78), roundHalfAway(hi * 1.22)),
+  ];
+}
+
+export function isPendingDesecrateSpecial(special: AffixSpecial | undefined): boolean {
+  return (
+    typeof special === 'object' &&
+    special !== null &&
+    'PendingDesecrate' in special
+  );
+}
+
+export function isSpecialAffix(a: CurrentAffixInput): boolean {
+  return (
+    isPendingDesecrateSpecial(a.special) ||
+    a.special === 'MarkOfAbyssalLord' ||
+    a.mod_group >= 65534
+  );
+}
+
+function cloneAffixSpecial(special: AffixSpecial | undefined): AffixSpecial | undefined {
+  if (special === undefined || special === 'None' || special === 'MarkOfAbyssalLord') {
+    return special;
+  }
+  if (typeof special === 'object' && special !== null && 'PendingDesecrate' in special) {
+    return {
+      PendingDesecrate: {
+        bone: special.PendingDesecrate.bone,
+        lich: special.PendingDesecrate.lich,
+      },
+    };
+  }
+  return 'None';
+}
+
+export function cloneCurrentItem(item: CurrentItemInput | null | undefined): CurrentItemInput | null {
+  if (!item) return null;
+  return {
+    ...item,
+    affixes: (item.affixes ?? []).map((a) => ({
+      ...a,
+      special: cloneAffixSpecial(a.special),
+    })),
+  };
+}
+
+export function encodePersistedStartItem(
+  item: CurrentItemInput | null | undefined,
+  catalog: WandCatalogDto | null,
+): CurrentItemInput | null {
+  if (!item) return null;
+  const baseObj =
+    item.base_id != null ? catalog?.bases.find((b) => b.base_id === item.base_id) : undefined;
+  return {
+    ...item,
+    base_key: baseObj?.id ?? item.base_key ?? null,
+    affixes: (item.affixes ?? []).map((a) => {
+      if (isSpecialAffix(a)) {
+        return {
+          ...a,
+          special: cloneAffixSpecial(a.special),
+          family_key: null,
+          tier_mod_id: null,
+        };
+      }
+      const fam = catalog?.families.find((f) => f.mod_group === a.mod_group);
+      const tierObj = fam?.tiers.find((t) => t.tier === a.tier);
+      return {
+        ...a,
+        special: cloneAffixSpecial(a.special),
+        slot: a.slot ?? fam?.slot ?? null,
+        family_key: fam?.family_key ?? a.family_key ?? null,
+        tier_mod_id: tierObj?.mod_id ?? a.tier_mod_id ?? null,
+      };
+    }),
+  };
+}
+
+export function stripStartItemMetadata(item: CurrentItemInput): CurrentItemInput {
+  return {
+    rarity: item.rarity,
+    base_id: item.base_id ?? null,
+    ilvl: item.ilvl ?? null,
+    affixes: (item.affixes ?? []).map((a) => ({
+      mod_group: a.mod_group,
+      tier: a.tier,
+      roll_class: a.roll_class ?? 0,
+      provenance: a.provenance,
+      rolled_value: a.rolled_value ?? null,
+      is_crafted: Boolean(a.is_crafted || a.provenance === 'Essence'),
+      special: cloneAffixSpecial(a.special) ?? 'None',
+      slot: a.slot ?? null,
+    })),
+    corrupted: Boolean(item.corrupted),
+    mirrored: Boolean(item.mirrored),
+    astrid_socketed: Boolean(item.astrid_socketed),
+    has_open_augment_socket: Boolean(item.has_open_augment_socket),
+    can_add_augment_socket: item.can_add_augment_socket !== false,
+    ...(item.lock_seed != null ? { lock_seed: item.lock_seed } : {}),
+  };
+}
+
+const VALID_START_RARITIES: readonly Rarity[] = ['Normal', 'Magic', 'Rare'];
+const VALID_PROVENANCES: readonly Provenance[] = ['Normal', 'Essence', 'Fractured', 'Desecrated'];
+
+export interface SanitizedStartItemResult {
+  item: CurrentItemInput | null;
+  droppedAffixes: number;
+  baseUnmatched: boolean;
+  unmatchedBaseKey: string | null;
+}
+
+export function sanitizePersistedStartItem(
+  item: CurrentItemInput | null | undefined,
+  catalog: WandCatalogDto,
+  supportsAstrid: boolean,
+  catalogSigMatches: boolean,
+): SanitizedStartItemResult {
+  if (!item || typeof item !== 'object') {
+    return { item: null, droppedAffixes: 0, baseUnmatched: false, unmatchedBaseKey: null };
+  }
+
+  const rarity: Rarity = VALID_START_RARITIES.includes(item.rarity) ? item.rarity : 'Rare';
+  const defaultBase =
+    catalog.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? catalog.bases[0] ?? null;
+
+  const rawBaseKey = typeof item.base_key === 'string' ? item.base_key.trim() : '';
+  let resolvedBase: WandCatalogDto['bases'][number] | undefined;
+  let baseUnmatched = false;
+  let unmatchedBaseKey: string | null = null;
+
+  if (rawBaseKey) {
+    // Match strictly by stable base_key: never silently fall back to an unrelated base sharing old numeric base_id.
+    const keyLow = rawBaseKey.toLowerCase();
+    resolvedBase = catalog.bases.find(
+      (b) => b.id === rawBaseKey || b.name_en.toLowerCase() === keyLow,
+    );
+    if (!resolvedBase) {
+      baseUnmatched = true;
+      unmatchedBaseKey = rawBaseKey;
+    }
+  } else if (item.base_id != null) {
+    if (catalogSigMatches) {
+      resolvedBase = catalog.bases.find((b) => b.base_id === item.base_id);
+    }
+    if (!resolvedBase) {
+      baseUnmatched = true;
+      unmatchedBaseKey = `#${item.base_id}`;
+    }
+  }
+  const baseObj = resolvedBase ?? (baseUnmatched ? null : defaultBase);
+
+  const ilvl =
+    typeof item.ilvl === 'number' && Number.isFinite(item.ilvl)
+      ? Math.max(1, Math.min(100, Math.round(item.ilvl)))
+      : 81;
+  const corrupted = Boolean(item.corrupted);
+  const mirrored = Boolean(item.mirrored);
+  const astridSocketed = supportsAstrid && Boolean(item.astrid_socketed);
+
+  let droppedAffixes = 0;
+  const affixes: CurrentAffixInput[] = [];
+  const seenGroups = new Set<number>();
+  const seenExcl = new Set<number>();
+  let prefixCount = 0;
+  let suffixCount = 0;
+
+  if (rarity !== 'Normal' && Array.isArray(item.affixes)) {
+    for (const raw of item.affixes) {
+      if (!raw || typeof raw !== 'object') {
+        droppedAffixes += 1;
+        continue;
+      }
+      if (isSpecialAffix(raw)) {
+        const slot: AffixSlot = raw.slot === 'Suffix' ? 'Suffix' : 'Prefix';
+        if ((slot === 'Prefix' && prefixCount >= 3) || (slot === 'Suffix' && suffixCount >= 3)) {
+          droppedAffixes += 1;
+          continue;
+        }
+        if (slot === 'Prefix') prefixCount += 1;
+        else suffixCount += 1;
+        affixes.push({
+          mod_group: isPendingDesecrateSpecial(raw.special) ? 65535 : 65534,
+          tier: 1,
+          roll_class: 0,
+          provenance: isPendingDesecrateSpecial(raw.special)
+            ? 'Desecrated'
+            : raw.provenance === 'Fractured'
+              ? 'Fractured'
+              : 'Essence',
+          rolled_value: null,
+          is_crafted: raw.special === 'MarkOfAbyssalLord',
+          special: cloneAffixSpecial(raw.special) ?? 'None',
+          slot,
+        });
+        continue;
+      }
+
+      const rawFamilyKey = typeof raw.family_key === 'string' ? raw.family_key.trim() : '';
+      const rawTierModId = typeof raw.tier_mod_id === 'string' ? raw.tier_mod_id.trim() : '';
+
+      let fam: WandCatalogDto['families'][number] | undefined;
+      if (rawFamilyKey) {
+        // Match strictly by stable family_key: never silently fall back to an unrelated family sharing old numeric mod_group.
+        fam =
+          (raw.slot
+            ? catalog.families.find(
+                (f) => f.slot === raw.slot && f.family_key === rawFamilyKey,
+              )
+            : undefined) ?? catalog.families.find((f) => f.family_key === rawFamilyKey);
+      } else if (rawTierModId) {
+        fam = catalog.families.find((f) => f.tiers.some((t) => t.mod_id === rawTierModId));
+      } else if (catalogSigMatches) {
+        // Legacy persisted items lacking stable keys resolve numerically only when catalog_sig matches.
+        fam = catalog.families.find((f) => f.mod_group === raw.mod_group);
+      }
+      if (!fam || !fam.tiers.length) {
+        droppedAffixes += 1;
+        continue;
+      }
+      if (seenGroups.has(fam.mod_group)) {
+        droppedAffixes += 1;
+        continue;
+      }
+      const excl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
+      if (excl.some((eg) => seenExcl.has(eg))) {
+        droppedAffixes += 1;
+        continue;
+      }
+      if (
+        (fam.slot === 'Prefix' && prefixCount >= 3) ||
+        (fam.slot === 'Suffix' && suffixCount >= 3)
+      ) {
+        droppedAffixes += 1;
+        continue;
+      }
+
+      const tierObj = rawTierModId
+        ? fam.tiers.find((t) => t.mod_id === rawTierModId)
+        : (fam.tiers.find((t) => t.tier === raw.tier) ??
+          fam.tiers[Math.max(0, Math.min(fam.tiers.length - 1, (raw.tier || 1) - 1))]);
+      if (!tierObj) {
+        droppedAffixes += 1;
+        continue;
+      }
+
+      const provenance: Provenance = VALID_PROVENANCES.includes(raw.provenance)
+        ? raw.provenance
+        : 'Normal';
+      let rolledValue: number | null = null;
+      if (
+        typeof raw.rolled_value === 'number' &&
+        Number.isFinite(raw.rolled_value) &&
+        Number.isInteger(raw.rolled_value)
+      ) {
+        const [lo, hi] = startAffixRollBounds(tierObj, corrupted, provenance);
+        if (raw.rolled_value >= lo && raw.rolled_value <= hi) {
+          rolledValue = raw.rolled_value;
+        }
+      }
+
+      seenGroups.add(fam.mod_group);
+      for (const eg of excl) seenExcl.add(eg);
+      if (fam.slot === 'Prefix') prefixCount += 1;
+      else suffixCount += 1;
+
+      affixes.push({
+        mod_group: fam.mod_group,
+        tier: tierObj.tier,
+        roll_class: 0,
+        provenance,
+        rolled_value: rolledValue,
+        is_crafted: Boolean(raw.is_crafted || provenance === 'Essence'),
+        special: 'None',
+        slot: fam.slot,
+        family_key: fam.family_key,
+        tier_mod_id: tierObj.mod_id,
+      });
+    }
+  }
+
+  return {
+    item: {
+      rarity,
+      base_id: baseObj?.base_id ?? null,
+      base_key: baseObj?.id ?? (rawBaseKey || null),
+      ilvl,
+      affixes,
+      corrupted,
+      mirrored,
+      astrid_socketed: astridSocketed,
+      has_open_augment_socket: Boolean(item.has_open_augment_socket),
+      can_add_augment_socket: item.can_add_augment_socket !== false,
+    },
+    droppedAffixes,
+    baseUnmatched,
+    unmatchedBaseKey,
   };
 }
 
@@ -327,12 +650,19 @@ export function buildInitialWizardProgress(
       ? (solveRequest.entry_offers.find((o) => o.id === primaryStep1.entry_offer_id) ?? null)
       : null;
 
-  let knownWhitePrice: number | null = null;
-  for (const strategy of solveResponse.report.strategies) {
-    const stepWhite = strategy.plan_steps.find((s) => isWhiteBasePlanStep(s));
-    if (stepWhite && Number.isFinite(stepWhite.step_cost) && stepWhite.step_cost >= 0) {
-      knownWhitePrice = stepWhite.step_cost;
-      break;
+  let knownWhitePrice: number | null =
+    typeof solveRequest.white_base_price_ex === 'number' &&
+    Number.isFinite(solveRequest.white_base_price_ex) &&
+    solveRequest.white_base_price_ex >= 0
+      ? solveRequest.white_base_price_ex
+      : null;
+  if (knownWhitePrice === null) {
+    for (const strategy of solveResponse.report.strategies) {
+      const stepWhite = strategy.plan_steps.find((s) => isWhiteBasePlanStep(s));
+      if (stepWhite && Number.isFinite(stepWhite.step_cost) && stepWhite.step_cost >= 0) {
+        knownWhitePrice = stepWhite.step_cost;
+        break;
+      }
     }
   }
 

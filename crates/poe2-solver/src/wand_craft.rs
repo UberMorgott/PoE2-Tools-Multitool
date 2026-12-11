@@ -1667,6 +1667,35 @@ impl BuiltWandGraph {
             .unwrap_or(false)
     }
 
+    /// Returns `true` iff `state_id` is an item state that received at least one finalized real
+    /// crafting/recovery action (i.e. not solely `restart` / `sell_and_restart`).
+    #[must_use]
+    pub fn has_finalized_recovery_action(&self, state_id: u32) -> bool {
+        let sid_u = state_id as usize;
+        if sid_u < FIRST_ITEM_STATE as usize || sid_u >= self.graph.num_states() {
+            return false;
+        }
+        let (a_start, a_end) = self.graph.state_action_range(sid_u);
+        ((a_start as usize)..(a_end as usize)).any(|a_idx| {
+            self.action_id(a_idx)
+                .is_some_and(|id| !is_restart_action_id(id))
+        })
+    }
+
+    /// Returns `true` iff `policy[state_id]` is a real crafting/recovery action (not
+    /// `ACTION_NONE` / `ACTION_SALVAGE` / `restart` / `sell_and_restart`).
+    fn policy_is_real_recovery(&self, policy: &[u32], state_id: u32) -> bool {
+        let act = policy
+            .get(state_id as usize)
+            .copied()
+            .unwrap_or(ACTION_NONE);
+        act != ACTION_NONE
+            && act != ACTION_SALVAGE
+            && self
+                .action_id(act as usize)
+                .is_some_and(|id| !is_restart_action_id(id))
+    }
+
     /// Returns the canonical `(mod_group, exact_tier)` for a Well of Souls (`DesecrationChoose3*`)
     /// outcome `(act_idx, outcome_offset)` when that outcome reaches `GOAL_STATE` (directly or via
     /// `resolve_desecration_roll`). `exact_tier == 0` indicates a collapsed multi-tier bucket.
@@ -2331,7 +2360,7 @@ impl BuiltWandGraph {
         let &sid = self.key_to_state.get(&final_key)?;
         if sid < FIRST_ITEM_STATE
             || sid == HUB_MARKET_STATE
-            || !self.is_state_expanded(sid)
+            || (!self.is_state_expanded(sid) && !self.has_finalized_recovery_action(sid))
             || self.preview_state_meta.contains_key(&sid)
             || is_resolve_desecration_roll_state(self, sid)
         {
@@ -2665,11 +2694,16 @@ impl CanonicalCatalog {
             };
 
             for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
-                let side_has_goal = pool
-                    .families
-                    .iter()
-                    .any(|f| f.slot == side && goal_groups_set.contains(&f.mod_group));
-                if !side_has_goal {
+                let mut side_goal_groups: Vec<u16> = Vec::new();
+                for f in &pool.families {
+                    if f.slot == side
+                        && goal_groups_set.contains(&f.mod_group)
+                        && !side_goal_groups.contains(&f.mod_group)
+                    {
+                        side_goal_groups.push(f.mod_group);
+                    }
+                }
+                if side_goal_groups.is_empty() {
                     continue;
                 }
                 let total_non_goal_std_w: f64 = pool
@@ -2696,31 +2730,14 @@ impl CanonicalCatalog {
                     if !has_desec {
                         continue;
                     }
+                    // Allow temporary Desecration blockers (later removed by Omen of Light + Annul)
+                    // even if their `exclusion_groups` overlap some goal mod on this side, as long
+                    // as at least ONE other non-conflicting goal mod exists on the same side.
                     let cand_excl = fam_excl_slice(cand);
-                    if pool
-                        .goal
-                        .required
+                    let has_non_conflicting_side_goal = side_goal_groups
                         .iter()
-                        .any(|req| conflicts_group_id(cand_excl, req.mod_group))
-                    {
-                        continue;
-                    }
-                    let breaks_group = pool.goal.groups.iter().any(|grp| {
-                        let need = usize::from(grp.required_count);
-                        if need == 0 {
-                            return false;
-                        }
-                        let mut ok_groups: Vec<u16> = Vec::new();
-                        for req in &grp.requirements {
-                            if !conflicts_group_id(cand_excl, req.mod_group)
-                                && !ok_groups.contains(&req.mod_group)
-                            {
-                                ok_groups.push(req.mod_group);
-                            }
-                        }
-                        ok_groups.len() < need
-                    });
-                    if breaks_group {
+                        .any(|&gmg| !conflicts_group_id(cand_excl, gmg));
+                    if !has_non_conflicting_side_goal {
                         continue;
                     }
 
@@ -8424,8 +8441,10 @@ impl AdmissibleHeuristic {
 
         let bounds_valid = config.salvage_good_miss_ex == 0.0;
 
-        // Build 1-side Prefix & Suffix relaxations ONLY when `bounds_valid` (`salvage_good_miss_ex == 0.0`).
-        let (prefix, suffix) = if bounds_valid {
+        // Build 1-side Prefix & Suffix relaxations for search guidance even when salvage resale
+        // credit is active (`bounds_valid == false`); `bounds_valid` still strictly guards all
+        // optimality bounds, dominated-action pruning, early stopping, and certification!
+        let (prefix, suffix) = {
             // Classify each `mod_group` by which side(s) it can appear on across families + catalog affixes.
             let mut strict_side_groups: HashMap<u16, Option<AffixSlot>> = HashMap::new();
             let mut record_side = |mg: u16, sl: AffixSlot| {
@@ -8465,11 +8484,6 @@ impl AdmissibleHeuristic {
                     needs_sanctification,
                     c_sanctify,
                 ),
-            )
-        } else {
-            (
-                SideRelaxation::empty(AffixSlot::Prefix),
-                SideRelaxation::empty(AffixSlot::Suffix),
             )
         };
 
@@ -8787,18 +8801,16 @@ impl AdmissibleHeuristic {
         let fl = key.flags();
         let hub_fallback = if self.has_hub {
             let mut hb = self.h_base_hub;
-            if self.bounds_valid {
-                if !self.prefix.values.is_empty() {
-                    let vp = self.prefix.values[SideRelaxation::HUB_IDX];
-                    if vp.is_finite() {
-                        hb = hb.max((vp - 1e-6 * vp.max(1.0)).max(0.0));
-                    }
+            if !self.prefix.values.is_empty() {
+                let vp = self.prefix.values[SideRelaxation::HUB_IDX];
+                if vp.is_finite() {
+                    hb = hb.max((vp - 1e-6 * vp.max(1.0)).max(0.0));
                 }
-                if !self.suffix.values.is_empty() {
-                    let vs = self.suffix.values[SideRelaxation::HUB_IDX];
-                    if vs.is_finite() {
-                        hb = hb.max((vs - 1e-6 * vs.max(1.0)).max(0.0));
-                    }
+            }
+            if !self.suffix.values.is_empty() {
+                let vs = self.suffix.values[SideRelaxation::HUB_IDX];
+                if vs.is_finite() {
+                    hb = hb.max((vs - 1e-6 * vs.max(1.0)).max(0.0));
                 }
             }
             hb
@@ -8826,9 +8838,6 @@ impl AdmissibleHeuristic {
             if Self::missing_new_mods_lb(goal, key, affixes) > 0 {
                 return hub_fallback;
             }
-            if !self.bounds_valid {
-                return 0.0;
-            }
             let (hp, p_dead) =
                 self.prefix
                     .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
@@ -8849,9 +8858,6 @@ impl AdmissibleHeuristic {
         let mut h_base = self.h_table[usize::from(r)][usize::from(m)];
         if self.has_hub && self.h_base_hub.is_finite() {
             h_base = h_base.min(self.h_base_hub);
-        }
-        if !self.bounds_valid {
-            return h_base;
         }
         let (hp, p_dead) = self
             .prefix
@@ -8925,9 +8931,6 @@ impl AdmissibleHeuristic {
             if Self::missing_new_mods_lb(goal, key, affixes) > 0 {
                 return None;
             }
-            if !self.bounds_valid {
-                return Some(0);
-            }
             let (hp, p_dead) =
                 self.prefix
                     .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
@@ -8947,9 +8950,6 @@ impl AdmissibleHeuristic {
         let r = rarity_bucket(fl.rarity());
         let m = Self::missing_new_mods_lb(goal, key, affixes);
         let h_base = self.h_table[usize::from(r)][usize::from(m)];
-        if !self.bounds_valid {
-            return Some(self.sink_for_value(h_base));
-        }
         let (hp, p_dead) = self
             .prefix
             .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
@@ -8986,6 +8986,9 @@ struct LaoRoundOutcome {
     hit_overflow: bool,
 }
 
+/// Maximum number of reachable unexpanded `π_feasible` fringe states injected per LAO* round.
+const FEASIBLE_FRINGE_INJECT_MAX: usize = 24;
+
 /// Reusable LAO\* workspace retaining CSR `CraftGraph` & `SolverScratch` capacities across rounds.
 struct LaoWorkspace {
     opt_graph: CraftGraph,
@@ -8995,6 +8998,14 @@ struct LaoWorkspace {
     visited: Vec<bool>,
     queue: Vec<u32>,
     state_h_cache: Vec<f64>,
+    feasible_fringe: Vec<(u8, u8, u32)>,
+    feasible_policy: Vec<u32>,
+    feasible_v: Vec<f64>,
+    feasible_dist: Vec<u32>,
+    feasible_n_real: usize,
+    feasible_graph_current: bool,
+    opt_guaranteed_stamp: Vec<u32>,
+    opt_stamp: u32,
 }
 
 impl LaoWorkspace {
@@ -9017,7 +9028,28 @@ impl LaoWorkspace {
             visited: Vec::new(),
             queue: Vec::new(),
             state_h_cache: Vec::new(),
+            feasible_fringe: Vec::with_capacity(FEASIBLE_FRINGE_INJECT_MAX),
+            feasible_policy: Vec::new(),
+            feasible_v: Vec::new(),
+            feasible_dist: Vec::new(),
+            feasible_n_real: 0,
+            feasible_graph_current: false,
+            opt_guaranteed_stamp: Vec::new(),
+            opt_stamp: 0,
         }
+    }
+
+    #[inline]
+    fn advance_opt_stamp(&mut self, n_real: usize) -> u32 {
+        if self.opt_guaranteed_stamp.len() < n_real {
+            self.opt_guaranteed_stamp.resize(n_real, 0);
+        }
+        self.opt_stamp = self.opt_stamp.wrapping_add(1);
+        if self.opt_stamp == 0 {
+            self.opt_guaranteed_stamp.fill(0);
+            self.opt_stamp = 1;
+        }
+        self.opt_stamp
     }
 }
 
@@ -9056,6 +9088,7 @@ fn solve_optimistic_and_trace(
     let sink_sid = |s_idx: usize| -> u32 { (n_real + s_idx) as u32 };
 
     ws.opt_graph.clear();
+    ws.feasible_graph_current = false;
     ws.action_tags.clear();
     ws.trunc_cost_cids.clear();
 
@@ -9663,12 +9696,297 @@ fn solve_optimistic_and_trace(
     })
 }
 
-/// Evaluates the current executable feasible graph (real actions only; unexpanded fringe states
-/// may only `restart -> HUB_MARKET`) using `ws` to produce a provably valid upper bound
-/// `(V_upper(START), V_upper(HUB_MARKET))` for LAO* `convergence_rel_gap` early stopping and
-/// dominated-action pruning.
+#[derive(Copy, Clone)]
+struct FeasibleFringeCtx<'a> {
+    goal: &'a GoalSpec,
+    affix_defs: &'a [AffixDef],
+    state_is_synthetic: &'a [bool],
+    extra_roots: &'a [u32],
+}
+
+#[inline]
+fn push_bounded_feasible_fringe(buf: &mut Vec<(u8, u8, u32)>, cand: (u8, u8, u32), max_len: usize) {
+    let cap_limit = max_len.min(buf.capacity());
+    if cap_limit == 0 {
+        return;
+    }
+    if buf.len() < cap_limit {
+        buf.push(cand);
+        return;
+    }
+    let mut worst_idx = 0usize;
+    for i in 1..buf.len() {
+        if buf[i] > buf[worst_idx] {
+            worst_idx = i;
+        }
+    }
+    if cand < buf[worst_idx] {
+        buf[worst_idx] = cand;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn solve_feasible_upper(
+fn collect_feasible_fringe_from_policy_zero_alloc(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    dist: &[u32],
+    desec_scratch: &mut DesecrationScratch,
+    state_expanded: &[bool],
+    state_is_synthetic: &[bool],
+    goal: &GoalSpec,
+    affix_defs: &[AffixDef],
+    extra_roots: &[u32],
+    opt_stamps: &[u32],
+    exclude_stamp: u32,
+    visited: &mut [bool],
+    queue: &mut Vec<u32>,
+    out_fringe: &mut Vec<(u8, u8, u32)>,
+    max_fringe: usize,
+) {
+    let n_real = graph
+        .num_states()
+        .min(state_expanded.len())
+        .min(visited.len())
+        .min(policy.len())
+        .min(values.len())
+        .min(dist.len());
+    out_fringe.clear();
+    if n_real == 0 {
+        return;
+    }
+    let visited = &mut visited[..n_real];
+    visited.fill(false);
+    queue.clear();
+    let policy = &policy[..n_real];
+    let values = &values[..n_real];
+    let dist = &dist[..n_real];
+
+    let start = graph.start_state as usize;
+    if start < n_real && queue.len() < queue.capacity() {
+        visited[start] = true;
+        queue.push(graph.start_state);
+    }
+    for &r in extra_roots {
+        let ru = r as usize;
+        if ru < n_real && !visited[ru] && queue.len() < queue.capacity() {
+            visited[ru] = true;
+            queue.push(r);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head] as usize;
+        head += 1;
+        if u == graph.goal_state as usize {
+            continue;
+        }
+        if u >= FIRST_ITEM_STATE as usize && !state_expanded[u] {
+            let is_excluded =
+                exclude_stamp != 0 && opt_stamps.get(u).copied() == Some(exclude_stamp);
+            if !is_excluded && !state_is_synthetic.get(u).copied().unwrap_or(false) {
+                let (m, j) = goal_progress_priority(goal, graph.states[u], affix_defs);
+                push_bounded_feasible_fringe(out_fringe, (m, j, u as u32), max_fringe);
+            }
+            continue;
+        }
+        let act = policy[u];
+        if act == ACTION_NONE || (act as usize) >= graph.actions.len() {
+            continue;
+        }
+        let action = &graph.actions[act as usize];
+        let outcomes = graph.action_outcomes(action);
+        if action.kind.is_desecration() {
+            let (_, k) = desecration_action_probs_ranked(
+                action.kind,
+                outcomes,
+                values,
+                Some(dist),
+                false,
+                desec_scratch,
+            );
+            if k > 0 {
+                let probs = desec_scratch.probs(outcomes.len());
+                for (o, &p) in outcomes.iter().zip(probs.iter()) {
+                    if p > 0.0 {
+                        let ns = o.next_state as usize;
+                        if ns < n_real && !visited[ns] && queue.len() < queue.capacity() {
+                            visited[ns] = true;
+                            queue.push(o.next_state);
+                        }
+                    }
+                }
+            }
+        } else {
+            for o in outcomes {
+                if o.weight > 0.0 {
+                    let ns = o.next_state as usize;
+                    if ns < n_real && !visited[ns] && queue.len() < queue.capacity() {
+                        visited[ns] = true;
+                        queue.push(o.next_state);
+                    }
+                }
+            }
+        }
+    }
+    out_fringe.sort_unstable();
+}
+
+/// Zero-allocation bounded top-`K` collection of unexpanded fringe states reachable under the
+/// feasible policy stored in `scratch` (after [`solve_ssp`]).
+///
+/// Any unexpanded state `u` whose `opt_stamps[u] == exclude_stamp` (when `exclude_stamp != 0`)
+/// is skipped BEFORE bounded top-`K` insertion so reserved slots go strictly to unique candidates.
+///
+/// For `DesecrationChoose3*` actions, evaluates exact Plackett-Luce / Echo / Lich selection
+/// probabilities against `scratch.values` and `scratch.dist` and traverses ONLY outcomes with
+/// strictly positive selection probability (`p > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_feasible_fringe_zero_alloc(
+    graph: &CraftGraph,
+    scratch: &mut SolverScratch,
+    state_expanded: &[bool],
+    state_is_synthetic: &[bool],
+    goal: &GoalSpec,
+    affix_defs: &[AffixDef],
+    extra_roots: &[u32],
+    opt_stamps: &[u32],
+    exclude_stamp: u32,
+    visited: &mut [bool],
+    queue: &mut Vec<u32>,
+    out_fringe: &mut Vec<(u8, u8, u32)>,
+    max_fringe: usize,
+) {
+    let n_real = graph
+        .num_states()
+        .min(state_expanded.len())
+        .min(visited.len())
+        .min(scratch.policy.len())
+        .min(scratch.values.len())
+        .min(scratch.dist.len());
+    collect_feasible_fringe_from_policy_zero_alloc(
+        graph,
+        &scratch.policy[..n_real],
+        &scratch.values[..n_real],
+        &scratch.dist[..n_real],
+        &mut scratch.desecration,
+        state_expanded,
+        state_is_synthetic,
+        goal,
+        affix_defs,
+        extra_roots,
+        opt_stamps,
+        exclude_stamp,
+        visited,
+        queue,
+        out_fringe,
+        max_fringe,
+    );
+}
+
+fn collect_feasible_fringe(
+    ws: &mut LaoWorkspace,
+    states: &[ItemKey],
+    state_expanded: &[bool],
+    ctx: FeasibleFringeCtx<'_>,
+    exclude_stamp: u32,
+) {
+    let n_real = states.len();
+    if ws.feasible_n_real != n_real {
+        ws.feasible_fringe.clear();
+        return;
+    }
+    ws.visited.resize(n_real, false);
+    ws.queue.clear();
+    if ws.queue.capacity() < n_real {
+        ws.queue.reserve(n_real);
+    }
+    collect_feasible_fringe_from_policy_zero_alloc(
+        &ws.opt_graph,
+        &ws.feasible_policy[..n_real],
+        &ws.feasible_v[..n_real],
+        &ws.feasible_dist[..n_real],
+        &mut ws.scratch.desecration,
+        state_expanded,
+        ctx.state_is_synthetic,
+        ctx.goal,
+        ctx.affix_defs,
+        ctx.extra_roots,
+        &ws.opt_guaranteed_stamp,
+        exclude_stamp,
+        &mut ws.visited[..n_real],
+        &mut ws.queue,
+        &mut ws.feasible_fringe,
+        FEASIBLE_FRINGE_INJECT_MAX,
+    );
+}
+
+/// Excludes the guaranteed `π_opt` batch prefix (`batch_size - FEASIBLE_FRINGE_INJECT_MAX`) BEFORE
+/// selecting top-`FEASIBLE_FRINGE_INJECT_MAX` unique unexpanded states on `π_feasible`'s support,
+/// then compacts the remaining `π_opt` tail into `fringe` with zero hot-path heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn select_lao_expansion_batch(
+    ws: &mut LaoWorkspace,
+    states: &[ItemKey],
+    state_expanded: &[bool],
+    ctx: FeasibleFringeCtx<'_>,
+    fringe: &mut Vec<u32>,
+    round_expand_batch: usize,
+    injected: &mut [u32; FEASIBLE_FRINGE_INJECT_MAX],
+) -> usize {
+    let n_real = states.len();
+    if ws.feasible_n_real != n_real {
+        ws.feasible_fringe.clear();
+        fringe.truncate(round_expand_batch);
+        return 0;
+    }
+    let opt_guaranteed = fringe
+        .len()
+        .min(round_expand_batch.saturating_sub(FEASIBLE_FRINGE_INJECT_MAX));
+    let cur_stamp = ws.advance_opt_stamp(n_real);
+    for &sid in &fringe[..opt_guaranteed] {
+        let su = sid as usize;
+        if su < n_real {
+            ws.opt_guaranteed_stamp[su] = cur_stamp;
+        }
+    }
+    collect_feasible_fringe(ws, states, state_expanded, ctx, cur_stamp);
+    if ws.feasible_fringe.is_empty() {
+        fringe.truncate(round_expand_batch);
+        return 0;
+    }
+    let mut injected_len = 0usize;
+    for &(_, _, sid) in &ws.feasible_fringe {
+        if injected_len >= FEASIBLE_FRINGE_INJECT_MAX {
+            break;
+        }
+        let su = sid as usize;
+        if su < n_real && !state_expanded[su] && ws.opt_guaranteed_stamp[su] != cur_stamp {
+            ws.opt_guaranteed_stamp[su] = cur_stamp;
+            injected[injected_len] = sid;
+            injected_len += 1;
+        }
+    }
+    let opt_limit = round_expand_batch.saturating_sub(injected_len);
+    let mut write = opt_guaranteed;
+    let mut read = opt_guaranteed;
+    while read < fringe.len() && write < opt_limit {
+        let sid = fringe[read];
+        read += 1;
+        let su = sid as usize;
+        if su < n_real && ws.opt_guaranteed_stamp[su] != cur_stamp {
+            ws.opt_guaranteed_stamp[su] = cur_stamp;
+            fringe[write] = sid;
+            write += 1;
+        }
+    }
+    fringe.truncate(write);
+    injected_len
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_feasible_graph(
     ws: &mut LaoWorkspace,
     states: &[ItemKey],
     start_actions: &[PendingAction],
@@ -9678,8 +9996,7 @@ fn solve_feasible_upper(
     base_currency_costs: &[f64],
     zero_cid: CurrencyId,
     has_hub: bool,
-    ssp_config: SspConfig,
-) -> Result<(f64, f64), SolverError> {
+) {
     let n_real = states.len();
     ws.opt_graph.clear();
     ws.opt_graph
@@ -9775,11 +10092,189 @@ fn solve_feasible_upper(
     ws.opt_graph
         .state_action_offsets
         .push(ws.opt_graph.actions.len() as u32);
+    ws.feasible_graph_current = true;
+}
+
+/// Evaluates the current executable feasible graph (real actions only; unexpanded fringe states
+/// may only `restart -> HUB_MARKET`) using `ws` to produce a provably valid upper bound
+/// `(V_upper(START), V_upper(HUB_MARKET))` for LAO* `convergence_rel_gap` early stopping and
+/// dominated-action pruning, saving `π_feasible`'s policy/values/dist into pre-allocated `ws`
+/// buffers.
+#[allow(clippy::too_many_arguments)]
+fn solve_feasible_upper(
+    ws: &mut LaoWorkspace,
+    states: &[ItemKey],
+    start_actions: &[PendingAction],
+    hub_actions: &[PendingAction],
+    item_actions: &[Vec<PendingAction>],
+    state_expanded: &[bool],
+    base_currency_costs: &[f64],
+    zero_cid: CurrencyId,
+    has_hub: bool,
+    ssp_config: SspConfig,
+) -> Result<(f64, f64), SolverError> {
+    let n_real = states.len();
+    ws.feasible_n_real = 0;
+    populate_feasible_graph(
+        ws,
+        states,
+        start_actions,
+        hub_actions,
+        item_actions,
+        state_expanded,
+        base_currency_costs,
+        zero_cid,
+        has_hub,
+    );
 
     ws.scratch.prepare_for_graph(&ws.opt_graph);
     let sol = solve_ssp(&ws.opt_graph, 0.0, ssp_config, &mut ws.scratch)?;
     let v_hub = ws.scratch.values(n_real)[HUB_MARKET_STATE as usize];
+    ws.feasible_policy.resize(n_real, ACTION_NONE);
+    ws.feasible_policy
+        .copy_from_slice(&ws.scratch.policy[..n_real]);
+    ws.feasible_v.resize(n_real, f64::INFINITY);
+    ws.feasible_v.copy_from_slice(&ws.scratch.values[..n_real]);
+    ws.feasible_dist.resize(n_real, u32::MAX);
+    ws.feasible_dist.copy_from_slice(&ws.scratch.dist[..n_real]);
+    ws.feasible_n_real = n_real;
+    ws.feasible_fringe.clear();
     Ok((sol.expected_cost, v_hub))
+}
+
+/// Outcome reserve kept free for finalization: one `restart` per unexpanded item state (hub
+/// mode only) plus every zero-new-state `light_annul` outcome (`0` when the reserve is off).
+#[inline]
+const fn outcome_reserve(enforce: bool, has_hub: bool, items: usize, light: usize) -> usize {
+    if !enforce {
+        return 0;
+    }
+    if has_hub {
+        items.saturating_add(light)
+    } else {
+        light
+    }
+}
+
+/// Outcome-row reservation (for `total_outcomes_cell`) while registering unseen outcome `idx` of
+/// `n_unseen`: `row_base` (prior outcomes + known/goal entries) + `registered` new entries + this
+/// state's entry + one shared `HUB_MARKET_STATE` entry if any mass already or may still overflow.
+/// Equals the final row length if this registration succeeds and all later ones fail, so a
+/// stochastic action row never needs more than its own entries reserved upfront.
+#[inline]
+fn unseen_row_reserve(
+    row_base: usize,
+    registered: usize,
+    hub_used: bool,
+    idx: usize,
+    n_unseen: usize,
+) -> usize {
+    row_base
+        .saturating_add(registered)
+        .saturating_add(1)
+        .saturating_add(usize::from(hub_used || idx + 1 < n_unseen))
+}
+
+/// Returns the exact upper bound on zero-new-state `light_annul` outcomes needed during
+/// finalization for a single unexpanded non-synthetic item state (`0` unless Rare, non-corrupted,
+/// non-mirrored, with at least one removable desecrated mod and at least one other removable mod).
+#[inline]
+fn fringe_light_annul_slots(key: ItemKey, affix_defs: &[AffixDef], light_price_ok: bool) -> usize {
+    if !light_price_ok {
+        return 0;
+    }
+    let flags = key.flags();
+    if flags.rarity() != Rarity::Rare || flags.is_corrupted() || flags.is_mirrored() {
+        return 0;
+    }
+    let mut n_all = 0usize;
+    let mut n_desec = 0usize;
+    let mut has_pending_slot = false;
+    for id in key.prefixes().into_iter().chain(key.suffixes()) {
+        if !id.is_empty()
+            && let Some(&d) = affix_defs.get(id.as_usize())
+        {
+            if d.is_pending_desecrate() {
+                has_pending_slot = true;
+            }
+            if !d.is_locked() {
+                n_all += 1;
+                if d.is_desecrated() {
+                    n_desec += 1;
+                }
+            }
+        }
+    }
+    if flags.has_unrevealed_desecrated() && !has_pending_slot {
+        return 0;
+    }
+    if n_desec > 0 && n_all > n_desec {
+        n_desec
+    } else {
+        0
+    }
+}
+
+/// Stack-only, zero-heap-allocation outcome builder for zero-new-state fringe annul closure.
+///
+/// Reuses exact Pass 1 canonicalization (`HAS_UNREVEALED_DESECRATED` / `HAS_FRACTURED` flags);
+/// returns `Some((outcomes_buf, len))` iff 100% of resulting canonical `ItemKey` outcomes already
+/// exist in `key_to_state` or satisfy `pool.goal` (strictly 0 new states created).
+fn try_zero_new_state_annul_outcomes(
+    key: ItemKey,
+    slots: &[(AffixSlot, usize)],
+    pool: &CraftPool,
+    cat: &CanonicalCatalog,
+    key_to_state: &HashMap<ItemKey, u32>,
+) -> Option<([Outcome; 6], usize)> {
+    if slots.is_empty() {
+        return None;
+    }
+    let w_unit = 1.0 / (slots.len() as f64);
+    let mut merged = [(0u32, 0.0f64); 6];
+    let mut n_merged = 0usize;
+    let mut sum_w = 0.0f64;
+
+    for &(slot, idx) in slots {
+        let nk = cat.sync_item_flags(key.with_removed_slot(slot, idx)?);
+        let next_sid = if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+            GOAL_STATE
+        } else {
+            *key_to_state.get(&nk)?
+        };
+        sum_w += w_unit;
+        let mut found = false;
+        for entry in &mut merged[..n_merged] {
+            if entry.0 == next_sid {
+                entry.1 += w_unit;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if n_merged >= merged.len() {
+                return None;
+            }
+            merged[n_merged] = (next_sid, w_unit);
+            n_merged += 1;
+        }
+    }
+
+    if n_merged == 0 || sum_w <= 0.0 {
+        return None;
+    }
+    merged[..n_merged].sort_unstable_by_key(|&(sid, _)| sid);
+    let mut out = [Outcome {
+        next_state: 0,
+        weight: 0.0,
+    }; 6];
+    for (dst, &(next_state, w)) in out[..n_merged].iter_mut().zip(&merged[..n_merged]) {
+        *dst = Outcome {
+            next_state,
+            weight: w / sum_w,
+        };
+    }
+    Some((out, n_merged))
 }
 
 /// Priority tuple `(missing_goal_units, junk_affix_count)` for goal-guided best-first expansion.
@@ -12689,6 +13184,13 @@ fn build_wand_craft_graph_core(
     let mut heaps: Vec<RootFrontier> = Vec::new();
     let mut truncated = false;
     let mut root_truncated = false;
+    let annul_price_ok = pool.prices.annul.is_finite() && pool.prices.annul > 0.0;
+    let light_price_ok =
+        annul_price_ok && pool.prices.omen_light.is_finite() && pool.prices.omen_light > 0.0;
+    let enforce_outcome_reserve = config.max_outcomes >= 64;
+    let has_hub_cell = std::cell::Cell::new(false);
+    let unexpanded_items_cell = std::cell::Cell::new(0usize);
+    let unexpanded_light_cell = std::cell::Cell::new(0usize);
     let total_outcomes_cell = std::cell::Cell::new(0usize);
     let entry_outcomes_cell = std::cell::Cell::new(0usize);
     let mem_ok_graph = |num_states: usize, item_outcomes: usize| -> bool {
@@ -12697,6 +13199,31 @@ fn build_wand_craft_graph_core(
             item_outcomes.saturating_add(entry_outcomes_cell.get()),
             config.max_memory_bytes,
         )
+    };
+    let reserve_with_added = |added_unexpanded: usize, added_light: usize| -> usize {
+        outcome_reserve(
+            enforce_outcome_reserve,
+            has_hub_cell.get(),
+            unexpanded_items_cell.get().saturating_add(added_unexpanded),
+            unexpanded_light_cell.get().saturating_add(added_light),
+        )
+    };
+    let current_reserve = || -> usize { reserve_with_added(0, 0) };
+    let budget_ok_graph = |proj_states: usize,
+                           proj_outcomes: usize,
+                           added_unexpanded: usize,
+                           added_light: usize|
+     -> bool {
+        let total_with_reserve =
+            proj_outcomes.saturating_add(reserve_with_added(added_unexpanded, added_light));
+        if enforce_outcome_reserve && total_with_reserve > config.max_outcomes {
+            return false;
+        }
+        mem_ok_graph(proj_states, total_with_reserve)
+    };
+    let outcomes_exhausted = |cur_out: usize, cur_states: usize| -> bool {
+        let with_res = cur_out.saturating_add(current_reserve());
+        with_res >= config.max_outcomes || !mem_ok_graph(cur_states, with_res)
     };
 
     let register_item_state = |key: ItemKey,
@@ -12715,8 +13242,14 @@ fn build_wand_craft_graph_core(
         if let Some(&sid) = key_to_state.get(&key) {
             return Some(sid);
         }
+        let added_light = fringe_light_annul_slots(key, affix_defs, light_price_ok);
         if states.len() >= state_limit
-            || !mem_ok_graph(states.len().saturating_add(1), total_outcomes_cell.get())
+            || !budget_ok_graph(
+                states.len().saturating_add(1),
+                total_outcomes_cell.get(),
+                1,
+                added_light,
+            )
         {
             *truncated = true;
             return None;
@@ -12724,6 +13257,8 @@ fn build_wand_craft_graph_core(
         let sid = states.len() as u32;
         states.push(key);
         key_to_state.insert(key, sid);
+        unexpanded_items_cell.set(unexpanded_items_cell.get().saturating_add(1));
+        unexpanded_light_cell.set(unexpanded_light_cell.get().saturating_add(added_light));
         let (missing, junk) = goal_progress_priority(&pool.goal, key, affix_defs);
         let neural_score_q = pass1_neural.map_or(0, |neural_ctx| {
             neural_ctx.score_quantized(&pool.goal, key, affix_defs)
@@ -13221,6 +13756,66 @@ fn build_wand_craft_graph_core(
         HashMap::new();
     let max_alchemy_intermediate = config.max_states.max(256);
     let has_hub = !hub_actions.is_empty();
+    has_hub_cell.set(has_hub);
+    // Admission plan for one stochastic action row with `known_len` known/GOAL entries and
+    // `unseen` new outcome keys (at most `slot_cap` of which may become states). Returns
+    // `(overflowed, row_overflowed, row_base)`: `row_overflowed` means the row must be refused
+    // atomically (always when `!has_hub`). Hub mode reserves ONLY the row itself (known/GOAL
+    // entries + one shared HUB entry) and later budget-checks unseen states one by one, so it
+    // sorts `unseen` goal-first whenever not all of them can be registered. A memory-overflowed
+    // row with no known/GOAL outcome could only reach HUB (which the free `restart` already
+    // reaches), so it keeps the atomic optimistic refusal.
+    let plan_unseen_row = |unseen: &mut [(ItemKey, f64, (u8, u8))],
+                           known_len: usize,
+                           slot_cap: usize,
+                           num_states: usize,
+                           affix_defs: &[AffixDef]|
+     -> (bool, bool, usize) {
+        let sort_goal_first = |unseen: &mut [(ItemKey, f64, (u8, u8))]| {
+            unseen.sort_unstable_by(|a, b| {
+                a.2.cmp(&b.2)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.0.raw().cmp(&b.0.raw()))
+            });
+        };
+        let state_overflowed = unseen.len() > slot_cap;
+        if has_hub && state_overflowed {
+            sort_goal_first(unseen);
+        }
+        let addable = if has_hub {
+            unseen.len().min(slot_cap)
+        } else {
+            unseen.len()
+        };
+        let added_light: usize = unseen
+            .iter()
+            .take(addable)
+            .map(|&(nk, _, _)| fringe_light_annul_slots(nk, affix_defs, light_price_ok))
+            .sum();
+        let row_base = total_outcomes_cell.get().saturating_add(known_len);
+        let budget_overflowed = !budget_ok_graph(
+            num_states.saturating_add(addable),
+            row_base
+                .saturating_add(addable)
+                .saturating_add(usize::from(has_hub && state_overflowed)),
+            addable,
+            added_light,
+        );
+        let overflowed = state_overflowed || budget_overflowed;
+        let row_overflowed = overflowed
+            && (!has_hub
+                || (budget_overflowed && known_len == 0)
+                || !budget_ok_graph(
+                    num_states,
+                    row_base.saturating_add(usize::from(!unseen.is_empty())),
+                    0,
+                    0,
+                ));
+        if has_hub && budget_overflowed && !state_overflowed && !row_overflowed {
+            sort_goal_first(unseen);
+        }
+        (overflowed, row_overflowed, row_base)
+    };
     let mut pass2_broad: Vec<(usize, u32)> = Vec::new();
     let mut pass2_rare_extra: Vec<(usize, u32)> = Vec::new();
     let any_filtered_by_ancient = if pool.allow_desecration {
@@ -13344,8 +13939,7 @@ fn build_wand_craft_graph_core(
         } else if !lao_mode
             || (!seed_done && seed_expanded < seed_expand_limit && states.len() < seed_state_limit)
         {
-            if total_outcomes >= config.max_outcomes
-                || !mem_ok_graph(states.len(), total_outcomes)
+            if outcomes_exhausted(total_outcomes, states.len())
                 || !time_ok(build_started, config.max_build_ms)
             {
                 truncated = true;
@@ -13359,14 +13953,19 @@ fn build_wand_craft_graph_core(
             if state_expanded.get(sid as usize).copied().unwrap_or(false) {
                 continue;
             }
-            if total_outcomes >= config.max_outcomes
-                || !mem_ok_graph(states.len(), total_outcomes)
+            if outcomes_exhausted(total_outcomes, states.len())
                 || !time_ok(build_started, config.max_build_ms)
             {
                 truncated = true;
                 break;
             }
+            let seed_snap_unexpanded_items = unexpanded_items_cell.get();
+            let seed_snap_unexpanded_light = unexpanded_light_cell.get();
             state_expanded[sid as usize] = true;
+            unexpanded_items_cell.set(seed_snap_unexpanded_items.saturating_sub(1));
+            unexpanded_light_cell.set(seed_snap_unexpanded_light.saturating_sub(
+                fringe_light_annul_slots(states[sid as usize], &cat.affix_defs, light_price_ok),
+            ));
             if let Some(prog) = progress
                 && states.len().trailing_zeros() >= 6
             {
@@ -13533,7 +14132,12 @@ fn build_wand_craft_graph_core(
                     let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
                     for (_, (nk, w)) in merged {
                         if pool.goal.is_satisfied(nk, affix_defs) {
-                            known_or_goal.push((GOAL_STATE, w));
+                            // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
+                            if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
+                                g.1 += w;
+                            } else {
+                                known_or_goal.push((GOAL_STATE, w));
+                            }
                         } else if let Some(&existing_sid) = key_to_state.get(&nk) {
                             known_or_goal.push((existing_sid, w));
                         } else {
@@ -13550,16 +14154,19 @@ fn build_wand_craft_graph_core(
                         return;
                     }
                     let cur_outcomes = total_outcomes_cell.get();
-                    let projected_states = states.len().saturating_add(unseen.len());
-                    let projected_outcomes = cur_outcomes
-                        .saturating_add(known_or_goal.len().saturating_add(unseen.len()));
-                    let overflowed = unseen.len() > rem_slots
-                        || !mem_ok_graph(projected_states, projected_outcomes);
+                    let (overflowed, row_overflowed, row_base) = plan_unseen_row(
+                        &mut unseen,
+                        known_or_goal.len(),
+                        rem_slots,
+                        states.len(),
+                        affix_defs,
+                    );
                     if overflowed {
                         *truncated = true;
-                        if !has_hub {
-                            // Without a repeatable market hub, HUB_MARKET is a dead end; drop atomically
-                            // from feasible graph, recording optimistic placeholder over the ENTIRE
+                        if row_overflowed {
+                            // Drop atomically BEFORE registering any unseen states when `!has_hub`
+                            // or when this action row would consume the fringe outcome/memory reserve,
+                            // recording an admissible optimistic placeholder over the ENTIRE
                             // transition support (`known_or_goal` + `unseen`) so `V_lower <= V*` holds!
                             if heuristic.guidance_valid {
                                 let action_cost: f64 = comps
@@ -13608,13 +14215,6 @@ fn build_wand_craft_graph_core(
                             }
                             return;
                         }
-                        // Keep goal-closest & highest-probability unseen outcomes first; collapse the
-                        // unexpanded tail cleanly into HUB_MARKET_STATE (conservative upper bound!).
-                        unseen.sort_unstable_by(|a, b| {
-                            a.2.cmp(&b.2)
-                                .then_with(|| b.1.total_cmp(&a.1))
-                                .then_with(|| a.0.raw().cmp(&b.0.raw()))
-                        });
                     }
 
                     let cap = known_or_goal.len() + unseen.len() + 1;
@@ -13631,7 +14231,16 @@ fn build_wand_craft_graph_core(
                         }
                         sum_w += w;
                     }
-                    for (nk, w, _) in unseen {
+                    let n_unseen = unseen.len();
+                    let mut registered = 0usize;
+                    for (idx, (nk, w, _)) in unseen.into_iter().enumerate() {
+                        total_outcomes_cell.set(unseen_row_reserve(
+                            row_base,
+                            registered,
+                            any_refused,
+                            idx,
+                            n_unseen,
+                        ));
                         let reg = register_item_state(
                             nk,
                             root_idx,
@@ -13643,7 +14252,9 @@ fn build_wand_craft_graph_core(
                             pass1_neural,
                             active_state_limit,
                         );
-                        if reg.is_none() {
+                        if reg.is_some() {
+                            registered += 1;
+                        } else {
                             any_refused = true;
                         }
                         let next_sid = reg.unwrap_or(HUB_MARKET_STATE);
@@ -13659,6 +14270,7 @@ fn build_wand_craft_graph_core(
                         }
                         sum_w += w;
                     }
+                    total_outcomes_cell.set(cur_outcomes);
 
                     let mut outcomes = real_row.into_vec();
                     let mut opt_outcomes_vec = any_refused
@@ -13668,11 +14280,11 @@ fn build_wand_craft_graph_core(
                     if sum_w <= 0.0 || outcomes.is_empty() {
                         return;
                     }
-                    // If emitting this action's outcomes would breach `max_memory_bytes`, drop it
-                    // from the feasible graph while preserving an admissible optimistic placeholder
-                    // so `L <= V*` and frontier stays open!
+                    // If emitting this action's outcomes would breach `max_outcomes` reserve or
+                    // `max_memory_bytes`, drop it from the feasible graph while preserving an
+                    // admissible optimistic placeholder so `L <= V*` and frontier stays open!
                     let post_outcomes = cur_outcomes.saturating_add(outcomes.len());
-                    if !mem_ok_graph(states.len(), post_outcomes) {
+                    if !budget_ok_graph(states.len(), post_outcomes, 0, 0) {
                         *truncated = true;
                         let opt_src = opt_outcomes_vec.as_deref().unwrap_or(&outcomes);
                         if let Some(bs) = best_opt_sink_for_outcomes(
@@ -14169,9 +14781,15 @@ fn build_wand_craft_graph_core(
                             if !opts.is_empty() {
                                 let total_instances: usize =
                                     opts.iter().map(|(_, _, mult, _, _, _)| *mult).sum();
-                                let can_emit_reveal = if !mem_ok_graph(
+                                // In hub mode (`has_hub == true`), check/reserve ONLY the reveal
+                                // action row itself upfront; each miss state or synthetic roll
+                                // helper is then budget-checked individually during registration,
+                                // routing any overflow cleanly to `HUB_MARKET_STATE`.
+                                let can_emit_reveal = if !budget_ok_graph(
                                     states.len(),
                                     total_outcomes_cell.get().saturating_add(total_instances),
+                                    0,
+                                    0,
                                 ) {
                                     truncated = true;
                                     if heuristic.guidance_valid {
@@ -14206,6 +14824,16 @@ fn build_wand_craft_graph_core(
                                             }
                                         }
                                     }
+                                    let added_light: usize = unseen_keys
+                                        .iter()
+                                        .map(|&nk| {
+                                            fringe_light_annul_slots(
+                                                nk,
+                                                &cat.affix_defs,
+                                                light_price_ok,
+                                            )
+                                        })
+                                        .sum();
                                     let proj_states = states
                                         .len()
                                         .saturating_add(unseen_keys.len())
@@ -14220,7 +14848,12 @@ fn build_wand_craft_graph_core(
                                         seed_limit_hit.set(true);
                                         false
                                     } else if proj_states > config.max_states
-                                        || !mem_ok_graph(proj_states, proj_outcomes)
+                                        || !budget_ok_graph(
+                                            proj_states,
+                                            proj_outcomes,
+                                            unseen_keys.len(),
+                                            added_light,
+                                        )
                                     {
                                         truncated = true;
                                         if heuristic.guidance_valid {
@@ -14319,11 +14952,13 @@ fn build_wand_craft_graph_core(
                                                 (HUB_MARKET_STATE, opt_ns, false)
                                             }
                                         } else if states.len() < active_state_limit
-                                            && mem_ok_graph(
+                                            && budget_ok_graph(
                                                 states.len().saturating_add(1),
                                                 total_outcomes_cell
                                                     .get()
                                                     .saturating_add(variants.len()),
+                                                0,
+                                                0,
                                             )
                                         {
                                             // Reserve BOTH the synthetic helper state AND its full outcome
@@ -16018,6 +16653,7 @@ fn build_wand_craft_graph_core(
                                 let rem_slots = active_state_limit.saturating_sub(states_len);
                                 let mut known_cnt = 0usize;
                                 let mut unseen_cnt = 0usize;
+                                let mut unseen_light = 0usize;
                                 for &(nk, w) in dist {
                                     if w <= 0.0 {
                                         continue;
@@ -16027,6 +16663,13 @@ fn build_wand_craft_graph_core(
                                     {
                                         known_cnt += 1;
                                     } else {
+                                        if unseen_cnt < rem_slots {
+                                            unseen_light += fringe_light_annul_slots(
+                                                nk,
+                                                &cat.affix_defs,
+                                                light_price_ok,
+                                            );
+                                        }
                                         unseen_cnt += 1;
                                     }
                                 }
@@ -16046,7 +16689,12 @@ fn build_wand_craft_graph_core(
                                 let proj_outcomes = cur_out.saturating_add(added_outcomes);
                                 proj_states <= active_state_limit
                                     && proj_outcomes <= config.max_outcomes
-                                    && mem_ok_graph(proj_states, proj_outcomes)
+                                    && budget_ok_graph(
+                                        proj_states,
+                                        proj_outcomes,
+                                        added_states,
+                                        unseen_light,
+                                    )
                             };
 
                             // Step 7a: Compute, pre-check, and emit `Omen of Whittling` (+ stacked
@@ -16302,7 +16950,8 @@ fn build_wand_craft_graph_core(
                                         total_outcomes
                                             + resolve_outcomes_added
                                             + state_outcomes_cell.get()
-                                            + reveal_row_reserved,
+                                            + reveal_row_reserved
+                                            + current_reserve(),
                                     );
                                     if rem_out == 0 {
                                         chaos_truncated = true;
@@ -16586,6 +17235,33 @@ fn build_wand_craft_graph_core(
                                 }
                                 let p_goal = p_hit.clamp(0.0, 1.0);
                                 let p_brick = (1.0 - p_goal).max(0.0);
+                                let cur_out = total_outcomes_cell.get();
+                                let needed_outcomes = if p_brick > 1e-12 { 2 } else { 1 };
+                                let brick_key = key
+                                    .with_flags(key.flags().with_flag(ItemFlags::CORRUPTED, true));
+                                let brick_is_new =
+                                    p_brick > 1e-12 && !key_to_state.contains_key(&brick_key);
+                                // Hub mode reserves only this 2-entry row: a brick that doesn't fit
+                                // is routed to HUB_MARKET_STATE below instead of dropping the action.
+                                let addable_brick = usize::from(
+                                    !has_hub && brick_is_new && states.len() < active_state_limit,
+                                );
+                                if !budget_ok_graph(
+                                    states.len().saturating_add(addable_brick),
+                                    cur_out.saturating_add(needed_outcomes),
+                                    addable_brick,
+                                    0,
+                                ) {
+                                    *truncated = true;
+                                    if heuristic.guidance_valid {
+                                        let action_cost: f64 = comps
+                                            .iter()
+                                            .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                            .sum();
+                                        local_opt_trunc.push((action_cost, encode_opt_sink(0)));
+                                    }
+                                    return;
+                                }
                                 let mut outcomes = Vec::with_capacity(2);
                                 let mut opt_outcomes_vec: Option<Vec<Outcome>> = None;
                                 outcomes.push(Outcome {
@@ -16593,9 +17269,6 @@ fn build_wand_craft_graph_core(
                                     weight: p_goal,
                                 });
                                 if p_brick > 1e-12 {
-                                    let brick_key = key.with_flags(
-                                        key.flags().with_flag(ItemFlags::CORRUPTED, true),
-                                    );
                                     let brick_sid = if let Some(&ex) = key_to_state.get(&brick_key)
                                     {
                                         Some(ex)
@@ -16603,7 +17276,9 @@ fn build_wand_craft_graph_core(
                                         seed_limit_hit.set(true);
                                         return;
                                     } else {
-                                        register_item_state(
+                                        total_outcomes_cell
+                                            .set(cur_out.saturating_add(needed_outcomes));
+                                        let reg = register_item_state(
                                             brick_key,
                                             root_idx,
                                             states,
@@ -16613,7 +17288,9 @@ fn build_wand_craft_graph_core(
                                             affix_defs,
                                             pass1_neural,
                                             active_state_limit,
-                                        )
+                                        );
+                                        total_outcomes_cell.set(cur_out);
+                                        reg
                                     };
                                     match brick_sid {
                                         Some(bsid) => {
@@ -16647,19 +17324,9 @@ fn build_wand_craft_graph_core(
                                         }
                                     }
                                 }
-                                let cur_out = total_outcomes_cell.get();
+                                // Row fits: the pre-check above reserved it and any new brick state
+                                // passed `register_item_state` with the row already reserved.
                                 let post_out = cur_out.saturating_add(outcomes.len());
-                                if !mem_ok_graph(states.len(), post_out) {
-                                    *truncated = true;
-                                    if heuristic.guidance_valid {
-                                        let action_cost: f64 = comps
-                                            .iter()
-                                            .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
-                                            .sum();
-                                        local_opt_trunc.push((action_cost, encode_opt_sink(0)));
-                                    }
-                                    return;
-                                }
                                 let cid = cur.intern(pool, comps, 0.0);
                                 state_outcomes_cell.set(state_outcomes_cell.get() + outcomes.len());
                                 total_outcomes_cell.set(post_out);
@@ -16783,6 +17450,8 @@ fn build_wand_craft_graph_core(
                     heap.push(Reverse((missing, junk, 0, sid)));
                 }
                 state_expanded[sid as usize] = false;
+                unexpanded_items_cell.set(seed_snap_unexpanded_items);
+                unexpanded_light_cell.set(seed_snap_unexpanded_light);
                 seed_expanded = seed_expanded.saturating_sub(1);
                 state_pending_extra[sid as usize] = seed_snap_pending_extra;
                 state_pending_broad[sid as usize] = seed_snap_pending_broad;
@@ -16974,8 +17643,7 @@ fn build_wand_craft_graph_core(
         }
         extra_batch.dedup_by_key(|x| x.1);
         for &(root_idx, sid) in &extra_batch {
-            if total_outcomes >= config.max_outcomes
-                || !mem_ok_graph(states.len(), total_outcomes)
+            if outcomes_exhausted(total_outcomes, states.len())
                 || !time_ok(build_started, config.max_build_ms)
             {
                 truncated = true;
@@ -17040,7 +17708,12 @@ fn build_wand_craft_graph_core(
                 let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
                 for (_, (nk, w)) in merged {
                     if pool.goal.is_satisfied(nk, affix_defs) {
-                        known_or_goal.push((GOAL_STATE, w));
+                        // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
+                        if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
+                            g.1 += w;
+                        } else {
+                            known_or_goal.push((GOAL_STATE, w));
+                        }
                     } else if let Some(&ex) = key_to_state.get(&nk) {
                         known_or_goal.push((ex, w));
                     } else {
@@ -17050,14 +17723,16 @@ fn build_wand_craft_graph_core(
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
                 let cur_outcomes = total_outcomes_cell.get();
-                let projected_states = states.len().saturating_add(unseen.len());
-                let projected_outcomes =
-                    cur_outcomes.saturating_add(known_or_goal.len().saturating_add(unseen.len()));
-                let overflowed =
-                    unseen.len() > rem_slots || !mem_ok_graph(projected_states, projected_outcomes);
+                let (overflowed, row_overflowed, row_base) = plan_unseen_row(
+                    &mut unseen,
+                    known_or_goal.len(),
+                    rem_slots,
+                    states.len(),
+                    affix_defs,
+                );
                 if overflowed {
                     *truncated = true;
-                    if !has_hub {
+                    if row_overflowed {
                         if heuristic.guidance_valid {
                             let action_cost: f64 = comps
                                 .iter()
@@ -17105,11 +17780,6 @@ fn build_wand_craft_graph_core(
                         }
                         return;
                     }
-                    unseen.sort_unstable_by(|a, b| {
-                        a.2.cmp(&b.2)
-                            .then_with(|| b.1.total_cmp(&a.1))
-                            .then_with(|| a.0.raw().cmp(&b.0.raw()))
-                    });
                 }
                 let cap = known_or_goal.len() + unseen.len();
                 let mut real_row = OutcomeRowBuilder::with_capacity(cap);
@@ -17124,7 +17794,16 @@ fn build_wand_craft_graph_core(
                     }
                     sum_w += w;
                 }
-                for (nk, w, _) in unseen {
+                let n_unseen = unseen.len();
+                let mut registered = 0usize;
+                for (idx, (nk, w, _)) in unseen.into_iter().enumerate() {
+                    total_outcomes_cell.set(unseen_row_reserve(
+                        row_base,
+                        registered,
+                        any_refused,
+                        idx,
+                        n_unseen,
+                    ));
                     let reg = register_item_state(
                         nk,
                         root_idx,
@@ -17136,7 +17815,9 @@ fn build_wand_craft_graph_core(
                         extra_neural,
                         config.max_states,
                     );
-                    if reg.is_none() {
+                    if reg.is_some() {
+                        registered += 1;
+                    } else {
                         any_refused = true;
                     }
                     let ns = reg.unwrap_or(HUB_MARKET_STATE);
@@ -17152,6 +17833,7 @@ fn build_wand_craft_graph_core(
                     }
                     sum_w += w;
                 }
+                total_outcomes_cell.set(cur_outcomes);
                 let mut outcomes = real_row.into_vec();
                 let mut opt_ov = any_refused
                     .then(|| opt_row.map(OptOutcomeRowBuilder::into_vec))
@@ -17160,7 +17842,7 @@ fn build_wand_craft_graph_core(
                     return;
                 }
                 let post_outcomes = total_outcomes.saturating_add(outcomes.len());
-                if !mem_ok_graph(states.len(), post_outcomes) {
+                if !budget_ok_graph(states.len(), post_outcomes, 0, 0) {
                     *truncated = true;
                     let opt_src = opt_ov.as_deref().unwrap_or(&outcomes);
                     if let Some(bs) =
@@ -17637,8 +18319,7 @@ fn build_wand_craft_graph_core(
             ),
         ];
         for &(root_idx, sid) in &batch {
-            if total_outcomes >= config.max_outcomes
-                || !mem_ok_graph(states.len(), total_outcomes)
+            if outcomes_exhausted(total_outcomes, states.len())
                 || !time_ok(build_started, config.max_build_ms)
             {
                 truncated = true;
@@ -17693,7 +18374,12 @@ fn build_wand_craft_graph_core(
                 let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
                 for (_, (nk, w)) in merged {
                     if pool.goal.is_satisfied(nk, &cat.affix_defs) {
-                        known_or_goal.push((GOAL_STATE, w));
+                        // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
+                        if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
+                            g.1 += w;
+                        } else {
+                            known_or_goal.push((GOAL_STATE, w));
+                        }
                     } else if let Some(&ex) = key_to_state.get(&nk) {
                         known_or_goal.push((ex, w));
                     } else {
@@ -17707,19 +18393,21 @@ fn build_wand_craft_graph_core(
                 // keeping 100% lossless expansion whenever the pool comfortably fits.
                 let broad_slot_cap =
                     if has_hub && unseen.len() > rem_slots / 2 && unseen.len() > 256 {
-                        (rem_slots / 3).max(64)
+                        (rem_slots / 3).max(64).min(rem_slots)
                     } else {
                         rem_slots
                     };
                 let cur_outcomes = total_outcomes_cell.get();
-                let projected_states = states.len().saturating_add(unseen.len());
-                let projected_outcomes =
-                    cur_outcomes.saturating_add(known_or_goal.len().saturating_add(unseen.len()));
-                let overflowed = unseen.len() > broad_slot_cap
-                    || !mem_ok_graph(projected_states, projected_outcomes);
+                let (overflowed, row_overflowed, row_base) = plan_unseen_row(
+                    &mut unseen,
+                    known_or_goal.len(),
+                    broad_slot_cap,
+                    states.len(),
+                    &cat.affix_defs,
+                );
                 if overflowed {
                     *truncated = true;
-                    if !has_hub {
+                    if row_overflowed {
                         if heuristic.guidance_valid {
                             let action_cost: f64 = comps
                                 .iter()
@@ -17767,11 +18455,6 @@ fn build_wand_craft_graph_core(
                         }
                         return;
                     }
-                    unseen.sort_unstable_by(|a, b| {
-                        a.2.cmp(&b.2)
-                            .then_with(|| b.1.total_cmp(&a.1))
-                            .then_with(|| a.0.raw().cmp(&b.0.raw()))
-                    });
                 }
                 let cap = known_or_goal.len() + unseen.len();
                 let mut real_row = OutcomeRowBuilder::with_capacity(cap);
@@ -17787,8 +18470,16 @@ fn build_wand_craft_graph_core(
                     sum_w += w;
                 }
                 let mut broad_registered = 0usize;
-                for (nk, w, _) in unseen {
+                let n_unseen = unseen.len();
+                for (idx, (nk, w, _)) in unseen.into_iter().enumerate() {
                     let reg = if broad_registered < broad_slot_cap {
+                        total_outcomes_cell.set(unseen_row_reserve(
+                            row_base,
+                            broad_registered,
+                            any_refused,
+                            idx,
+                            n_unseen,
+                        ));
                         let r = register_item_state(
                             nk,
                             root_idx,
@@ -17824,6 +18515,7 @@ fn build_wand_craft_graph_core(
                     }
                     sum_w += w;
                 }
+                total_outcomes_cell.set(cur_outcomes);
                 let mut outcomes = real_row.into_vec();
                 let mut opt_ov = any_refused
                     .then(|| opt_row.map(OptOutcomeRowBuilder::into_vec))
@@ -17832,7 +18524,7 @@ fn build_wand_craft_graph_core(
                     return;
                 }
                 let post_outcomes = total_outcomes.saturating_add(outcomes.len());
-                if !mem_ok_graph(states.len(), post_outcomes) {
+                if !budget_ok_graph(states.len(), post_outcomes, 0, 0) {
                     *truncated = true;
                     let opt_src = opt_ov.as_deref().unwrap_or(&outcomes);
                     if let Some(bs) = best_opt_sink_for_outcomes(
@@ -18476,14 +19168,15 @@ fn build_wand_craft_graph_core(
                 }
             }
             for &sid in &lock_batch {
-                if total_outcomes >= config.max_outcomes
-                    || !mem_ok_graph(states.len(), total_outcomes)
+                if outcomes_exhausted(total_outcomes, states.len())
                     || !time_ok(build_started, config.max_build_ms)
                 {
                     truncated = true;
                     break;
                 }
                 state_pending_lock[sid as usize] = false;
+                let mut unexp_items = unexpanded_items_cell.get();
+                let mut unexp_light = unexpanded_light_cell.get();
                 let any_lock_trunc = expand_hinekora_lock_on_state(
                     sid,
                     LockExpandArgs {
@@ -18495,6 +19188,11 @@ fn build_wand_craft_graph_core(
                         config,
                         cat: &cat,
                         entry_outcomes: entry_outcomes_cell.get(),
+                        has_hub,
+                        light_price_ok,
+                        enforce_outcome_reserve,
+                        unexpanded_items: &mut unexp_items,
+                        unexpanded_light: &mut unexp_light,
                         states: &mut states,
                         key_to_state: &mut key_to_state,
                         heaps: &mut heaps,
@@ -18513,6 +19211,8 @@ fn build_wand_craft_graph_core(
                         truncated: &mut truncated,
                     },
                 );
+                unexpanded_items_cell.set(unexp_items);
+                unexpanded_light_cell.set(unexp_light);
                 total_outcomes_cell.set(total_outcomes);
                 if any_lock_trunc && heuristic.guidance_valid {
                     let local_idx = (sid - FIRST_ITEM_STATE) as usize;
@@ -18533,8 +19233,7 @@ fn build_wand_craft_graph_core(
             {
                 break;
             }
-            if total_outcomes >= config.max_outcomes
-                || !mem_ok_graph(states.len(), total_outcomes)
+            if outcomes_exhausted(total_outcomes, states.len())
                 || !time_ok(build_started, config.max_build_ms)
             {
                 truncated = true;
@@ -18548,8 +19247,7 @@ fn build_wand_craft_graph_core(
         // before certifying global optimality or emitting the final `lower_bound_cost`.
         let base_costs = cur.costs_with_penalty();
         let is_final_budget = lao_round >= max_lao_rounds
-            || total_outcomes >= config.max_outcomes
-            || !mem_ok_graph(states.len(), total_outcomes)
+            || outcomes_exhausted(total_outcomes, states.len())
             || !time_ok(build_started, config.max_build_ms);
         let round_ssp_cfg = if is_final_budget {
             config.ssp_config
@@ -18737,10 +19435,13 @@ fn build_wand_craft_graph_core(
                     truncated = true;
                     break;
                 }
-                // Early LAO* convergence stop when `0 <= U - L <= max(1e-4, convergence_rel_gap * U)`
-                // (also tightens `u_hub_upper` for dominated-action pruning in subsequent rounds).
-                if heuristic.bounds_valid
-                    && config.convergence_rel_gap > 0.0
+                // Early LAO* convergence stop when `0 <= U - L <= max(1e-4, convergence_rel_gap * U)`,
+                // tighten `u_hub_upper` for dominated-action pruning, and save `π_feasible` policy/V
+                // into pre-allocated `lao_ws` scratch so unique `π_feasible` fringe candidates can be
+                // collected AFTER stamping the guaranteed `π_opt` batch prefix.
+                lao_ws.feasible_fringe.clear();
+                lao_ws.feasible_n_real = 0;
+                if heuristic.guidance_valid
                     && round.lower_bound.is_finite()
                     && let Ok((u_start, u_hub)) = solve_feasible_upper(
                         &mut lao_ws,
@@ -18755,10 +19456,13 @@ fn build_wand_craft_graph_core(
                         round_ssp_cfg,
                     )
                 {
-                    if u_hub.is_finite() && u_hub < u_hub_upper {
+                    if heuristic.bounds_valid && u_hub.is_finite() && u_hub < u_hub_upper {
                         u_hub_upper = u_hub;
                     }
-                    if u_start.is_finite() {
+                    if heuristic.bounds_valid
+                        && config.convergence_rel_gap > 0.0
+                        && u_start.is_finite()
+                    {
                         let num_tol = 1e-4 * u_start.max(1.0) + 1e-6;
                         let gap_tol = 1e-4_f64.max(config.convergence_rel_gap * u_start);
                         if round.lower_bound <= u_start + num_tol
@@ -18899,8 +19603,44 @@ fn build_wand_craft_graph_core(
                         (m, j, sid)
                     });
                 }
-                fringe.truncate(round_expand_batch);
-                // Push in reverse so `pass1_queue.pop()` expands best `(missing, junk)` first.
+                // Reserve up to `FEASIBLE_FRINGE_INJECT_MAX` slots inside `round_expand_batch` for
+                // unique unexpanded states on `π_feasible`'s support by stamping the guaranteed
+                // `π_opt` batch prefix BEFORE selecting top-`K` feasible candidates (keeping `π_opt`
+                // primary for optimality certification so `L <= U` is preserved).
+                if lao_ws.feasible_n_real == states.len() && !lao_ws.feasible_graph_current {
+                    populate_feasible_graph(
+                        &mut lao_ws,
+                        &states,
+                        &start_actions,
+                        &hub_actions,
+                        &item_actions,
+                        &state_expanded,
+                        &base_costs,
+                        zero_cid,
+                        has_hub,
+                    );
+                }
+                let mut injected = [0u32; FEASIBLE_FRINGE_INJECT_MAX];
+                let injected_len = select_lao_expansion_batch(
+                    &mut lao_ws,
+                    &states,
+                    &state_expanded,
+                    FeasibleFringeCtx {
+                        goal: &pool.goal,
+                        affix_defs: &cat.affix_defs,
+                        state_is_synthetic: &state_is_synthetic,
+                        extra_roots: &extra_roots,
+                    },
+                    &mut fringe,
+                    round_expand_batch,
+                    &mut injected,
+                );
+                // Push in reverse so `pass1_queue.pop()` expands primary `π_opt` states first,
+                // followed by up to `FEASIBLE_FRINGE_INJECT_MAX` deduplicated `π_feasible` states
+                // reserved inside `round_expand_batch`.
+                for &sid in injected[..injected_len].iter().rev() {
+                    pass1_queue.push((state_root_idx[sid as usize], sid));
+                }
                 for sid in fringe.into_iter().rev() {
                     pass1_queue.push((state_root_idx[sid as usize], sid));
                 }
@@ -18995,6 +19735,8 @@ fn build_wand_craft_graph_core(
         lock_candidates.sort_unstable();
 
         for (_, _, sid) in lock_candidates {
+            let mut unexp_items = unexpanded_items_cell.get();
+            let mut unexp_light = unexpanded_light_cell.get();
             let _ = expand_hinekora_lock_on_state(
                 sid,
                 LockExpandArgs {
@@ -19006,6 +19748,11 @@ fn build_wand_craft_graph_core(
                     config,
                     cat: &cat,
                     entry_outcomes: entry_outcomes_cell.get(),
+                    has_hub,
+                    light_price_ok,
+                    enforce_outcome_reserve,
+                    unexpanded_items: &mut unexp_items,
+                    unexpanded_light: &mut unexp_light,
                     states: &mut states,
                     key_to_state: &mut key_to_state,
                     heaps: &mut heaps,
@@ -19024,20 +19771,233 @@ fn build_wand_craft_graph_core(
                     truncated: &mut truncated,
                 },
             );
+            unexpanded_items_cell.set(unexp_items);
+            unexpanded_light_cell.set(unexp_light);
             total_outcomes_cell.set(total_outcomes);
         }
     }
 
-    // Ensure every unexpanded fringe state in the final feasible CSR graph has a legal conservative
-    // executable fallback (`restart -> HUB_MARKET_STATE` if `has_hub`).
+    // Zero-new-state fringe recovery closure + mandatory hub `restart` fallback:
+    // On every unexpanded (`!state_expanded[sid]`), non-synthetic, non-corrupted, non-mirrored
+    // item state (in BOTH hub mode AND `keep_base` mode), emit legal `light_annul` / `annul` /
+    // `sinistral_annul` / `dextral_annul` ONLY IF 100% of canonical outcomes already exist in
+    // `key_to_state` or `GOAL_STATE` (strictly 0 new states!). Keep `state_expanded[sid] = false`
+    // so `final_certified` never falsely certifies a truncated graph.
     let item_count = states.len().saturating_sub(FIRST_ITEM_STATE as usize);
     if item_actions.len() < item_count {
         item_actions.resize_with(item_count, Vec::new);
     }
+    debug_assert_eq!(
+        unexpanded_items_cell.get(),
+        ((FIRST_ITEM_STATE as usize)..states.len())
+            .filter(|&sid_u| !state_expanded[sid_u] && !state_is_synthetic[sid_u])
+            .count(),
+        "unexpanded_items_cell drifted from actual unexpanded non-synthetic states"
+    );
+    debug_assert_eq!(
+        unexpanded_light_cell.get(),
+        ((FIRST_ITEM_STATE as usize)..states.len())
+            .filter(|&sid_u| !state_expanded[sid_u] && !state_is_synthetic[sid_u])
+            .map(|sid_u| fringe_light_annul_slots(states[sid_u], &cat.affix_defs, light_price_ok))
+            .sum::<usize>(),
+        "unexpanded_light_cell drifted from actual unexpanded light_annul slots"
+    );
+    let reserved_restart_outcomes = if has_hub {
+        item_actions
+            .iter()
+            .enumerate()
+            .take(item_count)
+            .filter(|&(local_idx, acts)| {
+                let sid_usize = (FIRST_ITEM_STATE as usize) + local_idx;
+                !state_expanded[sid_usize] && !acts.iter().any(|a| a.meta.id == "restart")
+            })
+            .count()
+    } else {
+        0
+    };
+    let sinistral_price_ok = annul_price_ok
+        && pool.prices.omen_sinistral_annul.is_finite()
+        && pool.prices.omen_sinistral_annul > 0.0;
+    let dextral_price_ok = annul_price_ok
+        && pool.prices.omen_dextral_annul.is_finite()
+        && pool.prices.omen_dextral_annul > 0.0;
+    if annul_price_ok {
+        let mut light_cid_cache: Option<CurrencyId> = None;
+        let mut annul_cid_cache: Option<CurrencyId> = None;
+        let mut sinistral_cid_cache: Option<CurrencyId> = None;
+        let mut dextral_cid_cache: Option<CurrencyId> = None;
+
+        // Pass 1: prioritize `light_annul` across the entire fringe so deterministic Desecration
+        // recovery is never starved under tight `max_outcomes`.
+        // Pass 2: emit `sinistral_annul`, `dextral_annul`, and `annul`.
+        for pass_kind in 0..2u8 {
+            if pass_kind == 0 && !light_price_ok {
+                continue;
+            }
+            for (local_idx, acts) in item_actions.iter_mut().enumerate().take(item_count) {
+                let sid_usize = (FIRST_ITEM_STATE as usize) + local_idx;
+                if state_expanded[sid_usize]
+                    || state_is_synthetic.get(sid_usize).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+                let key = states[sid_usize];
+                let flags = key.flags();
+                let rarity = flags.rarity();
+                if flags.is_corrupted()
+                    || flags.is_mirrored()
+                    || rarity == Rarity::Normal
+                    || (!has_hub
+                        && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
+                {
+                    continue;
+                }
+
+                let mut rem_all = [(AffixSlot::Prefix, 0usize); 6];
+                let mut n_all = 0usize;
+                let mut rem_p = [(AffixSlot::Prefix, 0usize); 3];
+                let mut n_p = 0usize;
+                let mut rem_s = [(AffixSlot::Suffix, 0usize); 3];
+                let mut n_s = 0usize;
+                let mut rem_desec = [(AffixSlot::Prefix, 0usize); 6];
+                let mut n_desec = 0usize;
+                let mut has_pending_slot = false;
+
+                for (idx, id) in key.prefixes().into_iter().enumerate() {
+                    if !id.is_empty()
+                        && let Some(&d) = cat.affix_defs.get(id.as_usize())
+                    {
+                        if d.is_pending_desecrate() {
+                            has_pending_slot = true;
+                        }
+                        if !d.is_locked() {
+                            rem_all[n_all] = (AffixSlot::Prefix, idx);
+                            n_all += 1;
+                            rem_p[n_p] = (AffixSlot::Prefix, idx);
+                            n_p += 1;
+                            if d.is_desecrated() {
+                                rem_desec[n_desec] = (AffixSlot::Prefix, idx);
+                                n_desec += 1;
+                            }
+                        }
+                    }
+                }
+                for (idx, id) in key.suffixes().into_iter().enumerate() {
+                    if !id.is_empty()
+                        && let Some(&d) = cat.affix_defs.get(id.as_usize())
+                    {
+                        if d.is_pending_desecrate() {
+                            has_pending_slot = true;
+                        }
+                        if !d.is_locked() {
+                            rem_all[n_all] = (AffixSlot::Suffix, idx);
+                            n_all += 1;
+                            rem_s[n_s] = (AffixSlot::Suffix, idx);
+                            n_s += 1;
+                            if d.is_desecrated() {
+                                rem_desec[n_desec] = (AffixSlot::Suffix, idx);
+                                n_desec += 1;
+                            }
+                        }
+                    }
+                }
+                if flags.has_unrevealed_desecrated() && !has_pending_slot {
+                    continue;
+                }
+
+                let mut try_emit = |slots: &[(AffixSlot, usize)],
+                                    cid_slot: &mut Option<CurrencyId>,
+                                    comps: &[(CraftCurrency, f64)],
+                                    id: &str,
+                                    name_en: &str,
+                                    name_ru: &str| {
+                    let Some((out_buf, n_out)) =
+                        try_zero_new_state_annul_outcomes(key, slots, pool, &cat, &key_to_state)
+                    else {
+                        return;
+                    };
+                    let post_with_reserve = total_outcomes
+                        .saturating_add(n_out)
+                        .saturating_add(reserved_restart_outcomes);
+                    if post_with_reserve > config.max_outcomes
+                        || !mem_ok_graph(states.len(), post_with_reserve)
+                    {
+                        return;
+                    }
+                    let cid = *cid_slot.get_or_insert_with(|| cur.intern(pool, comps, 0.0));
+                    acts.push(PendingAction {
+                        kind: ActionKind::Stochastic,
+                        currency_id: cid,
+                        outcomes: out_buf[..n_out].to_vec(),
+                        opt_outcomes: None,
+                        share_prev_outcomes: false,
+                        meta: ActionMeta {
+                            id: id.to_owned(),
+                            name_en: name_en.to_owned(),
+                            name_ru: name_ru.to_owned(),
+                            entry_offer_id: None,
+                        },
+                    });
+                    total_outcomes = total_outcomes.saturating_add(n_out);
+                    state_emitted_family_mask[sid_usize] |= family_bit(classify_action_id(id));
+                };
+
+                if pass_kind == 0 {
+                    if rarity == Rarity::Rare && n_desec > 0 && n_all > n_desec {
+                        try_emit(
+                            &rem_desec[..n_desec],
+                            &mut light_cid_cache,
+                            &[(CraftCurrency::OmenLight, 1.0), (CraftCurrency::Annul, 1.0)],
+                            "light_annul",
+                            "Omen of Light + Orb of Annulment",
+                            "Предзн. света + Сфера отмены",
+                        );
+                    }
+                } else {
+                    if rarity == Rarity::Rare && sinistral_price_ok && n_p > 0 && n_s > 0 {
+                        try_emit(
+                            &rem_p[..n_p],
+                            &mut sinistral_cid_cache,
+                            &[
+                                (CraftCurrency::OmenSinistralAnnul, 1.0),
+                                (CraftCurrency::Annul, 1.0),
+                            ],
+                            "sinistral_annul",
+                            "Omen of Sinistral Annulment + Orb of Annulment",
+                            "Предзн. левой отмены + Сфера отмены",
+                        );
+                    }
+                    if rarity == Rarity::Rare && dextral_price_ok && n_s > 0 && n_p > 0 {
+                        try_emit(
+                            &rem_s[..n_s],
+                            &mut dextral_cid_cache,
+                            &[
+                                (CraftCurrency::OmenDextralAnnul, 1.0),
+                                (CraftCurrency::Annul, 1.0),
+                            ],
+                            "dextral_annul",
+                            "Omen of Dextral Annulment + Orb of Annulment",
+                            "Предзн. правой отмены + Сфера отмены",
+                        );
+                    }
+                    if (rarity == Rarity::Rare || rarity == Rarity::Magic) && n_all > 0 {
+                        try_emit(
+                            &rem_all[..n_all],
+                            &mut annul_cid_cache,
+                            &[(CraftCurrency::Annul, 1.0)],
+                            "annul",
+                            "Orb of Annulment",
+                            "Сфера отмены",
+                        );
+                    }
+                }
+            }
+        }
+    }
     if has_hub {
         for (local_idx, acts) in item_actions.iter_mut().enumerate().take(item_count) {
             let sid_usize = (FIRST_ITEM_STATE as usize) + local_idx;
-            if !state_expanded[sid_usize] && acts.is_empty() {
+            if !state_expanded[sid_usize] && !acts.iter().any(|a| a.meta.id == "restart") {
                 acts.push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: zero_cid,
@@ -19054,11 +20014,13 @@ fn build_wand_craft_graph_core(
                         entry_offer_id: None,
                     },
                 });
+                total_outcomes = total_outcomes.saturating_add(1);
                 state_emitted_family_mask[sid_usize] |=
                     family_bit(NeuralActionFamily::RestartOrBuy);
             }
         }
     }
+    total_outcomes_cell.set(total_outcomes);
 
     // Optional bounded resale credit for good-miss Rare states (>= 2 distinct high-tier target
     // affixes) upon voluntary sell-and-restart -> HUB_MARKET_STATE, strictly clamped to
@@ -19289,6 +20251,11 @@ struct LockExpandArgs<'a> {
     config: &'a CraftSolveConfig,
     cat: &'a CanonicalCatalog,
     entry_outcomes: usize,
+    has_hub: bool,
+    light_price_ok: bool,
+    enforce_outcome_reserve: bool,
+    unexpanded_items: &'a mut usize,
+    unexpanded_light: &'a mut usize,
     states: &'a mut Vec<ItemKey>,
     key_to_state: &'a mut HashMap<ItemKey, u32>,
     heaps: &'a mut Vec<RootFrontier>,
@@ -19318,6 +20285,11 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         config,
         cat,
         entry_outcomes,
+        has_hub,
+        light_price_ok,
+        enforce_outcome_reserve,
+        unexpanded_items,
+        unexpanded_light,
         states,
         key_to_state,
         heaps,
@@ -19350,6 +20322,15 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             config.max_memory_bytes,
         )
     };
+    let lock_reserve_for =
+        |cur_items: usize, cur_light: usize, add_items: usize, add_light: usize| -> usize {
+            outcome_reserve(
+                enforce_outcome_reserve,
+                has_hub,
+                cur_items.saturating_add(add_items),
+                cur_light.saturating_add(add_light),
+            )
+        };
 
     // 1. Build all legal PoE 2 Lock reject/reset actions for `sid`:
     //    (a) `lock_reject_light_annul` -> real state WITHOUT the Desecrated mod (zero fake loops!)
@@ -19379,31 +20360,40 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 } else if let Some(&ex_sid) = key_to_state.get(&nk) {
                     row.push(ex_sid, w);
                     sum_w += w;
-                } else if states.len() < config.max_states
-                    && mem_ok_lock(states.len().saturating_add(1), *total_outcomes)
-                {
-                    let nsid = states.len() as u32;
-                    states.push(nk);
-                    key_to_state.insert(nk, nsid);
-                    state_expanded.push(false);
-                    state_is_synthetic.push(false);
-                    state_root_idx.push(root_idx);
-                    state_pending_extra.push(false);
-                    state_pending_broad.push(false);
-                    state_pending_lock.push(false);
-                    state_emitted_family_mask.push(0);
-                    let (missing, junk) = goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
-                    if heaps.len() <= root_idx {
-                        heaps.resize_with(root_idx + 1, BinaryHeap::new);
-                    }
-                    heaps[root_idx].push(Reverse((missing, junk, 0, nsid)));
-                    row.push(nsid, w);
-                    sum_w += w;
                 } else {
-                    *truncated = true;
-                    any_lock_trunc = true;
-                    light_ok = false;
-                    break;
+                    let add_light = fringe_light_annul_slots(nk, &cat.affix_defs, light_price_ok);
+                    let res = lock_reserve_for(*unexpanded_items, *unexpanded_light, 1, add_light);
+                    let proj_out = (*total_outcomes).saturating_add(res);
+                    let can_register = states.len() < config.max_states
+                        && (!enforce_outcome_reserve || proj_out <= config.max_outcomes)
+                        && mem_ok_lock(states.len().saturating_add(1), proj_out);
+                    if can_register {
+                        let nsid = states.len() as u32;
+                        states.push(nk);
+                        key_to_state.insert(nk, nsid);
+                        *unexpanded_items = (*unexpanded_items).saturating_add(1);
+                        *unexpanded_light = (*unexpanded_light).saturating_add(add_light);
+                        state_expanded.push(false);
+                        state_is_synthetic.push(false);
+                        state_root_idx.push(root_idx);
+                        state_pending_extra.push(false);
+                        state_pending_broad.push(false);
+                        state_pending_lock.push(false);
+                        state_emitted_family_mask.push(0);
+                        let (missing, junk) =
+                            goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
+                        if heaps.len() <= root_idx {
+                            heaps.resize_with(root_idx + 1, BinaryHeap::new);
+                        }
+                        heaps[root_idx].push(Reverse((missing, junk, 0, nsid)));
+                        row.push(nsid, w);
+                        sum_w += w;
+                    } else {
+                        *truncated = true;
+                        any_lock_trunc = true;
+                        light_ok = false;
+                        break;
+                    }
                 }
             }
             if light_ok && sum_w > 0.0 {
@@ -19535,9 +20525,11 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 .saturating_mul(1 + reject_outcomes_total)
                 .saturating_add(positive_outcomes),
         );
+        let cur_res = lock_reserve_for(*unexpanded_items, *unexpanded_light, 0, 0);
+        let projected_with_res = projected_outcomes.saturating_add(cur_res);
         if projected_states > config.max_states
-            || projected_outcomes > config.max_outcomes
-            || !mem_ok_lock(projected_states, projected_outcomes)
+            || projected_with_res > config.max_outcomes
+            || !mem_ok_lock(projected_states, projected_with_res)
         {
             *truncated = true;
             any_lock_trunc = true;
@@ -19700,9 +20692,11 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     .saturating_mul(2 + reject_outcomes_total)
                     .saturating_add(joint_map.len()),
             );
+            let cur_res = lock_reserve_for(*unexpanded_items, *unexpanded_light, 0, 0);
+            let projected_with_res = projected_outcomes.saturating_add(cur_res);
             if projected_states > config.max_states
-                || projected_outcomes > config.max_outcomes
-                || !mem_ok_lock(projected_states, projected_outcomes)
+                || projected_with_res > config.max_outcomes
+                || !mem_ok_lock(projected_states, projected_with_res)
             {
                 *truncated = true;
                 any_lock_trunc = true;
@@ -24220,9 +25214,11 @@ fn resolve_cached_desecration_eval_variants(
             } else {
                 let &sid = built.key_to_state.get(&next_key)?;
                 let sid_u = sid as usize;
+                let unexpanded_non_recovery = !built.is_state_expanded(sid)
+                    && !built.policy_is_real_recovery(&cached_policy.policy, sid);
                 if sid < FIRST_ITEM_STATE
                     || sid == HUB_MARKET_STATE
-                    || !built.is_state_expanded(sid)
+                    || unexpanded_non_recovery
                     || built.preview_state_meta.contains_key(&sid)
                     || is_resolve_desecration_roll_state(built, sid)
                     || !cached_policy
@@ -24746,7 +25742,9 @@ pub fn recommend_copilot_step_from_cached(
             desecration_evals: Vec::new(),
         });
     }
-    if !built.is_state_expanded(state_id) {
+    if !built.is_state_expanded(state_id)
+        && !built.policy_is_real_recovery(&cached_policy.policy, state_id)
+    {
         return None;
     }
     let resolved_variants = resolve_cached_desecration_eval_variants(
@@ -25252,12 +26250,14 @@ mod tests {
         );
         assert!(be.profitable_at_offer_price);
 
-        // Verify exact Bellman break-even threshold: price below rep_max strictly beats baseline,
-        // price above rep_max matches baseline (never picks the overpriced base).
+        // Verify Bellman break-even threshold: price below rep_max strictly beats baseline,
+        // price above rep_max matches baseline (never picks the overpriced base). Use a 1%
+        // (~10 Ex) bracket around rep_max because max_states=600 is truncated and WhiteBase
+        // tightens by ~3 Ex when LAO* shifts expansion budget from fractured onto WhiteBase.
         let mut pool_below = pool.clone();
-        pool_below.entry_bases[1].price = rep_max - 2.0;
+        pool_below.entry_bases[1].price = rep_max - 10.0;
         let mut pool_above = pool;
-        pool_above.entry_bases[1].price = rep_max + 2.0;
+        pool_above.entry_bases[1].price = rep_max + 10.0;
         let cfg_fast = CraftSolveConfig {
             mc_rollouts: 100,
             sensitivity_pct: 0.0,
@@ -43541,5 +44541,1418 @@ mod tests {
             "expected exact optimal cost 2.0 via cheap Rare root, got {:.6}",
             sol2.expected_cost
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn truncated_desecration_fringe_emits_zero_new_state_light_annul_and_hits_copilot_cache() {
+        // Reproduce the exact truncated step-7 Omen of Light scenario under BOTH hub mode and
+        // `keep_base = true`: start from a 5-mod Rare item (2 desired prefixes + 3 filled
+        // suffixes), apply Abyssal Bone -> Reveal at Well of Souls to chase the 3rd prefix, and
+        // cap `max_states` tightly so the revealed non-goal Desecration miss state stays
+        // unexpanded on the fringe (`!is_state_expanded`).
+        let mut families = vec![
+            r1_family(
+                10,
+                "Spell Damage",
+                AffixSlot::Prefix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "Extra Chaos",
+                AffixSlot::Prefix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                12,
+                "Goal Desec Prefix",
+                AffixSlot::Prefix,
+                0,
+                70,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Suf 1",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Suf 2",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "Suf 3",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        // Add 5 distinct non-goal Desecration prefix families (distinct ilvls with `allow_whittling`
+        // so they don't collapse into a single junk class).
+        for idx in 0..5u16 {
+            families.push(r1_family(
+                40 + idx,
+                "Miss Desec Prefix",
+                AffixSlot::Prefix,
+                0,
+                20 + (idx as u8) * 5,
+                0.0,
+                300.0,
+                LichTarget::None,
+            ));
+        }
+
+        // All 5 existing mods + 6th Desecration prefix are required (mirrors real 5-mod -> 6th-mod
+        // Master Wizard craft so `PendingDesecrate` has strictly better `(missing=1, junk=0)` than
+        // any annul child `(missing=2)` and expands immediately after `pre_bone`).
+        let goal = GoalSpec {
+            required: vec![10, 11, 12, 20, 21, 22]
+                .into_iter()
+                .map(|mg| ModRequirement {
+                    mod_group: mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                })
+                .collect(),
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let starting_affixes = vec![
+            StartingAffixSpec {
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            },
+            StartingAffixSpec {
+                mod_group: 11,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            },
+            StartingAffixSpec {
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            },
+            StartingAffixSpec {
+                mod_group: 21,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            },
+            StartingAffixSpec {
+                mod_group: 22,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            },
+        ];
+
+        for keep_base in [false, true] {
+            let mut pool = r1_base_pool(families.clone(), goal.clone());
+            pool.allow_desecration = true;
+            pool.allow_fracturing = false;
+            pool.allow_whittling = true;
+            pool.allow_lich_omens = false;
+            pool.keep_base = keep_base;
+            pool.prices.abyssal_bone = 10.0;
+            pool.prices.ancient_bone = 500.0;
+            pool.prices.omen_light = 20.0;
+            pool.prices.annul = 5.0;
+            pool.prices.omen_sinistral_necromancy = 500.0;
+            pool.prices.omen_dextral_necromancy = 500.0;
+            pool.prices.omen_abyssal_echoes = 500.0;
+            pool.prices.omen_whittling = 5_000.0;
+            pool.prices.exalted = 5_000.0;
+            pool.prices.greater_exalted = 5_000.0;
+            pool.prices.perfect_exalted = 5_000.0;
+
+            if keep_base {
+                pool.entry_bases.clear();
+                let mk_def = |raw: u32, slot: AffixSlot, mg: u16| -> AffixDef {
+                    let Some(id) = AffixId::new(raw) else {
+                        panic!("valid affix id {raw}");
+                    };
+                    AffixDef {
+                        id,
+                        slot,
+                        mod_group: mg,
+                        tier: 1,
+                        roll_class: 0,
+                        ilvl: 70,
+                        tag_mask: 0,
+                        provenance: Provenance::Normal,
+                        locked: false,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    }
+                };
+                let d1 = mk_def(1, AffixSlot::Prefix, 10);
+                let d2 = mk_def(2, AffixSlot::Prefix, 11);
+                let d3 = mk_def(3, AffixSlot::Suffix, 20);
+                let d4 = mk_def(4, AffixSlot::Suffix, 21);
+                let d5 = mk_def(5, AffixSlot::Suffix, 22);
+                pool.current_item_affixes = vec![AffixDef::EMPTY, d1, d2, d3, d4, d5];
+                pool.current_item = Some(ItemKey::new(
+                    [d1.id, d2.id, AffixId::EMPTY],
+                    [d3.id, d4.id, d5.id],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ));
+            } else {
+                pool.entry_bases = vec![EntryBaseOffer {
+                    id: "expensive_5mod_base".to_owned(),
+                    name_en: "Expensive 5-Mod Base".to_owned(),
+                    name_ru: "Дорогая база с 5 модами".to_owned(),
+                    kind: EntryBaseKind::PartialBase,
+                    rarity: Rarity::Rare,
+                    affixes: starting_affixes.clone(),
+                    price: 5_000.0,
+                    repeatable: true,
+                    requires_trade: false,
+                    symbolic_only: false,
+                    augment_socket_state: AugmentSocketState::CanAddSocket,
+                }];
+            }
+
+            // Tight cap: `pre_bone` (3) expands (registering 5 annul children + PendingDesecrate),
+            // then `PendingDesecrate` (9) expands (registering 5 distinct 6-mod miss states 10..14)
+            // and hits `expand_max_outcomes` (~48 of 64) BEFORE any of the 5 miss states can be
+            // expanded, leaving 16 reserved outcomes so finalization emits zero-new-state
+            // `light_annul` on ALL 5 miss states (plus `restart` in hub mode)!
+            let cfg = CraftSolveConfig {
+                max_states: 15,
+                max_outcomes: 64,
+                mc_rollouts: 32,
+                sensitivity_pct: 0.0,
+                use_neural_guide: false,
+                ..CraftSolveConfig::default()
+            };
+            let Ok(bundle) = solve_wand_craft_with_policies(&pool, &cfg, None) else {
+                panic!("solve failed for keep_base={keep_base}");
+            };
+            let built = &bundle.built;
+            let Some(policy) = bundle.policies.get(&StrategyKind::Cheapest) else {
+                panic!("missing Cheapest policy for keep_base={keep_base}");
+            };
+
+            assert!(
+                !built.certified_optimal,
+                "truncated graph with unexpanded fringe must NEVER certify optimal (keep_base={keep_base})"
+            );
+            assert!(built.truncated, "graph must be marked truncated");
+
+            let pre_bone_sid = FIRST_ITEM_STATE;
+            assert!(
+                built.is_state_expanded(pre_bone_sid),
+                "pre-Bone root state must be expanded"
+            );
+
+            // Locate ALL unexpanded 6-mod Desecration miss states on the fringe and assert
+            // EVERY SINGLE ONE receives zero-new-state `light_annul` (plus `restart` in hub mode)!
+            let all_miss_sids: Vec<u32> = ((FIRST_ITEM_STATE as usize + 1)
+                ..built.graph.num_states())
+                .filter(|&sid_u| {
+                    let k = built.graph.states[sid_u];
+                    k.total_affix_count() == 6
+                        && k.prefixes().into_iter().any(|id| {
+                            !id.is_empty()
+                                && built.affix_defs[id.as_usize()].is_desecrated()
+                                && !built.affix_defs[id.as_usize()].is_pending_desecrate()
+                        })
+                })
+                .map(|u| u as u32)
+                .collect();
+            assert_eq!(
+                all_miss_sids.len(),
+                5,
+                "expected all 5 distinct 6-mod Desecration miss states (keep_base={keep_base})"
+            );
+            assert!(
+                all_miss_sids
+                    .iter()
+                    .any(|&sid| !built.is_state_expanded(sid)),
+                "expected unexpanded 6-mod Desecration miss states on fringe (keep_base={keep_base})"
+            );
+
+            for &miss_sid in &all_miss_sids {
+                // 1. Every miss state (including ALL unexpanded fringe miss states!) receives
+                //    `light_annul` with probability 1.0 back to `pre_bone_sid` (0 new states!).
+                let (a0, a1) = built.graph.state_action_range(miss_sid as usize);
+                let Some(light_act_idx) = ((a0 as usize)..(a1 as usize))
+                    .find(|&ai| built.action_id(ai) == Some("light_annul"))
+                else {
+                    panic!(
+                        "miss state {miss_sid} (expanded={}) must receive light_annul (keep_base={keep_base})",
+                        built.is_state_expanded(miss_sid)
+                    );
+                };
+                let light_outs = built
+                    .graph
+                    .action_outcomes(&built.graph.actions[light_act_idx]);
+                assert_eq!(light_outs.len(), 1);
+                assert_eq!(light_outs[0].next_state, pre_bone_sid);
+                assert!((light_outs[0].weight - 1.0).abs() < 1e-12);
+                if !keep_base {
+                    assert!(
+                        ((a0 as usize)..(a1 as usize))
+                            .any(|ai| built.action_id(ai) == Some("restart")),
+                        "hub mode must keep restart intact alongside light_annul on state {miss_sid}"
+                    );
+                }
+
+                // 2. Optimal policy chooses `light_annul` on EVERY miss state!
+                let chosen_act = policy.policy[miss_sid as usize];
+                assert_eq!(
+                    built.action_id(chosen_act as usize),
+                    Some("light_annul"),
+                    "optimal policy on miss state {miss_sid} must pick light_annul (keep_base={keep_base})"
+                );
+
+                // 3. Cached Copilot lookup accepts the finalized `light_annul` recovery on EVERY miss state!
+                let miss_key = built.graph.states[miss_sid as usize];
+                assert_eq!(
+                    built.lookup_canonical_state(miss_key, &built.affix_defs),
+                    Some(miss_sid),
+                    "lookup_canonical_state must accept miss state {miss_sid} with finalized light_annul"
+                );
+                let Some(eval) = recommend_copilot_step_from_cached(
+                    built,
+                    &pool,
+                    policy,
+                    miss_sid,
+                    miss_key,
+                    &built.affix_defs,
+                    &[],
+                ) else {
+                    panic!(
+                        "recommend_copilot_step_from_cached must hit cache for miss state {miss_sid} (keep_base={keep_base})"
+                    );
+                };
+                assert_eq!(eval.action_id.as_deref(), Some("light_annul"));
+            }
+
+            let u_cost = bundle.report.strategies[0].expected_cost;
+            assert!(u_cost.is_finite() && u_cost > 0.0);
+            if keep_base {
+                assert!(
+                    u_cost < 400.0,
+                    "keep_base cost with fringe light_annul must be finite and cheap, got {u_cost:.2}"
+                );
+            } else {
+                // Without light_annul, restarting costs >= 5_000 Ex per miss (expected > 20_000 Ex);
+                // with light_annul (25 Ex + 10 Ex bone), expected craft cost is ~5_000 + ~100 Ex!
+                assert!(
+                    u_cost < 5_400.0,
+                    "hub cost with fringe light_annul must stay dramatically below restart-per-miss, got {u_cost:.2}"
+                );
+            }
+            if let Some(lb) = built.lower_bound_cost {
+                assert!(
+                    lb <= u_cost + 1e-6,
+                    "L <= U violated: L={lb:.6} > U={u_cost:.6} (keep_base={keep_base})"
+                );
+            }
+
+            // Codex P1 #1 exact regression (`has_hub = true`, tight `max_memory_bytes = 6720`):
+            // BOTH `max_states = 14` and `max_states = 15` must succeed cleanly by routing
+            // overflow miss outcomes to `HUB_MARKET_STATE` instead of rejecting the reveal upfront!
+            if !keep_base {
+                for max_states in [14usize, 15usize] {
+                    let cfg_mem = CraftSolveConfig {
+                        max_states,
+                        max_outcomes: 12_000_000,
+                        max_memory_bytes: 6_720,
+                        mc_rollouts: 32,
+                        sensitivity_pct: 0.0,
+                        use_neural_guide: false,
+                        ..CraftSolveConfig::default()
+                    };
+                    let bundle_mem = solve_wand_craft_with_policies(&pool, &cfg_mem, None)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "keep_base=false max_memory_bytes=6720 max_states={max_states} must succeed, got {e:?}"
+                            )
+                        });
+                    let built_mem = &bundle_mem.built;
+                    let actual_bytes = estimated_graph_memory_bytes(
+                        built_mem.graph.states.len(),
+                        built_mem.graph.outcomes.len(),
+                    );
+                    assert!(
+                        actual_bytes <= 6_720,
+                        "max_states={max_states}: actual_bytes={actual_bytes} exceeded max_memory_bytes=6720"
+                    );
+                    let u_mem = bundle_mem.report.strategies[0].expected_cost;
+                    assert!(
+                        u_mem.is_finite() && u_mem > 0.0,
+                        "max_states={max_states}: expected finite positive cost, got {u_mem}"
+                    );
+                    if let Some(lb_mem) = built_mem.lower_bound_cost {
+                        assert!(
+                            lb_mem <= u_mem + 1e-6,
+                            "max_states={max_states} violated L <= U: L={lb_mem:.6} > U={u_mem:.6}"
+                        );
+                    }
+                }
+            }
+
+            // Codex P1 #1 exact regression: `keep_base = true, max_outcomes = 68` MUST preserve
+            // the per-action fringe reserve so ALL 5 miss states receive `light_annul` and solve
+            // succeeds (NEVER returning `SearchLimitReached`)!
+            if keep_base {
+                let cfg_68 = CraftSolveConfig {
+                    max_states: 15,
+                    max_outcomes: 68,
+                    mc_rollouts: 32,
+                    sensitivity_pct: 0.0,
+                    use_neural_guide: false,
+                    ..CraftSolveConfig::default()
+                };
+                let bundle_68 = solve_wand_craft_with_policies(&pool, &cfg_68, None)
+                    .unwrap_or_else(|e| {
+                        panic!("keep_base=true max_outcomes=68 must succeed, got {e:?}")
+                    });
+                let built_68 = &bundle_68.built;
+                let Some(policy_68) = bundle_68.policies.get(&StrategyKind::Cheapest) else {
+                    panic!("missing Cheapest policy for keep_base=true max_outcomes=68");
+                };
+                let miss_sids_68: Vec<u32> = ((FIRST_ITEM_STATE as usize + 1)
+                    ..built_68.graph.num_states())
+                    .filter(|&sid_u| {
+                        let k = built_68.graph.states[sid_u];
+                        k.total_affix_count() == 6
+                            && k.prefixes().into_iter().any(|id| {
+                                !id.is_empty()
+                                    && built_68.affix_defs[id.as_usize()].is_desecrated()
+                                    && !built_68.affix_defs[id.as_usize()].is_pending_desecrate()
+                            })
+                    })
+                    .map(|u| u as u32)
+                    .collect();
+                assert_eq!(
+                    miss_sids_68.len(),
+                    5,
+                    "expected all 5 miss states in keep_base=true max_outcomes=68"
+                );
+                for &msid in &miss_sids_68 {
+                    let (a0, a1) = built_68.graph.state_action_range(msid as usize);
+                    assert!(
+                        ((a0 as usize)..(a1 as usize))
+                            .any(|ai| built_68.action_id(ai) == Some("light_annul")),
+                        "keep_base=true max_outcomes=68: miss state {msid} must receive light_annul"
+                    );
+                    assert_eq!(
+                        built_68.action_id(policy_68.policy[msid as usize] as usize),
+                        Some("light_annul"),
+                        "keep_base=true max_outcomes=68: optimal policy on miss state {msid} must pick light_annul"
+                    );
+                }
+                let u_68 = bundle_68.report.strategies[0].expected_cost;
+                assert!(
+                    u_68.is_finite() && u_68 > 0.0 && u_68 < 400.0,
+                    "keep_base=true max_outcomes=68 cost must be finite and cheap, got {u_68:.2}"
+                );
+                if let Some(lb_68) = built_68.lower_bound_cost {
+                    assert!(
+                        lb_68 <= u_68 + 1e-6,
+                        "keep_base=true max_outcomes=68 violated L <= U: L={lb_68:.6} > U={u_68:.6}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn feasible_fringe_injection_collects_prioritized_support_and_preserves_bounds() {
+        // Direct unit check on `solve_feasible_upper` fringe collection + LAO* end-to-end check:
+        // verify that reachable unexpanded states on `π_feasible`'s support are collected into
+        // `LaoWorkspace::feasible_fringe` ordered by `(missing, junk, sid)`, and that LAO*
+        // preserves `L <= U + 1e-6` while expanding `π_feasible` miss branches under tight caps.
+        let mut pool = sorceress_wand_pool();
+        pool.allow_desecration = true;
+        pool.allow_fracturing = false;
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+
+        let cfg = CraftSolveConfig {
+            max_states: 260,
+            mc_rollouts: 32,
+            sensitivity_pct: 0.0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(bundle) = solve_wand_craft_with_policies(&pool, &cfg, None) else {
+            panic!("solve_wand_craft_with_policies failed");
+        };
+        let built = &bundle.built;
+        let u_cost = bundle.report.strategies[0].expected_cost;
+        assert!(u_cost.is_finite() && u_cost > 0.0);
+        if let Some(lb) = built.lower_bound_cost {
+            assert!(
+                lb <= u_cost + 1e-6,
+                "LAO* with π_feasible injection must preserve L <= U: L={lb:.6}, U={u_cost:.6}"
+            );
+        }
+
+        // Synthetic 5-state feasible graph: START(0) -> HUB(1) -> s3(3, expanded) -> {GOAL(2),
+        // s4(4, unexpanded, missing=1), s5(5, unexpanded, missing=2)}; verify `feasible_fringe`
+        // captures BOTH unexpanded states sorted by `(missing, junk, sid)` with 0 extra states.
+        let Some(goal_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let Some(junk_id) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: goal_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 80,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: junk_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 99,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 20,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let rare_flags = ItemFlags::with_rarity(Rarity::Rare);
+        let k_root = ItemKey::new([AffixId::EMPTY; 3], [AffixId::EMPTY; 3], rare_flags);
+        let k_far = ItemKey::new(
+            [junk_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            rare_flags,
+        ); // missing=2, junk=1
+        let k_near = ItemKey::new(
+            [goal_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            rare_flags,
+        ); // missing=1, junk=0
+        let states = vec![
+            ItemKey::default(),
+            ItemKey::default(),
+            ItemKey::default(),
+            k_root,
+            k_far,
+            k_near,
+        ];
+        let state_expanded = vec![true, true, true, true, false, false];
+        let state_is_synthetic = vec![false; 6];
+        let pa = |cid: u16, outs: Vec<Outcome>, id: &str| PendingAction {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(cid),
+            outcomes: outs,
+            opt_outcomes: None,
+            share_prev_outcomes: false,
+            meta: ActionMeta {
+                id: id.to_owned(),
+                name_en: id.to_owned(),
+                name_ru: id.to_owned(),
+                entry_offer_id: None,
+            },
+        };
+        let start_actions = vec![pa(
+            0,
+            vec![Outcome {
+                next_state: HUB_MARKET_STATE,
+                weight: 1.0,
+            }],
+            "enter_market",
+        )];
+        let hub_actions = vec![pa(
+            1,
+            vec![Outcome {
+                next_state: 3,
+                weight: 1.0,
+            }],
+            "buy_base",
+        )];
+        let item_actions = vec![
+            vec![pa(
+                1,
+                vec![
+                    Outcome {
+                        next_state: GOAL_STATE,
+                        weight: 0.2,
+                    },
+                    Outcome {
+                        next_state: 4,
+                        weight: 0.4,
+                    },
+                    Outcome {
+                        next_state: 5,
+                        weight: 0.4,
+                    },
+                ],
+                "craft_step",
+            )],
+            Vec::new(),
+            Vec::new(),
+        ];
+        let mut ws = LaoWorkspace::new();
+        let Ok((u_start, u_hub)) = solve_feasible_upper(
+            &mut ws,
+            &states,
+            &start_actions,
+            &hub_actions,
+            &item_actions,
+            &state_expanded,
+            &[0.0, 10.0],
+            CurrencyId(0),
+            true,
+            SspConfig::default(),
+        ) else {
+            panic!("solve_feasible_upper failed");
+        };
+        collect_feasible_fringe(
+            &mut ws,
+            &states,
+            &state_expanded,
+            FeasibleFringeCtx {
+                goal: &goal,
+                affix_defs: &defs,
+                state_is_synthetic: &state_is_synthetic,
+                extra_roots: &[],
+            },
+            0,
+        );
+        assert!((u_start - 100.0).abs() < 1e-6 && (u_hub - 100.0).abs() < 1e-6);
+        assert_eq!(
+            ws.feasible_fringe,
+            vec![(1, 0, 5), (2, 1, 4)],
+            "π_feasible fringe must be prioritized by (missing, junk, sid)"
+        );
+    }
+
+    #[test]
+    fn feasible_fringe_excludes_guaranteed_opt_prefix_before_top_k_selection() {
+        // Regression test for P1 #2: when 40 guaranteed `π_opt` fringe states overlap ALL first 24
+        // higher-priority `π_feasible` fringe states, stamping the guaranteed `π_opt` prefix BEFORE
+        // bounded top-K selection ensures the 25th unique `π_feasible` state IS selected into the
+        // 64-state batch rather than being evicted by duplicates.
+        const BATCH_SIZE: usize = 64;
+        const OPT_GUARANTEED: usize = BATCH_SIZE - FEASIBLE_FRINGE_INJECT_MAX; // 40
+        const UNIQUE_FEASIBLE_SID: u32 = (FIRST_ITEM_STATE as usize + 1 + OPT_GUARANTEED) as u32; // 44
+        const N_STATES: usize = 70;
+
+        let Some(goal_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let Some(junk_id) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: goal_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 80,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: junk_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 99,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 20,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let rare_flags = ItemFlags::with_rarity(Rarity::Rare);
+        let k_root = ItemKey::new([AffixId::EMPTY; 3], [AffixId::EMPTY; 3], rare_flags);
+        let k_near = ItemKey::new(
+            [goal_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            rare_flags,
+        ); // (missing=1, junk=0)
+        let k_far = ItemKey::new(
+            [junk_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            rare_flags,
+        ); // (missing=2, junk=1)
+
+        let mut states = vec![ItemKey::default(); N_STATES];
+        states[3] = k_root;
+        for (sid_u, slot) in states.iter_mut().enumerate().skip(4) {
+            *slot = if sid_u == UNIQUE_FEASIBLE_SID as usize {
+                k_far
+            } else {
+                k_near
+            };
+        }
+        let mut state_expanded = vec![false; N_STATES];
+        state_expanded[0] = true;
+        state_expanded[1] = true;
+        state_expanded[2] = true;
+        state_expanded[3] = true;
+        let state_is_synthetic = vec![false; N_STATES];
+
+        let pa = |cid: u16, outs: Vec<Outcome>, id: &str| PendingAction {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(cid),
+            outcomes: outs,
+            opt_outcomes: None,
+            share_prev_outcomes: false,
+            meta: ActionMeta {
+                id: id.to_owned(),
+                name_en: id.to_owned(),
+                name_ru: id.to_owned(),
+                entry_offer_id: None,
+            },
+        };
+        let start_actions = vec![pa(
+            0,
+            vec![Outcome {
+                next_state: HUB_MARKET_STATE,
+                weight: 1.0,
+            }],
+            "enter_market",
+        )];
+        let hub_actions = vec![pa(
+            1,
+            vec![Outcome {
+                next_state: 3,
+                weight: 1.0,
+            }],
+            "buy_base",
+        )];
+
+        // `π_feasible` reaches GOAL (0.5) + first 24 overlapping `π_opt` states (4..28, priority
+        // `(1, 0)`) + 25th unique state `UNIQUE_FEASIBLE_SID = 44` (worse priority `(2, 1)`).
+        let mut root_outcomes = Vec::with_capacity(1 + FEASIBLE_FRINGE_INJECT_MAX + 1);
+        root_outcomes.push(Outcome {
+            next_state: GOAL_STATE,
+            weight: 0.5,
+        });
+        let w_each = 0.5 / ((FEASIBLE_FRINGE_INJECT_MAX + 1) as f64);
+        for sid in 4u32..(4u32 + FEASIBLE_FRINGE_INJECT_MAX as u32) {
+            root_outcomes.push(Outcome {
+                next_state: sid,
+                weight: w_each,
+            });
+        }
+        root_outcomes.push(Outcome {
+            next_state: UNIQUE_FEASIBLE_SID,
+            weight: w_each,
+        });
+        let mut item_actions = vec![Vec::new(); N_STATES - FIRST_ITEM_STATE as usize];
+        item_actions[0] = vec![pa(1, root_outcomes, "craft_step")];
+
+        let mut ws = LaoWorkspace::new();
+        let Ok(_) = solve_feasible_upper(
+            &mut ws,
+            &states,
+            &start_actions,
+            &hub_actions,
+            &item_actions,
+            &state_expanded,
+            &[0.0, 10.0],
+            CurrencyId(0),
+            true,
+            SspConfig::default(),
+        ) else {
+            panic!("solve_feasible_upper failed");
+        };
+
+        // `π_opt` fringe: 40 guaranteed states `4..44` followed by 25 tail states `45..70`.
+        let mut opt_fringe: Vec<u32> = (4u32..UNIQUE_FEASIBLE_SID)
+            .chain((UNIQUE_FEASIBLE_SID + 1)..(N_STATES as u32))
+            .collect();
+        assert_eq!(opt_fringe.len(), 65);
+
+        let mut injected = [0u32; FEASIBLE_FRINGE_INJECT_MAX];
+        let injected_len = select_lao_expansion_batch(
+            &mut ws,
+            &states,
+            &state_expanded,
+            FeasibleFringeCtx {
+                goal: &goal,
+                affix_defs: &defs,
+                state_is_synthetic: &state_is_synthetic,
+                extra_roots: &[],
+            },
+            &mut opt_fringe,
+            BATCH_SIZE,
+            &mut injected,
+        );
+
+        assert_eq!(
+            injected_len, 1,
+            "only the 25th unique π_feasible state should be injected"
+        );
+        assert_eq!(
+            injected[0], UNIQUE_FEASIBLE_SID,
+            "25th unique π_feasible state MUST be selected after excluding overlapping 40 π_opt states"
+        );
+        assert_eq!(
+            opt_fringe.len() + injected_len,
+            BATCH_SIZE,
+            "combined expansion batch must fill all 64 slots"
+        );
+        let mut combined: Vec<u32> = opt_fringe
+            .iter()
+            .copied()
+            .chain(injected[..injected_len].iter().copied())
+            .collect();
+        combined.sort_unstable();
+        combined.dedup();
+        assert_eq!(
+            combined.len(),
+            BATCH_SIZE,
+            "combined 64-state batch must contain 64 distinct states"
+        );
+        assert!(
+            combined.contains(&UNIQUE_FEASIBLE_SID),
+            "combined 64-state batch must include 25th unique π_feasible state {UNIQUE_FEASIBLE_SID}"
+        );
+        for sid in 4u32..UNIQUE_FEASIBLE_SID {
+            assert!(
+                combined.contains(&sid),
+                "guaranteed π_opt state {sid} must remain in the 64-state batch"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn temporary_amanamu_blocker_allowed_with_overlapping_chaos_goal_and_lowers_cost() {
+        // Chaos Withered Wand scenario: item has 3 filled suffixes and 0 prefixes, wanting BOTH
+        // `112: Increased Spell Damage` (`WeaponCasterDamagePrefix` = 1001) AND
+        // `114: Increased Chaos Damage` (`WeaponDamageTypePrefix` = 1002).
+        // `120: Amanamu Increased Elemental Damage` ALSO shares `WeaponDamageTypePrefix` = 1002
+        // with `114` AND with heavy Fire/Cold/Lightning/Phys junk prefixes!
+        // Because `112` is a non-conflicting Prefix goal and `Amanamu` is removable via Omen of
+        // Light + Annul, `120` MUST be auto-selected as a temporary blocker and lower cost via
+        // `Amanamu -> Sinistral Exalt (Spell Dmg) -> Omen of Light -> Chaos Dmg`!
+        let make_prefix =
+            |mg: u16, excl: Vec<u16>, name: &str, std_w: f64, desec_w: f64, lich: LichTarget| {
+                ModFamilySpec {
+                    mod_group: mg,
+                    exclusion_groups: excl,
+                    name_en: name.to_owned(),
+                    name_ru: name.to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 70,
+                        weight: std_w,
+                        desecration_weight: desec_w,
+                        roll_class_weights: vec![],
+                        lich_target: lich,
+                    }],
+                }
+            };
+        let families = vec![
+            make_prefix(
+                112,
+                vec![1001],
+                "Increased Spell Damage",
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            // Chaos Damage shares `WeaponDamageTypePrefix = 1002` with Amanamu + Fire/Cold/Light/Phys.
+            // Unveiling Chaos first and slamming Exalt risks hitting Mana/Hybrid (`135`/`136`) and
+            // bricking the expensive Chaos unveil, so Amanamu -> Exalt(Spell) -> Light -> Chaos wins!
+            make_prefix(
+                114,
+                vec![1002],
+                "Increased Chaos Damage",
+                100.0,
+                200.0,
+                LichTarget::None,
+            ),
+            make_prefix(
+                120,
+                vec![1002],
+                "Increased Elemental Damage (Amanamu)",
+                0.0,
+                200.0,
+                LichTarget::Amanamu,
+            ),
+            // Heavy non-goal WeaponDamageTypePrefix standard prefixes blocked by Amanamu!
+            make_prefix(
+                130,
+                vec![1002],
+                "Increased Fire Damage",
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            make_prefix(
+                131,
+                vec![1002],
+                "Increased Cold Damage",
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            make_prefix(
+                132,
+                vec![1002],
+                "Increased Lightning Damage",
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            make_prefix(
+                133,
+                vec![1002],
+                "Increased Physical Damage",
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            // Non-1002 standard prefixes so slamming Exalt after unveiling Chaos risks bricking Chaos!
+            make_prefix(
+                135,
+                vec![1003],
+                "Maximum Mana",
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            make_prefix(
+                136,
+                vec![1004],
+                "Hybrid Spell/Mana",
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            // Non-blocking Desecration prefixes so untargeted Well of Souls rarely offers Amanamu.
+            make_prefix(140, vec![], "Desec Junk A", 0.0, 3_000.0, LichTarget::None),
+            make_prefix(141, vec![], "Desec Junk B", 0.0, 3_000.0, LichTarget::None),
+            make_prefix(142, vec![], "Desec Junk C", 0.0, 3_000.0, LichTarget::None),
+            make_prefix(143, vec![], "Desec Junk D", 0.0, 3_000.0, LichTarget::None),
+            make_prefix(144, vec![], "Desec Junk E", 0.0, 3_000.0, LichTarget::None),
+            make_prefix(145, vec![], "Desec Junk F", 0.0, 3_000.0, LichTarget::None),
+            // Filled suffixes on starting item + heavy suffix junk so plain Annul risking suffixes is costly.
+            r1_family(
+                201,
+                "+5 Chaos Skills",
+                AffixSlot::Suffix,
+                0,
+                70,
+                50.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                202,
+                "Cast Speed",
+                AffixSlot::Suffix,
+                0,
+                70,
+                50.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                203,
+                "Celestial Alloy",
+                AffixSlot::Suffix,
+                0,
+                70,
+                50.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                210,
+                "Junk Suffix",
+                AffixSlot::Suffix,
+                0,
+                50,
+                10_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+
+        // All 3 suffixes (+5 Chaos, Cast Speed, Celestial Alloy) AND both target prefixes (Spell
+        // Damage + Chaos Damage) are required, just like the real 5-mod Chaos Withered Wand!
+        let goal = GoalSpec {
+            required: vec![112, 114, 201, 202, 203]
+                .into_iter()
+                .map(|mg| ModRequirement {
+                    mod_group: mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                })
+                .collect(),
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = r1_base_pool(families, goal);
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = true;
+        pool.allow_fracturing = false;
+        pool.allow_whittling = false;
+        pool.keep_base = true;
+        pool.entry_bases.clear();
+        pool.prices.abyssal_bone = 4.0;
+        pool.prices.ancient_bone = 500.0;
+        pool.prices.omen_liege = 2.0;
+        pool.prices.omen_sovereign = 500.0;
+        pool.prices.omen_sinistral_necromancy = 2.0;
+        pool.prices.omen_dextral_necromancy = 500.0;
+        pool.prices.omen_abyssal_echoes = 500.0;
+        pool.prices.exalted = 5.0;
+        pool.prices.greater_exalted = 500.0;
+        pool.prices.perfect_exalted = 500.0;
+        pool.prices.omen_sinistral_exalt = 4.0;
+        pool.prices.omen_dextral_exalt = 500.0;
+        pool.prices.omen_light = 5.0;
+        pool.prices.annul = 12.0;
+        pool.prices.omen_sinistral_annul = 55.0;
+        pool.prices.omen_dextral_annul = 500.0;
+        pool.prices.chaos = 500.0;
+
+        let mk_suf = |raw: u32, mg: u16| -> AffixDef {
+            let Some(id) = AffixId::new(raw) else {
+                panic!("affix id {raw}");
+            };
+            AffixDef {
+                id,
+                slot: AffixSlot::Suffix,
+                mod_group: mg,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 70,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            }
+        };
+        let s1 = mk_suf(1, 201);
+        let s2 = mk_suf(2, 202);
+        let s3 = mk_suf(3, 203);
+        pool.current_item_affixes = vec![AffixDef::EMPTY, s1, s2, s3];
+        pool.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [s1.id, s2.id, s3.id],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+
+        // 1. Catalog MUST select `120 (Amanamu)` as a temporary Desecration blocker despite
+        //    overlapping `114 (Chaos Damage)`'s `exclusion_groups = [1002]`.
+        let Ok(cat) = CanonicalCatalog::build(&pool) else {
+            panic!("CanonicalCatalog::build failed");
+        };
+        assert!(
+            cat.desec_blocker_groups.contains(&120),
+            "Amanamu (120) must be selected as a temporary blocker when Spell Damage (112) does not conflict: {:?}",
+            cat.desec_blocker_groups
+        );
+
+        // 2. Confirm `is_locked_exclusion_dead` NEVER triggers on a non-fractured Amanamu blocker,
+        //    and DOES trigger only if Amanamu is Fractured/locked!
+        let cfg = CraftSolveConfig {
+            max_states: 1_024,
+            mc_rollouts: 32,
+            sensitivity_pct: 0.0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let heur = AdmissibleHeuristic::build(&pool, &cfg, &cat, &[]);
+        let Some(ama_desec_id) = cat.affix_defs.iter().find_map(|d| {
+            (d.mod_group == 120 && d.provenance == Provenance::Desecrated && !d.is_locked())
+                .then_some(d.id)
+        }) else {
+            panic!("Amanamu Desecrated affix def must exist");
+        };
+        let key_with_ama = ItemKey::new(
+            [ama_desec_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(
+            !heur.is_locked_exclusion_dead(&pool.goal, key_with_ama, &cat.affix_defs),
+            "non-fractured temporary Amanamu blocker must NEVER trigger is_locked_exclusion_dead"
+        );
+        let mut locked_defs = cat.affix_defs;
+        locked_defs[ama_desec_id.as_usize()].locked = true;
+        assert!(
+            heur.is_locked_exclusion_dead(&pool.goal, key_with_ama, &locked_defs),
+            "fractured/locked Amanamu overlapping Chaos Damage must trigger is_locked_exclusion_dead"
+        );
+
+        // 3. Optimal policy uses Amanamu + light_annul and strictly beats solving without Amanamu!
+        let Ok(rep_with_ama) = solve_wand_craft(&pool, &cfg) else {
+            panic!("solve with Amanamu failed");
+        };
+        let cost_with_ama = rep_with_ama.strategies[0].expected_cost;
+        let used_ids: Vec<&str> = rep_with_ama.strategies[0]
+            .plan_steps
+            .iter()
+            .map(|s| s.action_id.as_str())
+            .collect();
+        assert!(
+            used_ids.iter().any(|id| id.contains("amanamu")) && used_ids.contains(&"light_annul"),
+            "Chaos Wand policy must use Amanamu temporary blocker + Omen of Light strip, got {used_ids:?}"
+        );
+
+        let mut pool_no_ama = pool;
+        pool_no_ama.families.retain(|f| f.mod_group != 120);
+        let Ok(rep_no_ama) = solve_wand_craft(&pool_no_ama, &cfg) else {
+            panic!("solve without Amanamu failed");
+        };
+        let cost_no_ama = rep_no_ama.strategies[0].expected_cost;
+        assert!(
+            cost_with_ama < cost_no_ama * 0.85,
+            "temporary Amanamu blocker must substantially reduce Chaos Wand cost: with={cost_with_ama:.2} vs without={cost_no_ama:.2}"
+        );
+    }
+
+    fn hub_exalt_overflow_pool() -> CraftPool {
+        // 5-mod Rare entry base (2 goal prefixes + 3 goal suffixes) chasing a 3rd goal prefix:
+        // every exalt tier lands on GOAL or one of several junk-prefix states.
+        let mut families = vec![
+            r1_family(
+                10,
+                "P1",
+                AffixSlot::Prefix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "P2",
+                AffixSlot::Prefix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                12,
+                "Goal P3",
+                AffixSlot::Prefix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "S1",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "S2",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "S3",
+                AffixSlot::Suffix,
+                0,
+                70,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        for idx in 0..4u16 {
+            families.push(r1_family(
+                40 + idx,
+                "Junk Prefix",
+                AffixSlot::Prefix,
+                0,
+                30 + (idx as u8) * 10,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ));
+        }
+        let goal = GoalSpec {
+            required: [10u16, 11, 12, 20, 21, 22]
+                .into_iter()
+                .map(|mg| ModRequirement {
+                    mod_group: mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                })
+                .collect(),
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let affixes = [10u16, 11, 20, 21, 22]
+            .into_iter()
+            .map(|mg| StartingAffixSpec {
+                mod_group: mg,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            })
+            .collect();
+        let mut pool = r1_base_pool(families, goal);
+        pool.keep_base = false;
+        pool.prices.exalted = 5_000.0;
+        pool.prices.greater_exalted = 10_000.0;
+        pool.prices.perfect_exalted = 20_000.0;
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "five_mod_base".to_owned(),
+            name_en: "5-Mod Base".to_owned(),
+            name_ru: "База с 5 модами".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes,
+            price: 5_000.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+        pool
+    }
+
+    #[test]
+    fn hub_stochastic_memory_overflow_routes_to_hub_monotone_in_max_states() {
+        // Codex P1 regression (`keep_base = false`, tight `max_memory_bytes`): once one more
+        // child-state slot appears, the upfront projection used to demand memory for it and drop
+        // `perfect_exalt` entirely (`max_states >= 10` -> `SearchLimitReached`). Hub-mode rows with
+        // a known/GOAL outcome must only reserve their own entries, register new states while the
+        // budget allows and route the rest to HUB; rows whose every outcome needs a new state
+        // (5-child annul at mem 3000/3144) stay atomic so they cannot starve the exalts.
+        let pool = hub_exalt_overflow_pool();
+        for (mem, max_cost) in [
+            (3_000usize, 125_000.0f64),
+            (3_144, 50_000.0),
+            (4_104, 50_000.0),
+        ] {
+            let mut prev_cost = f64::INFINITY;
+            for max_states in [9usize, 10, 11, 12, 13] {
+                let cfg = CraftSolveConfig {
+                    max_states,
+                    max_outcomes: 12_000_000,
+                    max_memory_bytes: mem,
+                    mc_rollouts: 32,
+                    sensitivity_pct: 0.0,
+                    use_neural_guide: false,
+                    ..CraftSolveConfig::default()
+                };
+                let bundle =
+                    solve_wand_craft_with_policies(&pool, &cfg, None).unwrap_or_else(|e| {
+                        panic!("mem={mem} max_states={max_states} must succeed, got {e:?}")
+                    });
+                let built = &bundle.built;
+                let actual_bytes = estimated_graph_memory_bytes(
+                    built.graph.states.len(),
+                    built.graph.outcomes.len(),
+                );
+                assert!(
+                    actual_bytes <= mem,
+                    "mem={mem} max_states={max_states}: actual_bytes={actual_bytes} exceeded cap"
+                );
+                let Some(pe_idx) = (0..built.graph.actions.len())
+                    .find(|&ai| built.action_id(ai) == Some("perfect_exalt"))
+                else {
+                    panic!(
+                        "mem={mem} max_states={max_states}: perfect_exalt must stay in the graph"
+                    );
+                };
+                let pe_outs = built.graph.action_outcomes(&built.graph.actions[pe_idx]);
+                assert!(
+                    pe_outs.iter().any(|o| o.next_state == GOAL_STATE),
+                    "mem={mem} max_states={max_states}: perfect_exalt must keep its GOAL outcome"
+                );
+                let u_cost = bundle.report.strategies[0].expected_cost;
+                assert!(
+                    u_cost.is_finite()
+                        && u_cost > 0.0
+                        && u_cost <= prev_cost + 1e-6
+                        && u_cost <= max_cost + 1e-6,
+                    "mem={mem} max_states={max_states}: cost must be finite, non-increasing and <= {max_cost}, got {u_cost} (prev {prev_cost})"
+                );
+                if let Some(lb) = built.lower_bound_cost {
+                    assert!(
+                        lb <= u_cost + 1e-6,
+                        "mem={mem} max_states={max_states} violated L <= U: L={lb:.6} > U={u_cost:.6}"
+                    );
+                }
+                prev_cost = u_cost;
+            }
+        }
+
+        // Codex P1: two distinct goal-satisfying keys coalesce into ONE `GOAL_STATE` entry, so the
+        // admission budget must count GOAL once (`1-of-[12, 43]` at 1520 B previously dropped
+        // `perfect_exalt` because the plan counted 2 outcomes = 1568 B).
+        let req = |mg: u16| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        for one_of in [false, true] {
+            let mut pool = hub_exalt_overflow_pool();
+            if one_of {
+                pool.goal.required.retain(|r| r.mod_group != 12);
+                pool.goal.groups = vec![AffixGroupReq {
+                    required_count: 1,
+                    requirements: vec![req(12), req(43)],
+                }];
+            }
+            let cfg = CraftSolveConfig {
+                max_states: 13,
+                max_outcomes: 12_000_000,
+                max_memory_bytes: 1_520,
+                mc_rollouts: 32,
+                sensitivity_pct: 0.0,
+                use_neural_guide: false,
+                ..CraftSolveConfig::default()
+            };
+            let bundle = solve_wand_craft_with_policies(&pool, &cfg, None)
+                .unwrap_or_else(|e| panic!("one_of={one_of} mem=1520 must succeed, got {e:?}"));
+            let built = &bundle.built;
+            assert!(
+                (0..built.graph.actions.len()).any(|ai| {
+                    built.action_id(ai) == Some("perfect_exalt")
+                        && built
+                            .graph
+                            .action_outcomes(&built.graph.actions[ai])
+                            .iter()
+                            .any(|o| o.next_state == GOAL_STATE)
+                }),
+                "one_of={one_of} mem=1520: perfect_exalt with GOAL outcome must stay in the graph"
+            );
+            let u_cost = bundle.report.strategies[0].expected_cost;
+            assert!(
+                u_cost.is_finite() && u_cost > 0.0,
+                "one_of={one_of}: expected finite cost, got {u_cost}"
+            );
+        }
     }
 }

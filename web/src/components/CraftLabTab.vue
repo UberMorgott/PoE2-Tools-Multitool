@@ -11,18 +11,32 @@ import {
   annotateTierRangesInText,
   computeSummaryDiff,
   deduplicateStrategies,
+  matchesModQuery,
   requiredIlvlForMod,
+  tierRollMax,
+  tierRollMin,
   type DeduplicatedStrategy,
 } from '../modSearch';
 import {
   buildHistoryTitle,
   buildInitialWizardProgress,
+  cloneCurrentItem,
   computeCatalogSig,
   deriveHistoryStatus,
   encodePersistedModRef,
+  encodePersistedStartItem,
+  isPendingDesecrateSpecial,
+  isSpecialAffix,
   remapPersistedGoal,
+  sanitizePersistedStartItem,
+  startAffixRollBounds,
+  stripStartItemMetadata,
+  type SanitizedStartItemResult,
 } from '../sessionPersistence';
 import type {
+  AffixSlot,
+  AffixSpecial,
+  BoneTier,
   BranchSummary,
   ClipboardMatchResponse,
   CraftEditorDraft,
@@ -30,6 +44,8 @@ import type {
   CraftHistoryProgressPayload,
   CraftHistoryStatus,
   CreateHistoryRequest,
+  CurrentAffixInput,
+  CurrentItemInput,
   CustomEntryOfferInput,
   EntryBreakEven,
   InitialCraftRestoreState,
@@ -38,6 +54,8 @@ import type {
   ModLangMode,
   PendingTradeSearch,
   PlanStep,
+  Provenance,
+  Rarity,
   ResultsSubTab,
   RuleProfile,
   SavedGoal,
@@ -84,7 +102,7 @@ const emit = defineEmits<{
   'check-trade': [payload: PendingTradeSearch];
   'solve-updated': [resp: SolveResponse | null];
   'clipboard-updated': [parsed: ClipboardMatchResponse];
-  'catalog-remapped': [];
+  'catalog-remapped': [persist?: boolean];
   'craft-draft-changed': [draft: CraftEditorDraft, immediate?: boolean];
   'history-create': [payload: Omit<CreateHistoryRequest, 'workspace' | 'snapshot_id'>];
   'wizard-progress-changed': [
@@ -95,11 +113,16 @@ const emit = defineEmits<{
   'active-history-cleared': [];
   'history-resumed': [historyId: string | null, draft: CraftEditorDraft];
   'solve-id-changed': [solveId: string | null];
+  'remove-custom-offer': [offerId: string];
+  'clear-custom-offers': [];
 }>();
 
 // Mode & Workbench layout state
 const workbenchView = ref<'editor' | 'results'>('editor');
 const craftMode = ref<'scratch' | 'continue'>('scratch');
+const continueSource = ref<'clipboard' | 'manual'>('clipboard');
+const manualStartItem = ref<CurrentItemInput | null>(null);
+const whiteBasePriceEx = ref<number | null>(null);
 const prefixCollapsed = ref(false);
 const suffixCollapsed = ref(false);
 const paramsExpanded = ref(false);
@@ -153,6 +176,26 @@ function onBudgetInput(ev: Event): void {
 
 function onBudgetBlur(): void {
   budget.value = normalizeBudget(budget.value);
+}
+
+function normalizeWhiteBasePrice(val: number | null | undefined): number | null {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function onWhiteBasePriceInput(ev: Event): void {
+  const raw = (ev.target as HTMLInputElement).value.trim();
+  if (raw === '') {
+    whiteBasePriceEx.value = null;
+    return;
+  }
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed)) {
+    whiteBasePriceEx.value = parsed;
+  }
+}
+
+function onWhiteBasePriceBlur(): void {
+  whiteBasePriceEx.value = normalizeWhiteBasePrice(whiteBasePriceEx.value);
 }
 const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
@@ -210,9 +253,15 @@ const isAstridSocketableClass = computed(() =>
   ASTRID_SOCKETABLE_CLASSES.has(activeClassId.value),
 );
 
-// Clipboard state
+// Clipboard & manual starting-base builder state
 const manualClipboardText = ref('');
 const clipboardError = ref('');
+const manualAffixSearch = ref('');
+const manualAffixModGroup = ref<number>(0);
+const manualAffixTier = ref<number>(1);
+const manualAffixRollText = ref('');
+const manualAffixProv = ref<Provenance>('Normal');
+const manualAffixError = ref('');
 
 // Solve results state
 const solving = ref(false);
@@ -241,8 +290,10 @@ const hoveredIconFailed = ref(false);
 let solveRequestId = 0;
 let activeSolveController: AbortController | null = null;
 const cachedTradeUrls = new Map<string, string>();
+let prevBaseIdToKey = new Map<number, string>();
 let prevGroupToFamilyKey = new Map<number, string>();
 let prevGroupTierToModId = new Map<string, string>();
+let preservedRawManualStartItem: CurrentItemInput | null = null;
 let hydrateDepth = 0;
 let suppressNextClassPreset = false;
 const isFlipping = ref(false);
@@ -404,15 +455,30 @@ const selectedReqMap = computed<Record<number, SolveModReqInput>>(() => {
   return map;
 });
 
+const activeStartItem = computed<CurrentItemInput | null>(() =>
+  continueSource.value === 'manual'
+    ? manualStartItem.value
+    : (props.liveClipboard?.starting_item ?? null),
+);
+
 const activeConcreteBases = computed<WandBaseDto[]>(() => {
   const bases = props.catalog?.bases ?? [];
   if (craftMode.value === 'continue') {
+    if (continueSource.value === 'manual') {
+      const baseId = activeStartItem.value?.base_id;
+      if (baseId != null) {
+        const matched = bases.find((b) => b.base_id === baseId);
+        if (matched) return [matched];
+      }
+      return [];
+    }
     const clip = props.liveClipboard;
+    const clipBaseId = activeStartItem.value?.base_id ?? clip?.matched_base_id;
     if (
-      clip?.matched_base_id != null &&
-      (!clip.detected_item_class || clip.detected_item_class === activeClassId.value)
+      clipBaseId != null &&
+      (!clip?.detected_item_class || clip.detected_item_class === activeClassId.value)
     ) {
-      const matched = bases.find((b) => b.base_id === clip.matched_base_id);
+      const matched = bases.find((b) => b.base_id === clipBaseId);
       if (matched) return [matched];
     }
     return [];
@@ -642,16 +708,661 @@ const minGoalIlvl = computed<number | null>(() => {
   return maxReq;
 });
 
+interface StartItemValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  prefixCount: number;
+  suffixCount: number;
+  fracturedCount: number;
+  craftedCount: number;
+  desecratedOrPendingCount: number;
+  pendingCount: number;
+}
+
+function pendingDesecrateBone(special: AffixSpecial | undefined): BoneTier | null {
+  return typeof special === 'object' && special !== null && 'PendingDesecrate' in special
+    ? special.PendingDesecrate.bone
+    : null;
+}
+
+function validateStartItem(
+  item: CurrentItemInput | null,
+  requireBase = false,
+): StartItemValidation {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  let prefixCount = 0;
+  let suffixCount = 0;
+  let fracturedCount = 0;
+  let craftedCount = 0;
+  let desecratedOrPendingCount = 0;
+  let pendingCount = 0;
+  let nonPutrefactionPendingCount = 0;
+  let putrefactionPendingCount = 0;
+
+  if (!item) {
+    return {
+      valid: false,
+      errors: ['Стартовый предмет не задан'],
+      warnings,
+      prefixCount,
+      suffixCount,
+      fracturedCount,
+      craftedCount,
+      desecratedOrPendingCount,
+      pendingCount,
+    };
+  }
+
+  const bases = props.catalog?.bases ?? [];
+  if (requireBase || item.base_id != null) {
+    if (item.base_id == null || !bases.some((b) => b.base_id === item.base_id)) {
+      errors.push('Выберите действительную базу предмета из текущего класса.');
+    }
+  }
+  if (
+    item.ilvl != null &&
+    (!Number.isFinite(item.ilvl) || !Number.isInteger(item.ilvl) || item.ilvl < 1 || item.ilvl > 100)
+  ) {
+    errors.push('Уровень предмета (ilvl) должен быть целым числом от 1 до 100.');
+  }
+  if (item.astrid_socketed && !isAstridSocketableClass.value) {
+    errors.push('Изобретательность Астрид недоступна для этого класса предмета.');
+  }
+  if (item.rarity === 'Unique') {
+    errors.push('Уникальные предметы нельзя докрафчивать.');
+  }
+
+  const seenGroups = new Set<number>();
+  const seenExcl = new Map<number, string>();
+
+  for (const a of item.affixes) {
+    if (isSpecialAffix(a)) {
+      const slot: AffixSlot = a.slot === 'Suffix' ? 'Suffix' : 'Prefix';
+      if (slot === 'Prefix') prefixCount += 1;
+      else suffixCount += 1;
+      if (isPendingDesecrateSpecial(a.special)) {
+        pendingCount += 1;
+        desecratedOrPendingCount += 1;
+        if (a.provenance === 'Fractured') {
+          errors.push('Нераскрытый мод Бездны не может быть расколотым.');
+        }
+        if (pendingDesecrateBone(a.special) === 'Putrefaction') {
+          putrefactionPendingCount += 1;
+        } else {
+          nonPutrefactionPendingCount += 1;
+        }
+      } else if (a.special === 'MarkOfAbyssalLord') {
+        craftedCount += 1;
+        if (a.provenance === 'Fractured') fracturedCount += 1;
+      }
+      if (a.rolled_value != null) {
+        errors.push('Специальный аффикс (нераскрытая Бездна / Метка) не может иметь числовой ролл.');
+      }
+      continue;
+    }
+
+    const fam = familyByGroup(a.mod_group);
+    if (!fam) {
+      errors.push(`Неизвестный аффикс #${a.mod_group} в текущем каталоге.`);
+      continue;
+    }
+    const label = formatLabel(fam.label_en, fam.label_ru, props.modLang);
+    if (seenGroups.has(fam.mod_group)) {
+      errors.push(`Дубликат аффикса «${label}».`);
+    } else {
+      seenGroups.add(fam.mod_group);
+    }
+
+    const excl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
+    for (const eg of excl) {
+      const prevLabel = seenExcl.get(eg);
+      if (prevLabel && prevLabel !== label) {
+        errors.push(`Взаимоисключающие моды: «${prevLabel}» и «${label}».`);
+      } else {
+        seenExcl.set(eg, label);
+      }
+    }
+
+    const tierObj = fam.tiers.find((t) => t.tier === a.tier);
+    if (!tierObj) {
+      errors.push(`Неизвестный тир T${a.tier} для «${label}».`);
+    } else if (a.rolled_value != null) {
+      if (!Number.isInteger(a.rolled_value)) {
+        errors.push(`Ролл «${label}» должен быть целым числом.`);
+      } else {
+        const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, a.provenance);
+        if (a.rolled_value < lo || a.rolled_value > hi) {
+          errors.push(`Ролл ${a.rolled_value} для «${label}» T${a.tier} вне диапазона (${lo}–${hi}).`);
+        }
+      }
+    }
+
+    if (item.base_id != null && fam.compatible_base_ids && !fam.compatible_base_ids.includes(item.base_id)) {
+      warnings.push(`Мод «${label}» не выпадает естественно на выбранной базе.`);
+    }
+
+    if (fam.slot === 'Prefix') prefixCount += 1;
+    else suffixCount += 1;
+    if (a.provenance === 'Fractured') fracturedCount += 1;
+    if (a.is_crafted || a.provenance === 'Essence') craftedCount += 1;
+    if (a.provenance === 'Desecrated') desecratedOrPendingCount += 1;
+  }
+
+  if (item.rarity === 'Normal') {
+    if (item.affixes.length > 0) {
+      errors.push('Обычный (Normal) предмет не может иметь модов (переключите на Волшебный или Редкий).');
+    }
+  } else if (item.rarity === 'Magic') {
+    if (prefixCount > 1 || suffixCount > 1) {
+      errors.push(
+        `Волшебный (Magic) предмет допускает максимум 1 префикс и 1 суффикс (сейчас ${prefixCount}П / ${suffixCount}С).`,
+      );
+    }
+    if (fracturedCount > 0) {
+      errors.push('Волшебный (Magic) предмет не может иметь расколотые (Fractured) моды — переключите на Редкий.');
+    }
+    if (desecratedOrPendingCount > 0) {
+      errors.push('Волшебный (Magic) предмет не может иметь осквернённые / нераскрытые моды Бездны — переключите на Редкий.');
+    }
+    const maxCraftedMagic = item.astrid_socketed && isAstridSocketableClass.value ? 2 : 1;
+    if (craftedCount > maxCraftedMagic) {
+      errors.push(
+        maxCraftedMagic === 2
+          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
+          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}).`,
+      );
+    }
+  } else if (item.rarity === 'Rare') {
+    if (prefixCount > 3 || suffixCount > 3) {
+      errors.push(
+        `Редкий (Rare) предмет допускает максимум 3 префикса и 3 суффикса (сейчас ${prefixCount}П / ${suffixCount}С).`,
+      );
+    }
+    if (fracturedCount > 1) {
+      errors.push(`На предмете может быть максимум 1 расколотый (Fractured) мод (сейчас ${fracturedCount}).`);
+    }
+    const maxCrafted = item.astrid_socketed && isAstridSocketableClass.value ? 2 : 1;
+    if (craftedCount > maxCrafted) {
+      errors.push(
+        maxCrafted === 2
+          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
+          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}). Включите Астрид для 2-го.`,
+      );
+    }
+    if (!item.corrupted && desecratedOrPendingCount > 1) {
+      errors.push(
+        `На неосквернённом предмете допускается максимум 1 осквернённый / нераскрытый мод Бездны (сейчас ${desecratedOrPendingCount}).`,
+      );
+    }
+  }
+
+  if (nonPutrefactionPendingCount > 1) {
+    errors.push(
+      `На предмете допускается не более 1 обычного нераскрытого мода Бездны (сейчас ${nonPutrefactionPendingCount}); 2+ нераскрытых слота возможны только с Разложением (Putrefaction) на осквернённом редком предмете.`,
+    );
+  }
+  if (putrefactionPendingCount > 0 && (item.rarity !== 'Rare' || !item.corrupted)) {
+    errors.push(
+      'Нераскрытые слоты Разложения (Putrefaction) допустимы только на осквернённом редком предмете.',
+    );
+  } else if (putrefactionPendingCount > 0 && nonPutrefactionPendingCount > 0) {
+    errors.push(
+      'При 2+ нераскрытых слотах все слоты должны иметь тип Разложения (Putrefaction), без смешивания с обычным нераскрытым модом Бездны.',
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    prefixCount,
+    suffixCount,
+    fracturedCount,
+    craftedCount,
+    desecratedOrPendingCount,
+    pendingCount,
+  };
+}
+
+const manualStartValidation = computed<StartItemValidation>(() =>
+  validateStartItem(manualStartItem.value, true),
+);
+
 const effectiveManualIlvlForHint = computed<number | null>(() => {
-  if (craftMode.value === 'continue' && props.liveClipboard?.parsed.item_level) {
-    return props.liveClipboard.parsed.item_level;
+  if (craftMode.value === 'continue') {
+    const startIlvl = activeStartItem.value?.ilvl;
+    if (startIlvl != null && Number.isFinite(startIlvl)) return startIlvl;
+    if (continueSource.value === 'clipboard' && props.liveClipboard?.parsed.item_level) {
+      return props.liveClipboard.parsed.item_level;
+    }
+    return null;
   }
   return autoIlvl.value ? null : ilvl.value;
 });
 
-const continueModeItemValid = computed(
-  () => craftMode.value === 'continue' && Boolean(props.liveClipboard?.can_use_as_start && props.liveClipboard.starting_item),
-);
+const continueModeItemValid = computed(() => {
+  if (craftMode.value !== 'continue') return false;
+  if (continueSource.value === 'manual') {
+    return manualStartValidation.value.valid;
+  }
+  // Clipboard items are already validated server-side (`can_use_as_start`).
+  return Boolean(props.liveClipboard?.can_use_as_start && activeStartItem.value);
+});
+
+function defaultManualStartIlvl(): number {
+  const goalLvl = minGoalIlvl.value;
+  if (goalLvl !== null && goalLvl > 0) {
+    return Math.max(1, Math.min(100, Math.round(goalLvl)));
+  }
+  return 81;
+}
+
+function createDefaultManualStartItem(cat: WandCatalogDto | null = props.catalog): CurrentItemInput {
+  const bases = cat?.bases ?? [];
+  const base = bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? bases[0] ?? null;
+  return {
+    rarity: 'Rare',
+    base_id: base?.base_id ?? null,
+    base_key: base?.id ?? null,
+    ilvl: defaultManualStartIlvl(),
+    affixes: [],
+    corrupted: false,
+    mirrored: false,
+    astrid_socketed: false,
+    has_open_augment_socket: false,
+    can_add_augment_socket: true,
+  };
+}
+
+function ensureManualStartItem(): CurrentItemInput {
+  if (!manualStartItem.value) {
+    manualStartItem.value = createDefaultManualStartItem();
+  }
+  return manualStartItem.value;
+}
+
+function switchContinueSource(src: 'clipboard' | 'manual'): void {
+  continueSource.value = src;
+  manualAffixError.value = '';
+  if (src === 'manual') {
+    ensureManualStartItem();
+  }
+}
+
+function openContinueTab(): void {
+  craftMode.value = 'continue';
+  if (continueSource.value === 'manual') {
+    ensureManualStartItem();
+  }
+}
+
+function copyClipboardToManualBuilder(): void {
+  const clip = props.liveClipboard;
+  if (!clip?.starting_item) return;
+  const cloned = cloneCurrentItem(clip.starting_item)!;
+  if (cloned.base_id == null && clip.matched_base_id != null) {
+    cloned.base_id = clip.matched_base_id;
+  }
+  if (cloned.ilvl == null) {
+    cloned.ilvl = clip.parsed.item_level ?? defaultManualStartIlvl();
+  }
+  if (props.catalog) {
+    const sanitized = sanitizePersistedStartItem(
+      cloned,
+      props.catalog,
+      isAstridSocketableClass.value,
+      true,
+    );
+    manualStartItem.value = sanitized.item ?? createDefaultManualStartItem();
+  } else {
+    manualStartItem.value = cloned;
+  }
+  manualAffixError.value = '';
+  preservedRawManualStartItem = null;
+  continueSource.value = 'manual';
+}
+
+function setManualStartRarity(rar: Rarity): void {
+  const item = ensureManualStartItem();
+  item.rarity = rar;
+  if (rar === 'Normal') {
+    item.affixes = [];
+  }
+  manualAffixError.value = '';
+}
+
+function onManualStartBaseChange(ev: Event): void {
+  const item = ensureManualStartItem();
+  const baseId = Number((ev.target as HTMLSelectElement).value);
+  const found = (props.catalog?.bases ?? []).find((b) => b.base_id === baseId);
+  item.base_id = found ? found.base_id : null;
+  item.base_key = found ? found.id : null;
+  manualAffixModGroup.value = 0;
+  manualAffixTier.value = 1;
+  manualAffixRollText.value = '';
+  manualAffixError.value = '';
+}
+
+function onManualStartIlvlInput(ev: Event): void {
+  const item = ensureManualStartItem();
+  const raw = Number((ev.target as HTMLInputElement).value);
+  if (Number.isFinite(raw)) {
+    item.ilvl = Math.max(1, Math.min(100, Math.round(raw)));
+  }
+}
+
+interface QuickStartGoalMod {
+  req: SolveModReqInput;
+  fam: WandModFamilyDto;
+}
+
+const quickStartGoalMods = computed<QuickStartGoalMod[]>(() => {
+  const out: QuickStartGoalMod[] = [];
+  const seen = new Set<number>();
+  const pushReq = (r: SolveModReqInput) => {
+    if (seen.has(r.mod_group)) return;
+    const fam = familyByGroup(r.mod_group);
+    if (!fam || !fam.tiers.length) return;
+    seen.add(r.mod_group);
+    out.push({ req: r, fam });
+  };
+  for (const r of required.value) pushReq(r);
+  for (const g of groups.value) {
+    for (const r of g.requirements) pushReq(r);
+  }
+  return out.slice(0, 6);
+});
+
+function bestTierForQuickStart(
+  fam: WandModFamilyDto,
+  req: SolveModReqInput,
+  baseId: number | null,
+  currentIlvl: number,
+) {
+  const baseCompat = fam.tiers.filter(
+    (t) => baseId == null || !t.compatible_base_ids || t.compatible_base_ids.includes(baseId),
+  );
+  const pool = baseCompat.length ? baseCompat : fam.tiers;
+  const inRange = pool.filter((t) => t.tier >= req.min_tier && t.tier <= req.max_tier);
+  const candidates = (inRange.length ? inRange : pool).slice().sort((a, b) => a.tier - b.tier);
+  const fitsIlvl = candidates.find((t) => t.ilvl_req <= currentIlvl);
+  return fitsIlvl ?? candidates[0] ?? fam.tiers[0];
+}
+
+function applyQuickStartPreset(entry: QuickStartGoalMod, kind: 'magic' | 'rare_fractured'): void {
+  const baseItem = ensureManualStartItem();
+  const baseId = baseItem.base_id ?? null;
+  const curIlvl = baseItem.ilvl ?? defaultManualStartIlvl();
+  const tierObj = bestTierForQuickStart(entry.fam, entry.req, baseId, curIlvl);
+  if (!tierObj) return;
+
+  const nextIlvl = Math.max(curIlvl, Math.min(100, tierObj.ilvl_req || 1));
+  let rolledVal: number | null = null;
+  if (entry.req.min_roll_value != null && Number.isInteger(entry.req.min_roll_value)) {
+    const lo = Math.min(tierRollMin(tierObj), tierRollMax(tierObj));
+    const hi = Math.max(tierRollMin(tierObj), tierRollMax(tierObj));
+    if (entry.req.min_roll_value >= lo && entry.req.min_roll_value <= hi) {
+      rolledVal = entry.req.min_roll_value;
+    }
+  }
+
+  const provenance: Provenance =
+    kind === 'rare_fractured'
+      ? 'Fractured'
+      : entry.fam.is_desecrated || tierObj.is_desecrated
+        ? 'Desecrated'
+        : tierObj.is_essence_only
+          ? 'Essence'
+          : 'Normal';
+
+  const candidate: CurrentItemInput = {
+    ...baseItem,
+    rarity: kind === 'magic' ? 'Magic' : 'Rare',
+    ilvl: nextIlvl,
+    corrupted: false,
+    mirrored: false,
+    astrid_socketed: false,
+    affixes: [
+      {
+        mod_group: entry.fam.mod_group,
+        tier: tierObj.tier,
+        roll_class: 0,
+        provenance,
+        rolled_value: rolledVal,
+        is_crafted: Boolean(tierObj.is_essence_only),
+        special: 'None',
+        slot: entry.fam.slot,
+        family_key: entry.fam.family_key,
+        tier_mod_id: tierObj.mod_id,
+      },
+    ],
+  };
+
+  const check = validateStartItem(candidate, true);
+  if (!check.valid) {
+    manualAffixError.value = check.errors[0] ?? 'Недопустимая комбинация стартового предмета.';
+    return;
+  }
+  manualStartItem.value = candidate;
+  manualAffixError.value = '';
+}
+
+const manualEligibleFamilies = computed<WandModFamilyDto[]>(() => {
+  const fams = props.catalog?.families ?? [];
+  const item = manualStartItem.value;
+  const baseId = item?.base_id ?? null;
+  const existingGroups = new Set<number>();
+  const existingExcl = new Set<number>();
+  for (const a of item?.affixes ?? []) {
+    if (isSpecialAffix(a)) continue;
+    existingGroups.add(a.mod_group);
+    const f = familyByGroup(a.mod_group);
+    if (f) {
+      for (const eg of f.exclusion_groups.length ? f.exclusion_groups : [f.mod_group]) {
+        existingExcl.add(eg);
+      }
+    }
+  }
+  const q = manualAffixSearch.value.trim();
+  return fams.filter((f) => {
+    if (existingGroups.has(f.mod_group)) return false;
+    const excl = f.exclusion_groups.length ? f.exclusion_groups : [f.mod_group];
+    if (excl.some((eg) => existingExcl.has(eg))) return false;
+    if (baseId != null && f.compatible_base_ids && !f.compatible_base_ids.includes(baseId)) {
+      return false;
+    }
+    return !q || matchesModQuery(f, q);
+  });
+});
+
+const manualSelectedFamilyTiers = computed(() => {
+  if (!manualAffixModGroup.value) return [];
+  const fam = familyByGroup(manualAffixModGroup.value);
+  if (!fam) return [];
+  const baseId = manualStartItem.value?.base_id ?? null;
+  const compat = fam.tiers.filter(
+    (t) => baseId == null || !t.compatible_base_ids || t.compatible_base_ids.includes(baseId),
+  );
+  return compat.length ? compat : fam.tiers;
+});
+
+function onManualAffixFamilyChange(): void {
+  const tiers = manualSelectedFamilyTiers.value;
+  manualAffixTier.value = tiers[0]?.tier ?? 1;
+  manualAffixRollText.value = '';
+  manualAffixError.value = '';
+  const fam = familyByGroup(manualAffixModGroup.value);
+  if (fam?.is_desecrated && manualAffixProv.value === 'Normal') {
+    manualAffixProv.value = 'Desecrated';
+  } else if (
+    fam &&
+    fam.tiers.length > 0 &&
+    fam.tiers.every((t) => t.is_essence_only) &&
+    manualAffixProv.value === 'Normal'
+  ) {
+    manualAffixProv.value = 'Essence';
+  }
+}
+
+function addManualStartAffix(): void {
+  if (!manualAffixModGroup.value) return;
+  const item = ensureManualStartItem();
+  const fam = familyByGroup(manualAffixModGroup.value);
+  if (!fam || !fam.tiers.length) return;
+  const tiers = manualSelectedFamilyTiers.value;
+  const tierObj = tiers.find((t) => t.tier === manualAffixTier.value) ?? tiers[0] ?? fam.tiers[0];
+  if (!tierObj) return;
+
+  const rawRoll = manualAffixRollText.value.trim();
+  let rolledValue: number | null = null;
+  if (rawRoll !== '') {
+    if (!/^-?\d+$/.test(rawRoll)) {
+      manualAffixError.value = 'Ролл аффикса должен быть целым числом.';
+      return;
+    }
+    const parsed = Number(rawRoll);
+    const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, manualAffixProv.value);
+    if (parsed < lo || parsed > hi) {
+      manualAffixError.value = `Ролл ${parsed} вне диапазона T${tierObj.tier} (${lo}–${hi}).`;
+      return;
+    }
+    rolledValue = parsed;
+  }
+
+  const nextRarity: Rarity =
+    item.rarity === 'Normal'
+      ? manualAffixProv.value === 'Fractured' || manualAffixProv.value === 'Desecrated'
+        ? 'Rare'
+        : 'Magic'
+      : item.rarity;
+
+  const nextAffix: CurrentAffixInput = {
+    mod_group: fam.mod_group,
+    tier: tierObj.tier,
+    roll_class: 0,
+    provenance: manualAffixProv.value,
+    rolled_value: rolledValue,
+    is_crafted: manualAffixProv.value === 'Essence' || Boolean(tierObj.is_essence_only),
+    special: 'None',
+    slot: fam.slot,
+    family_key: fam.family_key,
+    tier_mod_id: tierObj.mod_id,
+  };
+
+  item.rarity = nextRarity;
+  item.affixes.push(nextAffix);
+  manualAffixModGroup.value = 0;
+  manualAffixTier.value = 1;
+  manualAffixRollText.value = '';
+  manualAffixError.value = '';
+}
+
+function canAddPendingDesecrate(slot: AffixSlot): boolean {
+  const item = manualStartItem.value;
+  if (!item || item.rarity !== 'Rare') return false;
+  const v = manualStartValidation.value;
+  if (!item.corrupted && v.desecratedOrPendingCount >= 1) return false;
+  return slot === 'Prefix' ? v.prefixCount < 3 : v.suffixCount < 3;
+}
+
+function normalizePendingBonesForCorrupted(item: CurrentItemInput): void {
+  if (item.corrupted) return;
+  const pending = item.affixes.filter((a) => isPendingDesecrateSpecial(a.special));
+  if (pending.length === 1 && pendingDesecrateBone(pending[0].special) === 'Putrefaction') {
+    pending[0].special = { PendingDesecrate: { bone: 'Preserved', lich: 'None' } };
+  }
+}
+
+function onManualStartCorruptedChange(): void {
+  if (!manualStartItem.value) return;
+  normalizePendingBonesForCorrupted(manualStartItem.value);
+}
+
+function addPendingDesecrateAffix(slot: AffixSlot): void {
+  if (!canAddPendingDesecrate(slot)) return;
+  const item = ensureManualStartItem();
+  const usePutrefaction = Boolean(item.corrupted);
+  if (usePutrefaction) {
+    for (const a of item.affixes) {
+      if (isPendingDesecrateSpecial(a.special)) {
+        a.special = { PendingDesecrate: { bone: 'Putrefaction', lich: 'None' } };
+      }
+    }
+  }
+  item.affixes.push({
+    mod_group: 65535,
+    tier: 1,
+    roll_class: 0,
+    provenance: 'Desecrated',
+    rolled_value: null,
+    is_crafted: false,
+    special: {
+      PendingDesecrate: { bone: usePutrefaction ? 'Putrefaction' : 'Preserved', lich: 'None' },
+    },
+    slot,
+  });
+  manualAffixError.value = '';
+}
+
+function toggleManualAffixFractured(idx: number): void {
+  const item = manualStartItem.value;
+  if (!item || item.rarity !== 'Rare') return;
+  const target = item.affixes[idx];
+  if (!target || isPendingDesecrateSpecial(target.special)) return;
+  const fallbackProv = (a: CurrentAffixInput): Provenance => {
+    if (a.special === 'MarkOfAbyssalLord') return 'Essence';
+    if (familyByGroup(a.mod_group)?.is_desecrated) return 'Desecrated';
+    return a.is_crafted ? 'Essence' : 'Normal';
+  };
+  if (target.provenance === 'Fractured') {
+    target.provenance = fallbackProv(target);
+  } else {
+    for (const a of item.affixes) {
+      if (a.provenance === 'Fractured') {
+        a.provenance = fallbackProv(a);
+      }
+    }
+    target.provenance = 'Fractured';
+  }
+}
+
+function removeManualStartAffix(idx: number): void {
+  if (!manualStartItem.value) return;
+  manualStartItem.value.affixes.splice(idx, 1);
+  normalizePendingBonesForCorrupted(manualStartItem.value);
+  manualAffixError.value = '';
+}
+
+function clearManualStartAffixes(): void {
+  if (!manualStartItem.value) return;
+  manualStartItem.value.affixes = [];
+  manualAffixError.value = '';
+}
+
+function manualAffixSlot(a: CurrentAffixInput): AffixSlot {
+  if (a.slot === 'Prefix' || a.slot === 'Suffix') return a.slot;
+  return familyByGroup(a.mod_group)?.slot ?? 'Prefix';
+}
+
+function manualAffixDisplayName(a: CurrentAffixInput): string {
+  if (isPendingDesecrateSpecial(a.special)) {
+    if (pendingDesecrateBone(a.special) === 'Putrefaction') {
+      return a.slot === 'Suffix'
+        ? 'Нераскрытый суффикс (Разложение)'
+        : 'Нераскрытый префикс (Разложение)';
+    }
+    return a.slot === 'Suffix'
+      ? 'Нераскрытый осквернённый суффикс (Бездна)'
+      : 'Нераскрытый осквернённый префикс (Бездна)';
+  }
+  if (a.special === 'MarkOfAbyssalLord') {
+    return formatLabel('Mark of the Abyssal Lord', 'Метка повелителя Бездны', props.modLang);
+  }
+  const fam = familyByGroup(a.mod_group);
+  return fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `Мод #${a.mod_group}`;
+}
 
 function setActiveSolveId(id: string | null): void {
   if (activeSolveId.value === id) return;
@@ -918,16 +1629,41 @@ function applyClassPreset(endgame: boolean, autoSolve = true): void {
 }
 
 function snapshotCatalogIndex(cat: WandCatalogDto): void {
+  const b2k = new Map<number, string>();
   const g2k = new Map<number, string>();
   const gt2m = new Map<string, string>();
+  for (const b of cat.bases) {
+    b2k.set(b.base_id, b.id);
+  }
   for (const f of cat.families) {
     g2k.set(f.mod_group, f.family_key);
     for (const t of f.tiers) {
       gt2m.set(`${f.mod_group}:${t.tier}`, t.mod_id);
     }
   }
+  prevBaseIdToKey = b2k;
   prevGroupToFamilyKey = g2k;
   prevGroupTierToModId = gt2m;
+}
+
+function formatManualStartRemapWarning(res: SanitizedStartItemResult): string {
+  if (res.baseUnmatched && res.droppedAffixes > 0) {
+    return `Каталог обновлён: база стартового предмета (${res.unmatchedBaseKey ?? 'неизвестна'}) не найдена и ${res.droppedAffixes} мод(ов) отсутствуют в новом каталоге. Исходный черновик базы сохранён без перезаписи до вашей явной правки.`;
+  }
+  if (res.baseUnmatched) {
+    return `Каталог обновлён: база стартового предмета (${res.unmatchedBaseKey ?? 'неизвестна'}) не найдена в новом каталоге. Исходный черновик базы сохранён без перезаписи до вашей явной правки — выберите базу вручную.`;
+  }
+  if (res.droppedAffixes > 0) {
+    return `Каталог обновлён: часть модов стартового предмета (${res.droppedAffixes}) отсутствует в новом каталоге и была скрыта. Исходный черновик базы сохранён без перезаписи до вашей явной правки.`;
+  }
+  return '';
+}
+
+function joinNotices(...parts: Array<string | null | undefined>): string {
+  return parts
+    .map((p) => (p ?? '').trim())
+    .filter(Boolean)
+    .join(' ');
 }
 
 function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEditorDraft {
@@ -966,16 +1702,39 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     results_tab: resultsTab.value,
     selected_strategy_kind: selectedStrategyKind.value,
     manual_clipboard_text: manualClipboardText.value,
+    continue_source: continueSource.value,
+    manual_start_item: preservedRawManualStartItem
+      ? cloneCurrentItem(preservedRawManualStartItem)
+      : encodePersistedStartItem(manualStartItem.value, cat),
+    white_base_price_ex: normalizeWhiteBasePrice(whiteBasePriceEx.value),
   };
 }
 
 function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   const remapped = remapPersistedGoal(draft, cat);
   craftMode.value = draft.craft_mode === 'continue' ? 'continue' : 'scratch';
+  continueSource.value = draft.continue_source === 'manual' ? 'manual' : 'clipboard';
   autoBase.value = typeof draft.auto_base === 'boolean' ? draft.auto_base : true;
   autoIlvl.value = typeof draft.auto_ilvl === 'boolean' ? draft.auto_ilvl : true;
   selectedBaseKeys.value = remapped.selectedBaseKeys;
   ilvl.value = Number.isFinite(draft.ilvl) ? Math.max(1, Math.min(100, Math.round(draft.ilvl))) : 82;
+  whiteBasePriceEx.value = normalizeWhiteBasePrice(draft.white_base_price_ex);
+  const classSupportsAstrid = ASTRID_SOCKETABLE_CLASSES.has(
+    cat.item_class_id || activeClassId.value,
+  );
+  const sanitizedManual = sanitizePersistedStartItem(
+    draft.manual_start_item,
+    cat,
+    classSupportsAstrid,
+    remapped.exactMatch,
+  );
+  const lossyManual = sanitizedManual.droppedAffixes > 0 || sanitizedManual.baseUnmatched;
+  preservedRawManualStartItem = lossyManual ? cloneCurrentItem(draft.manual_start_item) : null;
+  const manualStartWarning = formatManualStartRemapWarning(sanitizedManual);
+  manualStartItem.value =
+    sanitizedManual.item ??
+    (continueSource.value === 'manual' ? createDefaultManualStartItem(cat) : null);
+  manualAffixError.value = '';
   required.value = remapped.required;
   groups.value = remapped.groups;
   orPickingTarget.value = null;
@@ -1015,7 +1774,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   resultsTab.value = validSubTabs.includes(draft.results_tab) ? draft.results_tab : 'wizard';
   selectedStrategyKind.value = draft.selected_strategy_kind ?? 'Cheapest';
   manualClipboardText.value = typeof draft.manual_clipboard_text === 'string' ? draft.manual_clipboard_text : '';
-  return remapped;
+  return { ...remapped, manualStartWarning };
 }
 
 function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatalogDto): void {
@@ -1052,18 +1811,26 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
       wizardRestoreSeq.value += 1;
       solveRunId.value += 1;
       workbenchView.value = 'results';
+      if (remapped.manualStartWarning) {
+        persistenceNotice.value = remapped.manualStartWarning;
+      }
       emit('solve-updated', solveResult.value);
     } else if (!remapped.exactMatch) {
       workbenchView.value = 'editor';
-      persistenceNotice.value = remapped.notice;
+      persistenceNotice.value = joinNotices(remapped.notice, remapped.manualStartWarning);
       resetSolveState(Boolean(state.activeHistoryId));
     } else if (hist && hist.catalog_sig !== currentSig) {
       workbenchView.value = 'editor';
-      persistenceNotice.value =
-        'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».';
+      persistenceNotice.value = joinNotices(
+        'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».',
+        remapped.manualStartWarning,
+      );
       resetSolveState(Boolean(state.activeHistoryId));
     } else {
       workbenchView.value = 'editor';
+      if (remapped.manualStartWarning) {
+        persistenceNotice.value = remapped.manualStartWarning;
+      }
     }
   } finally {
     endHydrateOnNextTick();
@@ -1119,15 +1886,22 @@ function applyServerSession(state: InitialCraftRestoreState): void {
       wizardRestoreSeq.value += 1;
       solveRunId.value += 1;
       workbenchView.value = 'results';
+      if (remapped.manualStartWarning) {
+        persistenceNotice.value = remapped.manualStartWarning;
+      }
       emit('solve-updated', solveResult.value);
     } else {
       workbenchView.value = 'editor';
       resetSolveState(false);
       if (!remapped.exactMatch) {
-        persistenceNotice.value = remapped.notice;
+        persistenceNotice.value = joinNotices(remapped.notice, remapped.manualStartWarning);
       } else if (hist && hist.catalog_sig !== currentSig) {
-        persistenceNotice.value =
-          'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».';
+        persistenceNotice.value = joinNotices(
+          'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».',
+          remapped.manualStartWarning,
+        );
+      } else if (remapped.manualStartWarning) {
+        persistenceNotice.value = remapped.manualStartWarning;
       }
     }
   } finally {
@@ -1170,14 +1944,19 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
       solveRunId.value += 1;
       resultsTab.value = 'wizard';
       workbenchView.value = 'results';
+      if (remapped.manualStartWarning) {
+        persistenceNotice.value = remapped.manualStartWarning;
+      }
       emit('solve-updated', solveResult.value);
       resumedId = entry.id;
     } else {
       workbenchView.value = 'editor';
       resetSolveState(false);
-      persistenceNotice.value =
+      persistenceNotice.value = joinNotices(
         remapped?.notice ||
-        'Каталог изменился с момента создания этой записи истории. Целевые моды перенесены, а устаревший кэш плана и шаги Мастера сброшены (запись в истории сохранена без изменений).';
+          'Каталог изменился с момента создания этой записи истории. Целевые моды перенесены, а устаревший кэш плана и шаги Мастера сброшены (запись в истории сохранена без изменений).',
+        remapped?.manualStartWarning,
+      );
       resumedId = null;
     }
   } finally {
@@ -1214,11 +1993,16 @@ watch(
         return;
       }
       const loadedClass = cat.item_class_id ?? 'Wand';
+      preservedRawManualStartItem = null;
+      manualStartItem.value = null;
+      manualAffixModGroup.value = 0;
+      manualAffixError.value = '';
       if (
         props.liveClipboard?.can_use_as_start === true &&
         props.liveClipboard?.detected_item_class === loadedClass
       ) {
         craftMode.value = 'continue';
+        continueSource.value = 'clipboard';
       } else {
         craftMode.value = 'scratch';
       }
@@ -1251,71 +2035,135 @@ watch(
     }
 
     if (catalogSigChanged) {
-      const hadActivePlan = solveResult.value !== null || lastSolvedRequest.value !== null;
-      const remapReq = (r: SolveModReqInput): SolveModReqInput | null => {
-        const fKey = prevGroupToFamilyKey.get(r.mod_group);
-        if (!fKey) return null;
-        const nextFam = cat.families.find((f) => f.family_key === fKey);
-        if (!nextFam) return null;
-        const minModId = prevGroupTierToModId.get(`${r.mod_group}:${r.min_tier}`);
-        const maxModId = prevGroupTierToModId.get(`${r.mod_group}:${r.max_tier}`);
-        const nextMinTier =
-          (minModId ? nextFam.tiers.find((t) => t.mod_id === minModId)?.tier : undefined) ??
-          Math.min(r.min_tier, nextFam.tiers.length);
-        const nextMaxTier =
-          (maxModId ? nextFam.tiers.find((t) => t.mod_id === maxModId)?.tier : undefined) ??
-          Math.min(r.max_tier, nextFam.tiers.length);
-        return {
-          mod_group: nextFam.mod_group,
-          min_tier: Math.max(1, Math.min(nextMinTier, nextMaxTier)),
-          max_tier: Math.max(1, Math.max(nextMinTier, nextMaxTier)),
-          min_roll_value: r.min_roll_value,
-        };
-      };
-
-      resetSolveState(false);
-      craftMode.value = 'scratch';
-      orPickingTarget.value = null;
-      workbenchView.value = 'editor';
-      emit('catalog-remapped');
-
-      let dropped = 0;
-      const nextReq: SolveModReqInput[] = [];
-      for (const r of required.value) {
-        const mapped = remapReq(r);
-        if (mapped) nextReq.push(mapped);
-        else dropped += 1;
-      }
-      required.value = nextReq;
-
-      groups.value = groups.value
-        .map((g) => {
-          const reqs = g.requirements
-            .map((r) => {
-              const m = remapReq(r);
-              if (!m) dropped += 1;
-              return m;
-            })
-            .filter((m): m is SolveModReqInput => m !== null);
+      hydrateDepth += 1;
+      try {
+        const hadActivePlan = solveResult.value !== null || lastSolvedRequest.value !== null;
+        const remapReq = (r: SolveModReqInput): SolveModReqInput | null => {
+          const fKey = prevGroupToFamilyKey.get(r.mod_group);
+          if (!fKey) return null;
+          const nextFam = cat.families.find((f) => f.family_key === fKey);
+          if (!nextFam) return null;
+          const minModId = prevGroupTierToModId.get(`${r.mod_group}:${r.min_tier}`);
+          const maxModId = prevGroupTierToModId.get(`${r.mod_group}:${r.max_tier}`);
+          const nextMinTier =
+            (minModId ? nextFam.tiers.find((t) => t.mod_id === minModId)?.tier : undefined) ??
+            Math.min(r.min_tier, nextFam.tiers.length);
+          const nextMaxTier =
+            (maxModId ? nextFam.tiers.find((t) => t.mod_id === maxModId)?.tier : undefined) ??
+            Math.min(r.max_tier, nextFam.tiers.length);
           return {
-            required_count: Math.min(g.required_count, reqs.length),
-            requirements: reqs,
+            mod_group: nextFam.mod_group,
+            min_tier: Math.max(1, Math.min(nextMinTier, nextMaxTier)),
+            max_tier: Math.max(1, Math.max(nextMinTier, nextMaxTier)),
+            min_roll_value: r.min_roll_value,
           };
-        })
-        .filter((g) => g.requirements.length > 0 && g.required_count > 0);
+        };
 
-      if (dropped > 0) {
-        solveError.value = `Каталог обновлён: часть выбранных модов (${dropped}) отсутствует в новом снимке и была снята.`;
-      } else if (hadActivePlan) {
-        persistenceNotice.value =
-          'Каталог игры обновлён (изменились ID баз или модов) — прежний расчёт и шаги Мастера сброшены. Нажмите «Рассчитать оптимальный крафт».';
+        let lossyManualRemap = false;
+        let manualStartWarning = '';
+        const sourceManual = preservedRawManualStartItem ?? manualStartItem.value;
+        if (sourceManual) {
+          // Never re-enrich preservedRawManualStartItem from prev* maps, which belong to an intermediate catalog.
+          const enriched: CurrentItemInput = preservedRawManualStartItem
+            ? cloneCurrentItem(preservedRawManualStartItem)!
+            : {
+                ...sourceManual,
+                base_key:
+                  sourceManual.base_key ||
+                  (sourceManual.base_id != null
+                    ? (prevBaseIdToKey.get(sourceManual.base_id) ?? null)
+                    : null),
+                affixes: sourceManual.affixes.map((a) =>
+                  isSpecialAffix(a)
+                    ? { ...a }
+                    : {
+                        ...a,
+                        family_key: a.family_key || prevGroupToFamilyKey.get(a.mod_group) || null,
+                        tier_mod_id:
+                          a.tier_mod_id ||
+                          prevGroupTierToModId.get(`${a.mod_group}:${a.tier}`) ||
+                          null,
+                      },
+                ),
+              };
+          const sanitized = sanitizePersistedStartItem(
+            enriched,
+            cat,
+            ASTRID_SOCKETABLE_CLASSES.has(cat.item_class_id || activeClassId.value),
+            false,
+          );
+          lossyManualRemap = sanitized.droppedAffixes > 0 || sanitized.baseUnmatched;
+          preservedRawManualStartItem = lossyManualRemap ? cloneCurrentItem(enriched) : null;
+          manualStartWarning = formatManualStartRemapWarning(sanitized);
+          manualStartItem.value = sanitized.item;
+        }
+
+        resetSolveState(false);
+        if (continueSource.value !== 'manual' || !manualStartItem.value) {
+          craftMode.value = 'scratch';
+        }
+        orPickingTarget.value = null;
+        workbenchView.value = 'editor';
+        emit('catalog-remapped', !lossyManualRemap);
+
+        let dropped = 0;
+        const nextReq: SolveModReqInput[] = [];
+        for (const r of required.value) {
+          const mapped = remapReq(r);
+          if (mapped) nextReq.push(mapped);
+          else dropped += 1;
+        }
+        required.value = nextReq;
+
+        groups.value = groups.value
+          .map((g) => {
+            const reqs = g.requirements
+              .map((r) => {
+                const m = remapReq(r);
+                if (!m) dropped += 1;
+                return m;
+              })
+              .filter((m): m is SolveModReqInput => m !== null);
+            return {
+              required_count: Math.min(g.required_count, reqs.length),
+              requirements: reqs,
+            };
+          })
+          .filter((g) => g.requirements.length > 0 && g.required_count > 0);
+
+        if (dropped > 0) {
+          solveError.value = `Каталог обновлён: часть выбранных модов (${dropped}) отсутствует в новом снимке и была снята.`;
+        }
+        const planNotice =
+          dropped === 0 && hadActivePlan
+            ? 'Каталог игры обновлён (изменились ID баз или модов) — прежний расчёт и шаги Мастера сброшены. Нажмите «Рассчитать оптимальный крафт».'
+            : '';
+        const combinedNotice = joinNotices(manualStartWarning, planNotice);
+        if (combinedNotice) {
+          persistenceNotice.value = combinedNotice;
+        }
+        if (!lossyManualRemap) {
+          emit('craft-draft-changed', buildEditorDraft(cat), false);
+        }
+      } finally {
+        endHydrateOnNextTick();
       }
-      emit('craft-draft-changed', buildEditorDraft(cat), false);
     }
 
     snapshotCatalogIndex(cat);
   },
   { immediate: true },
+);
+
+watch(
+  manualStartItem,
+  () => {
+    if (!props.sessionReady || !initializedDefaults.value || hydrateDepth > 0) {
+      return;
+    }
+    preservedRawManualStartItem = null;
+  },
+  { deep: true },
 );
 
 watch(
@@ -1349,6 +2197,9 @@ watch(
     resultsTab,
     selectedStrategyKind,
     manualClipboardText,
+    continueSource,
+    manualStartItem,
+    whiteBasePriceEx,
   ],
   () => {
     if (!props.sessionReady || !initializedDefaults.value || hydrateDepth > 0 || !props.catalog) {
@@ -1857,6 +2708,7 @@ async function parseManualClipboard(): Promise<void> {
     emit('clipboard-updated', res);
     if (res.can_use_as_start) {
       craftMode.value = 'continue';
+      continueSource.value = 'clipboard';
     }
   } catch (err) {
     clipboardError.value = err instanceof Error ? err.message : String(err);
@@ -1865,23 +2717,45 @@ async function parseManualClipboard(): Promise<void> {
 
 function buildSolveRequest(): SolveRequest {
   const isContinue = continueModeItemValid.value;
-  const clipItem = isContinue ? props.liveClipboard!.starting_item : null;
-  const effectiveIlvl =
-    isContinue && props.liveClipboard?.parsed.item_level
-      ? props.liveClipboard.parsed.item_level
-      : ilvl.value;
+  const startItem =
+    isContinue && activeStartItem.value ? stripStartItemMetadata(activeStartItem.value) : null;
+  const effectiveIlvl = isContinue
+    ? (startItem?.ilvl ??
+      (continueSource.value === 'clipboard'
+        ? (props.liveClipboard?.parsed.item_level ?? ilvl.value)
+        : ilvl.value))
+    : ilvl.value;
+
+  const matchedStartBase =
+    isContinue && startItem?.base_id != null
+      ? (props.catalog?.bases.find((b) => b.base_id === startItem.base_id) ?? null)
+      : null;
+  const allowedBaseKeys = isContinue
+    ? matchedStartBase
+      ? [matchedStartBase.id]
+      : [...selectedBaseKeys.value]
+    : autoBase.value
+      ? []
+      : [...selectedBaseKeys.value];
+  const allowedBaseIds = isContinue
+    ? matchedStartBase
+      ? [matchedStartBase.base_id]
+      : [...selectedBaseIds.value]
+    : autoBase.value
+      ? []
+      : [...selectedBaseIds.value];
 
   return {
     item_class: activeClassId.value,
-    allowed_base_keys: !isContinue && autoBase.value ? [] : [...selectedBaseKeys.value],
-    allowed_base_ids: !isContinue && autoBase.value ? [] : [...selectedBaseIds.value],
+    allowed_base_keys: allowedBaseKeys,
+    allowed_base_ids: allowedBaseIds,
     ilvl: effectiveIlvl,
     required: required.value.map((r) => ({ ...r })),
     groups: groups.value.map((g) => ({
       required_count: g.required_count,
       requirements: g.requirements.map((r) => ({ ...r })),
     })),
-    current_item: clipItem,
+    current_item: startItem,
     entry_offers: props.customEntryOffers,
     budget: normalizeBudget(budget.value),
     budget_unit: budgetUnit.value,
@@ -1889,6 +2763,7 @@ function buildSolveRequest(): SolveRequest {
       Number.isFinite(salvageGoodMissEx.value) && salvageGoodMissEx.value > 0
         ? salvageGoodMissEx.value
         : 0,
+    white_base_price_ex: !isContinue ? normalizeWhiteBasePrice(whiteBasePriceEx.value) : null,
     trade_time_penalty: (speedPriority.value / 100) * 8.0,
     sensitivity_pct: 0.2,
     allow_homogenising: allowLegacy.value,
@@ -1930,7 +2805,9 @@ function handleStartSolve(): void {
   }
   if (craftMode.value === 'continue' && !continueModeItemValid.value) {
     solveError.value =
-      'В режиме докрафта вставьте свой предмет через Ctrl+C (или переключитесь на режим «С нуля»).';
+      continueSource.value === 'manual'
+        ? (manualStartValidation.value.errors[0] ?? 'Проверьте параметры предмета в «Конструкторе базы».')
+        : 'В режиме докрафта вставьте свой предмет через Ctrl+C, соберите его в «Конструкторе базы» или переключитесь на «С нуля».';
     return;
   }
   focusedWizardStep.value = null;
@@ -1971,7 +2848,9 @@ async function runSolve(
   }
   if (!explicitRequest && craftMode.value === 'continue' && !continueModeItemValid.value) {
     solveError.value =
-      'В режиме докрафта вставьте свой предмет через Ctrl+C (или переключитесь на режим «С нуля»).';
+      continueSource.value === 'manual'
+        ? (manualStartValidation.value.errors[0] ?? 'Проверьте параметры предмета в «Конструкторе базы».')
+        : 'В режиме докрафта вставьте свой предмет через Ctrl+C, соберите его в «Конструкторе базы» или переключитесь на «С нуля».';
     return;
   }
   activeSolveController?.abort();
@@ -2084,6 +2963,14 @@ defineExpose({
   prepareHistoryResume,
   applyPreparedHistoryResume,
   applyServerSession,
+  hasProtectedManualStartItem: () =>
+    craftMode.value === 'continue' &&
+    continueSource.value === 'manual' &&
+    manualStartItem.value !== null,
+  openClipboardSource: () => {
+    craftMode.value = 'continue';
+    continueSource.value = 'clipboard';
+  },
   getCurrentDraft: () => buildEditorDraft(props.catalog),
   flushPendingProgress: () => {
     wizardRef.value?.flushPendingProgress();
@@ -2879,13 +3766,20 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             type="button"
             class="seg-btn"
             :class="{ active: craftMode === 'continue' }"
-            @click="craftMode = 'continue'"
+            @click="openContinueTab"
           >
-            Докрафтить (Ctrl+C)
+            Докрафтить (Ctrl+C / База)
             <span
-              v-if="liveClipboard?.can_use_as_start"
+              v-if="
+                liveClipboard?.can_use_as_start ||
+                (continueSource === 'manual' && manualStartValidation.valid)
+              "
               class="clip-ready-dot"
-              title="Предмет из буфера готов"
+              :title="
+                continueSource === 'manual' && manualStartValidation.valid
+                  ? 'Стартовая база в конструкторе готова'
+                  : 'Предмет из буфера готов'
+              "
             />
           </button>
         </div>
@@ -3000,77 +3894,428 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
       <!-- SHARED ITEM COLUMN (Center in Editor Mode, Docked Left Sidebar in Results Mode — NEVER UNMOUNTS!) -->
       <div class="stage-item-col" :class="{ 'stage-item-col--docked': workbenchView === 'results' }">
-        <!-- Continue Mode (Ctrl+C) Card (Editor Mode only) -->
+        <!-- Continue Mode (Ctrl+C / Manual Starting-Base Builder) Card (Editor Mode only) -->
         <section
           v-if="workbenchView === 'editor' && craftMode === 'continue'"
           class="panel copilot-mode-panel"
         >
-          <div class="panel-header" style="margin-bottom: 6px; padding-bottom: 5px">
-            <h3 style="font-size: 0.88rem">Предмет для докрафта (Ctrl+C)</h3>
+          <div class="panel-header mb-header-row">
+            <div class="segmented-mode segmented-mode--compact" role="tablist" aria-label="Источник стартового предмета">
+              <button
+                type="button"
+                class="seg-btn seg-btn--sm"
+                :class="{ active: continueSource === 'clipboard' }"
+                @click="switchContinueSource('clipboard')"
+              >
+                Из игры (Ctrl+C)
+              </button>
+              <button
+                type="button"
+                class="seg-btn seg-btn--sm"
+                :class="{ active: continueSource === 'manual' }"
+                @click="switchContinueSource('manual')"
+              >
+                Конструктор базы
+              </button>
+            </div>
             <span
               class="badge"
-              :class="liveClipboard?.can_use_as_start ? 'badge-ok' : 'badge-warn'"
+              :class="continueModeItemValid ? 'badge-ok' : 'badge-warn'"
             >
-              {{ liveClipboard?.can_use_as_start ? 'Готов' : 'Ожидание' }}
+              {{
+                continueModeItemValid
+                  ? 'Готов'
+                  : continueSource === 'manual'
+                    ? 'Проверьте базу'
+                    : 'Ожидание'
+              }}
             </span>
           </div>
 
-          <div v-if="liveClipboard" class="copilot-card">
-            <div class="row-between">
-              <strong style="font-size: 0.82rem">
-                {{
-                  liveClipboard.parsed.name ??
-                  liveClipboard.matched_base_name_ru ??
-                  liveClipboard.parsed.base_type
-                }}
-              </strong>
-              <span class="badge badge-fractured mono">
-                ilvl {{ liveClipboard.parsed.item_level ?? '?' }}
-              </span>
+          <!-- SOURCE TAB 1: PASSIVE CLIPBOARD (Ctrl+C) -->
+          <template v-if="continueSource === 'clipboard'">
+            <div v-if="liveClipboard" class="copilot-card">
+              <div class="row-between" style="gap: 6px; flex-wrap: wrap">
+                <strong style="font-size: 0.82rem">
+                  {{
+                    liveClipboard.parsed.name ??
+                    liveClipboard.matched_base_name_ru ??
+                    liveClipboard.parsed.base_type
+                  }}
+                </strong>
+                <div class="row-wrap" style="gap: 5px">
+                  <span class="badge badge-fractured mono">
+                    ilvl {{ liveClipboard.parsed.item_level ?? '?' }}
+                  </span>
+                  <button
+                    v-if="liveClipboard.starting_item"
+                    type="button"
+                    class="btn btn-sm mb-copy-btn"
+                    title="Скопировать предмет в «Конструктор базы» для правок и экспериментов"
+                    @click="copyClipboardToManualBuilder"
+                  >
+                    ✎ Редактировать в конструкторе
+                  </button>
+                </div>
+              </div>
+              <div class="muted" style="font-size: 0.74rem; margin: 2px 0 5px">
+                {{ liveClipboard.parsed.base_type }} · {{ liveClipboard.parsed.raw_rarity }}
+              </div>
+              <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 5px; padding: 5px 8px">
+                {{ liveClipboard.block_reason }}
+              </div>
+              <div
+                v-for="(m, i) in liveClipboard.matched_affixes"
+                :key="i"
+                class="poe-mod-line"
+                :class="{
+                  fractured: m.provenance === 'Fractured',
+                  desecrated: m.provenance === 'Desecrated',
+                }"
+                style="text-align: left; font-size: 0.77rem"
+              >
+                [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
+                <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
+              </div>
+              <div
+                v-for="(u, i) in liveClipboard.unmatched_mods"
+                :key="`u-${i}`"
+                class="muted"
+                style="font-size: 0.74rem; color: #f39997"
+              >
+                ? Не распознан: {{ u }}
+              </div>
             </div>
-            <div class="muted" style="font-size: 0.74rem; margin: 2px 0 5px">
-              {{ liveClipboard.parsed.base_type }} · {{ liveClipboard.parsed.raw_rarity }}
+            <div v-else class="muted" style="font-size: 0.78rem; margin-bottom: 5px">
+              Нажмите <kbd>Ctrl+C</kbd> на предмете в PoE 2, вставьте текст ниже или соберите предмет во вкладке «Конструктор базы»:
             </div>
-            <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 5px; padding: 5px 8px">
-              {{ liveClipboard.block_reason }}
-            </div>
-            <div
-              v-for="(m, i) in liveClipboard.matched_affixes"
-              :key="i"
-              class="poe-mod-line"
-              :class="{
-                fractured: m.provenance === 'Fractured',
-                desecrated: m.provenance === 'Desecrated',
-              }"
-              style="text-align: left; font-size: 0.77rem"
-            >
-              [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
-              <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
-            </div>
-            <div
-              v-for="(u, i) in liveClipboard.unmatched_mods"
-              :key="`u-${i}`"
-              class="muted"
-              style="font-size: 0.74rem; color: #f39997"
-            >
-              ? Не распознан: {{ u }}
-            </div>
-          </div>
-          <div v-else class="muted" style="font-size: 0.78rem; margin-bottom: 5px">
-            Нажмите <kbd>Ctrl+C</kbd> на предмете в PoE 2 или вставьте текст ниже:
-          </div>
 
-          <textarea
-            v-model="manualClipboardText"
-            class="textarea"
-            rows="2"
-            style="width: 100%; margin-top: 5px; font-size: 0.76rem"
-            placeholder="Вставьте текст Ctrl+C предмета из PoE 2..."
-          />
-          <div class="row-between" style="margin-top: 5px">
-            <span v-if="clipboardError" style="color: #f39997; font-size: 0.75rem">{{ clipboardError }}</span>
-            <span v-else class="muted" style="font-size: 0.71rem">Пассивный перехват (без чтения памяти)</span>
-            <button type="button" class="btn btn-sm" @click="parseManualClipboard">Разобрать</button>
+            <textarea
+              v-model="manualClipboardText"
+              class="textarea"
+              rows="2"
+              style="width: 100%; margin-top: 5px; font-size: 0.76rem"
+              placeholder="Вставьте текст Ctrl+C предмета из PoE 2..."
+            />
+            <div class="row-between" style="margin-top: 5px">
+              <span v-if="clipboardError" style="color: #f39997; font-size: 0.75rem">{{ clipboardError }}</span>
+              <span v-else class="muted" style="font-size: 0.71rem">Пассивный перехват (без чтения памяти)</span>
+              <button type="button" class="btn btn-sm" @click="parseManualClipboard">Разобрать</button>
+            </div>
+          </template>
+
+          <!-- SOURCE TAB 2: MANUAL STARTING-BASE BUILDER -->
+          <div v-else-if="manualStartItem" class="manual-builder">
+            <!-- Base + ilvl -->
+            <div class="mb-top-grid">
+              <label class="mb-field">
+                <span class="field-label" style="margin-bottom: 2px">База предмета</span>
+                <select
+                  :value="manualStartItem.base_id ?? ''"
+                  class="select mb-select"
+                  @change="onManualStartBaseChange"
+                >
+                  <option v-if="manualStartItem.base_id == null" value="" disabled>
+                    — выберите базу —
+                  </option>
+                  <option
+                    v-for="b in catalog?.bases ?? []"
+                    :key="b.id"
+                    :value="b.base_id"
+                  >
+                    {{ formatLabel(b.name_en, b.name_ru, modLang) }} (ур. {{ b.drop_level }})
+                  </option>
+                </select>
+              </label>
+              <label class="mb-field mb-field--ilvl">
+                <span class="field-label" style="margin-bottom: 2px">ilvl</span>
+                <input
+                  :value="manualStartItem.ilvl ?? 81"
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="input mono mb-ilvl-input"
+                  @input="onManualStartIlvlInput"
+                />
+              </label>
+            </div>
+
+            <!-- Rarity pills + Astrid & Corrupted flags -->
+            <div class="mb-rarity-row">
+              <div class="mb-rarity-pills" role="group" aria-label="Редкость стартового предмета">
+                <button
+                  type="button"
+                  class="mb-pill mb-pill--normal"
+                  :class="{ active: manualStartItem.rarity === 'Normal' }"
+                  @click="setManualStartRarity('Normal')"
+                >
+                  Обычный
+                </button>
+                <button
+                  type="button"
+                  class="mb-pill mb-pill--magic"
+                  :class="{ active: manualStartItem.rarity === 'Magic' }"
+                  @click="setManualStartRarity('Magic')"
+                >
+                  Волшебный
+                </button>
+                <button
+                  type="button"
+                  class="mb-pill mb-pill--rare"
+                  :class="{ active: manualStartItem.rarity === 'Rare' }"
+                  @click="setManualStartRarity('Rare')"
+                >
+                  Редкий
+                </button>
+              </div>
+              <div class="mb-flags">
+                <label
+                  v-if="isAstridSocketableClass"
+                  class="mb-flag-label"
+                  title="Руна Astrid's Creativity вставлена в базу (лимит 2 крафтовых мода)"
+                >
+                  <input
+                    v-model="manualStartItem.astrid_socketed"
+                    type="checkbox"
+                  />
+                  Астрид
+                </label>
+                <label
+                  class="mb-flag-label"
+                  title="Осквернённый предмет (Corrupted)"
+                >
+                  <input
+                    v-model="manualStartItem.corrupted"
+                    type="checkbox"
+                    @change="onManualStartCorruptedChange"
+                  />
+                  Осквернён
+                </label>
+              </div>
+            </div>
+
+            <!-- 1-Click Quick-Start Strip from Goal -->
+            <div v-if="quickStartGoalMods.length || manualStartItem.affixes.length" class="mb-quickstart">
+              <div class="row-between" style="gap: 6px; margin-bottom: 4px">
+                <span class="mb-qs-title">⚡ Быстрый старт из цели</span>
+                <button
+                  v-if="manualStartItem.affixes.length"
+                  type="button"
+                  class="link-btn"
+                  style="font-size: 0.72rem"
+                  @click="clearManualStartAffixes"
+                >
+                  Очистить моды
+                </button>
+              </div>
+              <div v-if="quickStartGoalMods.length" class="mb-qs-chips">
+                <template v-for="entry in quickStartGoalMods" :key="`qs-${entry.fam.mod_group}`">
+                  <button
+                    v-if="!entry.fam.is_desecrated"
+                    type="button"
+                    class="mb-qs-chip mb-qs-chip--magic"
+                    :title="`Волшебная база с лучшим доступным тиром мода «${formatLabel(entry.fam.label_en, entry.fam.label_ru, modLang)}»`"
+                    @click="applyQuickStartPreset(entry, 'magic')"
+                  >
+                    + Волшебн.: {{ formatLabel(entry.fam.label_en, entry.fam.label_ru, modLang) }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mb-qs-chip mb-qs-chip--frac"
+                    :title="`Редкая база с расколом (Fractured) мода «${formatLabel(entry.fam.label_en, entry.fam.label_ru, modLang)}»`"
+                    @click="applyQuickStartPreset(entry, 'rare_fractured')"
+                  >
+                    + Раскол: {{ formatLabel(entry.fam.label_en, entry.fam.label_ru, modLang) }}
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- Current Starting Affixes List -->
+            <div class="mb-affix-box">
+              <div class="row-between mb-affix-head">
+                <span class="field-label" style="margin-bottom: 0">
+                  Текущие моды базы ({{ manualStartItem.affixes.length }})
+                </span>
+                <span class="muted mono" style="font-size: 0.71rem">
+                  {{ manualStartValidation.prefixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} П ·
+                  {{ manualStartValidation.suffixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} С
+                </span>
+              </div>
+
+              <div v-if="manualStartItem.affixes.length" class="mb-affix-list">
+                <div
+                  v-for="(aff, idx) in manualStartItem.affixes"
+                  :key="`mb-aff-${idx}-${aff.mod_group}`"
+                  class="mb-affix-row"
+                  :class="{
+                    'mb-affix-row--frac': aff.provenance === 'Fractured',
+                    'mb-affix-row--desec': aff.provenance === 'Desecrated' || isPendingDesecrateSpecial(aff.special),
+                  }"
+                >
+                  <div class="mb-affix-main">
+                    <span
+                      class="badge"
+                      :class="manualAffixSlot(aff) === 'Prefix' ? 'badge-prefix' : 'badge-suffix'"
+                      style="font-size: 0.63rem; padding: 0 4px"
+                    >
+                      {{ manualAffixSlot(aff) === 'Prefix' ? 'П' : 'С' }}
+                    </span>
+                    <span v-if="!isSpecialAffix(aff)" class="mono mb-affix-tier">
+                      T{{ aff.tier }}
+                    </span>
+                    <span class="mb-affix-name">
+                      {{ manualAffixDisplayName(aff) }}
+                      <span v-if="aff.rolled_value != null" class="mono mb-affix-roll">
+                        ({{ aff.rolled_value }})
+                      </span>
+                    </span>
+                    <span v-if="isPendingDesecrateSpecial(aff.special)" class="badge badge-ok mb-affix-tag">
+                      {{ pendingDesecrateBone(aff.special) === 'Putrefaction' ? 'Разложение' : 'Нераскрытый' }}
+                    </span>
+                    <span v-else-if="aff.provenance === 'Fractured'" class="badge badge-fractured mb-affix-tag">
+                      Расколото
+                    </span>
+                    <span v-else-if="aff.provenance === 'Desecrated'" class="badge badge-ok mb-affix-tag">
+                      Осквернено
+                    </span>
+                    <span v-if="aff.is_crafted || aff.provenance === 'Essence'" class="badge badge-magic mb-affix-tag">
+                      Эссенция
+                    </span>
+                  </div>
+                  <div class="mb-affix-actions">
+                    <button
+                      v-if="manualStartItem.rarity === 'Rare' && !isPendingDesecrateSpecial(aff.special)"
+                      type="button"
+                      class="btn btn-sm mb-frac-toggle"
+                      :class="{ active: aff.provenance === 'Fractured' }"
+                      :title="aff.provenance === 'Fractured' ? 'Снять раскол' : 'Сделать расколотым (Fractured)'"
+                      @click="toggleManualAffixFractured(idx)"
+                    >
+                      Раскол
+                    </button>
+                    <button
+                      type="button"
+                      class="mb-del-btn"
+                      title="Убрать мод"
+                      aria-label="Убрать мод"
+                      @click="removeManualStartAffix(idx)"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="muted" style="font-size: 0.75rem; padding: 3px 0">
+                Чистая база без модов. Добавьте моды ниже или выберите пресет выше.
+              </div>
+            </div>
+
+            <!-- Add-Affix Row (matching CraftMasterWizard pattern) -->
+            <div class="mb-add-box">
+              <div class="mb-add-row">
+                <input
+                  v-model="manualAffixSearch"
+                  class="input mb-search-input"
+                  placeholder="Поиск мода..."
+                />
+                <select
+                  v-model.number="manualAffixModGroup"
+                  class="select mb-mod-select"
+                  @change="onManualAffixFamilyChange"
+                >
+                  <option :value="0">— добавить мод на базу —</option>
+                  <option
+                    v-for="fam in manualEligibleFamilies"
+                    :key="`mef-${fam.mod_group}`"
+                    :value="fam.mod_group"
+                  >
+                    [{{ fam.slot === 'Prefix' ? 'П' : 'С' }}]
+                    {{ formatLabel(fam.label_en, fam.label_ru, modLang) }}
+                  </option>
+                </select>
+              </div>
+              <div class="mb-add-row mb-add-row--controls">
+                <select
+                  v-if="manualAffixModGroup > 0"
+                  v-model.number="manualAffixTier"
+                  class="select mb-tier-select"
+                  @change="manualAffixRollText = ''"
+                >
+                  <option
+                    v-for="t in manualSelectedFamilyTiers"
+                    :key="`mt-${t.tier}`"
+                    :value="t.tier"
+                  >
+                    T{{ t.tier }} ({{ t.roll_summary }})
+                  </option>
+                </select>
+                <input
+                  v-if="manualAffixModGroup > 0"
+                  v-model="manualAffixRollText"
+                  type="text"
+                  inputmode="numeric"
+                  class="input mono mb-roll-input"
+                  placeholder="ролл"
+                  title="Необязательное целое значение первого стата"
+                />
+                <select v-model="manualAffixProv" class="select mb-prov-select">
+                  <option value="Normal">Обычный</option>
+                  <option value="Fractured">Расколото</option>
+                  <option value="Desecrated">Осквернено</option>
+                  <option value="Essence">Эссенция / Сплав</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!manualAffixModGroup"
+                  @click="addManualStartAffix"
+                >
+                  + Добавить
+                </button>
+              </div>
+
+              <!-- Quick Unrevealed Desecrated Prefix / Suffix buttons (Rare) -->
+              <div v-if="manualStartItem.rarity === 'Rare'" class="mb-pending-row">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost mb-pending-btn"
+                  :disabled="!canAddPendingDesecrate('Prefix')"
+                  title="Добавить нераскрытый осквернённый префикс (Колодец Душ)"
+                  @click="addPendingDesecrateAffix('Prefix')"
+                >
+                  + Нераскрытый префикс
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost mb-pending-btn"
+                  :disabled="!canAddPendingDesecrate('Suffix')"
+                  title="Добавить нераскрытый осквернённый суффикс (Колодец Душ)"
+                  @click="addPendingDesecrateAffix('Suffix')"
+                >
+                  + Нераскрытый суффикс
+                </button>
+              </div>
+            </div>
+
+            <!-- Inline Russian Validation Hints -->
+            <div v-if="manualAffixError" class="alert alert-error mb-inline-alert">
+              {{ manualAffixError }}
+            </div>
+            <div
+              v-for="(err, ei) in manualStartValidation.errors"
+              :key="`mbe-${ei}`"
+              class="alert alert-error mb-inline-alert"
+            >
+              {{ err }}
+            </div>
+            <div
+              v-for="(warn, wi) in manualStartValidation.warnings"
+              :key="`mbw-${wi}`"
+              class="alert alert-warn mb-inline-alert"
+            >
+              {{ warn }}
+            </div>
           </div>
         </section>
 
@@ -3092,6 +4337,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :groups="groups"
             :mod-lang="modLang"
             :mode="craftMode"
+            :continue-source="continueSource"
+            :active-start-item="craftMode === 'continue' ? activeStartItem : null"
             :live-clipboard="liveClipboard"
             :docked="workbenchView === 'results'"
             :or-picking-target="orPickingTarget"
@@ -3169,7 +4416,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <span>
                   <strong>Авто-оптимальный ilvl</strong>
                   <span v-if="craftMode === 'continue'" class="muted">
-                    (зафиксирован: {{ liveClipboard?.parsed.item_level ?? '—' }})
+                    (зафиксирован: {{ effectiveManualIlvlForHint ?? '—' }})
                   </span>
                 </span>
               </label>
@@ -3203,6 +4450,85 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 max="100"
                 style="width: 62px; padding: 3px 6px"
               />
+            </div>
+
+            <!-- Editable White-Base Price Override (Scratch mode) -->
+            <div v-if="craftMode === 'scratch'" class="white-base-price-row">
+              <label
+                class="muted"
+                for="white-base-price-input"
+                style="font-size: 0.79rem; white-space: nowrap"
+                title="Оставьте пустым для авто-оценки по ilvl и курсу Div, либо введите 0, если белая база бесплатная / своя"
+              >
+                Цена белой базы (Ex):
+              </label>
+              <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap; align-items: center">
+                <input
+                  id="white-base-price-input"
+                  :value="whiteBasePriceEx ?? ''"
+                  class="input mono"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="Авто"
+                  style="width: 82px; padding: 3px 6px; font-size: 0.79rem"
+                  @input="onWhiteBasePriceInput"
+                  @blur="onWhiteBasePriceBlur"
+                />
+                <button
+                  v-if="whiteBasePriceEx !== null"
+                  type="button"
+                  class="btn btn-sm"
+                  style="padding: 2px 6px"
+                  title="Сбросить на авто-расчёт цены белой базы"
+                  aria-label="Сбросить цену белой базы"
+                  @click="whiteBasePriceEx = null"
+                >
+                  ×
+                </button>
+                <span class="muted" style="font-size: 0.71rem">
+                  {{ whiteBasePriceEx === 0 ? 'своя / 0 Ex' : 'пусто = авто' }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Custom Trade Entry Offers Strip -->
+          <div v-if="customEntryOffers.length" class="custom-offers-box">
+            <div class="row-between" style="gap: 6px; margin-bottom: 4px">
+              <span class="field-label" style="margin-bottom: 0; color: var(--text-gold)">
+                Добавлено с Trade ({{ customEntryOffers.length }})
+              </span>
+              <button
+                type="button"
+                class="link-btn"
+                style="font-size: 0.72rem"
+                @click="emit('clear-custom-offers')"
+              >
+                Очистить все
+              </button>
+            </div>
+            <div class="custom-offers-list">
+              <span
+                v-for="off in customEntryOffers"
+                :key="off.id"
+                class="custom-offer-chip"
+                :title="`${formatLabel(off.name_en, off.name_ru, modLang)} · ${formatCost(off.price_ex, divRate)}`"
+              >
+                <span class="custom-offer-name">
+                  {{ formatLabel(off.name_en, off.name_ru, modLang) }}
+                </span>
+                <strong class="mono custom-offer-price">{{ formatCost(off.price_ex, divRate) }}</strong>
+                <button
+                  type="button"
+                  class="custom-offer-del"
+                  title="Убрать оффер из расчёта"
+                  aria-label="Убрать оффер"
+                  @click="emit('remove-custom-offer', off.id)"
+                >
+                  ×
+                </button>
+              </span>
             </div>
           </div>
 
@@ -3673,6 +4999,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               :catalog="catalog"
               :mod-lang="modLang"
               :mode="craftMode"
+              :continue-source="continueSource"
               :live-clipboard="liveClipboard"
               :solving="solving"
               :restored-progress="restoredWizardProgress"
@@ -5459,6 +6786,416 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   padding: 8px 10px;
   background: var(--bg-input);
   border: 1px solid #4a3a26;
+}
+
+.mb-header-row {
+  margin-bottom: 7px;
+  padding-bottom: 6px;
+  gap: 6px;
+}
+
+.segmented-mode--compact {
+  border-color: var(--border-bronze);
+}
+
+.seg-btn--sm {
+  padding: 3px 8px;
+  font-size: 0.74rem;
+}
+
+.mb-copy-btn {
+  padding: 2px 7px;
+  font-size: 0.72rem;
+  border-color: var(--border-gold);
+  color: var(--text-gold);
+}
+
+.manual-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mb-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 74px;
+  gap: 7px;
+  align-items: end;
+}
+
+.mb-field {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mb-select {
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+.mb-ilvl-input {
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}
+
+.mb-rarity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mb-rarity-pills {
+  display: inline-flex;
+  border: 1px solid #4a3a26;
+  background: var(--bg-input);
+}
+
+.mb-pill {
+  padding: 3px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.74rem;
+  font-weight: 600;
+  transition: all 0.14s ease;
+}
+
+.mb-pill:hover {
+  color: var(--text-main);
+}
+
+.mb-pill--normal.active {
+  background: rgba(200, 195, 185, 0.18);
+  color: #f2ece0;
+}
+
+.mb-pill--magic.active {
+  background: rgba(66, 102, 188, 0.35);
+  color: #9ec0ff;
+}
+
+.mb-pill--rare.active {
+  background: linear-gradient(180deg, rgba(168, 130, 56, 0.38), rgba(74, 54, 22, 0.55));
+  color: #ffe399;
+}
+
+.mb-flags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+}
+
+.mb-flag-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.mb-quickstart {
+  padding: 6px 8px;
+  background: rgba(184, 148, 86, 0.07);
+  border: 1px solid rgba(130, 100, 58, 0.45);
+}
+
+.mb-qs-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-gold);
+  letter-spacing: 0.02em;
+}
+
+.mb-qs-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mb-qs-chip {
+  max-width: 100%;
+  padding: 2px 7px;
+  font-size: 0.71rem;
+  border: 1px solid #4d3c27;
+  background: #14110e;
+  color: var(--text-main);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.mb-qs-chip--magic {
+  border-color: rgba(110, 148, 224, 0.45);
+  color: #a9c6ff;
+}
+
+.mb-qs-chip--magic:hover {
+  border-color: var(--text-magic);
+  background: rgba(52, 78, 142, 0.35);
+}
+
+.mb-qs-chip--frac {
+  border-color: rgba(200, 155, 94, 0.5);
+  color: #f0cc96;
+}
+
+.mb-qs-chip--frac:hover {
+  border-color: var(--border-bright);
+  background: rgba(145, 102, 46, 0.3);
+}
+
+.mb-affix-box {
+  padding: 6px 8px;
+  background: var(--bg-input);
+  border: 1px solid #3f3121;
+}
+
+.mb-affix-head {
+  margin-bottom: 4px;
+}
+
+.mb-affix-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mb-affix-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  background: #15120e;
+  border: 1px solid #35291c;
+  font-size: 0.76rem;
+}
+
+.mb-affix-row--frac {
+  border-left: 2px solid var(--text-fractured);
+}
+
+.mb-affix-row--desec {
+  border-left: 2px solid var(--text-desecrated);
+}
+
+.mb-affix-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mb-affix-tier {
+  font-size: 0.72rem;
+  color: var(--text-gold);
+  font-weight: 700;
+}
+
+.mb-affix-name {
+  color: var(--text-main);
+  word-break: break-word;
+}
+
+.mb-affix-row--frac .mb-affix-name {
+  color: var(--text-fractured);
+}
+
+.mb-affix-row--desec .mb-affix-name {
+  color: var(--text-desecrated);
+}
+
+.mb-affix-roll {
+  color: var(--text-gold);
+  font-size: 0.73rem;
+}
+
+.mb-affix-tag {
+  font-size: 0.63rem;
+  padding: 0 4px;
+}
+
+.mb-affix-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mb-frac-toggle {
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  border-color: #4f3e29;
+  color: var(--text-muted);
+}
+
+.mb-frac-toggle.active {
+  border-color: var(--text-fractured);
+  background: rgba(200, 155, 94, 0.2);
+  color: #f3d2a2;
+}
+
+.mb-del-btn {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #4e3927;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 0;
+}
+
+.mb-del-btn:hover {
+  border-color: #9c3838;
+  color: #f5a09d;
+  background: var(--crimson-bg);
+}
+
+.mb-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mb-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.mb-search-input {
+  width: 112px;
+  padding: 3px 6px;
+  font-size: 0.76rem;
+}
+
+.mb-mod-select {
+  flex: 1;
+  min-width: 150px;
+  padding: 3px 6px;
+  font-size: 0.76rem;
+}
+
+.mb-tier-select {
+  flex: 1;
+  min-width: 105px;
+  padding: 3px 6px;
+  font-size: 0.76rem;
+}
+
+.mb-roll-input {
+  width: 66px;
+  padding: 3px 6px;
+  font-size: 0.76rem;
+}
+
+.mb-prov-select {
+  width: 118px;
+  padding: 3px 6px;
+  font-size: 0.76rem;
+}
+
+.mb-pending-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mb-pending-btn {
+  padding: 2px 7px;
+  font-size: 0.71rem;
+  border-color: rgba(79, 209, 139, 0.4);
+  color: #8ee5b6;
+}
+
+.mb-pending-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mb-inline-alert {
+  padding: 5px 8px;
+  font-size: 0.74rem;
+  margin: 0;
+}
+
+.white-base-price-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(90, 70, 44, 0.25);
+}
+
+.custom-offers-box {
+  padding: 7px 9px;
+  background: rgba(184, 148, 86, 0.08);
+  border: 1px solid rgba(184, 148, 86, 0.45);
+}
+
+.custom-offers-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.custom-offer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 6px;
+  background: #14110e;
+  border: 1px solid #59462d;
+  font-size: 0.74rem;
+}
+
+.custom-offer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 185px;
+  color: var(--text-main);
+}
+
+.custom-offer-price {
+  color: var(--text-gold);
+  font-size: 0.72rem;
+}
+
+.custom-offer-del {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.custom-offer-del:hover {
+  color: #f5a09d;
 }
 
 /* 3. Spacious Results Section */

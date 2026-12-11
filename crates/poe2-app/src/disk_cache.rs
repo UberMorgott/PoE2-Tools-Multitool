@@ -26,8 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-// v3: Phase 2 solver upgrades (Putrefaction, Sanctification, Vaal, Hinekora's Lock joint/Light/Divine resets).
-const P2SC_VERSION: u32 = 3;
+// v4: Zero-new-state fringe recovery closure (`light_annul`/annul) & `π_feasible` LAO* injection.
+const P2SC_VERSION: u32 = 4;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;

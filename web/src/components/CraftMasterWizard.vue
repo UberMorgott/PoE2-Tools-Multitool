@@ -59,6 +59,7 @@ const props = defineProps<{
   catalog: WandCatalogDto;
   modLang: ModLangMode;
   mode: 'scratch' | 'continue';
+  continueSource?: 'clipboard' | 'manual';
   liveClipboard: ClipboardMatchResponse | null;
   solving?: boolean;
   restoredProgress?: CraftHistoryProgressPayload | null;
@@ -130,7 +131,24 @@ let copilotSeq = 0;
 let pasteSeq = 0;
 let activeController: AbortController | null = null;
 let lastAppliedClipboardObj: ClipboardMatchResponse | null = null;
+let ignoredStaleClipboardSig: string | null = null;
 let lastInitializedRunId = -1;
+
+function clipboardFingerprint(clip: ClipboardMatchResponse | null | undefined): string | null {
+  if (!clip) return null;
+  return `${clip.detected_item_class ?? ''}|${clip.matched_base_id ?? ''}|${clip.parsed.item_level ?? ''}|${clip.parsed.raw_rarity}|${clip.parsed.base_type}|${computeLiveItemSig(clip.starting_item)}`;
+}
+
+// Treat the clipboard already present at mount/restore/launch as stale so it never fires a transition
+// (a manually built start item must only be replaced by a genuinely fresh Ctrl+C).
+function resetClipboardBaseline(): void {
+  lastAppliedClipboardObj = props.liveClipboard ? toRaw(props.liveClipboard) : null;
+  ignoredStaleClipboardSig =
+    props.mode === 'continue' && props.continueSource === 'manual'
+      ? clipboardFingerprint(props.liveClipboard)
+      : null;
+}
+resetClipboardBaseline();
 let lastAppliedRestoreSeq = -1;
 let lastHandledStrategyKind: StrategyKind = props.activeStrategyKind;
 let hasRestoredSession = false;
@@ -213,6 +231,10 @@ const matchedStep1Offer = computed<CustomEntryOfferInput | null>(() => {
 });
 
 const knownWhiteBaseUnitPriceEx = computed<number | null>(() => {
+  const explicit = sessionSolveRequest.value.white_base_price_ex;
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 0) {
+    return explicit;
+  }
   const resp = sessionSolveResponse.value;
   // Strictly bind only to explicit `white_base` steps so non-white Trade2/TradeTab lot prices
   // (which also share the `entry-base` breakdown slug) can NEVER be mistaken for white-base cost.
@@ -948,7 +970,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
         prog.pending_clipboard_item.parsed.base_type
       : '';
     // Prevent already-hydrated clipboard on F5 from firing a duplicate liveClipboard transition.
-    lastAppliedClipboardObj = props.liveClipboard ? toRaw(props.liveClipboard) : null;
+    resetClipboardBaseline();
 
     errorMsg.value = '';
     marketRefreshPending.value = false;
@@ -1110,6 +1132,7 @@ function initSession(emitChange = false): void {
     errorMsg.value = '';
     pendingClipboardNotice.value = '';
     pendingClipboardItem.value = null;
+    resetClipboardBaseline();
     marketRefreshPending.value = false;
     showManualOverride.value = false;
     resetDesecSlots();
@@ -1412,6 +1435,7 @@ function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
     return false;
   }
   lastAppliedClipboardObj = rawClip;
+  ignoredStaleClipboardSig = null;
   pushUndo('Состояние из Ctrl+C');
   // When transitioning OUT of the buy_base step via Ctrl+C, record the confirmed base/lot cost
   // once (subsequent passive Ctrl+C syncs during crafting never double-charge).
@@ -1694,11 +1718,24 @@ watch(
     const rawNext = toRaw(nextClip);
     const rawPrev = prevClip ? toRaw(prevClip) : null;
     if (rawNext === rawPrev || rawNext === lastAppliedClipboardObj) return;
+    // Guard against stale hydrated/cloned clipboard items overwriting a manually constructed
+    // starting item on mount/reload; only sync when a genuinely fresh Ctrl+C capture arrives.
+    const nextSig = clipboardFingerprint(rawNext);
+    if (
+      props.mode === 'continue' &&
+      props.continueSource === 'manual' &&
+      ignoredStaleClipboardSig !== null &&
+      nextSig === ignoredStaleClipboardSig
+    ) {
+      lastAppliedClipboardObj = rawNext;
+      return;
+    }
     const sameClass =
       !rawNext.detected_item_class ||
       !props.catalog.item_class_id ||
       rawNext.detected_item_class === props.catalog.item_class_id;
     if (!sameClass || !rawNext.can_use_as_start || !rawNext.starting_item) return;
+    ignoredStaleClipboardSig = null;
 
     if (autoSyncClipboard.value && !props.solving) {
       applyClipboardItem(rawNext);

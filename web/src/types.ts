@@ -213,11 +213,16 @@ export interface CurrentAffixInput {
   is_crafted?: boolean;
   special?: AffixSpecial;
   slot?: AffixSlot | null;
+  /** Optional catalog-refresh restoration metadata (stripped before API solve calls). */
+  family_key?: string | null;
+  tier_mod_id?: string | null;
 }
 
 export interface CurrentItemInput {
   rarity: Rarity;
   base_id?: number | null;
+  /** Optional catalog-refresh restoration metadata (stripped before API solve calls). */
+  base_key?: string | null;
   ilvl?: number | null;
   affixes: CurrentAffixInput[];
   corrupted: boolean;
@@ -748,6 +753,9 @@ export interface CraftEditorDraft {
   results_tab: ResultsSubTab;
   selected_strategy_kind: StrategyKind;
   manual_clipboard_text: string;
+  continue_source?: 'clipboard' | 'manual';
+  manual_start_item?: CurrentItemInput | null;
+  white_base_price_ex?: number | null;
 }
 
 export interface TradeFilterDraft {

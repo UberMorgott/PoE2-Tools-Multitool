@@ -4,6 +4,7 @@ import { formatLabel } from '../api';
 import { matchesModQuery } from '../modSearch';
 import type {
   ClipboardMatchResponse,
+  CurrentItemInput,
   ModLangMode,
   SolveGroupReqInput,
   SolveModReqInput,
@@ -34,6 +35,8 @@ const props = defineProps<{
   groups: SolveGroupReqInput[];
   modLang: ModLangMode;
   mode?: 'scratch' | 'continue';
+  continueSource?: 'clipboard' | 'manual';
+  activeStartItem?: CurrentItemInput | null;
   liveClipboard?: ClipboardMatchResponse | null;
   docked?: boolean;
   orPickingTarget?: OrPickingTarget;
@@ -72,9 +75,14 @@ watch(
 );
 
 const primaryBase = computed<WandBaseDto | null>(() => {
-  if (props.mode === 'continue' && props.liveClipboard?.matched_base_id) {
-    const clipBase = props.bases.find((b) => b.base_id === props.liveClipboard?.matched_base_id);
-    if (clipBase) return clipBase;
+  if (props.mode === 'continue') {
+    const startBaseId =
+      props.activeStartItem?.base_id ??
+      (props.continueSource !== 'manual' ? props.liveClipboard?.matched_base_id : null);
+    if (startBaseId != null) {
+      const startBase = props.bases.find((b) => b.base_id === startBaseId);
+      if (startBase) return startBase;
+    }
   }
   if (props.resolvedBaseKey) {
     const solved = props.bases.find((b) => b.id === props.resolvedBaseKey);
@@ -96,13 +104,27 @@ watch(
 );
 
 const headerBaseLine = computed(() => {
-  if (props.mode === 'continue' && props.liveClipboard?.can_use_as_start) {
-    return (
-      props.liveClipboard.parsed.name ||
-      (primaryBase.value
+  if (props.mode === 'continue') {
+    if (props.continueSource === 'manual' && props.activeStartItem) {
+      const baseTitle = primaryBase.value
         ? formatLabel(primaryBase.value.name_en, primaryBase.value.name_ru, props.modLang)
-        : props.liveClipboard.parsed.base_type)
-    );
+        : props.classNameRu || 'База';
+      const rarRu =
+        props.activeStartItem.rarity === 'Normal'
+          ? 'Обычн.'
+          : props.activeStartItem.rarity === 'Magic'
+            ? 'Волшебн.'
+            : 'Редк.';
+      return `${baseTitle} (${rarRu} · ${props.activeStartItem.affixes.length} м.)`;
+    }
+    if (props.liveClipboard?.can_use_as_start) {
+      return (
+        props.liveClipboard.parsed.name ||
+        (primaryBase.value
+          ? formatLabel(primaryBase.value.name_en, primaryBase.value.name_ru, props.modLang)
+          : props.liveClipboard.parsed.base_type)
+      );
+    }
   }
   if (props.autoBase) {
     if (props.resolvedBaseKey && primaryBase.value) {
@@ -118,8 +140,13 @@ const headerBaseLine = computed(() => {
 });
 
 const displayIlvlLabel = computed(() => {
-  if (props.mode === 'continue' && props.liveClipboard?.parsed.item_level) {
-    return `${props.liveClipboard.parsed.item_level} (Ctrl+C)`;
+  if (props.mode === 'continue') {
+    if (props.continueSource === 'manual' && props.activeStartItem?.ilvl != null) {
+      return `${props.activeStartItem.ilvl} (Конструктор)`;
+    }
+    if (props.liveClipboard?.parsed.item_level) {
+      return `${props.liveClipboard.parsed.item_level} (Ctrl+C)`;
+    }
   }
   if (props.autoIlvl) {
     if (props.resolvedIlvl) {
