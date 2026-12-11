@@ -143,6 +143,7 @@ const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
 const allowLegacy = ref(false);
 const allowAstridsCreativity = ref(false);
+const keepBase = ref(false);
 const useNeuralGuide = ref(true);
 const ruleProfile = ref<RuleProfile>('Patch05');
 const maxStatesDepth = ref<number>(4000);
@@ -932,6 +933,7 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     allow_whittling: allowWhittling.value,
     allow_legacy: allowLegacy.value,
     allow_astrids_creativity: allowAstridsCreativity.value,
+    keep_base: keepBase.value,
     use_neural_guide: useNeuralGuide.value,
     rule_profile: ruleProfile.value,
     max_states_depth: maxStatesDepth.value,
@@ -972,6 +974,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   allowWhittling.value = Boolean(draft.allow_whittling);
   allowLegacy.value = Boolean(draft.allow_legacy);
   allowAstridsCreativity.value = Boolean(draft.allow_astrids_creativity);
+  keepBase.value = Boolean(draft.keep_base);
   useNeuralGuide.value =
     typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : true;
   ruleProfile.value = draft.rule_profile === 'Patch10' ? 'Patch10' : 'Patch05';
@@ -1307,6 +1310,7 @@ watch(
     allowWhittling,
     allowLegacy,
     allowAstridsCreativity,
+    keepBase,
     useNeuralGuide,
     ruleProfile,
     maxStatesDepth,
@@ -1864,6 +1868,7 @@ function buildSolveRequest(): SolveRequest {
     allow_catalysing: allowCatalysing.value,
     allow_legacy_omens: allowLegacy.value,
     allow_astrids_creativity: allowAstridsCreativity.value && isAstridSocketableClass.value,
+    keep_base: keepBase.value,
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
@@ -3170,6 +3175,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </span>
               <span class="muted mono" style="font-size: 0.72rem">
                 {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} · {{ budget }}{{ budgetUnit === 'div' ? ' Div' : ' Ex' }} · LAO* {{ maxStatesDepth / 1000 }}k
+                <template v-if="keepBase"> · Не сбрасывать базу</template>
                 <template v-if="allowLegacy"> · Legacy</template>
               </span>
             </button>
@@ -3290,6 +3296,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy). По умолчанию выключено."
                 >
                   <input v-model="allowLegacy" type="checkbox" /> Legacy-омены (Homogenising / Greater Annul)
+                </label>
+                <label
+                  title="Запрещает заменять базу на новую при неудачном исходе — крафтить текущую базу до конца (для дорогих 2-сокетных или расколотых баз)."
+                >
+                  <input v-model="keepBase" type="checkbox" /> Не сбрасывать базу (крафтить до талого)
                 </label>
                 <label
                   title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими."

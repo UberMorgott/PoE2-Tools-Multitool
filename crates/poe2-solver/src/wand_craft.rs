@@ -826,6 +826,11 @@ pub struct CraftPool {
     /// equipment; `PoE` 2 `0.5.3` meta; default `false`).
     #[serde(default)]
     pub allow_astrids_creativity: bool,
+    /// When `true`, forbids buying replacement bases or restarting to `HUB_MARKET`.
+    /// - If `current_item` is `Some`, starts directly from `current_item` with no market offers.
+    /// - If `current_item` is `None`, allows one-time initial base selection from `START`.
+    #[serde(default)]
+    pub keep_base: bool,
 }
 
 const fn default_catalyst_weight_mult() -> f64 {
@@ -1378,6 +1383,8 @@ pub struct BuiltWandGraphMeta {
     pub symmetry_class_of: Vec<(u16, u16)>,
     pub preview_state_meta: Vec<(u32, u32, String, String)>,
     pub key_mapper: PersistedKeyMapper,
+    #[serde(default)]
+    pub desecration_goal_outcomes: Vec<(u32, u16, u8)>,
 }
 
 /// Built CSR graph + metadata ready for zero-allocation solving.
@@ -1411,6 +1418,11 @@ pub struct BuiltWandGraph {
     /// Per-state expansion bitmap (`true` iff genuinely expanded; `false` for unexpanded truncated
     /// frontier states that only received the emergency `restart` fallback).
     expanded_states: Vec<bool>,
+    /// Sparse sorted `(global_outcome_idx, canonical_mod_group, exact_tier)` entries for Well of
+    /// Souls (`DesecrationChoose3*`) outcomes that transition to `GOAL_STATE` (directly or via
+    /// `resolve_desecration_roll`), enabling exact policy-faithful replay materialization
+    /// (`exact_tier == 0` when the entry represents a collapsed multi-tier bucket).
+    desecration_goal_outcomes: Vec<(u32, u16, u8)>,
 }
 
 impl BuiltWandGraph {
@@ -1500,6 +1512,43 @@ impl BuiltWandGraph {
             .get(state_id as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Returns the canonical `(mod_group, exact_tier)` for a Well of Souls (`DesecrationChoose3*`)
+    /// outcome `(act_idx, outcome_offset)` when that outcome reaches `GOAL_STATE` (directly or via
+    /// `resolve_desecration_roll`). `exact_tier == 0` indicates a collapsed multi-tier bucket.
+    #[must_use]
+    pub fn desecration_goal_outcome_target(
+        &self,
+        act_idx: usize,
+        outcome_offset: usize,
+    ) -> Option<(u16, u8)> {
+        let act = self.graph.actions.get(act_idx)?;
+        let rel = u32::try_from(outcome_offset).ok()?;
+        let global_idx = act.outcome_start.checked_add(rel)?;
+        if global_idx >= act.outcome_end {
+            return None;
+        }
+        self.desecration_goal_outcomes
+            .binary_search_by_key(&global_idx, |&(idx, _, _)| idx)
+            .ok()
+            .map(|pos| {
+                let (_, mg, tier) = self.desecration_goal_outcomes[pos];
+                (mg, tier)
+            })
+    }
+
+    /// Returns the canonical `mod_group` for a Well of Souls (`DesecrationChoose3*`) outcome
+    /// `(act_idx, outcome_offset)` when that outcome reaches `GOAL_STATE` (directly or via
+    /// `resolve_desecration_roll`).
+    #[must_use]
+    pub fn desecration_goal_outcome_mod_group(
+        &self,
+        act_idx: usize,
+        outcome_offset: usize,
+    ) -> Option<u16> {
+        self.desecration_goal_outcome_target(act_idx, outcome_offset)
+            .map(|(mg, _)| mg)
     }
 
     /// Exports pure-data persistence parts for streaming binary disk cache serialization
@@ -1644,6 +1693,7 @@ impl BuiltWandGraph {
             symmetry_class_of,
             preview_state_meta,
             key_mapper,
+            desecration_goal_outcomes: self.desecration_goal_outcomes.clone(),
         };
         (
             meta,
@@ -1882,6 +1932,17 @@ impl BuiltWandGraph {
                 .collect(),
         };
 
+        let mut desecration_goal_outcomes = meta.desecration_goal_outcomes;
+        for &(global_idx, _, _) in &desecration_goal_outcomes {
+            if (global_idx as usize) >= graph.outcomes.len() {
+                return Err(SolverError::InvalidGraph(
+                    "desecration_goal_outcome index out of bounds",
+                ));
+            }
+        }
+        desecration_goal_outcomes.sort_unstable_by_key(|&(idx, _, _)| idx);
+        desecration_goal_outcomes.dedup_by_key(|e| e.0);
+
         Ok(Self {
             graph,
             explored_states: meta.explored_states,
@@ -1902,6 +1963,7 @@ impl BuiltWandGraph {
             key_to_state,
             key_mapper,
             expanded_states,
+            desecration_goal_outcomes,
         })
     }
 
@@ -2175,8 +2237,10 @@ struct CanonicalCatalog {
     desec_pool: Vec<DesecPoolEntry>,
     /// Which Lich pools (`Ulaman` / `Amanamu` / `Kurgal`) have `>= 1` positive-weight mod on this base.
     has_lich_mods: [bool; 4],
-    /// Tracked mod groups (goal families + non-symbolic entry-base affixes).
+    /// Tracked mod groups (goal families + non-symbolic entry-base affixes + auto Desecration blockers).
     tracked_groups: HashMap<u16, bool>,
+    /// Automatically selected temporary non-goal Desecration `exclusion_group` blocker families (`<= 2` per side).
+    desec_blocker_groups: std::collections::HashSet<u16>,
     /// Goal `(min_tier, max_tier)` ranges per goal `mod_group` for `(below goal)` / `(ниже цели)` labeling.
     goal_tier_ranges: HashMap<u16, Vec<(u8, u8)>>,
     /// Map `mod_group -> exclusion_groups` (empty/absent defaults to `[mod_group]`).
@@ -2212,7 +2276,7 @@ struct PoolEntry {
 }
 
 type DesecTierVariantList = Vec<(AffixId, f64)>;
-type DesecTierEntry = (u8, f64, LichTarget, DesecTierVariantList);
+type DesecTierEntry = (u8, u8, f64, LichTarget, DesecTierVariantList);
 type PureEssJunkKey = (u8, u8, u8, u64, bool);
 type ChaosSlotDist = (AffixSlot, usize, Vec<(ItemKey, f64)>);
 
@@ -2220,8 +2284,8 @@ type ChaosSlotDist = (AffixSlot, usize, Vec<(ItemKey, f64)>);
 struct DesecPoolEntry {
     mod_group: u16,
     slot: AffixSlot,
-    /// Per-tier `(ilvl_req, raw_weight, lich_target, roll_variants)` entries so Plain Reveal NEVER
-    /// splits a single family across Lich tags, while Lich Omens and `Ancient` (`min_lvl = 40`
+    /// Per-tier `(tier, ilvl_req, raw_weight, lich_target, roll_variants)` entries so Plain Reveal
+    /// NEVER splits a single family across Lich tags, while Lich Omens and `Ancient` (`min_lvl = 40`
     /// with family-exception rule) resolve exact per-tier weights & variants!
     tiers: Vec<DesecTierEntry>,
 }
@@ -2282,7 +2346,11 @@ fn validate_pool(pool: &CraftPool, config: &CraftSolveConfig) -> Result<(), Solv
             "convergence_rel_gap must be finite and non-negative",
         ));
     }
-    if pool.current_item.is_none() && !pool.entry_bases.iter().any(|o| !o.symbolic_only) {
+    if pool.current_item.is_none()
+        && !pool.entry_bases.iter().any(|o| {
+            !o.symbolic_only && (!pool.keep_base || !matches!(o.kind, EntryBaseKind::FinishedItem))
+        })
+    {
         return Err(SolverError::InvalidInput(
             "must provide current_item or at least one purchasable entry_base",
         ));
@@ -2322,7 +2390,9 @@ fn canon_f64_bits(x: f64) -> u64 {
 type WeightSig = Vec<(u8, u64)>;
 type DesecWeightSig = Vec<(u8, u8, u64)>;
 type SymmetryClassSig = (u8, u64, Vec<WeightSig>, Vec<DesecWeightSig>);
-type DesecrationOption = (Vec<(ItemKey, f64)>, f64, usize, LichTarget);
+type DesecGoalOutcome = (u32, u16, u8);
+type DesecrationOption = (Vec<(ItemKey, f64)>, f64, usize, LichTarget, u16, u8);
+type DeferredReveal = (PendingAction, bool, Vec<DesecGoalOutcome>);
 type RiskAverseOutcome = (
     Option<(
         StrategyReport,
@@ -2385,6 +2455,165 @@ impl CanonicalCatalog {
             }
             for a in &offer.affixes {
                 tracked_groups.entry(a.mod_group).or_insert(false);
+            }
+        }
+
+        // Automatic bounded selection of temporary non-goal Desecration `exclusion_group` blockers
+        // (e.g., Amanamu `Increased Elemental Damage` blocking 40 Fire/Cold/Lightning/Phys/Chaos
+        // Wand prefixes before `Sinistral + Exalt` -> `Omen of Light + Annul`). Keeps at most
+        // `K = 2` blocker families per goal-bearing side (<= 4 total) to prevent state-space blowup.
+        let mut desec_blocker_groups: std::collections::HashSet<u16> =
+            std::collections::HashSet::new();
+        if pool.allow_desecration
+            && pool.prices.omen_light.is_finite()
+            && pool.prices.omen_light > 0.0
+            && pool.prices.annul.is_finite()
+            && pool.prices.annul > 0.0
+        {
+            fn fam_excl_slice(f: &ModFamilySpec) -> &[u16] {
+                if f.exclusion_groups.is_empty() {
+                    std::slice::from_ref(&f.mod_group)
+                } else {
+                    &f.exclusion_groups
+                }
+            }
+            let mut goal_groups_set: std::collections::HashSet<u16> =
+                std::collections::HashSet::new();
+            for req in &pool.goal.required {
+                goal_groups_set.insert(req.mod_group);
+            }
+            for grp in &pool.goal.groups {
+                for req in &grp.requirements {
+                    goal_groups_set.insert(req.mod_group);
+                }
+            }
+            let excl_overlap = |a: &[u16], b: &[u16]| -> bool { a.iter().any(|x| b.contains(x)) };
+            let mut group_excl_lookup: HashMap<u16, Vec<u16>> = HashMap::new();
+            for f in &pool.families {
+                let entry = group_excl_lookup.entry(f.mod_group).or_default();
+                for &eg in fam_excl_slice(f) {
+                    if !entry.contains(&eg) {
+                        entry.push(eg);
+                    }
+                }
+            }
+            let conflicts_group_id = |cand_excl: &[u16], target_mg: u16| -> bool {
+                match group_excl_lookup.get(&target_mg) {
+                    Some(te) => excl_overlap(cand_excl, te),
+                    None => cand_excl.contains(&target_mg),
+                }
+            };
+
+            for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
+                let side_has_goal = pool
+                    .families
+                    .iter()
+                    .any(|f| f.slot == side && goal_groups_set.contains(&f.mod_group));
+                if !side_has_goal {
+                    continue;
+                }
+                let total_non_goal_std_w: f64 = pool
+                    .families
+                    .iter()
+                    .filter(|f| f.slot == side && !goal_groups_set.contains(&f.mod_group))
+                    .flat_map(|f| f.tiers.iter())
+                    .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
+                    .map(|t| t.weight)
+                    .sum();
+                if total_non_goal_std_w <= 0.0 {
+                    continue;
+                }
+
+                let mut scored: Vec<(f64, f64, u16)> = Vec::new();
+                for cand in &pool.families {
+                    if cand.slot != side || tracked_groups.contains_key(&cand.mod_group) {
+                        continue;
+                    }
+                    let has_desec = cand
+                        .tiers
+                        .iter()
+                        .any(|t| t.ilvl_req <= pool.item_ilvl && t.desecration_weight > 0.0);
+                    if !has_desec {
+                        continue;
+                    }
+                    let cand_excl = fam_excl_slice(cand);
+                    if pool
+                        .goal
+                        .required
+                        .iter()
+                        .any(|req| conflicts_group_id(cand_excl, req.mod_group))
+                    {
+                        continue;
+                    }
+                    let breaks_group = pool.goal.groups.iter().any(|grp| {
+                        let need = usize::from(grp.required_count);
+                        if need == 0 {
+                            return false;
+                        }
+                        let mut ok_groups: Vec<u16> = Vec::new();
+                        for req in &grp.requirements {
+                            if !conflicts_group_id(cand_excl, req.mod_group)
+                                && !ok_groups.contains(&req.mod_group)
+                            {
+                                ok_groups.push(req.mod_group);
+                            }
+                        }
+                        ok_groups.len() < need
+                    });
+                    if breaks_group {
+                        continue;
+                    }
+
+                    let mut blocked_w = 0.0f64;
+                    let mut blocks_other_family = false;
+                    for other in &pool.families {
+                        if other.slot != side || goal_groups_set.contains(&other.mod_group) {
+                            continue;
+                        }
+                        if excl_overlap(cand_excl, fam_excl_slice(other)) {
+                            let ow: f64 = other
+                                .tiers
+                                .iter()
+                                .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
+                                .map(|t| t.weight)
+                                .sum();
+                            if ow > 0.0 {
+                                blocked_w += ow;
+                                if other.mod_group != cand.mod_group {
+                                    blocks_other_family = true;
+                                }
+                            }
+                        }
+                    }
+                    let has_lich = pool.allow_lich_omens
+                        && cand.tiers.iter().any(|t| {
+                            t.ilvl_req <= pool.item_ilvl
+                                && t.desecration_weight > 0.0
+                                && t.lich_target != LichTarget::None
+                        });
+                    if !(blocks_other_family || has_lich) || blocked_w < 0.10 * total_non_goal_std_w
+                    {
+                        continue;
+                    }
+                    let boost = if has_lich { 2.0 } else { 1.0 };
+                    let score = (blocked_w / total_non_goal_std_w) * boost;
+                    scored.push((score, blocked_w, cand.mod_group));
+                }
+                scored.sort_unstable_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let mut picked = 0usize;
+                for (_, _, mg) in scored {
+                    if desec_blocker_groups.insert(mg) {
+                        tracked_groups.entry(mg).or_insert(false);
+                        picked += 1;
+                        if picked >= 2 {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -2567,6 +2796,7 @@ impl CanonicalCatalog {
             let mut tracked_std_tags = 0u64;
             for fam in &pool.families {
                 if tracked_groups.contains_key(&fam.mod_group)
+                    && !desec_blocker_groups.contains(&fam.mod_group)
                     && fam
                         .tiers
                         .iter()
@@ -2628,8 +2858,42 @@ impl CanonicalCatalog {
 
         // Build exact lossless tracked-tier bisimulation map when `allow_whittling == false`
         // (tiers of the same non-roll-constrained tracked family that match the exact same subset
-        // of goal requirements and salvage T1-T2 predicate are 100% indistinguishable).
+        // of goal requirements and salvage T1-T2 predicate are 100% indistinguishable), plus collapse
+        // auto-selected non-goal Desecration blocker tiers into canonical tier `98` (or 1 distinct
+        // bucket `98 - k` per distinct `ilvl_req` when `allow_whittling == true`).
         let mut canonical_tier_map: HashMap<(u16, u8), u8> = HashMap::new();
+        for fam in &pool.families {
+            if !desec_blocker_groups.contains(&fam.mod_group) {
+                continue;
+            }
+            if pool.allow_whittling {
+                let mut distinct_ilvls: Vec<u8> = fam
+                    .tiers
+                    .iter()
+                    .filter(|t| t.ilvl_req <= pool.item_ilvl)
+                    .map(|t| t.ilvl_req)
+                    .collect();
+                distinct_ilvls.sort_unstable();
+                distinct_ilvls.dedup();
+                for t in &fam.tiers {
+                    if t.ilvl_req > pool.item_ilvl {
+                        continue;
+                    }
+                    let bucket = distinct_ilvls
+                        .iter()
+                        .position(|&lv| lv == t.ilvl_req)
+                        .unwrap_or(0);
+                    let rep_tier = 98u8.saturating_sub(bucket.min(95) as u8).max(3);
+                    canonical_tier_map.insert((fam.mod_group, t.tier), rep_tier);
+                }
+            } else {
+                for t in &fam.tiers {
+                    if t.ilvl_req <= pool.item_ilvl {
+                        canonical_tier_map.insert((fam.mod_group, t.tier), 98);
+                    }
+                }
+            }
+        }
         if !pool.allow_whittling {
             let all_reqs: Vec<&poe2_core::ModRequirement> = pool
                 .goal
@@ -2640,6 +2904,7 @@ impl CanonicalCatalog {
             if all_reqs.len() <= 64 {
                 for fam in &pool.families {
                     if !tracked_groups.contains_key(&fam.mod_group)
+                        || desec_blocker_groups.contains(&fam.mod_group)
                         || roll_constrained.contains_key(&fam.mod_group)
                     {
                         continue;
@@ -2881,6 +3146,7 @@ impl CanonicalCatalog {
             desec_pool: Vec::new(),
             has_lich_mods: [false; 4],
             tracked_groups,
+            desec_blocker_groups,
             goal_tier_ranges,
             exclusion_map: pool
                 .families
@@ -3002,7 +3268,7 @@ impl CanonicalCatalog {
                     if eff_lich != LichTarget::None {
                         cat.has_lich_mods[eff_lich as usize] = true;
                     }
-                    if is_tracked {
+                    if is_tracked && !cat.desec_blocker_groups.contains(&fam.mod_group) {
                         let mut roll_variants = Vec::with_capacity(rc_weights.len());
                         for (rc_idx, &rc_w) in rc_weights.iter().enumerate() {
                             if rc_w <= 0.0 {
@@ -3024,6 +3290,7 @@ impl CanonicalCatalog {
                                 mod_group: fam.mod_group,
                                 slot: fam.slot,
                                 tiers: vec![(
+                                    t.tier,
                                     t.ilvl_req,
                                     t.desecration_weight,
                                     eff_lich,
@@ -3032,21 +3299,33 @@ impl CanonicalCatalog {
                             });
                         }
                     } else {
-                        let aid = cat.intern_junk(
-                            fam.mod_group,
-                            fam.slot,
-                            t.ilvl_req,
-                            fam.tag_mask,
-                            Provenance::Desecrated,
-                            false,
-                            true,
-                        )?;
+                        let aid = if cat.desec_blocker_groups.contains(&fam.mod_group) {
+                            cat.intern_tracked(
+                                fam,
+                                t.tier,
+                                0,
+                                t.ilvl_req,
+                                Provenance::Desecrated,
+                                false,
+                            )?
+                        } else {
+                            cat.intern_junk(
+                                fam.mod_group,
+                                fam.slot,
+                                t.ilvl_req,
+                                fam.tag_mask,
+                                Provenance::Desecrated,
+                                false,
+                                true,
+                            )?
+                        };
                         if let Some(existing) = cat
                             .desec_pool
                             .iter_mut()
                             .find(|e| e.mod_group == fam.mod_group && e.slot == fam.slot)
                         {
                             existing.tiers.push((
+                                t.tier,
                                 t.ilvl_req,
                                 t.desecration_weight,
                                 eff_lich,
@@ -3057,6 +3336,7 @@ impl CanonicalCatalog {
                                 mod_group: fam.mod_group,
                                 slot: fam.slot,
                                 tiers: vec![(
+                                    t.tier,
                                     t.ilvl_req,
                                     t.desecration_weight,
                                     eff_lich,
@@ -3202,8 +3482,24 @@ impl CanonicalCatalog {
         } else {
             ("", "")
         };
-        let en = format!("T{tier} {}{rc_suffix}{goal_en}{prov_en}", fam.name_en);
-        let ru = format!("T{tier} {}{rc_suffix}{goal_ru}{prov_ru}", fam.name_ru);
+        let (en, ru) = if self.desec_blocker_groups.contains(&fam.mod_group) {
+            if eff_ilvl > 0 {
+                (
+                    format!("Blocker: {} (ilvl {eff_ilvl}){prov_en}", fam.name_en),
+                    format!("Блокер: {} (ilvl {eff_ilvl}){prov_ru}", fam.name_ru),
+                )
+            } else {
+                (
+                    format!("Blocker: {}{prov_en}", fam.name_en),
+                    format!("Блокер: {}{prov_ru}", fam.name_ru),
+                )
+            }
+        } else {
+            (
+                format!("T{tier} {}{rc_suffix}{goal_en}{prov_en}", fam.name_en),
+                format!("T{tier} {}{rc_suffix}{goal_ru}{prov_ru}", fam.name_ru),
+            )
+        };
         self.affix_defs.push(def);
         self.affix_labels.push((en, ru));
         self.tracked_lookup.insert(key, id);
@@ -3321,7 +3617,7 @@ impl CanonicalCatalog {
             mod_group: MOD_GROUP_PENDING_DESECRATE,
             tier: 0,
             roll_class: 0,
-            ilvl: 0,
+            ilvl: u8::from(self.allow_whittling),
             tag_mask: 0,
             provenance: Provenance::Desecrated,
             locked: false,
@@ -3793,6 +4089,28 @@ impl CanonicalCatalog {
         required_tag_mask: Option<u64>,
         max_per_side: usize,
     ) -> Vec<(ItemKey, f64)> {
+        self.add_one_mod_distribution_weighted(
+            key,
+            slot_filter,
+            min_ilvl,
+            required_tag_mask,
+            0,
+            1.0,
+            max_per_side,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_one_mod_distribution_weighted(
+        &self,
+        key: ItemKey,
+        slot_filter: Option<AffixSlot>,
+        min_ilvl: u8,
+        required_tag_mask: Option<u64>,
+        boost_tag_mask: u64,
+        boost_mult: f64,
+        max_per_side: usize,
+    ) -> Vec<(ItemKey, f64)> {
         if min_ilvl > 0 && self.item_ilvl < min_ilvl {
             return Vec::new();
         }
@@ -3840,7 +4158,12 @@ impl CanonicalCatalog {
             } else {
                 entry.affix_id
             };
-            let eff_w = entry.weight * (mult as f64);
+            let tag_boost = if boost_tag_mask != 0 && (entry.tag_mask & boost_tag_mask) != 0 {
+                boost_mult
+            } else {
+                1.0
+            };
+            let eff_w = entry.weight * (mult as f64) * tag_boost;
             if let Some(next_key) = key.with_added_affix(entry.slot, aid) {
                 *acc.entry(next_key).or_insert(0.0) += eff_w;
                 total_w += eff_w;
@@ -4033,19 +4356,41 @@ impl CanonicalCatalog {
         )
     }
 
-    /// Sequential 2-mod addition (Omen of Greater Exaltation): recomputes eligible pool after step 1.
-    /// Aggregates all goal-satisfying outcomes into a single representative key and counts ONLY
-    /// genuinely unseen non-goal keys against `remaining_slots`, so actions whose outcomes already
-    /// exist in `key_to_state` or `GOAL` are NEVER dropped by an arbitrary cap!
-    fn add_two_mods_distribution(
+    /// Sequential 2-mod addition (`Omen of Greater Exaltation` with optional side filter,
+    /// Homogenising tag filter, and Catalysing tag weight boost): recomputes eligible pool,
+    /// exclusions, capacity, and tier floor after draw 1; merges identical canonical `ItemKey`
+    /// outcomes (`A->B` and `B->A`), and preserves 1-mod probability mass if draw 2 pool is empty.
+    #[allow(clippy::too_many_arguments)]
+    fn add_two_mods_distribution_opts(
         &self,
         key: ItemKey,
+        slot_filter: Option<AffixSlot>,
         min_ilvl: u8,
+        homogenising: bool,
+        boost_tag_mask: u64,
+        boost_mult: f64,
         remaining_slots: usize,
         key_to_state: &HashMap<ItemKey, u32>,
         goal: &GoalSpec,
     ) -> Option<Vec<(ItemKey, f64)>> {
-        let step1 = self.add_one_mod_distribution(key, None, min_ilvl, None, 3);
+        let req_tags_1 = if homogenising {
+            let t = key.combined_tag_mask(&self.affix_defs);
+            if t == 0 {
+                return Some(Vec::new());
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let step1 = self.add_one_mod_distribution_weighted(
+            key,
+            slot_filter,
+            min_ilvl,
+            req_tags_1,
+            boost_tag_mask,
+            boost_mult,
+            3,
+        );
         if step1.is_empty() {
             return Some(Vec::new());
         }
@@ -4054,7 +4399,25 @@ impl CanonicalCatalog {
         let mut goal_prob = 0.0f64;
         let mut unseen = 0usize;
         for (mid_key, p1) in step1 {
-            let step2 = self.add_one_mod_distribution(mid_key, None, min_ilvl, None, 3);
+            let req_tags_2 = if homogenising {
+                let t = mid_key.combined_tag_mask(&self.affix_defs);
+                (t != 0).then_some(t)
+            } else {
+                None
+            };
+            let step2 = if homogenising && req_tags_2.is_none() {
+                Vec::new()
+            } else {
+                self.add_one_mod_distribution_weighted(
+                    mid_key,
+                    slot_filter,
+                    min_ilvl,
+                    req_tags_2,
+                    boost_tag_mask,
+                    boost_mult,
+                    3,
+                )
+            };
             if step2.is_empty() {
                 if goal.is_satisfied(mid_key, &self.affix_defs) {
                     if goal_rep.is_none() {
@@ -4105,6 +4468,15 @@ impl CanonicalCatalog {
             *acc.entry(gk).or_insert(0.0) += goal_prob;
         }
         Some(normalize_dist(acc))
+    }
+
+    /// Returns `true` iff at least one standard-pool entry on `side` carries `tag_bit`.
+    fn has_std_tag_on_side(&self, side: AffixSlot, tag_bit: u64) -> bool {
+        tag_bit != 0
+            && self
+                .std_pool
+                .iter()
+                .any(|e| e.slot == side && e.weight > 0.0 && (e.tag_mask & tag_bit) != 0)
     }
 
     /// Alchemy 4-mod Rare roll (keeping any fractured affix already on the base).
@@ -4334,14 +4706,19 @@ impl CanonicalCatalog {
         out
     }
 
-    /// Returns removable `(slot, index)` pairs tied for lowest `ilvl` (Omen of Whittling).
-    /// Returns empty when `allow_whittling == false` or when any removable affix carries sentinel
-    /// `ilvl == 0`. Unrevealed `PendingDesecrate` slots participate as `ilvl = 1` per `PoE` 2 rules.
-    fn whittling_removable_slots(&self, key: ItemKey) -> Vec<(AffixSlot, usize)> {
+    /// Returns removable `(slot, index)` pairs on `side` (`None` = both sides) tied for lowest
+    /// `ilvl` (`Omen of Whittling` / `Omen of Whittling + Sinistral/Dextral Erasure`).
+    /// Returns empty when `allow_whittling == false` or when any removable affix *on that scope*
+    /// carries sentinel `ilvl == 0`. Unrevealed `PendingDesecrate` slots participate as `ilvl = 1`.
+    fn whittling_removable_slots_on_side(
+        &self,
+        key: ItemKey,
+        side: Option<AffixSlot>,
+    ) -> Vec<(AffixSlot, usize)> {
         if !self.allow_whittling {
             return Vec::new();
         }
-        let (cands, count) = key.whittling_candidates(&self.affix_defs);
+        let (cands, count) = key.whittling_candidates_on_side(&self.affix_defs, side);
         if count == 0 {
             return Vec::new();
         }
@@ -4350,23 +4727,31 @@ impl CanonicalCatalog {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(count);
-        for (idx, id) in key.prefixes().into_iter().enumerate() {
-            if !id.is_empty() {
-                let d = self.affix_defs[id.as_usize()];
-                if !d.is_locked() && d.ilvl == min_ilvl {
-                    out.push((AffixSlot::Prefix, idx));
+        if !matches!(side, Some(AffixSlot::Suffix)) {
+            for (idx, id) in key.prefixes().into_iter().enumerate() {
+                if !id.is_empty() {
+                    let d = self.affix_defs[id.as_usize()];
+                    if !d.is_locked() && d.ilvl == min_ilvl {
+                        out.push((AffixSlot::Prefix, idx));
+                    }
                 }
             }
         }
-        for (idx, id) in key.suffixes().into_iter().enumerate() {
-            if !id.is_empty() {
-                let d = self.affix_defs[id.as_usize()];
-                if !d.is_locked() && d.ilvl == min_ilvl {
-                    out.push((AffixSlot::Suffix, idx));
+        if !matches!(side, Some(AffixSlot::Prefix)) {
+            for (idx, id) in key.suffixes().into_iter().enumerate() {
+                if !id.is_empty() {
+                    let d = self.affix_defs[id.as_usize()];
+                    if !d.is_locked() && d.ilvl == min_ilvl {
+                        out.push((AffixSlot::Suffix, idx));
+                    }
                 }
             }
         }
         out
+    }
+
+    fn whittling_removable_slots(&self, key: ItemKey) -> Vec<(AffixSlot, usize)> {
+        self.whittling_removable_slots_on_side(key, None)
     }
 
     /// Fast eligibility check for Phase 1 Bone application on `side`: returns `true` iff at least
@@ -4398,7 +4783,7 @@ impl CanonicalCatalog {
                 .unwrap_or(0);
             let mut has_tier = false;
             let mut has_target_lich = false;
-            for (t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
+            for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
                 if *t_w > 0.0
                     && !rvars.is_empty()
                     && (min_lvl == 0
@@ -4461,8 +4846,9 @@ impl CanonicalCatalog {
 
             let mut total_w = 0.0f64;
             let mut opt_lich = LichTarget::None;
+            let mut opt_tier: Option<u8> = None;
             let mut merged_vars: Vec<(ItemKey, f64)> = Vec::new();
-            for (t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
+            for (t_tier, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
                 if *t_w <= 0.0 {
                     continue;
                 }
@@ -4476,6 +4862,7 @@ impl CanonicalCatalog {
                 if *t_lich != LichTarget::None && opt_lich == LichTarget::None {
                     opt_lich = *t_lich;
                 }
+                let mut tier_added = false;
                 for &(aid, rprob) in rvars {
                     if rprob > 0.0
                         && let Some(nk) = base_after_strip.with_added_affix(entry.slot, aid)
@@ -4483,7 +4870,15 @@ impl CanonicalCatalog {
                         let nk = self.sync_item_flags(nk);
                         let contrib = *t_w * rprob;
                         merged_vars.push((nk, contrib));
+                        tier_added = true;
                     }
+                }
+                if tier_added {
+                    opt_tier = match opt_tier {
+                        None => Some(*t_tier),
+                        Some(prev) if prev == *t_tier => Some(prev),
+                        Some(_) => Some(0),
+                    };
                 }
             }
             if total_w <= 0.0 || merged_vars.is_empty() {
@@ -4509,7 +4904,15 @@ impl CanonicalCatalog {
             for (_, w) in &mut merged_vars {
                 *w /= v_sum;
             }
-            opts.push((merged_vars, total_w, mult, opt_lich));
+            let exact_tier = opt_tier.unwrap_or(0);
+            opts.push((
+                merged_vars,
+                total_w,
+                mult,
+                opt_lich,
+                entry.mod_group,
+                exact_tier,
+            ));
         }
         opts
     }
@@ -5519,7 +5922,7 @@ impl SideRelaxation {
                     let mut fam_w = 0.0f64;
                     let mut fam_is_goal = false;
                     let mut fam_lich = LichTarget::None;
-                    for (t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
+                    for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
                         if *t_w <= 0.0 {
                             continue;
                         }
@@ -6180,7 +6583,7 @@ impl SideRelaxation {
                                                 p_prices.omen_homogenising_exalt + c_orb + v_hit,
                                             );
                                         }
-                                        // Greater Exaltation (2-mod)
+                                        // Greater Exaltation (2-mod, plus stacked Homogenising + Greater)
                                         let c_ge = p_prices.omen_greater_exalt + c_orb;
                                         if open >= 2 {
                                             let q1 = 1.0 - p;
@@ -6195,6 +6598,13 @@ impl SideRelaxation {
                                                 + 2.0 * p * q1 * v_hit
                                                 + p * p * v_hit2;
                                             best = best.min(q_ge);
+                                            if pool.allow_homogenising && p > 0.0 {
+                                                best = best.min(
+                                                    p_prices.omen_homogenising_exalt
+                                                        + c_ge
+                                                        + v_hit2,
+                                                );
+                                            }
                                         } else {
                                             best = best.min(c_ge + p * v_hit + (1.0 - p) * v_miss);
                                         }
@@ -6202,6 +6612,20 @@ impl SideRelaxation {
                                     for &(c_cat, pc) in &cat_exalt_tiers {
                                         let v_hit = same_state(m - 1, open - 1, c_st, desec);
                                         best = best.min(c_cat + pc * v_hit + (1.0 - pc) * h[idx]);
+                                        if open >= 2 {
+                                            let qc = 1.0 - pc;
+                                            let v_hit2 = same_state(
+                                                m.saturating_sub(2),
+                                                open - 2,
+                                                c_st,
+                                                desec,
+                                            );
+                                            let q_cge = (c_cat + p_prices.omen_greater_exalt)
+                                                + qc * qc * h[idx]
+                                                + 2.0 * pc * qc * v_hit
+                                                + pc * pc * v_hit2;
+                                            best = best.min(q_cge);
+                                        }
                                     }
                                 }
 
@@ -6289,6 +6713,8 @@ struct AdmissibleHeuristic {
     c_alch_min: f64,
     c_rare_2_min: f64,
     c_extra_min: f64,
+    /// Copy of `CanonicalCatalog::exclusion_map` for exact locked-mod exclusion brick detection.
+    exclusion_map: HashMap<u16, Vec<u16>>,
 }
 
 impl AdmissibleHeuristic {
@@ -6381,6 +6807,7 @@ impl AdmissibleHeuristic {
                 c_alch_min: 0.0,
                 c_rare_2_min: 0.0,
                 c_extra_min: 0.0,
+                exclusion_map: cat.exclusion_map.clone(),
             };
         }
 
@@ -6570,7 +6997,107 @@ impl AdmissibleHeuristic {
             c_alch_min: c_alch,
             c_rare_2_min: c_rare_2,
             c_extra_min,
+            exclusion_map: cat.exclusion_map.clone(),
         }
+    }
+
+    fn groups_conflict(&self, mod_group_a: u16, mod_group_b: u16) -> bool {
+        if mod_group_a == mod_group_b {
+            return true;
+        }
+        let ex_a = self.exclusion_map.get(&mod_group_a);
+        let ex_b = self.exclusion_map.get(&mod_group_b);
+        match (ex_a, ex_b) {
+            (Some(a), Some(b)) => a.iter().any(|x| b.contains(x)),
+            (Some(a), None) => a.contains(&mod_group_b),
+            (None, Some(b)) => b.contains(&mod_group_a),
+            (None, None) => false,
+        }
+    }
+
+    /// Returns `true` iff a locked (`Fractured`) affix on `key` permanently conflicts with a
+    /// required goal mod (either via `exclusion_groups` or wrong tier of the same `mod_group`) or
+    /// leaves a `K-of-N` goal group with fewer than `K` non-conflicting requirements.
+    fn is_locked_exclusion_dead(
+        &self,
+        goal: &GoalSpec,
+        key: ItemKey,
+        affixes: &[AffixDef],
+    ) -> bool {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let mut locked = [AffixDef::EMPTY; 6];
+        let mut locked_len = 0usize;
+        for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+            if !id.is_empty()
+                && let Some(&d) = affixes.get(id.as_usize())
+                && d.is_locked()
+            {
+                locked[locked_len] = d;
+                locked_len += 1;
+            }
+        }
+        if locked_len == 0 {
+            return false;
+        }
+        let locked_slice = &locked[..locked_len];
+        let req_tier_ok = |req: &poe2_core::ModRequirement, d: &AffixDef| -> bool {
+            d.mod_group == req.mod_group && d.tier >= req.min_tier && d.tier <= req.max_tier
+        };
+
+        for req in &goal.required {
+            let already_locked_ok = locked_slice.iter().any(|d| req_tier_ok(req, d));
+            if !already_locked_ok
+                && locked_slice
+                    .iter()
+                    .any(|d| self.groups_conflict(d.mod_group, req.mod_group))
+            {
+                return true;
+            }
+        }
+
+        for grp in &goal.groups {
+            let need = usize::from(grp.required_count);
+            if need == 0 {
+                continue;
+            }
+            let mut usable_groups = [0u16; 32];
+            let mut usable_len = 0usize;
+            for req in &grp.requirements {
+                let locked_ok = locked_slice.iter().any(|d| req_tier_ok(req, d));
+                let blocked_by_locked = !locked_ok
+                    && locked_slice
+                        .iter()
+                        .any(|d| self.groups_conflict(d.mod_group, req.mod_group));
+                if !blocked_by_locked && !usable_groups[..usable_len].contains(&req.mod_group) {
+                    if usable_len < usable_groups.len() {
+                        usable_groups[usable_len] = req.mod_group;
+                        usable_len += 1;
+                    }
+                    if usable_len >= need {
+                        break;
+                    }
+                }
+            }
+            if usable_len < need {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff `key` cannot mathematically ever reach `goal` without restarting.
+    fn is_unrecoverable_brick(&self, goal: &GoalSpec, key: ItemKey, affixes: &[AffixDef]) -> bool {
+        if goal.is_satisfied(key, affixes) {
+            return false;
+        }
+        let fl = key.flags();
+        if fl.is_corrupted() || fl.is_mirrored() {
+            return true;
+        }
+        self.is_locked_exclusion_dead(goal, key, affixes)
+            || self.prefix.is_locked_dead(goal, key, affixes)
+            || self.suffix.is_locked_dead(goal, key, affixes)
     }
 
     #[inline]
@@ -6716,7 +7243,10 @@ impl AdmissibleHeuristic {
         } else {
             f64::INFINITY
         };
-        if fl.is_corrupted() || fl.is_mirrored() {
+        if fl.is_corrupted()
+            || fl.is_mirrored()
+            || self.is_locked_exclusion_dead(goal, key, affixes)
+        {
             return hub_fallback;
         }
         let p = key.prefixes();
@@ -6790,7 +7320,10 @@ impl AdmissibleHeuristic {
             return Some(0);
         }
         let fl = key.flags();
-        if fl.is_corrupted() || fl.is_mirrored() {
+        if fl.is_corrupted()
+            || fl.is_mirrored()
+            || self.is_locked_exclusion_dead(goal, key, affixes)
+        {
             return None;
         }
         let p = key.prefixes();
@@ -8057,7 +8590,7 @@ impl NeuralFeatureContext {
         let mut d_suff_total = 0.0f64;
         let mut d_suff_goal = 0.0f64;
         for e in &cat.desec_pool {
-            for &(_, w, _, ref variants) in &e.tiers {
+            for &(_, _, w, _, ref variants) in &e.tiers {
                 if w <= 0.0 {
                     continue;
                 }
@@ -9029,10 +9562,11 @@ fn build_wand_craft_graph_core(
                     extra_eval_states.push(Vec::new());
                     continue;
                 }
-                let has_repeatable_hub = pool
-                    .entry_bases
-                    .iter()
-                    .any(|o| !o.symbolic_only && o.repeatable);
+                let has_repeatable_hub = !pool.keep_base
+                    && pool
+                        .entry_bases
+                        .iter()
+                        .any(|o| !o.symbolic_only && o.repeatable);
                 let is_tracked_choice = cat.tracked_groups.contains_key(&choice.mod_group);
                 let choice_ilvl = fam
                     .tiers
@@ -9109,12 +9643,21 @@ fn build_wand_craft_graph_core(
     // Symbolic-only offers are NEVER expanded in the main graph so they never consume `max_states`,
     // never inflate Budget DP tables, and never perturb Risk/MC/Breakdown; they are evaluated in
     // isolated SSP queries inside `compute_entry_break_evens`.
+    // When `pool.keep_base == true`:
+    // - If `current_item.is_some()`, suppress ALL market offers (start directly from `current_item`).
+    // - If `current_item.is_none()`, allow ONE-TIME initial base selection from `START` only
+    //   (no `HUB_MARKET`, no `restart`, no `FinishedItem` market buy).
     let mut hub_entry_offers: Vec<(f64, Option<ItemKey>)> = Vec::new();
     let mut u_hub_upper = f64::INFINITY;
+    let skip_all_entry_offers = pool.keep_base && pool.current_item.is_some();
     for (idx, offer) in pool.entry_bases.iter().enumerate() {
-        if offer.symbolic_only {
+        if offer.symbolic_only
+            || skip_all_entry_offers
+            || (pool.keep_base && matches!(offer.kind, EntryBaseKind::FinishedItem))
+        {
             continue;
         }
+        let effective_repeatable = !pool.keep_base && offer.repeatable;
         let (target_sid, offer_key_opt) = match offer.kind {
             EntryBaseKind::WhiteBase => {
                 let eff_socket = if offer.augment_socket_state == AugmentSocketState::AstridSocketed
@@ -9173,7 +9716,7 @@ fn build_wand_craft_graph_core(
             0.0
         };
         let total_offer_cost = offer.price + trade_pen;
-        if offer.repeatable {
+        if effective_repeatable {
             hub_entry_offers.push((total_offer_cost, offer_key_opt));
             if matches!(offer.kind, EntryBaseKind::FinishedItem)
                 && total_offer_cost.is_finite()
@@ -9213,7 +9756,7 @@ fn build_wand_craft_graph_core(
                 entry_offer_id: Some(offer.id.clone()),
             },
         };
-        let (owner_state, local_action_idx) = if offer.repeatable {
+        let (owner_state, local_action_idx) = if effective_repeatable {
             let i = hub_actions.len();
             hub_actions.push(action);
             (HUB_MARKET_STATE, i)
@@ -9319,6 +9862,8 @@ fn build_wand_craft_graph_core(
     // Bounded LAO* optimistic envelope expansion (falls back to classic two-pass best-first when
     // salvage resale credit introduces negative-cost edges).
     let mut item_actions: Vec<Vec<PendingAction>> = Vec::new();
+    let mut pending_desec_goal_outcomes: HashMap<(usize, usize), Vec<DesecGoalOutcome>> =
+        HashMap::new();
     let mut opt_truncated_placeholders: Vec<Vec<(f64, u32)>> = Vec::new();
     let mut preview_state_meta: HashMap<u32, (u32, String, String)> = HashMap::new();
     let mut preview_dedup: HashMap<(u32, CurrencyId, u32), u32> = HashMap::new();
@@ -9334,7 +9879,7 @@ fn build_wand_craft_graph_core(
                 .get(&(e.mod_group, slot_code(e.slot)))
                 .copied()
                 .unwrap_or(0);
-            e.tiers.iter().any(|&(lv, w, _, _)| {
+            e.tiers.iter().any(|&(_, lv, w, _, _)| {
                 w > 0.0 && lv < min_ancient && (max_fam >= min_ancient || lv != max_fam)
             })
         })
@@ -9520,11 +10065,15 @@ fn build_wand_craft_graph_core(
                 total_outcomes_cell.set(total_outcomes + state_outcomes_cell.get());
             }
 
-            // Corrupted or mirrored items cannot be modified by crafting orbs.
+            // Corrupted or mirrored items (or proven locked-mod bricks when `!has_hub`) cannot
+            // legally reach `GOAL` without restarting.
             // Unrevealed Desecrated slots are handled per-action (allowing 1/3 Fracture in Patch05,
             // Exalt/Annul/Omen of Light slot-blocking, and Phase 2 Reveal at Well of Souls).
             let flags = key.flags();
-            if flags.is_corrupted() || flags.is_mirrored() {
+            if flags.is_corrupted()
+                || flags.is_mirrored()
+                || (!has_hub && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
+            {
                 total_outcomes += state_outcomes_cell.get();
                 total_outcomes_cell.set(total_outcomes);
                 item_actions[local_idx] = acts;
@@ -9809,7 +10358,7 @@ fn build_wand_craft_graph_core(
             let prev_trunc = truncated;
             truncated = false;
             let mut chaos_truncated = false;
-            let mut deferred_reveal: Vec<(PendingAction, bool)> = Vec::new();
+            let mut deferred_reveal: Vec<DeferredReveal> = Vec::new();
             let dist_cap = |st_len: usize| -> usize {
                 if has_hub {
                     usize::MAX
@@ -10225,7 +10774,7 @@ fn build_wand_craft_graph_core(
                             cat.desecration_options_for_reveal(base_after_strip, p_side, bone_tier);
                         if !opts.is_empty() {
                             let total_instances: usize =
-                                opts.iter().map(|(_, _, mult, _)| *mult).sum();
+                                opts.iter().map(|(_, _, mult, _, _, _)| *mult).sum();
                             let can_emit_reveal = if !mem_ok_graph(
                                 states.len(),
                                 total_outcomes_cell.get().saturating_add(total_instances),
@@ -10250,7 +10799,7 @@ fn build_wand_craft_graph_core(
                                     std::collections::HashSet::new();
                                 let mut resolve_states_needed = 0usize;
                                 let mut resolve_outcomes_needed = 0usize;
-                                for (variants, _, _, _) in &opts {
+                                for (variants, _, _, _, _, _) in &opts {
                                     if variants.len() > 1 {
                                         resolve_states_needed += 1;
                                         resolve_outcomes_needed += variants.len();
@@ -10305,7 +10854,7 @@ fn build_wand_craft_graph_core(
                                 let mut indexed_opts: Vec<(usize, bool, (u8, u8), f64)> = opts
                                     .iter()
                                     .enumerate()
-                                    .map(|(i, (variants, w, _, opt_lich))| {
+                                    .map(|(i, (variants, w, _, opt_lich, _, _))| {
                                         let is_target_lich = lich_target != LichTarget::None
                                             && *opt_lich == lich_target;
                                         let best_prio = variants
@@ -10338,14 +10887,19 @@ fn build_wand_craft_graph_core(
                                 };
                                 let mut reveal_overflowed = false;
                                 let mut lich_outcome_count = 0usize;
+                                let mut desec_goal_outcomes: Vec<DesecGoalOutcome> = Vec::new();
                                 for (opt_idx, is_target_lich, _, _) in indexed_opts {
-                                    let (ref variants, w, mult, _) = opts[opt_idx];
-                                    let (target_sid, opt_target_sid) = if variants.len() == 1 {
+                                    let (ref variants, w, mult, _, opt_mod_group, opt_tier) =
+                                        opts[opt_idx];
+                                    let (target_sid, opt_target_sid, reaches_goal) = if variants
+                                        .len()
+                                        == 1
+                                    {
                                         let nk = variants[0].0;
                                         if pool.goal.is_satisfied(nk, &cat.affix_defs) {
-                                            (GOAL_STATE, GOAL_STATE)
+                                            (GOAL_STATE, GOAL_STATE, true)
                                         } else if let Some(&ex_sid) = key_to_state.get(&nk) {
-                                            (ex_sid, ex_sid)
+                                            (ex_sid, ex_sid, false)
                                         } else if let Some(ns) = register_item_state(
                                             nk,
                                             root_idx,
@@ -10356,13 +10910,13 @@ fn build_wand_craft_graph_core(
                                             &cat.affix_defs,
                                             pass1_neural,
                                         ) {
-                                            (ns, ns)
+                                            (ns, ns, false)
                                         } else {
                                             reveal_overflowed = true;
                                             let opt_ns = heuristic
                                                 .eval_sink(&pool.goal, nk, &cat.affix_defs)
                                                 .map_or(HUB_MARKET_STATE, encode_opt_sink);
-                                            (HUB_MARKET_STATE, opt_ns)
+                                            (HUB_MARKET_STATE, opt_ns, false)
                                         }
                                     } else if states.len() < config.max_states
                                         && mem_ok_graph(
@@ -10389,10 +10943,14 @@ fn build_wand_craft_graph_core(
                                                 OptOutcomeRowBuilder::with_capacity(variants.len())
                                             });
                                         let mut var_overflowed = false;
+                                        let mut var_reaches_goal = false;
                                         let mut sum_p = 0.0f64;
                                         for &(nk, p) in variants {
                                             let (ns, opt_ns) =
                                                 if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                                                    if p > 0.0 {
+                                                        var_reaches_goal = true;
+                                                    }
                                                     (GOAL_STATE, GOAL_STATE)
                                                 } else if let Some(s) = register_item_state(
                                                     nk,
@@ -10460,7 +11018,7 @@ fn build_wand_craft_graph_core(
                                                     entry_offer_id: None,
                                                 },
                                             }];
-                                            (resolve_sid, resolve_sid)
+                                            (resolve_sid, resolve_sid, var_reaches_goal)
                                         } else {
                                             total_outcomes_cell.set(
                                                 total_outcomes
@@ -10468,7 +11026,7 @@ fn build_wand_craft_graph_core(
                                                     + state_outcomes_cell.get()
                                                     + reveal_row_reserved,
                                             );
-                                            (HUB_MARKET_STATE, HUB_MARKET_STATE)
+                                            (HUB_MARKET_STATE, HUB_MARKET_STATE, false)
                                         }
                                     } else {
                                         truncated = true;
@@ -10490,9 +11048,16 @@ fn build_wand_craft_graph_core(
                                                 }
                                             }
                                         }
-                                        (HUB_MARKET_STATE, best_sink)
+                                        (HUB_MARKET_STATE, best_sink, false)
                                     };
                                     for _ in 0..mult {
+                                        if reaches_goal {
+                                            desec_goal_outcomes.push((
+                                                outcomes.len() as u32,
+                                                opt_mod_group,
+                                                opt_tier,
+                                            ));
+                                        }
                                         outcomes.push(Outcome {
                                             next_state: target_sid,
                                             weight: w,
@@ -10597,6 +11162,7 @@ fn build_wand_craft_graph_core(
                                                 },
                                             },
                                             false,
+                                            desec_goal_outcomes,
                                         ));
                                         deferred_reveal.push((
                                             PendingAction {
@@ -10619,6 +11185,7 @@ fn build_wand_craft_graph_core(
                                                 },
                                             },
                                             true,
+                                            Vec::new(),
                                         ));
                                     }
                                 }
@@ -11239,6 +11806,7 @@ fn build_wand_craft_graph_core(
                             // Omen of Homogenising Exaltation (legacy; gated by `allow_homogenising`).
                             if pool.allow_homogenising && active_tags != 0 {
                                 let rem_cap = dist_cap(states.len());
+                                let mut unsided_homog_dist: Option<Vec<(ItemKey, f64)>> = None;
                                 if let Some(dist_h) = cat.add_one_mod_distribution_bounded(
                                     key,
                                     None,
@@ -11249,6 +11817,9 @@ fn build_wand_craft_graph_core(
                                     &key_to_state,
                                     &pool.goal,
                                 ) {
+                                    if p_cnt < 3 && s_cnt < 3 {
+                                        unsided_homog_dist = Some(dist_h.clone());
+                                    }
                                     push_stochastic(
                                         dist_h,
                                         &[(CraftCurrency::OmenHomogenisingExalt, 1.0), (orb, 1.0)],
@@ -11263,6 +11834,63 @@ fn build_wand_craft_graph_core(
                                     );
                                 } else {
                                     truncated = true;
+                                }
+
+                                // Stacked `Omen of Homogenising Exaltation + Sinistral / Dextral Exaltation`.
+                                if p_cnt < 3 && s_cnt < 3 {
+                                    let side_specs = [
+                                        (
+                                            AffixSlot::Prefix,
+                                            CraftCurrency::OmenSinistralExalt,
+                                            "sinistral",
+                                            "Sinistral Exaltation",
+                                            "левого возвышения",
+                                        ),
+                                        (
+                                            AffixSlot::Suffix,
+                                            CraftCurrency::OmenDextralExalt,
+                                            "dextral",
+                                            "Dextral Exaltation",
+                                            "правого возвышения",
+                                        ),
+                                    ];
+                                    for (side_slot, side_omen, s_slug, s_en, s_ru) in side_specs {
+                                        let rem_cap_hs = dist_cap(states.len());
+                                        if let Some(dist_hs) = cat.add_one_mod_distribution_bounded(
+                                            key,
+                                            Some(side_slot),
+                                            min_ilvl,
+                                            Some(active_tags),
+                                            3,
+                                            rem_cap_hs,
+                                            &key_to_state,
+                                            &pool.goal,
+                                        ) {
+                                            let dominated_by_unsided = unsided_homog_dist
+                                                .as_ref()
+                                                .is_some_and(|u| u == &dist_hs);
+                                            if !dominated_by_unsided {
+                                                push_stochastic(
+                                                    dist_hs,
+                                                    &[
+                                                        (CraftCurrency::OmenHomogenisingExalt, 1.0),
+                                                        (side_omen, 1.0),
+                                                        (orb, 1.0),
+                                                    ],
+                                                    format!("homogenising_{s_slug}_{slug}"),
+                                                    format!("Omen of Homogenising + {s_en} + {en}"),
+                                                    format!("Предзн. однородного + {s_ru} + {ru}"),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            }
+                                        } else {
+                                            truncated = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -11354,12 +11982,15 @@ fn build_wand_craft_graph_core(
                                 truncated = true;
                             }
 
-                            // Omen of Catalysing Exaltation (Rings & Amulets; consumes 20x Breach Catalyst).
+                            // Omen of Catalysing Exaltation (Rings & Amulets; consumes 20x Breach Catalyst)
+                            // + stacked `Sinistral` / `Dextral Exaltation` when both sides are open.
                             if pool.allow_catalysing
                                 && pool.catalyst_weight_mult > 1.0
                                 && !cat.active_catalysts.is_empty()
                             {
                                 for &cat_kind in &cat.active_catalysts {
+                                    let (c_en, c_ru) = cat_kind.names();
+                                    let c_slug = cat_kind.slug().replace('-', "_");
                                     let rem_cap_c = dist_cap(states.len());
                                     if let Some(dist_cat) = cat
                                         .add_one_mod_distribution_weighted_bounded(
@@ -11375,8 +12006,6 @@ fn build_wand_craft_graph_core(
                                             &pool.goal,
                                         )
                                     {
-                                        let (c_en, c_ru) = cat_kind.names();
-                                        let c_slug = cat_kind.slug().replace('-', "_");
                                         push_stochastic(
                                             dist_cat,
                                             &[
@@ -11399,6 +12028,72 @@ fn build_wand_craft_graph_core(
                                         );
                                     } else {
                                         truncated = true;
+                                    }
+
+                                    if p_cnt < 3 && s_cnt < 3 {
+                                        let side_specs = [
+                                            (
+                                                AffixSlot::Prefix,
+                                                CraftCurrency::OmenSinistralExalt,
+                                                "sinistral",
+                                                "Sinistral Exaltation",
+                                                "левого возвышения",
+                                            ),
+                                            (
+                                                AffixSlot::Suffix,
+                                                CraftCurrency::OmenDextralExalt,
+                                                "dextral",
+                                                "Dextral Exaltation",
+                                                "правого возвышения",
+                                            ),
+                                        ];
+                                        for (side_slot, side_omen, s_slug, s_en, s_ru) in side_specs
+                                        {
+                                            if !cat
+                                                .has_std_tag_on_side(side_slot, cat_kind.tag_bit())
+                                            {
+                                                continue;
+                                            }
+                                            let rem_cap_cs = dist_cap(states.len());
+                                            if let Some(dist_cs) = cat
+                                                .add_one_mod_distribution_weighted_bounded(
+                                                    key,
+                                                    Some(side_slot),
+                                                    min_ilvl,
+                                                    None,
+                                                    cat_kind.tag_bit(),
+                                                    pool.catalyst_weight_mult,
+                                                    3,
+                                                    rem_cap_cs,
+                                                    &key_to_state,
+                                                    &pool.goal,
+                                                )
+                                            {
+                                                push_stochastic(
+                                                    dist_cs,
+                                                    &[
+                                                        (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                        (side_omen, 1.0),
+                                                        (CraftCurrency::Catalyst(cat_kind), 20.0),
+                                                        (orb, 1.0),
+                                                    ],
+                                                    format!("catalysing_{s_slug}_{c_slug}_{slug}"),
+                                                    format!(
+                                                        "Omen of Catalysing + {s_en} + 20x {c_en} + {en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. катализируемого + {s_ru} + 20× {c_ru} + {ru}"
+                                                    ),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            } else {
+                                                truncated = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -11785,6 +12480,31 @@ fn build_wand_craft_graph_core(
                         let whit_slots = cat.whittling_removable_slots(key);
                         let use_whit = !whit_slots.is_empty() && whit_slots.len() < rem_all.len();
                         let use_side_erasure = !rem_p.is_empty() && !rem_s.is_empty();
+                        // Stacked `Omen of Whittling + Sinistral/Dextral Erasure`:
+                        // side-scoped lowest-ilvl check (immune to unknown `ilvl == 0` sentinel on
+                        // the opposite side!), strictly dominance-pruned whenever its removable
+                        // slot set equals plain `sinistral/dextral_erasure` / `chaos` OR equals
+                        // unfiltered `whittling` (checking exact cost ordering!).
+                        let whit_prefix_slots =
+                            cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Prefix));
+                        let whit_suffix_slots =
+                            cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Suffix));
+                        let dominated_by_sinistral_plain = whit_prefix_slots.len() == rem_p.len()
+                            && pool.prices.omen_whittling >= 0.0;
+                        let dominated_by_global_sinistral = use_whit
+                            && whit_prefix_slots == whit_slots
+                            && pool.prices.omen_sinistral_erasure >= 0.0;
+                        let use_whit_sinistral = !whit_prefix_slots.is_empty()
+                            && !dominated_by_sinistral_plain
+                            && !dominated_by_global_sinistral;
+                        let dominated_by_dextral_plain = whit_suffix_slots.len() == rem_s.len()
+                            && pool.prices.omen_whittling >= 0.0;
+                        let dominated_by_global_dextral = use_whit
+                            && whit_suffix_slots == whit_slots
+                            && pool.prices.omen_dextral_erasure >= 0.0;
+                        let use_whit_dextral = !whit_suffix_slots.is_empty()
+                            && !dominated_by_dextral_plain
+                            && !dominated_by_global_dextral;
                         let m_chaos_now = AdmissibleHeuristic::missing_new_mods_lb(
                             &pool.goal,
                             key,
@@ -11856,12 +12576,36 @@ fn build_wand_craft_graph_core(
                                 && mem_ok_graph(proj_states, proj_outcomes)
                         };
 
-                        // Step 7a: Compute, pre-check, and emit `Omen of Whittling` across ALL Chaos
-                        // tiers FIRST so compact targeted Whittling is never starved by wide Plain
-                        // Chaos / Erasure from higher tiers under tight outcome or memory caps.
+                        // Step 7a: Compute, pre-check, and emit `Omen of Whittling` (+ stacked
+                        // `Whittling + Sinistral/Dextral Erasure`) across ALL Chaos tiers FIRST so
+                        // compact targeted Whittling is never starved by wide Plain Chaos / Erasure
+                        // from higher tiers under tight outcome or memory caps.
+                        let mut whit_union_slots: Vec<(AffixSlot, usize)> = Vec::with_capacity(6);
+                        if use_whit {
+                            for &s in &whit_slots {
+                                if !whit_union_slots.contains(&s) {
+                                    whit_union_slots.push(s);
+                                }
+                            }
+                        }
+                        if use_whit_sinistral {
+                            for &s in &whit_prefix_slots {
+                                if !whit_union_slots.contains(&s) {
+                                    whit_union_slots.push(s);
+                                }
+                            }
+                        }
+                        if use_whit_dextral {
+                            for &s in &whit_suffix_slots {
+                                if !whit_union_slots.contains(&s) {
+                                    whit_union_slots.push(s);
+                                }
+                            }
+                        }
+
                         let mut tier_whit_cache: [Option<(Vec<ChaosSlotDist>, bool, bool)>; 3] =
                             [None, None, None];
-                        if use_whit {
+                        if !whit_union_slots.is_empty() {
                             for (t_idx, &(orb, min_ilvl, slug, en, ru)) in
                                 chaos_tiers.iter().enumerate()
                             {
@@ -11870,11 +12614,12 @@ fn build_wand_craft_graph_core(
                                 }
                                 let rem_cap = dist_cap(states.len());
                                 let mut whit_per_slot: Vec<ChaosSlotDist> =
-                                    Vec::with_capacity(whit_slots.len());
-                                let mut whit_aborted = false;
+                                    Vec::with_capacity(whit_union_slots.len());
+                                let mut whit_aborted_slots: Vec<(AffixSlot, usize)> =
+                                    Vec::with_capacity(whit_union_slots.len());
                                 let mut whit_prefix_aborted = false;
                                 let mut whit_suffix_aborted = false;
-                                for &(slot, idx) in &whit_slots {
+                                for &(slot, idx) in &whit_union_slots {
                                     let Some(after_rm) = key.with_removed_slot(slot, idx) else {
                                         continue;
                                     };
@@ -11895,7 +12640,7 @@ fn build_wand_craft_graph_core(
                                         };
                                         whit_per_slot.push((slot, idx, dist_slot));
                                     } else {
-                                        whit_aborted = true;
+                                        whit_aborted_slots.push((slot, idx));
                                         chaos_truncated = true;
                                         match slot {
                                             AffixSlot::Prefix => whit_prefix_aborted = true,
@@ -11903,36 +12648,145 @@ fn build_wand_craft_graph_core(
                                         }
                                     }
                                 }
-                                if !whit_aborted && !whit_per_slot.is_empty() {
-                                    let whit_dist = combine_slots(&whit_per_slot, &|_, _| true);
-                                    if !whit_dist.is_empty()
-                                        && chaos_batch_fits(&whit_dist, states.len(), &key_to_state)
-                                    {
-                                        push_stochastic(
-                                            whit_dist,
-                                            &[(CraftCurrency::OmenWhittling, 1.0), (orb, 1.0)],
-                                            format!("whittling_{slug}"),
-                                            format!("Omen of Whittling + {en}"),
-                                            format!("Предзнаменование обтачивания + {ru}"),
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        );
-                                    } else if !whit_dist.is_empty() {
-                                        chaos_truncated = true;
-                                        if heuristic.guidance_valid {
-                                            let c = pool.prices.omen_whittling
-                                                + pool.prices.unit_price(orb, pool);
-                                            chaos_opt_trunc.push((c, chaos_opt_sink));
+                                let orb_price = pool.prices.unit_price(orb, pool);
+
+                                if use_whit {
+                                    let any_aborted =
+                                        whit_slots.iter().any(|s| whit_aborted_slots.contains(s));
+                                    if !any_aborted {
+                                        let whit_dist = combine_slots(&whit_per_slot, &|sl, ix| {
+                                            whit_slots.contains(&(sl, ix))
+                                        });
+                                        if !whit_dist.is_empty()
+                                            && chaos_batch_fits(
+                                                &whit_dist,
+                                                states.len(),
+                                                &key_to_state,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                whit_dist,
+                                                &[(CraftCurrency::OmenWhittling, 1.0), (orb, 1.0)],
+                                                format!("whittling_{slug}"),
+                                                format!("Omen of Whittling + {en}"),
+                                                format!("Предзнаменование обтачивания + {ru}"),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else if !whit_dist.is_empty() {
+                                            chaos_truncated = true;
+                                            if heuristic.guidance_valid {
+                                                let c = pool.prices.omen_whittling + orb_price;
+                                                chaos_opt_trunc.push((c, chaos_opt_sink));
+                                            }
                                         }
+                                    } else if heuristic.guidance_valid {
+                                        let c = pool.prices.omen_whittling + orb_price;
+                                        chaos_opt_trunc.push((c, chaos_opt_sink));
                                     }
-                                } else if whit_aborted && heuristic.guidance_valid {
-                                    let c = pool.prices.omen_whittling
-                                        + pool.prices.unit_price(orb, pool);
-                                    chaos_opt_trunc.push((c, chaos_opt_sink));
                                 }
+
+                                if use_whit_sinistral {
+                                    let any_aborted = whit_prefix_slots
+                                        .iter()
+                                        .any(|s| whit_aborted_slots.contains(s));
+                                    let c_ws = pool.prices.omen_whittling
+                                        + pool.prices.omen_sinistral_erasure
+                                        + orb_price;
+                                    if !any_aborted {
+                                        let ws_dist = combine_slots(&whit_per_slot, &|sl, ix| {
+                                            whit_prefix_slots.contains(&(sl, ix))
+                                        });
+                                        if !ws_dist.is_empty()
+                                            && chaos_batch_fits(
+                                                &ws_dist,
+                                                states.len(),
+                                                &key_to_state,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                ws_dist,
+                                                &[
+                                                    (CraftCurrency::OmenWhittling, 1.0),
+                                                    (CraftCurrency::OmenSinistralErasure, 1.0),
+                                                    (orb, 1.0),
+                                                ],
+                                                format!("whittling_sinistral_{slug}"),
+                                                format!(
+                                                    "Omen of Whittling + Sinistral Erasure + {en}"
+                                                ),
+                                                format!(
+                                                    "Предзн. обтачивания + левого стирания + {ru}"
+                                                ),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else if !ws_dist.is_empty() {
+                                            chaos_truncated = true;
+                                            if heuristic.guidance_valid {
+                                                chaos_opt_trunc.push((c_ws, chaos_opt_sink));
+                                            }
+                                        }
+                                    } else if heuristic.guidance_valid {
+                                        chaos_opt_trunc.push((c_ws, chaos_opt_sink));
+                                    }
+                                }
+
+                                if use_whit_dextral {
+                                    let any_aborted = whit_suffix_slots
+                                        .iter()
+                                        .any(|s| whit_aborted_slots.contains(s));
+                                    let c_wd = pool.prices.omen_whittling
+                                        + pool.prices.omen_dextral_erasure
+                                        + orb_price;
+                                    if !any_aborted {
+                                        let wd_dist = combine_slots(&whit_per_slot, &|sl, ix| {
+                                            whit_suffix_slots.contains(&(sl, ix))
+                                        });
+                                        if !wd_dist.is_empty()
+                                            && chaos_batch_fits(
+                                                &wd_dist,
+                                                states.len(),
+                                                &key_to_state,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                wd_dist,
+                                                &[
+                                                    (CraftCurrency::OmenWhittling, 1.0),
+                                                    (CraftCurrency::OmenDextralErasure, 1.0),
+                                                    (orb, 1.0),
+                                                ],
+                                                format!("whittling_dextral_{slug}"),
+                                                format!(
+                                                    "Omen of Whittling + Dextral Erasure + {en}"
+                                                ),
+                                                format!(
+                                                    "Предзн. обтачивания + правого стирания + {ru}"
+                                                ),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else if !wd_dist.is_empty() {
+                                            chaos_truncated = true;
+                                            if heuristic.guidance_valid {
+                                                chaos_opt_trunc.push((c_wd, chaos_opt_sink));
+                                            }
+                                        }
+                                    } else if heuristic.guidance_valid {
+                                        chaos_opt_trunc.push((c_wd, chaos_opt_sink));
+                                    }
+                                }
+
                                 tier_whit_cache[t_idx] =
                                     Some((whit_per_slot, whit_prefix_aborted, whit_suffix_aborted));
                             }
@@ -11956,7 +12810,7 @@ fn build_wand_craft_graph_core(
                             // Step 7b: Compute remaining non-Whittling slots (reusing `per_slot` for Whittling slots).
                             let rem_cap = dist_cap(states.len());
                             for &(slot, idx) in &rem_all {
-                                if use_whit && whit_slots.contains(&(slot, idx)) {
+                                if whit_union_slots.contains(&(slot, idx)) {
                                     continue;
                                 }
                                 let rem_out = config.max_outcomes.saturating_sub(
@@ -12138,10 +12992,15 @@ fn build_wand_craft_graph_core(
             }
 
             if !deferred_reveal.is_empty() {
-                for (mut pa, uses_echo) in deferred_reveal {
+                for (mut pa, uses_echo, goal_outcomes) in deferred_reveal {
                     if uses_echo {
                         pa.currency_id =
                             cur.intern(pool, &[(CraftCurrency::OmenAbyssalEchoes, 1.0)], 0.0);
+                    }
+                    let local_act_idx = acts.len();
+                    if !goal_outcomes.is_empty() {
+                        pending_desec_goal_outcomes
+                            .insert((local_idx, local_act_idx), goal_outcomes);
                     }
                     acts.push(pa);
                 }
@@ -13312,14 +14171,49 @@ fn build_wand_craft_graph_core(
                     }
                 }
                 Rarity::Rare => {
+                    let p_cnt = key.prefix_count();
+                    let s_cnt = key.suffix_count();
+                    let open_p = 3usize.saturating_sub(p_cnt);
+                    let open_s = 3usize.saturating_sub(s_cnt);
+                    let has_mark = cat.has_mark_of_abyssal_lord(key);
+                    let active_tags = key.combined_tag_mask(&cat.affix_defs);
+                    let broad_sink_2 = heuristic.sink_for_rm(2, m_broad_now.saturating_sub(2));
+                    let side_2mod_specs = [
+                        (
+                            AffixSlot::Prefix,
+                            !has_mark && open_p >= 2 && open_s >= 1,
+                            CraftCurrency::OmenSinistralExalt,
+                            pool.prices.omen_sinistral_exalt,
+                            "sinistral",
+                            "Sinistral Exaltation",
+                            "левого возвышения",
+                        ),
+                        (
+                            AffixSlot::Suffix,
+                            !has_mark && open_s >= 2 && open_p >= 1,
+                            CraftCurrency::OmenDextralExalt,
+                            pool.prices.omen_dextral_exalt,
+                            "dextral",
+                            "Dextral Exaltation",
+                            "правого возвышения",
+                        ),
+                    ];
+
                     for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
                         if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
                             continue;
                         }
+                        let orb_price = pool.prices.unit_price(orb, pool);
+
+                        // 1. Plain `Omen of Greater Exaltation` (2 mods across any open slots).
                         let cur_rem = config.max_states.saturating_sub(states.len());
-                        if let Some(dist2) = cat.add_two_mods_distribution(
+                        if let Some(dist2) = cat.add_two_mods_distribution_opts(
                             key,
+                            None,
                             min_ilvl,
+                            false,
+                            0,
+                            1.0,
                             cur_rem,
                             &key_to_state,
                             &pool.goal,
@@ -13338,12 +14232,249 @@ fn build_wand_craft_graph_core(
                         } else {
                             truncated = true;
                             if heuristic.guidance_valid {
-                                let c = pool.prices.omen_greater_exalt
-                                    + pool.prices.unit_price(orb, pool);
-                                broad_else_trunc.push((
-                                    c,
-                                    heuristic.sink_for_rm(2, m_broad_now.saturating_sub(2)),
-                                ));
+                                let c = pool.prices.omen_greater_exalt + orb_price;
+                                broad_else_trunc.push((c, broad_sink_2));
+                            }
+                        }
+
+                        // 2. Stacked `Omen of Greater Exaltation + Sinistral / Dextral Exaltation`.
+                        for &(side_slot, side_ok, side_omen, side_price, s_slug, s_en, s_ru) in
+                            &side_2mod_specs
+                        {
+                            if !side_ok {
+                                continue;
+                            }
+                            let cur_rem_s = config.max_states.saturating_sub(states.len());
+                            if let Some(dist_gs) = cat.add_two_mods_distribution_opts(
+                                key,
+                                Some(side_slot),
+                                min_ilvl,
+                                false,
+                                0,
+                                1.0,
+                                cur_rem_s,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                push_broad(
+                                    dist_gs,
+                                    &[
+                                        (CraftCurrency::OmenGreaterExalt, 1.0),
+                                        (side_omen, 1.0),
+                                        (orb, 1.0),
+                                    ],
+                                    format!("greater_{s_slug}_{slug}"),
+                                    format!("Omen of Greater + {s_en} + {en}"),
+                                    format!("Предзн. великого + {s_ru} + {ru}"),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                );
+                            } else {
+                                truncated = true;
+                                if heuristic.guidance_valid {
+                                    let c = pool.prices.omen_greater_exalt + side_price + orb_price;
+                                    broad_else_trunc.push((c, broad_sink_2));
+                                }
+                            }
+                        }
+
+                        // 3. Stacked `Omen of Catalysing Exaltation + Greater Exaltation` (+ optional Side).
+                        if pool.allow_catalysing
+                            && pool.catalyst_weight_mult > 1.0
+                            && !cat.active_catalysts.is_empty()
+                        {
+                            for &cat_kind in &cat.active_catalysts {
+                                let (c_en, c_ru) = cat_kind.names();
+                                let c_slug = cat_kind.slug().replace('-', "_");
+                                let cat_overhead = pool.prices.omen_catalysing_exalt
+                                    + pool.prices.omen_greater_exalt
+                                    + 20.0
+                                        * pool
+                                            .prices
+                                            .unit_price(CraftCurrency::Catalyst(cat_kind), pool)
+                                    + orb_price;
+                                let cur_rem_c = config.max_states.saturating_sub(states.len());
+                                if let Some(dist_cg) = cat.add_two_mods_distribution_opts(
+                                    key,
+                                    None,
+                                    min_ilvl,
+                                    false,
+                                    cat_kind.tag_bit(),
+                                    pool.catalyst_weight_mult,
+                                    cur_rem_c,
+                                    &key_to_state,
+                                    &pool.goal,
+                                ) {
+                                    push_broad(
+                                        dist_cg,
+                                        &[
+                                            (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                            (CraftCurrency::OmenGreaterExalt, 1.0),
+                                            (CraftCurrency::Catalyst(cat_kind), 20.0),
+                                            (orb, 1.0),
+                                        ],
+                                        format!("catalysing_greater_exaltation_{c_slug}_{slug}"),
+                                        format!(
+                                            "Omen of Catalysing + Greater Exaltation + 20x {c_en} + {en}"
+                                        ),
+                                        format!(
+                                            "Предзн. катализируемого + великого возвышения + 20× {c_ru} + {ru}"
+                                        ),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                    );
+                                } else {
+                                    truncated = true;
+                                    if heuristic.guidance_valid {
+                                        broad_else_trunc.push((cat_overhead, broad_sink_2));
+                                    }
+                                }
+
+                                for &(
+                                    side_slot,
+                                    side_ok,
+                                    side_omen,
+                                    side_price,
+                                    s_slug,
+                                    s_en,
+                                    s_ru,
+                                ) in &side_2mod_specs
+                                {
+                                    if !side_ok
+                                        || !cat.has_std_tag_on_side(side_slot, cat_kind.tag_bit())
+                                    {
+                                        continue;
+                                    }
+                                    let cur_rem_cs = config.max_states.saturating_sub(states.len());
+                                    if let Some(dist_cgs) = cat.add_two_mods_distribution_opts(
+                                        key,
+                                        Some(side_slot),
+                                        min_ilvl,
+                                        false,
+                                        cat_kind.tag_bit(),
+                                        pool.catalyst_weight_mult,
+                                        cur_rem_cs,
+                                        &key_to_state,
+                                        &pool.goal,
+                                    ) {
+                                        push_broad(
+                                            dist_cgs,
+                                            &[
+                                                (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                (CraftCurrency::OmenGreaterExalt, 1.0),
+                                                (side_omen, 1.0),
+                                                (CraftCurrency::Catalyst(cat_kind), 20.0),
+                                                (orb, 1.0),
+                                            ],
+                                            format!(
+                                                "catalysing_greater_exaltation_{s_slug}_{c_slug}_{slug}"
+                                            ),
+                                            format!(
+                                                "Omen of Catalysing + Greater + {s_en} + 20x {c_en} + {en}"
+                                            ),
+                                            format!(
+                                                "Предзн. катализируемого + великого + {s_ru} + 20× {c_ru} + {ru}"
+                                            ),
+                                            &mut states,
+                                            &mut key_to_state,
+                                            &mut heaps,
+                                            &mut truncated,
+                                        );
+                                    } else {
+                                        truncated = true;
+                                        if heuristic.guidance_valid {
+                                            broad_else_trunc
+                                                .push((cat_overhead + side_price, broad_sink_2));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Stacked `Omen of Homogenising Exaltation + Greater Exaltation` (+ optional Side).
+                        if pool.allow_homogenising && active_tags != 0 {
+                            let homog_overhead = pool.prices.omen_homogenising_exalt
+                                + pool.prices.omen_greater_exalt
+                                + orb_price;
+                            let cur_rem_h = config.max_states.saturating_sub(states.len());
+                            if let Some(dist_hg) = cat.add_two_mods_distribution_opts(
+                                key,
+                                None,
+                                min_ilvl,
+                                true,
+                                0,
+                                1.0,
+                                cur_rem_h,
+                                &key_to_state,
+                                &pool.goal,
+                            ) {
+                                push_broad(
+                                    dist_hg,
+                                    &[
+                                        (CraftCurrency::OmenHomogenisingExalt, 1.0),
+                                        (CraftCurrency::OmenGreaterExalt, 1.0),
+                                        (orb, 1.0),
+                                    ],
+                                    format!("homogenising_greater_exaltation_{slug}"),
+                                    format!("Omen of Homogenising + Greater Exaltation + {en}"),
+                                    format!("Предзн. однородного + великого возвышения + {ru}"),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                );
+                            } else {
+                                truncated = true;
+                                if heuristic.guidance_valid {
+                                    broad_else_trunc.push((homog_overhead, broad_sink_2));
+                                }
+                            }
+
+                            for &(side_slot, side_ok, side_omen, side_price, s_slug, s_en, s_ru) in
+                                &side_2mod_specs
+                            {
+                                if !side_ok {
+                                    continue;
+                                }
+                                let cur_rem_hs = config.max_states.saturating_sub(states.len());
+                                if let Some(dist_hgs) = cat.add_two_mods_distribution_opts(
+                                    key,
+                                    Some(side_slot),
+                                    min_ilvl,
+                                    true,
+                                    0,
+                                    1.0,
+                                    cur_rem_hs,
+                                    &key_to_state,
+                                    &pool.goal,
+                                ) {
+                                    push_broad(
+                                        dist_hgs,
+                                        &[
+                                            (CraftCurrency::OmenHomogenisingExalt, 1.0),
+                                            (CraftCurrency::OmenGreaterExalt, 1.0),
+                                            (side_omen, 1.0),
+                                            (orb, 1.0),
+                                        ],
+                                        format!("homogenising_greater_exaltation_{s_slug}_{slug}"),
+                                        format!("Omen of Homogenising + Greater + {s_en} + {en}"),
+                                        format!("Предзн. однородного + великого + {s_ru} + {ru}"),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                    );
+                                } else {
+                                    truncated = true;
+                                    if heuristic.guidance_valid {
+                                        broad_else_trunc
+                                            .push((homog_overhead + side_price, broad_sink_2));
+                                    }
+                                }
                             }
                         }
                     }
@@ -14258,16 +15389,26 @@ fn build_wand_craft_graph_core(
     let mut actions = Vec::new();
     let mut outcomes = Vec::new();
     let mut action_meta = Vec::new();
+    let mut desecration_goal_outcomes: Vec<DesecGoalOutcome> = Vec::new();
 
-    let mut emit_state_actions = |list: Vec<PendingAction>| -> usize {
+    let mut emit_state_actions = |item_local_idx: Option<usize>,
+                                  list: Vec<PendingAction>|
+     -> usize {
         let base = actions.len();
         state_action_offsets.push(base as u32);
         let mut prev_out_range = (0u32, 0u32);
-        for pa in list {
+        for (local_act_idx, pa) in list.into_iter().enumerate() {
             let (out_start, out_end) = if pa.share_prev_outcomes {
                 prev_out_range
             } else {
                 let os = outcomes.len() as u32;
+                if let Some(li) = item_local_idx
+                    && let Some(entries) = pending_desec_goal_outcomes.remove(&(li, local_act_idx))
+                {
+                    for (rel_idx, mg, tier) in entries {
+                        desecration_goal_outcomes.push((os + rel_idx, mg, tier));
+                    }
+                }
                 outcomes.extend(pa.outcomes);
                 let oe = outcomes.len() as u32;
                 prev_out_range = (os, oe);
@@ -14285,9 +15426,9 @@ fn build_wand_craft_graph_core(
         base
     };
 
-    let start_action_base = emit_state_actions(start_actions);
-    let hub_action_base = emit_state_actions(hub_actions);
-    let _ = emit_state_actions(Vec::new()); // GOAL_STATE has 0 outgoing actions.
+    let start_action_base = emit_state_actions(None, start_actions);
+    let hub_action_base = emit_state_actions(None, hub_actions);
+    let _ = emit_state_actions(None, Vec::new()); // GOAL_STATE has 0 outgoing actions.
     for link in &mut entry_offer_links {
         if let Some(ref mut act_idx) = link.action_idx {
             let base = if link.owner_state == HUB_MARKET_STATE {
@@ -14298,8 +15439,8 @@ fn build_wand_craft_graph_core(
             *act_idx += base;
         }
     }
-    for list in item_actions {
-        emit_state_actions(list);
+    for (local_idx, list) in item_actions.into_iter().enumerate() {
+        emit_state_actions(Some(local_idx), list);
     }
     while state_action_offsets.len() < n_states {
         state_action_offsets.push(actions.len() as u32);
@@ -14402,6 +15543,7 @@ fn build_wand_craft_graph_core(
             canonical_tier_map: cat.canonical_tier_map,
         },
         expanded_states: state_expanded,
+        desecration_goal_outcomes,
     })
 }
 
@@ -17559,6 +18701,167 @@ pub fn solve_wand_craft_with_policies(
     })
 }
 
+/// Returns `true` iff `pool.goal` provably requires strictly more crafted-only affixes
+/// (Essence / Alloy) than the maximum reachable crafted modifier cap under `pool.rule_profile`.
+#[allow(clippy::too_many_lines)]
+fn is_goal_violating_crafted_cap(pool: &CraftPool) -> bool {
+    // Mirror exact entry-offer eligibility from graph construction (`keep_base` + `current_item`).
+    let skip_all_entry_offers = pool.keep_base && pool.current_item.is_some();
+    let is_usable_entry_offer = |o: &EntryBaseOffer| -> bool {
+        !o.symbolic_only
+            && !skip_all_entry_offers
+            && (!pool.keep_base || o.kind != EntryBaseKind::FinishedItem)
+    };
+
+    // If a usable `FinishedItem` market offer is available, `GOAL` is directly purchasable
+    // regardless of the crafting crafted-mod cap.
+    if pool
+        .entry_bases
+        .iter()
+        .any(|o| is_usable_entry_offer(o) && o.kind == EntryBaseKind::FinishedItem)
+    {
+        return false;
+    }
+
+    let cur_has_astrid = pool.current_item.is_some_and(ItemKey::is_astrid_socketed);
+    let entry_has_astrid = pool.entry_bases.iter().any(|o| {
+        is_usable_entry_offer(o)
+            && matches!(
+                o.kind,
+                EntryBaseKind::WhiteBase | EntryBaseKind::PartialBase
+            )
+            && o.augment_socket_state == AugmentSocketState::AstridSocketed
+    });
+    let max_crafted = pool.rule_profile.max_crafted_mods_for_item(
+        pool.allow_astrids_creativity || cur_has_astrid || entry_has_astrid,
+    );
+    if max_crafted >= 6 {
+        return false;
+    }
+
+    // If the starting item or any usable entry base ALREADY exceeds `max_crafted`
+    // (e.g. a legacy imported item), do not short-circuit here.
+    if let Some(cur_key) = pool.current_item {
+        let cur_crafted = cur_key
+            .prefixes()
+            .into_iter()
+            .chain(cur_key.suffixes())
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| pool.current_item_affixes.get(id.as_usize()))
+            .filter(|d| d.counts_as_crafted())
+            .count();
+        if cur_crafted > max_crafted {
+            return false;
+        }
+    }
+    for offer in &pool.entry_bases {
+        if !is_usable_entry_offer(offer) {
+            continue;
+        }
+        let offer_crafted = offer
+            .affixes
+            .iter()
+            .filter(|a| a.is_crafted || matches!(a.provenance, Provenance::Essence))
+            .count();
+        if offer_crafted > max_crafted {
+            return false;
+        }
+    }
+
+    let has_non_crafted_source = |req: &poe2_core::ModRequirement| -> bool {
+        if let Some(fam) = pool.families.iter().find(|f| f.mod_group == req.mod_group)
+            && fam.tiers.iter().any(|t| {
+                t.tier >= req.min_tier
+                    && t.tier <= req.max_tier
+                    && t.ilvl_req <= pool.item_ilvl
+                    && (t.weight > 0.0 || (pool.allow_desecration && t.desecration_weight > 0.0))
+            })
+        {
+            return true;
+        }
+        if let Some(cur_key) = pool.current_item {
+            let found = cur_key
+                .prefixes()
+                .into_iter()
+                .chain(cur_key.suffixes())
+                .filter(|id| !id.is_empty())
+                .filter_map(|id| pool.current_item_affixes.get(id.as_usize()))
+                .any(|d| {
+                    matches!(d.special, AffixSpecial::None)
+                        && !d.counts_as_crafted()
+                        && d.mod_group == req.mod_group
+                        && d.tier >= req.min_tier
+                        && d.tier <= req.max_tier
+                        && d.roll_class >= req.min_roll_class
+                        && d.roll_class <= req.max_roll_class
+                });
+            if found {
+                return true;
+            }
+        }
+        for offer in &pool.entry_bases {
+            if !is_usable_entry_offer(offer) {
+                continue;
+            }
+            if offer.affixes.iter().any(|a| {
+                !a.is_crafted
+                    && !matches!(a.provenance, Provenance::Essence)
+                    && a.mod_group == req.mod_group
+                    && a.tier >= req.min_tier
+                    && a.tier <= req.max_tier
+                    && a.roll_class >= req.min_roll_class
+                    && a.roll_class <= req.max_roll_class
+            }) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut req_crafted_groups: Vec<u16> = Vec::new();
+    for r in &pool.goal.required {
+        if !has_non_crafted_source(r) && !req_crafted_groups.contains(&r.mod_group) {
+            req_crafted_groups.push(r.mod_group);
+        }
+    }
+    let req_crafted_cnt = req_crafted_groups.len();
+    let mut min_total_crafted = req_crafted_cnt;
+    for g in &pool.goal.groups {
+        if g.required_count == 0 || g.requirements.is_empty() {
+            continue;
+        }
+        let mut group_non_crafted: Vec<u16> = Vec::new();
+        let mut group_all: Vec<u16> = Vec::new();
+        for r in &g.requirements {
+            if !group_all.contains(&r.mod_group) {
+                group_all.push(r.mod_group);
+            }
+            if has_non_crafted_source(r) && !group_non_crafted.contains(&r.mod_group) {
+                group_non_crafted.push(r.mod_group);
+            }
+        }
+        let forced = usize::from(g.required_count).saturating_sub(group_non_crafted.len());
+        if forced > 0 {
+            let overlap = group_all
+                .iter()
+                .filter(|mg| !group_non_crafted.contains(mg) && req_crafted_groups.contains(mg))
+                .count();
+            min_total_crafted =
+                min_total_crafted.max(req_crafted_cnt + forced.saturating_sub(overlap));
+        }
+    }
+    min_total_crafted > max_crafted
+}
+
+#[inline]
+const fn map_unreachable_on_truncated(err: SolverError, truncated: bool) -> SolverError {
+    if truncated && matches!(err, SolverError::GoalUnreachable) {
+        SolverError::SearchLimitReached
+    } else {
+        err
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn solve_wand_craft_internal(
     pool: &CraftPool,
@@ -17574,6 +18877,10 @@ fn solve_wand_craft_internal(
     SolverError,
 > {
     let started = Instant::now();
+    validate_pool(pool, config)?;
+    if is_goal_violating_crafted_cap(pool) {
+        return Err(SolverError::GoalUnreachable);
+    }
     if let Some(prog) = progress {
         let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
         prog.set(SolveProgressShared::STAGE_GRAPH, 0, tot, 25);
@@ -17604,9 +18911,13 @@ fn solve_wand_craft_internal(
         config.ssp_config,
         &mut scratch,
         &mut frontier,
-    )?;
+    )
+    .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
     if frontier.is_empty() {
-        return Err(SolverError::GoalUnreachable);
+        return Err(map_unreachable_on_truncated(
+            SolverError::GoalUnreachable,
+            built.truncated,
+        ));
     }
 
     // 2. Monetary Budget-Risk DP (strip trade_time_penalty so DP tracks pure monetary spend!).
@@ -17751,7 +19062,9 @@ fn solve_wand_craft_internal(
                 .then_with(|| b.expected_cost.total_cmp(&a.expected_cost))
         })
         .map(|(i, s)| (i, s.clone()))
-        .ok_or(SolverError::GoalUnreachable)?;
+        .ok_or_else(|| {
+            map_unreachable_on_truncated(SolverError::GoalUnreachable, built.truncated)
+        })?;
     // Preserve the ACTUAL winning policy + `risk_theta` (even if `RiskAverse` won!).
     let budget_policy = candidate_policies
         .get(best_idx)
@@ -17784,7 +19097,8 @@ fn solve_wand_craft_internal(
     }
 
     // Capture base top action, exact lambda=0 values/policy/visits, and LAO* optimality certificate.
-    let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
+    let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)
+        .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
     let base_top = top_action_id(&built, &scratch);
     let _ = compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals_buf)?;
     let base_policy_snapshot = scratch.policy(n).to_vec();
@@ -18083,7 +19397,8 @@ fn solve_strategy_policy_for_kind_internal(
                         mc_sc: &mut Option<McScratch>|
      -> Result<CandidateMetrics, SolverError> {
         b.set_objective_costs();
-        let _ = solve_ssp(&b.graph, lam, cfg.ssp_config, sc)?;
+        let _ = solve_ssp(&b.graph, lam, cfg.ssp_config, sc)
+            .map_err(|e| map_unreachable_on_truncated(e, b.truncated))?;
         finalize(b, k, None, sc, mc_sc)
     };
 
@@ -18123,9 +19438,13 @@ fn solve_strategy_policy_for_kind_internal(
             b.set_objective_costs();
             let lambdas = [0.0, 0.25, 1.5, 8.0, 40.0, 200.0];
             let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
-            solve_pareto(&b.graph, &lambdas, cfg.ssp_config, sc, &mut frontier)?;
+            solve_pareto(&b.graph, &lambdas, cfg.ssp_config, sc, &mut frontier)
+                .map_err(|e| map_unreachable_on_truncated(e, b.truncated))?;
             if frontier.is_empty() {
-                return Err(SolverError::GoalUnreachable);
+                return Err(map_unreachable_on_truncated(
+                    SolverError::GoalUnreachable,
+                    b.truncated,
+                ));
             }
             let cheapest_lam = frontier[0].lambda_time;
             let fastest_lam = frontier[frontier.len() - 1].lambda_time;
@@ -18235,7 +19554,9 @@ fn solve_strategy_policy_for_kind_internal(
                         .then_with(|| b.cached.p90.total_cmp(&a.cached.p90))
                         .then_with(|| b.cached.expected_cost.total_cmp(&a.cached.expected_cost))
                 })
-                .ok_or(SolverError::GoalUnreachable)?;
+                .ok_or_else(|| {
+                    map_unreachable_on_truncated(SolverError::GoalUnreachable, built.truncated)
+                })?;
             best.cached.kind = StrategyKind::BudgetSafe;
             Ok(best.cached)
         }
@@ -18251,9 +19572,14 @@ pub fn solve_wand_craft_min_cost_info(
     pool: &CraftPool,
     config: &CraftSolveConfig,
 ) -> Result<MinCostSolveInfo, SolverError> {
+    validate_pool(pool, config)?;
+    if is_goal_violating_crafted_cap(pool) {
+        return Err(SolverError::GoalUnreachable);
+    }
     let built = build_wand_craft_graph(pool, config)?;
     let mut scratch = SolverScratch::for_graph(&built.graph, 0);
-    let sol = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)?;
+    let sol = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)
+        .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
     Ok(MinCostSolveInfo {
         expected_cost: sol.expected_cost,
         truncated: built.truncated,
@@ -19496,6 +20822,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
@@ -19708,6 +21035,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
@@ -19901,6 +21229,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -20013,6 +21342,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -20323,6 +21653,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
@@ -20860,6 +22191,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
@@ -21425,6 +22757,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
@@ -21623,6 +22956,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
@@ -21910,6 +23244,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
@@ -22151,6 +23486,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -22416,6 +23752,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -22664,6 +24001,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -22849,6 +24187,7 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
@@ -22915,6 +24254,7 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
         }
     }
 
@@ -24687,6 +26027,7 @@ mod tests {
             allow_hinekora_lock: true,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
             allow_legacy_omens: false,
@@ -26531,6 +27872,192 @@ mod tests {
     }
 
     #[test]
+    fn partial_base_with_astrid_socketed_unlocks_dual_alloy_when_allow_astrid_false() {
+        let mut pool = r1_base_pool(
+            vec![
+                r1_family(
+                    10,
+                    "AlloySpell",
+                    AffixSlot::Prefix,
+                    0,
+                    80,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "AlloyCast",
+                    AffixSlot::Suffix,
+                    0,
+                    80,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    11,
+                    "JunkP",
+                    AffixSlot::Prefix,
+                    0,
+                    40,
+                    1_000.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "JunkS",
+                    AffixSlot::Suffix,
+                    0,
+                    40,
+                    1_000.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.allow_astrids_creativity = false;
+        pool.allow_desecration = false;
+        pool.allow_fracturing = false;
+        pool.prices.exalted = 2.0;
+        pool.essences = vec![
+            EssenceSpec {
+                id: "alloy_spell".to_owned(),
+                name_en: "Verisium Alloy of Spell".to_owned(),
+                name_ru: "Верисиумовый сплав чар".to_owned(),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 10,
+                target_tier: 1,
+                target_roll_class: None,
+                alt_targets: vec![],
+                is_abyss_mark: false,
+                price: 20.0,
+            },
+            EssenceSpec {
+                id: "alloy_cast".to_owned(),
+                name_en: "Verisium Alloy of Cast".to_owned(),
+                name_ru: "Верисиумовый сплав скорости".to_owned(),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 20,
+                target_tier: 1,
+                target_roll_class: None,
+                alt_targets: vec![],
+                is_abyss_mark: false,
+                price: 25.0,
+            },
+        ];
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "astrid_partial_base".to_owned(),
+            name_en: "Astrid-socketed Rare Base".to_owned(),
+            name_ru: "Редкая база с Астрид".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            price: 30.0,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 11,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 21,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::AstridSocketed,
+        }];
+
+        let cfg = CraftSolveConfig {
+            max_states: 4_096,
+            max_outcomes: 500_000,
+            max_build_ms: 0,
+            salvage_good_miss_ex: 0.0,
+            trade_time_penalty: 0.0,
+            mc_rollouts: 50,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // 1. Usable PartialBase with AstridSocketed unlocks dual Alloy even with allow_astrids_creativity = false.
+        let report = solve_wand_craft(&pool, &cfg)
+            .expect("Astrid-socketed PartialBase must allow dual-Alloy craft");
+        assert!(report.certified_optimal);
+        assert!(
+            report.strategies[0]
+                .breakdown
+                .iter()
+                .all(|u| u.currency != CraftCurrency::AstridsCreativity),
+            "must reuse pre-socketed Astrid offer without buying Astrid's Creativity"
+        );
+
+        // 2. Also works with `keep_base = true` when `current_item.is_none()` (one-time START offer).
+        let mut keep_no_cur = pool.clone();
+        keep_no_cur.keep_base = true;
+        let report_keep = solve_wand_craft(&keep_no_cur, &cfg)
+            .expect("keep_base without current_item must allow one-time Astrid PartialBase");
+        assert!(report_keep.certified_optimal);
+
+        // 3. With `keep_base = true` and a non-Astrid `current_item`, entry offers are suppressed -> GoalUnreachable.
+        let mut keep_with_cur = pool;
+        keep_with_cur.keep_base = true;
+        let p1 = AffixId::new(1).unwrap();
+        keep_with_cur.current_item = Some(ItemKey::new(
+            [p1, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        keep_with_cur.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: p1,
+                mod_group: 11,
+                tier: 1,
+                ilvl: 40,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+        assert_eq!(
+            solve_wand_craft(&keep_with_cur, &cfg),
+            Err(SolverError::GoalUnreachable)
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn meta_mana_blocker_desecrate_exalt_light_route() {
         // Realistic PoE 2 meta craft:
@@ -27003,6 +28530,7 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            keep_base: false,
         };
 
         // Construct the 5-mod Fractured Rare `current_item` (IDs 1..=5).
@@ -27311,6 +28839,7 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: true,
+            keep_base: false,
         };
 
         // 2-mod Rare: AlloyA (Fractured + Crafted) + JunkS (removable) -> AlloyB deterministically
@@ -27522,6 +29051,7 @@ mod tests {
             c_alch_min: 100.0,
             c_rare_2_min: 100.0,
             c_extra_min: 100.0,
+            exclusion_map: HashMap::new(),
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.5 (buy_base), 3=1.0 (lock / good accept),
@@ -27745,6 +29275,7 @@ mod tests {
             c_alch_min: 100.0,
             c_rare_2_min: 100.0,
             c_extra_min: 100.0,
+            exclusion_map: HashMap::new(),
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.8 (buy_base), 3=1.0 (craft_step).
@@ -28007,6 +29538,7 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            keep_base: false,
         };
 
         // Initial graph before expanding `curr_key` has 4 states (START, HUB, GOAL, curr_key) and
@@ -28158,6 +29690,7 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            keep_base: false,
         };
 
         let tight_cfg = CraftSolveConfig {
@@ -28423,6 +29956,7 @@ mod tests {
             allow_lich_omens: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             has_rerollable_implicit: false,
         };
         let cfg = CraftSolveConfig {
@@ -30204,5 +31738,1911 @@ mod tests {
                 br_to_r2.probability
             );
         }
+    }
+
+    #[test]
+    fn whittling_sinistral_dextral_erasure_targets_side_lowest_ilvl_and_ignores_opposite_unknown_sentinel()
+     {
+        let fam_goal_p = r1_family(
+            10,
+            "Goal Prefix",
+            AffixSlot::Prefix,
+            0,
+            75,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        let fam_junk_p = r1_family(
+            11,
+            "Low Prefix",
+            AffixSlot::Prefix,
+            0,
+            20,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        let fam_goal_p2 = r1_family(
+            12,
+            "Second Goal Prefix",
+            AffixSlot::Prefix,
+            0,
+            80,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        let fam_suf_hi = r1_family(
+            20,
+            "High Suffix",
+            AffixSlot::Suffix,
+            0,
+            80,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        let fam_suf_lo = r1_family(
+            21,
+            "Low Suffix",
+            AffixSlot::Suffix,
+            0,
+            20,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 12,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = r1_base_pool(
+            vec![fam_goal_p, fam_junk_p, fam_goal_p2, fam_suf_hi, fam_suf_lo],
+            goal,
+        );
+        pool.allow_whittling = true;
+        pool.allow_desecration = true;
+        pool.allow_fracturing = false;
+        pool.keep_base = true;
+        pool.entry_bases.clear();
+
+        // Build current item with:
+        // - Prefix 0: Goal Prefix (ilvl 75)
+        // - Prefix 1: Low Prefix (ilvl 20)
+        // - Suffix 0: Unknown-ilvl sentinel (ilvl 0, non-locked!)
+        // - Suffix 1: High Suffix (ilvl 80)
+        let Some(pref_hi_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let Some(pref_lo_id) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let Some(suf_unk_id) = AffixId::new(3) else {
+            panic!("affix id 3");
+        };
+        let Some(suf_high_id) = AffixId::new(4) else {
+            panic!("affix id 4");
+        };
+        pool.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: pref_hi_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 75,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: pref_lo_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 11,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 20,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: suf_unk_id,
+                slot: AffixSlot::Suffix,
+                mod_group: 999,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 0,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: suf_high_id,
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 80,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let curr = ItemKey::new(
+            [pref_hi_id, pref_lo_id, AffixId::EMPTY],
+            [suf_unk_id, suf_high_id, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.current_item = Some(curr);
+
+        let Ok(mut cat) = CanonicalCatalog::build(&pool) else {
+            panic!("catalog build failed");
+        };
+        let Ok(canon_curr) = cat.convert_item_key(&pool, curr) else {
+            panic!("convert_item_key failed");
+        };
+
+        // Global Whittling and Dextral Whittling MUST be blocked by the Suffix ilvl==0 sentinel,
+        // while Sinistral Whittling ignores the opposite-side sentinel and targets ONLY Prefix ilvl 20!
+        assert_eq!(cat.whittling_removable_slots(canon_curr), Vec::new());
+        assert_eq!(
+            cat.whittling_removable_slots_on_side(canon_curr, Some(AffixSlot::Suffix)),
+            Vec::new()
+        );
+        let wp = cat.whittling_removable_slots_on_side(canon_curr, Some(AffixSlot::Prefix));
+        assert_eq!(wp.len(), 1);
+        assert_eq!(wp[0].0, AffixSlot::Prefix);
+        let targeted_id = canon_curr.prefixes()[wp[0].1];
+        assert_eq!(cat.affix_defs[targeted_id.as_usize()].ilvl, 20);
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph failed");
+        };
+        let Some(curr_sid) = built.current_item_state else {
+            panic!("missing current_item_state");
+        };
+        let (a0, a1) = built.graph.state_action_range(curr_sid as usize);
+        let mut act_range = (a0 as usize)..(a1 as usize);
+        let act_ids: Vec<&str> = act_range
+            .clone()
+            .filter_map(|ai| built.action_id(ai))
+            .collect();
+        assert!(
+            !act_ids.contains(&"whittling_chaos"),
+            "global whittling must be blocked by unknown sentinel, got {act_ids:?}"
+        );
+        assert!(
+            !act_ids.contains(&"whittling_dextral_chaos"),
+            "dextral whittling must be blocked by suffix sentinel, got {act_ids:?}"
+        );
+        assert!(
+            act_ids.contains(&"whittling_sinistral_chaos"),
+            "sinistral whittling must be emitted despite opposite-side sentinel, got {act_ids:?}"
+        );
+
+        // Verify every outcome of `whittling_sinistral_chaos` retains Goal Prefix (mod_group 10)
+        // and allows the newly rolled Chaos mod to land on EITHER Prefix or Suffix!
+        let Some(ws_idx) =
+            act_range.find(|&ai| built.action_id(ai) == Some("whittling_sinistral_chaos"))
+        else {
+            panic!("missing whittling_sinistral_chaos");
+        };
+        let mut saw_suffix_addition = false;
+        let mut prob_sum = 0.0f64;
+        for o in built.graph.action_outcomes(&built.graph.actions[ws_idx]) {
+            prob_sum += o.weight;
+            if o.next_state == GOAL_STATE {
+                continue;
+            }
+            let nk = built.graph.states[o.next_state as usize];
+            let keeps_goal_p = nk
+                .prefixes()
+                .iter()
+                .any(|&aid| !aid.is_empty() && built.affix_defs[aid.as_usize()].mod_group == 10);
+            assert!(
+                keeps_goal_p,
+                "whittling_sinistral_chaos must NEVER remove ilvl 75 Goal Prefix"
+            );
+            if nk.suffix_count() == 3 {
+                saw_suffix_addition = true;
+            }
+        }
+        assert!((prob_sum - 1.0).abs() < 1e-12);
+        assert!(
+            saw_suffix_addition,
+            "newly rolled Chaos mod after Sinistral Erasure removal must be allowed to land on Suffix"
+        );
+
+        // PendingDesecrate participates as ilvl 1 when `allow_whittling`:
+        // Prefix = [PendingDesecrate (ilvl 1)], Suffix = [ilvl 80, ilvl 20].
+        // Global whittling targets PendingDesecrate (ilvl 1), while Dextral whittling targets Suffix ilvl 20!
+        let Ok(pend_p) =
+            cat.intern_pending_desecrate(AffixSlot::Prefix, BoneTier::Preserved, LichTarget::None)
+        else {
+            panic!("intern_pending_desecrate");
+        };
+        assert_eq!(cat.affix_defs[pend_p.as_usize()].ilvl, 1);
+        let Ok(suf_hi_id) = cat.intern_junk(
+            20,
+            AffixSlot::Suffix,
+            80,
+            0,
+            Provenance::Normal,
+            false,
+            true,
+        ) else {
+            panic!("intern suf_hi");
+        };
+        let Ok(suf_lo_id) = cat.intern_junk(
+            21,
+            AffixSlot::Suffix,
+            20,
+            0,
+            Provenance::Normal,
+            false,
+            true,
+        ) else {
+            panic!("intern suf_lo");
+        };
+        let pend_key = ItemKey::new(
+            [pend_p, AffixId::EMPTY, AffixId::EMPTY],
+            [suf_hi_id, suf_lo_id, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+        );
+        let w_global = cat.whittling_removable_slots(pend_key);
+        assert_eq!(w_global, vec![(AffixSlot::Prefix, 0)]);
+        let w_dextral = cat.whittling_removable_slots_on_side(pend_key, Some(AffixSlot::Suffix));
+        assert_eq!(w_dextral.len(), 1);
+        assert_eq!(w_dextral[0].0, AffixSlot::Suffix);
+        assert_eq!(
+            cat.affix_defs[pend_key.suffixes()[w_dextral[0].1].as_usize()].ilvl,
+            20
+        );
+
+        // Dominance pruning: when global Whittling already targets ONLY Prefix ilvl 20
+        // (no opposite sentinel, Suffix has only ilvl 80), `whittling_sinistral_chaos` is strictly
+        // dominated by `whittling_chaos` and MUST NOT be emitted!
+        let curr_no_unk = ItemKey::new(
+            [pref_hi_id, pref_lo_id, AffixId::EMPTY],
+            [suf_high_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.current_item = Some(curr_no_unk);
+        let Ok(built_dom) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph dominance check failed");
+        };
+        let Some(dom_sid) = built_dom.current_item_state else {
+            panic!("missing dom_sid");
+        };
+        let (d0, d1) = built_dom.graph.state_action_range(dom_sid as usize);
+        let dom_ids: Vec<&str> = ((d0 as usize)..(d1 as usize))
+            .filter_map(|ai| built_dom.action_id(ai))
+            .collect();
+        assert!(dom_ids.contains(&"whittling_chaos"));
+        assert!(
+            !dom_ids.contains(&"whittling_sinistral_chaos"),
+            "whittling_sinistral_chaos must be dominance-pruned when equal to unfiltered whittling_chaos"
+        );
+    }
+
+    #[test]
+    fn greater_sinistral_exalt_adds_two_prefixes_and_merges_order_probabilities() {
+        let families = vec![
+            r1_family(
+                10,
+                "Pref A",
+                AffixSlot::Prefix,
+                0,
+                50,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "Pref B",
+                AffixSlot::Prefix,
+                0,
+                50,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                12,
+                "Pref C",
+                AffixSlot::Prefix,
+                0,
+                50,
+                300.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Suf 1",
+                AffixSlot::Suffix,
+                0,
+                50,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Suf 2",
+                AffixSlot::Suffix,
+                0,
+                50,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let mut pool = r1_base_pool(families, goal);
+        pool.allow_desecration = false;
+        pool.allow_fracturing = false;
+        pool.keep_base = true;
+        pool.entry_bases.clear();
+        // Make Greater + Sinistral Exalt super cheap so LAO* expands Pass 2 immediately!
+        pool.prices.exalted = 1.0;
+        pool.prices.omen_greater_exalt = 0.1;
+        pool.prices.omen_sinistral_exalt = 0.1;
+        pool.prices.omen_dextral_exalt = 0.1;
+        pool.prices.greater_exalted = 500.0;
+        pool.prices.perfect_exalted = 500.0;
+
+        let Some(suf1_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        pool.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: suf1_id,
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let curr = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [suf1_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.current_item = Some(curr);
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph failed");
+        };
+        let Some(curr_sid) = built.current_item_state else {
+            panic!("missing curr_sid");
+        };
+        let (a0, a1) = built.graph.state_action_range(curr_sid as usize);
+        let act_range = (a0 as usize)..(a1 as usize);
+        let Some(gs_idx) = act_range
+            .clone()
+            .find(|&ai| built.action_id(ai) == Some("greater_sinistral_exalt"))
+        else {
+            let ids: Vec<&str> = act_range.filter_map(|ai| built.action_id(ai)).collect();
+            panic!("missing greater_sinistral_exalt in {ids:?}");
+        };
+
+        // Exact probability of hitting {Pref A (100), Pref B (200)} in EITHER order:
+        // P(A->B) + P(B->A) = (100/600)*(200/500) + (200/600)*(100/400) = 1/15 + 1/12 = 0.15!
+        let mut goal_prob = 0.0f64;
+        let mut total_prob = 0.0f64;
+        for o in built.graph.action_outcomes(&built.graph.actions[gs_idx]) {
+            total_prob += o.weight;
+            if o.next_state == GOAL_STATE {
+                goal_prob += o.weight;
+            } else {
+                let nk = built.graph.states[o.next_state as usize];
+                assert_eq!(nk.prefix_count(), 2, "must add exactly 2 prefixes");
+                assert_eq!(nk.suffix_count(), 1, "must add 0 suffixes");
+            }
+        }
+        assert!((total_prob - 1.0).abs() < 1e-12, "prob sum = {total_prob}");
+        assert!(
+            (goal_prob - 0.15).abs() < 1e-12,
+            "expected merged order prob 0.15, got {goal_prob}"
+        );
+
+        // Empty-second-pool fallback: if only 1 Prefix family exists in pool, draw 2 pool is empty
+        // and must gracefully keep the 1-mod outcome with total probability 1.0!
+        let mut single_p_pool = pool.clone();
+        single_p_pool
+            .families
+            .retain(|f| f.mod_group == 10 || f.slot == AffixSlot::Suffix);
+        let Ok(mut cat1) = CanonicalCatalog::build(&single_p_pool) else {
+            panic!("cat1 build failed");
+        };
+        let Ok(ck1) = cat1.convert_item_key(&single_p_pool, curr) else {
+            panic!("ck1 convert failed");
+        };
+        let Some(dist_1mod) = cat1.add_two_mods_distribution_opts(
+            ck1,
+            Some(AffixSlot::Prefix),
+            0,
+            false,
+            0,
+            1.0,
+            usize::MAX,
+            &HashMap::new(),
+            &single_p_pool.goal,
+        ) else {
+            panic!("expected Some distribution");
+        };
+        assert_eq!(dist_1mod.len(), 1);
+        assert!((dist_1mod[0].1 - 1.0).abs() < 1e-12);
+        assert_eq!(dist_1mod[0].0.prefix_count(), 1);
+
+        // MarkOfAbyssalLord must suppress `greater_sinistral_*`!
+        let Some(mark_id) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let mut mark_pool = pool.clone();
+        mark_pool.current_item_affixes.push(AffixDef {
+            id: mark_id,
+            slot: AffixSlot::Suffix,
+            mod_group: MOD_GROUP_MARK_OF_ABYSSAL_LORD,
+            tier: 0,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: 0,
+            provenance: Provenance::Essence,
+            locked: false,
+            is_crafted: true,
+            special: AffixSpecial::MarkOfAbyssalLord,
+        });
+        mark_pool.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [mark_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        let Ok(built_mark) = build_wand_craft_graph(&mark_pool, &cfg) else {
+            panic!("build_wand_craft_graph mark failed");
+        };
+        let Some(mark_state_id) = built_mark.current_item_state else {
+            panic!("missing mark_state_id");
+        };
+        let (m0, m1) = built_mark.graph.state_action_range(mark_state_id as usize);
+        let mark_ids: Vec<&str> = ((m0 as usize)..(m1 as usize))
+            .filter_map(|ai| built_mark.action_id(ai))
+            .collect();
+        assert!(
+            !mark_ids
+                .iter()
+                .any(|id| id.starts_with("greater_sinistral_")),
+            "MarkOfAbyssalLord must forbid greater_sinistral_*, got {mark_ids:?}"
+        );
+    }
+
+    #[test]
+    fn amanamu_temporary_desecration_blocker_lowers_cost_and_strips_with_omen_of_light() {
+        // Real PoE 2 0.5.5 Wand route:
+        // - Goal: 2 Prefixes (mg 10, mg 11), each weight 100
+        // - 4 Elemental/Phys non-goal Prefixes (mg 20..23), each weight 1000, sharing exclusion_group 500
+        // - Amanamu Desecration-only blocker (mg 600, exclusion_group 500, desec_weight 100, LichTarget::Amanamu)
+        //   blocks 4000/4000 non-goal Prefix weight!
+        // - Route: Omen of the Liege + Sinistral Necromancy + Bone -> reveal Amanamu blocker
+        //          -> Sinistral + Exalt (or Greater + Sinistral) hits GoalP1 & GoalP2 at 100%!
+        //          -> Omen of Light + Annul strips Amanamu blocker cleanly -> GOAL!
+        let mk_excl_fam = |mg: u16,
+                           excl: Vec<u16>,
+                           name: &str,
+                           slot: AffixSlot,
+                           std_w: f64,
+                           desec_w: f64,
+                           lich: LichTarget| ModFamilySpec {
+            mod_group: mg,
+            exclusion_groups: excl,
+            name_en: name.to_owned(),
+            name_ru: name.to_owned(),
+            slot,
+            tag_mask: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 70,
+                weight: std_w,
+                desecration_weight: desec_w,
+                roll_class_weights: vec![],
+                lich_target: lich,
+            }],
+        };
+
+        let families = vec![
+            mk_excl_fam(
+                10,
+                vec![10],
+                "Spell Damage",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                11,
+                vec![11],
+                "All Spell Skills",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                12,
+                vec![12],
+                "Gain Extra Cold",
+                AffixSlot::Prefix,
+                100.0,
+                100.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                20,
+                vec![500],
+                "Fire Damage",
+                AffixSlot::Prefix,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                21,
+                vec![500],
+                "Cold Damage",
+                AffixSlot::Prefix,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                22,
+                vec![500],
+                "Lightning Damage",
+                AffixSlot::Prefix,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                23,
+                vec![500],
+                "Phys Damage",
+                AffixSlot::Prefix,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                600,
+                vec![500],
+                "Increased Elemental Damage",
+                AffixSlot::Prefix,
+                0.0,
+                100.0,
+                LichTarget::Amanamu,
+            ),
+            mk_excl_fam(
+                601,
+                vec![601],
+                "Other Desec Prefix 1",
+                AffixSlot::Prefix,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                602,
+                vec![602],
+                "Other Desec Prefix 2",
+                AffixSlot::Prefix,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                603,
+                vec![603],
+                "Other Desec Prefix 3",
+                AffixSlot::Prefix,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                604,
+                vec![604],
+                "Other Desec Prefix 4",
+                AffixSlot::Prefix,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                605,
+                vec![605],
+                "Other Desec Prefix 5",
+                AffixSlot::Prefix,
+                0.0,
+                200.0,
+                LichTarget::None,
+            ),
+            mk_excl_fam(
+                700,
+                vec![700],
+                "Junk Suffix",
+                AffixSlot::Suffix,
+                1000.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 12,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = r1_base_pool(families, goal);
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = true;
+        pool.allow_fracturing = false;
+        pool.allow_whittling = false;
+        pool.prices.exalted = 5.0;
+        pool.prices.greater_exalted = 500.0;
+        pool.prices.perfect_exalted = 500.0;
+        pool.prices.omen_sinistral_exalt = 2.0;
+        pool.prices.omen_greater_exalt = 5.0;
+        pool.prices.abyssal_bone = 4.0;
+        pool.prices.ancient_bone = 500.0;
+        pool.prices.omen_liege = 3.0;
+        pool.prices.omen_sinistral_necromancy = 2.0;
+        pool.prices.omen_light = 3.0;
+        pool.prices.annul = 2.0;
+        pool.prices.chaos = 200.0;
+        pool.prices.greater_chaos = 500.0;
+        pool.prices.perfect_chaos = 500.0;
+        pool.prices.alchemy = 200.0;
+        pool.prices.omen_sinistral_annul = 50.0;
+        pool.prices.omen_dextral_annul = 50.0;
+        pool.prices.omen_sinistral_erasure = 200.0;
+        pool.prices.omen_dextral_erasure = 200.0;
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "rare_1s".to_owned(),
+            name_en: "Rare 1-Suffix Base".to_owned(),
+            name_ru: "Редкая база 1С".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![StartingAffixSpec {
+                mod_group: 700,
+                tier: 1,
+                provenance: Provenance::Normal,
+                roll_class: 0,
+                is_crafted: false,
+            }],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+
+        // 1. Verify automatic blocker selection, Lich activation, label, Omen of Light removal,
+        //    and neural feature handling (`wrong_tier_blockers == 0`).
+        let Ok(cat) = CanonicalCatalog::build(&pool) else {
+            panic!("catalog build failed");
+        };
+        assert!(
+            cat.desec_blocker_groups.contains(&600),
+            "Amanamu blocker (mg 600) must be automatically selected"
+        );
+        assert!(
+            cat.has_lich_mods[LichTarget::Amanamu as usize],
+            "LichTarget::Amanamu must be activated for the selected Amanamu blocker"
+        );
+        let Some((blocker_idx, blocker_def)) = cat
+            .affix_defs
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.mod_group == 600 && d.provenance == Provenance::Desecrated)
+        else {
+            panic!("missing tracked Amanamu Desecrated AffixDef");
+        };
+        assert!(cat.affix_labels[blocker_idx].0.starts_with("Blocker:"));
+        assert!(!pool.goal.is_satisfied(
+            ItemKey::new(
+                [blocker_def.id, AffixId::EMPTY, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+            &cat.affix_defs,
+        ));
+        let blocker_key = ItemKey::new(
+            [blocker_def.id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert_eq!(
+            cat.desecrated_removable_slots(blocker_key),
+            vec![(AffixSlot::Prefix, 0)],
+            "Omen of Light must deterministically remove the tracked Amanamu blocker"
+        );
+        let nctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+        let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(blocker_key, &nctx, 10.0, true, &mut feats);
+        assert!(
+            feats[16].abs() < 1e-6,
+            "non-goal Desecration blocker must NOT be counted as wrong_tier_blockers, got {}",
+            feats[16]
+        );
+
+        // 2. Compare optimal expected cost WITH Amanamu blocker vs WITHOUT Desecration!
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            mc_rollouts: 200,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok((rep_with, built_with, _)) = solve_wand_craft_internal(&pool, &cfg, None, false)
+        else {
+            panic!("solve with Amanamu blocker failed");
+        };
+        let mut pool_no_desec = pool;
+        pool_no_desec.allow_desecration = false;
+        let Ok((rep_without, _, _)) = solve_wand_craft_internal(&pool_no_desec, &cfg, None, false)
+        else {
+            panic!("solve without desecration failed");
+        };
+
+        let cost_with = rep_with.strategies[0].expected_cost;
+        let cost_without = rep_without.strategies[0].expected_cost;
+        // With Amanamu blocker: Base(5) + Liege(3) + SinistralNecro(2) + Bone(4) +
+        //   GreaterSinistralExalt(5+2+5=12) or 2x SinistralExalt(14) + OmenLight(3) + Annul(2) ~= 31 Ex!
+        // Without blocking: hitting 2 specific prefixes out of 4200 weight costs > 1,000 Ex!
+        assert!(
+            cost_with * 10.0 < cost_without,
+            "Amanamu blocker route ({cost_with:.2} Ex) must dramatically undercut unblocked route ({cost_without:.2} Ex)"
+        );
+        let mut scratch = SolverScratch::for_graph(&built_with.graph, 4);
+        let Ok(ssp_sol) = solve_ssp(&built_with.graph, 0.0, cfg.ssp_config, &mut scratch) else {
+            panic!("solve_ssp failed");
+        };
+        let _ = ssp_sol;
+        let used_actions: Vec<&str> = scratch
+            .policy(built_with.graph.num_states())
+            .iter()
+            .copied()
+            .filter(|&a| a != ACTION_NONE)
+            .filter_map(|a| built_with.action_id(a as usize))
+            .collect();
+        assert!(
+            used_actions.iter().any(|id| id.contains("liege_")),
+            "optimal policy should use Omen of the Liege to unveil Amanamu blocker, got {used_actions:?}"
+        );
+        assert!(
+            used_actions.contains(&"light_annul"),
+            "optimal policy should strip Amanamu blocker via light_annul, got {used_actions:?}"
+        );
+    }
+
+    #[test]
+    fn keep_base_forbids_market_reset_and_detects_unrecoverable_brick() {
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![500],
+                name_en: "Goal Cold".to_owned(),
+                name_ru: "Цель Холод".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 500.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 11,
+                exclusion_groups: vec![500],
+                name_en: "Conflicting Fire".to_owned(),
+                name_ru: "Конфликт Огонь".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 500.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            r1_family(
+                20,
+                "Junk Suffix",
+                AffixSlot::Suffix,
+                0,
+                50,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut base_pool = r1_base_pool(families, goal);
+        base_pool.allow_desecration = false;
+        base_pool.allow_fracturing = false;
+        base_pool.keep_base = true;
+        // Include cheap repeatable WhiteBase & FinishedItem offers — keep_base MUST suppress them!
+        base_pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "white".to_owned(),
+                name_en: "White Base".to_owned(),
+                name_ru: "Белая база".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: vec![],
+                price: 1.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            },
+            EntryBaseOffer {
+                id: "finished".to_owned(),
+                name_en: "Finished".to_owned(),
+                name_ru: "Готовый".to_owned(),
+                kind: EntryBaseKind::FinishedItem,
+                rarity: Rarity::Rare,
+                affixes: vec![],
+                price: 2.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            },
+        ];
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // A) `keep_base == true` with `current_item == None`: one-time initial base from START,
+        //    ZERO FinishedItem buy, ZERO HUB_MARKET actions, ZERO restart edges!
+        let Ok(built_none) = build_wand_craft_graph(&base_pool, &cfg) else {
+            panic!("build keep_base with current_item=None failed");
+        };
+        let (h0, h1) = built_none
+            .graph
+            .state_action_range(HUB_MARKET_STATE as usize);
+        assert_eq!(
+            h0, h1,
+            "HUB_MARKET_STATE must have 0 actions under keep_base"
+        );
+        let (s0, s1) = built_none.graph.state_action_range(START_STATE as usize);
+        let start_ids: Vec<&str> = ((s0 as usize)..(s1 as usize))
+            .filter_map(|ai| built_none.action_id(ai))
+            .collect();
+        assert_eq!(start_ids, vec!["buy_white"]);
+        assert!(
+            !built_none
+                .action_meta
+                .iter()
+                .any(|m| m.id == "restart" || m.id == "enter_market"),
+            "keep_base must emit ZERO restart / enter_market actions"
+        );
+
+        // B) `keep_base == true` with craftable `current_item`: starts directly from current_item
+        //    with ZERO market offers and ZERO restart edges!
+        let Some(suf_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let mut pool_curr = base_pool.clone();
+        pool_curr.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: suf_id,
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        pool_curr.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [suf_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        let Ok(built_curr) = build_wand_craft_graph(&pool_curr, &cfg) else {
+            panic!("build keep_base with current_item=Some failed");
+        };
+        let (cs0, cs1) = built_curr.graph.state_action_range(START_STATE as usize);
+        let curr_start_ids: Vec<&str> = ((cs0 as usize)..(cs1 as usize))
+            .filter_map(|ai| built_curr.action_id(ai))
+            .collect();
+        assert_eq!(curr_start_ids, vec!["continue_current"]);
+        let (ch0, ch1) = built_curr
+            .graph
+            .state_action_range(HUB_MARKET_STATE as usize);
+        assert_eq!(ch0, ch1);
+        assert!(solve_wand_craft(&pool_curr, &cfg).is_ok());
+
+        // C) Proven unrecoverable brick #1: Corrupted non-goal item under `keep_base == true`
+        //    -> `truncated == false`, `certified_optimal == true`, `solve_wand_craft` => `Err(GoalUnreachable)`.
+        let mut pool_corrupt = pool_curr.clone();
+        pool_corrupt.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [suf_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::CORRUPTED, true),
+        ));
+        let Ok(built_corrupt) = build_wand_craft_graph(&pool_corrupt, &cfg) else {
+            panic!("build corrupted keep_base failed");
+        };
+        assert!(
+            !built_corrupt.truncated && built_corrupt.certified_optimal,
+            "corrupted keep_base brick must be proven unrecoverable (not truncated)"
+        );
+        assert!(matches!(
+            solve_wand_craft(&pool_corrupt, &cfg),
+            Err(SolverError::GoalUnreachable)
+        ));
+
+        // D) Proven unrecoverable brick #2: Fractured non-goal Prefix (mg 11, excl 500)
+        //    excluding required Goal Cold (mg 10, excl 500) under `keep_base == true`!
+        let mut pool_frac_brick = base_pool;
+        pool_frac_brick.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: suf_id,
+                slot: AffixSlot::Prefix,
+                mod_group: 11,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Fractured,
+                locked: true,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        pool_frac_brick.current_item = Some(ItemKey::new(
+            [suf_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::HAS_FRACTURED, true),
+        ));
+        let Ok(built_frac) = build_wand_craft_graph(&pool_frac_brick, &cfg) else {
+            panic!("build fractured-exclusion brick failed");
+        };
+        assert!(
+            !built_frac.truncated && built_frac.certified_optimal,
+            "fractured exclusion-group brick under keep_base must be proven unrecoverable (not truncated)"
+        );
+        assert!(matches!(
+            solve_wand_craft(&pool_frac_brick, &cfg),
+            Err(SolverError::GoalUnreachable)
+        ));
+
+        // E) Contrast: reachable craft under tiny `max_states: 4` -> MUST report `truncated == true`!
+        let tiny_cfg = CraftSolveConfig {
+            max_states: 4,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built_tiny) = build_wand_craft_graph(&pool_curr, &tiny_cfg) else {
+            panic!("build tiny cap failed");
+        };
+        assert!(
+            built_tiny.truncated,
+            "graph-cap truncation must set truncated=true to distinguish from proven brick"
+        );
+    }
+
+    #[test]
+    fn phase1a_stacked_actions_admissible_heuristic_all_reachable_states() {
+        // Enable ALL Phase 1A stacked actions simultaneously (Whittling+Erasure, Greater+Side,
+        // Catalysing+Side/Greater, Homogenising+Side/Greater, Auto Desecration Blocker) on a
+        // compact Ring-like pool and verify `h(s) <= V*(s) + 1e-6` for EVERY reachable state!
+        let fire_tag = CatalystKind::Fire.tag_bit();
+        let life_tag = CatalystKind::Life.tag_bit();
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![10],
+                name_en: "Goal Life".to_owned(),
+                name_ru: "Цель Жизнь".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: life_tag,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 70,
+                    weight: 200.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 11,
+                exclusion_groups: vec![11],
+                name_en: "Goal Fire Pref".to_owned(),
+                name_ru: "Цель Огонь П".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: fire_tag,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 70,
+                    weight: 200.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 12,
+                exclusion_groups: vec![500],
+                name_en: "Junk Pref Low".to_owned(),
+                name_ru: "Мусор П Низ".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: fire_tag,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 20,
+                    weight: 600.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 13,
+                exclusion_groups: vec![500],
+                name_en: "Desec Blocker".to_owned(),
+                name_ru: "Блокер Бездны".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 60,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::Amanamu,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![20],
+                name_en: "Goal Fire Suf".to_owned(),
+                name_ru: "Цель Огонь С".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: fire_tag,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 70,
+                    weight: 250.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 21,
+                exclusion_groups: vec![21],
+                name_en: "Junk Suf Low".to_owned(),
+                name_ru: "Мусор С Низ".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: life_tag,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 15,
+                    weight: 600.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = r1_base_pool(families, goal);
+        pool.allow_whittling = true;
+        pool.allow_catalysing = true;
+        pool.catalyst_weight_mult = 5.0;
+        pool.allow_homogenising = true;
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = true;
+        pool.allow_fracturing = false;
+        // Make stacked omen combos cheap so they actively compete and stress-test h(s) <= V*(s)!
+        pool.prices.exalted = 4.0;
+        pool.prices.greater_exalted = 8.0;
+        pool.prices.perfect_exalted = 12.0;
+        pool.prices.omen_greater_exalt = 1.5;
+        pool.prices.omen_sinistral_exalt = 1.0;
+        pool.prices.omen_dextral_exalt = 1.0;
+        pool.prices.omen_catalysing_exalt = 1.0;
+        pool.prices.omen_homogenising_exalt = 2.0;
+        pool.prices.omen_homogenising_coronation = 2.0;
+        pool.prices.omen_whittling = 2.0;
+        pool.prices.omen_sinistral_erasure = 1.0;
+        pool.prices.omen_dextral_erasure = 1.0;
+        pool.prices.chaos = 3.0;
+        pool.prices.greater_chaos = 5.0;
+        pool.prices.perfect_chaos = 7.0;
+        pool.prices.abyssal_bone = 3.0;
+        pool.prices.ancient_bone = 6.0;
+        pool.prices.omen_liege = 2.0;
+        pool.prices.omen_light = 2.0;
+        pool.prices.annul = 1.5;
+        pool.prices.catalysts = [0.05; 13];
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "rare_empty".to_owned(),
+            name_en: "Rare Base".to_owned(),
+            name_ru: "Редкая база".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![StartingAffixSpec {
+                mod_group: 21,
+                tier: 1,
+                provenance: Provenance::Normal,
+                roll_class: 0,
+                is_crafted: false,
+            }],
+            price: 10.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+
+        let cfg = CraftSolveConfig {
+            max_states: 16_384,
+            max_outcomes: 500_000,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph failed");
+        };
+        assert!(
+            built.certified_optimal,
+            "compact admissibility test graph must certify optimality"
+        );
+
+        // Confirm all Phase 1A stacked action families are present in the built graph!
+        let all_ids: std::collections::HashSet<&str> =
+            built.action_meta.iter().map(|m| m.id.as_str()).collect();
+        for prefix in [
+            "whittling_sinistral_",
+            "greater_sinistral_",
+            "catalysing_sinistral_",
+            "catalysing_greater_",
+            "homogenising_sinistral_",
+            "homogenising_greater_",
+        ] {
+            assert!(
+                all_ids.iter().any(|id| id.starts_with(prefix)),
+                "expected stacked action family `{prefix}*` in built graph"
+            );
+        }
+
+        // Compute exact V*(s) over the full graph and verify `h(s) <= V*(s) + 1e-6`
+        // for EVERY reachable non-synthetic state!
+        let mut scratch = SolverScratch::for_graph(&built.graph, 4);
+        let Ok(_) = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch) else {
+            panic!("solve_ssp failed");
+        };
+        let v_star = scratch.values(built.graph.num_states());
+
+        let Ok(mut cat) = CanonicalCatalog::build(&pool) else {
+            panic!("catalog build failed");
+        };
+        let Ok(entry_key) = cat.build_key_from_specs(
+            &pool,
+            Rarity::Rare,
+            &pool.entry_bases[0].affixes,
+            AugmentSocketState::CanAddSocket,
+        ) else {
+            panic!("build_key_from_specs failed");
+        };
+        let hub_entries = vec![(10.0, Some(entry_key))];
+        let heuristic = AdmissibleHeuristic::build(&pool, &cfg, &cat, &hub_entries);
+        assert!(heuristic.bounds_valid);
+
+        let mut checked = 0usize;
+        for sid in (FIRST_ITEM_STATE as usize)..built.graph.num_states() {
+            if !built.expanded_states[sid] {
+                continue;
+            }
+            let key = built.graph.states[sid];
+            if key == ItemKey::default() {
+                continue;
+            }
+            let vs = v_star[sid];
+            if !vs.is_finite() {
+                continue;
+            }
+            let hs = heuristic.eval_h(&pool.goal, key, &built.affix_defs);
+            assert!(
+                hs <= vs + 1e-6,
+                "ADMISSIBILITY VIOLATION at state {sid}: h(s)={hs:.6} > V*(s)={vs:.6} (key={key:?})"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 10,
+            "expected >= 10 reachable item states checked for admissibility, got {checked}"
+        );
+    }
+
+    #[test]
+    fn magic_annul_zero_mod_augment_loop_under_keep_base_is_optimal_and_admissible() {
+        let prices = CurrencyPriceTable {
+            annul: 2.0,
+            augment: 0.05,
+            greater_augment: 0.5,
+            perfect_augment: 4.0,
+            alchemy: 500.0,
+            regal: 500.0,
+            greater_regal: 500.0,
+            perfect_regal: 500.0,
+            chaos: 500.0,
+            exalted: 500.0,
+            ..CurrencyPriceTable::default()
+        };
+
+        let Some(junk_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let magic_1mod_junk = ItemKey::new(
+            [junk_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Magic),
+        );
+        let magic_0mod = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Magic),
+        );
+
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                ModFamilySpec {
+                    mod_group: 10,
+                    slot: AffixSlot::Prefix,
+                    name_en: "GoalPrefix".to_owned(),
+                    name_ru: "Целевой префикс".to_owned(),
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 75,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        lich_target: LichTarget::None,
+                        roll_class_weights: Vec::new(),
+                    }],
+                    tag_mask: 0,
+                    exclusion_groups: vec![10],
+                },
+                ModFamilySpec {
+                    mod_group: 11,
+                    slot: AffixSlot::Prefix,
+                    name_en: "JunkPrefix".to_owned(),
+                    name_ru: "Мусорный префикс".to_owned(),
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 10,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        lich_target: LichTarget::None,
+                        roll_class_weights: Vec::new(),
+                    }],
+                    tag_mask: 0,
+                    exclusion_groups: vec![11],
+                },
+                ModFamilySpec {
+                    mod_group: 20,
+                    slot: AffixSlot::Suffix,
+                    name_en: "JunkSuffix".to_owned(),
+                    name_ru: "Мусорный суффикс".to_owned(),
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 10,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        lich_target: LichTarget::None,
+                        roll_class_weights: Vec::new(),
+                    }],
+                    tag_mask: 0,
+                    exclusion_groups: vec![20],
+                },
+            ],
+            essences: Vec::new(),
+            prices,
+            current_item: Some(magic_1mod_junk),
+            current_item_affixes: vec![
+                AffixDef::EMPTY,
+                AffixDef {
+                    id: junk_id,
+                    mod_group: 11,
+                    tier: 1,
+                    ilvl: 10,
+                    slot: AffixSlot::Prefix,
+                    locked: false,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    tag_mask: 0,
+                    roll_class: 0,
+                },
+            ],
+            entry_bases: Vec::new(),
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: true,
+        };
+
+        let cfg = CraftSolveConfig {
+            max_states: 2048,
+            max_outcomes: 100_000,
+            mc_rollouts: 50,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph failed for keep_base Magic Annul/Augment loop");
+        };
+        assert!(built.certified_optimal);
+
+        // Verify 0-mod Magic state is reachable via Annul and emits Augment tiers!
+        let zero_mod_sid = built.graph.states.iter().position(|&k| k == magic_0mod);
+        let Some(zsid) = zero_mod_sid else {
+            panic!("expected 0-mod Rarity::Magic state via Orb of Annulment");
+        };
+        let (a0, a1) = built.graph.state_action_range(zsid);
+        let z_actions: Vec<&str> = ((a0 as usize)..(a1 as usize))
+            .filter_map(|ai| built.action_id(ai))
+            .collect();
+        assert!(
+            z_actions.contains(&"augment")
+                && z_actions.contains(&"greater_augment")
+                && z_actions.contains(&"perfect_augment"),
+            "0-mod Magic must emit all Augment tiers, got: {z_actions:?}"
+        );
+
+        let Ok(report) = solve_wand_craft(&pool, &cfg) else {
+            panic!("solve_wand_craft failed for Magic Annul/Augment loop");
+        };
+        assert!(report.strategies[0].expected_cost.is_finite());
+
+        // Admissibility check on all expanded states including 0-mod Magic.
+        let mut scratch = SolverScratch::for_graph(&built.graph, 4);
+        let Ok(_) = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch) else {
+            panic!("solve_ssp failed");
+        };
+        let v_star = scratch.values(built.graph.num_states());
+        let Ok(cat) = CanonicalCatalog::build(&pool) else {
+            panic!("catalog build failed");
+        };
+        let heuristic = AdmissibleHeuristic::build(&pool, &cfg, &cat, &[]);
+        assert!(heuristic.bounds_valid);
+        for sid in (FIRST_ITEM_STATE as usize)..built.graph.num_states() {
+            if !built.expanded_states[sid] {
+                continue;
+            }
+            let key = built.graph.states[sid];
+            if key == ItemKey::default() {
+                continue;
+            }
+            let vs = v_star[sid];
+            if vs.is_finite() {
+                let hs = heuristic.eval_h(&pool.goal, key, &built.affix_defs);
+                assert!(
+                    hs <= vs + 1e-6,
+                    "Magic Annul/Augment admissibility violation at {sid}: h={hs:.6} > V*={vs:.6}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locked_exclusion_dead_handles_large_k_of_n_groups_without_panic() {
+        // 24 distinct prefix families (groups 1..=24) plus 1 fractured blocker (group 99).
+        let mut families: Vec<ModFamilySpec> = (1u16..=24u16)
+            .map(|mg| ModFamilySpec {
+                mod_group: mg,
+                slot: AffixSlot::Prefix,
+                name_en: format!("Prefix {mg}"),
+                name_ru: format!("Префикс {mg}"),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![mg],
+                tag_mask: 0,
+            })
+            .collect();
+        // Add a fractured blocker that shares exclusion groups with families 1..=23 (leaving only 24!).
+        families.push(ModFamilySpec {
+            mod_group: 99,
+            slot: AffixSlot::Prefix,
+            name_en: "Blocker".to_owned(),
+            name_ru: "Блокер".to_owned(),
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: Vec::new(),
+            }],
+            exclusion_groups: (1u16..=23u16).collect(),
+            tag_mask: 0,
+        });
+        // Add a non-conflicting fractured mod (group 100).
+        families.push(ModFamilySpec {
+            mod_group: 100,
+            slot: AffixSlot::Suffix,
+            name_en: "Safe Suffix".to_owned(),
+            name_ru: "Безопасный суффикс".to_owned(),
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: Vec::new(),
+            }],
+            exclusion_groups: vec![100],
+            tag_mask: 0,
+        });
+
+        let make_reqs = |count: u16| -> Vec<ModRequirement> {
+            (1u16..=count)
+                .map(|mg| ModRequirement {
+                    mod_group: mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                })
+                .collect()
+        };
+
+        let goal_1_of_18 = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: Vec::new(),
+            groups: vec![poe2_core::AffixGroupReq {
+                required_count: 1,
+                requirements: make_reqs(18),
+            }],
+        };
+        let goal_2_of_24 = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: Vec::new(),
+            groups: vec![poe2_core::AffixGroupReq {
+                required_count: 2,
+                requirements: make_reqs(24),
+            }],
+        };
+
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            goal: goal_2_of_24.clone(),
+            families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            entry_bases: vec![EntryBaseOffer {
+                id: "white".to_owned(),
+                name_en: "White".to_owned(),
+                name_ru: "Белая".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 1.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }],
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_hinekora_lock: false,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: false,
+        };
+
+        let Ok(cat) = CanonicalCatalog::build(&pool) else {
+            panic!("catalog build failed");
+        };
+        let cfg = CraftSolveConfig::default();
+        let heuristic = AdmissibleHeuristic::build(&pool, &cfg, &cat, &[]);
+
+        let Some(safe_frac_id) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let Some(blocker_frac_id) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let test_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: safe_frac_id,
+                mod_group: 100,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Suffix,
+                locked: true,
+                provenance: Provenance::Fractured,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+            AffixDef {
+                id: blocker_frac_id,
+                mod_group: 99,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Prefix,
+                locked: true,
+                provenance: Provenance::Fractured,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+
+        let flags = ItemFlags::with_rarity(Rarity::Rare);
+        let safe_key = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [safe_frac_id, AffixId::EMPTY, AffixId::EMPTY],
+            flags,
+        );
+        let blocker_key = ItemKey::new(
+            [blocker_frac_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            flags,
+        );
+
+        // Non-conflicting fractured mod: neither 1-of-18 nor 2-of-24 is dead (and MUST NOT panic!).
+        assert!(!heuristic.is_locked_exclusion_dead(&goal_1_of_18, safe_key, &test_affixes));
+        assert!(!heuristic.is_locked_exclusion_dead(&goal_2_of_24, safe_key, &test_affixes));
+
+        // Blocker conflicts with 1..=23: 1-of-18 has 0 usable (<1 -> dead); 2-of-24 has only 1 usable (<2 -> dead).
+        assert!(heuristic.is_locked_exclusion_dead(&goal_1_of_18, blocker_key, &test_affixes));
+        assert!(heuristic.is_locked_exclusion_dead(&goal_2_of_24, blocker_key, &test_affixes));
+    }
+
+    #[test]
+    fn truncated_graph_returns_search_limit_reached_not_goal_unreachable() {
+        // Rare with 5 junk mods + 2 missing goals under `keep_base = true`:
+        // - At `max_states = 4`, the graph truncates before reaching GOAL -> `SearchLimitReached`.
+        // - At `max_states = 256`, the exact same craft succeeds with finite expected cost.
+        let mut families = Vec::new();
+        for (mg, slot) in [
+            (1u16, AffixSlot::Prefix),
+            (2u16, AffixSlot::Prefix),
+            (3u16, AffixSlot::Prefix),
+            (4u16, AffixSlot::Suffix),
+            (5u16, AffixSlot::Suffix),
+            (6u16, AffixSlot::Suffix),
+            (7u16, AffixSlot::Prefix),
+        ] {
+            families.push(ModFamilySpec {
+                mod_group: mg,
+                slot,
+                name_en: format!("Mod {mg}"),
+                name_ru: format!("Мод {mg}"),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![mg],
+                tag_mask: 0,
+            });
+        }
+
+        let mut cur_affs = vec![AffixDef::EMPTY];
+        let mut ids = [AffixId::EMPTY; 5];
+        for (idx, (mg, slot)) in [
+            (1u16, AffixSlot::Prefix),
+            (2u16, AffixSlot::Prefix),
+            (3u16, AffixSlot::Prefix),
+            (4u16, AffixSlot::Suffix),
+            (5u16, AffixSlot::Suffix),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(aid) = AffixId::new((idx + 1) as u32) else {
+                panic!("affix id");
+            };
+            ids[idx] = aid;
+            cur_affs.push(AffixDef {
+                id: aid,
+                mod_group: mg,
+                tier: 1,
+                ilvl: 1,
+                slot,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            });
+        }
+        let start_key = ItemKey::new(
+            [ids[0], ids[1], ids[2]],
+            [ids[3], ids[4], AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![
+                    ModRequirement {
+                        mod_group: 6,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 7,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: Vec::new(),
+            },
+            families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            entry_bases: Vec::new(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affs,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_hinekora_lock: false,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: true,
+        };
+
+        let tiny_cfg = CraftSolveConfig {
+            max_states: 4,
+            max_outcomes: 1000,
+            mc_rollouts: 20,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        assert_eq!(
+            solve_wand_craft(&pool, &tiny_cfg).err(),
+            Some(SolverError::SearchLimitReached)
+        );
+        assert_eq!(
+            solve_wand_craft_min_cost_info(&pool, &tiny_cfg).err(),
+            Some(SolverError::SearchLimitReached)
+        );
+
+        let full_cfg = CraftSolveConfig {
+            max_states: 256,
+            max_outcomes: 50_000,
+            mc_rollouts: 20,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(min_info) = solve_wand_craft_min_cost_info(&pool, &full_cfg) else {
+            panic!("max_states=256 must solve cleanly");
+        };
+        assert!(min_info.expected_cost.is_finite());
+        let Ok(report) = solve_wand_craft(&pool, &full_cfg) else {
+            panic!("full solve at 256 must succeed");
+        };
+        assert!(report.strategies[0].expected_cost.is_finite());
     }
 }

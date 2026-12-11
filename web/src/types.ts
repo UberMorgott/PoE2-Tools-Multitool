@@ -319,6 +319,7 @@ export interface SolveRequest {
   allow_catalysing?: boolean;
   allow_legacy_omens?: boolean;
   allow_astrids_creativity?: boolean;
+  keep_base?: boolean;
   auto_ilvl?: boolean;
   auto_base?: boolean;
   check_trade_bases?: boolean;
@@ -733,6 +734,7 @@ export interface CraftEditorDraft {
   allow_whittling: boolean;
   allow_legacy: boolean;
   allow_astrids_creativity?: boolean;
+  keep_base?: boolean;
   use_neural_guide?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
@@ -926,10 +928,13 @@ export interface SimActionsRequest {
   goal_groups?: SolveGroupReqInput[];
   rule_profile?: RuleProfile;
   allow_legacy_omens?: boolean;
+  allow_homogenising?: boolean;
   allow_astrids_creativity?: boolean;
   allow_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
+  allow_catalysing?: boolean;
+  keep_base?: boolean;
   white_base_price_ex?: number | null;
 }
 
@@ -1006,10 +1011,13 @@ export interface SimStepRequest {
   goal_groups?: SolveGroupReqInput[];
   rule_profile?: RuleProfile;
   allow_legacy_omens?: boolean;
+  allow_homogenising?: boolean;
   allow_astrids_creativity?: boolean;
   allow_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
+  allow_catalysing?: boolean;
+  keep_base?: boolean;
   white_base_price_ex?: number | null;
   seed?: string | null;
   pending_unveil?: SimPendingUnveil | null;
@@ -1038,6 +1046,8 @@ export interface SimStrategyRequest {
   seed?: string | null;
   max_steps_per_run?: number | null;
   cached_solve_id?: string | null;
+  keep_base?: boolean;
+  allow_catalysing?: boolean;
 }
 
 export interface SimCurrencySpent {

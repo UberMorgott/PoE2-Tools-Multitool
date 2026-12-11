@@ -63,6 +63,7 @@ impl NeuralActionFamily {
 
 /// Maps any `wand_craft.rs` action identifier to its [`NeuralActionFamily`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
     if matches!(
         action_id,
@@ -132,6 +133,11 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
     }
 
     if action_id.starts_with("greater_omen_")
+        || action_id.starts_with("greater_exaltation_")
+        || action_id.starts_with("greater_sinistral_")
+        || action_id.starts_with("greater_dextral_")
+        || action_id.starts_with("homogenising_greater_exaltation_")
+        || action_id.starts_with("catalysing_greater_exaltation_")
         || matches!(
             action_id,
             "alchemy"
@@ -1256,6 +1262,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn classify_action_id_covers_all_families() {
         assert_eq!(classify_action_id("restart"), NeuralActionFamily::Restart);
         assert_eq!(
@@ -1287,7 +1294,33 @@ mod tests {
             NeuralActionFamily::DirectionalExalt
         );
         assert_eq!(
+            classify_action_id("catalysing_flesh_catalyst_greater_exalt"),
+            NeuralActionFamily::DirectionalExalt
+        );
+        assert_eq!(
+            classify_action_id("homogenising_greater_exalt"),
+            NeuralActionFamily::DirectionalExalt
+        );
+        assert_eq!(
             classify_action_id("greater_omen_exalt"),
+            NeuralActionFamily::GreaterExalt
+        );
+        assert_eq!(
+            classify_action_id("homogenising_greater_exaltation_exalt"),
+            NeuralActionFamily::GreaterExalt
+        );
+        assert_eq!(
+            classify_action_id("homogenising_greater_exaltation_sinistral_perfect_exalt"),
+            NeuralActionFamily::GreaterExalt
+        );
+        assert_eq!(
+            classify_action_id("catalysing_greater_exaltation_flesh_catalyst_exalt"),
+            NeuralActionFamily::GreaterExalt
+        );
+        assert_eq!(
+            classify_action_id(
+                "catalysing_greater_exaltation_dextral_flesh_catalyst_greater_exalt"
+            ),
             NeuralActionFamily::GreaterExalt
         );
         assert_eq!(

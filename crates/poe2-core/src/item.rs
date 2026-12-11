@@ -658,15 +658,51 @@ impl ItemKey {
     /// Zero heap allocations.
     #[must_use]
     pub fn whittling_candidates(self, affixes: &[AffixDef]) -> ([AffixId; 6], usize) {
+        self.whittling_candidates_on_side(affixes, None)
+    }
+
+    /// Returns all non-locked affixes on `side` (`None` = both sides, `Some(Prefix)` = Sinistral,
+    /// `Some(Suffix)` = Dextral) tied for the lowest `ilvl`.
+    /// Zero heap allocations.
+    #[must_use]
+    pub fn whittling_candidates_on_side(
+        self,
+        affixes: &[AffixDef],
+        side: Option<AffixSlot>,
+    ) -> ([AffixId; 6], usize) {
         let mut out = [AffixId::EMPTY; 6];
         let mut count = 0usize;
         let mut min_ilvl = u8::MAX;
 
         let p = self.prefixes();
         let s = self.suffixes();
-        let all = [p[0], p[1], p[2], s[0], s[1], s[2]];
+        let (all, len) = match side {
+            None => ([p[0], p[1], p[2], s[0], s[1], s[2]], 6usize),
+            Some(AffixSlot::Prefix) => (
+                [
+                    p[0],
+                    p[1],
+                    p[2],
+                    AffixId::EMPTY,
+                    AffixId::EMPTY,
+                    AffixId::EMPTY,
+                ],
+                3usize,
+            ),
+            Some(AffixSlot::Suffix) => (
+                [
+                    s[0],
+                    s[1],
+                    s[2],
+                    AffixId::EMPTY,
+                    AffixId::EMPTY,
+                    AffixId::EMPTY,
+                ],
+                3usize,
+            ),
+        };
 
-        for id in all {
+        for &id in &all[..len] {
             if id.is_empty() {
                 continue;
             }
@@ -858,6 +894,14 @@ mod tests {
             &cands[..count],
             &[AffixId::new(2).unwrap(), AffixId::new(3).unwrap()]
         );
+        let (p_cands, p_count) =
+            key.whittling_candidates_on_side(&affixes, Some(AffixSlot::Prefix));
+        assert_eq!(p_count, 1);
+        assert_eq!(p_cands[0], AffixId::new(2).unwrap());
+        let (s_cands, s_count) =
+            key.whittling_candidates_on_side(&affixes, Some(AffixSlot::Suffix));
+        assert_eq!(s_count, 1);
+        assert_eq!(s_cands[0], AffixId::new(3).unwrap());
         assert_eq!(key.combined_tag_mask(&affixes), 0b1111);
     }
 

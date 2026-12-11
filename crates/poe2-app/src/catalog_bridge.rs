@@ -305,6 +305,30 @@ pub fn item_class_supports_astrid(class_id: &str) -> bool {
     item_class_max_augment_sockets(class_id) > 0
 }
 
+/// Whether `class_id` supports Breach Catalyst + `Omen of Catalysing Exaltation` (Rings & Amulets).
+#[must_use]
+pub fn item_class_supports_catalysing(class_id: &str) -> bool {
+    matches!(class_id, "Ring" | "Amulet")
+}
+
+/// Whether `class_id` supports Lich Omens (`Sovereign` / `Liege` / `Blackblooded`) on Desecration.
+#[must_use]
+pub fn item_class_supports_lich_omens(class_id: &str) -> bool {
+    matches!(
+        class_id,
+        "Wand"
+            | "Staff"
+            | "Sceptre"
+            | "Bow"
+            | "Crossbow"
+            | "Warstaff"
+            | "Quiver"
+            | "Ring"
+            | "Amulet"
+            | "Belt"
+    )
+}
+
 /// Looks up a craftable item class specification by canonical ID, English/Russian name, or alias.
 #[must_use]
 pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
@@ -672,6 +696,9 @@ pub struct SolveRequest {
     /// Allow socketing `Astrid's Creativity` rune (`+1` crafted/alloy mod cap on socketable equipment; 0.5.3).
     #[serde(default)]
     pub allow_astrids_creativity: bool,
+    /// Keep the base item — forbids replacing the base on brick (no market resets / restarts).
+    #[serde(default)]
+    pub keep_base: bool,
     #[serde(default = "default_true")]
     pub auto_ilvl: bool,
     #[serde(default = "default_true")]
@@ -2558,7 +2585,16 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         }
         id if id.starts_with("whittling_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-whittling");
-            push_slug_icon(&mut out, currency_icons, chaos_orb_slug(id));
+            let rest = &id["whittling_".len()..];
+            if let Some(tail) = rest.strip_prefix("sinistral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-erasure");
+                push_slug_icon(&mut out, currency_icons, chaos_orb_slug(tail));
+            } else if let Some(tail) = rest.strip_prefix("dextral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-dextral-erasure");
+                push_slug_icon(&mut out, currency_icons, chaos_orb_slug(tail));
+            } else {
+                push_slug_icon(&mut out, currency_icons, chaos_orb_slug(rest));
+            }
         }
         id if id.starts_with("sinistral_erasure_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-erasure");
@@ -2582,23 +2618,81 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         }
         id if id.starts_with("catalysing_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-catalysing-exaltation");
-            if let Some(cat_raw) = id.strip_prefix("catalysing_").and_then(|rest| {
-                rest.strip_suffix("_perfect_exalt")
-                    .or_else(|| rest.strip_suffix("_greater_exalt"))
-                    .or_else(|| rest.strip_suffix("_exalt"))
-            }) {
+            let mut rest = &id["catalysing_".len()..];
+            if let Some(after) = rest
+                .strip_prefix("greater_exaltation_")
+                .or_else(|| rest.strip_prefix("greater_"))
+            {
+                push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
+                rest = after;
+            }
+            if let Some(after) = rest.strip_prefix("sinistral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-exaltation");
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("dextral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-dextral-exaltation");
+                rest = after;
+            }
+            let orb_slug = exalt_orb_slug(rest);
+            if let Some(cat_raw) = rest
+                .strip_suffix("_perfect_exalt")
+                .or_else(|| rest.strip_suffix("_greater_exalt"))
+                .or_else(|| rest.strip_suffix("_exalt"))
+                && !cat_raw.is_empty()
+            {
                 let cat_slug = cat_raw.replace('_', "-");
                 push_slug_icon(&mut out, currency_icons, &cat_slug);
             }
-            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+            push_slug_icon(&mut out, currency_icons, orb_slug);
         }
-        id if id.starts_with("greater_omen_") || id.starts_with("greater_exaltation_") => {
+        id if id.starts_with("greater_omen_")
+            || id.starts_with("greater_exaltation_")
+            || id.starts_with("greater_sinistral_")
+            || id.starts_with("greater_dextral_") =>
+        {
             push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
-            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+            let rest = id
+                .strip_prefix("greater_omen_")
+                .or_else(|| id.strip_prefix("greater_exaltation_"))
+                .or_else(|| id.strip_prefix("greater_"))
+                .unwrap_or(id);
+            if let Some(tail) = rest.strip_prefix("sinistral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-exaltation");
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(tail));
+            } else if let Some(tail) = rest.strip_prefix("dextral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-dextral-exaltation");
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(tail));
+            } else {
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(rest));
+            }
         }
         id if id.starts_with("homogenising_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-homogenising-exaltation");
-            push_slug_icon(&mut out, currency_icons, exalt_orb_slug(id));
+            let mut rest = &id["homogenising_".len()..];
+            if let Some(after) = rest
+                .strip_prefix("greater_exaltation_")
+                .or_else(|| rest.strip_prefix("greater_omen_"))
+            {
+                push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("greater_")
+                && (after.starts_with("sinistral_")
+                    || after.starts_with("dextral_")
+                    || after == "greater_exalt"
+                    || after == "perfect_exalt")
+            {
+                push_slug_icon(&mut out, currency_icons, "omen-of-greater-exaltation");
+                rest = after;
+            }
+            if let Some(tail) = rest.strip_prefix("sinistral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-exaltation");
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(tail));
+            } else if let Some(tail) = rest.strip_prefix("dextral_") {
+                push_slug_icon(&mut out, currency_icons, "omen-of-dextral-exaltation");
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(tail));
+            } else {
+                push_slug_icon(&mut out, currency_icons, exalt_orb_slug(rest));
+            }
         }
         id if id.starts_with("sinistral_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-sinistral-exaltation");
@@ -3508,7 +3602,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     // Joint feasibility validation: required mods + K-of-N groups must jointly fit (<=3P, <=3S,
     // disjoint exclusion_groups) and be rollable on this base at `effective_ilvl`, unless a
     // verified `FinishedItem` entry offer genuinely satisfies `goal` directly.
-    if !has_verified_finished_offer {
+    if req.keep_base || !has_verified_finished_offer {
         validate_joint_goal_on_base(
             req,
             effective_ilvl,
@@ -3528,85 +3622,109 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         .white_base_price_ex
         .unwrap_or_else(|| scaled_default_white_base_price_ex(effective_ilvl, div_rate));
 
-    // Pure craft-from-scratch baseline (White Base) + symbolic-only fractured break-even targets
-    // (NEVER injecting fake hardcoded 12 Div / 6 Div purchasable offers!).
-    let mut entry_bases = build_default_entry_offers(
-        &selected_base_name_en,
-        &selected_base_name_ru,
-        effective_ilvl,
-        dto,
-        &solver_families,
-        req,
-        &split_families,
-        &roll_thresholds,
-        white_base_price_ex,
-    );
-    for (offer_idx, o) in req.entry_offers.iter().enumerate() {
-        if !verified_entry_offer[offer_idx] {
-            continue;
-        }
-        if let Some(ref bn) = o.base_name
-            && !bn.trim().is_empty()
-            && !bn.trim().eq_ignore_ascii_case(&selected_base_name_en)
-            && !bn.trim().eq_ignore_ascii_case(&selected_base_name_ru)
-        {
-            continue;
-        }
-        if let Some(lot_ilvl) = o.ilvl
-            && o.kind != EntryBaseKind::FinishedItem
-            && lot_ilvl < effective_ilvl
-        {
-            continue;
-        }
-        let affixes: Vec<StartingAffixSpec> = o
-            .affixes
-            .iter()
-            .map(|a| {
-                let rc = if split_families.contains(&a.mod_group)
-                    && let (Some(rolled), Some(ts)) =
-                        (a.rolled_value, roll_thresholds.get(&a.mod_group))
-                {
-                    roll_class_for_value(rolled, ts)
-                } else {
-                    0
-                };
-                StartingAffixSpec {
-                    mod_group: a.mod_group,
-                    tier: a.tier,
-                    roll_class: rc,
-                    provenance: a.provenance,
-                    is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
-                }
-            })
-            .collect();
-        if o.corrupted || o.mirrored {
-            continue;
-        }
-        let offer_supports_astrid = item_class_supports_astrid(class_spec.id);
-        let offer_socket_state = if o.astrid_socketed && offer_supports_astrid {
-            AugmentSocketState::AstridSocketed
-        } else if !offer_supports_astrid {
-            AugmentSocketState::CanAddSocket
-        } else if o.has_open_augment_socket {
-            AugmentSocketState::UsableSocket
-        } else if o.can_add_augment_socket {
-            AugmentSocketState::CanAddSocket
+    // When `keep_base == true`:
+    // - If `current_item.is_some()`: pass NO `white_base` and NO repeatable market offers.
+    // - If `current_item.is_none()`: emit a SINGLE non-repeatable (`repeatable: false`) entry offer
+    //   for the chosen base so the user buys one base and never resets to market.
+    let mut entry_bases = if req.keep_base {
+        if current_item.is_some() {
+            Vec::new()
         } else {
-            AugmentSocketState::CannotSocket
-        };
-        entry_bases.push(EntryBaseOffer {
-            id: o.id.clone(),
-            name_en: o.name_en.clone(),
-            name_ru: o.name_ru.clone(),
-            kind: o.kind,
-            rarity: o.rarity,
-            affixes,
-            price: o.price_ex.max(0.0),
-            repeatable: o.repeatable,
-            requires_trade: true,
-            symbolic_only: false,
-            augment_socket_state: offer_socket_state,
-        });
+            vec![EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: format!("Normal {selected_base_name_en} (ilvl {effective_ilvl})"),
+                name_ru: format!("Обычный {selected_base_name_ru} (ilvl {effective_ilvl})"),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: white_base_price_ex.max(0.0),
+                repeatable: false,
+                requires_trade: true,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }]
+        }
+    } else {
+        build_default_entry_offers(
+            &selected_base_name_en,
+            &selected_base_name_ru,
+            effective_ilvl,
+            dto,
+            &solver_families,
+            req,
+            &split_families,
+            &roll_thresholds,
+            white_base_price_ex,
+        )
+    };
+    if !req.keep_base {
+        for (offer_idx, o) in req.entry_offers.iter().enumerate() {
+            if !verified_entry_offer[offer_idx] {
+                continue;
+            }
+            if let Some(ref bn) = o.base_name
+                && !bn.trim().is_empty()
+                && !bn.trim().eq_ignore_ascii_case(&selected_base_name_en)
+                && !bn.trim().eq_ignore_ascii_case(&selected_base_name_ru)
+            {
+                continue;
+            }
+            if let Some(lot_ilvl) = o.ilvl
+                && o.kind != EntryBaseKind::FinishedItem
+                && lot_ilvl < effective_ilvl
+            {
+                continue;
+            }
+            let affixes: Vec<StartingAffixSpec> = o
+                .affixes
+                .iter()
+                .map(|a| {
+                    let rc = if split_families.contains(&a.mod_group)
+                        && let (Some(rolled), Some(ts)) =
+                            (a.rolled_value, roll_thresholds.get(&a.mod_group))
+                    {
+                        roll_class_for_value(rolled, ts)
+                    } else {
+                        0
+                    };
+                    StartingAffixSpec {
+                        mod_group: a.mod_group,
+                        tier: a.tier,
+                        roll_class: rc,
+                        provenance: a.provenance,
+                        is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
+                    }
+                })
+                .collect();
+            if o.corrupted || o.mirrored {
+                continue;
+            }
+            let offer_supports_astrid = item_class_supports_astrid(class_spec.id);
+            let offer_socket_state = if o.astrid_socketed && offer_supports_astrid {
+                AugmentSocketState::AstridSocketed
+            } else if !offer_supports_astrid {
+                AugmentSocketState::CanAddSocket
+            } else if o.has_open_augment_socket {
+                AugmentSocketState::UsableSocket
+            } else if o.can_add_augment_socket {
+                AugmentSocketState::CanAddSocket
+            } else {
+                AugmentSocketState::CannotSocket
+            };
+            entry_bases.push(EntryBaseOffer {
+                id: o.id.clone(),
+                name_en: o.name_en.clone(),
+                name_ru: o.name_ru.clone(),
+                kind: o.kind,
+                rarity: o.rarity,
+                affixes,
+                price: o.price_ex.max(0.0),
+                repeatable: o.repeatable,
+                requires_trade: true,
+                symbolic_only: false,
+                augment_socket_state: offer_socket_state,
+            });
+        }
     }
 
     let pool = CraftPool {
@@ -3632,21 +3750,11 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         has_rerollable_implicit,
         allow_astrids_creativity: req.allow_astrids_creativity
             && item_class_supports_astrid(class_spec.id),
-        allow_catalysing: req.allow_catalysing && matches!(class_spec.id, "Ring" | "Amulet"),
+        keep_base: req.keep_base,
+        allow_catalysing: req.allow_catalysing && item_class_supports_catalysing(class_spec.id),
         catalyst_weight_mult: 5.0,
         allow_legacy_omens: req.allow_legacy_omens,
-        allow_lich_omens: matches!(
-            class_spec.id,
-            "Wand"
-                | "Staff"
-                | "Sceptre"
-                | "Bow"
-                | "Crossbow"
-                | "Warstaff"
-                | "Ring"
-                | "Amulet"
-                | "Belt"
-        ),
+        allow_lich_omens: item_class_supports_lich_omens(class_spec.id),
     };
 
     let budget_ex = if req.budget_unit.eq_ignore_ascii_case("ex") {
@@ -5401,6 +5509,7 @@ pub fn select_optimal_base_and_ilvl_with_progress(
     let mut best_generic_cost: Option<(f64, bool)> = None;
     let mut cost_by_arch_ilvl: HashMap<(usize, u8), (f64, bool)> = HashMap::new();
     let mut any_ranking_incomplete = false;
+    let mut saw_search_limit = false;
 
     for (a_idx, lv, base_id, is_generic, res) in eval_results {
         match res {
@@ -5444,6 +5553,12 @@ pub fn select_optimal_base_and_ilvl_with_progress(
             }
             Err(e) => {
                 any_ranking_incomplete = true;
+                if matches!(
+                    e,
+                    AppError::Solver(poe2_solver::SolverError::SearchLimitReached)
+                ) {
+                    saw_search_limit = true;
+                }
                 if first_solver_err.is_none() {
                     first_solver_err = Some(e);
                 }
@@ -5452,6 +5567,11 @@ pub fn select_optimal_base_and_ilvl_with_progress(
     }
 
     let Some((win_idx, win_ilvl, win_cost, win_truncated)) = best_winner else {
+        if saw_search_limit {
+            return Err(AppError::Solver(
+                poe2_solver::SolverError::SearchLimitReached,
+            ));
+        }
         if matches!(
             first_solver_err,
             Some(AppError::Solver(poe2_solver::SolverError::GoalUnreachable))
@@ -8404,6 +8524,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -8594,6 +8715,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -8762,6 +8884,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: true,
             auto_base: false,
             check_trade_bases: false,
@@ -8892,6 +9015,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
@@ -9075,6 +9199,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -9640,6 +9765,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -9808,6 +9934,7 @@ mod tests {
                     allow_catalysing: true,
                     allow_legacy_omens: false,
                     allow_astrids_creativity: false,
+                    keep_base: false,
                     auto_ilvl: false,
                     auto_base: false,
                     check_trade_bases: false,
@@ -10074,6 +10201,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -10413,6 +10541,7 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -10902,6 +11031,7 @@ mod tests {
             allow_catalysing: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            keep_base: false,
             auto_ilvl: true,
             auto_base: true,
             check_trade_bases: false,
@@ -11160,6 +11290,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             allow_catalysing: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: true,
+            keep_base: false,
             auto_ilvl: false,
             auto_base: false,
             check_trade_bases: false,
@@ -13244,6 +13375,329 @@ Socket-bound: +15% increased Spell Damage (rune)
         assert!(
             listing_matches_expected_affixes(&lots[1], &frac_filter.expected_affixes, &dto),
             "natural non-crafted fractured mod MUST be accepted"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase1_stacked_action_icons_quiver_lich_and_keep_base_entry_offers() {
+        // 1. Quiver MUST enable Lich Omens.
+        assert!(item_class_supports_lich_omens("Quiver"));
+        assert!(item_class_supports_lich_omens("Wand"));
+        assert!(!item_class_supports_lich_omens("BodyArmour"));
+
+        // 2. Every Phase 1 stacked action ID must resolve to its exact ordered icon array.
+        let mut icons: HashMap<String, String> = HashMap::new();
+        for slug in [
+            "omen-of-whittling",
+            "omen-of-sinistral-erasure",
+            "omen-of-dextral-erasure",
+            "omen-of-greater-exaltation",
+            "omen-of-sinistral-exaltation",
+            "omen-of-dextral-exaltation",
+            "omen-of-catalysing-exaltation",
+            "omen-of-homogenising-exaltation",
+            "omen-of-homogenising-coronation",
+            "omen-of-the-sovereign",
+            "omen-of-the-liege",
+            "omen-of-the-blackblooded",
+            "omen-of-sinistral-necromancy",
+            "omen-of-dextral-necromancy",
+            "flesh-catalyst",
+            "neural-catalyst",
+            "chaos-orb",
+            "greater-chaos-orb",
+            "perfect-chaos-orb",
+            "exalted-orb",
+            "greater-exalted-orb",
+            "perfect-exalted-orb",
+            "regal-orb",
+            "preserved-jawbone",
+            "ancient-collarbone",
+        ] {
+            icons.insert(slug.to_owned(), format!("{slug}.png"));
+        }
+
+        let expected: &[(&str, &str, &[&str])] = &[
+            (
+                "whittling_sinistral_chaos",
+                "Wand",
+                &[
+                    "omen-of-whittling.png",
+                    "omen-of-sinistral-erasure.png",
+                    "chaos-orb.png",
+                ],
+            ),
+            (
+                "whittling_dextral_perfect_chaos",
+                "Wand",
+                &[
+                    "omen-of-whittling.png",
+                    "omen-of-dextral-erasure.png",
+                    "perfect-chaos-orb.png",
+                ],
+            ),
+            (
+                "greater_sinistral_exalt",
+                "Wand",
+                &[
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-sinistral-exaltation.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "greater_dextral_perfect_exalt",
+                "Wand",
+                &[
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-dextral-exaltation.png",
+                    "perfect-exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_flesh_catalyst_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "flesh-catalyst.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_sinistral_flesh_catalyst_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-sinistral-exaltation.png",
+                    "flesh-catalyst.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_dextral_neural_catalyst_perfect_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-dextral-exaltation.png",
+                    "neural-catalyst.png",
+                    "perfect-exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_greater_exaltation_flesh_catalyst_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "flesh-catalyst.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_greater_exaltation_sinistral_flesh_catalyst_greater_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-sinistral-exaltation.png",
+                    "flesh-catalyst.png",
+                    "greater-exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_greater_exaltation_dextral_neural_catalyst_perfect_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-dextral-exaltation.png",
+                    "neural-catalyst.png",
+                    "perfect-exalted-orb.png",
+                ],
+            ),
+            (
+                "catalysing_greater_flesh_catalyst_exalt",
+                "Ring",
+                &[
+                    "omen-of-catalysing-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "flesh-catalyst.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_sinistral_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-sinistral-exaltation.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_dextral_perfect_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-dextral-exaltation.png",
+                    "perfect-exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "greater-exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exaltation_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exaltation_greater_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "greater-exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exaltation_perfect_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "perfect-exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exaltation_sinistral_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-sinistral-exaltation.png",
+                    "exalted-orb.png",
+                ],
+            ),
+            (
+                "homogenising_greater_exaltation_dextral_greater_exalt",
+                "Wand",
+                &[
+                    "omen-of-homogenising-exaltation.png",
+                    "omen-of-greater-exaltation.png",
+                    "omen-of-dextral-exaltation.png",
+                    "greater-exalted-orb.png",
+                ],
+            ),
+            (
+                "sinistral_necromancy_sovereign_preserved_bone",
+                "Wand",
+                &[
+                    "omen-of-sinistral-necromancy.png",
+                    "omen-of-the-sovereign.png",
+                    "preserved-jawbone.png",
+                ],
+            ),
+        ];
+
+        for &(aid, class_id, want) in expected {
+            let got = resolve_action_icons_for_class(aid, class_id, &icons, None);
+            let want_vec: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                !got.is_empty(),
+                "action_id `{aid}` must resolve to non-empty icon list"
+            );
+            assert_eq!(got, want_vec, "icon list mismatch for `{aid}`");
+        }
+
+        // 3. `keep_base == true` entry_bases contract on real fallback catalog.
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(first_base) = dto.bases.first() else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let Some(first_fam) = dto.families.first() else {
+            panic!("fallback catalog must have a Wand family");
+        };
+        let mut req_scratch: SolveRequest = match serde_json::from_str("{}") {
+            Ok(r) => r,
+            Err(e) => panic!("default SolveRequest serde failed: {e}"),
+        };
+        req_scratch.item_class = Some("Wand".to_owned());
+        req_scratch.allowed_base_ids = vec![first_base.base_id];
+        req_scratch.ilvl = 82;
+        req_scratch.required = vec![SolveModReqInput {
+            mod_group: first_fam.mod_group,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: None,
+        }];
+        req_scratch.keep_base = true;
+        req_scratch.auto_base = false;
+        req_scratch.auto_ilvl = false;
+
+        let Ok((pool_scratch, _)) = build_solve_inputs_for_base_at_ilvl(
+            &req_scratch,
+            first_base.base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("build_solve_inputs_for_base_at_ilvl failed for keep_base scratch");
+        };
+        assert!(pool_scratch.keep_base);
+        assert_eq!(
+            pool_scratch.entry_bases.len(),
+            1,
+            "keep_base with current_item=None must emit a SINGLE entry offer"
+        );
+        assert_eq!(pool_scratch.entry_bases[0].id, "white_base");
+        assert!(
+            !pool_scratch.entry_bases[0].repeatable,
+            "keep_base white_base offer MUST be non-repeatable"
+        );
+
+        let mut req_cur = req_scratch;
+        req_cur.current_item = Some(CurrentItemInput {
+            rarity: Rarity::Magic,
+            base_id: Some(first_base.base_id),
+            ilvl: Some(82),
+            affixes: Vec::new(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        });
+        let Ok((pool_cur, _)) = build_solve_inputs_for_base_at_ilvl(
+            &req_cur,
+            first_base.base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("build_solve_inputs_for_base_at_ilvl failed for keep_base current_item");
+        };
+        assert!(pool_cur.keep_base);
+        assert!(
+            pool_cur.entry_bases.is_empty(),
+            "keep_base with current_item=Some must emit NO white_base and NO repeatable market offers"
         );
     }
 }

@@ -338,6 +338,7 @@ export function buildInitialWizardProgress(
 
   const step1IsSpecialTradeStarter =
     !solveRequest.current_item &&
+    !solveRequest.keep_base &&
     Boolean(
       primaryStep1 &&
         !step1IsWhiteBase &&

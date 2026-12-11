@@ -1144,7 +1144,7 @@ function initSession(emitChange = false): void {
 }
 
 function switchToWhiteBaseRestart(): void {
-  if (props.solving) return;
+  if (props.solving || sessionSolveRequest.value.keep_base) return;
   isRestartBuy.value = true;
   restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
   emitProgressChanged(false);
@@ -2042,6 +2042,7 @@ defineExpose({
                 Я купил лот → Вставить Ctrl+C из игры
               </button>
               <button
+                v-if="!sessionSolveRequest.keep_base"
                 class="btn btn-ghost"
                 :disabled="isBusy"
                 @click="switchToWhiteBaseRestart"

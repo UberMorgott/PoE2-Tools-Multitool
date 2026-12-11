@@ -507,6 +507,7 @@ fn verify_built_wand_graph_zero_alloc() {
         allow_lich_omens: true,
         has_rerollable_implicit: true,
         allow_astrids_creativity: false,
+        keep_base: false,
     };
 
     let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
@@ -1205,6 +1206,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         allow_lich_omens: true,
         has_rerollable_implicit: false,
         allow_astrids_creativity: false,
+        keep_base: false,
     };
 
     let mut ctx = NeuralFeatureContext::from_pool(&pool).unwrap();

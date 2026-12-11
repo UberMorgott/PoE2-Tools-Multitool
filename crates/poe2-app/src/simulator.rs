@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
@@ -9,10 +10,10 @@ use poe2_core::{
 use poe2_data::{CatalogData, ModRecord, WeightEntry};
 use poe2_market::MarketPrices;
 use poe2_solver::{
-    ACTION_NONE, ACTION_SALVAGE, ActionKind, BuiltWandGraph, CachedStrategyPolicy, CraftCurrency,
-    CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EssenceMode, EssenceSpec,
-    ModFamilySpec, Outcome, StrategyKind, build_wand_craft_graph, is_better_min_ranked,
-    solve_strategy_policy_for_kind,
+    ACTION_NONE, ACTION_SALVAGE, ActionKind, BuiltWandGraph, CachedStrategyPolicy, CatalystKind,
+    CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EssenceMode,
+    EssenceSpec, ModFamilySpec, Outcome, StrategyKind, build_wand_craft_graph,
+    is_better_min_ranked, solve_strategy_policy_for_kind,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use crate::catalog_bridge::{
     SolveModReqInput, SolveRequest, WandCatalogDto, WandModFamilyDto,
     build_base_families_and_essences, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
     craft_currency_slug_for_class, find_item_class_spec, item_class_supports_astrid,
+    item_class_supports_catalysing, item_class_supports_lich_omens,
     market_to_price_table_for_class, min_roll_class_for_threshold, normalize_currency_key,
     resolve_action_icons_for_class, roll_class_for_value, scaled_default_white_base_price_ex,
     select_optimal_base_and_ilvl, validate_global_required_structure,
@@ -32,6 +34,7 @@ const GREATER_MAGIC_MIN_ILVL: u8 = 44;
 const PERFECT_MAGIC_MIN_ILVL: u8 = 70;
 const GREATER_RARE_MIN_ILVL: u8 = 35;
 const PERFECT_RARE_MIN_ILVL: u8 = 50;
+const CATALYST_WEIGHT_MULT: f64 = 5.0;
 const MAX_SINGLE_TRACE_STEPS_DISPLAY: usize = 200;
 const DEFAULT_MAX_STEPS_PER_RUN: u32 = 500_000;
 const HARD_MAX_STEPS_PER_RUN: u32 = 2_000_000;
@@ -40,6 +43,7 @@ const DEFAULT_OFFER_STORE_CAP: usize = 256;
 
 const CAT_BASE_ORBS: &str = "Базовые сферы";
 const CAT_OMENS_ORBS: &str = "Предзнаменования + Сферы";
+const CAT_CATALYSING: &str = "Катализ (Кольца / Амулеты)";
 const CAT_ABYSS: &str = "Бездна / Осквернение";
 const CAT_ESSENCES: &str = "Сущности и Сплавы";
 const CAT_SPECIAL: &str = "Особые";
@@ -155,6 +159,8 @@ pub struct SimActionsRequest {
     #[serde(default)]
     pub allow_legacy_omens: bool,
     #[serde(default)]
+    pub allow_homogenising: bool,
+    #[serde(default)]
     pub allow_astrids_creativity: bool,
     #[serde(default = "default_true")]
     pub allow_whittling: bool,
@@ -162,6 +168,10 @@ pub struct SimActionsRequest {
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+    #[serde(default = "default_true")]
+    pub allow_catalysing: bool,
+    #[serde(default)]
+    pub keep_base: bool,
     #[serde(default)]
     pub white_base_price_ex: Option<f64>,
 }
@@ -264,6 +274,8 @@ pub struct SimStepRequest {
     #[serde(default)]
     pub allow_legacy_omens: bool,
     #[serde(default)]
+    pub allow_homogenising: bool,
+    #[serde(default)]
     pub allow_astrids_creativity: bool,
     #[serde(default = "default_true")]
     pub allow_whittling: bool,
@@ -271,6 +283,10 @@ pub struct SimStepRequest {
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+    #[serde(default = "default_true")]
+    pub allow_catalysing: bool,
+    #[serde(default)]
+    pub keep_base: bool,
     #[serde(default)]
     pub white_base_price_ex: Option<f64>,
     #[serde(default, with = "serde_opt_u64_string")]
@@ -321,6 +337,10 @@ pub struct SimStrategyRequest {
     pub max_steps_per_run: Option<u32>,
     #[serde(default)]
     pub cached_solve_id: Option<String>,
+    #[serde(default)]
+    pub keep_base: bool,
+    #[serde(default = "default_true")]
+    pub allow_catalysing: bool,
 }
 
 /// Aggregated spend for a single base currency or market offer during strategy simulation.
@@ -687,10 +707,13 @@ const fn special_codes(s: AffixSpecial) -> (u8, u8, u8) {
 struct SimFlags {
     rule_profile: RuleProfile,
     allow_legacy_omens: bool,
+    allow_homogenising: bool,
     allow_astrids_creativity: bool,
     allow_whittling: bool,
     allow_fracturing: bool,
     allow_desecration: bool,
+    allow_catalysing: bool,
+    keep_base: bool,
 }
 
 struct SimContext {
@@ -814,15 +837,16 @@ fn build_sim_context(
         sensitivity_pct: 0.0,
         salvage_good_miss_ex: 0.0,
         white_base_price_ex: white_base_price_override,
-        allow_homogenising: false,
+        allow_homogenising: flags.allow_homogenising || flags.allow_legacy_omens,
         allow_whittling: flags.allow_whittling,
         allow_fracturing: flags.allow_fracturing,
         allow_desecration: flags.allow_desecration,
         rule_profile: flags.rule_profile,
         allow_hinekora_lock: false,
-        allow_catalysing: false,
+        allow_catalysing: flags.allow_catalysing && item_class_supports_catalysing(class_spec.id),
         allow_legacy_omens: flags.allow_legacy_omens,
         allow_astrids_creativity: flags.allow_astrids_creativity,
+        keep_base: flags.keep_base,
         auto_ilvl: false,
         auto_base: false,
         check_trade_bases: false,
@@ -1147,6 +1171,7 @@ const fn slot_code(slot: AffixSlot) -> u8 {
 }
 
 type DesecFamilyPoolEntry = (u16, f64, LichTarget, Vec<(u8, u8, f64)>);
+type DesecWinTiers = (u16, Vec<(u8, u8, f64)>);
 
 impl SimContext {
     fn dto_family(&self, mod_group: u16) -> Option<&WandModFamilyDto> {
@@ -1302,18 +1327,65 @@ impl SimContext {
             .collect()
     }
 
-    fn whittling_indices(&self, item: &CurrentItemInput) -> Vec<usize> {
-        let rem = self.removable_indices(item, None);
+    /// Returns `ilvl_req` for Whittling comparison, or sentinel `0` when the affix is unknown
+    /// (so `whittling_indices_on_side` rejects scopes containing an unknown `ilvl == 0` sentinel
+    /// while side-filtered Sinistral/Dextral Whittling ignores sentinels on the opposite side).
+    fn whittling_ilvl(&self, a: &CurrentAffixInput) -> u8 {
+        match a.special {
+            AffixSpecial::PendingDesecrate { .. } | AffixSpecial::MarkOfAbyssalLord => 1,
+            AffixSpecial::None => self
+                .solver_family(a.mod_group)
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+                .map_or(0, |t| t.ilvl_req),
+        }
+    }
+
+    fn whittling_indices_on_side(
+        &self,
+        item: &CurrentItemInput,
+        side: Option<AffixSlot>,
+    ) -> Vec<usize> {
+        let rem = self.removable_indices(item, side);
         let Some(min_ilvl) = rem
             .iter()
-            .map(|&i| self.affix_ilvl_req(&item.affixes[i]))
+            .map(|&i| self.whittling_ilvl(&item.affixes[i]))
             .min()
         else {
             return Vec::new();
         };
+        if min_ilvl == 0 {
+            return Vec::new();
+        }
         rem.into_iter()
-            .filter(|&i| self.affix_ilvl_req(&item.affixes[i]) == min_ilvl)
+            .filter(|&i| self.whittling_ilvl(&item.affixes[i]) == min_ilvl)
             .collect()
+    }
+
+    fn combined_tag_mask(&self, item: &CurrentItemInput) -> u64 {
+        item.affixes
+            .iter()
+            .filter(|a| matches!(a.special, AffixSpecial::None))
+            .filter_map(|a| self.solver_family(a.mod_group))
+            .fold(0u64, |acc, f| acc | f.tag_mask)
+    }
+
+    fn has_std_tag(&self, side: Option<AffixSlot>, tag_bit: u64) -> bool {
+        self.solver_families.iter().any(|fam| {
+            side.is_none_or(|s| fam.slot == s)
+                && (fam.tag_mask & tag_bit) != 0
+                && fam
+                    .tiers
+                    .iter()
+                    .any(|t| t.ilvl_req <= self.ilvl && t.weight > 0.0)
+        })
+    }
+
+    fn has_lich_desec_mods(&self, lich: LichTarget) -> bool {
+        self.solver_families.iter().any(|fam| {
+            fam.tiers.iter().any(|t| {
+                t.ilvl_req <= self.ilvl && t.desecration_weight > 0.0 && t.lich_target == lich
+            })
+        })
     }
 
     fn desecrated_removable_indices(item: &CurrentItemInput) -> Vec<usize> {
@@ -1376,13 +1448,17 @@ impl SimContext {
     }
 
     /// Collects eligible `(mod_group, slot, tier, ilvl_req, weight)` standard pool entries
-    /// obeying `item_ilvl`, `min_ilvl` (with GGG's family-exception rule), slot caps, and
-    /// `exclusion_groups`.
-    fn eligible_standard_rolls(
+    /// obeying `item_ilvl`, `min_ilvl` (with GGG's family-exception rule), slot caps,
+    /// `exclusion_groups`, optional Homogenising tag mask, and optional Catalyst tag boost.
+    #[allow(clippy::too_many_arguments)]
+    fn eligible_standard_rolls_opts(
         &self,
         item: &CurrentItemInput,
         slot_filter: Option<AffixSlot>,
         min_ilvl: u8,
+        required_tag_mask: Option<u64>,
+        boost_tag_mask: u64,
+        boost_mult: f64,
         max_per_side: usize,
     ) -> Vec<(u16, AffixSlot, u8, u8, f64)> {
         if min_ilvl > 0 && self.ilvl < min_ilvl {
@@ -1402,9 +1478,19 @@ impl SimContext {
                 AffixSlot::Suffix if !can_s => continue,
                 _ => {}
             }
+            if let Some(req_tags) = required_tag_mask
+                && (fam.tag_mask & req_tags) == 0
+            {
+                continue;
+            }
             if self.conflicts_with_exclusions(&excl, fam.mod_group) {
                 continue;
             }
+            let tag_boost = if boost_tag_mask != 0 && (fam.tag_mask & boost_tag_mask) != 0 {
+                boost_mult
+            } else {
+                1.0
+            };
             let max_fam = self.max_std_ilvl.get(&fam.mod_group).copied().unwrap_or(0);
             for t in &fam.tiers {
                 if t.ilvl_req > self.ilvl || t.weight <= 0.0 {
@@ -1416,10 +1502,26 @@ impl SimContext {
                 {
                     continue;
                 }
-                out.push((fam.mod_group, fam.slot, t.tier, t.ilvl_req, t.weight));
+                out.push((
+                    fam.mod_group,
+                    fam.slot,
+                    t.tier,
+                    t.ilvl_req,
+                    t.weight * tag_boost,
+                ));
             }
         }
         out
+    }
+
+    fn eligible_standard_rolls(
+        &self,
+        item: &CurrentItemInput,
+        slot_filter: Option<AffixSlot>,
+        min_ilvl: u8,
+        max_per_side: usize,
+    ) -> Vec<(u16, AffixSlot, u8, u8, f64)> {
+        self.eligible_standard_rolls_opts(item, slot_filter, min_ilvl, None, 0, 1.0, max_per_side)
     }
 
     /// Collects eligible Desecration families on `side` for `bone`, grouped per family with
@@ -1784,9 +1886,10 @@ enum ParsedSimAction {
     },
     Regal {
         min_ilvl: u8,
+        homogenising: bool,
         cost_ex: f64,
-        en: &'static str,
-        ru: &'static str,
+        en: String,
+        ru: String,
     },
     Alchemy {
         side_bias: Option<AffixSlot>,
@@ -1799,16 +1902,18 @@ enum ParsedSimAction {
         min_ilvl: u8,
         side: Option<AffixSlot>,
         count: u8,
+        homogenising: bool,
+        catalyst: Option<CatalystKind>,
         cost_ex: f64,
-        en: &'static str,
-        ru: &'static str,
+        en: String,
+        ru: String,
     },
     Chaos {
         min_ilvl: u8,
         mode: ChaosMode,
         cost_ex: f64,
-        en: &'static str,
-        ru: &'static str,
+        en: String,
+        ru: String,
     },
     Annul {
         mode: AnnulMode,
@@ -1823,9 +1928,10 @@ enum ParsedSimAction {
     ApplyBone {
         bone: BoneTier,
         side: Option<AffixSlot>,
+        lich: LichTarget,
         cost_ex: f64,
-        en: &'static str,
-        ru: &'static str,
+        en: String,
+        ru: String,
     },
     RevealWell {
         with_echo: bool,
@@ -1848,6 +1954,8 @@ enum ParsedSimAction {
 enum ChaosMode {
     Plain,
     Whittling,
+    WhittlingSinistral,
+    WhittlingDextral,
     SinistralErasure,
     DextralErasure,
 }
@@ -1927,105 +2035,101 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
             ru: "Совершенная сфера усиления",
         },
     ));
-    list.push((
-        "regal".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Regal {
-            min_ilvl: 0,
-            cost_ex: p.regal,
-            en: "Regal Orb",
-            ru: "Сфера царей",
-        },
-    ));
-    list.push((
-        "greater_regal".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Regal {
-            min_ilvl: GREATER_RARE_MIN_ILVL,
-            cost_ex: p.greater_regal,
-            en: "Greater Regal Orb",
-            ru: "Великая сфера царей",
-        },
-    ));
-    list.push((
-        "perfect_regal".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Regal {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            cost_ex: p.perfect_regal,
-            en: "Perfect Regal Orb",
-            ru: "Совершенная сфера царей",
-        },
-    ));
-    list.push((
-        "exalt".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: 0,
-            side: None,
-            count: 1,
-            cost_ex: p.exalted,
-            en: "Exalted Orb",
-            ru: "Сфера возвышения",
-        },
-    ));
-    list.push((
-        "greater_exalt".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: GREATER_RARE_MIN_ILVL,
-            side: None,
-            count: 1,
-            cost_ex: p.greater_exalted,
-            en: "Greater Exalted Orb",
-            ru: "Великая сфера возвышения",
-        },
-    ));
-    list.push((
-        "perfect_exalt".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            side: None,
-            count: 1,
-            cost_ex: p.perfect_exalted,
-            en: "Perfect Exalted Orb",
-            ru: "Совершенная сфера возвышения",
-        },
-    ));
-    list.push((
-        "chaos".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: 0,
-            mode: ChaosMode::Plain,
-            cost_ex: p.chaos,
-            en: "Chaos Orb",
-            ru: "Сфера хаоса",
-        },
-    ));
-    list.push((
-        "greater_chaos".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: GREATER_RARE_MIN_ILVL,
-            mode: ChaosMode::Plain,
-            cost_ex: p.greater_chaos,
-            en: "Greater Chaos Orb",
-            ru: "Великая сфера хаоса",
-        },
-    ));
-    list.push((
-        "perfect_chaos".to_owned(),
-        CAT_BASE_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            mode: ChaosMode::Plain,
-            cost_ex: p.perfect_chaos,
-            en: "Perfect Chaos Orb",
-            ru: "Совершенная сфера хаоса",
-        },
-    ));
+    let regal_tiers = [
+        (0u8, p.regal, "regal", "Regal Orb", "Сфера царей"),
+        (
+            GREATER_RARE_MIN_ILVL,
+            p.greater_regal,
+            "greater_regal",
+            "Greater Regal Orb",
+            "Великая сфера царей",
+        ),
+        (
+            PERFECT_RARE_MIN_ILVL,
+            p.perfect_regal,
+            "perfect_regal",
+            "Perfect Regal Orb",
+            "Совершенная сфера царей",
+        ),
+    ];
+    for (min_ilvl, orb_price, slug, en, ru) in regal_tiers {
+        list.push((
+            slug.to_owned(),
+            CAT_BASE_ORBS,
+            ParsedSimAction::Regal {
+                min_ilvl,
+                homogenising: false,
+                cost_ex: orb_price,
+                en: en.to_owned(),
+                ru: ru.to_owned(),
+            },
+        ));
+    }
+
+    let exalt_tiers = [
+        (0u8, p.exalted, "exalt", "Exalted Orb", "Сфера возвышения"),
+        (
+            GREATER_RARE_MIN_ILVL,
+            p.greater_exalted,
+            "greater_exalt",
+            "Greater Exalted Orb",
+            "Великая сфера возвышения",
+        ),
+        (
+            PERFECT_RARE_MIN_ILVL,
+            p.perfect_exalted,
+            "perfect_exalt",
+            "Perfect Exalted Orb",
+            "Совершенная сфера возвышения",
+        ),
+    ];
+    for (min_ilvl, orb_price, slug, en, ru) in exalt_tiers {
+        list.push((
+            slug.to_owned(),
+            CAT_BASE_ORBS,
+            ParsedSimAction::Exalt {
+                min_ilvl,
+                side: None,
+                count: 1,
+                homogenising: false,
+                catalyst: None,
+                cost_ex: orb_price,
+                en: en.to_owned(),
+                ru: ru.to_owned(),
+            },
+        ));
+    }
+
+    let chaos_tiers = [
+        (0u8, p.chaos, "chaos", "Chaos Orb", "Сфера хаоса"),
+        (
+            GREATER_RARE_MIN_ILVL,
+            p.greater_chaos,
+            "greater_chaos",
+            "Greater Chaos Orb",
+            "Великая сфера хаоса",
+        ),
+        (
+            PERFECT_RARE_MIN_ILVL,
+            p.perfect_chaos,
+            "perfect_chaos",
+            "Perfect Chaos Orb",
+            "Совершенная сфера хаоса",
+        ),
+    ];
+    for (min_ilvl, orb_price, slug, en, ru) in chaos_tiers {
+        list.push((
+            slug.to_owned(),
+            CAT_BASE_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::Plain,
+                cost_ex: orb_price,
+                en: en.to_owned(),
+                ru: ru.to_owned(),
+            },
+        ));
+    }
     list.push((
         "annul".to_owned(),
         CAT_BASE_ORBS,
@@ -2054,112 +2158,129 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
         ParsedSimAction::NewWhiteBase,
     ));
 
-    // 2. Omens + Orbs
-    list.push((
-        "sinistral_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: 0,
-            side: Some(AffixSlot::Prefix),
-            count: 1,
-            cost_ex: p.omen_sinistral_exalt + p.exalted,
-            en: "Omen of Sinistral Exaltation + Exalted Orb",
-            ru: "Предзн. левого возвышения + Сфера возвышения",
-        },
-    ));
-    list.push((
-        "dextral_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: 0,
-            side: Some(AffixSlot::Suffix),
-            count: 1,
-            cost_ex: p.omen_dextral_exalt + p.exalted,
-            en: "Omen of Dextral Exaltation + Exalted Orb",
-            ru: "Предзн. правого возвышения + Сфера возвышения",
-        },
-    ));
-    list.push((
-        "sinistral_perfect_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            side: Some(AffixSlot::Prefix),
-            count: 1,
-            cost_ex: p.omen_sinistral_exalt + p.perfect_exalted,
-            en: "Omen of Sinistral Exaltation + Perfect Exalted Orb",
-            ru: "Предзн. левого возвышения + Совершенная сфера возвышения",
-        },
-    ));
-    list.push((
-        "dextral_perfect_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            side: Some(AffixSlot::Suffix),
-            count: 1,
-            cost_ex: p.omen_dextral_exalt + p.perfect_exalted,
-            en: "Omen of Dextral Exaltation + Perfect Exalted Orb",
-            ru: "Предзн. правого возвышения + Совершенная сфера возвышения",
-        },
-    ));
-    list.push((
-        "greater_exaltation_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: 0,
-            side: None,
-            count: 2,
-            cost_ex: p.omen_greater_exalt + p.exalted,
-            en: "Omen of Greater Exaltation + Exalted Orb",
-            ru: "Предзн. великого возвышения + Сфера возвышения",
-        },
-    ));
-    list.push((
-        "greater_exaltation_perfect_exalt".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Exalt {
-            min_ilvl: PERFECT_RARE_MIN_ILVL,
-            side: None,
-            count: 2,
-            cost_ex: p.omen_greater_exalt + p.perfect_exalted,
-            en: "Omen of Greater Exaltation + Perfect Exalted Orb",
-            ru: "Предзн. великого возвышения + Совершенная сфера возвышения",
-        },
-    ));
-    list.push((
-        "whittling_chaos".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: 0,
-            mode: ChaosMode::Whittling,
-            cost_ex: p.omen_whittling + p.chaos,
-            en: "Omen of Whittling + Chaos Orb",
-            ru: "Предзнаменование обтачивания + Сфера хаоса",
-        },
-    ));
-    list.push((
-        "sinistral_erasure_chaos".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: 0,
-            mode: ChaosMode::SinistralErasure,
-            cost_ex: p.omen_sinistral_erasure + p.chaos,
-            en: "Omen of Sinistral Erasure + Chaos Orb",
-            ru: "Предзн. левого стирания + Сфера хаоса",
-        },
-    ));
-    list.push((
-        "dextral_erasure_chaos".to_owned(),
-        CAT_OMENS_ORBS,
-        ParsedSimAction::Chaos {
-            min_ilvl: 0,
-            mode: ChaosMode::DextralErasure,
-            cost_ex: p.omen_dextral_erasure + p.chaos,
-            en: "Omen of Dextral Erasure + Chaos Orb",
-            ru: "Предзн. правого стирания + Сфера хаоса",
-        },
-    ));
+    // 2. Omens + Orbs (including Phase 1 stacked Greater+Side Exalt & Whittling+Erasure)
+    let exalt_sides = [
+        (
+            AffixSlot::Prefix,
+            p.omen_sinistral_exalt,
+            "sinistral",
+            "Sinistral Exaltation",
+            "левого возвышения",
+        ),
+        (
+            AffixSlot::Suffix,
+            p.omen_dextral_exalt,
+            "dextral",
+            "Dextral Exaltation",
+            "правого возвышения",
+        ),
+    ];
+    for (min_ilvl, orb_price, slug, en, ru) in exalt_tiers {
+        for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+            list.push((
+                format!("{s_slug}_{slug}"),
+                CAT_OMENS_ORBS,
+                ParsedSimAction::Exalt {
+                    min_ilvl,
+                    side: Some(side_slot),
+                    count: 1,
+                    homogenising: false,
+                    catalyst: None,
+                    cost_ex: side_price + orb_price,
+                    en: format!("Omen of {s_en} + {en}"),
+                    ru: format!("Предзн. {s_ru} + {ru}"),
+                },
+            ));
+        }
+        list.push((
+            format!("greater_exaltation_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Exalt {
+                min_ilvl,
+                side: None,
+                count: 2,
+                homogenising: false,
+                catalyst: None,
+                cost_ex: p.omen_greater_exalt + orb_price,
+                en: format!("Omen of Greater Exaltation + {en}"),
+                ru: format!("Предзн. великого возвышения + {ru}"),
+            },
+        ));
+        for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+            list.push((
+                format!("greater_{s_slug}_{slug}"),
+                CAT_OMENS_ORBS,
+                ParsedSimAction::Exalt {
+                    min_ilvl,
+                    side: Some(side_slot),
+                    count: 2,
+                    homogenising: false,
+                    catalyst: None,
+                    cost_ex: p.omen_greater_exalt + side_price + orb_price,
+                    en: format!("Omen of Greater + {s_en} + {en}"),
+                    ru: format!("Предзн. великого + {s_ru} + {ru}"),
+                },
+            ));
+        }
+    }
+
+    for (min_ilvl, orb_price, slug, en, ru) in chaos_tiers {
+        list.push((
+            format!("whittling_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::Whittling,
+                cost_ex: p.omen_whittling + orb_price,
+                en: format!("Omen of Whittling + {en}"),
+                ru: format!("Предзнаменование обтачивания + {ru}"),
+            },
+        ));
+        list.push((
+            format!("whittling_sinistral_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::WhittlingSinistral,
+                cost_ex: p.omen_whittling + p.omen_sinistral_erasure + orb_price,
+                en: format!("Omen of Whittling + Sinistral Erasure + {en}"),
+                ru: format!("Предзн. обтачивания + левого стирания + {ru}"),
+            },
+        ));
+        list.push((
+            format!("whittling_dextral_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::WhittlingDextral,
+                cost_ex: p.omen_whittling + p.omen_dextral_erasure + orb_price,
+                en: format!("Omen of Whittling + Dextral Erasure + {en}"),
+                ru: format!("Предзн. обтачивания + правого стирания + {ru}"),
+            },
+        ));
+        list.push((
+            format!("sinistral_erasure_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::SinistralErasure,
+                cost_ex: p.omen_sinistral_erasure + orb_price,
+                en: format!("Omen of Sinistral Erasure + {en}"),
+                ru: format!("Предзн. левого стирания + {ru}"),
+            },
+        ));
+        list.push((
+            format!("dextral_erasure_{slug}"),
+            CAT_OMENS_ORBS,
+            ParsedSimAction::Chaos {
+                min_ilvl,
+                mode: ChaosMode::DextralErasure,
+                cost_ex: p.omen_dextral_erasure + orb_price,
+                en: format!("Omen of Dextral Erasure + {en}"),
+                ru: format!("Предзн. правого стирания + {ru}"),
+            },
+        ));
+    }
     list.push((
         "sinistral_annul".to_owned(),
         CAT_OMENS_ORBS,
@@ -2200,6 +2321,86 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
             cost_ex: p.fracturing,
         },
     ));
+    if ctx.flags.allow_homogenising || ctx.flags.allow_legacy_omens {
+        for (min_ilvl, orb_price, slug, en, ru) in regal_tiers {
+            list.push((
+                format!("homogenising_coronation_{slug}"),
+                CAT_OMENS_ORBS,
+                ParsedSimAction::Regal {
+                    min_ilvl,
+                    homogenising: true,
+                    cost_ex: p.omen_homogenising_coronation + orb_price,
+                    en: format!("Omen of Homogenising Coronation + {en}"),
+                    ru: format!("Предзн. однородной коронации + {ru}"),
+                },
+            ));
+        }
+        for (min_ilvl, orb_price, slug, en, ru) in exalt_tiers {
+            list.push((
+                format!("homogenising_{slug}"),
+                CAT_OMENS_ORBS,
+                ParsedSimAction::Exalt {
+                    min_ilvl,
+                    side: None,
+                    count: 1,
+                    homogenising: true,
+                    catalyst: None,
+                    cost_ex: p.omen_homogenising_exalt + orb_price,
+                    en: format!("Omen of Homogenising Exaltation + {en}"),
+                    ru: format!("Предзн. однородного возвышения + {ru}"),
+                },
+            ));
+            for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+                list.push((
+                    format!("homogenising_{s_slug}_{slug}"),
+                    CAT_OMENS_ORBS,
+                    ParsedSimAction::Exalt {
+                        min_ilvl,
+                        side: Some(side_slot),
+                        count: 1,
+                        homogenising: true,
+                        catalyst: None,
+                        cost_ex: p.omen_homogenising_exalt + side_price + orb_price,
+                        en: format!("Omen of Homogenising + {s_en} + {en}"),
+                        ru: format!("Предзн. однородного + {s_ru} + {ru}"),
+                    },
+                ));
+            }
+            list.push((
+                format!("homogenising_greater_exaltation_{slug}"),
+                CAT_OMENS_ORBS,
+                ParsedSimAction::Exalt {
+                    min_ilvl,
+                    side: None,
+                    count: 2,
+                    homogenising: true,
+                    catalyst: None,
+                    cost_ex: p.omen_homogenising_exalt + p.omen_greater_exalt + orb_price,
+                    en: format!("Omen of Homogenising + Greater Exaltation + {en}"),
+                    ru: format!("Предзн. однородного + великого возвышения + {ru}"),
+                },
+            ));
+            for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+                list.push((
+                    format!("homogenising_greater_exaltation_{s_slug}_{slug}"),
+                    CAT_OMENS_ORBS,
+                    ParsedSimAction::Exalt {
+                        min_ilvl,
+                        side: Some(side_slot),
+                        count: 2,
+                        homogenising: true,
+                        catalyst: None,
+                        cost_ex: p.omen_homogenising_exalt
+                            + p.omen_greater_exalt
+                            + side_price
+                            + orb_price,
+                        en: format!("Omen of Homogenising + Greater + {s_en} + {en}"),
+                        ru: format!("Предзн. однородного + великого + {s_ru} + {ru}"),
+                    },
+                ));
+            }
+        }
+    }
     if ctx.flags.allow_legacy_omens {
         list.push((
             "greater_annul".to_owned(),
@@ -2236,62 +2437,189 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
         ));
     }
 
-    // 3. Abyss / Desecration
-    list.push((
-        "gnawed_bone".to_owned(),
-        CAT_ABYSS,
-        ParsedSimAction::ApplyBone {
-            bone: BoneTier::Gnawed,
-            side: None,
-            cost_ex: p.gnawed_bone,
-            en: "Gnawed Abyssal Bone",
-            ru: "Обглоданная кость Бездны",
-        },
-    ));
-    list.push((
-        "preserved_bone".to_owned(),
-        CAT_ABYSS,
-        ParsedSimAction::ApplyBone {
-            bone: BoneTier::Preserved,
-            side: None,
-            cost_ex: p.abyssal_bone,
-            en: "Preserved Abyssal Bone",
-            ru: "Сохранившаяся кость Бездны",
-        },
-    ));
-    list.push((
-        "ancient_bone".to_owned(),
-        CAT_ABYSS,
-        ParsedSimAction::ApplyBone {
-            bone: BoneTier::Ancient,
-            side: None,
-            cost_ex: p.ancient_bone,
-            en: "Ancient Abyssal Bone",
-            ru: "Древняя кость Бездны",
-        },
-    ));
-    list.push((
-        "sinistral_necromancy_preserved_bone".to_owned(),
-        CAT_ABYSS,
-        ParsedSimAction::ApplyBone {
-            bone: BoneTier::Preserved,
-            side: Some(AffixSlot::Prefix),
-            cost_ex: p.omen_sinistral_necromancy + p.abyssal_bone,
-            en: "Omen of Sinistral Necromancy + Preserved Bone",
-            ru: "Предзн. левой некромантии + Сохранившаяся кость",
-        },
-    ));
-    list.push((
-        "dextral_necromancy_preserved_bone".to_owned(),
-        CAT_ABYSS,
-        ParsedSimAction::ApplyBone {
-            bone: BoneTier::Preserved,
-            side: Some(AffixSlot::Suffix),
-            cost_ex: p.omen_dextral_necromancy + p.abyssal_bone,
-            en: "Omen of Dextral Necromancy + Preserved Bone",
-            ru: "Предзн. правой некромантии + Сохранившаяся кость",
-        },
-    ));
+    // 2b. Catalysing Exaltation (Rings & Amulets; standard, side, greater, greater+side)
+    if item_class_supports_catalysing(ctx.item_class_id) {
+        for cat_kind in CatalystKind::ALL {
+            if !ctx.has_std_tag(None, cat_kind.tag_bit()) {
+                continue;
+            }
+            let (c_en, c_ru) = cat_kind.names();
+            let c_slug = cat_kind.slug().replace('-', "_");
+            let cat_20_cost = 20.0 * p.catalysts[cat_kind as usize];
+            for (min_ilvl, orb_price, slug, en, ru) in exalt_tiers {
+                list.push((
+                    format!("catalysing_{c_slug}_{slug}"),
+                    CAT_CATALYSING,
+                    ParsedSimAction::Exalt {
+                        min_ilvl,
+                        side: None,
+                        count: 1,
+                        homogenising: false,
+                        catalyst: Some(cat_kind),
+                        cost_ex: p.omen_catalysing_exalt + cat_20_cost + orb_price,
+                        en: format!("Omen of Catalysing Exaltation + 20x {c_en} + {en}"),
+                        ru: format!("Предзн. катализируемого возвышения + 20× {c_ru} + {ru}"),
+                    },
+                ));
+                for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+                    if !ctx.has_std_tag(Some(side_slot), cat_kind.tag_bit()) {
+                        continue;
+                    }
+                    list.push((
+                        format!("catalysing_{s_slug}_{c_slug}_{slug}"),
+                        CAT_CATALYSING,
+                        ParsedSimAction::Exalt {
+                            min_ilvl,
+                            side: Some(side_slot),
+                            count: 1,
+                            homogenising: false,
+                            catalyst: Some(cat_kind),
+                            cost_ex: p.omen_catalysing_exalt + side_price + cat_20_cost + orb_price,
+                            en: format!("Omen of Catalysing + {s_en} + 20x {c_en} + {en}"),
+                            ru: format!("Предзн. катализируемого + {s_ru} + 20× {c_ru} + {ru}"),
+                        },
+                    ));
+                }
+                list.push((
+                    format!("catalysing_greater_exaltation_{c_slug}_{slug}"),
+                    CAT_CATALYSING,
+                    ParsedSimAction::Exalt {
+                        min_ilvl,
+                        side: None,
+                        count: 2,
+                        homogenising: false,
+                        catalyst: Some(cat_kind),
+                        cost_ex: p.omen_catalysing_exalt
+                            + p.omen_greater_exalt
+                            + cat_20_cost
+                            + orb_price,
+                        en: format!("Omen of Catalysing + Greater Exaltation + 20x {c_en} + {en}"),
+                        ru: format!(
+                            "Предзн. катализируемого + великого возвышения + 20× {c_ru} + {ru}"
+                        ),
+                    },
+                ));
+                for (side_slot, side_price, s_slug, s_en, s_ru) in exalt_sides {
+                    if !ctx.has_std_tag(Some(side_slot), cat_kind.tag_bit()) {
+                        continue;
+                    }
+                    list.push((
+                        format!("catalysing_greater_exaltation_{s_slug}_{c_slug}_{slug}"),
+                        CAT_CATALYSING,
+                        ParsedSimAction::Exalt {
+                            min_ilvl,
+                            side: Some(side_slot),
+                            count: 2,
+                            homogenising: false,
+                            catalyst: Some(cat_kind),
+                            cost_ex: p.omen_catalysing_exalt
+                                + p.omen_greater_exalt
+                                + side_price
+                                + cat_20_cost
+                                + orb_price,
+                            en: format!(
+                                "Omen of Catalysing + Greater + {s_en} + 20x {c_en} + {en}"
+                            ),
+                            ru: format!(
+                                "Предзн. катализируемого + великого + {s_ru} + 20× {c_ru} + {ru}"
+                            ),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Abyss / Desecration (Bones + Necromancy + Lich Omens)
+    let bone_specs = [
+        (
+            BoneTier::Gnawed,
+            p.gnawed_bone,
+            "gnawed_bone",
+            "Gnawed Abyssal Bone",
+            "Обглоданная кость Бездны",
+        ),
+        (
+            BoneTier::Preserved,
+            p.abyssal_bone,
+            "preserved_bone",
+            "Preserved Abyssal Bone",
+            "Сохранившаяся кость Бездны",
+        ),
+        (
+            BoneTier::Ancient,
+            p.ancient_bone,
+            "ancient_bone",
+            "Ancient Abyssal Bone",
+            "Древняя кость Бездны",
+        ),
+    ];
+    let mut lich_specs: Vec<(LichTarget, f64, &str, &str, &str)> = Vec::with_capacity(4);
+    lich_specs.push((LichTarget::None, 0.0, "", "", ""));
+    if item_class_supports_lich_omens(ctx.item_class_id) {
+        for (lt, lp, ls, le, lr) in [
+            (
+                LichTarget::Ulaman,
+                p.omen_sovereign,
+                "sovereign_",
+                "Omen of the Sovereign + ",
+                "Предзн. владыки (Уламан) + ",
+            ),
+            (
+                LichTarget::Amanamu,
+                p.omen_liege,
+                "liege_",
+                "Omen of the Liege + ",
+                "Предзн. сюзерена (Аманаму) + ",
+            ),
+            (
+                LichTarget::Kurgal,
+                p.omen_blackblooded,
+                "blackblooded_",
+                "Omen of the Blackblooded + ",
+                "Предзн. чернокровного (Кургал) + ",
+            ),
+        ] {
+            if ctx.has_lich_desec_mods(lt) {
+                lich_specs.push((lt, lp, ls, le, lr));
+            }
+        }
+    }
+    let necromancy_sides = [
+        (None, 0.0, "", "", ""),
+        (
+            Some(AffixSlot::Prefix),
+            p.omen_sinistral_necromancy,
+            "sinistral_necromancy_",
+            "Omen of Sinistral Necromancy + ",
+            "Предзн. левой некромантии + ",
+        ),
+        (
+            Some(AffixSlot::Suffix),
+            p.omen_dextral_necromancy,
+            "dextral_necromancy_",
+            "Omen of Dextral Necromancy + ",
+            "Предзн. правой некромантии + ",
+        ),
+    ];
+    for &(lich, lich_price, l_slug, l_en, l_ru) in &lich_specs {
+        for (side_opt, side_price, s_slug, s_en, s_ru) in necromancy_sides {
+            for (bone, bone_price, b_slug, b_en, b_ru) in bone_specs {
+                list.push((
+                    format!("{s_slug}{l_slug}{b_slug}"),
+                    CAT_ABYSS,
+                    ParsedSimAction::ApplyBone {
+                        bone,
+                        side: side_opt,
+                        lich,
+                        cost_ex: side_price + lich_price + bone_price,
+                        en: format!("{s_en}{l_en}{b_en}"),
+                        ru: format!("{s_ru}{l_ru}{b_ru}"),
+                    },
+                ));
+            }
+        }
+    }
     list.push((
         "reveal_well".to_owned(),
         CAT_ABYSS,
@@ -2385,10 +2713,13 @@ fn action_display_meta(
         | ParsedSimAction::Augment {
             cost_ex, en, ru, ..
         }
-        | ParsedSimAction::Regal {
+        | ParsedSimAction::Alchemy {
             cost_ex, en, ru, ..
         }
-        | ParsedSimAction::Alchemy {
+        | ParsedSimAction::Annul {
+            cost_ex, en, ru, ..
+        } => ((*en).to_owned(), (*ru).to_owned(), *cost_ex),
+        ParsedSimAction::Regal {
             cost_ex, en, ru, ..
         }
         | ParsedSimAction::Exalt {
@@ -2397,12 +2728,12 @@ fn action_display_meta(
         | ParsedSimAction::Chaos {
             cost_ex, en, ru, ..
         }
-        | ParsedSimAction::Annul {
-            cost_ex, en, ru, ..
-        }
         | ParsedSimAction::ApplyBone {
             cost_ex, en, ru, ..
-        } => ((*en).to_owned(), (*ru).to_owned(), *cost_ex),
+        }
+        | ParsedSimAction::Essence {
+            cost_ex, en, ru, ..
+        } => (en.clone(), ru.clone(), *cost_ex),
         ParsedSimAction::Fracturing { cost_ex } => (
             "Fracturing Orb".to_owned(),
             "Раскалывающая сфера".to_owned(),
@@ -2423,9 +2754,6 @@ fn action_display_meta(
                 )
             }
         }
-        ParsedSimAction::Essence {
-            cost_ex, en, ru, ..
-        } => (en.clone(), ru.clone(), *cost_ex),
         ParsedSimAction::SocketAstrid {
             needs_artificer,
             cost_ex,
@@ -2455,6 +2783,9 @@ fn evaluate_action_legality(
     action: &ParsedSimAction,
 ) -> Result<(), String> {
     if matches!(action, ParsedSimAction::NewWhiteBase) {
+        if ctx.flags.keep_base {
+            return Err("Режим «Не сбрасывать базу» запрещает замену базы.".to_owned());
+        }
         return Ok(());
     }
     if item.corrupted {
@@ -2514,7 +2845,17 @@ fn evaluate_action_legality(
             }
             Ok(())
         }
-        ParsedSimAction::Regal { min_ilvl, .. } => {
+        ParsedSimAction::Regal {
+            min_ilvl,
+            homogenising,
+            ..
+        } => {
+            if *homogenising && !ctx.flags.allow_homogenising && !ctx.flags.allow_legacy_omens {
+                return Err(
+                    "Предзнаменования однородности (Homogenising) отключены в настройках."
+                        .to_owned(),
+                );
+            }
             if item.rarity != Rarity::Magic {
                 return Err("Требуется магический (синий) предмет.".to_owned());
             }
@@ -2524,8 +2865,19 @@ fn evaluate_action_legality(
                     ctx.ilvl
                 ));
             }
+            let req_tags = if *homogenising {
+                let mask = ctx.combined_tag_mask(item);
+                if mask == 0 {
+                    return Err(
+                        "На предмете нет модов с тегами для однородной коронации.".to_owned()
+                    );
+                }
+                Some(mask)
+            } else {
+                None
+            };
             if ctx
-                .eligible_standard_rolls(item, None, *min_ilvl, 3)
+                .eligible_standard_rolls_opts(item, None, *min_ilvl, req_tags, 0, 1.0, 3)
                 .is_empty()
             {
                 return Err("Нет доступных модов для Сферы царей.".to_owned());
@@ -2545,8 +2897,24 @@ fn evaluate_action_legality(
             min_ilvl,
             side,
             count,
+            homogenising,
+            catalyst,
             ..
         } => {
+            if *homogenising && !ctx.flags.allow_homogenising && !ctx.flags.allow_legacy_omens {
+                return Err(
+                    "Предзнаменования однородности (Homogenising) отключены в настройках."
+                        .to_owned(),
+                );
+            }
+            if catalyst.is_some() {
+                if !ctx.flags.allow_catalysing {
+                    return Err("Катализируемое возвышение отключено в настройках.".to_owned());
+                }
+                if !item_class_supports_catalysing(ctx.item_class_id) {
+                    return Err("Катализаторы применимы только к кольцам и амулетам.".to_owned());
+                }
+            }
             if item.rarity != Rarity::Rare {
                 return Err("Требуется редкий (жёлтый) предмет.".to_owned());
             }
@@ -2563,13 +2931,19 @@ fn evaluate_action_legality(
                 } else {
                     s_cnt
                 };
-                if side_cnt >= 3 {
+                let open_side = 3usize.saturating_sub(side_cnt);
+                if open_side < usize::from(*count) {
                     let s_ru = if sl == AffixSlot::Prefix {
-                        "префиксы"
+                        "префиксов"
                     } else {
-                        "суффиксы"
+                        "суффиксов"
                     };
-                    return Err(format!("Все {s_ru} уже заняты (3/3)."));
+                    if *count >= 2 {
+                        return Err(format!(
+                            "Нужно минимум 2 свободных слота {s_ru} (свободно {open_side})."
+                        ));
+                    }
+                    return Err(format!("Все слоты {s_ru} уже заняты (3/3)."));
                 }
             }
             if *min_ilvl > 0 && ctx.ilvl < *min_ilvl {
@@ -2578,8 +2952,25 @@ fn evaluate_action_legality(
                     ctx.ilvl
                 ));
             }
+            let req_tags = if *homogenising {
+                let mask = ctx.combined_tag_mask(item);
+                if mask == 0 {
+                    return Err(
+                        "На предмете нет модов с тегами для однородного возвышения.".to_owned()
+                    );
+                }
+                Some(mask)
+            } else {
+                None
+            };
+            let (boost_mask, boost_mult) = match catalyst {
+                Some(c) => (c.tag_bit(), CATALYST_WEIGHT_MULT),
+                None => (0u64, 1.0),
+            };
             if ctx
-                .eligible_standard_rolls(item, *side, *min_ilvl, 3)
+                .eligible_standard_rolls_opts(
+                    item, *side, *min_ilvl, req_tags, boost_mask, boost_mult, 3,
+                )
                 .is_empty()
             {
                 return Err("Нет доступных модов для добавления.".to_owned());
@@ -2606,8 +2997,37 @@ fn evaluate_action_legality(
                     if !ctx.flags.allow_whittling {
                         return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
                     }
-                    if ctx.whittling_indices(item).is_empty() {
-                        return Err("Нет удаляемых модов для обтачивания.".to_owned());
+                    if ctx.whittling_indices_on_side(item, None).is_empty() {
+                        return Err(
+                            "Нет однозначно определимого минимального мода для обтачивания."
+                                .to_owned(),
+                        );
+                    }
+                }
+                ChaosMode::WhittlingSinistral => {
+                    if !ctx.flags.allow_whittling {
+                        return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
+                    }
+                    if ctx
+                        .whittling_indices_on_side(item, Some(AffixSlot::Prefix))
+                        .is_empty()
+                    {
+                        return Err(
+                            "Нет удаляемого префикса с известным ilvl для обтачивания.".to_owned()
+                        );
+                    }
+                }
+                ChaosMode::WhittlingDextral => {
+                    if !ctx.flags.allow_whittling {
+                        return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
+                    }
+                    if ctx
+                        .whittling_indices_on_side(item, Some(AffixSlot::Suffix))
+                        .is_empty()
+                    {
+                        return Err(
+                            "Нет удаляемого суффикса с известным ilvl для обтачивания.".to_owned()
+                        );
                     }
                 }
                 ChaosMode::SinistralErasure => {
@@ -2696,9 +3116,16 @@ fn evaluate_action_legality(
             }
             Ok(())
         }
-        ParsedSimAction::ApplyBone { bone, side, .. } => {
+        ParsedSimAction::ApplyBone {
+            bone, side, lich, ..
+        } => {
             if !ctx.flags.allow_desecration {
                 return Err("Осквернение Бездны отключено в настройках.".to_owned());
+            }
+            if *lich != LichTarget::None && !item_class_supports_lich_omens(ctx.item_class_id) {
+                return Err(
+                    "Предзнаменования Личей не применяются к этому классу предметов.".to_owned(),
+                );
             }
             if item.rarity != Rarity::Rare {
                 return Err("Кости Бездны применяются только к редким предметам.".to_owned());
@@ -2722,7 +3149,7 @@ fn evaluate_action_legality(
                 }
                 let mut after_rm = item.clone();
                 after_rm.affixes.remove(mark_idx);
-                if !ctx.has_desec_mods_for_side(&after_rm, mark_slot, *bone, LichTarget::None) {
+                if !ctx.has_desec_mods_for_side(&after_rm, mark_slot, *bone, *lich) {
                     return Err("Нет доступных модов Бездны для стороны Метки.".to_owned());
                 }
                 return Ok(());
@@ -2731,20 +3158,10 @@ fn evaluate_action_legality(
             if open_slots > 0 {
                 let can_p = p_cnt < 3
                     && !matches!(side, Some(AffixSlot::Suffix))
-                    && ctx.has_desec_mods_for_side(
-                        item,
-                        AffixSlot::Prefix,
-                        *bone,
-                        LichTarget::None,
-                    );
+                    && ctx.has_desec_mods_for_side(item, AffixSlot::Prefix, *bone, *lich);
                 let can_s = s_cnt < 3
                     && !matches!(side, Some(AffixSlot::Prefix))
-                    && ctx.has_desec_mods_for_side(
-                        item,
-                        AffixSlot::Suffix,
-                        *bone,
-                        LichTarget::None,
-                    );
+                    && ctx.has_desec_mods_for_side(item, AffixSlot::Suffix, *bone, *lich);
                 if !can_p && !can_s {
                     return Err(match side {
                         Some(AffixSlot::Prefix) => {
@@ -2773,7 +3190,7 @@ fn evaluate_action_legality(
                     let sl = ctx.affix_slot(&item.affixes[idx]);
                     let mut after = item.clone();
                     after.affixes.remove(idx);
-                    ctx.has_desec_mods_for_side(&after, sl, *bone, LichTarget::None)
+                    ctx.has_desec_mods_for_side(&after, sl, *bone, *lich)
                 });
                 if !any_ok {
                     return Err("Нет доступных модов Бездны после замены.".to_owned());
@@ -2945,10 +3362,13 @@ pub fn list_simulator_actions(
         SimFlags {
             rule_profile: req.rule_profile,
             allow_legacy_omens: req.allow_legacy_omens,
+            allow_homogenising: req.allow_homogenising,
             allow_astrids_creativity: req.allow_astrids_creativity,
             allow_whittling: req.allow_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
+            allow_catalysing: req.allow_catalysing,
+            keep_base: req.keep_base,
         },
         req.white_base_price_ex,
         catalog,
@@ -3027,15 +3447,27 @@ fn weighted_pick_index<T, F: Fn(&T) -> f64>(
     last_valid
 }
 
-fn add_one_standard_mod(
+#[allow(clippy::too_many_arguments)]
+fn add_one_standard_mod_opts(
     ctx: &SimContext,
     item: &mut CurrentItemInput,
     slot_filter: Option<AffixSlot>,
     min_ilvl: u8,
+    required_tag_mask: Option<u64>,
+    boost_tag_mask: u64,
+    boost_mult: f64,
     max_per_side: usize,
     rng: &mut SplitMix64,
 ) -> Option<CurrentAffixInput> {
-    let candidates = ctx.eligible_standard_rolls(item, slot_filter, min_ilvl, max_per_side);
+    let candidates = ctx.eligible_standard_rolls_opts(
+        item,
+        slot_filter,
+        min_ilvl,
+        required_tag_mask,
+        boost_tag_mask,
+        boost_mult,
+        max_per_side,
+    );
     let idx = weighted_pick_index(&candidates, |c| c.4, rng)?;
     let (mod_group, slot, tier, _ilvl_req, _w) = candidates[idx];
     let rolled_value = ctx.sample_tier_roll(mod_group, tier, None, rng);
@@ -3052,6 +3484,27 @@ fn add_one_standard_mod(
     };
     item.affixes.push(affix.clone());
     Some(affix)
+}
+
+fn add_one_standard_mod(
+    ctx: &SimContext,
+    item: &mut CurrentItemInput,
+    slot_filter: Option<AffixSlot>,
+    min_ilvl: u8,
+    max_per_side: usize,
+    rng: &mut SplitMix64,
+) -> Option<CurrentAffixInput> {
+    add_one_standard_mod_opts(
+        ctx,
+        item,
+        slot_filter,
+        min_ilvl,
+        None,
+        0,
+        1.0,
+        max_per_side,
+        rng,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3158,6 +3611,36 @@ fn format_affix_short_en(ctx: &SimContext, a: &CurrentAffixInput) -> String {
     }
 }
 
+fn normalize_sim_action_id(raw_id: &str) -> Cow<'_, str> {
+    match raw_id.trim() {
+        "scour" | "restart" | "sell_and_restart" => Cow::Borrowed("new_white_base"),
+        "alchemy_magic" => Cow::Borrowed("alchemy"),
+        "sinistral_alchemy_magic" => Cow::Borrowed("sinistral_alchemy"),
+        "dextral_alchemy_magic" => Cow::Borrowed("dextral_alchemy"),
+        "homogenising_greater_perfect_exalt" => {
+            Cow::Borrowed("homogenising_greater_exaltation_perfect_exalt")
+        }
+        "homogenising_greater_greater_exalt" => {
+            Cow::Borrowed("homogenising_greater_exaltation_greater_exalt")
+        }
+        other => {
+            if let Some(tail) = other.strip_prefix("greater_omen_") {
+                Cow::Owned(format!("greater_exaltation_{tail}"))
+            } else if let Some(tail) = other.strip_prefix("homogenising_greater_")
+                && (tail.starts_with("sinistral_") || tail.starts_with("dextral_"))
+            {
+                Cow::Owned(format!("homogenising_greater_exaltation_{tail}"))
+            } else if let Some(tail) = other.strip_prefix("catalysing_greater_")
+                && !tail.starts_with("exaltation_")
+            {
+                Cow::Owned(format!("catalysing_greater_exaltation_{tail}"))
+            } else {
+                Cow::Borrowed(other)
+            }
+        }
+    }
+}
+
 /// Executes a single deterministic crafting step against the live Steam catalog rules.
 ///
 /// # Errors
@@ -3182,10 +3665,13 @@ pub fn execute_simulator_step(
         SimFlags {
             rule_profile: req.rule_profile,
             allow_legacy_omens: req.allow_legacy_omens,
+            allow_homogenising: req.allow_homogenising,
             allow_astrids_creativity: req.allow_astrids_creativity,
             allow_whittling: req.allow_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
+            allow_catalysing: req.allow_catalysing,
+            keep_base: req.keep_base,
         },
         req.white_base_price_ex,
         catalog,
@@ -3197,15 +3683,12 @@ pub fn execute_simulator_step(
     let seed_used = resolve_seed(req.seed)?;
     let mut rng = SplitMix64::from_seed(seed_used);
 
-    let normalized_action_id = match req.action_id.trim() {
-        "scour" => "new_white_base",
-        other => other,
-    };
+    let normalized_action_id = normalize_sim_action_id(&req.action_id);
 
     let all_actions = build_all_sim_actions(&ctx);
     let Some((action_id, _cat, parsed_action)) = all_actions
         .into_iter()
-        .find(|(aid, _, _)| aid == normalized_action_id)
+        .find(|(aid, _, _)| aid == normalized_action_id.as_ref())
     else {
         return Err(AppError::BadRequest(format!(
             "Неизвестное действие симулятора `{}`.",
@@ -3284,13 +3767,33 @@ pub fn execute_simulator_step(
             log_line_en = format!("{en} → added {}", format_affix_short_en(&ctx, &added));
         }
         ParsedSimAction::Regal {
-            min_ilvl, en, ru, ..
+            min_ilvl,
+            homogenising,
+            en,
+            ru,
+            ..
         } => {
+            let req_tags = if homogenising {
+                let m = ctx.combined_tag_mask(&next_item);
+                (m != 0).then_some(m)
+            } else {
+                None
+            };
             next_item.rarity = Rarity::Rare;
-            let added = add_one_standard_mod(&ctx, &mut next_item, None, min_ilvl, 3, &mut rng)
-                .ok_or_else(|| {
-                    AppError::BadRequest("Нет доступных модов для сферы царей.".to_owned())
-                })?;
+            let added = add_one_standard_mod_opts(
+                &ctx,
+                &mut next_item,
+                None,
+                min_ilvl,
+                req_tags,
+                0,
+                1.0,
+                3,
+                &mut rng,
+            )
+            .ok_or_else(|| {
+                AppError::BadRequest("Нет доступных модов для сферы царей.".to_owned())
+            })?;
             log_line_ru = format!("{ru} → Редкий + {}", format_affix_short_ru(&ctx, &added));
             log_line_en = format!("{en} → Rare + {}", format_affix_short_en(&ctx, &added));
         }
@@ -3351,16 +3854,39 @@ pub fn execute_simulator_step(
             min_ilvl,
             side,
             count,
+            homogenising,
+            catalyst,
             en,
             ru,
             ..
         } => {
+            let (boost_mask, boost_mult) = match catalyst {
+                Some(c) => (c.tag_bit(), CATALYST_WEIGHT_MULT),
+                None => (0u64, 1.0),
+            };
             let mut added_ru = Vec::new();
             let mut added_en = Vec::new();
             for _ in 0..count {
-                if let Some(a) =
-                    add_one_standard_mod(&ctx, &mut next_item, side, min_ilvl, 3, &mut rng)
-                {
+                let req_tags = if homogenising {
+                    let m = ctx.combined_tag_mask(&next_item);
+                    if m == 0 {
+                        break;
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+                if let Some(a) = add_one_standard_mod_opts(
+                    &ctx,
+                    &mut next_item,
+                    side,
+                    min_ilvl,
+                    req_tags,
+                    boost_mask,
+                    boost_mult,
+                    3,
+                    &mut rng,
+                ) {
                     added_ru.push(format_affix_short_ru(&ctx, &a));
                     added_en.push(format_affix_short_en(&ctx, &a));
                 }
@@ -3382,7 +3908,13 @@ pub fn execute_simulator_step(
         } => {
             let rem_pool = match mode {
                 ChaosMode::Plain => ctx.removable_indices(&next_item, None),
-                ChaosMode::Whittling => ctx.whittling_indices(&next_item),
+                ChaosMode::Whittling => ctx.whittling_indices_on_side(&next_item, None),
+                ChaosMode::WhittlingSinistral => {
+                    ctx.whittling_indices_on_side(&next_item, Some(AffixSlot::Prefix))
+                }
+                ChaosMode::WhittlingDextral => {
+                    ctx.whittling_indices_on_side(&next_item, Some(AffixSlot::Suffix))
+                }
                 ChaosMode::SinistralErasure => {
                     ctx.removable_indices(&next_item, Some(AffixSlot::Prefix))
                 }
@@ -3459,7 +3991,12 @@ pub fn execute_simulator_step(
             );
         }
         ParsedSimAction::ApplyBone {
-            bone, side, en, ru, ..
+            bone,
+            side,
+            lich,
+            en,
+            ru,
+            ..
         } => {
             let (p_cnt, s_cnt) = ctx.slot_counts(&next_item);
             let chosen_side: AffixSlot;
@@ -3474,20 +4011,10 @@ pub fn execute_simulator_step(
             } else if p_cnt + s_cnt < 6 {
                 let can_p = p_cnt < 3
                     && !matches!(side, Some(AffixSlot::Suffix))
-                    && ctx.has_desec_mods_for_side(
-                        &next_item,
-                        AffixSlot::Prefix,
-                        bone,
-                        LichTarget::None,
-                    );
+                    && ctx.has_desec_mods_for_side(&next_item, AffixSlot::Prefix, bone, lich);
                 let can_s = s_cnt < 3
                     && !matches!(side, Some(AffixSlot::Prefix))
-                    && ctx.has_desec_mods_for_side(
-                        &next_item,
-                        AffixSlot::Suffix,
-                        bone,
-                        LichTarget::None,
-                    );
+                    && ctx.has_desec_mods_for_side(&next_item, AffixSlot::Suffix, bone, lich);
                 chosen_side = match (can_p, can_s) {
                     (true, true) => {
                         if rng.gen_usize(2) == 0 {
@@ -3512,7 +4039,7 @@ pub fn execute_simulator_step(
                         let sl = ctx.affix_slot(&next_item.affixes[idx]);
                         let mut after = next_item.clone();
                         after.affixes.remove(idx);
-                        ctx.has_desec_mods_for_side(&after, sl, bone, LichTarget::None)
+                        ctx.has_desec_mods_for_side(&after, sl, bone, lich)
                     })
                     .collect();
                 let rm_pos = rem_pool[rng.gen_usize(rem_pool.len())];
@@ -3529,10 +4056,7 @@ pub fn execute_simulator_step(
                 provenance: Provenance::Desecrated,
                 rolled_value: None,
                 is_crafted: false,
-                special: AffixSpecial::PendingDesecrate {
-                    bone,
-                    lich: LichTarget::None,
-                },
+                special: AffixSpecial::PendingDesecrate { bone, lich },
                 slot: Some(chosen_side),
             });
             let side_ru = if chosen_side == AffixSlot::Prefix {
@@ -4440,7 +4964,11 @@ struct GreaterOmenGoalWinner {
 fn collect_greater_omen_goal_winners(
     ctx: &SimContext,
     prev: &[ConcreteAffix],
+    slot_filter: Option<AffixSlot>,
     min_action_ilvl: u8,
+    homogenising: bool,
+    boost_tag_mask: u64,
+    boost_mult: f64,
 ) -> Vec<GreaterOmenGoalWinner> {
     let make_current = |affs: &[ConcreteAffix]| CurrentItemInput {
         rarity: Rarity::Rare,
@@ -4466,7 +4994,24 @@ fn collect_greater_omen_goal_winners(
         )
         .collect();
     let base_item = make_current(prev);
-    let cands1 = ctx.eligible_standard_rolls(&base_item, None, min_action_ilvl, 3);
+    let req_tags_1 = if homogenising {
+        let m = ctx.combined_tag_mask(&base_item);
+        if m == 0 {
+            return Vec::new();
+        }
+        Some(m)
+    } else {
+        None
+    };
+    let cands1 = ctx.eligible_standard_rolls_opts(
+        &base_item,
+        slot_filter,
+        min_action_ilvl,
+        req_tags_1,
+        boost_tag_mask,
+        boost_mult,
+        3,
+    );
     let total_w1: f64 = cands1.iter().map(|c| c.4).sum();
     let mut winners = Vec::new();
     if total_w1 <= 0.0 {
@@ -4491,7 +5036,26 @@ fn collect_greater_omen_goal_winners(
             is_crafted: false,
             special: AffixSpecial::None,
         });
-        let cands2 = ctx.eligible_standard_rolls(&make_current(&after1), None, min_action_ilvl, 3);
+        let after1_item = make_current(&after1);
+        let req_tags_2 = if homogenising {
+            let m = ctx.combined_tag_mask(&after1_item);
+            (m != 0).then_some(m)
+        } else {
+            None
+        };
+        let cands2 = if homogenising && req_tags_2.is_none() {
+            Vec::new()
+        } else {
+            ctx.eligible_standard_rolls_opts(
+                &after1_item,
+                slot_filter,
+                min_action_ilvl,
+                req_tags_2,
+                boost_tag_mask,
+                boost_mult,
+                3,
+            )
+        };
         let total_w2: f64 = cands2.iter().map(|c| c.4).sum();
 
         for (rc1_opt, probe_val1, frac1) in buckets1 {
@@ -4560,12 +5124,166 @@ fn collect_greater_omen_goal_winners(
     winners
 }
 
+/// Exact conditional winning-family probability vector for a Well of Souls Choose-3 unveil
+/// (with optional guaranteed Lich slot-1 draw and optional `Omen of Abyssal Echoes` reroll).
+///
+/// Ties among equally optimal winning families (`fam_p_win` within `1e-12`) are broken
+/// symmetrically (`1/2` for 2-way tie, `1/3` for 3-way tie).
+#[allow(clippy::too_many_lines)]
+fn compute_desecration_goal_family_probs(
+    fam_weights: &[f64],
+    fam_is_lich: &[bool],
+    fam_p_win: &[f64],
+    is_echo: bool,
+) -> Vec<f64> {
+    const WIN_EPS: f64 = 1e-12;
+    let m = fam_weights.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let winning: Vec<usize> = (0..m).filter(|&i| fam_p_win[i] > 0.0).collect();
+    if winning.is_empty() {
+        return vec![0.0; m];
+    }
+
+    let mut pick_prob = vec![0.0f64; m];
+    if m == 1 {
+        pick_prob[0] = 1.0;
+    } else if m == 2 {
+        if fam_p_win[0] > fam_p_win[1] + WIN_EPS {
+            pick_prob[0] = 1.0;
+        } else if fam_p_win[1] > fam_p_win[0] + WIN_EPS {
+            pick_prob[1] = 1.0;
+        } else {
+            pick_prob[0] = 0.5;
+            pick_prob[1] = 0.5;
+        }
+    } else {
+        let total_w: f64 = fam_weights.iter().sum();
+        let lich_w: f64 = (0..m)
+            .filter(|&i| fam_is_lich[i])
+            .map(|i| fam_weights[i])
+            .sum();
+        let use_lich = lich_w > 0.0;
+        let zero_w: f64 = (0..m)
+            .filter(|&i| fam_p_win[i] <= 0.0)
+            .map(|i| fam_weights[i])
+            .sum();
+
+        for a in 0..m {
+            if use_lich && !fam_is_lich[a] {
+                continue;
+            }
+            let wa = fam_weights[a];
+            if wa <= 0.0 {
+                continue;
+            }
+            let pa = if use_lich { wa / lich_w } else { wa / total_w };
+            let rem_a = total_w - wa;
+            if rem_a <= 0.0 {
+                continue;
+            }
+            let pwa = fam_p_win[a];
+            for b in 0..m {
+                if b == a {
+                    continue;
+                }
+                let wb = fam_weights[b];
+                if wb <= 0.0 {
+                    continue;
+                }
+                let pair_p = pa * (wb / rem_a);
+                let rem_ab = rem_a - wb;
+                if rem_ab <= 0.0 {
+                    continue;
+                }
+                let pwb = fam_p_win[b];
+                let ab_max = pwa.max(pwb);
+                if ab_max <= 0.0 {
+                    for &c in &winning {
+                        pick_prob[c] += pair_p * (fam_weights[c] / rem_ab);
+                    }
+                    continue;
+                }
+
+                let a_is_best = (pwa - ab_max).abs() <= WIN_EPS;
+                let b_is_best = (pwb - ab_max).abs() <= WIN_EPS;
+                let mut w_worse = (zero_w
+                    - if pwa <= 0.0 { wa } else { 0.0 }
+                    - if pwb <= 0.0 { wb } else { 0.0 })
+                .max(0.0);
+
+                for &c in &winning {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let wc = fam_weights[c];
+                    let pwc = fam_p_win[c];
+                    if pwc > ab_max + WIN_EPS {
+                        pick_prob[c] += pair_p * (wc / rem_ab);
+                    } else if (pwc - ab_max).abs() <= WIN_EPS {
+                        let p_abc = pair_p * (wc / rem_ab);
+                        if a_is_best && b_is_best {
+                            let share = p_abc / 3.0;
+                            pick_prob[a] += share;
+                            pick_prob[b] += share;
+                            pick_prob[c] += share;
+                        } else if a_is_best {
+                            let share = p_abc * 0.5;
+                            pick_prob[a] += share;
+                            pick_prob[c] += share;
+                        } else {
+                            let share = p_abc * 0.5;
+                            pick_prob[b] += share;
+                            pick_prob[c] += share;
+                        }
+                    } else {
+                        w_worse += wc;
+                    }
+                }
+
+                if w_worse > 0.0 {
+                    let p_worse = pair_p * (w_worse / rem_ab);
+                    if a_is_best && b_is_best {
+                        pick_prob[a] += p_worse * 0.5;
+                        pick_prob[b] += p_worse * 0.5;
+                    } else if a_is_best {
+                        pick_prob[a] += p_worse;
+                    } else {
+                        pick_prob[b] += p_worse;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_echo {
+        let mu_win: f64 = winning.iter().map(|&i| pick_prob[i] * fam_p_win[i]).sum();
+        let p_keep: f64 = winning
+            .iter()
+            .filter(|&&i| fam_p_win[i] + WIN_EPS >= mu_win)
+            .map(|&i| pick_prob[i])
+            .sum();
+        let q_reroll = (1.0 - p_keep).clamp(0.0, 1.0);
+        for &i in &winning {
+            if fam_p_win[i] + WIN_EPS >= mu_win {
+                pick_prob[i] *= 1.0 + q_reroll;
+            } else {
+                pick_prob[i] *= q_reroll;
+            }
+        }
+    }
+
+    (0..m).map(|i| pick_prob[i] * fam_p_win[i]).collect()
+}
+
 /// Reconstructs concrete winning affixes upon transitioning into the absorbing sentinel `GOAL_STATE`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn concretize_goal_item(
     prev: &[ConcreteAffix],
     prev_rarity: Rarity,
     act_idx: usize,
+    chosen_desec_target: Option<(u16, u8)>,
     initial_current_item: Option<&CurrentItemInput>,
     built: &BuiltWandGraph,
     pool: &CraftPool,
@@ -4727,29 +5445,24 @@ fn concretize_goal_item(
         )
     };
 
-    let min_action_ilvl: u8 = if aid.contains("perfect_") {
-        if aid.contains("transmute") || aid.contains("augment") {
+    let min_action_ilvl: u8 =
+        if aid.ends_with("perfect_transmute") || aid.ends_with("perfect_augment") {
             PERFECT_MAGIC_MIN_ILVL
-        } else {
-            PERFECT_RARE_MIN_ILVL
-        }
-    } else if aid.contains("greater_") && !aid.starts_with("greater_omen_") {
-        if aid.contains("transmute") || aid.contains("augment") {
+        } else if aid.ends_with("greater_transmute") || aid.ends_with("greater_augment") {
             GREATER_MAGIC_MIN_ILVL
-        } else {
-            GREATER_RARE_MIN_ILVL
-        }
-    } else if let Some(rest) = aid.strip_prefix("greater_omen_") {
-        if rest.contains("perfect_") {
+        } else if aid.ends_with("perfect_regal")
+            || aid.ends_with("perfect_exalt")
+            || aid.ends_with("perfect_chaos")
+        {
             PERFECT_RARE_MIN_ILVL
-        } else if rest.contains("greater_") {
+        } else if aid.ends_with("greater_regal")
+            || aid.ends_with("greater_exalt")
+            || aid.ends_with("greater_chaos")
+        {
             GREATER_RARE_MIN_ILVL
         } else {
             0
-        }
-    } else {
-        0
-    };
+        };
 
     // Case 3: Well of Souls Reveal (`reveal_well*`, `abyssal_echoes_reveal*`, `resolve_desecration_roll`).
     let is_reveal = aid.starts_with("reveal_well")
@@ -4757,16 +5470,32 @@ fn concretize_goal_item(
         || aid == "resolve_desecration_roll";
     if is_reveal {
         let prev_item = make_current(Rarity::Rare, prev);
-        let (pending_side, bone) = ctx.find_pending_desecrate(&prev_item).map_or_else(
+        let parsed_lich = if aid.ends_with("_ulaman") {
+            LichTarget::Ulaman
+        } else if aid.ends_with("_amanamu") {
+            LichTarget::Amanamu
+        } else if aid.ends_with("_kurgal") {
+            LichTarget::Kurgal
+        } else {
+            LichTarget::None
+        };
+        let (pending_side, bone, lich) = ctx.find_pending_desecrate(&prev_item).map_or_else(
             || {
                 let s = if aid.contains("_suffix") {
                     AffixSlot::Suffix
                 } else {
                     AffixSlot::Prefix
                 };
-                (s, BoneTier::Preserved)
+                (s, BoneTier::Preserved, parsed_lich)
             },
-            |(_, side, bone, _)| (side, bone),
+            |(_, side, bone, l)| {
+                let eff_lich = if l == LichTarget::None {
+                    parsed_lich
+                } else {
+                    l
+                };
+                (side, bone, eff_lich)
+            },
         );
         let stripped: Vec<ConcreteAffix> = prev
             .iter()
@@ -4775,8 +5504,13 @@ fn concretize_goal_item(
             .collect();
         let stripped_item = make_current(Rarity::Rare, &stripped);
         let desec_pool = ctx.eligible_desecration_families(&stripped_item, pending_side, bone);
-        let mut winners: Vec<(u16, u8, u8, f64)> = Vec::new();
-        for (mg, _tot_w, _fl, tiers) in desec_pool {
+        let mut fam_weights: Vec<f64> = Vec::with_capacity(desec_pool.len());
+        let mut fam_is_lich: Vec<bool> = Vec::with_capacity(desec_pool.len());
+        let mut fam_p_win: Vec<f64> = Vec::with_capacity(desec_pool.len());
+        let mut fam_win_tiers: Vec<DesecWinTiers> = Vec::with_capacity(desec_pool.len());
+        for (mg, tot_w, fl, tiers) in desec_pool {
+            let mut win_tiers: Vec<(u8, u8, f64)> = Vec::new();
+            let mut win_w = 0.0f64;
             for (tier, _ilvl_req, w) in tiers {
                 if let Some((min_rc, frac)) = winning_min_roll_class(
                     &stripped,
@@ -4787,24 +5521,115 @@ fn concretize_goal_item(
                     Provenance::Desecrated,
                     false,
                 ) {
-                    winners.push((mg, tier, min_rc, (w * frac).max(1e-9)));
+                    let eff_w = (w * frac).max(0.0);
+                    if eff_w > 0.0 {
+                        win_w += eff_w;
+                        win_tiers.push((tier, min_rc, eff_w));
+                    }
                 }
             }
-        }
-        if let Some(pick) = weighted_pick_index(&winners, |c| c.3, rng) {
-            let (mg, tier, min_rc, _) = winners[pick];
-            let mut out = stripped;
-            out.push(ConcreteAffix {
-                abstract_id: AffixId::EMPTY,
-                slot: pending_side,
-                mod_group: mg,
-                tier,
-                rolled_value: ctx.sample_tier_roll_at_least(mg, tier, min_rc, rng),
-                provenance: Provenance::Desecrated,
-                is_crafted: false,
-                special: AffixSpecial::None,
+            fam_weights.push(tot_w);
+            fam_is_lich.push(lich != LichTarget::None && fl == lich);
+            fam_p_win.push(if tot_w > 0.0 {
+                (win_w / tot_w).clamp(0.0, 1.0)
+            } else {
+                0.0
             });
-            return (Rarity::Rare, out);
+            fam_win_tiers.push((mg, win_tiers));
+        }
+        let chosen_fam_idx = if let Some((chosen_mg, chosen_tier)) = chosen_desec_target {
+            if let Some(idx) = fam_win_tiers.iter().position(|(mg, wt)| {
+                *mg == chosen_mg
+                    && !wt.is_empty()
+                    && (chosen_tier == 0 || wt.iter().any(|&(t, _, _)| t == chosen_tier))
+            }) {
+                Some(idx)
+            } else if chosen_tier > 0
+                && let Some(idx) = fam_win_tiers
+                    .iter()
+                    .position(|(mg, wt)| *mg == chosen_mg && !wt.is_empty())
+            {
+                Some(idx)
+            } else if let Some(members) = built.symmetry_class_members(chosen_mg) {
+                let member_weights: Vec<f64> = fam_win_tiers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (mg, wt))| {
+                        if !wt.is_empty() && members.contains(mg) {
+                            if chosen_tier > 0 {
+                                wt.iter()
+                                    .filter(|&&(t, _, _)| t == chosen_tier)
+                                    .map(|&(_, _, w)| w)
+                                    .sum()
+                            } else {
+                                fam_weights[i] * fam_p_win[i]
+                            }
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                weighted_pick_index(&member_weights, |&w| w, rng).or_else(|| {
+                    let fallback_weights: Vec<f64> = fam_win_tiers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (mg, wt))| {
+                            if !wt.is_empty() && members.contains(mg) {
+                                fam_weights[i] * fam_p_win[i]
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    weighted_pick_index(&fallback_weights, |&w| w, rng)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            let is_echo = aid.starts_with("abyssal_echoes_reveal");
+            let fam_goal_probs = compute_desecration_goal_family_probs(
+                &fam_weights,
+                &fam_is_lich,
+                &fam_p_win,
+                is_echo,
+            );
+            weighted_pick_index(&fam_goal_probs, |&p| p, rng)
+        });
+        if let Some(f_idx) = chosen_fam_idx {
+            let (mg, ref win_tiers) = fam_win_tiers[f_idx];
+            // Pick the exact policy-chosen tier directly without re-sampling when `exact_tier > 0`.
+            let exact_t_idx = chosen_desec_target
+                .filter(|&(target_mg, target_tier)| {
+                    target_tier > 0
+                        && (target_mg == mg
+                            || built
+                                .symmetry_class_members(target_mg)
+                                .is_some_and(|m| m.contains(&mg)))
+                })
+                .and_then(|(_, target_tier)| {
+                    win_tiers.iter().position(|&(t, _, _)| t == target_tier)
+                });
+            if let Some(t_idx) =
+                exact_t_idx.or_else(|| weighted_pick_index(win_tiers, |t| t.2, rng))
+            {
+                let (tier, min_rc, _) = win_tiers[t_idx];
+                let mut out = stripped;
+                out.push(ConcreteAffix {
+                    abstract_id: AffixId::EMPTY,
+                    slot: pending_side,
+                    mod_group: mg,
+                    tier,
+                    rolled_value: ctx.sample_tier_roll_at_least(mg, tier, min_rc, rng),
+                    provenance: Provenance::Desecrated,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                });
+                return (Rarity::Rare, out);
+            }
         }
     }
 
@@ -4898,16 +5723,16 @@ fn concretize_goal_item(
     // Case 5: Chaos / Whittling / Sinistral or Dextral Erasure (remove 1 legal affix + add 1 legal roll).
     if aid.contains("chaos") || aid.contains("whittling") || aid.contains("erasure") {
         let prev_item = make_current(Rarity::Rare, prev);
-        let rem_indices: Vec<usize> = if aid.contains("whittling") {
-            ctx.whittling_indices(&prev_item)
+        let side_filter = if aid.contains("sinistral") {
+            Some(AffixSlot::Prefix)
+        } else if aid.contains("dextral") {
+            Some(AffixSlot::Suffix)
         } else {
-            let side_filter = if aid.contains("sinistral") {
-                Some(AffixSlot::Prefix)
-            } else if aid.contains("dextral") {
-                Some(AffixSlot::Suffix)
-            } else {
-                None
-            };
+            None
+        };
+        let rem_indices: Vec<usize> = if aid.contains("whittling") {
+            ctx.whittling_indices_on_side(&prev_item, side_filter)
+        } else {
             prev.iter()
                 .enumerate()
                 .filter_map(|(i, ca)| {
@@ -4937,9 +5762,50 @@ fn concretize_goal_item(
         }
     }
 
-    // Case 6: Omen of Greater Exaltation (`greater_omen_*`) — adds up to 2 legal standard rolls on Rare.
-    if aid.starts_with("greater_omen_") {
-        let winners = collect_greater_omen_goal_winners(ctx, prev, min_action_ilvl);
+    let cat_mult = if pool.catalyst_weight_mult > 0.0 && pool.catalyst_weight_mult.is_finite() {
+        pool.catalyst_weight_mult
+    } else {
+        CATALYST_WEIGHT_MULT
+    };
+
+    // Case 6: 2-mod Greater Exaltation (+ optional Side, Catalysing, Homogenising) on Rare.
+    let is_two_mod_exalt = aid.starts_with("greater_omen_")
+        || aid.starts_with("greater_exaltation_")
+        || aid.starts_with("greater_sinistral_")
+        || aid.starts_with("greater_dextral_")
+        || aid.starts_with("catalysing_greater_exaltation_")
+        || aid.starts_with("catalysing_greater_")
+        || aid.starts_with("homogenising_greater_exaltation_")
+        || aid.starts_with("homogenising_greater_sinistral_")
+        || aid.starts_with("homogenising_greater_dextral_")
+        || aid == "homogenising_greater_greater_exalt"
+        || aid == "homogenising_greater_perfect_exalt";
+    if is_two_mod_exalt {
+        let side_filter = if aid.contains("sinistral_") {
+            Some(AffixSlot::Prefix)
+        } else if aid.contains("dextral_") {
+            Some(AffixSlot::Suffix)
+        } else {
+            None
+        };
+        let homogenising = aid.starts_with("homogenising_");
+        let (boost_mask, boost_mult) = if aid.starts_with("catalysing_") {
+            CatalystKind::ALL
+                .iter()
+                .find(|c| aid.contains(&c.slug().replace('-', "_")))
+                .map_or((0u64, 1.0), |c| (c.tag_bit(), cat_mult))
+        } else {
+            (0u64, 1.0)
+        };
+        let winners = collect_greater_omen_goal_winners(
+            ctx,
+            prev,
+            side_filter,
+            min_action_ilvl,
+            homogenising,
+            boost_mask,
+            boost_mult,
+        );
         if let Some(pick) = weighted_pick_index(&winners, |c| c.prob, rng) {
             let w = &winners[pick];
             let mut out = prev.to_vec();
@@ -5133,18 +5999,26 @@ fn concretize_goal_item(
     } else {
         0
     };
+    let req_tags = (homo_mask != 0).then_some(homo_mask);
+    let (boost_mask, boost_mult) = if aid.starts_with("catalysing_") {
+        CatalystKind::ALL
+            .iter()
+            .find(|c| aid.contains(&c.slug().replace('-', "_")))
+            .map_or((0u64, 1.0), |c| (c.tag_bit(), cat_mult))
+    } else {
+        (0u64, 1.0)
+    };
     let base_item = make_current(target_rarity, prev);
     let mut single_winners: Vec<(u16, AffixSlot, u8, u8, f64)> = Vec::new();
-    for (mg, slot, tier, _ilvl_req, w) in
-        ctx.eligible_standard_rolls(&base_item, side_filter, min_action_ilvl, max_per_side)
-    {
-        if homo_mask != 0
-            && ctx
-                .solver_family(mg)
-                .is_none_or(|f| (f.tag_mask & homo_mask) == 0)
-        {
-            continue;
-        }
+    for (mg, slot, tier, _ilvl_req, w) in ctx.eligible_standard_rolls_opts(
+        &base_item,
+        side_filter,
+        min_action_ilvl,
+        req_tags,
+        boost_mask,
+        boost_mult,
+        max_per_side,
+    ) {
         if let Some((min_rc, frac)) = winning_min_roll_class(
             prev,
             target_rarity,
@@ -5337,7 +6211,7 @@ fn sim_sample_desecration(
     values: &[f64],
     tie_ranks: &[u32],
     rng: &mut SplitMix64,
-) -> usize {
+) -> (usize, Option<usize>) {
     let mut total = 0.0f64;
     let mut lich_total = 0.0f64;
     let mut pos_count = 0usize;
@@ -5366,10 +6240,13 @@ fn sim_sample_desecration(
         }
     }
     if pos_count == 0 || best_all_idx == usize::MAX {
-        return 0;
+        return (0, None);
     }
     if pos_count <= 3 {
-        return outcomes[best_all_idx].next_state as usize;
+        return (
+            outcomes[best_all_idx].next_state as usize,
+            Some(best_all_idx),
+        );
     }
     let i1 = if lc > 0 && lich_total > 0.0 {
         sim_sample_excluding(&outcomes[..lc], lich_total, usize::MAX, usize::MAX, rng)
@@ -5395,7 +6272,7 @@ fn sim_sample_desecration(
             best_rank = r;
         }
     }
-    outcomes[best_idx].next_state as usize
+    (outcomes[best_idx].next_state as usize, Some(best_idx))
 }
 
 struct RolloutResult {
@@ -5421,6 +6298,13 @@ struct AttemptStartSnapshot {
     transition_rng: SplitMix64,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct SimStepTransition {
+    next_state: usize,
+    used_echo_reroll: bool,
+    chosen_desec_outcome_idx: Option<usize>,
+}
+
 #[inline]
 fn sim_step_transition(
     built: &BuiltWandGraph,
@@ -5428,13 +6312,13 @@ fn sim_step_transition(
     state: usize,
     act_idx: usize,
     transition_rng: &mut SplitMix64,
-) -> (usize, bool) {
+) -> SimStepTransition {
     let graph = &built.graph;
     let action = &graph.actions[act_idx];
     let outcomes = graph.action_outcomes(action);
     let mut used_echo_reroll = false;
-    let mut next_state = match action.kind {
-        ActionKind::Stochastic => sim_sample_stochastic(outcomes, transition_rng),
+    let (mut next_state, chosen_desec_outcome_idx) = match action.kind {
+        ActionKind::Stochastic => (sim_sample_stochastic(outcomes, transition_rng), None),
         ActionKind::DesecrationChoose3 => sim_sample_desecration(
             outcomes,
             None,
@@ -5443,7 +6327,7 @@ fn sim_step_transition(
             transition_rng,
         ),
         ActionKind::DesecrationChoose3Echo => {
-            let first = sim_sample_desecration(
+            let (first, first_idx) = sim_sample_desecration(
                 outcomes,
                 None,
                 &solved.values,
@@ -5465,7 +6349,7 @@ fn sim_step_transition(
                     transition_rng,
                 )
             } else {
-                first
+                (first, first_idx)
             }
         }
         ActionKind::DesecrationChoose3Lich { lich_count } => sim_sample_desecration(
@@ -5477,7 +6361,7 @@ fn sim_step_transition(
         ),
         ActionKind::DesecrationChoose3LichEcho { lich_count } => {
             let lc = Some(usize::from(lich_count));
-            let first = sim_sample_desecration(
+            let (first, first_idx) = sim_sample_desecration(
                 outcomes,
                 lc,
                 &solved.values,
@@ -5499,7 +6383,7 @@ fn sim_step_transition(
                     transition_rng,
                 )
             } else {
-                first
+                (first, first_idx)
             }
         }
     };
@@ -5517,7 +6401,11 @@ fn sim_step_transition(
         }
     }
 
-    (next_state, used_echo_reroll)
+    SimStepTransition {
+        next_state,
+        used_echo_reroll,
+        chosen_desec_outcome_idx,
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -5600,8 +6488,8 @@ fn simulate_policy_rollout(
             *currency_counts.entry(cur).or_insert(0.0) += qty * action.currency_qty;
         }
 
-        let (next_state, _) =
-            sim_step_transition(built, solved, state, act_idx, &mut transition_rng);
+        let next_state =
+            sim_step_transition(built, solved, state, act_idx, &mut transition_rng).next_state;
 
         let action_id_str = built.action_id(act_idx).unwrap_or("craft");
         let is_internal_hub_entry = action_id_str == "enter_market";
@@ -5694,8 +6582,9 @@ fn simulate_policy_rollout(
                 built.currency_monetary_cost(action.currency_id.as_usize()) * action.currency_qty;
             r_cost += step_cost;
 
-            let (next_state, used_echo_reroll) =
-                sim_step_transition(built, solved, r_state, act_idx, &mut r_rng);
+            let step = sim_step_transition(built, solved, r_state, act_idx, &mut r_rng);
+            let next_state = step.next_state;
+            let used_echo_reroll = step.used_echo_reroll;
             let action_id_str = built.action_id(act_idx).unwrap_or("craft");
             if action_id_str == "enter_market" {
                 r_state = next_state;
@@ -5709,10 +6598,14 @@ fn simulate_policy_rollout(
             let mut display_rng =
                 SplitMix64::from_display_coords(base_seed, rollout_idx, r_attempts, r_steps);
             if is_goal {
+                let chosen_desec_target = step
+                    .chosen_desec_outcome_idx
+                    .and_then(|out_idx| built.desecration_goal_outcome_target(act_idx, out_idx));
                 let (fin_rarity, fin_affs) = concretize_goal_item(
                     &concrete_affixes,
                     current_rarity,
                     act_idx,
+                    chosen_desec_target,
                     initial_current_item,
                     built,
                     pool,
@@ -5922,7 +6815,15 @@ pub fn run_strategy_simulation_resolved(
     prices: &MarketPrices,
     data_dir: &Path,
 ) -> Result<SimStrategyResponse, AppError> {
-    let solve_req = resolved.map_or(&req.solve_request, |(_, _, r)| r);
+    let base_solve_req = resolved.map_or(&req.solve_request, |(_, _, r)| r);
+    let mut effective_solve_req = base_solve_req.clone();
+    if req.keep_base {
+        effective_solve_req.keep_base = true;
+    }
+    if !req.allow_catalysing {
+        effective_solve_req.allow_catalysing = false;
+    }
+    let solve_req = &effective_solve_req;
     let class_spec = match solve_req
         .item_class
         .as_deref()
@@ -6074,10 +6975,13 @@ fn run_strategy_simulation_with_policy(
         SimFlags {
             rule_profile: solve_req.rule_profile,
             allow_legacy_omens: solve_req.allow_legacy_omens,
+            allow_homogenising: solve_req.allow_homogenising,
             allow_astrids_creativity: solve_req.allow_astrids_creativity,
             allow_whittling: solve_req.allow_whittling,
             allow_fracturing: solve_req.allow_fracturing,
             allow_desecration: solve_req.allow_desecration,
+            allow_catalysing: solve_req.allow_catalysing && req.allow_catalysing,
+            keep_base: solve_req.keep_base || req.keep_base,
         },
         solve_req.white_base_price_ex,
         catalog,
@@ -6308,10 +7212,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
             },
             &catalog,
@@ -6353,10 +7260,13 @@ mod tests {
                     goal_groups: Vec::new(),
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(seed),
                     pending_unveil: pending,
@@ -6404,10 +7314,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
             },
             &catalog,
@@ -6490,10 +7403,13 @@ mod tests {
             goal_groups: Vec::new(),
             rule_profile: RuleProfile::Patch05,
             allow_legacy_omens: false,
+            allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_catalysing: true,
+            keep_base: false,
             white_base_price_ex: None,
             seed: Some(seed),
             pending_unveil: pending,
@@ -6744,10 +7660,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(1),
                 pending_unveil: None,
@@ -6773,10 +7692,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(2),
                 pending_unveil: None,
@@ -6815,10 +7737,13 @@ mod tests {
                 }],
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
             },
             &catalog,
@@ -6900,10 +7825,13 @@ mod tests {
                     goal_groups: Vec::new(),
                     rule_profile: profile,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                     white_base_price_ex: None,
                 },
                 &catalog,
@@ -6929,10 +7857,13 @@ mod tests {
                     goal_groups: Vec::new(),
                     rule_profile: profile,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(77),
                     pending_unveil: None,
@@ -6996,6 +7927,8 @@ mod tests {
                 seed: Some(777_001),
                 max_steps_per_run: Some(5_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7011,6 +7944,8 @@ mod tests {
                 seed: Some(777_001),
                 max_steps_per_run: Some(5_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7073,6 +8008,8 @@ mod tests {
                 seed: Some(42),
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7108,6 +8045,8 @@ mod tests {
                     seed: Some(s),
                     max_steps_per_run: Some(1_000),
                     cached_solve_id: None,
+                    keep_base: false,
+                    allow_catalysing: true,
                 },
                 &catalog,
                 &[],
@@ -7190,6 +8129,8 @@ mod tests {
                     seed: Some(777),
                     max_steps_per_run: Some(2_000),
                     cached_solve_id: None,
+                    keep_base: false,
+                    allow_catalysing: true,
                 },
                 &catalog,
                 &[],
@@ -7390,6 +8331,8 @@ mod tests {
                     seed: Some(seed),
                     max_steps_per_run: Some(500),
                     cached_solve_id: None,
+                    keep_base: false,
+                    allow_catalysing: true,
                 },
                 &catalog,
                 &[],
@@ -7527,10 +8470,13 @@ mod tests {
                         goal_groups: Vec::new(),
                         rule_profile: RuleProfile::Patch05,
                         allow_legacy_omens: false,
+                        allow_homogenising: false,
                         allow_astrids_creativity: false,
                         allow_whittling: true,
                         allow_fracturing: true,
                         allow_desecration: true,
+                        allow_catalysing: true,
+                        keep_base: false,
                         white_base_price_ex: None,
                         seed: Some(s),
                         pending_unveil: None,
@@ -7600,10 +8546,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(99),
                 pending_unveil: None,
@@ -7679,10 +8628,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(1),
                 pending_unveil: None,
@@ -7726,10 +8678,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
             },
             &catalog,
@@ -7785,6 +8740,8 @@ mod tests {
                 seed: Some(12345),
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7809,6 +8766,8 @@ mod tests {
                 seed: Some(12345),
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7901,6 +8860,8 @@ mod tests {
                 seed: Some(1),
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
+                keep_base: false,
+                allow_catalysing: true,
             },
             &catalog,
             &[],
@@ -7974,6 +8935,28 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn round3_p1_2_essence_of_abyss_illegal_when_fractured_mark_present_even_with_astrid() {
         let mut catalog = build_fallback_wand_catalog();
+        // Inject an unknown-ilvl (`level: 0`) Suffix sentinel on Wand to test opposite-side sentinel immunity.
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "ModSentinelSuffixZeroIlvl".to_owned(),
+            name_en: "of Mystery".to_owned(),
+            name_ru: Some("тайны".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 0,
+            families: vec!["MysterySentinelGroup".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "mystery_sentinel_stat".to_owned(),
+                min: 1,
+                max: 5,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 500,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
         catalog.base_items.push(poe2_data::BaseItemRecord {
             id: "Metadata/Items/Currency/CurrencyEssenceAbyss".to_owned(),
             item_class_id: "StackableCurrency".to_owned(),
@@ -8048,10 +9031,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
             },
             &catalog,
@@ -8091,10 +9077,13 @@ mod tests {
                 goal_groups: Vec::new(),
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(42),
                 pending_unveil: None,
@@ -8138,10 +9127,13 @@ mod tests {
                     goal_groups: Vec::new(),
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                     white_base_price_ex: None,
                 },
                 &catalog,
@@ -8165,10 +9157,13 @@ mod tests {
                     goal_groups: Vec::new(),
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(1),
                     pending_unveil: None,
@@ -8409,10 +9404,13 @@ mod tests {
             flags: SimFlags {
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
             },
         };
         let mk_aff = |mg: u16, slot: AffixSlot| ConcreteAffix {
@@ -8516,10 +9514,13 @@ mod tests {
                     white_base_price_ex: None,
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                 },
                 &catalog,
                 &[],
@@ -8547,10 +9548,13 @@ mod tests {
                     white_base_price_ex: None,
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                 },
                 &catalog,
                 &[],
@@ -8757,10 +9761,13 @@ mod tests {
                 white_base_price_ex: None,
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
             },
             &catalog,
             &[],
@@ -8831,10 +9838,13 @@ mod tests {
                     white_base_price_ex: None,
                     rule_profile: RuleProfile::Patch05,
                     allow_legacy_omens: false,
+                    allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
                 },
                 &catalog,
                 &[],
@@ -8921,10 +9931,13 @@ mod tests {
             SimFlags {
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
             },
             None,
             &catalog,
@@ -9067,10 +10080,13 @@ mod tests {
             SimFlags {
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
             },
             None,
             &catalog,
@@ -9115,7 +10131,7 @@ mod tests {
             },
         ];
 
-        let winners = collect_greater_omen_goal_winners(&ctx, &prev, 0);
+        let winners = collect_greater_omen_goal_winners(&ctx, &prev, None, 0, false, 0, 1.0);
         // Must include draws where first_add is a NON-goal mod and second_add is T1 Spell Damage!
         let non_goal_first: Vec<&GreaterOmenGoalWinner> = winners
             .iter()
@@ -9220,7 +10236,8 @@ mod tests {
             }
         }
         assert_eq!(five_mods.len(), 5);
-        let single_slot_winners = collect_greater_omen_goal_winners(&ctx, &five_mods, 0);
+        let single_slot_winners =
+            collect_greater_omen_goal_winners(&ctx, &five_mods, None, 0, false, 0, 1.0);
         assert_eq!(
             single_slot_winners.len(),
             1,
@@ -9313,10 +10330,13 @@ mod tests {
             SimFlags {
                 rule_profile: RuleProfile::Patch05,
                 allow_legacy_omens: false,
+                allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
             },
             None,
             &catalog,
@@ -9360,7 +10380,7 @@ mod tests {
             is_crafted: false,
             special: AffixSpecial::None,
         }];
-        let winners = collect_greater_omen_goal_winners(&ctx, &prev, 0);
+        let winners = collect_greater_omen_goal_winners(&ctx, &prev, None, 0, false, 0, 1.0);
         assert!(
             !winners.is_empty(),
             "Greater Omen winners must compute cleanly with min_roll_value = i32::MIN"
@@ -9483,6 +10503,8 @@ mod tests {
                     seed: Some(seed),
                     max_steps_per_run: Some(10_000),
                     cached_solve_id: None,
+                    keep_base: false,
+                    allow_catalysing: true,
                 },
                 &solve_req,
                 "Wand",
@@ -9531,5 +10553,2509 @@ mod tests {
             verified_long_attempt,
             "expected at least one deterministic seed in 1..100 to take >200 cyclic Divine steps"
         );
+    }
+
+    #[test]
+    fn phase1_simulator_parity_whittling_side_greater_side_catalysing_homog_lich_and_keep_base() {
+        let mut catalog = build_fallback_wand_catalog();
+        // Inject a Lich-tagged Desecration mod on Wand + a Ring base & Life mod so Sovereign
+        // Omen and Ring Catalysing Exaltation are both exercised deterministically.
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "ModDesecratedUlamanTest".to_owned(),
+            name_en: "Ulaman's Desecrated".to_owned(),
+            name_ru: Some("Уламана (Бездны)".to_owned()),
+            domain: 28,
+            generation_type: 2,
+            level: 50,
+            families: vec!["UlamanTestGroup".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "ulaman_test_stat".to_owned(),
+                min: 10,
+                max: 20,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "ulaman_mod".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 500,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        // Inject an unknown-ilvl (`level: 0`) Suffix sentinel on Wand to test opposite-side sentinel immunity.
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "ModSentinelSuffixZeroIlvl".to_owned(),
+            name_en: "of Mystery".to_owned(),
+            name_ru: Some("тайны".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 0,
+            families: vec!["MysterySentinelGroup".to_owned()],
+            tags: vec!["caster".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "mystery_sentinel_stat".to_owned(),
+                min: 1,
+                max: 5,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 500,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        catalog.base_items.push(poe2_data::BaseItemRecord {
+            id: "Metadata/Items/Rings/RingTest1".to_owned(),
+            name_en: "Iron Ring".to_owned(),
+            name_ru: Some("Железное кольцо".to_owned()),
+            item_class_id: "Ring".to_owned(),
+            inherits_from: String::new(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        catalog.mods.push(poe2_data::ModRecord {
+            id: "ModRingLifeTest1".to_owned(),
+            name_en: "Vigorous".to_owned(),
+            name_ru: Some("Бодрое".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 40,
+            families: vec!["IncreasedLife".to_owned()],
+            tags: vec!["life".to_owned()],
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "base_maximum_life".to_owned(),
+                min: 50,
+                max: 70,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "ring".to_owned(),
+                weight: 1000,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir().join("poe2_sim_phase1_parity_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let offer_store = Mutex::new(SimulatorOfferStore::new());
+
+        let wand_dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, &tmp);
+        let Some(wand_base) = wand_dto.bases.first() else {
+            panic!("missing Wand base");
+        };
+        let p_fams: Vec<&WandModFamilyDto> = wand_dto
+            .families
+            .iter()
+            .filter(|f| f.slot == AffixSlot::Prefix && f.tiers.iter().any(|t| t.weight > 0.0))
+            .collect();
+        let s_fams: Vec<&WandModFamilyDto> = wand_dto
+            .families
+            .iter()
+            .filter(|f| f.slot == AffixSlot::Suffix && f.tiers.iter().any(|t| t.weight > 0.0))
+            .collect();
+        assert!(p_fams.len() >= 2 && !s_fams.is_empty());
+
+        let mut high_p: Option<(u16, u8, u8)> = None;
+        let mut low_p: Option<(u16, u8, u8)> = None;
+        for f in &p_fams {
+            for t in &f.tiers {
+                if t.weight <= 0.0 {
+                    continue;
+                }
+                if high_p.is_none_or(|(_, _, il)| t.ilvl_req > il) {
+                    high_p = Some((f.mod_group, t.tier, t.ilvl_req));
+                }
+            }
+        }
+        let Some((hp_mg, hp_tier, hp_ilvl)) = high_p else {
+            panic!("missing high-ilvl prefix");
+        };
+        for f in &p_fams {
+            if f.mod_group == hp_mg {
+                continue;
+            }
+            for t in &f.tiers {
+                if t.weight > 0.0 && t.ilvl_req < hp_ilvl {
+                    low_p = Some((f.mod_group, t.tier, t.ilvl_req));
+                    break;
+                }
+            }
+            if low_p.is_some() {
+                break;
+            }
+        }
+        let Some((lp_mg, lp_tier, _)) = low_p else {
+            panic!("missing lower-ilvl prefix");
+        };
+
+        let Some(sentinel_s_mg) = wand_dto
+            .families
+            .iter()
+            .find(|f| {
+                f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "ModSentinelSuffixZeroIlvl")
+            })
+            .map(|f| f.mod_group)
+        else {
+            panic!("missing injected unknown-ilvl Suffix sentinel family");
+        };
+
+        // 1. Whittling + Sinistral Erasure ignores opposite-side unknown sentinel (`level: 0`)!
+        let whit_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(wand_base.base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: hp_mg,
+                    tier: hp_tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: lp_mg,
+                    tier: lp_tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: sentinel_s_mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        };
+        let Ok(whit_acts) = list_simulator_actions(
+            &SimActionsRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: whit_item.clone(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: true,
+                white_base_price_ex: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+        ) else {
+            panic!("list_simulator_actions failed for whit_item");
+        };
+        assert!(
+            whit_acts
+                .actions
+                .iter()
+                .any(|a| a.action_id == "whittling_sinistral_chaos" && a.legal),
+            "whittling_sinistral_chaos must be legal on 2P+1S Rare"
+        );
+        assert!(
+            whit_acts
+                .actions
+                .iter()
+                .any(|a| a.action_id == "new_white_base" && !a.legal),
+            "keep_base=true must disable new_white_base in sandbox actions"
+        );
+
+        // Also directly verify unknown-ilvl (`ilvl_req == 0`) sentinel immunity on `SimContext`:
+        // opposite-side Suffix sentinel blocks global `whittling` (`None`) but NOT `Some(Prefix)`!
+        let Ok(mut sentinel_ctx) = build_sim_context(
+            Some("Wand"),
+            Some(wand_base.base_id),
+            Some(82),
+            &whit_item,
+            &[],
+            &[],
+            SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: true,
+            },
+            None,
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+        ) else {
+            panic!("build_sim_context failed for sentinel check");
+        };
+        if let Some(sf) = sentinel_ctx
+            .solver_families
+            .iter_mut()
+            .find(|f| f.mod_group == sentinel_s_mg)
+        {
+            for t in &mut sf.tiers {
+                t.ilvl_req = 0;
+            }
+        }
+        assert!(
+            sentinel_ctx
+                .whittling_indices_on_side(&whit_item, None)
+                .is_empty(),
+            "global whittling must return empty when opposite-side Suffix has unknown ilvl==0 sentinel"
+        );
+        assert_eq!(
+            sentinel_ctx.whittling_indices_on_side(&whit_item, Some(AffixSlot::Prefix)),
+            vec![1],
+            "side-filtered whittling_sinistral must ignore opposite-side unknown sentinel and pick lowest Prefix"
+        );
+
+        // End-to-end: global `whittling_chaos` hits the ilvl 1 Suffix, whereas
+        // `whittling_sinistral_chaos` ignores the ilvl 1 Suffix and hits the lower-ilvl Prefix!
+        let Ok(global_whit_step) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: whit_item.clone(),
+                action_id: "whittling_chaos".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: true,
+                white_base_price_ex: None,
+                seed: Some(42),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("whittling_chaos execution failed");
+        };
+        assert!(
+            global_whit_step
+                .next_item
+                .affixes
+                .iter()
+                .any(|a| a.mod_group == hp_mg)
+                && global_whit_step
+                    .next_item
+                    .affixes
+                    .iter()
+                    .any(|a| a.mod_group == lp_mg),
+            "global whittling_chaos must remove ilvl-1 Suffix and keep both Prefixes"
+        );
+
+        let Ok(whit_step) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: whit_item.clone(),
+                action_id: "whittling_sinistral_chaos".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: true,
+                white_base_price_ex: None,
+                seed: Some(42),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("whittling_sinistral_chaos execution failed");
+        };
+        assert!(
+            whit_step
+                .next_item
+                .affixes
+                .iter()
+                .any(|a| a.mod_group == hp_mg),
+            "whittling_sinistral_chaos MUST preserve higher-ilvl Prefix {hp_mg}"
+        );
+        assert!(
+            whit_step
+                .next_item
+                .affixes
+                .iter()
+                .any(|a| a.mod_group == sentinel_s_mg),
+            "whittling_sinistral_chaos MUST preserve opposite-side Suffix"
+        );
+
+        assert!(
+            execute_simulator_step(
+                &SimStepRequest {
+                    item_class: Some("Wand".to_owned()),
+                    base_id: Some(wand_base.base_id),
+                    ilvl: Some(82),
+                    current_item: whit_item,
+                    action_id: "restart".to_owned(),
+                    goal_required: Vec::new(),
+                    goal_groups: Vec::new(),
+                    rule_profile: RuleProfile::Patch05,
+                    allow_legacy_omens: false,
+                    allow_homogenising: false,
+                    allow_astrids_creativity: false,
+                    allow_whittling: true,
+                    allow_fracturing: true,
+                    allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: true,
+                    white_base_price_ex: None,
+                    seed: Some(42),
+                    pending_unveil: None,
+                    unveil_choice_index: None,
+                },
+                &catalog,
+                &weights,
+                &prices,
+                &tmp,
+                &offer_store,
+            )
+            .is_err(),
+            "keep_base=true must reject restart/new_white_base execution"
+        );
+
+        // 2. Greater + Sinistral Exalt adds 2 Prefixes (requires >= 2 open Prefix slots).
+        let open_rare = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(wand_base.base_id),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: s_fams[0].mod_group,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: None,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: Some(AffixSlot::Suffix),
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+        };
+        let Ok(gs_step) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: open_rare.clone(),
+                action_id: "greater_sinistral_exalt".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(101),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("greater_sinistral_exalt failed");
+        };
+        let added_prefixes = gs_step
+            .next_item
+            .affixes
+            .iter()
+            .filter(|a| a.slot == Some(AffixSlot::Prefix))
+            .count();
+        assert_eq!(
+            added_prefixes, 2,
+            "greater_sinistral_exalt must add 2 Prefixes"
+        );
+        assert!(
+            whit_acts
+                .actions
+                .iter()
+                .any(|a| a.action_id == "greater_sinistral_exalt" && !a.legal),
+            "greater_sinistral_exalt must be illegal with only 1 open Prefix slot"
+        );
+
+        // 3. Homogenising Exaltation works when allow_homogenising == true.
+        let Ok(h_step) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: open_rare.clone(),
+                action_id: "homogenising_exalt".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: true,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(202),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("homogenising_exalt failed");
+        };
+        assert_eq!(h_step.next_item.affixes.len(), 2);
+
+        // 4. Lich Omen (`dextral_necromancy_sovereign_preserved_bone`) sets `PendingDesecrate { lich: Ulaman }`
+        //    and Well unveil offers the Ulaman Lich mod!
+        let Ok(lich_bone) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: open_rare.clone(),
+                action_id: "dextral_necromancy_sovereign_preserved_bone".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(303),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("dextral_necromancy_sovereign_preserved_bone failed");
+        };
+        assert!(lich_bone.next_item.affixes.iter().any(|a| matches!(
+            a.special,
+            AffixSpecial::PendingDesecrate {
+                bone: BoneTier::Preserved,
+                lich: LichTarget::Ulaman
+            }
+        )));
+        let Ok(lich_reveal) = execute_simulator_step(
+            &SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(wand_base.base_id),
+                ilvl: Some(82),
+                current_item: lich_bone.next_item,
+                action_id: "reveal_well".to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(304),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+            &offer_store,
+        ) else {
+            panic!("reveal_well for Ulaman Lich failed");
+        };
+        let Some(unveil) = lich_reveal.pending_unveil else {
+            panic!("expected pending_unveil from Lich reveal_well");
+        };
+        assert_eq!(unveil.lich, LichTarget::Ulaman);
+        assert!(
+            unveil.choices.iter().any(|c| c.label_en.contains("Ulaman")),
+            "Sovereign Omen Well unveil MUST include Ulaman mod, got: {:?}",
+            unveil.choices
+        );
+
+        // 5. Catalysing Exaltation on Ring: enabled when `allow_catalysing == true`, disabled when `false`.
+        let ring_dto = build_item_catalog_dto("Ring", &catalog, &weights, &prices, &tmp);
+        if let Some(ring_base) = ring_dto.bases.first() {
+            let ring_rare = CurrentItemInput {
+                rarity: Rarity::Rare,
+                base_id: Some(ring_base.base_id),
+                ilvl: Some(82),
+                affixes: Vec::new(),
+                corrupted: false,
+                mirrored: false,
+                astrid_socketed: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: false,
+            };
+            let Ok(ring_acts_on) = list_simulator_actions(
+                &SimActionsRequest {
+                    item_class: Some("Ring".to_owned()),
+                    base_id: Some(ring_base.base_id),
+                    ilvl: Some(82),
+                    current_item: ring_rare.clone(),
+                    goal_required: Vec::new(),
+                    goal_groups: Vec::new(),
+                    rule_profile: RuleProfile::Patch05,
+                    allow_legacy_omens: false,
+                    allow_homogenising: false,
+                    allow_astrids_creativity: false,
+                    allow_whittling: true,
+                    allow_fracturing: true,
+                    allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
+                    white_base_price_ex: None,
+                },
+                &catalog,
+                &weights,
+                &prices,
+                &tmp,
+            ) else {
+                panic!("Ring list_simulator_actions failed");
+            };
+            let Some(cat_act) = ring_acts_on
+                .actions
+                .iter()
+                .find(|a| a.action_id.starts_with("catalysing_") && a.legal)
+            else {
+                panic!("expected at least one legal catalysing_* action on Ring");
+            };
+            let cat_aid = cat_act.action_id.clone();
+
+            let Ok(ring_acts_off) = list_simulator_actions(
+                &SimActionsRequest {
+                    item_class: Some("Ring".to_owned()),
+                    base_id: Some(ring_base.base_id),
+                    ilvl: Some(82),
+                    current_item: ring_rare.clone(),
+                    goal_required: Vec::new(),
+                    goal_groups: Vec::new(),
+                    rule_profile: RuleProfile::Patch05,
+                    allow_legacy_omens: false,
+                    allow_homogenising: false,
+                    allow_astrids_creativity: false,
+                    allow_whittling: true,
+                    allow_fracturing: true,
+                    allow_desecration: true,
+                    allow_catalysing: false,
+                    keep_base: false,
+                    white_base_price_ex: None,
+                },
+                &catalog,
+                &weights,
+                &prices,
+                &tmp,
+            ) else {
+                panic!("Ring list_simulator_actions (off) failed");
+            };
+            assert!(
+                ring_acts_off
+                    .actions
+                    .iter()
+                    .any(|a| a.action_id == cat_aid && !a.legal),
+                "catalysing action must be illegal when allow_catalysing=false"
+            );
+
+            let Ok(cat_step) = execute_simulator_step(
+                &SimStepRequest {
+                    item_class: Some("Ring".to_owned()),
+                    base_id: Some(ring_base.base_id),
+                    ilvl: Some(82),
+                    current_item: ring_rare,
+                    action_id: cat_aid,
+                    goal_required: Vec::new(),
+                    goal_groups: Vec::new(),
+                    rule_profile: RuleProfile::Patch05,
+                    allow_legacy_omens: false,
+                    allow_homogenising: false,
+                    allow_astrids_creativity: false,
+                    allow_whittling: true,
+                    allow_fracturing: true,
+                    allow_desecration: true,
+                    allow_catalysing: true,
+                    keep_base: false,
+                    white_base_price_ex: None,
+                    seed: Some(404),
+                    pending_unveil: None,
+                    unveil_choice_index: None,
+                },
+                &catalog,
+                &weights,
+                &prices,
+                &tmp,
+                &offer_store,
+            ) else {
+                panic!("catalysing_* step failed on Ring");
+            };
+            assert_eq!(cat_step.next_item.affixes.len(), 1);
+            assert!(cat_step.cost_ex > 0.0);
+        }
+
+        // 6. Strategy tester under `keep_base == true` NEVER restarts (`attempts_total == 1`).
+        let mut strategy_solve_req: SolveRequest = match serde_json::from_str("{}") {
+            Ok(r) => r,
+            Err(e) => panic!("SolveRequest serde failed: {e}"),
+        };
+        strategy_solve_req.item_class = Some("Wand".to_owned());
+        strategy_solve_req.allowed_base_ids = vec![wand_base.base_id];
+        strategy_solve_req.ilvl = 82;
+        strategy_solve_req.required = vec![SolveModReqInput {
+            mod_group: p_fams[0].mod_group,
+            min_tier: 1,
+            max_tier: p_fams[0].tiers.len().min(3) as u8,
+            min_roll_value: None,
+        }];
+        strategy_solve_req.current_item = Some(open_rare);
+        strategy_solve_req.keep_base = true;
+        strategy_solve_req.auto_base = false;
+        strategy_solve_req.auto_ilvl = false;
+        strategy_solve_req.max_states = 2048;
+        let Ok(strategy_resp) = run_strategy_simulation(
+            &SimStrategyRequest {
+                solve_request: strategy_solve_req,
+                strategy_kind: Some(StrategyKind::Cheapest),
+                mode: SimStrategyMode::SingleTrace,
+                seed: Some(777),
+                max_steps_per_run: Some(5000),
+                cached_solve_id: None,
+                keep_base: true,
+                allow_catalysing: true,
+            },
+            &catalog,
+            &weights,
+            &prices,
+            &tmp,
+        ) else {
+            panic!("run_strategy_simulation failed under keep_base=true");
+        };
+        let Some(trace) = strategy_resp.single_trace else {
+            panic!("missing single_trace");
+        };
+        assert_eq!(
+            trace.attempts_total, 1,
+            "keep_base=true strategy simulation must NEVER restart"
+        );
+        assert!(
+            trace.trace.iter().all(|s| !s.is_restart),
+            "keep_base=true trace must contain zero restart steps"
+        );
+    }
+
+    #[test]
+    fn all_emitted_solver_action_ids_are_unique_and_resolve_in_icons_and_simulator() {
+        use poe2_solver::{EntryBaseOffer, ModTierSpec};
+
+        // Construct a Ring pool with ALL flags enabled (Homogenising + Catalysing + Desecration
+        // + Lich + Fracturing + Whittling + Legacy omens + Greater Exaltation) on a 1P+1S Rare
+        // state so every 1-mod and 2-mod stacked action is emitted on the same state!
+        let flesh_tag = CatalystKind::Life.tag_bit();
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 1,
+                slot: AffixSlot::Prefix,
+                name_en: "Life".to_owned(),
+                name_ru: "Здоровье".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![1],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 2,
+                slot: AffixSlot::Prefix,
+                name_en: "Flat Phys".to_owned(),
+                name_ru: "Физ. урон".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![2],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 3,
+                slot: AffixSlot::Suffix,
+                name_en: "Fire Res".to_owned(),
+                name_ru: "Сопр. огню".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![3],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 4,
+                slot: AffixSlot::Suffix,
+                name_en: "Ulaman Goal".to_owned(),
+                name_ru: "Цель Уламана".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::Ulaman,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![4],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 5,
+                slot: AffixSlot::Prefix,
+                name_en: "Extra Prefix".to_owned(),
+                name_ru: "Доп. префикс".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![5],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 6,
+                slot: AffixSlot::Suffix,
+                name_en: "Extra Suffix".to_owned(),
+                name_ru: "Доп. суффикс".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![6],
+                tag_mask: flesh_tag,
+            },
+        ];
+
+        let p1 = AffixId::new(1).unwrap();
+        let s1 = AffixId::new(2).unwrap();
+        let start_key = ItemKey::new(
+            [p1, AffixId::EMPTY, AffixId::EMPTY],
+            [s1, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let cur_affs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: p1,
+                mod_group: 1,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: flesh_tag,
+                roll_class: 0,
+            },
+            AffixDef {
+                id: s1,
+                mod_group: 3,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Suffix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: flesh_tag,
+                roll_class: 0,
+            },
+        ];
+
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![
+                    ModRequirement {
+                        mod_group: 2,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 4,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: Vec::new(),
+            },
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            entry_bases: vec![EntryBaseOffer {
+                id: "white".to_owned(),
+                name_en: "White".to_owned(),
+                name_ru: "Белая".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 1.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+            }],
+            current_item: Some(start_key),
+            current_item_affixes: cur_affs,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: true,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            catalyst_weight_mult: 5.0,
+            allow_hinekora_lock: false,
+            allow_legacy_omens: true,
+            allow_lich_omens: true,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: false,
+        };
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            max_outcomes: 100_000,
+            mc_rollouts: 10,
+            sensitivity_pct: 0.0,
+            salvage_good_miss_ex: 0.01,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).expect("build graph with all flags");
+
+        // Build icon map covering all relevant currencies/omens/catalysts/bones.
+        let icon_slugs = [
+            "exalted-orb",
+            "greater-exalted-orb",
+            "perfect-exalted-orb",
+            "chaos-orb",
+            "greater-chaos-orb",
+            "perfect-chaos-orb",
+            "regal-orb",
+            "greater-regal-orb",
+            "perfect-regal-orb",
+            "orb-of-transmutation",
+            "greater-orb-of-transmutation",
+            "perfect-orb-of-transmutation",
+            "orb-of-augmentation",
+            "greater-orb-of-augmentation",
+            "perfect-orb-of-augmentation",
+            "orb-of-annulment",
+            "orb-of-alchemy",
+            "fracturing-orb",
+            "divine-orb",
+            "omen-of-homogenising-exaltation",
+            "omen-of-homogenising-coronation",
+            "omen-of-greater-exaltation",
+            "omen-of-sinistral-exaltation",
+            "omen-of-dextral-exaltation",
+            "omen-of-catalysing-exaltation",
+            "omen-of-whittling",
+            "omen-of-sinistral-erasure",
+            "omen-of-dextral-erasure",
+            "omen-of-sinistral-annulment",
+            "omen-of-dextral-annulment",
+            "omen-of-greater-annulment",
+            "omen-of-light",
+            "omen-of-sinistral-coronation",
+            "omen-of-dextral-coronation",
+            "omen-of-sinistral-alchemy",
+            "omen-of-dextral-alchemy",
+            "omen-of-sinistral-necromancy",
+            "omen-of-dextral-necromancy",
+            "omen-of-the-sovereign",
+            "omen-of-the-liege",
+            "omen-of-the-blackblooded",
+            "omen-of-abyssal-echoes",
+            "flesh-catalyst",
+            "preserved-collarbone",
+            "ancient-collarbone",
+            "gnawed-collarbone",
+        ];
+        let currency_icons: HashMap<String, String> = icon_slugs
+            .iter()
+            .map(|s| ((*s).to_owned(), format!("{s}.png")))
+            .collect();
+
+        // Build simulator catalog of all actions for Ring with all flags enabled.
+        let mut solver_family_by_group = HashMap::new();
+        let mut max_std_ilvl = HashMap::new();
+        let mut max_desec_ilvl = HashMap::new();
+        for (i, f) in families.iter().enumerate() {
+            solver_family_by_group.insert(f.mod_group, i);
+            max_std_ilvl.insert(f.mod_group, 1);
+            max_desec_ilvl.insert((f.mod_group, slot_code(f.slot)), 1);
+        }
+        let sim_ctx = SimContext {
+            item_class_id: "Ring",
+            base_id: 1,
+            base_name_en: "Ruby Ring".to_owned(),
+            base_name_ru: "Рубиновое кольцо".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: WandCatalogDto {
+                item_class_id: "Ring".to_owned(),
+                item_class_name_en: "Ring".to_owned(),
+                item_class_name_ru: "Кольцо".to_owned(),
+                trade_category: "accessory.ring".to_owned(),
+                bases: Vec::new(),
+                families: Vec::new(),
+                currencies: Vec::new(),
+                divine_to_exalted: 100.0,
+                unknown_weight_tiers: 0,
+            },
+            solver_families: families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: currency_icons.clone(),
+            goal: pool.goal,
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group: HashMap::new(),
+            solver_family_by_group,
+            max_std_ilvl,
+            max_desec_ilvl,
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: true,
+                allow_homogenising: true,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                keep_base: false,
+            },
+        };
+        let sim_action_ids: HashSet<String> = build_all_sim_actions(&sim_ctx)
+            .into_iter()
+            .map(|(aid, _, _)| aid)
+            .collect();
+
+        let mut all_emitted: HashSet<String> = HashSet::new();
+        for sid in 0..built.graph.num_states() {
+            let (a0, a1) = built.graph.state_action_range(sid);
+            let mut seen_on_state: HashSet<&str> = HashSet::new();
+            for ai in (a0 as usize)..(a1 as usize) {
+                let aid = built.action_id(ai).expect("action meta id");
+                assert!(
+                    seen_on_state.insert(aid),
+                    "DUPLICATE ActionMeta.id `{aid}` emitted on state {sid}!"
+                );
+                all_emitted.insert(aid.to_owned());
+            }
+        }
+
+        // Verify the previously colliding 1-mod and 2-mod actions are BOTH emitted and distinct!
+        assert!(
+            all_emitted.contains("homogenising_greater_exalt"),
+            "missing 1-mod homogenising_greater_exalt"
+        );
+        assert!(
+            all_emitted.contains("homogenising_greater_exaltation_exalt"),
+            "missing 2-mod homogenising_greater_exaltation_exalt"
+        );
+        assert!(
+            all_emitted.contains("homogenising_greater_exaltation_sinistral_exalt"),
+            "missing 2-mod homogenising_greater_exaltation_sinistral_exalt"
+        );
+        assert!(
+            all_emitted.contains("catalysing_flesh_catalyst_greater_exalt"),
+            "missing 1-mod catalysing_flesh_catalyst_greater_exalt"
+        );
+        assert!(
+            all_emitted.contains("catalysing_greater_exaltation_flesh_catalyst_exalt"),
+            "missing 2-mod catalysing_greater_exaltation_flesh_catalyst_exalt"
+        );
+        assert!(
+            all_emitted.contains("catalysing_greater_exaltation_sinistral_flesh_catalyst_exalt"),
+            "missing 2-mod catalysing_greater_exaltation_sinistral_flesh_catalyst_exalt"
+        );
+        assert!(
+            all_emitted.contains("greater_sinistral_exalt"),
+            "missing 2-mod greater_sinistral_exalt"
+        );
+
+        // Verify distinct icon resolution (1-mod has 2 icons, 2-mod has 3 icons) and simulator resolution.
+        assert_eq!(
+            resolve_action_icons_for_class(
+                "homogenising_greater_exalt",
+                "Ring",
+                &currency_icons,
+                None
+            ),
+            vec![
+                "omen-of-homogenising-exaltation.png".to_owned(),
+                "greater-exalted-orb.png".to_owned()
+            ]
+        );
+        assert_eq!(
+            resolve_action_icons_for_class(
+                "homogenising_greater_exaltation_exalt",
+                "Ring",
+                &currency_icons,
+                None
+            ),
+            vec![
+                "omen-of-homogenising-exaltation.png".to_owned(),
+                "omen-of-greater-exaltation.png".to_owned(),
+                "exalted-orb.png".to_owned()
+            ]
+        );
+
+        for aid in &all_emitted {
+            if matches!(
+                aid.as_str(),
+                "continue_current" | "enter_market" | "restart" | "resolve_desecration_roll"
+            ) || aid.starts_with("buy_")
+                || aid.starts_with("reveal_well_")
+                || aid.starts_with("abyssal_echoes_reveal_")
+                || aid.starts_with("sinistral_coronation_")
+                || aid.starts_with("dextral_coronation_")
+                || matches!(
+                    aid.as_str(),
+                    "greater_sinistral_annul" | "greater_dextral_annul"
+                )
+            {
+                continue;
+            }
+            let icons = resolve_action_icons_for_class(aid, "Ring", &currency_icons, None);
+            assert!(
+                !icons.is_empty(),
+                "emitted action `{aid}` failed icon resolution"
+            );
+            let norm = normalize_sim_action_id(aid);
+            assert!(
+                sim_action_ids.contains(norm.as_ref()),
+                "emitted action `{aid}` (normalized `{norm}`) missing from simulator.rs build_all_sim_actions"
+            );
+        }
+    }
+
+    #[test]
+    fn concretize_goal_item_catalysing_exalt_applies_5x_catalyst_weight_mult() {
+        use poe2_solver::ModTierSpec;
+
+        // 1-of-2 equal-weight Prefix goal:
+        // - Group 10: Flesh catalyst tag (5x under Flesh Catalyst)
+        // - Group 20: No catalyst tag (1x)
+        // - Group 30: Suffix already on item (so both sides are open -> Sinistral is emitted too)
+        let flesh_tag = CatalystKind::Life.tag_bit();
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                slot: AffixSlot::Prefix,
+                name_en: "Life Goal".to_owned(),
+                name_ru: "Здоровье".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![10],
+                tag_mask: flesh_tag,
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                slot: AffixSlot::Prefix,
+                name_en: "Plain Goal".to_owned(),
+                name_ru: "Обычный мод".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![20],
+                tag_mask: 0,
+            },
+            ModFamilySpec {
+                mod_group: 30,
+                slot: AffixSlot::Suffix,
+                name_en: "Base Suffix".to_owned(),
+                name_ru: "Суффикс".to_owned(),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![30],
+                tag_mask: 0,
+            },
+        ];
+
+        let goal = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: Vec::new(),
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+            }],
+        };
+
+        let s1 = AffixId::new(1).unwrap();
+        let start_key = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [s1, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let cur_affs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: s1,
+                mod_group: 30,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Suffix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            goal: goal.clone(),
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            entry_bases: Vec::new(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affs,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_catalysing: true,
+            catalyst_weight_mult: 5.0,
+            allow_hinekora_lock: false,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: true,
+        };
+        let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default())
+            .expect("build catalysing graph");
+
+        let mut solver_family_by_group = HashMap::new();
+        let mut max_std_ilvl = HashMap::new();
+        for (i, f) in families.iter().enumerate() {
+            solver_family_by_group.insert(f.mod_group, i);
+            max_std_ilvl.insert(f.mod_group, 1);
+        }
+        let ctx = SimContext {
+            item_class_id: "Ring",
+            base_id: 1,
+            base_name_en: "Ring".to_owned(),
+            base_name_ru: "Кольцо".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: WandCatalogDto {
+                item_class_id: "Ring".to_owned(),
+                item_class_name_en: "Ring".to_owned(),
+                item_class_name_ru: "Кольцо".to_owned(),
+                trade_category: "accessory.ring".to_owned(),
+                bases: Vec::new(),
+                families: Vec::new(),
+                currencies: Vec::new(),
+                divine_to_exalted: 100.0,
+                unknown_weight_tiers: 0,
+            },
+            solver_families: families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: HashMap::new(),
+            goal,
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group: HashMap::new(),
+            solver_family_by_group,
+            max_std_ilvl,
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: false,
+                allow_catalysing: true,
+                keep_base: true,
+            },
+        };
+
+        let prev = vec![ConcreteAffix {
+            abstract_id: AffixId::EMPTY,
+            slot: AffixSlot::Suffix,
+            mod_group: 30,
+            tier: 1,
+            rolled_value: None,
+            provenance: Provenance::Normal,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        }];
+
+        for target_aid in [
+            "catalysing_flesh_catalyst_exalt",
+            "catalysing_sinistral_flesh_catalyst_exalt",
+        ] {
+            let act_idx = (0..built.graph.actions.len())
+                .find(|&ai| built.action_id(ai) == Some(target_aid))
+                .unwrap_or_else(|| panic!("expected action `{target_aid}` in graph"));
+            let mut rng = SplitMix64::from_seed(0xC0FF_EE42);
+            let trials = 6_000usize;
+            let mut hits_cat = 0usize;
+            for _ in 0..trials {
+                let (_, out) = concretize_goal_item(
+                    &prev,
+                    Rarity::Rare,
+                    act_idx,
+                    None,
+                    None,
+                    &built,
+                    &pool,
+                    &ctx,
+                    &mut rng,
+                );
+                if out.iter().any(|a| a.mod_group == 10) {
+                    hits_cat += 1;
+                } else {
+                    assert!(out.iter().any(|a| a.mod_group == 20));
+                }
+            }
+            let ratio = hits_cat as f64 / trials as f64;
+            // Exact theoretical probability = 5 / 6 = 0.8333... (NOT 0.50!).
+            assert!(
+                (ratio - (5.0 / 6.0)).abs() < 0.025,
+                "`{target_aid}` expected ~5/6 (0.8333), got {ratio:.4} ({hits_cat}/{trials})"
+            );
+        }
+    }
+
+    #[test]
+    fn concretize_goal_item_well_of_souls_preserves_lich_conditional_distribution() {
+        use poe2_solver::ModTierSpec;
+
+        // Exact analytical check first:
+        // 10 equal-weight Suffix Desecration families:
+        //   - idx 0: Ulaman Lich goal (`p_win = 1.0`)
+        //   - idx 1: Non-Lich goal (`p_win = 1.0`)
+        //   - idx 2..10: 8 non-Lich junk (`p_win = 0.0`)
+        // Under Ulaman Lich: Slot 1 is ALWAYS idx 0; idx 1 appears in slots 2-3 with prob 2/9
+        // and splits 50/50 when both appear -> P(idx 0 | GOAL) = 8/9, P(idx 1 | GOAL) = 1/9!
+        let weights_10 = [100.0; 10];
+        let mut is_lich_10 = [false; 10];
+        is_lich_10[0] = true;
+        let mut p_win_10 = [0.0; 10];
+        p_win_10[0] = 1.0;
+        p_win_10[1] = 1.0;
+
+        let probs_lich =
+            compute_desecration_goal_family_probs(&weights_10, &is_lich_10, &p_win_10, false);
+        assert!((probs_lich[0] - (8.0 / 9.0)).abs() < 1e-12);
+        assert!((probs_lich[1] - (1.0 / 9.0)).abs() < 1e-12);
+
+        let probs_lich_echo =
+            compute_desecration_goal_family_probs(&weights_10, &is_lich_10, &p_win_10, true);
+        let sum_echo = probs_lich_echo[0] + probs_lich_echo[1];
+        assert!(((probs_lich_echo[0] / sum_echo) - (8.0 / 9.0)).abs() < 1e-12);
+        assert!(((probs_lich_echo[1] / sum_echo) - (1.0 / 9.0)).abs() < 1e-12);
+
+        let probs_plain =
+            compute_desecration_goal_family_probs(&weights_10, &[false; 10], &p_win_10, false);
+        assert!((probs_plain[0] - probs_plain[1]).abs() < 1e-12);
+
+        // End-to-end `concretize_goal_item` test against a real `BuiltWandGraph` with
+        // `PendingDesecrate { bone: Preserved, lich: Ulaman }` and `reveal_well_suffix_ulaman`
+        // + `abyssal_echoes_reveal_suffix_ulaman`!
+        let mut families: Vec<ModFamilySpec> = (1u16..=10u16)
+            .map(|mg| ModFamilySpec {
+                mod_group: mg,
+                slot: AffixSlot::Suffix,
+                name_en: format!("Desec Suffix {mg}"),
+                name_ru: format!("Суффикс {mg}"),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    lich_target: if mg == 1 {
+                        LichTarget::Ulaman
+                    } else {
+                        LichTarget::None
+                    },
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![mg],
+                tag_mask: 0,
+            })
+            .collect();
+        families.push(ModFamilySpec {
+            mod_group: 99,
+            slot: AffixSlot::Prefix,
+            name_en: "Existing Prefix".to_owned(),
+            name_ru: "Префикс".to_owned(),
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: Vec::new(),
+            }],
+            exclusion_groups: vec![99],
+            tag_mask: 0,
+        });
+
+        let goal = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: Vec::new(),
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![
+                    ModRequirement {
+                        mod_group: 1,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 2,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+            }],
+        };
+
+        let make_pool = |lich: LichTarget| {
+            let p1 = AffixId::new(1).unwrap();
+            let s1 = AffixId::new(2).unwrap();
+            let start_key = ItemKey::new(
+                [p1, AffixId::EMPTY, AffixId::EMPTY],
+                [s1, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            );
+            let cur_affs = vec![
+                AffixDef::EMPTY,
+                AffixDef {
+                    id: p1,
+                    mod_group: 99,
+                    tier: 1,
+                    ilvl: 1,
+                    slot: AffixSlot::Prefix,
+                    locked: false,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    tag_mask: 0,
+                    roll_class: 0,
+                },
+                AffixDef {
+                    id: s1,
+                    mod_group: 0,
+                    tier: 0,
+                    ilvl: 1,
+                    slot: AffixSlot::Suffix,
+                    locked: false,
+                    provenance: Provenance::Desecrated,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Preserved,
+                        lich,
+                    },
+                    tag_mask: 0,
+                    roll_class: 0,
+                },
+            ];
+            CraftPool {
+                base_id: 1,
+                item_ilvl: 82,
+                goal: goal.clone(),
+                families: families.clone(),
+                essences: Vec::new(),
+                prices: CurrencyPriceTable::default(),
+                entry_bases: Vec::new(),
+                current_item: Some(start_key),
+                current_item_affixes: cur_affs,
+                rule_profile: RuleProfile::Patch05,
+                greater_magic_min_ilvl: 44,
+                perfect_magic_min_ilvl: 70,
+                greater_exalt_min_ilvl: 35,
+                perfect_exalt_min_ilvl: 50,
+                allow_homogenising: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                catalyst_weight_mult: 5.0,
+                allow_hinekora_lock: false,
+                allow_legacy_omens: false,
+                allow_lich_omens: true,
+                has_rerollable_implicit: false,
+                allow_astrids_creativity: false,
+                keep_base: true,
+            }
+        };
+
+        let mut solver_family_by_group = HashMap::new();
+        let mut max_desec_ilvl = HashMap::new();
+        for (i, f) in families.iter().enumerate() {
+            solver_family_by_group.insert(f.mod_group, i);
+            if f.slot == AffixSlot::Suffix {
+                max_desec_ilvl.insert((f.mod_group, slot_code(AffixSlot::Suffix)), 1);
+            }
+        }
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: WandCatalogDto {
+                item_class_id: "Wand".to_owned(),
+                item_class_name_en: "Wand".to_owned(),
+                item_class_name_ru: "Жезл".to_owned(),
+                trade_category: "weapon.wand".to_owned(),
+                bases: Vec::new(),
+                families: Vec::new(),
+                currencies: Vec::new(),
+                divine_to_exalted: 100.0,
+                unknown_weight_tiers: 0,
+            },
+            solver_families: families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: HashMap::new(),
+            goal: goal.clone(),
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group: HashMap::new(),
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl,
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                keep_base: true,
+            },
+        };
+
+        // 1. With LichTarget::Ulaman -> ~8/9 (~88.9%) for mod_group 1 on BOTH plain reveal & Echo!
+        let lich_pool = make_pool(LichTarget::Ulaman);
+        let lich_built =
+            build_wand_craft_graph(&lich_pool, &CraftSolveConfig::default()).expect("lich graph");
+        let prev_lich = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 99,
+                tier: 1,
+                rolled_value: None,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 0,
+                tier: 0,
+                rolled_value: None,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::Ulaman,
+                },
+            },
+        ];
+
+        for target_aid in [
+            "reveal_well_suffix_ulaman",
+            "abyssal_echoes_reveal_suffix_ulaman",
+        ] {
+            let act_idx = (0..lich_built.graph.actions.len())
+                .find(|&ai| lich_built.action_id(ai) == Some(target_aid))
+                .unwrap_or_else(|| panic!("expected `{target_aid}` in lich graph"));
+            let mut rng = SplitMix64::from_seed(0xDEC0_DE77);
+            let trials = 6_000usize;
+            let mut hits_ulaman = 0usize;
+            for _ in 0..trials {
+                let (_, out) = concretize_goal_item(
+                    &prev_lich,
+                    Rarity::Rare,
+                    act_idx,
+                    None,
+                    None,
+                    &lich_built,
+                    &lich_pool,
+                    &ctx,
+                    &mut rng,
+                );
+                if out.iter().any(|a| a.mod_group == 1) {
+                    hits_ulaman += 1;
+                } else {
+                    assert!(out.iter().any(|a| a.mod_group == 2));
+                }
+            }
+            let ratio = hits_ulaman as f64 / trials as f64;
+            assert!(
+                (ratio - (8.0 / 9.0)).abs() < 0.025,
+                "`{target_aid}` expected ~8/9 (0.8889), got {ratio:.4} ({hits_ulaman}/{trials})"
+            );
+        }
+
+        // 2. Without Lich (`LichTarget::None`) -> symmetric ~50/50!
+        let plain_pool = make_pool(LichTarget::None);
+        let plain_built =
+            build_wand_craft_graph(&plain_pool, &CraftSolveConfig::default()).expect("plain graph");
+        let prev_plain = vec![
+            prev_lich[0].clone(),
+            ConcreteAffix {
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::None,
+                },
+                ..prev_lich[1].clone()
+            },
+        ];
+        let plain_act_idx = (0..plain_built.graph.actions.len())
+            .find(|&ai| plain_built.action_id(ai) == Some("reveal_well_suffix"))
+            .expect("expected `reveal_well_suffix` in plain graph");
+        let mut rng = SplitMix64::from_seed(0xDEC0_DE88);
+        let trials = 6_000usize;
+        let mut hits_1 = 0usize;
+        for _ in 0..trials {
+            let (_, out) = concretize_goal_item(
+                &prev_plain,
+                Rarity::Rare,
+                plain_act_idx,
+                None,
+                None,
+                &plain_built,
+                &plain_pool,
+                &ctx,
+                &mut rng,
+            );
+            if out.iter().any(|a| a.mod_group == 1) {
+                hits_1 += 1;
+            }
+        }
+        let ratio_plain = hits_1 as f64 / trials as f64;
+        assert!(
+            (ratio_plain - 0.5).abs() < 0.03,
+            "`reveal_well_suffix` without Lich expected ~0.50, got {ratio_plain:.4} ({hits_1}/{trials})"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn well_of_souls_replay_concretizes_exact_policy_chosen_outcome_including_echo_reroll() {
+        use poe2_solver::{ModTierSpec, StrategyKind, solve_wand_craft_with_policies};
+
+        let mut families: Vec<ModFamilySpec> = (1u16..=10u16)
+            .map(|mg| ModFamilySpec {
+                mod_group: mg,
+                slot: AffixSlot::Suffix,
+                name_en: format!("Desec Suffix {mg}"),
+                name_ru: format!("Суффикс {mg}"),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    lich_target: if mg == 1 {
+                        LichTarget::Ulaman
+                    } else {
+                        LichTarget::None
+                    },
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![mg],
+                tag_mask: 0,
+            })
+            .collect();
+        families.push(ModFamilySpec {
+            mod_group: 99,
+            slot: AffixSlot::Prefix,
+            name_en: "Existing Prefix".to_owned(),
+            name_ru: "Префикс".to_owned(),
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: Vec::new(),
+            }],
+            exclusion_groups: vec![99],
+            tag_mask: 0,
+        });
+
+        let goal = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: Vec::new(),
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![
+                    ModRequirement {
+                        mod_group: 1,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 2,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+            }],
+        };
+
+        let make_pool = |lich: LichTarget| {
+            let p1 = AffixId::new(1).unwrap();
+            let s1 = AffixId::new(2).unwrap();
+            let start_key = ItemKey::new(
+                [p1, AffixId::EMPTY, AffixId::EMPTY],
+                [s1, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            );
+            let cur_affs = vec![
+                AffixDef::EMPTY,
+                AffixDef {
+                    id: p1,
+                    mod_group: 99,
+                    tier: 1,
+                    ilvl: 1,
+                    slot: AffixSlot::Prefix,
+                    locked: false,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    tag_mask: 0,
+                    roll_class: 0,
+                },
+                AffixDef {
+                    id: s1,
+                    mod_group: 0,
+                    tier: 0,
+                    ilvl: 1,
+                    slot: AffixSlot::Suffix,
+                    locked: false,
+                    provenance: Provenance::Desecrated,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Preserved,
+                        lich,
+                    },
+                    tag_mask: 0,
+                    roll_class: 0,
+                },
+            ];
+            CraftPool {
+                base_id: 1,
+                item_ilvl: 82,
+                goal: goal.clone(),
+                families: families.clone(),
+                essences: Vec::new(),
+                prices: CurrencyPriceTable::default(),
+                entry_bases: Vec::new(),
+                current_item: Some(start_key),
+                current_item_affixes: cur_affs,
+                rule_profile: RuleProfile::Patch05,
+                greater_magic_min_ilvl: 44,
+                perfect_magic_min_ilvl: 70,
+                greater_exalt_min_ilvl: 35,
+                perfect_exalt_min_ilvl: 50,
+                allow_homogenising: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                catalyst_weight_mult: 5.0,
+                allow_hinekora_lock: false,
+                allow_legacy_omens: false,
+                allow_lich_omens: true,
+                has_rerollable_implicit: false,
+                allow_astrids_creativity: false,
+                keep_base: true,
+            }
+        };
+
+        let mut solver_family_by_group = HashMap::new();
+        let mut max_desec_ilvl = HashMap::new();
+        for (i, f) in families.iter().enumerate() {
+            solver_family_by_group.insert(f.mod_group, i);
+            if f.slot == AffixSlot::Suffix {
+                max_desec_ilvl.insert((f.mod_group, slot_code(AffixSlot::Suffix)), 1);
+            }
+        }
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: WandCatalogDto {
+                item_class_id: "Wand".to_owned(),
+                item_class_name_en: "Wand".to_owned(),
+                item_class_name_ru: "Жезл".to_owned(),
+                trade_category: "weapon.wand".to_owned(),
+                bases: Vec::new(),
+                families: Vec::new(),
+                currencies: Vec::new(),
+                divine_to_exalted: 100.0,
+                unknown_weight_tiers: 0,
+            },
+            solver_families: families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: HashMap::new(),
+            goal: goal.clone(),
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group: HashMap::new(),
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl,
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                keep_base: true,
+            },
+        };
+
+        let cfg = CraftSolveConfig {
+            mc_rollouts: 50,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // 1. Ulaman Lich + equal-weight normal goal: policy ALWAYS breaks ties toward idx 0 (Ulaman Lich).
+        //    Running actual `sim_step_transition` + `concretize_goal_item` 1000x MUST render Lich 100%!
+        let lich_pool = make_pool(LichTarget::Ulaman);
+        let lich_bundle =
+            solve_wand_craft_with_policies(&lich_pool, &cfg, None).expect("lich solve");
+        let lich_solved = &lich_bundle.policies[&StrategyKind::Cheapest];
+        let lich_built = &lich_bundle.built;
+        let lich_state = (0..lich_built.graph.num_states())
+            .find(|&s| {
+                let (a_start, a_end) = lich_built.graph.state_action_range(s);
+                ((a_start as usize)..(a_end as usize))
+                    .any(|ai| lich_built.action_id(ai) == Some("reveal_well_suffix_ulaman"))
+            })
+            .expect("expected pending desecration state");
+        let prev_lich = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 99,
+                tier: 1,
+                rolled_value: None,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 0,
+                tier: 0,
+                rolled_value: None,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::Ulaman,
+                },
+            },
+        ];
+
+        for target_aid in [
+            "reveal_well_suffix_ulaman",
+            "abyssal_echoes_reveal_suffix_ulaman",
+        ] {
+            let (a_start, a_end) = lich_built.graph.state_action_range(lich_state);
+            let act_idx = ((a_start as usize)..(a_end as usize))
+                .find(|&ai| lich_built.action_id(ai) == Some(target_aid))
+                .unwrap_or_else(|| panic!("expected `{target_aid}` on pending state"));
+            let mut tr_rng = SplitMix64::from_seed(0xDEC0_1001);
+            let mut disp_rng = SplitMix64::from_seed(0xDEC0_2002);
+            for trial in 0..1_000usize {
+                let step =
+                    sim_step_transition(lich_built, lich_solved, lich_state, act_idx, &mut tr_rng);
+                assert!(
+                    lich_built.graph.is_goal[step.next_state],
+                    "`{target_aid}` trial {trial} must reach GOAL_STATE"
+                );
+                let out_idx = step
+                    .chosen_desec_outcome_idx
+                    .expect("DesecrationChoose3* must record chosen outcome index");
+                let chosen_target = lich_built
+                    .desecration_goal_outcome_target(act_idx, out_idx)
+                    .expect("GOAL_STATE desecration outcome must map to (mod_group, tier)");
+                assert_eq!(
+                    chosen_target,
+                    (1, 1),
+                    "policy must pick Ulaman Lich T1 (idx 0) on ties"
+                );
+                let (_, out) = concretize_goal_item(
+                    &prev_lich,
+                    Rarity::Rare,
+                    act_idx,
+                    Some(chosen_target),
+                    None,
+                    lich_built,
+                    &lich_pool,
+                    &ctx,
+                    &mut disp_rng,
+                );
+                let groups: Vec<u16> = out.iter().map(|a| a.mod_group).collect();
+                assert!(
+                    groups.contains(&1),
+                    "`{target_aid}` trial {trial} concretized wrong mod (must be 100% Ulaman Lich): {groups:?}"
+                );
+            }
+        }
+
+        // 2. Non-Lich Echo reroll (`abyssal_echoes_reveal_suffix`): verify BOTH first-roll wins AND
+        //    Echo-reroll wins (`used_echo_reroll == true`) ALWAYS concretize the exact mod chosen on
+        //    the winning roll!
+        let plain_pool = make_pool(LichTarget::None);
+        let plain_bundle =
+            solve_wand_craft_with_policies(&plain_pool, &cfg, None).expect("plain solve");
+        let plain_built = &plain_bundle.built;
+        let plain_state = (0..plain_built.graph.num_states())
+            .find(|&s| {
+                let (a_start, a_end) = plain_built.graph.state_action_range(s);
+                ((a_start as usize)..(a_end as usize))
+                    .any(|ai| plain_built.action_id(ai) == Some("abyssal_echoes_reveal_suffix"))
+            })
+            .expect("expected plain pending desecration state");
+        let (p_start, p_end) = plain_built.graph.state_action_range(plain_state);
+        let echo_act_idx = ((p_start as usize)..(p_end as usize))
+            .find(|&ai| plain_built.action_id(ai) == Some("abyssal_echoes_reveal_suffix"))
+            .expect("expected `abyssal_echoes_reveal_suffix`");
+        let mut echo_solved = plain_bundle.policies[&StrategyKind::Cheapest].clone();
+        // Ensure a finite Echo threshold between GOAL (0.0) and any miss (> 0.0) so misses reroll.
+        let min_miss_v = plain_built
+            .graph
+            .action_outcomes(&plain_built.graph.actions[echo_act_idx])
+            .iter()
+            .filter(|o| !plain_built.graph.is_goal[o.next_state as usize])
+            .map(|o| echo_solved.values[o.next_state as usize])
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_miss_v > 0.0,
+            "miss states must have strictly positive cost-to-go"
+        );
+        if echo_solved.echo_thresholds.len() <= plain_state {
+            echo_solved
+                .echo_thresholds
+                .resize(plain_state + 1, f64::INFINITY);
+        }
+        echo_solved.echo_thresholds[plain_state] = if min_miss_v.is_finite() {
+            min_miss_v * 0.5
+        } else {
+            1.0
+        };
+        let prev_plain = vec![
+            prev_lich[0].clone(),
+            ConcreteAffix {
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::None,
+                },
+                ..prev_lich[1].clone()
+            },
+        ];
+
+        let mut tr_rng = SplitMix64::from_seed(0xDEC0_3003);
+        let mut disp_rng = SplitMix64::from_seed(0xDEC0_4004);
+        let mut saw_echo_reroll_win = false;
+        let mut saw_mg1 = false;
+        let mut saw_mg2 = false;
+        for trial in 0..1_000usize {
+            let step = sim_step_transition(
+                plain_built,
+                &echo_solved,
+                plain_state,
+                echo_act_idx,
+                &mut tr_rng,
+            );
+            if !plain_built.graph.is_goal[step.next_state] {
+                continue;
+            }
+            let out_idx = step
+                .chosen_desec_outcome_idx
+                .expect("Echo reveal must record chosen outcome index");
+            let (chosen_mg, chosen_tier) = plain_built
+                .desecration_goal_outcome_target(echo_act_idx, out_idx)
+                .expect("GOAL_STATE Echo outcome must map to (mod_group, tier)");
+            assert!(chosen_mg == 1 || chosen_mg == 2);
+            assert_eq!(chosen_tier, 1);
+            if step.used_echo_reroll {
+                saw_echo_reroll_win = true;
+            }
+            if chosen_mg == 1 {
+                saw_mg1 = true;
+            } else {
+                saw_mg2 = true;
+            }
+            let (_, out) = concretize_goal_item(
+                &prev_plain,
+                Rarity::Rare,
+                echo_act_idx,
+                Some((chosen_mg, chosen_tier)),
+                None,
+                plain_built,
+                &plain_pool,
+                &ctx,
+                &mut disp_rng,
+            );
+            let groups: Vec<u16> = out.iter().map(|a| a.mod_group).collect();
+            assert!(
+                groups.contains(&chosen_mg),
+                "Echo trial {trial} (reroll={}) expected exact chosen mod_group {chosen_mg}, got: {groups:?}",
+                step.used_echo_reroll
+            );
+        }
+        assert!(
+            saw_echo_reroll_win,
+            "test must exercise at least one Echo-reroll win"
+        );
+        assert!(
+            saw_mg1 && saw_mg2,
+            "test must exercise both winning families across trials"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn well_of_souls_replay_preserves_exact_chosen_tier_within_same_family_plain_and_echo() {
+        use poe2_solver::{ModTierSpec, StrategyKind, solve_wand_craft_with_policies};
+
+        // Family 1 has TWO equal-weight tiers (T1 and T2) that BOTH reach `GOAL_STATE`.
+        // Families 2..=10 are equal-weight miss suffixes so Choose-1-of-3 produces T1-only,
+        // T2-only, both-tiers, and miss draws (triggering Echo rerolls).
+        let mut families: Vec<ModFamilySpec> = vec![ModFamilySpec {
+            mod_group: 1,
+            slot: AffixSlot::Suffix,
+            name_en: "Goal Suffix".to_owned(),
+            name_ru: "Целевой суффикс".to_owned(),
+            tiers: vec![
+                ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                },
+                ModTierSpec {
+                    tier: 2,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                },
+            ],
+            exclusion_groups: vec![1],
+            tag_mask: 0,
+        }];
+        for mg in 2u16..=10u16 {
+            families.push(ModFamilySpec {
+                mod_group: mg,
+                slot: AffixSlot::Suffix,
+                name_en: format!("Miss Suffix {mg}"),
+                name_ru: format!("Мимо суффикс {mg}"),
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: Vec::new(),
+                }],
+                exclusion_groups: vec![mg],
+                tag_mask: 0,
+            });
+        }
+        families.push(ModFamilySpec {
+            mod_group: 99,
+            slot: AffixSlot::Prefix,
+            name_en: "Existing Prefix".to_owned(),
+            name_ru: "Префикс".to_owned(),
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: Vec::new(),
+            }],
+            exclusion_groups: vec![99],
+            tag_mask: 0,
+        });
+
+        let goal = GoalSpec {
+            allowed_bases: Vec::new(),
+            required: vec![ModRequirement {
+                mod_group: 1,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+        };
+
+        let p1 = AffixId::new(1).unwrap();
+        let s1 = AffixId::new(2).unwrap();
+        let start_key = ItemKey::new(
+            [p1, AffixId::EMPTY, AffixId::EMPTY],
+            [s1, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let cur_affs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: p1,
+                mod_group: 99,
+                tier: 1,
+                ilvl: 1,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+            AffixDef {
+                id: s1,
+                mod_group: 0,
+                tier: 0,
+                ilvl: 1,
+                slot: AffixSlot::Suffix,
+                locked: false,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::None,
+                },
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            goal: goal.clone(),
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            entry_bases: Vec::new(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affs,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_hinekora_lock: false,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            keep_base: true,
+        };
+
+        let mut solver_family_by_group = HashMap::new();
+        let mut max_desec_ilvl = HashMap::new();
+        for (i, f) in families.iter().enumerate() {
+            solver_family_by_group.insert(f.mod_group, i);
+            if f.slot == AffixSlot::Suffix {
+                max_desec_ilvl.insert((f.mod_group, slot_code(AffixSlot::Suffix)), 1);
+            }
+        }
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: WandCatalogDto {
+                item_class_id: "Wand".to_owned(),
+                item_class_name_en: "Wand".to_owned(),
+                item_class_name_ru: "Жезл".to_owned(),
+                trade_category: "weapon.wand".to_owned(),
+                bases: Vec::new(),
+                families: Vec::new(),
+                currencies: Vec::new(),
+                divine_to_exalted: 100.0,
+                unknown_weight_tiers: 0,
+            },
+            solver_families: families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: HashMap::new(),
+            goal,
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group: HashMap::new(),
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl,
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                keep_base: true,
+            },
+        };
+
+        let cfg = CraftSolveConfig {
+            mc_rollouts: 50,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let bundle = solve_wand_craft_with_policies(&pool, &cfg, None).expect("solve");
+        let built = &bundle.built;
+        let pending_state = (0..built.graph.num_states())
+            .find(|&s| {
+                let (a_start, a_end) = built.graph.state_action_range(s);
+                ((a_start as usize)..(a_end as usize))
+                    .any(|ai| built.action_id(ai) == Some("reveal_well_suffix"))
+            })
+            .expect("expected pending desecration state");
+
+        let (a_start, a_end) = built.graph.state_action_range(pending_state);
+        let plain_act_idx = ((a_start as usize)..(a_end as usize))
+            .find(|&ai| built.action_id(ai) == Some("reveal_well_suffix"))
+            .expect("expected `reveal_well_suffix`");
+        let echo_act_idx = ((a_start as usize)..(a_end as usize))
+            .find(|&ai| built.action_id(ai) == Some("abyssal_echoes_reveal_suffix"))
+            .expect("expected `abyssal_echoes_reveal_suffix`");
+
+        let mut solved = bundle.policies[&StrategyKind::Cheapest].clone();
+        let min_miss_v = built
+            .graph
+            .action_outcomes(&built.graph.actions[echo_act_idx])
+            .iter()
+            .filter(|o| !built.graph.is_goal[o.next_state as usize])
+            .map(|o| solved.values[o.next_state as usize])
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_miss_v > 0.0,
+            "miss states must have strictly positive cost-to-go"
+        );
+        if solved.echo_thresholds.len() <= pending_state {
+            solved
+                .echo_thresholds
+                .resize(pending_state + 1, f64::INFINITY);
+        }
+        solved.echo_thresholds[pending_state] = if min_miss_v.is_finite() {
+            min_miss_v * 0.5
+        } else {
+            1.0
+        };
+
+        let prev = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 99,
+                tier: 1,
+                rolled_value: None,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 0,
+                tier: 0,
+                rolled_value: None,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+
+        for (label, act_idx, expect_echo_reroll, seed_tr, seed_disp) in [
+            ("plain_well", plain_act_idx, false, 0x71E2_1001, 0x71E2_2002),
+            ("echo_well", echo_act_idx, true, 0x71E2_3003, 0x71E2_4004),
+        ] {
+            let mut tr_rng = SplitMix64::from_seed(seed_tr);
+            let mut disp_rng = SplitMix64::from_seed(seed_disp);
+            let mut wins = 0usize;
+            let mut t1_wins = 0usize;
+            let mut t2_wins = 0usize;
+            let mut echo_reroll_wins = 0usize;
+            let mut attempts = 0usize;
+            while wins < 1_000 {
+                attempts += 1;
+                assert!(
+                    attempts < 50_000,
+                    "`{label}` failed to collect 1000 wins within 50k trials"
+                );
+                let step = sim_step_transition(built, &solved, pending_state, act_idx, &mut tr_rng);
+                if !built.graph.is_goal[step.next_state] {
+                    continue;
+                }
+                wins += 1;
+                if step.used_echo_reroll {
+                    echo_reroll_wins += 1;
+                }
+                let out_idx = step
+                    .chosen_desec_outcome_idx
+                    .expect("DesecrationChoose3* must record chosen outcome index");
+                let target = built
+                    .desecration_goal_outcome_target(act_idx, out_idx)
+                    .expect("GOAL_STATE Well outcome must map to exact (mod_group, tier)");
+                let (chosen_mg, chosen_tier) = target;
+                assert_eq!(chosen_mg, 1, "`{label}` unexpected winning mod_group");
+                assert!(
+                    chosen_tier == 1 || chosen_tier == 2,
+                    "`{label}` expected exact tier 1 or 2, got {chosen_tier}"
+                );
+                if chosen_tier == 1 {
+                    t1_wins += 1;
+                } else {
+                    t2_wins += 1;
+                }
+                let (_, out) = concretize_goal_item(
+                    &prev,
+                    Rarity::Rare,
+                    act_idx,
+                    Some(target),
+                    None,
+                    built,
+                    &pool,
+                    &ctx,
+                    &mut disp_rng,
+                );
+                let desec_aff = out
+                    .iter()
+                    .find(|a| a.provenance == Provenance::Desecrated)
+                    .expect("concretized item must contain the revealed Desecrated affix");
+                assert_eq!(
+                    (desec_aff.mod_group, desec_aff.tier),
+                    (chosen_mg, chosen_tier),
+                    "`{label}` win #{wins} (reroll={}) expected exact ({chosen_mg}, T{chosen_tier}), got ({}, T{})",
+                    step.used_echo_reroll,
+                    desec_aff.mod_group,
+                    desec_aff.tier
+                );
+            }
+            assert!(
+                t1_wins > 0 && t2_wins > 0,
+                "`{label}` must exercise both T1 ({t1_wins}) and T2 ({t2_wins}) wins"
+            );
+            if expect_echo_reroll {
+                assert!(
+                    echo_reroll_wins > 0,
+                    "`{label}` must exercise Echo-reroll wins"
+                );
+            }
+        }
     }
 }

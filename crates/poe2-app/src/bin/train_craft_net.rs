@@ -306,6 +306,7 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         allow_catalysing: item_class == "Ring" || item_class == "Amulet",
         allow_legacy_omens: false,
         allow_astrids_creativity: false,
+        keep_base: false,
         auto_ilvl: false,
         auto_base: false,
         check_trade_bases: false,

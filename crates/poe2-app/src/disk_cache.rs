@@ -26,7 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-const P2SC_VERSION: u32 = 1;
+// v2: Phase 1 solver upgrades (stacked Omens, keep_base, Quiver Lich Omens).
+const P2SC_VERSION: u32 = 2;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1169,6 +1170,8 @@ mod tests {
             seed: Some(12345),
             max_steps_per_run: Some(200),
             cached_solve_id: Some(solve_id),
+            keep_base: false,
+            allow_catalysing: true,
         };
         let sim_orig = run_strategy_simulation_cached(
             &sim_req,

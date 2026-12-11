@@ -2577,7 +2577,7 @@ async fn prepare_solve_with_trade(
     let (mut sel_opt, phase1_err) = match phase1_res {
         Ok(s) => (Some(s), None),
         Err(err) => {
-            if !req.check_trade_bases {
+            if !req.check_trade_bases || req.keep_base {
                 return Err(err);
             }
             (None, Some(err))
@@ -2679,7 +2679,7 @@ async fn prepare_solve_with_trade(
                 .collect()
         };
 
-    if req.check_trade_bases {
+    if req.check_trade_bases && !req.keep_base {
         if let Some(prog) = solve_progress {
             prog.set(SolveProgressShared::STAGE_TRADE, 0, 1, 22);
         }
@@ -3826,8 +3826,14 @@ async fn handle_simulator_step(
 #[allow(clippy::too_many_lines)]
 async fn handle_simulator_test_strategy(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<SimStrategyRequest>,
+    Json(mut req): Json<SimStrategyRequest>,
 ) -> Result<Json<SimStrategyResponse>, AppError> {
+    if req.keep_base {
+        req.solve_request.keep_base = true;
+    }
+    if !req.allow_catalysing {
+        req.solve_request.allow_catalysing = false;
+    }
     // Fast cached path: reuse `cached.built` + `cached.policies[strategy_kind]` + self-contained
     // `cached.data_snapshot` directly without rebuilding/re-solving the graph.
     // `SingleTrace` stays permit-free; parallel `Batch` acquires `solve_semaphore` so a 200-run
@@ -5799,6 +5805,8 @@ mod trade_preview_tests {
             seed: Some(77),
             max_steps_per_run: Some(64),
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
+            keep_base: false,
+            allow_catalysing: true,
         };
         let single_out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -5816,6 +5824,8 @@ mod trade_preview_tests {
             seed: Some(77),
             max_steps_per_run: Some(64),
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
+            keep_base: false,
+            allow_catalysing: true,
         };
         let mut batch_handle = tokio::spawn(handle_simulator_test_strategy(
             State(Arc::clone(&state)),

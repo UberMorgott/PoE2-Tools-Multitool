@@ -109,6 +109,7 @@ pub enum SolverError {
     InvalidInput(&'static str),
     ScratchTooSmall,
     GoalUnreachable,
+    SearchLimitReached,
     UnboundedSalvageCycle,
     ImproperPolicy,
     NonConverged,
@@ -121,6 +122,12 @@ impl fmt::Display for SolverError {
             Self::InvalidInput(msg) => write!(f, "invalid solver input: {msg}"),
             Self::ScratchTooSmall => write!(f, "pre-allocated scratch buffer is too small"),
             Self::GoalUnreachable => write!(f, "goal state is unreachable with probability 1"),
+            Self::SearchLimitReached => {
+                write!(
+                    f,
+                    "graph search limit reached before finding a path to goal; increase max_states"
+                )
+            }
             Self::UnboundedSalvageCycle => {
                 write!(f, "unbounded negative-cost salvage/restart cycle detected")
             }

@@ -667,6 +667,13 @@ Item Level: 82\r\n\
         !unreach_msg.contains("solver error:") && unreach_msg.contains("Не удалось"),
         "expected Russian SolverError::GoalUnreachable, got: {unreach_msg}"
     );
+    let limit_msg = AppError::Solver(poe2_solver::SolverError::SearchLimitReached).to_string();
+    assert!(
+        !limit_msg.contains("solver error:")
+            && limit_msg.contains("Лимит состояний графа исчерпан")
+            && limit_msg != unreach_msg,
+        "expected distinct Russian SolverError::SearchLimitReached, got: {limit_msg}"
+    );
 
     // 9. Multi-base order independence: [Attuned, Galvanic] vs [Galvanic, Attuned] -> same best_base_id.
     let base_attuned = catalog["bases"][2]["base_id"].as_u64().unwrap();

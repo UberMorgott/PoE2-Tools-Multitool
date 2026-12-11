@@ -370,10 +370,13 @@ function buildSandboxCommonPayload() {
     goal_groups: sr?.groups ?? [],
     rule_profile: sr?.rule_profile,
     allow_legacy_omens: sr?.allow_legacy_omens ?? false,
+    allow_homogenising: sr?.allow_homogenising ?? false,
     allow_astrids_creativity: sr?.allow_astrids_creativity ?? false,
     allow_whittling: sr?.allow_whittling ?? true,
     allow_fracturing: sr?.allow_fracturing ?? true,
     allow_desecration: sr?.allow_desecration ?? true,
+    allow_catalysing: sr?.allow_catalysing ?? true,
+    keep_base: sr?.keep_base ?? false,
     white_base_price_ex: sr?.white_base_price_ex ?? null,
   };
 }
@@ -765,6 +768,8 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
         mode,
         seed: parsedSeed.value,
         cached_solve_id: props.solveResult?.solve_id ?? null,
+        keep_base: props.solveRequest.keep_base ?? false,
+        allow_catalysing: props.solveRequest.allow_catalysing ?? true,
       },
       controller.signal,
     );
@@ -826,10 +831,13 @@ watch(
       grp: props.solveRequest?.groups ?? [],
       rp: props.solveRequest?.rule_profile ?? null,
       al: props.solveRequest?.allow_legacy_omens ?? false,
+      ah: props.solveRequest?.allow_homogenising ?? false,
       as: props.solveRequest?.allow_astrids_creativity ?? false,
       aw: props.solveRequest?.allow_whittling ?? true,
       af: props.solveRequest?.allow_fracturing ?? true,
       ad: props.solveRequest?.allow_desecration ?? true,
+      ac: props.solveRequest?.allow_catalysing ?? true,
+      kb: props.solveRequest?.keep_base ?? false,
       wb: props.solveRequest?.white_base_price_ex ?? null,
     }),
   () => {
