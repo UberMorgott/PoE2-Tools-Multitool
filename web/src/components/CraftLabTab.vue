@@ -132,8 +132,28 @@ const presetName = ref('');
 
 // Solver controls
 const checkTradeBases = ref(false);
-const budget = ref(25);
+const budget = ref<number | null>(null);
 const budgetUnit = ref<'div' | 'ex'>('div');
+
+function normalizeBudget(val: number | null | undefined): number | null {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function onBudgetInput(ev: Event): void {
+  const raw = (ev.target as HTMLInputElement).value.trim();
+  if (raw === '') {
+    budget.value = null;
+    return;
+  }
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed)) {
+    budget.value = parsed;
+  }
+}
+
+function onBudgetBlur(): void {
+  budget.value = normalizeBudget(budget.value);
+}
 const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
 const allowDesecration = ref(true);
@@ -743,7 +763,7 @@ function applySorceressEndgamePreset(autoSolve = true): void {
   }
   groups.value = optReqs.length >= 2 ? [{ required_count: 1, requirements: optReqs }] : [];
   orPickingTarget.value = null;
-  budget.value = 35;
+  budget.value = null;
   if (autoSolve) void runSolve(false);
 }
 
@@ -782,7 +802,7 @@ function applyStarterPreset(autoSolve = true): void {
   required.value = reqs;
   groups.value = [];
   orPickingTarget.value = null;
-  budget.value = 10;
+  budget.value = null;
   if (autoSolve) void runSolve(false);
 }
 
@@ -891,7 +911,7 @@ function applyClassPreset(endgame: boolean, autoSolve = true): void {
   }));
   groups.value = [];
   orPickingTarget.value = null;
-  budget.value = endgame ? 30 : 10;
+  budget.value = null;
   if (autoSolve && required.value.length) {
     void runSolve(false);
   }
@@ -925,7 +945,7 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
       requirements: g.requirements.map((r) => encodePersistedModRef(r, cat)),
     })),
     check_trade_bases: checkTradeBases.value,
-    budget: budget.value,
+    budget: normalizeBudget(budget.value),
     budget_unit: budgetUnit.value,
     salvage_good_miss_ex: salvageGoodMissEx.value,
     speed_priority: speedPriority.value,
@@ -960,7 +980,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   groups.value = remapped.groups;
   orPickingTarget.value = null;
   checkTradeBases.value = Boolean(draft.check_trade_bases);
-  budget.value = Number.isFinite(draft.budget) && draft.budget > 0 ? draft.budget : 25;
+  budget.value = normalizeBudget(draft.budget);
   budgetUnit.value = draft.budget_unit === 'ex' ? 'ex' : 'div';
   salvageGoodMissEx.value =
     Number.isFinite(draft.salvage_good_miss_ex) && draft.salvage_good_miss_ex >= 0
@@ -1684,7 +1704,7 @@ async function saveCurrentPreset(): Promise<void> {
       required_count: g.required_count,
       requirements: g.requirements.map(mapReqWithKey),
     })),
-    budget: budget.value,
+    budget: normalizeBudget(budget.value),
     budget_unit: budgetUnit.value,
   });
   presetName.value = '';
@@ -1732,7 +1752,7 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
         required_count: number;
         requirements: Array<SolveModReqInput & { family_key?: string | null }>;
       }>;
-      budget?: number;
+      budget?: number | null;
       budget_unit?: 'div' | 'ex';
     };
     const fams = props.catalog?.families ?? [];
@@ -1812,7 +1832,7 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
         .filter((grp) => grp.requirements.length > 0);
       orPickingTarget.value = null;
     }
-    if (parsed.budget) budget.value = parsed.budget;
+    budget.value = normalizeBudget(parsed.budget);
     if (parsed.budget_unit) budgetUnit.value = parsed.budget_unit;
     if (unresolved > 0) {
       solveError.value = `Часть модов пресета (${unresolved}) не найдена в текущем каталоге и была пропущена.`;
@@ -1863,7 +1883,7 @@ function buildSolveRequest(): SolveRequest {
     })),
     current_item: clipItem,
     entry_offers: props.customEntryOffers,
-    budget: budget.value,
+    budget: normalizeBudget(budget.value),
     budget_unit: budgetUnit.value,
     salvage_good_miss_ex:
       Number.isFinite(salvageGoodMissEx.value) && salvageGoodMissEx.value > 0
@@ -2618,16 +2638,25 @@ function mcPct(val: number, maxVal: number): string {
   return `${Math.min(100, Math.max(0, (val / maxVal) * 100)).toFixed(1)}%`;
 }
 
+const effectiveBudget = computed<number | null>(() => normalizeBudget(budget.value));
+
+const budgetEx = computed<number | null>(() => {
+  const req = lastSolvedRequest.value;
+  if (req) {
+    const raw = normalizeBudget(req.budget);
+    if (raw === null) return null;
+    return req.budget_unit === 'ex' ? raw : raw * divRate.value;
+  }
+  const cur = effectiveBudget.value;
+  if (cur === null) return null;
+  return budgetUnit.value === 'ex' ? cur : cur * divRate.value;
+});
+
 const mcScaleMax = computed(() => {
   const mc = activeStrategy.value?.monte_carlo;
   if (!mc) return 100;
-  const budEx = budgetUnit.value === 'ex' ? budget.value : budget.value * divRate.value;
-  return Math.max(mc.p99, mc.cvar_90, budEx, 1) * 1.05;
+  return Math.max(mc.p99, mc.cvar_90, budgetEx.value ?? 0, 1) * 1.05;
 });
-
-const budgetEx = computed(() =>
-  budgetUnit.value === 'ex' ? budget.value : budget.value * divRate.value,
-);
 
 const topBreakEvens = computed(() =>
   (solveResult.value?.report.entry_break_evens ?? []).slice(0, 3),
@@ -3189,7 +3218,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 {{ paramsExpanded ? '▾' : '▸' }} ⚙ Параметры расчёта
               </span>
               <span class="muted mono" style="font-size: 0.72rem">
-                {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} · {{ budget }}{{ budgetUnit === 'div' ? ' Div' : ' Ex' }} · LAO* {{ maxStatesDepth / 1000 }}k
+                {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} ·
+                {{ effectiveBudget !== null ? `${effectiveBudget}${budgetUnit === 'div' ? ' Div' : ' Ex'}` : 'Безлимит' }} ·
+                LAO* {{ maxStatesDepth / 1000 }}k
                 <template v-if="keepBase"> · Не сбрасывать базу</template>
                 <template v-if="allowLegacy"> · Legacy</template>
               </span>
@@ -3231,20 +3262,33 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </div>
 
                 <div class="param-cell">
-                  <label class="field-label">Бюджет</label>
+                  <label class="field-label">Бюджет (опц.)</label>
                   <div class="row-wrap" style="gap: 5px; flex-wrap: nowrap">
                     <input
-                      v-model.number="budget"
+                      :value="budget ?? ''"
                       class="input mono"
                       type="number"
-                      min="1"
-                      step="1"
-                      style="width: 64px; padding: 4px 6px"
+                      step="any"
+                      placeholder="Безлимит"
+                      style="width: 82px; padding: 4px 6px"
+                      @input="onBudgetInput"
+                      @blur="onBudgetBlur"
                     />
                     <select v-model="budgetUnit" class="select" style="padding: 4px 6px">
                       <option value="div">Div</option>
                       <option value="ex">Ex</option>
                     </select>
+                    <button
+                      v-if="budget !== null"
+                      type="button"
+                      class="btn btn-sm"
+                      style="padding: 2px 6px"
+                      title="Сбросить лимит (безлимит)"
+                      aria-label="Сбросить бюджет"
+                      @click="budget = null"
+                    >
+                      ×
+                    </button>
                   </div>
                 </div>
 
@@ -3489,7 +3533,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <span v-else-if="solveResult.report.truncated" class="badge badge-warn dk-badge">
                   Усечён
                 </span>
-                <strong v-else class="dk-val mono" style="color: var(--text-desecrated)">
+                <strong
+                  v-else-if="budgetEx !== null"
+                  class="dk-val mono"
+                  style="color: var(--text-desecrated)"
+                >
                   {{ (activeStrategy.monte_carlo.prob_within_budget * 100).toFixed(0) }}% бюдж.
                 </strong>
               </div>
@@ -3964,12 +4012,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </div>
             <div class="cost">{{ formatDivShort(g.primary.expected_cost, divRate) }}</div>
             <div class="meta">
-              ~{{ g.primary.expected_steps.toFixed(1) }} шагов ·
+              ~{{ g.primary.expected_steps.toFixed(1) }} шагов
               <template v-if="g.primary.kind === 'RiskAverse'">
-                CVaR90: <strong>{{ formatDivShort(g.primary.monte_carlo.cvar_90, divRate) }}</strong>
+                · CVaR90: <strong>{{ formatDivShort(g.primary.monte_carlo.cvar_90, divRate) }}</strong>
               </template>
-              <template v-else>
-                В бюджет: <strong>{{ (g.primary.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
+              <template v-else-if="budgetEx !== null">
+                · В бюджет: <strong>{{ (g.primary.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
               </template>
             </div>
           </button>
@@ -4346,7 +4394,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </span>
               </div>
 
-              <div class="mc-track" title="Размах P10–P90, медиана P50 и линия вашего бюджета">
+              <div
+                class="mc-track"
+                :title="
+                  budgetEx !== null
+                    ? 'Размах P10–P90, медиана P50 и линия вашего бюджета'
+                    : 'Размах P10–P90 и медиана P50'
+                "
+              >
                 <div
                   class="mc-iqr"
                   :style="{
@@ -4359,6 +4414,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   :style="{ left: mcPct(activeStrategy.monte_carlo.p50, mcScaleMax) }"
                 />
                 <div
+                  v-if="budgetEx !== null"
                   class="mc-budget-line"
                   :style="{ left: mcPct(budgetEx, mcScaleMax) }"
                 />
@@ -4371,7 +4427,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <div class="mc-cell"><div class="k">P90</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</div></div>
                 <div class="mc-cell"><div class="k">P99</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p99, divRate) }}</div></div>
                 <div class="mc-cell"><div class="k">CVaR 90</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.cvar_90, divRate) }}</div></div>
-                <div class="mc-cell">
+                <div v-if="budgetEx !== null" class="mc-cell">
                   <div class="k">В бюджет</div>
                   <div class="v" style="color: var(--text-desecrated)">
                     {{ (activeStrategy.monte_carlo.prob_within_budget * 100).toFixed(1) }}%

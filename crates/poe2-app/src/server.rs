@@ -3385,7 +3385,9 @@ async fn handle_solve(
             "select at least one required mod or K-of-N group".to_owned(),
         ));
     }
-    if !req.budget.is_finite() || req.budget <= 0.0 {
+    if let Some(b) = req.budget
+        && (!b.is_finite() || b <= 0.0)
+    {
         return Err(AppError::BadRequest(
             "budget must be positive and finite".to_owned(),
         ));
@@ -3845,6 +3847,16 @@ async fn handle_simulator_test_strategy(
     }
     if req.allow_vaal {
         req.solve_request.allow_vaal = true;
+    }
+    if req.strategy_kind == Some(StrategyKind::BudgetSafe)
+        && !req
+            .solve_request
+            .budget
+            .is_some_and(|b| b.is_finite() && b > 0.0)
+    {
+        return Err(AppError::BadRequest(
+            "BudgetSafe strategy requires a positive budget limit".to_owned(),
+        ));
     }
     // Fast cached path: reuse `cached.built` + `cached.policies[strategy_kind]` + self-contained
     // `cached.data_snapshot` directly without rebuilding/re-solving the graph.
@@ -4895,7 +4907,7 @@ async fn handle_sse_events(
 
 /// Loads an optional user-supplied `CraftNet` weights file from `<data_dir>/models/craft_net.bin`
 /// and installs it via [`CraftNet::set_runtime_override`]. Invalid or unreadable files are logged
-/// cleanly and ignored so the solver falls back to the embedded `craft_net_v1.bin`.
+/// cleanly and ignored so the solver falls back to the embedded `craft_net_v2.bin`.
 fn try_load_portable_craft_net(data_dir: &Path) {
     use std::io::Read;
 
@@ -4905,7 +4917,7 @@ fn try_load_portable_craft_net(data_dir: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             eprintln!(
-                "poe2-app: failed to open CraftNet model {}: {e}; using embedded craft_net_v1.bin",
+                "poe2-app: failed to open CraftNet model {}: {e}; using embedded craft_net_v2.bin",
                 model_path.display()
             );
             return;
@@ -4917,14 +4929,14 @@ fn try_load_portable_craft_net(data_dir: &Path) {
         .read_to_end(&mut bytes)
     {
         eprintln!(
-            "poe2-app: failed to read CraftNet model {}: {e}; using embedded craft_net_v1.bin",
+            "poe2-app: failed to read CraftNet model {}: {e}; using embedded craft_net_v2.bin",
             model_path.display()
         );
         return;
     }
     if bytes.len() as u64 > MAX_PORTABLE_CRAFT_NET_BYTES {
         eprintln!(
-            "poe2-app: ignoring oversized CraftNet model {} (> {} bytes); using embedded craft_net_v1.bin",
+            "poe2-app: ignoring oversized CraftNet model {} (> {} bytes); using embedded craft_net_v2.bin",
             model_path.display(),
             MAX_PORTABLE_CRAFT_NET_BYTES
         );
@@ -4936,7 +4948,7 @@ fn try_load_portable_craft_net(data_dir: &Path) {
         }
         Err(reason) => {
             eprintln!(
-                "poe2-app: invalid CraftNet model {} ({reason}); using embedded craft_net_v1.bin",
+                "poe2-app: invalid CraftNet model {} ({reason}); using embedded craft_net_v2.bin",
                 model_path.display()
             );
         }

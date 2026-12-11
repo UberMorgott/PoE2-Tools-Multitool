@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 /// Binary magic header for serialized [`CraftNet`] models (`"P2CN"`).
 pub const CRAFT_NET_MAGIC: [u8; 4] = *b"P2CN";
 /// Current serialized [`CraftNet`] format version.
-pub const CRAFT_NET_VERSION: u32 = 1;
+pub const CRAFT_NET_VERSION: u32 = 2;
 /// Input feature dimension for [`CraftNet`].
-pub const CRAFT_NET_INPUT_DIM: usize = 64;
+pub const CRAFT_NET_INPUT_DIM: usize = 96;
 /// Hidden layer width for [`CraftNet`].
 pub const CRAFT_NET_HIDDEN_DIM: usize = 128;
 /// Output action-family head width for [`CraftNet`].
-pub const CRAFT_NET_ACTION_FAMILIES: usize = 16;
+pub const CRAFT_NET_ACTION_FAMILIES: usize = 27;
 
 const W1_LEN: usize = CRAFT_NET_HIDDEN_DIM * CRAFT_NET_INPUT_DIM;
 const B1_LEN: usize = CRAFT_NET_HIDDEN_DIM;
@@ -28,36 +28,111 @@ pub const CRAFT_NET_PARAM_COUNT: usize =
 const HEADER_BYTES: usize = 28;
 const TOTAL_SERIALIZED_BYTES: usize = HEADER_BYTES + CRAFT_NET_PARAM_COUNT * 4;
 
-const EMBEDDED_CRAFT_NET_BYTES: &[u8] = include_bytes!("../assets/craft_net_v1.bin");
+const EMBEDDED_CRAFT_NET_BYTES: &[u8] = include_bytes!("../assets/craft_net_v2.bin");
 static EMBEDDED_CRAFT_NET: OnceLock<Option<CraftNet>> = OnceLock::new();
 static RUNTIME_CRAFT_NET: OnceLock<CraftNet> = OnceLock::new();
 
-/// Coarse crafting action family predicted by [`CraftNet`]'s policy head.
+/// Coarse crafting action family predicted by [`CraftNet`]'s policy head (`v2`: 27 families).
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum NeuralActionFamily {
-    Restart = 0,
-    TransmuteAugment = 1,
-    Regal = 2,
-    PlainExalt = 3,
-    DirectionalExalt = 4,
-    GreaterExalt = 5,
-    PlainChaos = 6,
-    WhittlingChaos = 7,
-    ErasureChaos = 8,
-    PlainAnnul = 9,
-    DirectionalAnnul = 10,
-    OmenOfLight = 11,
-    DesecrateBone = 12,
-    RevealDesecration = 13,
-    EssenceAlloyCrystallisation = 14,
-    FractureLockAstrid = 15,
+    RestartOrBuy = 0,
+    MagicUpgrade = 1,
+    Exalt = 2,
+    SideExalt = 3,
+    GreaterExalt = 4,
+    GreaterSideExalt = 5,
+    CatalysingExalt = 6,
+    Homogenising = 7,
+    Chaos = 8,
+    SideErasure = 9,
+    Whittling = 10,
+    WhittlingSide = 11,
+    Annul = 12,
+    SideAnnul = 13,
+    LightAnnul = 14,
+    Essence = 15,
+    Crystallisation = 16,
+    Desecrate = 17,
+    LichDesecrate = 18,
+    RevealWell = 19,
+    Putrefaction = 20,
+    Fracture = 21,
+    LockPreview = 22,
+    AstridSocket = 23,
+    Divine = 24,
+    Sanctify = 25,
+    Vaal = 26,
 }
 
 impl NeuralActionFamily {
+    /// All 27 action families in index order (`0..CRAFT_NET_ACTION_FAMILIES`).
+    pub const ALL: [Self; CRAFT_NET_ACTION_FAMILIES] = [
+        Self::RestartOrBuy,
+        Self::MagicUpgrade,
+        Self::Exalt,
+        Self::SideExalt,
+        Self::GreaterExalt,
+        Self::GreaterSideExalt,
+        Self::CatalysingExalt,
+        Self::Homogenising,
+        Self::Chaos,
+        Self::SideErasure,
+        Self::Whittling,
+        Self::WhittlingSide,
+        Self::Annul,
+        Self::SideAnnul,
+        Self::LightAnnul,
+        Self::Essence,
+        Self::Crystallisation,
+        Self::Desecrate,
+        Self::LichDesecrate,
+        Self::RevealWell,
+        Self::Putrefaction,
+        Self::Fracture,
+        Self::LockPreview,
+        Self::AstridSocket,
+        Self::Divine,
+        Self::Sanctify,
+        Self::Vaal,
+    ];
+
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RestartOrBuy => "RestartOrBuy",
+            Self::MagicUpgrade => "MagicUpgrade",
+            Self::Exalt => "Exalt",
+            Self::SideExalt => "SideExalt",
+            Self::GreaterExalt => "GreaterExalt",
+            Self::GreaterSideExalt => "GreaterSideExalt",
+            Self::CatalysingExalt => "CatalysingExalt",
+            Self::Homogenising => "Homogenising",
+            Self::Chaos => "Chaos",
+            Self::SideErasure => "SideErasure",
+            Self::Whittling => "Whittling",
+            Self::WhittlingSide => "WhittlingSide",
+            Self::Annul => "Annul",
+            Self::SideAnnul => "SideAnnul",
+            Self::LightAnnul => "LightAnnul",
+            Self::Essence => "Essence",
+            Self::Crystallisation => "Crystallisation",
+            Self::Desecrate => "Desecrate",
+            Self::LichDesecrate => "LichDesecrate",
+            Self::RevealWell => "RevealWell",
+            Self::Putrefaction => "Putrefaction",
+            Self::Fracture => "Fracture",
+            Self::LockPreview => "LockPreview",
+            Self::AstridSocket => "AstridSocket",
+            Self::Divine => "Divine",
+            Self::Sanctify => "Sanctify",
+            Self::Vaal => "Vaal",
+        }
     }
 }
 
@@ -70,98 +145,119 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
         "restart" | "sell_and_restart" | "enter_market" | "continue_current"
     ) || action_id.starts_with("buy_")
     {
-        return NeuralActionFamily::Restart;
+        return NeuralActionFamily::RestartOrBuy;
     }
 
-    if matches!(
-        action_id,
-        "fracturing_orb" | "sanctify_divine" | "vaal_orb" | "corruption_vaal_orb"
-    ) || action_id.starts_with("socket_astrids_creativity")
-        || action_id.starts_with("hinekora_lock_")
+    // Check Lock previews first since locked target IDs contain arbitrary inner action suffixes.
+    if action_id.starts_with("hinekora_lock_")
         || action_id.starts_with("lock_joint_")
         || action_id.starts_with("lock_accept_")
         || action_id.starts_with("lock_reject_")
     {
-        return NeuralActionFamily::FractureLockAstrid;
+        return NeuralActionFamily::LockPreview;
     }
 
-    if action_id == "light_annul" {
-        return NeuralActionFamily::OmenOfLight;
+    if action_id.starts_with("socket_astrid") {
+        return NeuralActionFamily::AstridSocket;
     }
 
-    if matches!(
-        action_id,
-        "sinistral_annul" | "dextral_annul" | "greater_sinistral_annul" | "greater_dextral_annul"
-    ) {
-        return NeuralActionFamily::DirectionalAnnul;
+    if action_id == "fracturing_orb" {
+        return NeuralActionFamily::Fracture;
     }
 
-    if matches!(action_id, "annul" | "greater_annul") {
-        return NeuralActionFamily::PlainAnnul;
+    if action_id == "sanctify_divine" {
+        return NeuralActionFamily::Sanctify;
+    }
+
+    if matches!(action_id, "vaal_orb" | "corruption_vaal_orb") {
+        return NeuralActionFamily::Vaal;
+    }
+
+    if action_id == "divine" {
+        return NeuralActionFamily::Divine;
+    }
+
+    if action_id == "putrefaction_desecrate" {
+        return NeuralActionFamily::Putrefaction;
     }
 
     if action_id.starts_with("reveal_well_")
         || action_id.starts_with("abyssal_echoes_reveal_")
         || action_id == "resolve_desecration_roll"
     {
-        return NeuralActionFamily::RevealDesecration;
+        return NeuralActionFamily::RevealWell;
+    }
+
+    if action_id.contains("sovereign_")
+        || action_id.contains("liege_")
+        || action_id.contains("blackblooded_")
+    {
+        return NeuralActionFamily::LichDesecrate;
     }
 
     if action_id.starts_with("sinistral_necromancy_")
         || action_id.starts_with("dextral_necromancy_")
         || action_id.contains("_bone")
-        || action_id == "putrefaction_desecrate"
     {
-        return NeuralActionFamily::DesecrateBone;
+        return NeuralActionFamily::Desecrate;
     }
 
-    if action_id.starts_with("essence_")
-        || action_id.starts_with("sinistral_crystallisation_")
-        || action_id.starts_with("dextral_crystallisation_")
-    {
-        return NeuralActionFamily::EssenceAlloyCrystallisation;
-    }
-
-    if action_id.starts_with("whittling_") {
-        return NeuralActionFamily::WhittlingChaos;
-    }
-
-    if action_id.starts_with("sinistral_erasure_") || action_id.starts_with("dextral_erasure_") {
-        return NeuralActionFamily::ErasureChaos;
+    if action_id == "light_annul" {
+        return NeuralActionFamily::LightAnnul;
     }
 
     if matches!(
         action_id,
-        "chaos" | "greater_chaos" | "perfect_chaos" | "divine"
+        "sinistral_annul" | "dextral_annul" | "greater_sinistral_annul" | "greater_dextral_annul"
     ) {
-        return NeuralActionFamily::PlainChaos;
+        return NeuralActionFamily::SideAnnul;
     }
 
-    if action_id.starts_with("greater_omen_")
-        || action_id.starts_with("greater_exaltation_")
-        || action_id.starts_with("greater_sinistral_")
-        || action_id.starts_with("greater_dextral_")
-        || action_id.starts_with("homogenising_greater_exaltation_")
-        || action_id.starts_with("catalysing_greater_exaltation_")
-        || matches!(
-            action_id,
-            "alchemy"
-                | "alchemy_magic"
-                | "sinistral_alchemy"
-                | "dextral_alchemy"
-                | "sinistral_alchemy_magic"
-                | "dextral_alchemy_magic"
-        )
+    if matches!(action_id, "annul" | "greater_annul") {
+        return NeuralActionFamily::Annul;
+    }
+
+    if action_id.starts_with("sinistral_crystallisation_")
+        || action_id.starts_with("dextral_crystallisation_")
     {
+        return NeuralActionFamily::Crystallisation;
+    }
+
+    if action_id.starts_with("essence_") {
+        return NeuralActionFamily::Essence;
+    }
+
+    if action_id.starts_with("whittling_sinistral_") || action_id.starts_with("whittling_dextral_")
+    {
+        return NeuralActionFamily::WhittlingSide;
+    }
+
+    if action_id.starts_with("whittling_") {
+        return NeuralActionFamily::Whittling;
+    }
+
+    if action_id.starts_with("sinistral_erasure_") || action_id.starts_with("dextral_erasure_") {
+        return NeuralActionFamily::SideErasure;
+    }
+
+    if matches!(action_id, "chaos" | "greater_chaos" | "perfect_chaos") {
+        return NeuralActionFamily::Chaos;
+    }
+
+    if action_id.starts_with("catalysing_") {
+        return NeuralActionFamily::CatalysingExalt;
+    }
+
+    if action_id.starts_with("homogenising_") {
+        return NeuralActionFamily::Homogenising;
+    }
+
+    if action_id.starts_with("greater_sinistral_") || action_id.starts_with("greater_dextral_") {
+        return NeuralActionFamily::GreaterSideExalt;
+    }
+
+    if action_id.starts_with("greater_omen_") || action_id.starts_with("greater_exaltation_") {
         return NeuralActionFamily::GreaterExalt;
-    }
-
-    if matches!(action_id, "regal" | "greater_regal" | "perfect_regal")
-        || action_id.starts_with("sinistral_coronation_")
-        || action_id.starts_with("dextral_coronation_")
-        || action_id.starts_with("homogenising_coronation_")
-    {
-        return NeuralActionFamily::Regal;
     }
 
     if matches!(
@@ -172,23 +268,30 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
             | "augment"
             | "greater_augment"
             | "perfect_augment"
-    ) {
-        return NeuralActionFamily::TransmuteAugment;
+            | "regal"
+            | "greater_regal"
+            | "perfect_regal"
+            | "alchemy"
+            | "alchemy_magic"
+            | "sinistral_alchemy"
+            | "dextral_alchemy"
+            | "sinistral_alchemy_magic"
+            | "dextral_alchemy_magic"
+    ) || action_id.starts_with("sinistral_coronation_")
+        || action_id.starts_with("dextral_coronation_")
+    {
+        return NeuralActionFamily::MagicUpgrade;
     }
 
     if matches!(action_id, "exalt" | "greater_exalt" | "perfect_exalt") {
-        return NeuralActionFamily::PlainExalt;
+        return NeuralActionFamily::Exalt;
     }
 
-    if action_id.starts_with("sinistral_")
-        || action_id.starts_with("dextral_")
-        || action_id.starts_with("homogenising_")
-        || action_id.starts_with("catalysing_")
-    {
-        return NeuralActionFamily::DirectionalExalt;
+    if action_id.starts_with("sinistral_") || action_id.starts_with("dextral_") {
+        return NeuralActionFamily::SideExalt;
     }
 
-    NeuralActionFamily::Restart
+    NeuralActionFamily::RestartOrBuy
 }
 
 /// Output of a single zero-allocation [`CraftNet::infer`] forward pass.
@@ -200,7 +303,7 @@ pub struct CraftNetOutput {
     pub action_logits: [f32; CRAFT_NET_ACTION_FAMILIES],
 }
 
-/// Pure-Rust zero-allocation Residual `SiLU` MLP (`64 -> 128 -> Res128 -> Value + 16 Action Logits`).
+/// Pure-Rust zero-allocation Residual `SiLU` MLP (`96 -> 128 -> Res128 -> Value + 27 Action Logits`).
 #[derive(Clone, Debug)]
 pub struct CraftNet {
     w1: Box<[f32]>,
@@ -230,21 +333,39 @@ fn silu_deriv_from_sig(z: f32, sig: f32) -> f32 {
 }
 
 #[inline]
-fn dot64(weights: &[f32], input: &[f32; CRAFT_NET_INPUT_DIM]) -> f32 {
-    let mut acc = 0.0f32;
-    for (w, x) in weights.iter().zip(input.iter()) {
-        acc += *w * *x;
+fn dot_input(weights: &[f32], input: &[f32; CRAFT_NET_INPUT_DIM]) -> f32 {
+    let w = &weights[..CRAFT_NET_INPUT_DIM];
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut i = 0usize;
+    while i < CRAFT_NET_INPUT_DIM {
+        a0 += w[i] * input[i];
+        a1 += w[i + 1] * input[i + 1];
+        a2 += w[i + 2] * input[i + 2];
+        a3 += w[i + 3] * input[i + 3];
+        i += 4;
     }
-    acc
+    (a0 + a1) + (a2 + a3)
 }
 
 #[inline]
 fn dot128(weights: &[f32], hidden: &[f32; CRAFT_NET_HIDDEN_DIM]) -> f32 {
-    let mut acc = 0.0f32;
-    for (w, h) in weights.iter().zip(hidden.iter()) {
-        acc += *w * *h;
+    let w = &weights[..CRAFT_NET_HIDDEN_DIM];
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut i = 0usize;
+    while i < CRAFT_NET_HIDDEN_DIM {
+        a0 += w[i] * hidden[i];
+        a1 += w[i + 1] * hidden[i + 1];
+        a2 += w[i + 2] * hidden[i + 2];
+        a3 += w[i + 3] * hidden[i + 3];
+        i += 4;
     }
-    acc
+    (a0 + a1) + (a2 + a3)
 }
 
 #[inline]
@@ -326,7 +447,15 @@ impl CraftNet {
         }
     }
 
-    /// Loads the compiled-in default model (`crates/poe2-solver/assets/craft_net_v1.bin`) once.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_action_biases(bp: [f32; CRAFT_NET_ACTION_FAMILIES]) -> Self {
+        let mut net = Self::new_neutral();
+        net.bp.copy_from_slice(&bp);
+        net
+    }
+
+    /// Loads the compiled-in default model (`crates/poe2-solver/assets/craft_net_v2.bin`) once.
     ///
     /// After the first initialization call, every subsequent call performs zero heap allocations.
     #[must_use]
@@ -349,44 +478,58 @@ impl CraftNet {
         RUNTIME_CRAFT_NET.get().or_else(Self::default_embedded)
     }
 
-    /// Zero-allocation stack-only forward pass producing sanitized `v_log` and 16 action logits.
-    #[must_use]
-    pub fn infer(&self, x: &[f32; CRAFT_NET_INPUT_DIM]) -> CraftNetOutput {
+    #[inline]
+    fn forward_h2(&self, x: &[f32; CRAFT_NET_INPUT_DIM]) -> [f32; CRAFT_NET_HIDDEN_DIM] {
         let mut clean_x = [0.0f32; CRAFT_NET_INPUT_DIM];
-        for (dst, &src) in clean_x.iter_mut().zip(x.iter()) {
-            *dst = if src.is_finite() {
+        let mut i = 0usize;
+        while i < CRAFT_NET_INPUT_DIM {
+            let src = x[i];
+            clean_x[i] = if src.is_finite() {
                 src.clamp(-100.0, 100.0)
             } else {
                 0.0
             };
+            i += 1;
         }
 
         let mut h1 = [0.0f32; CRAFT_NET_HIDDEN_DIM];
-        for ((w_row, &bias), dst) in self
-            .w1
-            .as_chunks::<CRAFT_NET_INPUT_DIM>()
-            .0
-            .iter()
-            .zip(self.b1.iter())
-            .zip(h1.iter_mut())
-        {
-            *dst = silu_f32(dot64(w_row, &clean_x) + bias);
+        let w1_rows = self.w1.as_chunks::<CRAFT_NET_INPUT_DIM>().0;
+        let mut r = 0usize;
+        while r < CRAFT_NET_HIDDEN_DIM {
+            h1[r] = silu_f32(dot_input(&w1_rows[r], &clean_x) + self.b1[r]);
+            r += 1;
         }
 
         let mut h2 = [0.0f32; CRAFT_NET_HIDDEN_DIM];
-        for (((w_row, &bias), &skip), dst) in self
-            .w2
-            .as_chunks::<CRAFT_NET_HIDDEN_DIM>()
-            .0
-            .iter()
-            .zip(self.b2.iter())
-            .zip(h1.iter())
-            .zip(h2.iter_mut())
-        {
-            *dst = silu_f32(dot128(w_row, &h1) + bias) + skip;
+        let w2_rows = self.w2.as_chunks::<CRAFT_NET_HIDDEN_DIM>().0;
+        let mut r2 = 0usize;
+        while r2 < CRAFT_NET_HIDDEN_DIM {
+            h2[r2] = silu_f32(dot128(&w2_rows[r2], &h1) + self.b2[r2]) + h1[r2];
+            r2 += 1;
         }
+        h2
+    }
 
-        let raw_v = dot128(&self.wv, &h2) + self.bv;
+    /// Zero-allocation stack-only value-head forward pass producing sanitized `v_log` without
+    /// evaluating the 27-family policy head.
+    #[must_use]
+    pub fn infer_v_log(&self, x: &[f32; CRAFT_NET_INPUT_DIM]) -> f32 {
+        let h2 = self.forward_h2(x);
+        let wv_row = &self.wv.as_chunks::<CRAFT_NET_HIDDEN_DIM>().0[0];
+        let raw_v = dot128(wv_row, &h2) + self.bv;
+        if raw_v.is_finite() {
+            raw_v.clamp(0.0, 30.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Zero-allocation stack-only forward pass producing sanitized `v_log` and 27 action logits.
+    #[must_use]
+    pub fn infer(&self, x: &[f32; CRAFT_NET_INPUT_DIM]) -> CraftNetOutput {
+        let h2 = self.forward_h2(x);
+        let wv_row = &self.wv.as_chunks::<CRAFT_NET_HIDDEN_DIM>().0[0];
+        let raw_v = dot128(wv_row, &h2) + self.bv;
         let v_log = if raw_v.is_finite() {
             raw_v.clamp(0.0, 30.0)
         } else {
@@ -394,20 +537,16 @@ impl CraftNet {
         };
 
         let mut action_logits = [0.0f32; CRAFT_NET_ACTION_FAMILIES];
-        for ((w_row, &bias), dst) in self
-            .wp
-            .as_chunks::<CRAFT_NET_HIDDEN_DIM>()
-            .0
-            .iter()
-            .zip(self.bp.iter())
-            .zip(action_logits.iter_mut())
-        {
-            let raw_logit = dot128(w_row, &h2) + bias;
-            *dst = if raw_logit.is_finite() {
+        let wp_rows = self.wp.as_chunks::<CRAFT_NET_HIDDEN_DIM>().0;
+        let mut a = 0usize;
+        while a < CRAFT_NET_ACTION_FAMILIES {
+            let raw_logit = dot128(&wp_rows[a], &h2) + self.bp[a];
+            action_logits[a] = if raw_logit.is_finite() {
                 raw_logit.clamp(-30.0, 30.0)
             } else {
                 0.0
             };
+            a += 1;
         }
 
         CraftNetOutput {
@@ -530,7 +669,7 @@ impl CraftNet {
         let mut h1 = [0.0f32; CRAFT_NET_HIDDEN_DIM];
         for i in 0..CRAFT_NET_HIDDEN_DIM {
             let row = &self.w1[i * CRAFT_NET_INPUT_DIM..(i + 1) * CRAFT_NET_INPUT_DIM];
-            let z = dot64(row, x) + self.b1[i];
+            let z = dot_input(row, x) + self.b1[i];
             let s = sigmoid_f32(z);
             z1[i] = z;
             s1[i] = s;
@@ -1106,6 +1245,17 @@ impl CraftNetTrainer {
         val_samples: &[TrainingSample],
         cfg: TrainConfig,
     ) -> (CraftNet, TrainMetrics) {
+        Self::train_adamw_with_progress(samples, val_samples, cfg, |_, _, _, _, _, _| {})
+    }
+
+    /// Trains [`CraftNet`] with a per-epoch progress callback `(epoch_1based, train_loss, val_loss, val_mae, val_top1, val_top3)`.
+    #[must_use]
+    pub fn train_adamw_with_progress(
+        samples: &[TrainingSample],
+        val_samples: &[TrainingSample],
+        cfg: TrainConfig,
+        mut on_epoch: impl FnMut(usize, f64, f64, f64, f64, f64),
+    ) -> (CraftNet, TrainMetrics) {
         if samples.is_empty() {
             return (CraftNet::new_neutral(), TrainMetrics::default());
         }
@@ -1125,7 +1275,7 @@ impl CraftNetTrainer {
         let mut last_train_loss = 0.0f64;
         let mut global_step = 0usize;
 
-        for _epoch in 0..epochs {
+        for epoch_idx in 0..epochs {
             // Deterministic Fisher-Yates shuffle.
             for i in (1..order.len()).rev() {
                 let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
@@ -1170,12 +1320,22 @@ impl CraftNetTrainer {
                 0.0
             };
 
-            if !val_samples.is_empty() {
-                let (v_loss, _, _, _, _) = evaluate_samples(&net, val_samples, &cfg);
+            if val_samples.is_empty() {
+                on_epoch(epoch_idx + 1, last_train_loss, 0.0, 0.0, 0.0, 0.0);
+            } else {
+                let (v_loss, v_mae, _, v_top1, v_top3) = evaluate_samples(&net, val_samples, &cfg);
                 if v_loss.is_finite() && v_loss < best_val_loss {
                     best_val_loss = v_loss;
                     best_net = net.clone();
                 }
+                on_epoch(
+                    epoch_idx + 1,
+                    last_train_loss,
+                    v_loss,
+                    v_mae,
+                    v_top1,
+                    v_top3,
+                );
             }
         }
 
@@ -1216,6 +1376,17 @@ pub fn train_adamw(
     CraftNetTrainer::train_adamw(samples, val_samples, cfg)
 }
 
+/// Top-level convenience wrapper for [`CraftNetTrainer::train_adamw_with_progress`].
+#[must_use]
+pub fn train_adamw_with_progress(
+    samples: &[TrainingSample],
+    val_samples: &[TrainingSample],
+    cfg: TrainConfig,
+    on_epoch: impl FnMut(usize, f64, f64, f64, f64, f64),
+) -> (CraftNet, TrainMetrics) {
+    CraftNetTrainer::train_adamw_with_progress(samples, val_samples, cfg, on_epoch)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1230,6 +1401,7 @@ mod tests {
         let decoded = CraftNet::from_bytes(&bytes).unwrap();
         let x = [0.25f32; CRAFT_NET_INPUT_DIM];
         assert_eq!(net.infer(&x), decoded.infer(&x));
+        assert_eq!(net.infer_v_log(&x), net.infer(&x).v_log);
 
         // Bad magic
         let mut bad_magic = bytes.clone();
@@ -1256,7 +1428,7 @@ mod tests {
 
     #[test]
     fn embedded_craft_net_loads_and_sanitizes_inputs() {
-        let net = CraftNet::default_embedded().expect("embedded craft_net_v1.bin must be valid");
+        let net = CraftNet::default_embedded().expect("embedded craft_net_v2.bin must be valid");
         let mut bad_x = [0.5f32; CRAFT_NET_INPUT_DIM];
         bad_x[0] = f32::NAN;
         bad_x[1] = f32::INFINITY;
@@ -1268,123 +1440,373 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn classify_action_id_covers_all_families() {
-        assert_eq!(classify_action_id("restart"), NeuralActionFamily::Restart);
+    fn classify_action_id_covers_all_27_families() {
+        // 0: RestartOrBuy
+        assert_eq!(
+            classify_action_id("restart"),
+            NeuralActionFamily::RestartOrBuy
+        );
+        assert_eq!(
+            classify_action_id("sell_and_restart"),
+            NeuralActionFamily::RestartOrBuy
+        );
+        assert_eq!(
+            classify_action_id("enter_market"),
+            NeuralActionFamily::RestartOrBuy
+        );
+        assert_eq!(
+            classify_action_id("continue_current"),
+            NeuralActionFamily::RestartOrBuy
+        );
         assert_eq!(
             classify_action_id("buy_white_wand"),
-            NeuralActionFamily::Restart
+            NeuralActionFamily::RestartOrBuy
+        );
+
+        // 1: MagicUpgrade
+        assert_eq!(
+            classify_action_id("transmute"),
+            NeuralActionFamily::MagicUpgrade
         );
         assert_eq!(
             classify_action_id("perfect_transmute"),
-            NeuralActionFamily::TransmuteAugment
+            NeuralActionFamily::MagicUpgrade
         );
         assert_eq!(
             classify_action_id("greater_augment"),
-            NeuralActionFamily::TransmuteAugment
+            NeuralActionFamily::MagicUpgrade
+        );
+        assert_eq!(
+            classify_action_id("perfect_regal"),
+            NeuralActionFamily::MagicUpgrade
         );
         assert_eq!(
             classify_action_id("sinistral_coronation_regal"),
-            NeuralActionFamily::Regal
+            NeuralActionFamily::MagicUpgrade
+        );
+        assert_eq!(
+            classify_action_id("dextral_coronation_greater_regal"),
+            NeuralActionFamily::MagicUpgrade
+        );
+        assert_eq!(
+            classify_action_id("alchemy"),
+            NeuralActionFamily::MagicUpgrade
+        );
+        assert_eq!(
+            classify_action_id("sinistral_alchemy_magic"),
+            NeuralActionFamily::MagicUpgrade
+        );
+
+        // 2: Exalt
+        assert_eq!(classify_action_id("exalt"), NeuralActionFamily::Exalt);
+        assert_eq!(
+            classify_action_id("greater_exalt"),
+            NeuralActionFamily::Exalt
         );
         assert_eq!(
             classify_action_id("perfect_exalt"),
-            NeuralActionFamily::PlainExalt
+            NeuralActionFamily::Exalt
+        );
+
+        // 3: SideExalt
+        assert_eq!(
+            classify_action_id("sinistral_exalt"),
+            NeuralActionFamily::SideExalt
         );
         assert_eq!(
             classify_action_id("sinistral_greater_exalt"),
-            NeuralActionFamily::DirectionalExalt
+            NeuralActionFamily::SideExalt
         );
         assert_eq!(
-            classify_action_id("catalysing_flesh_exalt"),
-            NeuralActionFamily::DirectionalExalt
+            classify_action_id("dextral_perfect_exalt"),
+            NeuralActionFamily::SideExalt
         );
-        assert_eq!(
-            classify_action_id("catalysing_flesh_catalyst_greater_exalt"),
-            NeuralActionFamily::DirectionalExalt
-        );
-        assert_eq!(
-            classify_action_id("homogenising_greater_exalt"),
-            NeuralActionFamily::DirectionalExalt
-        );
+
+        // 4: GreaterExalt
         assert_eq!(
             classify_action_id("greater_omen_exalt"),
             NeuralActionFamily::GreaterExalt
         );
         assert_eq!(
-            classify_action_id("homogenising_greater_exaltation_exalt"),
+            classify_action_id("greater_omen_perfect_exalt"),
             NeuralActionFamily::GreaterExalt
         );
         assert_eq!(
-            classify_action_id("homogenising_greater_exaltation_sinistral_perfect_exalt"),
+            classify_action_id("greater_exaltation_exalt"),
             NeuralActionFamily::GreaterExalt
+        );
+
+        // 5: GreaterSideExalt
+        assert_eq!(
+            classify_action_id("greater_sinistral_exalt"),
+            NeuralActionFamily::GreaterSideExalt
+        );
+        assert_eq!(
+            classify_action_id("greater_dextral_perfect_exalt"),
+            NeuralActionFamily::GreaterSideExalt
+        );
+
+        // 6: CatalysingExalt
+        assert_eq!(
+            classify_action_id("catalysing_flesh_exalt"),
+            NeuralActionFamily::CatalysingExalt
+        );
+        assert_eq!(
+            classify_action_id("catalysing_sinistral_flesh_catalyst_greater_exalt"),
+            NeuralActionFamily::CatalysingExalt
         );
         assert_eq!(
             classify_action_id("catalysing_greater_exaltation_flesh_catalyst_exalt"),
-            NeuralActionFamily::GreaterExalt
+            NeuralActionFamily::CatalysingExalt
         );
         assert_eq!(
             classify_action_id(
                 "catalysing_greater_exaltation_dextral_flesh_catalyst_greater_exalt"
             ),
-            NeuralActionFamily::GreaterExalt
+            NeuralActionFamily::CatalysingExalt
+        );
+
+        // 7: Homogenising
+        assert_eq!(
+            classify_action_id("homogenising_greater_exalt"),
+            NeuralActionFamily::Homogenising
         );
         assert_eq!(
-            classify_action_id("alchemy"),
-            NeuralActionFamily::GreaterExalt
+            classify_action_id("homogenising_sinistral_perfect_exalt"),
+            NeuralActionFamily::Homogenising
         );
+        assert_eq!(
+            classify_action_id("homogenising_coronation_regal"),
+            NeuralActionFamily::Homogenising
+        );
+        assert_eq!(
+            classify_action_id("homogenising_greater_exaltation_exalt"),
+            NeuralActionFamily::Homogenising
+        );
+        assert_eq!(
+            classify_action_id("homogenising_greater_exaltation_sinistral_perfect_exalt"),
+            NeuralActionFamily::Homogenising
+        );
+
+        // 8: Chaos
+        assert_eq!(classify_action_id("chaos"), NeuralActionFamily::Chaos);
         assert_eq!(
             classify_action_id("greater_chaos"),
-            NeuralActionFamily::PlainChaos
+            NeuralActionFamily::Chaos
         );
         assert_eq!(
-            classify_action_id("whittling_chaos"),
-            NeuralActionFamily::WhittlingChaos
+            classify_action_id("perfect_chaos"),
+            NeuralActionFamily::Chaos
         );
+
+        // 9: SideErasure
         assert_eq!(
             classify_action_id("sinistral_erasure_chaos"),
-            NeuralActionFamily::ErasureChaos
+            NeuralActionFamily::SideErasure
         );
-        assert_eq!(classify_action_id("annul"), NeuralActionFamily::PlainAnnul);
+        assert_eq!(
+            classify_action_id("dextral_erasure_perfect_chaos"),
+            NeuralActionFamily::SideErasure
+        );
+
+        // 10: Whittling
+        assert_eq!(
+            classify_action_id("whittling_chaos"),
+            NeuralActionFamily::Whittling
+        );
+        assert_eq!(
+            classify_action_id("whittling_greater_chaos"),
+            NeuralActionFamily::Whittling
+        );
+
+        // 11: WhittlingSide
+        assert_eq!(
+            classify_action_id("whittling_sinistral_chaos"),
+            NeuralActionFamily::WhittlingSide
+        );
+        assert_eq!(
+            classify_action_id("whittling_dextral_perfect_chaos"),
+            NeuralActionFamily::WhittlingSide
+        );
+
+        // 12: Annul
+        assert_eq!(classify_action_id("annul"), NeuralActionFamily::Annul);
+        assert_eq!(
+            classify_action_id("greater_annul"),
+            NeuralActionFamily::Annul
+        );
+
+        // 13: SideAnnul
+        assert_eq!(
+            classify_action_id("sinistral_annul"),
+            NeuralActionFamily::SideAnnul
+        );
         assert_eq!(
             classify_action_id("dextral_annul"),
-            NeuralActionFamily::DirectionalAnnul
+            NeuralActionFamily::SideAnnul
         );
         assert_eq!(
+            classify_action_id("greater_sinistral_annul"),
+            NeuralActionFamily::SideAnnul
+        );
+        assert_eq!(
+            classify_action_id("greater_dextral_annul"),
+            NeuralActionFamily::SideAnnul
+        );
+
+        // 14: LightAnnul
+        assert_eq!(
             classify_action_id("light_annul"),
-            NeuralActionFamily::OmenOfLight
+            NeuralActionFamily::LightAnnul
+        );
+
+        // 15: Essence
+        assert_eq!(
+            classify_action_id("essence_greater_sorcery"),
+            NeuralActionFamily::Essence
+        );
+
+        // 16: Crystallisation
+        assert_eq!(
+            classify_action_id("sinistral_crystallisation_essence_alloy_spell"),
+            NeuralActionFamily::Crystallisation
+        );
+        assert_eq!(
+            classify_action_id("dextral_crystallisation_essence_alacrity"),
+            NeuralActionFamily::Crystallisation
+        );
+
+        // 17: Desecrate
+        assert_eq!(
+            classify_action_id("abyssal_bone"),
+            NeuralActionFamily::Desecrate
+        );
+        assert_eq!(
+            classify_action_id("ancient_bone_consume_mark"),
+            NeuralActionFamily::Desecrate
+        );
+        assert_eq!(
+            classify_action_id("sinistral_necromancy_abyssal_bone"),
+            NeuralActionFamily::Desecrate
+        );
+        assert_eq!(
+            classify_action_id("dextral_necromancy_ancient_bone_replace6"),
+            NeuralActionFamily::Desecrate
+        );
+
+        // 18: LichDesecrate
+        assert_eq!(
+            classify_action_id("sovereign_abyssal_bone"),
+            NeuralActionFamily::LichDesecrate
+        );
+        assert_eq!(
+            classify_action_id("liege_ancient_bone_consume_mark"),
+            NeuralActionFamily::LichDesecrate
+        );
+        assert_eq!(
+            classify_action_id("blackblooded_gnawed_bone_replace6"),
+            NeuralActionFamily::LichDesecrate
         );
         assert_eq!(
             classify_action_id("sinistral_necromancy_sovereign_ancient_bone"),
-            NeuralActionFamily::DesecrateBone
+            NeuralActionFamily::LichDesecrate
+        );
+        assert_eq!(
+            classify_action_id("dextral_necromancy_liege_abyssal_bone"),
+            NeuralActionFamily::LichDesecrate
+        );
+        assert_eq!(
+            classify_action_id("sinistral_necromancy_blackblooded_abyssal_bone_replace6"),
+            NeuralActionFamily::LichDesecrate
+        );
+
+        // 19: RevealWell
+        assert_eq!(
+            classify_action_id("reveal_well_prefix"),
+            NeuralActionFamily::RevealWell
         );
         assert_eq!(
             classify_action_id("abyssal_echoes_reveal_prefix_ulaman"),
-            NeuralActionFamily::RevealDesecration
+            NeuralActionFamily::RevealWell
         );
         assert_eq!(
-            classify_action_id("essence_greater_sorcery"),
-            NeuralActionFamily::EssenceAlloyCrystallisation
+            classify_action_id("resolve_desecration_roll"),
+            NeuralActionFamily::RevealWell
         );
+
+        // 20: Putrefaction
         assert_eq!(
-            classify_action_id("sinistral_crystallisation_alloy_spell"),
-            NeuralActionFamily::EssenceAlloyCrystallisation
+            classify_action_id("putrefaction_desecrate"),
+            NeuralActionFamily::Putrefaction
         );
+
+        // 21: Fracture
         assert_eq!(
             classify_action_id("fracturing_orb"),
-            NeuralActionFamily::FractureLockAstrid
+            NeuralActionFamily::Fracture
         );
+
+        // 22: LockPreview
         assert_eq!(
             classify_action_id("hinekora_lock_exalt"),
-            NeuralActionFamily::FractureLockAstrid
+            NeuralActionFamily::LockPreview
         );
         assert_eq!(
+            classify_action_id("hinekora_lock_fracturing_orb"),
+            NeuralActionFamily::LockPreview
+        );
+        assert_eq!(
+            classify_action_id("lock_joint_fracturing_orb__or__sanctify_divine"),
+            NeuralActionFamily::LockPreview
+        );
+        assert_eq!(
+            classify_action_id("lock_accept_sinistral_exalt"),
+            NeuralActionFamily::LockPreview
+        );
+        assert_eq!(
+            classify_action_id("lock_reject_light_annul"),
+            NeuralActionFamily::LockPreview
+        );
+        assert_eq!(
+            classify_action_id("lock_reject_divine"),
+            NeuralActionFamily::LockPreview
+        );
+        assert_eq!(
+            classify_action_id("lock_reject_reset"),
+            NeuralActionFamily::LockPreview
+        );
+
+        // 23: AstridSocket
+        assert_eq!(
             classify_action_id("socket_astrids_creativity"),
-            NeuralActionFamily::FractureLockAstrid
+            NeuralActionFamily::AstridSocket
         );
         assert_eq!(
             classify_action_id("socket_astrids_creativity_artificer"),
-            NeuralActionFamily::FractureLockAstrid
+            NeuralActionFamily::AstridSocket
         );
+
+        // 24: Divine
+        assert_eq!(classify_action_id("divine"), NeuralActionFamily::Divine);
+
+        // 25: Sanctify
+        assert_eq!(
+            classify_action_id("sanctify_divine"),
+            NeuralActionFamily::Sanctify
+        );
+
+        // 26: Vaal
+        assert_eq!(classify_action_id("vaal_orb"), NeuralActionFamily::Vaal);
+        assert_eq!(
+            classify_action_id("corruption_vaal_orb"),
+            NeuralActionFamily::Vaal
+        );
+
+        // Verify ALL array indices match variant discriminants 0..27.
+        for (i, fam) in NeuralActionFamily::ALL.iter().enumerate() {
+            assert_eq!(fam.index(), i);
+            assert_ne!(fam.name(), "");
+        }
     }
 
     #[test]
@@ -1490,7 +1912,7 @@ mod tests {
             net.bv = orig;
             check("bv", analytic.bv, (lp - lm) / (2.0 * f64::from(eps)));
         }
-        for &idx in &[0usize, 3 * 128 + 11, 12 * 128 + 77, WP_LEN - 1] {
+        for &idx in &[0usize, 3 * 128 + 11, 18 * 128 + 77, WP_LEN - 1] {
             let orig = net.wp[idx];
             net.wp[idx] = orig + eps;
             let lp = eval_loss(&net);
@@ -1499,7 +1921,7 @@ mod tests {
             net.wp[idx] = orig;
             check("wp", analytic.wp[idx], (lp - lm) / (2.0 * f64::from(eps)));
         }
-        for &idx in &[0usize, 3, 12, 14, 15] {
+        for &idx in &[0usize, 3, 12, 18, 26] {
             let orig = net.bp[idx];
             net.bp[idx] = orig + eps;
             let lp = eval_loss(&net);

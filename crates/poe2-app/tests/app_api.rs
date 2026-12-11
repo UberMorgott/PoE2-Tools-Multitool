@@ -5036,3 +5036,176 @@ async fn off_graph_copilot_fallback_preserves_cached_prices_and_flags_invalidate
     let _ = server.join_handle.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn optional_unlimited_budget_api_contract() {
+    let dir = fresh_temp_dir("optional_unlimited_budget");
+    let server = start_server(dir.clone(), None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", server.addr.port());
+    let token = server.token.clone();
+    let client = reqwest::Client::new();
+
+    let catalog: Value = client
+        .get(format!("{base}/api/catalog/wands"))
+        .header("X-Session-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_id = catalog["bases"][0]["base_id"].as_u64().unwrap();
+    let families = catalog["families"].as_array().unwrap();
+    let spell_mg = families
+        .iter()
+        .find(|f| f["primary_stat_id"] == "spell_damage_+%")
+        .unwrap()["mod_group"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Omitted `budget` deserializes as `None` (unlimited) and skips `BudgetSafe`.
+    let omitted_req = json!({
+        "item_class": "Wand",
+        "allowed_base_ids": [base_id],
+        "ilvl": 82,
+        "auto_ilvl": false,
+        "auto_base": false,
+        "check_trade_bases": false,
+        "allow_fracturing": false,
+        "allow_desecration": false,
+        "required": [{ "mod_group": spell_mg, "min_tier": 1, "max_tier": 3 }],
+        "groups": [],
+        "mc_rollouts": 200,
+        "max_states": 1000
+    });
+    let omitted_resp: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&omitted_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let omitted_strategies = omitted_resp["report"]["strategies"].as_array().unwrap();
+    assert_ne!(omitted_strategies.len(), 0);
+    assert!(
+        !omitted_strategies.iter().any(|s| s["kind"] == "BudgetSafe"),
+        "omitted budget must not emit BudgetSafe"
+    );
+    for s in omitted_strategies {
+        assert!((s["dp_prob_within_budget"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        assert!((s["monte_carlo"]["prob_within_budget"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    // 2. Explicit `budget: null` also solves cleanly as unlimited without `BudgetSafe`.
+    let mut null_req = omitted_req.clone();
+    null_req["budget"] = Value::Null;
+    let null_resp: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&null_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let null_strategies = null_resp["report"]["strategies"].as_array().unwrap();
+    assert!(
+        !null_strategies.iter().any(|s| s["kind"] == "BudgetSafe"),
+        "budget: null must not emit BudgetSafe"
+    );
+
+    // 3. Explicit positive `budget: 25.0` emits `BudgetSafe` and serializes distinctly from `None`.
+    let mut capped_req = omitted_req.clone();
+    capped_req["budget"] = json!(25.0);
+    let capped_resp: Value = client
+        .post(format!("{base}/api/solve"))
+        .header("X-Session-Token", &token)
+        .json(&capped_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let capped_strategies = capped_resp["report"]["strategies"].as_array().unwrap();
+    assert!(
+        capped_strategies.iter().any(|s| s["kind"] == "BudgetSafe"),
+        "explicit positive budget must emit BudgetSafe"
+    );
+    let parsed_none: poe2_app::catalog_bridge::SolveRequest =
+        serde_json::from_value(null_req).unwrap();
+    let parsed_some: poe2_app::catalog_bridge::SolveRequest =
+        serde_json::from_value(capped_req).unwrap();
+    assert_eq!(parsed_none.budget, None);
+    assert_eq!(parsed_some.budget, Some(25.0));
+    assert_ne!(
+        serde_json::to_string(&parsed_none).unwrap(),
+        serde_json::to_string(&parsed_some).unwrap()
+    );
+
+    // 4. Non-positive explicit budgets (`0.0`, `-5.0`) return `400 Bad Request`.
+    for bad in [0.0, -5.0] {
+        let mut bad_req = omitted_req.clone();
+        bad_req["budget"] = json!(bad);
+        let status = client
+            .post(format!("{base}/api/solve"))
+            .header("X-Session-Token", &token)
+            .json(&bad_req)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "budget={bad} must return 400 Bad Request"
+        );
+    }
+
+    // 5. `/api/simulator/test-strategy` rejects `BudgetSafe` when `budget` is omitted/`null`/`<= 0.0`.
+    let mut sim_null_req = omitted_req.clone();
+    sim_null_req["budget"] = Value::Null;
+    let mut sim_zero_req = omitted_req.clone();
+    sim_zero_req["budget"] = json!(0.0);
+    for (label, solve_req) in [
+        ("omitted", omitted_req.clone()),
+        ("null", sim_null_req),
+        ("zero", sim_zero_req),
+    ] {
+        let status = client
+            .post(format!("{base}/api/simulator/test-strategy"))
+            .header("X-Session-Token", &token)
+            .json(&json!({
+                "solve_request": solve_req,
+                "strategy_kind": "BudgetSafe",
+                "mode": "SingleTrace",
+                "seed": "42",
+                "max_steps_per_run": 200
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "/api/simulator/test-strategy BudgetSafe with budget={label} must return 400 Bad Request"
+        );
+    }
+
+    server.state.request_shutdown();
+    let _ = server.join_handle.await;
+    let _ = fs::remove_dir_all(&dir);
+}

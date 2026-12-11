@@ -11,10 +11,11 @@ use poe2_core::{
     Rarity,
 };
 use poe2_solver::{
-    Action, ActionKind, CRAFT_NET_INPUT_DIM, CraftGraph, CraftNet, CraftPool, CraftSolveConfig,
-    CurrencyPriceTable, DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch,
-    ModFamilySpec, ModTierSpec, NO_SALVAGE, NeuralFeatureContext, NeuralGuideStats, Outcome,
-    ParetoPoint, SolverScratch, SspConfig, StartingAffixSpec, build_wand_craft_graph,
+    Action, ActionKind, CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION,
+    CraftGraph, CraftNet, CraftPool, CraftSolveConfig, CurrencyPriceTable, DesecrationScratch,
+    EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec, NO_SALVAGE,
+    NeuralFeatureContext, NeuralGuideStats, Outcome, ParetoPoint, SanctifyTargetSpec,
+    SolverScratch, SspConfig, StartingAffixSpec, build_wand_craft_graph,
     compute_currency_breakdown, compute_currency_breakdown_from_scratch,
     compute_currency_breakdown_from_scratch_with_theta, desecration_action_entropic_probs_ranked,
     desecration_action_probs_ranked, desecration_echo_entropic_probs_ranked,
@@ -1104,13 +1105,20 @@ fn monte_carlo_echo_zero_alloc_on_first_call_with_wide_stochastic_action() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn craft_net_feature_extraction_and_inference_zero_alloc() {
+    assert_eq!(CRAFT_NET_VERSION, 2);
+    assert_eq!(CRAFT_NET_INPUT_DIM, 96);
+    assert_eq!(CRAFT_NET_ACTION_FAMILIES, 27);
+
+    // Exercise ALL v2 feature families simultaneously: Desecration blocker (`mod_group = 50`
+    // sharing exclusion group 500 with high-weight junk prefix `mod_group = 99`), Whittling + Side
+    // Erasure mixed ilvl, Putrefaction pending slots, Hinekora's Lock, Sanctify, and Vaal!
     let pool = CraftPool {
         item_ilvl: 82,
         base_id: 1,
         families: vec![
             ModFamilySpec {
                 mod_group: 10,
-                exclusion_groups: vec![],
+                exclusion_groups: vec![10],
                 name_en: "Spell Damage".to_owned(),
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
@@ -1126,7 +1134,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
             },
             ModFamilySpec {
                 mod_group: 20,
-                exclusion_groups: vec![],
+                exclusion_groups: vec![20],
                 name_en: "Cast Speed".to_owned(),
                 name_ru: "Скорость чар".to_owned(),
                 slot: AffixSlot::Suffix,
@@ -1141,8 +1149,24 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 }],
             },
             ModFamilySpec {
+                mod_group: 50,
+                exclusion_groups: vec![500],
+                name_en: "Amanamu Elemental Blocker".to_owned(),
+                name_ru: "Блокер Аманаму".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0b100,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 0.0,
+                    desecration_weight: 500.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::Amanamu,
+                }],
+            },
+            ModFamilySpec {
                 mod_group: 99,
-                exclusion_groups: vec![],
+                exclusion_groups: vec![500],
                 name_en: "Mana".to_owned(),
                 name_ru: "Мана".to_owned(),
                 slot: AffixSlot::Prefix,
@@ -1156,9 +1180,30 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                     lich_target: poe2_core::LichTarget::None,
                 }],
             },
+            ModFamilySpec {
+                mod_group: 98,
+                exclusion_groups: vec![98],
+                name_en: "Light Radius".to_owned(),
+                name_ru: "Радиус света".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0b1000,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 25,
+                    weight: 900.0,
+                    desecration_weight: 300.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
         ],
         essences: vec![],
-        prices: CurrencyPriceTable::default(),
+        prices: CurrencyPriceTable {
+            hinekoras_lock: 25.0,
+            omen_putrefaction: 30.0,
+            omen_sanctification: 40.0,
+            ..CurrencyPriceTable::default()
+        },
         current_item: None,
         current_item_affixes: vec![],
         entry_bases: vec![EntryBaseOffer {
@@ -1203,24 +1248,37 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         allow_fracturing: true,
         allow_desecration: true,
         rule_profile: poe2_core::RuleProfile::Patch05,
-        allow_hinekora_lock: false,
+        allow_hinekora_lock: true,
         allow_catalysing: false,
         catalyst_weight_mult: 5.0,
         allow_legacy_omens: false,
         allow_lich_omens: true,
-        has_rerollable_implicit: false,
+        has_rerollable_implicit: true,
         allow_astrids_creativity: false,
-        allow_putrefaction: false,
-        allow_sanctification: false,
-        allow_vaal: false,
-        sanctify_targets: vec![],
+        allow_putrefaction: true,
+        allow_sanctification: true,
+        allow_vaal: true,
+        sanctify_targets: vec![SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            tier_roll_min: 100,
+            tier_roll_max: 110,
+            target_min_roll: 120,
+            target_max_roll: None,
+            roll_class_range: None,
+            req_min_roll_class: None,
+        }],
         keep_base: false,
     };
 
     let mut ctx = NeuralFeatureContext::from_pool(&pool).unwrap();
-    let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default()).unwrap();
+    let cfg = CraftSolveConfig {
+        max_states: 512,
+        ..CraftSolveConfig::default()
+    };
+    let built = build_wand_craft_graph(&pool, &cfg).unwrap();
     ctx.sync_affix_defs(&built.affix_defs, &pool.goal);
-    let net = CraftNet::default_embedded().expect("embedded CraftNet must load");
+    let net = CraftNet::default_embedded().expect("embedded CraftNet v2 must load");
     let xavier = CraftNet::new_xavier(0x55AA_1234);
     let sample_keys: Vec<ItemKey> = built
         .graph
@@ -1228,12 +1286,44 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         .iter()
         .copied()
         .skip(3)
-        .take(32)
+        .take(48)
         .collect();
     assert_ne!(sample_keys.len(), 0);
 
+    // Sanity-check new v2 feature channels (static flags, Putrefaction/Sanctify/Blocker signals).
+    let mut probe_feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+    let mut saw_pending_multi = false;
+    let mut saw_blocker = false;
+    let mut saw_putrefy_ready = false;
+    for &key in &built.graph.states[3..] {
+        extract_neural_features(key, &ctx, 10.0, true, &mut probe_feats);
+        assert!(probe_feats.iter().all(|v| v.is_finite()));
+        if probe_feats[38] > (1.0 / 6.0) + 1e-4 {
+            saw_pending_multi = true;
+        }
+        if probe_feats[34] > 0.5 && probe_feats[36] > 0.5 {
+            saw_blocker = true;
+        }
+        if probe_feats[43] > 0.5 {
+            saw_putrefy_ready = true;
+        }
+    }
+    assert_eq!(probe_feats[79], 1.0, "allow_whittling flag at [79]");
+    assert_eq!(probe_feats[80], 1.0, "allow_hinekora_lock flag at [80]");
+    assert_eq!(probe_feats[84], 1.0, "allow_putrefaction flag at [84]");
+    assert_eq!(probe_feats[85], 1.0, "allow_sanctification flag at [85]");
+    assert_eq!(probe_feats[86], 1.0, "allow_vaal flag at [86]");
+    assert!(
+        saw_putrefy_ready,
+        "expected Rare state with can_putrefy_now"
+    );
+    assert!(
+        saw_pending_multi || saw_blocker,
+        "expected Putrefaction multi-pending or Amanamu blocker states in built graph"
+    );
+
     let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
-    let checksum = measure_zero_alloc("craft_net_extract_and_infer_1000x", || {
+    let checksum = measure_zero_alloc("craft_net_v2_extract_and_infer_1000x", || {
         let mut acc = 0.0f32;
         for iter in 0..1_000usize {
             let key = sample_keys[iter % sample_keys.len()];
@@ -1241,7 +1331,9 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
             extract_neural_features(key, &ctx, h, true, &mut feats);
             let out_emb = net.infer(&feats);
             let out_xav = xavier.infer(&feats);
-            acc += out_emb.v_log + out_xav.v_log + out_xav.action_logits[iter & 15];
+            acc += out_emb.v_log
+                + out_xav.v_log
+                + out_xav.action_logits[iter % CRAFT_NET_ACTION_FAMILIES];
         }
         acc
     });
@@ -1257,7 +1349,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
     let mut scored_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(fringe.len());
     let mut stats = NeuralGuideStats {
         enabled: true,
-        model_version: 1,
+        model_version: CRAFT_NET_VERSION,
         states_scored: 0,
         fringe_reranks: 0,
         neural_warm_start_used: false,

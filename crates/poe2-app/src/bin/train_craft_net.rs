@@ -1,20 +1,28 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use poe2_app::catalog_bridge::{
-    CurrentAffixInput, CustomEntryOfferInput, SolveGroupReqInput, SolveModReqInput, SolveRequest,
-    WandBaseDto, WandCatalogDto, WandModFamilyDto, build_item_catalog_dto,
-    build_solve_inputs_for_base, item_class_supports_astrid,
+    CurrentAffixInput, CurrentItemInput, CustomEntryOfferInput, SolveGroupReqInput,
+    SolveModReqInput, SolveRequest, WandBaseDto, WandCatalogDto, WandModFamilyDto,
+    build_item_catalog_dto, build_solve_inputs_for_base, item_class_supports_astrid,
+    item_class_supports_catalysing,
 };
-use poe2_core::{AffixSlot, AffixSpecial, Provenance, Rarity, RuleProfile};
+use poe2_core::{
+    AffixSlot, AffixSpecial, AugmentSocketState, GoalSpec, LichTarget, ModRequirement, Provenance,
+    Rarity, RuleProfile,
+};
 use poe2_data::{CatalogData, CatalogStore, WeightEntry};
 use poe2_market::{MarketPrices, default_fallback_prices};
 use poe2_solver::{
-    CraftNet, CraftPool, CraftSolveConfig, SolverScratch, TrainConfig, TrainingSample,
-    build_wand_craft_graph, extract_training_samples, solve_ssp, train_adamw,
+    CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION, CatalystKind, CraftNet,
+    CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EntryBaseOffer, EssenceMode,
+    EssenceSpec, ModFamilySpec, ModTierSpec, NeuralActionFamily, SanctifyTargetSpec, SolverScratch,
+    StartingAffixSpec, TrainConfig, TrainingSample, build_wand_craft_graph, evaluate_samples,
+    extract_training_samples, solve_ssp, train_adamw_with_progress,
 };
 use rayon::prelude::*;
 
@@ -154,15 +162,19 @@ impl EconomyRegime {
         }
     }
 
-    fn apply(self, base: &MarketPrices) -> MarketPrices {
-        let mut p = base.clone();
-        let (div_scale, omen_scale, rare_orb_scale) = match self {
+    const fn scales(self) -> (f64, f64, f64) {
+        match self {
             Self::LeagueStart => (0.55, 0.70, 0.75),
             Self::MidLeague => (1.00, 1.00, 1.00),
-            Self::StandardInflated => (2.90, 2.20, 2.50),
+            Self::StandardInflated => (8.00, 2.20, 2.50),
             Self::CheapOmens => (1.00, 0.35, 0.90),
             Self::ExpensiveBase => (1.15, 0.85, 1.00),
-        };
+        }
+    }
+
+    fn apply(self, base: &MarketPrices) -> MarketPrices {
+        let mut p = base.clone();
+        let (div_scale, omen_scale, rare_orb_scale) = self.scales();
         p.divine_to_exalted = (base.divine_to_exalted * div_scale).max(20.0);
         for entry in p.items.values_mut() {
             let id_low = entry.id.to_ascii_lowercase();
@@ -185,6 +197,39 @@ impl EconomyRegime {
         }
         p
     }
+
+    fn price_table(self) -> CurrencyPriceTable {
+        let (div_scale, omen_scale, rare_orb_scale) = self.scales();
+        let mut p = CurrencyPriceTable::default();
+        p.divine_to_exalted = (p.divine_to_exalted * div_scale).max(20.0);
+        p.divine = (p.divine * rare_orb_scale).max(10.0);
+        p.fracturing = (p.fracturing * rare_orb_scale).max(10.0);
+        p.hinekoras_lock = (p.hinekoras_lock * rare_orb_scale).max(50.0);
+        p.astrids_creativity = (p.astrids_creativity * rare_orb_scale).max(20.0);
+        p.ancient_bone = (p.ancient_bone * rare_orb_scale).max(20.0);
+        p.omen_sinistral_exalt = (p.omen_sinistral_exalt * omen_scale).max(1.0);
+        p.omen_dextral_exalt = (p.omen_dextral_exalt * omen_scale).max(1.0);
+        p.omen_greater_exalt = (p.omen_greater_exalt * omen_scale).max(1.0);
+        p.omen_homogenising_exalt = (p.omen_homogenising_exalt * omen_scale).max(1.0);
+        p.omen_catalysing_exalt = (p.omen_catalysing_exalt * omen_scale).max(1.0);
+        p.omen_sinistral_annul = (p.omen_sinistral_annul * omen_scale).max(1.0);
+        p.omen_dextral_annul = (p.omen_dextral_annul * omen_scale).max(1.0);
+        p.omen_light = (p.omen_light * omen_scale).max(1.0);
+        p.omen_whittling = (p.omen_whittling * omen_scale).max(1.0);
+        p.omen_sinistral_erasure = (p.omen_sinistral_erasure * omen_scale).max(1.0);
+        p.omen_dextral_erasure = (p.omen_dextral_erasure * omen_scale).max(1.0);
+        p.omen_sinistral_crystallisation = (p.omen_sinistral_crystallisation * omen_scale).max(1.0);
+        p.omen_dextral_crystallisation = (p.omen_dextral_crystallisation * omen_scale).max(1.0);
+        p.omen_sinistral_necromancy = (p.omen_sinistral_necromancy * omen_scale).max(1.0);
+        p.omen_dextral_necromancy = (p.omen_dextral_necromancy * omen_scale).max(1.0);
+        p.omen_sovereign = (p.omen_sovereign * omen_scale).max(1.0);
+        p.omen_liege = (p.omen_liege * omen_scale).max(1.0);
+        p.omen_blackblooded = (p.omen_blackblooded * omen_scale).max(1.0);
+        p.omen_putrefaction = (p.omen_putrefaction * omen_scale).max(1.0);
+        p.omen_sanctification = (p.omen_sanctification * omen_scale).max(1.0);
+        p.omen_corruption = (p.omen_corruption * omen_scale).max(1.0);
+        p
+    }
 }
 
 struct CraftProblem {
@@ -192,6 +237,7 @@ struct CraftProblem {
     item_class: String,
     pool: CraftPool,
     config: CraftSolveConfig,
+    is_focused_fixture: bool,
 }
 
 fn fnv1a64(data: &[u8]) -> u64 {
@@ -291,7 +337,7 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         groups: Vec::new(),
         current_item: None,
         entry_offers: Vec::new(),
-        budget: 25.0,
+        budget: None,
         budget_unit: "div".to_owned(),
         trade_time_penalty: 0.0,
         sensitivity_pct: 0.0,
@@ -303,7 +349,7 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         allow_desecration: false,
         rule_profile: RuleProfile::Patch05,
         allow_hinekora_lock: false,
-        allow_catalysing: item_class == "Ring" || item_class == "Amulet",
+        allow_catalysing: item_class_supports_catalysing(item_class),
         allow_legacy_omens: false,
         allow_astrids_creativity: false,
         allow_putrefaction: false,
@@ -348,6 +394,2035 @@ fn pick_class_bases<'a>(
     picked
 }
 
+fn fixture_cfg(max_states: usize) -> CraftSolveConfig {
+    CraftSolveConfig {
+        max_states,
+        max_outcomes: 6_000_000,
+        max_build_ms: 20_000,
+        use_neural_guide: false,
+        ..CraftSolveConfig::default()
+    }
+}
+
+fn mk_family(
+    mod_group: u16,
+    exclusion_groups: Vec<u16>,
+    name: &str,
+    slot: AffixSlot,
+    tag_mask: u64,
+    tiers: Vec<ModTierSpec>,
+) -> ModFamilySpec {
+    ModFamilySpec {
+        mod_group,
+        exclusion_groups,
+        name_en: name.to_owned(),
+        name_ru: name.to_owned(),
+        slot,
+        tag_mask,
+        tiers,
+    }
+}
+
+fn mk_tier(
+    tier: u8,
+    ilvl_req: u8,
+    weight: f64,
+    desecration_weight: f64,
+    lich_target: LichTarget,
+) -> ModTierSpec {
+    ModTierSpec {
+        tier,
+        ilvl_req,
+        weight,
+        desecration_weight,
+        roll_class_weights: Vec::new(),
+        lich_target,
+    }
+}
+
+fn mk_req(mod_group: u16, min_tier: u8, max_tier: u8) -> ModRequirement {
+    ModRequirement {
+        mod_group,
+        min_tier,
+        max_tier,
+        min_roll_class: 0,
+        max_roll_class: u8::MAX,
+    }
+}
+
+fn empty_fixture_pool(prices: CurrencyPriceTable) -> CraftPool {
+    CraftPool {
+        item_ilvl: 82,
+        base_id: 1,
+        families: Vec::new(),
+        essences: Vec::new(),
+        prices,
+        current_item: None,
+        current_item_affixes: Vec::new(),
+        entry_bases: Vec::new(),
+        goal: GoalSpec {
+            required: Vec::new(),
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        },
+        greater_magic_min_ilvl: 44,
+        perfect_magic_min_ilvl: 70,
+        greater_exalt_min_ilvl: 35,
+        perfect_exalt_min_ilvl: 50,
+        allow_homogenising: false,
+        allow_whittling: false,
+        allow_fracturing: true,
+        allow_desecration: true,
+        rule_profile: RuleProfile::Patch05,
+        allow_hinekora_lock: false,
+        allow_catalysing: false,
+        catalyst_weight_mult: 5.0,
+        allow_legacy_omens: false,
+        allow_lich_omens: true,
+        has_rerollable_implicit: true,
+        allow_astrids_creativity: false,
+        allow_putrefaction: false,
+        allow_sanctification: false,
+        allow_vaal: false,
+        sanctify_targets: Vec::new(),
+        keep_base: false,
+    }
+}
+
+/// Generates focused, guaranteed-exact 0.5.5 meta-craft fixtures covering ALL Phase 1 & Phase 2
+/// mechanics across every active [`EconomyRegime`] so all 27 [`NeuralActionFamily`] classes receive
+/// rich exact Bellman `(V*, pi*)` supervision across Train, Val, and Held-Out Test splits.
+#[allow(clippy::too_many_lines)]
+fn build_focused_meta_fixtures(regimes: &[EconomyRegime], max_states: usize) -> Vec<CraftProblem> {
+    let mut out = Vec::new();
+    let cfg = fixture_cfg(max_states);
+
+    for &regime in regimes {
+        let rl = regime.label();
+        let base_prices = regime.price_table();
+
+        // Archetype 8 (Focused): `keep_base` expensive-base Magic & Rare repair (Annul/Aug/Chaos/Light)
+        {
+            let mut p = empty_fixture_pool(base_prices.clone());
+            p.keep_base = true;
+            p.allow_whittling = true;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Spell Damage",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 350.0, 200.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Cast Speed",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 76, 350.0, 200.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Low Prefix Junk",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 20, 1200.0, 300.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Low Suffix Junk",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 25, 1200.0, 300.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "magic_junk_base".to_owned(),
+                name_en: "Expensive Magic Base".to_owned(),
+                name_ru: "Expensive Magic Base".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Magic,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 91,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch8_keep_base_magic/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 9a (Focused): Unfiltered `Whittling` optimal (full 6-mod Rare, unique low-ilvl junk).
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.omen_whittling = (22.0 * mult).max(8.0);
+            prices.omen_sinistral_erasure = (35.0 * mult).max(12.0);
+            prices.omen_dextral_erasure = (35.0 * mult).max(12.0);
+            prices.chaos = (3.0 * mult).max(1.0);
+            prices.greater_chaos = (18.0 * mult).max(6.0);
+            prices.perfect_chaos = (65.0 * mult).max(20.0);
+            prices.annul = (25.0 * mult).max(10.0);
+            prices.omen_sinistral_annul = (80.0 * mult).max(30.0);
+            prices.omen_dextral_annul = (80.0 * mult).max(30.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_whittling = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "High Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "High Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    12,
+                    vec![12],
+                    "High Goal P3",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 79, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Low Prefix Junk",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 10, 600.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "Mid Prefix Junk",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 68, 600.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "High Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 76, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    21,
+                    vec![21],
+                    "High Goal S2",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 75, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    22,
+                    vec![22],
+                    "High Goal S3",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 74, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "High Suffix Junk",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 68, 900.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "whittling_plain_6mod".to_owned(),
+                name_en: "6-Mod Low-Junk Rare".to_owned(),
+                name_ru: "6-Mod Low-Junk Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 11,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 22,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![
+                mk_req(10, 1, 1),
+                mk_req(11, 1, 1),
+                mk_req(12, 1, 1),
+                mk_req(20, 1, 1),
+                mk_req(21, 1, 1),
+                mk_req(22, 1, 1),
+            ];
+            out.push(CraftProblem {
+                name: format!("Meta/arch9_whittling_plain/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 9b (Focused): `WhittlingSide` (`Whittling + Sinistral/Dextral Erasure`, Phalanx route).
+        // Low-ilvl goal mod (ilvl 15) sits on the OPPOSITE side from mid-ilvl junk (ilvl 40):
+        // unfiltered Whittling would delete the ilvl-15 goal mod; plain Erasure risks high-ilvl goals;
+        // ONLY `Whittling + Sinistral/Dextral Erasure` deterministically snipes the ilvl-40 junk!
+        for (side_label, snipe_prefix) in [("sinistral", true), ("dextral", false)] {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.omen_whittling = (20.0 * mult).max(6.0);
+            prices.omen_sinistral_erasure = (14.0 * mult).max(4.0);
+            prices.omen_dextral_erasure = (14.0 * mult).max(4.0);
+            prices.chaos = (3.0 * mult).max(1.0);
+            prices.greater_chaos = (18.0 * mult).max(6.0);
+            prices.perfect_chaos = (65.0 * mult).max(20.0);
+            prices.annul = (25.0 * mult).max(10.0);
+            prices.omen_sinistral_annul = (85.0 * mult).max(30.0);
+            prices.omen_dextral_annul = (85.0 * mult).max(30.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_whittling = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            let (target_slot, protect_slot) = if snipe_prefix {
+                (AffixSlot::Prefix, AffixSlot::Suffix)
+            } else {
+                (AffixSlot::Suffix, AffixSlot::Prefix)
+            };
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "High Goal Target 1",
+                    target_slot,
+                    0b1,
+                    vec![mk_tier(1, 80, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "High Goal Target 2",
+                    target_slot,
+                    0b1,
+                    vec![mk_tier(1, 78, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    12,
+                    vec![12],
+                    "Missing Goal Target 3",
+                    target_slot,
+                    0b1,
+                    vec![mk_tier(1, 79, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Mid Target Junk",
+                    target_slot,
+                    0,
+                    vec![mk_tier(1, 40, 650.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "High Target Junk",
+                    target_slot,
+                    0,
+                    vec![mk_tier(1, 68, 650.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Low-ilvl Opposite Goal",
+                    protect_slot,
+                    0b10,
+                    vec![mk_tier(1, 15, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    21,
+                    vec![21],
+                    "High Opposite Goal 2",
+                    protect_slot,
+                    0b10,
+                    vec![mk_tier(1, 76, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    22,
+                    vec![22],
+                    "High Opposite Goal 3",
+                    protect_slot,
+                    0b10,
+                    vec![mk_tier(1, 75, 80.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "High Opposite Junk",
+                    protect_slot,
+                    0,
+                    vec![mk_tier(1, 68, 900.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: format!("phalanx_{side_label}"),
+                name_en: format!("Phalanx 6-Mod Rare ({side_label})"),
+                name_ru: format!("Phalanx 6-Mod Rare ({side_label})"),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 11,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 22,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![
+                mk_req(10, 1, 1),
+                mk_req(11, 1, 1),
+                mk_req(12, 1, 1),
+                mk_req(20, 1, 1),
+                mk_req(21, 1, 1),
+                mk_req(22, 1, 1),
+            ];
+            out.push(CraftProblem {
+                name: format!("Meta/arch9_whittling_side_{side_label}/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 9c (Focused): `SideErasure` (`Sinistral Erasure + Chaos`) optimal with finished Suffixes.
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.omen_sinistral_erasure = (12.0 * mult).max(4.0);
+            prices.omen_dextral_erasure = (12.0 * mult).max(4.0);
+            prices.chaos = (3.0 * mult).max(1.0);
+            prices.greater_chaos = (15.0 * mult).max(5.0);
+            prices.perfect_chaos = (55.0 * mult).max(18.0);
+            prices.annul = (35.0 * mult).max(12.0);
+            prices.omen_sinistral_annul = (65.0 * mult).max(20.0);
+            prices.omen_dextral_annul = (65.0 * mult).max(20.0);
+            prices.exalted = (5.0 * mult).max(2.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_whittling = false;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Goal Prefix 1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Goal Prefix 2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Junk Prefix A",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 72, 700.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Junk Prefix B",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 72, 700.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "Junk Prefix C",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 72, 700.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Finished Suffix 1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 60.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    21,
+                    vec![21],
+                    "Finished Suffix 2",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 60.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    22,
+                    vec![22],
+                    "Finished Suffix 3",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 60.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    93,
+                    vec![93],
+                    "Junk Suffix",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 72, 1_200.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "side_erasure_finished_s".to_owned(),
+                name_en: "Finished-Suffixes Rare".to_owned(),
+                name_ru: "Finished-Suffixes Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 91,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 92,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 22,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![
+                mk_req(10, 1, 1),
+                mk_req(11, 1, 1),
+                mk_req(20, 1, 1),
+                mk_req(21, 1, 1),
+                mk_req(22, 1, 1),
+            ];
+            out.push(CraftProblem {
+                name: format!("Meta/arch9_side_erasure/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 10 (Focused): Amanamu temporary Desecration blocker + Perfect Exalt + Omen of Light
+        {
+            let mut prices = base_prices.clone();
+            prices.omen_liege = (prices.omen_liege * 0.5).max(2.0);
+            prices.omen_light = (prices.omen_light * 0.4).max(5.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_desecration = true;
+            p.allow_lich_omens = true;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Fractured Spell",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 150.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Plus Skills",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 81, 100.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    50,
+                    vec![500],
+                    "Amanamu Ele Blocker",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 50, 0.0, 900.0, LichTarget::Amanamu)],
+                ),
+                mk_family(
+                    90,
+                    vec![500],
+                    "Blocked Elemental Junk A",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 60, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![500],
+                    "Blocked Elemental Junk B",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 60, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Cast Speed",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 300.0, 300.0, LichTarget::Ulaman)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "Suffix Junk",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 30, 800.0, 200.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "frac_spell_amanamu".to_owned(),
+                name_en: "Fractured Spell Wand".to_owned(),
+                name_ru: "Fractured Spell Wand".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                }],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch10_amanamu_blocker_light/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 11 (Focused): `Astrid's Creativity` dual-Alloy / dual-Essence + Crystallisation
+        {
+            let mut prices = base_prices.clone();
+            prices.astrids_creativity = (prices.astrids_creativity * 0.15).max(15.0);
+            prices.omen_sinistral_crystallisation =
+                (prices.omen_sinistral_crystallisation * 0.4).max(4.0);
+            prices.omen_dextral_crystallisation =
+                (prices.omen_dextral_crystallisation * 0.4).max(4.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_astrids_creativity = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Alloy Spell Prefix",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 0.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Alloy Cast Suffix",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 80, 0.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Junk Prefix",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 30, 1_500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Junk Suffix",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 30, 1_500.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.essences = vec![
+                EssenceSpec {
+                    id: "alloy_spell_p".to_owned(),
+                    name_en: "Perfect Essence of Sorcery".to_owned(),
+                    name_ru: "Perfect Essence of Sorcery".to_owned(),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 10,
+                    target_tier: 1,
+                    alt_targets: Vec::new(),
+                    target_roll_class: None,
+                    is_abyss_mark: false,
+                    price: 12.0 * regime.white_base_mult(),
+                },
+                EssenceSpec {
+                    id: "alloy_cast_s".to_owned(),
+                    name_en: "Perfect Essence of Alacrity".to_owned(),
+                    name_ru: "Perfect Essence of Alacrity".to_owned(),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 20,
+                    target_tier: 1,
+                    alt_targets: Vec::new(),
+                    target_roll_class: None,
+                    is_abyss_mark: false,
+                    price: 12.0 * regime.white_base_mult(),
+                },
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "rare_2junk_astrid".to_owned(),
+                name_en: "Rare 2-Junk Socketable".to_owned(),
+                name_ru: "Rare 2-Junk Socketable".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 91,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::UsableSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch11_astrid_dual_alloy/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 11b (Focused): Pure `Crystallisation` (`Sinistral Crystallisation + Essence`) optimal.
+        // Rare with 2 finished rare Suffixes + 1 junk Prefix needing an Essence Prefix, with 3 high-weight
+        // junk suffixes in the pool so losing a Suffix to plain Essence is genuinely expensive to recover.
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.omen_sinistral_crystallisation = (12.0 * mult).max(4.0);
+            prices.omen_dextral_crystallisation = (12.0 * mult).max(4.0);
+            prices.annul = (35.0 * mult).max(12.0);
+            prices.omen_sinistral_annul = (70.0 * mult).max(25.0);
+            prices.chaos = (15.0 * mult).max(5.0);
+            prices.exalted = (5.0 * mult).max(2.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Essence Goal Prefix",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 0.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Finished Rare Suffix 1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 40.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    21,
+                    vec![21],
+                    "Finished Rare Suffix 2",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 40.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Junk Prefix",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Junk Suffix A",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "Junk Suffix B",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    93,
+                    vec![93],
+                    "Junk Suffix C",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.essences = vec![EssenceSpec {
+                id: "ess_cryst_p1".to_owned(),
+                name_en: "Perfect Essence of Sorcery".to_owned(),
+                name_ru: "Perfect Essence of Sorcery".to_owned(),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 10,
+                target_tier: 1,
+                alt_targets: Vec::new(),
+                target_roll_class: None,
+                is_abyss_mark: false,
+                price: 15.0 * mult,
+            }];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "cryst_2s_1junkp".to_owned(),
+                name_en: "Finished-Suffixes Crystallisation Base".to_owned(),
+                name_ru: "Finished-Suffixes Crystallisation Base".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(20, 1, 1), mk_req(21, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch11_crystallisation/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 12 (Focused): Greater + Side Exalt (with Perfect Exalt saving), Catalysing, Homogenising
+        {
+            let mut prices = base_prices.clone();
+            prices.perfect_exalted = (85.0 * regime.white_base_mult()).max(40.0);
+            prices.omen_greater_exalt = (12.0 * regime.white_base_mult()).max(3.0);
+            prices.omen_sinistral_exalt = (10.0 * regime.white_base_mult()).max(2.0);
+            prices.omen_dextral_exalt = (10.0 * regime.white_base_mult()).max(2.0);
+            prices.omen_catalysing_exalt = (8.0 * regime.white_base_mult()).max(2.0);
+            prices.omen_homogenising_exalt = (15.0 * regime.white_base_mult()).max(3.0);
+            let caster_bit = CatalystKind::Caster.tag_bit();
+            let life_bit = CatalystKind::Life.tag_bit();
+            let mut p = empty_fixture_pool(prices);
+            p.allow_catalysing = true;
+            p.allow_homogenising = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Ring Life P1",
+                    AffixSlot::Prefix,
+                    life_bit,
+                    vec![mk_tier(1, 78, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Ring Caster P2",
+                    AffixSlot::Prefix,
+                    caster_bit,
+                    vec![mk_tier(1, 78, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Ring Caster S1",
+                    AffixSlot::Suffix,
+                    caster_bit,
+                    vec![mk_tier(1, 78, 250.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Ring Low Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 20, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Ring Low Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 20, 4_000.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "ring_frac_caster".to_owned(),
+                name_en: "Fractured Caster Ring".to_owned(),
+                name_ru: "Fractured Caster Ring".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                }],
+                price: 120.0 * regime.white_base_mult(),
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch12_greater_catalysing_homog/{rl}"),
+                item_class: "Ring".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 12b (Focused): Pure `GreaterExalt` optimal (2-slot Perfect Exalt savings).
+        // Multiple ilvl-42 junk groups per side brick regular/Greater Exalt, so Perfect Exalt (min_ilvl 50)
+        // is required and `Omen of Greater Exaltation + Perfect Exalt` saves nearly a full Perfect Exalt!
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.exalted = (30.0 * mult).max(12.0);
+            prices.greater_exalted = (45.0 * mult).max(18.0);
+            prices.perfect_exalted = (60.0 * mult).max(25.0);
+            prices.omen_greater_exalt = (4.0 * mult).max(1.5);
+            prices.omen_sinistral_exalt = (50.0 * mult).max(20.0);
+            prices.omen_dextral_exalt = (50.0 * mult).max(20.0);
+            prices.chaos = (45.0 * mult).max(18.0);
+            prices.greater_chaos = (90.0 * mult).max(40.0);
+            prices.perfect_chaos = (220.0 * mult).max(100.0);
+            prices.annul = (75.0 * mult).max(30.0);
+            let mut p = empty_fixture_pool(prices);
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Frac Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Mid-Low Junk P1",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    94,
+                    vec![94],
+                    "Mid-Low Junk P2",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Mid-Low Junk S1",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    95,
+                    vec![95],
+                    "Mid-Low Junk S2",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    96,
+                    vec![96],
+                    "Mid-Low Junk S3",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "High Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 100.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    93,
+                    vec![93],
+                    "High Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 100.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "greater_exalt_start".to_owned(),
+                name_en: "Fractured P1 Rare".to_owned(),
+                name_ru: "Fractured P1 Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                }],
+                price: 500.0 * mult,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch12_greater_exalt/{rl}"),
+                item_class: "Bow".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 12c (Focused): `GreaterSideExalt` + `SideExalt` (RomanRebel route: 2 open prefixes,
+        // 3 high-ilvl suffix junk mods make unfiltered Greater Exaltation wasteful, while 2 ilvl-42 prefix
+        // junk mods brick regular/Greater Exalt so `Greater + Sinistral + Perfect Exalt` is optimal!).
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.exalted = (30.0 * mult).max(12.0);
+            prices.greater_exalted = (45.0 * mult).max(18.0);
+            prices.perfect_exalted = (60.0 * mult).max(25.0);
+            prices.omen_greater_exalt = (4.0 * mult).max(1.5);
+            prices.omen_sinistral_exalt = (6.0 * mult).max(2.0);
+            prices.omen_dextral_exalt = (6.0 * mult).max(2.0);
+            prices.chaos = (45.0 * mult).max(18.0);
+            prices.greater_chaos = (90.0 * mult).max(40.0);
+            prices.perfect_chaos = (220.0 * mult).max(100.0);
+            prices.annul = (75.0 * mult).max(30.0);
+            let mut p = empty_fixture_pool(prices);
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Frac Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    12,
+                    vec![12],
+                    "Goal P3",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Mid-Low Junk P1",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    94,
+                    vec![94],
+                    "Mid-Low Junk P2",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 42, 4_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "High Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 100.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "High Junk S1",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 5_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    93,
+                    vec![93],
+                    "High Junk S2",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 5_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    95,
+                    vec![95],
+                    "High Junk S3",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 5_000.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "greater_side_start".to_owned(),
+                name_en: "Fractured P1 Prefix-Stack Base".to_owned(),
+                name_ru: "Fractured P1 Prefix-Stack Base".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                }],
+                price: 500.0 * mult,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(12, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch12_greater_side_exalt/{rl}"),
+                item_class: "Bow".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 12d (Focused): `Fracture` orb optimal on 4-mod Rare with 1 ultra-rare goal mod + 3 junk!
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.fracturing = (25.0 * mult).max(10.0);
+            prices.chaos = (3.0 * mult).max(1.0);
+            prices.exalted = (2.0 * mult).max(1.0);
+            prices.annul = (40.0 * mult).max(15.0);
+            prices.omen_sinistral_annul = (100.0 * mult).max(35.0);
+            prices.omen_dextral_annul = (100.0 * mult).max(35.0);
+            prices.omen_sinistral_erasure = (120.0 * mult).max(40.0);
+            prices.omen_dextral_erasure = (120.0 * mult).max(40.0);
+            let mut p = empty_fixture_pool(prices);
+            p.allow_desecration = false;
+            p.allow_fracturing = true;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Ultra-Rare Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 20.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 150.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "High Junk P1",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    92,
+                    vec![92],
+                    "High Junk P2",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 150.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "High Junk S1",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    93,
+                    vec![93],
+                    "High Junk S2",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "frac_cand_4mod".to_owned(),
+                name_en: "4-Mod Fracture Candidate".to_owned(),
+                name_ru: "4-Mod Fracture Candidate".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 92,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 91,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 60.0 * mult,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch12_fracture_rare/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 13 (Focused): Real PoE 2 `Hinekora's Lock` (Blessed, Divine, Light+Annul resets & joint preview)
+        for (mode_idx, (mode_label, has_implicit, use_desec_start)) in [
+            ("blessed", true, false),
+            ("divine", false, false),
+            ("light_annul", false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut prices = base_prices.clone();
+            prices.hinekoras_lock = (35.0 * regime.white_base_mult()).max(10.0);
+            prices.blessed_orb = 1.0;
+            prices.divine = (25.0 * regime.white_base_mult()).max(10.0);
+            prices.omen_light = (20.0 * regime.white_base_mult()).max(8.0);
+            prices.fracturing = (120.0 * regime.white_base_mult()).max(40.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_hinekora_lock = true;
+            p.allow_fracturing = true;
+            p.allow_desecration = use_desec_start;
+            p.has_rerollable_implicit = has_implicit;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Lock Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 200.0, 200.0, LichTarget::None)],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Lock Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 80, 200.0, 200.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Lock Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 80, 200.0, 200.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Lock Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 30, 1_000.0, 300.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Lock Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 30, 1_000.0, 300.0, LichTarget::None)],
+                ),
+            ];
+            let mut start_affixes = vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 11,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ];
+            if use_desec_start {
+                start_affixes.push(StartingAffixSpec {
+                    mod_group: 91,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    is_crafted: false,
+                });
+            } else {
+                start_affixes.push(StartingAffixSpec {
+                    mod_group: 91,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                });
+            }
+            p.entry_bases = vec![EntryBaseOffer {
+                id: format!("lock_start_{mode_idx}"),
+                name_en: format!("Lock Start ({mode_label})"),
+                name_ru: format!("Lock Start ({mode_label})"),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: start_affixes,
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(11, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch13_lock_{mode_label}/{rl}"),
+                item_class: "Amulet".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 14 (Focused): `Omen of Putrefaction` (both 6-unveil AND fractured-preserve!)
+        for (putr_label, with_fractured) in [("6unveil", false), ("frac_preserve", true)] {
+            let mut prices = base_prices.clone();
+            prices.omen_putrefaction = (4.0 * regime.white_base_mult()).max(2.0);
+            prices.abyssal_bone = 2.0;
+            prices.exalted = 25.0;
+            prices.chaos = 25.0;
+            prices.annul = 40.0;
+            let mut p = empty_fixture_pool(prices);
+            p.allow_putrefaction = true;
+            p.allow_desecration = true;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Putr Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 300.0, 300.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Putr Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 300.0, 300.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Putr Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 30, 900.0, 300.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Putr Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 30, 900.0, 300.0, LichTarget::None)],
+                ),
+            ];
+            let entry = if with_fractured {
+                EntryBaseOffer {
+                    id: "putr_frac_p1".to_owned(),
+                    name_en: "Fractured P1 Rare".to_owned(),
+                    name_ru: "Fractured P1 Rare".to_owned(),
+                    kind: EntryBaseKind::PartialBase,
+                    rarity: Rarity::Rare,
+                    affixes: vec![StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Fractured,
+                        is_crafted: false,
+                    }],
+                    price: 15.0 * regime.white_base_mult(),
+                    repeatable: true,
+                    requires_trade: false,
+                    symbolic_only: false,
+                    augment_socket_state: AugmentSocketState::CanAddSocket,
+                }
+            } else {
+                EntryBaseOffer {
+                    id: "putr_rare_empty".to_owned(),
+                    name_en: "Cheap Rare Base".to_owned(),
+                    name_ru: "Cheap Rare Base".to_owned(),
+                    kind: EntryBaseKind::WhiteBase,
+                    rarity: Rarity::Rare,
+                    affixes: vec![],
+                    price: 5.0 * regime.white_base_mult(),
+                    repeatable: true,
+                    requires_trade: false,
+                    symbolic_only: false,
+                    augment_socket_state: AugmentSocketState::CanAddSocket,
+                }
+            };
+            p.entry_bases = vec![entry];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch14_putrefaction_{putr_label}/{rl}"),
+                item_class: "Body Armour".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 15 (Focused): `Omen of Sanctification` (beyond-cap non-fractured push)
+        // without Lock so plain `sanctify_divine` is directly optimal!
+        {
+            let mut prices = base_prices.clone();
+            prices.omen_sanctification = (50.0 * regime.white_base_mult()).max(15.0);
+            prices.divine = (30.0 * regime.white_base_mult()).max(10.0);
+            let mut p = empty_fixture_pool(prices);
+            p.allow_sanctification = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Beyond-Cap Spell",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 80,
+                        weight: 300.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![0.5, 0.5],
+                        lich_target: LichTarget::None,
+                    }],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Cast Speed",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 300.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 30, 800.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "sanc_ready_rare".to_owned(),
+                name_en: "Sanctify-Ready Rare".to_owned(),
+                name_ru: "Sanctify-Ready Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                }],
+                price: 50.0 * regime.white_base_mult(),
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 2,
+                    max_roll_class: u8::MAX,
+                },
+                mk_req(20, 1, 1),
+            ];
+            p.sanctify_targets = vec![SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                tier_roll_min: 100,
+                tier_roll_max: 110,
+                target_min_roll: 120,
+                target_max_roll: None,
+                roll_class_range: None,
+                req_min_roll_class: None,
+            }];
+            out.push(CraftProblem {
+                name: format!("Meta/arch15_sanctify_divine/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p.clone(),
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+            // Sibling Lock+Sanctify fixture so both `Sanctify` AND `LockPreview` get exact targets!
+            p.allow_hinekora_lock = true;
+            p.prices.hinekoras_lock = (30.0 * regime.white_base_mult()).max(10.0);
+            out.push(CraftProblem {
+                name: format!("Meta/arch13_lock_sanctify/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 15b (Focused): Pure `Divine` roll-class push (`keep_base = true`, all 4 rare goal
+        // mods already present, 1 goal mod at `roll_class = 0` needing `min_roll_class = 1`).
+        {
+            let mult = regime.white_base_mult();
+            let mut prices = base_prices.clone();
+            prices.divine = (18.0 * mult).max(6.0);
+            prices.annul = (25.0 * mult).max(10.0);
+            prices.chaos = (5.0 * mult).max(2.0);
+            let mut p = empty_fixture_pool(prices);
+            p.keep_base = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "High-Roll Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 80,
+                        weight: 50.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![0.65, 0.35],
+                        lich_target: LichTarget::None,
+                    }],
+                ),
+                mk_family(
+                    11,
+                    vec![11],
+                    "Rare Goal P2",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 50.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Rare Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 50.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    21,
+                    vec![21],
+                    "Rare Goal S2",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 50.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "High Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "High Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 70, 2_000.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "divine_base".to_owned(),
+                name_en: "Finished-Tiers Low-Roll Rare".to_owned(),
+                name_ru: "Finished-Tiers Low-Roll Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 11,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            }];
+            p.goal.required = vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: u8::MAX,
+                },
+                mk_req(11, 1, 1),
+                mk_req(20, 1, 1),
+                mk_req(21, 1, 1),
+            ];
+            out.push(CraftProblem {
+                name: format!("Meta/arch15_divine_roll_push/{rl}"),
+                item_class: "Quiver".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 15c (Focused): `Vaal Orb` / `Omen of Corruption` gamble on cheap 3-mod brick
+        {
+            let mut prices = base_prices;
+            prices.vaal_orb = 1.0;
+            prices.omen_corruption = 3.0;
+            prices.chaos = 50.0;
+            prices.exalted = 50.0;
+            prices.annul = 50.0;
+            let mut p = empty_fixture_pool(prices);
+            p.allow_vaal = true;
+            p.allow_legacy_omens = true;
+            p.allow_desecration = false;
+            p.allow_fracturing = false;
+            p.families = vec![
+                mk_family(
+                    10,
+                    vec![10],
+                    "Vaal Goal P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    20,
+                    vec![20],
+                    "Vaal Goal S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    vec![mk_tier(1, 78, 500.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    90,
+                    vec![90],
+                    "Vaal Junk P",
+                    AffixSlot::Prefix,
+                    0,
+                    vec![mk_tier(1, 30, 400.0, 0.0, LichTarget::None)],
+                ),
+                mk_family(
+                    91,
+                    vec![91],
+                    "Vaal Junk S",
+                    AffixSlot::Suffix,
+                    0,
+                    vec![mk_tier(1, 30, 400.0, 0.0, LichTarget::None)],
+                ),
+            ];
+            p.entry_bases = vec![EntryBaseOffer {
+                id: "cheap_vaal_brick".to_owned(),
+                name_en: "Cheap 3-Mod Rare".to_owned(),
+                name_ru: "Cheap 3-Mod Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Fractured,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 90,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 91,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 2.0 * regime.white_base_mult(),
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            }];
+            p.goal.required = vec![mk_req(10, 1, 1), mk_req(20, 1, 1)];
+            out.push(CraftProblem {
+                name: format!("Meta/arch15_vaal_corruption/{rl}"),
+                item_class: "Quiver".to_owned(),
+                pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_problem_suite(
     catalog: &CatalogData,
@@ -359,8 +2434,9 @@ fn build_problem_suite(
 ) -> Vec<CraftProblem> {
     let class_specs: &[(&str, &[&str], usize)] = if quick {
         &[
-            ("Wand", &["Withered", "Galvanic", "Attuned"], 3),
+            ("Wand", &["Withered", "Galvanic", "Attuned"], 2),
             ("Bow", &["Dualstring", "Warmonger"], 1),
+            ("Quiver", &["Visceral", "Volant", "Broadhead"], 1),
             ("Focus", &["Tasalio", "Crystal"], 1),
             ("Ring", &["Breach", "Amethyst"], 1),
             ("Body Armour", &["Vile", "Expert"], 1),
@@ -373,6 +2449,7 @@ fn build_problem_suite(
                 5,
             ),
             ("Bow", &["Dualstring", "Warmonger", "Gemini"], 2),
+            ("Quiver", &["Visceral", "Volant", "Broadhead"], 2),
             ("Staff", &["Chiming", "Gelid", "Voltaic"], 2),
             ("Focus", &["Tasalio", "Crystal", "Antlered"], 2),
             ("Sceptre", &["Rattling", "Omen", "Stoic"], 2),
@@ -425,7 +2502,7 @@ fn build_problem_suite(
                 &[82, 80]
             };
 
-            // 8 distinct crafting archetypes per (base, regime) covering all PoE 2 0.5 mechanics!
+            // 15 crafting archetypes per (base, regime) covering all PoE 2 0.5.5 meta mechanics!
             for (r_idx, &regime) in regimes.iter().enumerate() {
                 let prices = regime.apply(base_prices);
                 let dto = build_item_catalog_dto(class_id, catalog, weights, &prices, data_dir);
@@ -451,6 +2528,7 @@ fn build_problem_suite(
                             item_class: class_id.to_owned(),
                             pool,
                             config,
+                            is_focused_fixture: false,
                         });
                     }
                 };
@@ -525,7 +2603,7 @@ fn build_problem_suite(
                             id: "frac_p0".to_owned(),
                             name_en: format!("Fractured {}", ps[0].0.label_en),
                             name_ru: format!("Раскол {}", ps[0].0.label_ru),
-                            kind: poe2_solver::EntryBaseKind::PartialBase,
+                            kind: EntryBaseKind::PartialBase,
                             rarity: Rarity::Rare,
                             base_name: Some(base.name_en.clone()),
                             ilvl: Some(ilvl),
@@ -604,7 +2682,7 @@ fn build_problem_suite(
                     }
                 }
 
-                // Archetype 4: 2-mod with Astrid's Creativity enabled (only on socketable classes)
+                // Archetype 4: 2-mod with Astrid's Creativity enabled (socketable classes)
                 if item_class_supports_astrid(class_id) && (!quick || class_id == "Wand") {
                     let mut excl = HashSet::new();
                     let ps =
@@ -666,7 +2744,7 @@ fn build_problem_suite(
                             id: "frac_s0".to_owned(),
                             name_en: format!("Fractured {}", ss[0].0.label_en),
                             name_ru: format!("Раскол {}", ss[0].0.label_ru),
-                            kind: poe2_solver::EntryBaseKind::PartialBase,
+                            kind: EntryBaseKind::PartialBase,
                             rarity: Rarity::Rare,
                             base_name: Some(base.name_en.clone()),
                             ilvl: Some(ilvl),
@@ -699,8 +2777,8 @@ fn build_problem_suite(
                     }
                 }
 
-                // Archetype 6: Desecration-exclusive mod + 1 standard mod (Desecration + Light + Echo)
-                if !desec_fams.is_empty() && r_idx % 2 == 1 {
+                // Archetype 6: Desecration-exclusive mod + 1 standard mod (Desecration + Lich + Light + Echo)
+                if !desec_fams.is_empty() && (r_idx % 2 == 1 || class_id == "Quiver") {
                     let mut excl = HashSet::new();
                     let ds = select_non_conflicting(
                         &desec_fams,
@@ -775,10 +2853,222 @@ fn build_problem_suite(
                         );
                     }
                 }
+
+                // Archetype 8 (Steam): `keep_base` expensive-base repair (Rare Chaos/Whittling/Annul/Light)
+                if r_idx % 2 == 0 {
+                    let mut excl = HashSet::new();
+                    let ps = select_non_conflicting(
+                        &prefixes,
+                        base.base_id,
+                        ilvl,
+                        p_off + 1,
+                        2,
+                        &mut excl,
+                    );
+                    let ss = select_non_conflicting(
+                        &suffixes,
+                        base.base_id,
+                        ilvl,
+                        s_off + 1,
+                        2,
+                        &mut excl,
+                    );
+                    if ps.len() == 2 && ss.len() == 2 {
+                        let mut req = base_req(class_id, ilvl, max_states, regime);
+                        req.keep_base = true;
+                        req.allow_whittling = true;
+                        req.allow_desecration = true;
+                        req.current_item = Some(CurrentItemInput {
+                            rarity: Rarity::Rare,
+                            base_id: Some(base.base_id),
+                            ilvl: Some(ilvl),
+                            affixes: vec![
+                                CurrentAffixInput {
+                                    mod_group: ps[0].0.mod_group,
+                                    tier: ps[0].1,
+                                    roll_class: 0,
+                                    provenance: Provenance::Normal,
+                                    rolled_value: None,
+                                    is_crafted: false,
+                                    special: AffixSpecial::None,
+                                    slot: Some(AffixSlot::Prefix),
+                                },
+                                CurrentAffixInput {
+                                    mod_group: ps[1].0.mod_group,
+                                    tier: ps[1].2,
+                                    roll_class: 0,
+                                    provenance: Provenance::Normal,
+                                    rolled_value: None,
+                                    is_crafted: false,
+                                    special: AffixSpecial::None,
+                                    slot: Some(AffixSlot::Prefix),
+                                },
+                                CurrentAffixInput {
+                                    mod_group: ss[1].0.mod_group,
+                                    tier: ss[1].2,
+                                    roll_class: 0,
+                                    provenance: Provenance::Normal,
+                                    rolled_value: None,
+                                    is_crafted: false,
+                                    special: AffixSpecial::None,
+                                    slot: Some(AffixSlot::Suffix),
+                                },
+                            ],
+                            corrupted: false,
+                            mirrored: false,
+                            astrid_socketed: false,
+                            has_open_augment_socket: false,
+                            can_add_augment_socket: item_class_supports_astrid(class_id),
+                            lock_seed: None,
+                        });
+                        req.required = vec![
+                            SolveModReqInput {
+                                mod_group: ps[0].0.mod_group,
+                                min_tier: ps[0].1,
+                                max_tier: ps[0].2,
+                                min_roll_value: None,
+                            },
+                            SolveModReqInput {
+                                mod_group: ss[0].0.mod_group,
+                                min_tier: ss[0].1,
+                                max_tier: ss[0].2,
+                                min_roll_value: None,
+                            },
+                        ];
+                        push_if_valid(
+                            format!(
+                                "{class_id}/{}/arch8_keep_base_repair/{}",
+                                base.name_en,
+                                regime.label()
+                            ),
+                            req,
+                        );
+                    }
+                }
+
+                // Archetype 12 (Steam): Ring/Amulet Catalysing + Homogenising + Greater Side Exalt
+                if item_class_supports_catalysing(class_id) {
+                    let mut excl = HashSet::new();
+                    let ps = select_non_conflicting(
+                        &prefixes,
+                        base.base_id,
+                        ilvl,
+                        p_off + 2,
+                        2,
+                        &mut excl,
+                    );
+                    let ss = select_non_conflicting(
+                        &suffixes,
+                        base.base_id,
+                        ilvl,
+                        s_off + 2,
+                        1,
+                        &mut excl,
+                    );
+                    if ps.len() == 2 && ss.len() == 1 {
+                        let mut req = base_req(class_id, ilvl, max_states, regime);
+                        req.allow_catalysing = true;
+                        req.allow_homogenising = r_idx % 2 == 1;
+                        req.required = ps
+                            .iter()
+                            .chain(ss.iter())
+                            .map(|&(f, min_t, max_t)| SolveModReqInput {
+                                mod_group: f.mod_group,
+                                min_tier: min_t,
+                                max_tier: max_t,
+                                min_roll_value: None,
+                            })
+                            .collect();
+                        req.entry_offers.push(CustomEntryOfferInput {
+                            id: "frac_ring_s0".to_owned(),
+                            name_en: format!("Fractured {}", ss[0].0.label_en),
+                            name_ru: format!("Раскол {}", ss[0].0.label_ru),
+                            kind: EntryBaseKind::PartialBase,
+                            rarity: Rarity::Rare,
+                            base_name: Some(base.name_en.clone()),
+                            ilvl: Some(ilvl),
+                            affixes: vec![CurrentAffixInput {
+                                mod_group: ss[0].0.mod_group,
+                                tier: ss[0].1,
+                                roll_class: 0,
+                                provenance: Provenance::Fractured,
+                                rolled_value: None,
+                                is_crafted: false,
+                                special: AffixSpecial::None,
+                                slot: Some(AffixSlot::Suffix),
+                            }],
+                            price_ex: 140.0 * regime.white_base_mult(),
+                            repeatable: true,
+                            astrid_socketed: false,
+                            has_open_augment_socket: false,
+                            can_add_augment_socket: false,
+                            corrupted: false,
+                            mirrored: false,
+                        });
+                        push_if_valid(
+                            format!(
+                                "{class_id}/{}/arch12_cat_homog/{}",
+                                base.name_en,
+                                regime.label()
+                            ),
+                            req,
+                        );
+                    }
+                }
+
+                // Archetype 14 (Steam): `Omen of Putrefaction` + Desecration
+                if r_idx % 2 == 1 && (!quick || class_id == "Body Armour" || class_id == "Wand") {
+                    let mut excl = HashSet::new();
+                    let ps = select_non_conflicting(
+                        &prefixes,
+                        base.base_id,
+                        ilvl,
+                        p_off + 3,
+                        1,
+                        &mut excl,
+                    );
+                    let ss = select_non_conflicting(
+                        &suffixes,
+                        base.base_id,
+                        ilvl,
+                        s_off + 1,
+                        1,
+                        &mut excl,
+                    );
+                    if ps.len() == 1 && ss.len() == 1 {
+                        let mut req = base_req(class_id, ilvl, max_states, regime);
+                        req.allow_desecration = true;
+                        req.allow_putrefaction = true;
+                        req.required = vec![
+                            SolveModReqInput {
+                                mod_group: ps[0].0.mod_group,
+                                min_tier: ps[0].1,
+                                max_tier: ps[0].2,
+                                min_roll_value: None,
+                            },
+                            SolveModReqInput {
+                                mod_group: ss[0].0.mod_group,
+                                min_tier: ss[0].1,
+                                max_tier: ss[0].2,
+                                min_roll_value: None,
+                            },
+                        ];
+                        push_if_valid(
+                            format!(
+                                "{class_id}/{}/arch14_putrefaction/{}",
+                                base.name_en,
+                                regime.label()
+                            ),
+                            req,
+                        );
+                    }
+                }
             }
         }
     }
 
+    // Append focused exact 0.5.5 meta-craft fixtures across all active regimes (Archetypes 8-15).
+    problems.extend(build_focused_meta_fixtures(regimes, max_states));
     problems
 }
 
@@ -788,6 +3078,7 @@ struct AbEvalOutcome {
     l_val: Option<f64>,
     u_val: f64,
     gap: Option<f64>,
+    truncated: bool,
     scored: u64,
     reranks: u64,
 }
@@ -827,9 +3118,111 @@ fn eval_one_ab(
         l_val,
         u_val,
         gap,
+        truncated: built.truncated,
         scored: built.neural_stats.states_scored,
         reranks: built.neural_stats.fringe_reranks,
     })
+}
+
+fn benchmark_single_inference_ns(net: &CraftNet, samples: &[TrainingSample]) -> f64 {
+    let iters = 100_000usize;
+    let fallback = [0.25f32; CRAFT_NET_INPUT_DIM];
+    let t0 = Instant::now();
+    let mut acc = 0.0f32;
+    for i in 0..iters {
+        let feat = samples
+            .get(i % samples.len().max(1))
+            .map_or(&fallback, |s| &s.features);
+        let out = black_box(net.infer(black_box(feat)));
+        acc += out.v_log;
+    }
+    let elapsed_ns = t0.elapsed().as_nanos() as f64;
+    let _ = black_box(acc);
+    elapsed_ns / (iters as f64)
+}
+
+fn print_per_family_coverage(
+    net: &CraftNet,
+    train_samples: &[TrainingSample],
+    eval_samples: &[TrainingSample],
+    eval_label: &str,
+) {
+    let mut train_opt = [0usize; CRAFT_NET_ACTION_FAMILIES];
+    let mut train_legal = [0usize; CRAFT_NET_ACTION_FAMILIES];
+    for s in train_samples {
+        for a in 0..CRAFT_NET_ACTION_FAMILIES {
+            if s.action_mask[a] {
+                train_legal[a] += 1;
+            }
+            if s.target_action_probs[a] > 0.5 {
+                train_opt[a] += 1;
+            }
+        }
+    }
+
+    let mut eval_opt = [0usize; CRAFT_NET_ACTION_FAMILIES];
+    let mut eval_top1_hit = [0usize; CRAFT_NET_ACTION_FAMILIES];
+    for s in eval_samples {
+        let out = net.infer(&s.features);
+        let mut best_a = None;
+        let mut best_l = f32::NEG_INFINITY;
+        let mut opt_a = None;
+        for a in 0..CRAFT_NET_ACTION_FAMILIES {
+            if s.action_mask[a] && out.action_logits[a] > best_l {
+                best_l = out.action_logits[a];
+                best_a = Some(a);
+            }
+            if s.target_action_probs[a] > 0.5 {
+                opt_a = Some(a);
+            }
+        }
+        if let Some(oa) = opt_a {
+            eval_opt[oa] += 1;
+            if best_a == Some(oa) {
+                eval_top1_hit[oa] += 1;
+            }
+        }
+    }
+
+    let covered_legal = train_legal.iter().filter(|&&c| c > 0).count();
+    let covered_opt = train_opt.iter().filter(|&&c| c > 0).count();
+    println!(
+        "\n[train_craft_net] Per-Family Coverage ({CRAFT_NET_ACTION_FAMILIES} families | legal_seen={covered_legal}/{CRAFT_NET_ACTION_FAMILIES} | opt_seen={covered_opt}/{CRAFT_NET_ACTION_FAMILIES} | eval={eval_label}):"
+    );
+    println!(
+        "  {:>2} {:<18} | {:>9} | {:>9} | {:>9} | {:>9}",
+        "Id", "Family", "TrLegal", "TrOpt", "EvOpt", "EvTop1%"
+    );
+    for fam in NeuralActionFamily::ALL {
+        let i = fam.index();
+        let acc_str = if eval_opt[i] > 0 {
+            format!(
+                "{:7.1}%",
+                100.0 * (eval_top1_hit[i] as f64) / (eval_opt[i] as f64)
+            )
+        } else {
+            "     N/A".to_owned()
+        };
+        println!(
+            "  {:>2} {:<18} | {:>9} | {:>9} | {:>9} | {:>9}",
+            i,
+            fam.name(),
+            train_legal[i],
+            train_opt[i],
+            eval_opt[i],
+            acc_str
+        );
+    }
+}
+
+type GoalReqKey = (u16, u8, u8, u8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SampleKey {
+    features_bits: [u32; CRAFT_NET_INPUT_DIM],
+    v_target_bits: u32,
+    opt_family: u8,
+    legal_mask: u32,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -865,7 +3258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_prices = default_fallback_prices("Standard");
 
     println!(
-        "[train_craft_net] Loaded {} snapshot #{} ({}) | bases={} mods={} weights={}",
+        "[train_craft_net] CraftNet v{CRAFT_NET_VERSION} ({CRAFT_NET_INPUT_DIM} -> 128 -> 128 -> 1 + {CRAFT_NET_ACTION_FAMILIES}) | DB {} snapshot #{} ({}) | bases={} mods={} weights={}",
         db_file.display(),
         meta.id,
         meta.fingerprint,
@@ -904,23 +3297,126 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| p.item_class.as_str())
         .collect();
     let num_classes = classes.len();
+    let focused_count = unique_problems
+        .iter()
+        .filter(|p| p.is_focused_fixture)
+        .count();
 
-    // Strict whole-problem 3-way split: 70% Train / 15% Val (checkpoint selection) / 15% Held-Out Test.
-    // Held-Out Test problems are NEVER used for training or checkpoint selection.
+    // Strict whole-group 3-way split: 70% Train / 15% Val (checkpoint selection) / 15% Held-Out Test.
+    // - Steam problems are grouped by canonical `(item_class, goal_signature)` so identical
+    //   class/goal MDPs never straddle splits.
+    // - Focused fixtures group coupled variants (e.g. `arch13_lock_blessed` / `arch13_lock_divine` /
+    //   `arch13_lock_light_annul`, `arch9_whittling_*`, `arch14_putrefaction_*`) by archetype family
+    //   and split cleanly across economy regimes so coupled variants in the same regime ALWAYS land
+    //   in the same split while every mechanic family appears across Train, Val, and Held-Out Test.
     let mut train_problems = Vec::new();
     let mut val_problems = Vec::new();
     let mut test_problems = Vec::new();
-    for (idx, prob) in unique_problems.into_iter().enumerate() {
-        match idx % 20 {
-            0 | 7 | 14 => val_problems.push(prob),
-            3 | 10 | 17 => test_problems.push(prob),
-            _ => train_problems.push(prob),
+
+    let canonical_goal_sig = |prob: &CraftProblem| -> String {
+        let mut reqs: Vec<GoalReqKey> = prob
+            .pool
+            .goal
+            .required
+            .iter()
+            .map(|r| (r.mod_group, r.min_tier, r.max_tier, r.min_roll_class))
+            .collect();
+        reqs.sort_unstable();
+        let mut grps: Vec<(u8, Vec<GoalReqKey>)> = prob
+            .pool
+            .goal
+            .groups
+            .iter()
+            .map(|g| {
+                let mut gr: Vec<GoalReqKey> = g
+                    .requirements
+                    .iter()
+                    .map(|r| (r.mod_group, r.min_tier, r.max_tier, r.min_roll_class))
+                    .collect();
+                gr.sort_unstable();
+                (g.required_count, gr)
+            })
+            .collect();
+        grps.sort_unstable();
+        format!("{}|{reqs:?}|{grps:?}", prob.item_class)
+    };
+
+    let focused_family_group = |name: &str| -> (String, String) {
+        let (prefix, regime) = name
+            .rsplit_once('/')
+            .map_or((name, "default"), |(p, r)| (p, r));
+        let fam = if prefix.starts_with("Meta/arch13_lock") {
+            "Meta/arch13_lock".to_owned()
+        } else if prefix.starts_with("Meta/arch9_whittling") {
+            "Meta/arch9_whittling".to_owned()
+        } else if prefix.starts_with("Meta/arch14_putrefaction") {
+            "Meta/arch14_putrefaction".to_owned()
+        } else {
+            prefix.to_owned()
+        };
+        (fam, regime.to_owned())
+    };
+
+    let mut steam_by_goal: std::collections::BTreeMap<String, Vec<CraftProblem>> =
+        std::collections::BTreeMap::new();
+    let mut focused_by_fam: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<CraftProblem>>,
+    > = std::collections::BTreeMap::new();
+    for prob in unique_problems {
+        if prob.is_focused_fixture {
+            let (fam, regime) = focused_family_group(&prob.name);
+            focused_by_fam
+                .entry(fam)
+                .or_default()
+                .entry(regime)
+                .or_default()
+                .push(prob);
+        } else {
+            let key = canonical_goal_sig(&prob);
+            steam_by_goal.entry(key).or_default().push(prob);
+        }
+    }
+    for (grp_idx, (_goal_sig, group)) in steam_by_goal.into_iter().enumerate() {
+        match grp_idx % 20 {
+            0 | 7 | 14 => val_problems.extend(group),
+            3 | 10 | 17 => test_problems.extend(group),
+            _ => train_problems.extend(group),
+        }
+    }
+    for (fam_idx, (_fam, by_regime)) in focused_by_fam.into_iter().enumerate() {
+        let len = by_regime.len();
+        if len >= 3 {
+            let val_pos = fam_idx % len;
+            let test_pos = (fam_idx + 2) % len;
+            for (pos, (_regime, probs)) in by_regime.into_iter().enumerate() {
+                if pos == val_pos {
+                    val_problems.extend(probs);
+                } else if pos == test_pos {
+                    test_problems.extend(probs);
+                } else {
+                    train_problems.extend(probs);
+                }
+            }
+        } else {
+            for (pos, (_regime, probs)) in by_regime.into_iter().enumerate() {
+                if pos == 0 {
+                    train_problems.extend(probs);
+                } else if fam_idx % 2 == 0 {
+                    val_problems.extend(probs);
+                } else {
+                    test_problems.extend(probs);
+                }
+            }
         }
     }
     println!(
-        "[train_craft_net] Split: classes={} unique={} (dedup_dropped={}) train={} val={} heldout_test={} | config: epochs={} batch_size={} max_states={} max_samples_per_problem={} threads={}",
+        "[train_craft_net] Split: classes={} unique={} (steam={} focused={} dedup_dropped={}) train={} val={} heldout_test={} | config: epochs={} batch_size={} max_states={} max_samples_per_problem={} threads={}",
         num_classes,
         train_problems.len() + val_problems.len() + test_problems.len(),
+        (train_problems.len() + val_problems.len() + test_problems.len())
+            .saturating_sub(focused_count),
+        focused_count,
         dedup_dropped,
         train_problems.len(),
         val_problems.len(),
@@ -936,12 +3432,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .num_threads(args.threads)
         .build()?;
 
-    // Build a weight-matched focused-pool approximation for offline training/validation so every
-    // training MDP expands 100% completely (`fully_expanded == true`, exact Bellman `V*(s)` &
-    // `pi*(s)` on the focused MDP; note sampling without replacement differs slightly from full
-    // 35-family pools). Held-Out Test A/B runs strictly on unmodified full Steam pools.
-    let make_exact_training_pool = |orig: &CraftPool| -> CraftPool {
-        let mut p = orig.clone();
+    // Build a weight-matched focused-pool approximation for offline Steam training/validation so
+    // every training MDP expands 100% completely (`fully_expanded == true`, exact Bellman `V*(s)`
+    // & `pi*(s)`). Compact focused meta fixtures stay unmodified; Steam A/B runs on unmodified pools.
+    let make_exact_training_pool = |prob: &CraftProblem| -> CraftPool {
+        if prob.is_focused_fixture {
+            return prob.pool.clone();
+        }
+        let mut p = prob.pool.clone();
         let mut required_groups: HashSet<u16> = HashSet::new();
         for r in &p.goal.required {
             required_groups.insert(r.mod_group);
@@ -956,13 +3454,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 required_groups.insert(a.mod_group);
             }
         }
-        if let Some(ref cur) = p.current_item {
+        if p.current_item.is_some() {
             for a in &p.current_item_affixes {
                 required_groups.insert(a.mod_group);
             }
-            let _ = cur;
         }
-        // Keep exclusion groups linked to any required/goal family.
         let mut keep_excl: HashSet<u16> = HashSet::new();
         for f in &p.families {
             if required_groups.contains(&f.mod_group) {
@@ -982,9 +3478,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // For each slot (Prefix/Suffix), keep top-2 highest-weight normal junk blockers +
-        // lowest-ilvl Whittling bait + top-2 Desecration junk families; fold excess junk weight
-        // proportionally into kept junk families so total pool mass matches the full Steam pool.
         for slot in [AffixSlot::Prefix, AffixSlot::Suffix] {
             let mut normal_junk: Vec<(usize, f64, u8)> = Vec::new();
             let mut desec_junk: Vec<(usize, f64)> = Vec::new();
@@ -1038,16 +3531,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             for &idx in &kept_norm_idx {
                 kept_groups.insert(p.families[idx].mod_group);
-                // Filter strictly to ilvl-eligible positive-weight tiers BEFORE scaling and
-                // compacting so dropped tier mass NEVER leaks into ineligible high-ilvl tiers.
                 p.families[idx].tiers.retain(|t| {
                     t.ilvl_req <= p.item_ilvl && (t.weight > 0.0 || t.desecration_weight > 0.0)
                 });
                 for t in &mut p.families[idx].tiers {
                     t.weight *= norm_scale;
                 }
-                // Collapse eligible non-goal junk tiers to highest-ilvl + lowest-ilvl (preserving
-                // total eligible weight and Whittling low-ilvl bait without tier blowup).
                 if p.families[idx].tiers.len() > 2 {
                     let first = p.families[idx].tiers[0].clone();
                     let last = p.families[idx]
@@ -1103,7 +3592,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_extract = Instant::now();
     let max_per = args.max_samples_per_problem;
-    let (train_exact_probs, train_samples, val_exact_probs, val_samples): (
+    let (
+        train_exact_probs,
+        train_samples,
+        val_exact_probs,
+        mut val_samples,
+        test_exact_probs,
+        mut test_samples,
+    ): (
+        usize,
+        Vec<TrainingSample>,
         usize,
         Vec<TrainingSample>,
         usize,
@@ -1112,7 +3610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tr_per: Vec<Vec<TrainingSample>> = train_problems
             .par_iter()
             .map(|p| {
-                let ep = make_exact_training_pool(&p.pool);
+                let ep = make_exact_training_pool(p);
                 extract_training_samples(&ep, &p.config, max_per).unwrap_or_default()
             })
             .collect();
@@ -1122,23 +3620,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let va_per: Vec<Vec<TrainingSample>> = val_problems
             .par_iter()
             .map(|p| {
-                let ep = make_exact_training_pool(&p.pool);
+                let ep = make_exact_training_pool(p);
                 extract_training_samples(&ep, &p.config, max_per).unwrap_or_default()
             })
             .collect();
         let va_exact = va_per.iter().filter(|v| !v.is_empty()).count();
         let va: Vec<TrainingSample> = va_per.into_iter().flatten().collect();
-        (tr_exact, tr, va_exact, va)
+
+        let holdout_per: Vec<Vec<TrainingSample>> = test_problems
+            .par_iter()
+            .map(|p| {
+                let ep = make_exact_training_pool(p);
+                extract_training_samples(&ep, &p.config, max_per).unwrap_or_default()
+            })
+            .collect();
+        let holdout_exact = holdout_per.iter().filter(|v| !v.is_empty()).count();
+        let holdout: Vec<TrainingSample> = holdout_per.into_iter().flatten().collect();
+
+        (tr_exact, tr, va_exact, va, holdout_exact, holdout)
     });
+
+    // Strict bit-exact sample deduplication & zero-leakage verification across Train / Val / Test.
+    let sample_key = |s: &TrainingSample| -> SampleKey {
+        let mut features_bits = [0u32; CRAFT_NET_INPUT_DIM];
+        for (dst, &v) in features_bits.iter_mut().zip(s.features.iter()) {
+            *dst = v.to_bits();
+        }
+        let opt_family = s
+            .target_action_probs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map_or(0u8, |(i, _)| i as u8);
+        let mut legal_mask = 0u32;
+        for (i, &allowed) in s.action_mask.iter().enumerate() {
+            if allowed {
+                legal_mask |= 1u32 << i;
+            }
+        }
+        SampleKey {
+            features_bits,
+            v_target_bits: s.target_v_log.to_bits(),
+            opt_family,
+            legal_mask,
+        }
+    };
+
+    let train_keys: HashSet<SampleKey> = train_samples.iter().map(sample_key).collect();
+    let val_before = val_samples.len();
+    val_samples.retain(|s| !train_keys.contains(&sample_key(s)));
+    let val_filtered = val_before.saturating_sub(val_samples.len());
+    let val_keys: HashSet<SampleKey> = val_samples.iter().map(sample_key).collect();
+    let test_before = test_samples.len();
+    test_samples.retain(|s| {
+        let k = sample_key(s);
+        !train_keys.contains(&k) && !val_keys.contains(&k)
+    });
+    let test_filtered = test_before.saturating_sub(test_samples.len());
+    let test_keys: HashSet<SampleKey> = test_samples.iter().map(sample_key).collect();
+
+    let train_val_overlap = train_keys.intersection(&val_keys).count();
+    let train_test_overlap = train_keys.intersection(&test_keys).count();
+    let val_test_overlap = val_keys.intersection(&test_keys).count();
+    assert!(
+        train_val_overlap == 0 && train_test_overlap == 0 && val_test_overlap == 0,
+        "Cross-split sample leakage detected: train_val={train_val_overlap} train_test={train_test_overlap} val_test={val_test_overlap}"
+    );
+
     println!(
-        "[train_craft_net] Extracted exact non-truncated Bellman samples in {:.2}s: train={} ({}/{} exact probs) val={} ({}/{} exact probs)",
+        "[train_craft_net] Extracted exact non-truncated Bellman samples in {:.2}s: train={} ({}/{} exact) val={} ({}/{} exact) test={} ({}/{} exact) | leak_overlap=0 (train_val={train_val_overlap} train_test={train_test_overlap} val_test={val_test_overlap} filtered_val={val_filtered} filtered_test={test_filtered})",
         t_extract.elapsed().as_secs_f64(),
         train_samples.len(),
         train_exact_probs,
         train_problems.len(),
         val_samples.len(),
         val_exact_probs,
-        val_problems.len()
+        val_problems.len(),
+        test_samples.len(),
+        test_exact_probs,
+        test_problems.len()
     );
 
     if train_samples.is_empty() {
@@ -1150,16 +3710,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         batch_size: args.batch_size,
         ..TrainConfig::default()
     };
+    let log_stride = if args.epochs <= 25 { 5 } else { 10 };
     let t_train = Instant::now();
-    let (trained_net, metrics) =
-        pool.install(|| train_adamw(&train_samples, &val_samples, train_cfg));
+    let (trained_net, metrics) = pool.install(|| {
+        train_adamw_with_progress(
+            &train_samples,
+            &val_samples,
+            train_cfg,
+            |ep, tr_l, va_l, va_mae, va_t1, va_t3| {
+                if ep == 1 || ep == args.epochs || ep % log_stride == 0 {
+                    println!(
+                        "  [epoch {:>3}/{:>3}] train_loss={tr_l:.4}  val_loss={va_l:.4}  val_mae={va_mae:.4}  val_top1={:.2}%  val_top3={:.2}%",
+                        ep,
+                        args.epochs,
+                        va_t1 * 100.0,
+                        va_t3 * 100.0
+                    );
+                }
+            },
+        )
+    });
+    let infer_ns = benchmark_single_inference_ns(&trained_net, &val_samples);
     println!(
-        "[train_craft_net] Trained CraftNet in {:.2}s (epochs={}):",
+        "[train_craft_net] Trained CraftNet v{CRAFT_NET_VERSION} in {:.2}s (epochs={}) | single-infer={infer_ns:.1} ns/infer:",
         t_train.elapsed().as_secs_f64(),
         metrics.epochs_trained
     );
     println!(
-        "  train_loss={:.4}  val_loss={:.4}  val_value_mae={:.4}  val_value_r2={:.4}  val_top1_acc={:.2}%  val_top3_acc={:.2}%",
+        "  VAL  : train_loss={:.4}  val_loss={:.4}  val_value_mae={:.4}  val_value_r2={:.4}  val_top1={:.2}%  val_top3={:.2}%",
         metrics.train_loss,
         metrics.val_loss,
         metrics.val_value_mae,
@@ -1168,8 +3746,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics.val_top3_acc * 100.0
     );
 
+    if test_samples.is_empty() {
+        print_per_family_coverage(&trained_net, &train_samples, &val_samples, "val");
+    } else {
+        let (holdout_loss, holdout_mae, holdout_r2, holdout_top1, holdout_top3) =
+            pool.install(|| evaluate_samples(&trained_net, &test_samples, &train_cfg));
+        println!(
+            "  TEST : test_loss={holdout_loss:.4}  test_value_mae={holdout_mae:.4}  test_value_r2={holdout_r2:.4}  test_top1={:.2}%  test_top3={:.2}% (n={})",
+            holdout_top1 * 100.0,
+            holdout_top3 * 100.0,
+            test_samples.len()
+        );
+        print_per_family_coverage(&trained_net, &train_samples, &test_samples, "heldout_test");
+    }
+
     let model_bytes = trained_net.to_bytes();
-    // Verify round-trip integrity before saving or benchmarking.
     let _ = CraftNet::from_bytes(&model_bytes)?;
     let model_hash = fnv1a64(&model_bytes);
     if let Some(ref out_path) = args.out_path {
@@ -1178,40 +3769,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::fs::write(out_path, &model_bytes)?;
         println!(
-            "[train_craft_net] Wrote verified CraftNet: bytes={} fnv1a64=0x{model_hash:016x} path={}",
+            "[train_craft_net] Wrote verified CraftNet v{CRAFT_NET_VERSION}: bytes={} fnv1a64=0x{model_hash:016x} path={}",
             model_bytes.len(),
             out_path.display()
         );
     } else {
         println!(
-            "[train_craft_net] Verified in-memory CraftNet: bytes={} fnv1a64=0x{model_hash:016x}",
+            "[train_craft_net] Verified in-memory CraftNet v{CRAFT_NET_VERSION}: bytes={} fnv1a64=0x{model_hash:016x}",
             model_bytes.len()
         );
     }
 
-    // Install freshly trained weights in-process for immediate A/B unseen Held-Out Test benchmark.
+    // Install freshly trained weights in-process for immediate A/B unseen Held-Out Steam benchmark.
     let _ = CraftNet::set_runtime_override(trained_net);
 
+    let steam_test: Vec<&CraftProblem> = test_problems
+        .iter()
+        .filter(|p| !p.is_focused_fixture)
+        .collect();
     let bench_limit = if args.quick { 6 } else { 12 };
-    let bench_slice = &test_problems[..test_problems.len().min(bench_limit)];
+    let bench_slice = &steam_test[..steam_test.len().min(bench_limit)];
     println!(
-        "\n[train_craft_net] A/B Unseen Held-Out Test Benchmark ({}/{} held-out test problems, max_states={}):",
+        "\n[train_craft_net] Full Steam A/B Unseen Held-Out Benchmark ({}/{} Steam test problems, max_states={}):",
         bench_slice.len(),
-        test_problems.len(),
+        steam_test.len(),
         args.bench_states
     );
     println!(
-        "{:<42} | {:>13} | {:>11} | {:>15} | {:>15} | {:>17} | {:>7}/{:<4}",
+        "{:<40} | {:>13} | {:>11} | {:>15} | {:>15} | {:>17} | {:>5} | {:>7}/{:<4}",
         "Problem",
         "States Off/On",
         "ms Off/On",
         "L Off / On",
         "U Off / On",
         "U-L Off / On",
+        "TrO/N",
         "Scored",
         "Rer"
     );
-    println!("{}", "-".repeat(138));
+    println!("{}", "-".repeat(146));
 
     let mut solved_pairs = 0usize;
     let mut err_pairs = 0usize;
@@ -1219,12 +3815,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sum_states_on = 0usize;
     let mut sum_wall_off = 0u128;
     let mut sum_wall_on = 0u128;
+    let mut sum_u_off = 0.0f64;
+    let mut sum_u_on = 0.0f64;
     let mut sum_gap_off = 0.0f64;
     let mut sum_gap_on = 0.0f64;
     let mut gap_pairs = 0usize;
+    let mut trunc_off = 0usize;
+    let mut trunc_on = 0usize;
 
-    for prob in bench_slice {
-        let short_name: String = prob.name.chars().take(42).collect();
+    for &prob in bench_slice {
+        let short_name: String = prob.name.chars().take(40).collect();
         let res_off = eval_one_ab(prob, args.bench_states, false);
         let res_on = eval_one_ab(prob, args.bench_states, true);
         match (res_off, res_on) {
@@ -1234,6 +3834,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sum_states_on += on.states;
                 sum_wall_off += off.ms;
                 sum_wall_on += on.ms;
+                sum_u_off += off.u_val;
+                sum_u_on += on.u_val;
+                if off.truncated {
+                    trunc_off += 1;
+                }
+                if on.truncated {
+                    trunc_on += 1;
+                }
                 if let (Some(go), Some(gn)) = (off.gap, on.gap) {
                     sum_gap_off += go;
                     sum_gap_on += gn;
@@ -1249,14 +3857,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fmt_opt_f64(off.gap, 2),
                     fmt_opt_f64(on.gap, 2)
                 );
+                let tr_str = format!(
+                    "{}/{}",
+                    if off.truncated { "Y" } else { "N" },
+                    if on.truncated { "Y" } else { "N" }
+                );
                 println!(
-                    "{short_name:<42} | {:>6}/{:<6} | {:>5}/{:<5} | {l_str} | {:>7.1}/{:<7.1} | {g_str} | {:>7}/{:<4}",
+                    "{short_name:<40} | {:>6}/{:<6} | {:>5}/{:<5} | {l_str} | {:>7.1}/{:<7.1} | {g_str} | {:>5} | {:>7}/{:<4}",
                     off.states,
                     on.states,
                     off.ms,
                     on.ms,
                     off.u_val,
                     on.u_val,
+                    tr_str,
                     on.scored,
                     on.reranks
                 );
@@ -1271,20 +3885,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(v) => format!("Ok(s={} U={:.1})", v.states, v.u_val),
                     Err(e) => format!("Err({e})"),
                 };
-                println!("{short_name:<42} | PAIR ERROR: off={off_msg} | on={on_msg}");
+                println!("{short_name:<40} | PAIR ERROR: off={off_msg} | on={on_msg}");
             }
         }
     }
 
-    println!("{}", "-".repeat(138));
+    println!("{}", "-".repeat(146));
     let tot_gap_str = if gap_pairs > 0 {
         format!("{sum_gap_off:>8.2}/{sum_gap_on:<8.2}")
     } else {
         format!("{:>8}/{:<8}", "N/A", "N/A")
     };
+    let tr_tot_str = format!("{trunc_off}/{trunc_on}");
     println!(
-        "TOTAL ({solved_pairs:>2} ok, {err_pairs:>2} err, {gap_pairs:>2} w/LB)         | {:>6}/{:<6} | {:>5}/{:<5} | {:>15} | {:>15} | {tot_gap_str} |",
-        sum_states_off, sum_states_on, sum_wall_off, sum_wall_on, "-", "-"
+        "TOTAL ({solved_pairs:>2} ok, {err_pairs:>2} err, {gap_pairs:>2} w/LB)       | {:>6}/{:<6} | {:>5}/{:<5} | {:>15} | {:>7.1}/{:<7.1} | {tot_gap_str} | {:>5} |",
+        sum_states_off,
+        sum_states_on,
+        sum_wall_off,
+        sum_wall_on,
+        "-",
+        sum_u_off,
+        sum_u_on,
+        tr_tot_str
     );
 
     Ok(())

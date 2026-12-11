@@ -34,7 +34,7 @@ pub use neural::{
     CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_HIDDEN_DIM, CRAFT_NET_INPUT_DIM, CRAFT_NET_MAGIC,
     CRAFT_NET_PARAM_COUNT, CRAFT_NET_VERSION, CraftNet, CraftNetOutput, CraftNetTrainer,
     NeuralActionFamily, TrainConfig, TrainMetrics, TrainingSample, classify_action_id,
-    evaluate_samples, train_adamw,
+    evaluate_samples, train_adamw, train_adamw_with_progress,
 };
 pub use pareto::{ParetoPoint, solve_pareto};
 pub use risk::{RiskSensitiveSolution, solve_risk_sensitive_ssp};

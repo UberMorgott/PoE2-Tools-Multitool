@@ -1009,7 +1009,9 @@ const fn default_true() -> bool {
 /// Solver configuration for [`solve_wand_craft`].
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CraftSolveConfig {
-    /// Player budget in the same currency unit as [`CurrencyPriceTable`].
+    /// Optional player budget in the same currency unit as [`CurrencyPriceTable`].
+    /// Values `<= 0.0` mean unlimited (skips `solve_budget_risk` and `StrategyKind::BudgetSafe`).
+    #[serde(default)]
     pub budget: f64,
     /// Discretization buckets for `solve_budget_risk`.
     pub budget_buckets: usize,
@@ -1072,7 +1074,7 @@ const fn default_convergence_rel_gap() -> f64 {
 impl Default for CraftSolveConfig {
     fn default() -> Self {
         Self {
-            budget: 500.0,
+            budget: 0.0,
             budget_buckets: 100,
             trade_time_penalty: 0.0,
             max_states: 16_000,
@@ -1572,6 +1574,8 @@ pub struct BuiltWandGraph {
     /// `resolve_desecration_roll`), enabling exact policy-faithful replay materialization
     /// (`exact_tier == 0` when the entry represents a collapsed multi-tier bucket).
     desecration_goal_outcomes: Vec<(u32, u16, u8)>,
+    #[cfg(test)]
+    state_emitted_family_mask: Vec<u32>,
 }
 
 impl BuiltWandGraph {
@@ -2113,6 +2117,8 @@ impl BuiltWandGraph {
             key_mapper,
             expanded_states,
             desecration_goal_outcomes,
+            #[cfg(test)]
+            state_emitted_family_mask: vec![0u32; n],
         })
     }
 
@@ -4688,6 +4694,44 @@ impl CanonicalCatalog {
         )
     }
 
+    /// Reference `std_pool`-scanning check whether `Omen of Homogenising Exaltation` has at least
+    /// one legal step-1 candidate mod in `self.std_pool` on an open side of `key` matching
+    /// `key.combined_tag_mask(&self.affix_defs)` and not blocked by existing `mod_group`,
+    /// `exclusion_groups`, or symmetry class multiplicity.
+    ///
+    /// Production code uses [`NeuralFeatureContext::has_legal_homogenising_candidate`] (O(1),
+    /// precomputed per-tag bitmasks without scanning `std_pool`); this reference method is kept
+    /// under `#[cfg(test)]` as the exact equivalence oracle.
+    #[cfg(test)]
+    #[inline]
+    fn has_legal_homogenising_candidate(&self, key: ItemKey) -> bool {
+        let req_tags = key.combined_tag_mask(&self.affix_defs);
+        if req_tags == 0 {
+            return false;
+        }
+        let can_p = key.prefix_count() < 3;
+        let can_s = key.suffix_count() < 3;
+        if !can_p && !can_s {
+            return false;
+        }
+        let (present_groups, pg_len) = self.present_all_groups(key);
+        let present = &present_groups[..pg_len];
+        for entry in &self.std_pool {
+            match entry.slot {
+                AffixSlot::Prefix if !can_p => continue,
+                AffixSlot::Suffix if !can_s => continue,
+                _ => {}
+            }
+            if entry.weight <= 0.0 || (entry.tag_mask & req_tags) == 0 {
+                continue;
+            }
+            if self.remaining_class_multiplicity(present, entry.mod_group) > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Sequential 2-mod addition (`Omen of Greater Exaltation` with optional side filter,
     /// Homogenising tag filter, and Catalysing tag weight boost): recomputes eligible pool,
     /// exclusions, capacity, and tier floor after draw 1; merges identical canonical `ItemKey`
@@ -5036,6 +5080,18 @@ impl CanonicalCatalog {
             }
         }
         out
+    }
+
+    /// Zero-allocation check whether `key` carries any removable (non-locked) Desecrated affix.
+    #[inline]
+    fn has_desecrated_removable_slot(&self, key: ItemKey) -> bool {
+        key.prefixes().into_iter().chain(key.suffixes()).any(|id| {
+            if id.is_empty() {
+                return false;
+            }
+            let d = self.affix_defs[id.as_usize()];
+            !d.is_locked() && d.is_desecrated()
+        })
     }
 
     /// Returns removable `(slot, index)` pairs on `side` (`None` = both sides) tied for lowest
@@ -9873,11 +9929,11 @@ impl Pass1NeuralCtx<'_> {
             self.has_hub,
             &mut feats,
         );
-        let out = self.net.infer(&feats);
+        let v_log = self.net.infer_v_log(&feats);
         self.states_scored
             .set(self.states_scored.get().saturating_add(1));
         self.warm_start_used.set(true);
-        let v_hat = f64::from(out.v_log).exp_m1() * self.nctx.price_scale;
+        let v_hat = f64::from(v_log).exp_m1() * self.nctx.price_scale;
         let prio_cost = if h_s.is_finite() {
             h_s.max(v_hat)
         } else {
@@ -10007,24 +10063,1037 @@ struct AffixFeatureEntry {
     is_pending_ancient: bool,
     is_crafted: bool,
     is_mark: bool,
+    is_beyond_cap_sanctify_target: bool,
+    ilvl: u8,
     ilvl_norm: f32,
     req_mask: u16,
+    req_tier_mask: u16,
     group_req_mask: u16,
 }
 
-/// Precomputed per-solve context enabling zero-allocation 64-feature extraction from `ItemKey`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AvailBucketKind {
+    Empty,
+    AlwaysAvail,
+    Scarce,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct AvailBucket {
+    kind: AvailBucketKind,
+    /// Flat CSR `(offset, len)` into `scarce_sym_groups` (sum of capacities `<= 6`).
+    sym_range: (u32, u32),
+    /// Bitmask `(1u128 << U) - 1` (or `u128::MAX` when `U == 128`) for `1 <= U <= 128`; `0` otherwise.
+    full_mask: u128,
+    /// Row index into `dense_mask_table` when dense mode is active.
+    dense_row: u16,
+    /// Sparse sorted `(mod_group, mask)` CSR range used when `dense_mask_table` is empty.
+    sparse_range: (u32, u32),
+    /// Root node ID in the depth-`<= 6` Witness Decision DAG (`DAG_EMPTY` when unused).
+    dag_root: u32,
+}
+
+impl AvailBucket {
+    const EMPTY: Self = Self {
+        kind: AvailBucketKind::Empty,
+        sym_range: (0, 0),
+        full_mask: 0,
+        dense_row: 0,
+        sparse_range: (0, 0),
+        dag_root: CandidateAvailIndex::DAG_EMPTY,
+    };
+
+    const ALWAYS_AVAIL: Self = Self {
+        kind: AvailBucketKind::AlwaysAvail,
+        sym_range: (0, 0),
+        full_mask: 0,
+        dense_row: 0,
+        sparse_range: (0, 0),
+        dag_root: CandidateAvailIndex::DAG_EMPTY,
+    };
+}
+
+/// Shared O(6) zero-allocation candidate-availability index over arbitrary buckets of candidate
+/// `mod_group`s.
+///
+/// Each bucket is compiled once at setup using exact `T = 7` Sunflower kernelization over
+/// present-item `mod_group` blocker sets (exact for every `<= 6`-affix item) into:
+/// - `Empty` / `AlwaysAvail` (`0` checks),
+/// - a `u128` present-affix coverage bitmask (`1 <= U <= 128`, `<= 6` bitwise ORs), or
+/// - a depth-`<= 6` Witness Decision DAG (`U > 128`, `<= 6` hops worst-case, zero candidate loop).
 #[derive(Clone, Debug)]
+struct CandidateAvailIndex {
+    buckets: Vec<AvailBucket>,
+    /// Scarce symmetry-class representative `mod_group`s (sum of capacities `<= 6` per bucket).
+    scarce_sym_groups: Vec<u16>,
+    /// Dense stride (`num_kernel_mgs`) for `dense_mask_table`.
+    dense_stride: usize,
+    /// Direct lookup `present_mod_group -> dense_id` (`u16::MAX` if absent from all kernel sets).
+    mg_to_dense: Vec<u16>,
+    /// Flat `[row * dense_stride + dense_mg]` coverage masks (`<= 6` direct array ORs per bucket).
+    dense_mask_table: Vec<u128>,
+    /// Sparse sorted `(mod_group, mask)` fallback used only when `num_rows * dense_stride > 32_768`.
+    sparse_masks: Vec<(u16, u128)>,
+    /// Flat CSR `(offset, len)` into `dag_edges_mg` / `dag_edges_child` for each DAG internal node.
+    dag_node_ranges: Vec<(u32, u32)>,
+    /// Sorted witness `mod_group`s per DAG internal node.
+    dag_edges_mg: Vec<u16>,
+    /// Parallel child node IDs (`DAG_EMPTY` or internal node index) per DAG edge.
+    dag_edges_child: Vec<u32>,
+}
+
+impl CandidateAvailIndex {
+    const SUNFLOWER_THRESHOLD: usize = 7;
+    const MAX_DENSE_TABLE_ENTRIES: usize = 32_768;
+    const DAG_EMPTY: u32 = u32::MAX - 1;
+    const DAG_UNBLOCKED: u32 = u32::MAX;
+
+    #[cfg(test)]
+    const fn empty() -> Self {
+        Self {
+            buckets: Vec::new(),
+            scarce_sym_groups: Vec::new(),
+            dense_stride: 0,
+            mg_to_dense: Vec::new(),
+            dense_mask_table: Vec::new(),
+            sparse_masks: Vec::new(),
+            dag_node_ranges: Vec::new(),
+            dag_edges_mg: Vec::new(),
+            dag_edges_child: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn bucket_kind(&self, bucket_idx: usize) -> AvailBucketKind {
+        self.buckets
+            .get(bucket_idx)
+            .map_or(AvailBucketKind::Empty, |b| b.kind)
+    }
+
+    #[cfg(test)]
+    fn scarce_check_count(&self, bucket_idx: usize) -> usize {
+        let Some(b) = self.buckets.get(bucket_idx) else {
+            return 0;
+        };
+        if b.kind != AvailBucketKind::Scarce {
+            return 0;
+        }
+        let u_cnt = if b.full_mask != 0 {
+            b.full_mask.count_ones() as usize
+        } else if b.dag_root < Self::DAG_EMPTY {
+            6
+        } else {
+            0
+        };
+        (b.sym_range.1 as usize) + u_cnt
+    }
+
+    #[cfg(test)]
+    fn uses_u128_mask_lookup(&self, bucket_idx: usize) -> bool {
+        self.buckets
+            .get(bucket_idx)
+            .is_some_and(|b| b.kind == AvailBucketKind::Scarce && b.full_mask != 0)
+    }
+
+    #[cfg(test)]
+    fn uses_witness_dag(&self, bucket_idx: usize) -> bool {
+        self.buckets
+            .get(bucket_idx)
+            .is_some_and(|b| b.kind == AvailBucketKind::Scarce && b.dag_root < Self::DAG_EMPTY)
+    }
+
+    /// Inverted index over `cat.exclusion_map`: `exclusion_key` -> sorted list of `mod_group`s.
+    fn build_excl_key_to_mgs(cat: &CanonicalCatalog) -> HashMap<u16, Vec<u16>> {
+        let mut excl_key_to_mgs: HashMap<u16, Vec<u16>> = HashMap::new();
+        for (&mg, ex) in &cat.exclusion_map {
+            for &k in ex {
+                excl_key_to_mgs.entry(k).or_default().push(mg);
+            }
+        }
+        for mgs in excl_key_to_mgs.values_mut() {
+            mgs.sort_unstable();
+            mgs.dedup();
+        }
+        excl_key_to_mgs
+    }
+
+    #[inline]
+    fn first_set_bit(words: &[u64]) -> Option<usize> {
+        for (w_idx, &w) in words.iter().enumerate() {
+            if w != 0 {
+                return Some(w_idx * 64 + (w.trailing_zeros() as usize));
+            }
+        }
+        None
+    }
+
+    /// Recursively compiles subproblem `(F, rem_depth)` into a depth-`<= 6` Witness Decision DAG.
+    ///
+    /// Exact invariant for any item with `|P| <= 6` present `mod_group`s:
+    /// - `F == ∅` -> `DAG_EMPTY` (`false`, all candidates blocked).
+    /// - `rem_depth == 0` with `F != ∅`, or `F` contains `rem_depth + 1` pairwise-disjoint sets
+    ///   -> `DAG_UNBLOCKED` (`true`, impossible for `<= rem_depth` remaining mods to hit all sets).
+    /// - Otherwise picks minimum-cardinality witness `S_w ∈ F` (first set bit since `sets` is
+    ///   length-sorted) and stores sorted edges `(g, child(F_g, rem_depth - 1))` omitting any
+    ///   `DAG_UNBLOCKED` child (so missing a stored edge implies `true`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_witness_dag_node(
+        f: Vec<u64>,
+        rem_depth: u8,
+        num_words: usize,
+        dag_mgs: &[u16],
+        set_g_indices: &[Vec<usize>],
+        contains_masks: &[u64],
+        memo: &mut HashMap<(Vec<u64>, u8), u32>,
+        dag_node_ranges: &mut Vec<(u32, u32)>,
+        dag_edges_mg: &mut Vec<u16>,
+        dag_edges_child: &mut Vec<u32>,
+    ) -> u32 {
+        let Some(witness_idx) = Self::first_set_bit(&f) else {
+            return Self::DAG_EMPTY;
+        };
+        if rem_depth == 0 {
+            return Self::DAG_UNBLOCKED;
+        }
+        let memo_key = (f, rem_depth);
+        if let Some(&cached) = memo.get(&memo_key) {
+            return cached;
+        }
+        let f_ref = &memo_key.0;
+
+        // Greedy pigeonhole check: `>= rem_depth + 1` pairwise-disjoint sets cannot all be hit
+        // by `<= rem_depth` remaining item `mod_group`s.
+        let mut avail = f_ref.clone();
+        let mut disjoint_cnt = 0u8;
+        while let Some(idx) = Self::first_set_bit(&avail) {
+            disjoint_cnt += 1;
+            if disjoint_cnt > rem_depth {
+                memo.insert(memo_key, Self::DAG_UNBLOCKED);
+                return Self::DAG_UNBLOCKED;
+            }
+            for &g_idx in &set_g_indices[idx] {
+                let cm = &contains_masks[g_idx * num_words..(g_idx + 1) * num_words];
+                for (a, &c) in avail.iter_mut().zip(cm) {
+                    *a &= !c;
+                }
+            }
+        }
+
+        // `sets` is sorted ascending by length, so `witness_idx` has minimum cardinality in `F`.
+        let witness_gs = &set_g_indices[witness_idx];
+        let mut edges: Vec<(u16, u32)> = Vec::with_capacity(witness_gs.len());
+        for &g_idx in witness_gs {
+            let cm = &contains_masks[g_idx * num_words..(g_idx + 1) * num_words];
+            let mut child_f = vec![0u64; num_words];
+            let mut any_set = false;
+            for ((dst, &fv), &cv) in child_f.iter_mut().zip(f_ref.iter()).zip(cm) {
+                let v = fv & !cv;
+                *dst = v;
+                any_set |= v != 0;
+            }
+            let child_node = if !any_set {
+                Self::DAG_EMPTY
+            } else if rem_depth == 1 {
+                Self::DAG_UNBLOCKED
+            } else {
+                Self::build_witness_dag_node(
+                    child_f,
+                    rem_depth - 1,
+                    num_words,
+                    dag_mgs,
+                    set_g_indices,
+                    contains_masks,
+                    memo,
+                    dag_node_ranges,
+                    dag_edges_mg,
+                    dag_edges_child,
+                )
+            };
+            if child_node != Self::DAG_UNBLOCKED {
+                edges.push((dag_mgs[g_idx], child_node));
+            }
+        }
+
+        if edges.is_empty() {
+            memo.insert(memo_key, Self::DAG_UNBLOCKED);
+            return Self::DAG_UNBLOCKED;
+        }
+        let node_id = dag_node_ranges.len() as u32;
+        let off = dag_edges_mg.len() as u32;
+        let len = edges.len() as u32;
+        for (mg, ch) in edges {
+            dag_edges_mg.push(mg);
+            dag_edges_child.push(ch);
+        }
+        dag_node_ranges.push((off, len));
+        memo.insert(memo_key, node_id);
+        node_id
+    }
+
+    fn compile_witness_dag(
+        sets: &[Vec<u16>],
+        dag_node_ranges: &mut Vec<(u32, u32)>,
+        dag_edges_mg: &mut Vec<u16>,
+        dag_edges_child: &mut Vec<u32>,
+    ) -> u32 {
+        let u = sets.len();
+        if u == 0 {
+            return Self::DAG_EMPTY;
+        }
+        let num_words = u.div_ceil(64);
+        let mut dag_mgs: Vec<u16> = Vec::new();
+        for s in sets {
+            dag_mgs.extend_from_slice(s);
+        }
+        dag_mgs.sort_unstable();
+        dag_mgs.dedup();
+
+        let mut contains_masks = vec![0u64; dag_mgs.len() * num_words];
+        let mut set_g_indices: Vec<Vec<usize>> = Vec::with_capacity(u);
+        for (set_idx, s) in sets.iter().enumerate() {
+            let word = set_idx / 64;
+            let bit = 1u64 << (set_idx % 64);
+            let mut idxs = Vec::with_capacity(s.len());
+            for &g in s {
+                if let Ok(g_idx) = dag_mgs.binary_search(&g) {
+                    contains_masks[g_idx * num_words + word] |= bit;
+                    idxs.push(g_idx);
+                }
+            }
+            set_g_indices.push(idxs);
+        }
+
+        let mut root_f = vec![u64::MAX; num_words];
+        let rem_bits = u % 64;
+        if rem_bits != 0 {
+            root_f[num_words - 1] = (1u64 << rem_bits) - 1;
+        }
+        let mut memo: HashMap<(Vec<u64>, u8), u32> = HashMap::new();
+        Self::build_witness_dag_node(
+            root_f,
+            6,
+            num_words,
+            &dag_mgs,
+            &set_g_indices,
+            &contains_masks,
+            &mut memo,
+            dag_node_ranges,
+            dag_edges_mg,
+            dag_edges_child,
+        )
+    }
+
+    #[inline]
+    fn query_dag(&self, root_node: u32, present: &[u16]) -> (bool, usize) {
+        let mut rem = [0u16; 6];
+        let mut rem_len = 0usize;
+        for &m in present {
+            if !rem[..rem_len].contains(&m) {
+                rem[rem_len] = m;
+                rem_len += 1;
+            }
+        }
+        let mut node = root_node;
+        let mut hops = 0usize;
+        loop {
+            if node == Self::DAG_EMPTY {
+                return (false, hops);
+            }
+            if node == Self::DAG_UNBLOCKED || rem_len == 0 {
+                return (true, hops);
+            }
+            hops += 1;
+            let (off, len) = self.dag_node_ranges[node as usize];
+            let lo = off as usize;
+            let hi = lo + (len as usize);
+            let edge_mgs = &self.dag_edges_mg[lo..hi];
+            let edge_children = &self.dag_edges_child[lo..hi];
+            let mut matched: Option<(usize, u32)> = None;
+            for (i, &m) in rem[..rem_len].iter().enumerate() {
+                if let Ok(pos) = edge_mgs.binary_search(&m) {
+                    matched = Some((i, edge_children[pos]));
+                    break;
+                }
+            }
+            let Some((rm_idx, next_node)) = matched else {
+                return (true, hops);
+            };
+            rem_len -= 1;
+            rem[rm_idx] = rem[rem_len];
+            node = next_node;
+        }
+    }
+
+    /// Exact sorted set of all present-item `mod_group`s across `0..=u16::MAX` satisfying
+    /// `cat.groups_conflict(m, f_mg)`.
+    fn blocker_mod_groups(
+        cat: &CanonicalCatalog,
+        excl_key_to_mgs: &HashMap<u16, Vec<u16>>,
+        f_mg: u16,
+    ) -> Vec<u16> {
+        let mut blockers = vec![f_mg];
+        if let Some(bg) = cat.exclusion_map.get(&f_mg) {
+            for &k in bg {
+                if !cat.exclusion_map.contains_key(&k) {
+                    blockers.push(k);
+                }
+                if let Some(mgs) = excl_key_to_mgs.get(&k) {
+                    blockers.extend_from_slice(mgs);
+                }
+            }
+        } else if let Some(mgs) = excl_key_to_mgs.get(&f_mg) {
+            blockers.extend_from_slice(mgs);
+        }
+        blockers.sort_unstable();
+        blockers.dedup();
+        blockers
+    }
+
+    #[inline]
+    fn sorted_slices_intersect(a: &[u16], b: &[u16]) -> bool {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff `(a \ core)` and `(b \ core)` share any `mod_group`.
+    /// Because each present affix on an item carries exactly one `mod_group`, disjointness of
+    /// `mod_group` remainders guarantees 100% affix-disjointness with no multi-key bridging.
+    #[inline]
+    fn rem_slices_intersect(a: &[u16], b: &[u16], core: &[u16]) -> bool {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Equal => {
+                    if core.binary_search(&a[i]).is_err() {
+                        return true;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        false
+    }
+
+    /// Deduplicates blocker sets and drops every strict superset `B ⊇ A` (since `unblocked(B) =>
+    /// unblocked(A)`, keeping only minimal blocker sets is 100% logically equivalent).
+    fn prune_supersets(sets: &mut Vec<Vec<u16>>) {
+        sets.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        sets.dedup();
+        let mut kept: Vec<Vec<u16>> = Vec::with_capacity(sets.len());
+        for s in sets.drain(..) {
+            let dominated = kept
+                .iter()
+                .any(|prev| prev.iter().all(|k| s.binary_search(k).is_ok()));
+            if !dominated {
+                kept.push(s);
+            }
+        }
+        *sets = kept;
+    }
+
+    /// Searches for a non-empty `mod_group` core `C` shared by `>= 7` sets in `cands` whose
+    /// remainders `S \ C` are pairwise disjoint. On any `<= 6`-affix item,
+    /// `unblocked(C) <=> OR_{i=1..7} unblocked(S_i)`.
+    fn find_nonempty_sunflower_core(
+        cands: &[&[u16]],
+        core: &[u16],
+        forbidden: &mut Vec<u16>,
+        depth: usize,
+        max_depth: usize,
+    ) -> Option<Vec<u16>> {
+        if cands.len() < Self::SUNFLOWER_THRESHOLD {
+            return None;
+        }
+        if !core.is_empty() {
+            let mut indep: Vec<&[u16]> = Vec::with_capacity(Self::SUNFLOWER_THRESHOLD);
+            for &s in cands {
+                if indep
+                    .iter()
+                    .all(|&prev| !Self::rem_slices_intersect(prev, s, core))
+                {
+                    indep.push(s);
+                    if indep.len() >= Self::SUNFLOWER_THRESHOLD {
+                        return Some(core.to_vec());
+                    }
+                }
+            }
+        }
+        if depth >= max_depth {
+            return None;
+        }
+        let mut counts: HashMap<u16, usize> = HashMap::new();
+        for &s in cands {
+            for &k in s {
+                if core.binary_search(&k).is_err() && !forbidden.contains(&k) {
+                    *counts.entry(k).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut freq_keys: Vec<(u16, usize)> = counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= Self::SUNFLOWER_THRESHOLD)
+            .collect();
+        freq_keys.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let saved_forb = forbidden.len();
+        for (k, _) in freq_keys {
+            let sub: Vec<&[u16]> = cands
+                .iter()
+                .copied()
+                .filter(|s| s.binary_search(&k).is_ok())
+                .collect();
+            // Jump directly to the exact common intersection of `sub` so large shared cliques
+            // collapse in depth 1 rather than recursing one element at a time.
+            let mut next_core = sub[0].to_vec();
+            for &s in &sub[1..] {
+                next_core.retain(|x| s.binary_search(x).is_ok());
+            }
+            if let Some(found) = Self::find_nonempty_sunflower_core(
+                &sub,
+                &next_core,
+                forbidden,
+                depth + 1,
+                max_depth,
+            ) {
+                forbidden.truncate(saved_forb);
+                return Some(found);
+            }
+            forbidden.push(k);
+        }
+        forbidden.truncate(saved_forb);
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build(
+        cat: &CanonicalCatalog,
+        excl_key_to_mgs: &HashMap<u16, Vec<u16>>,
+        bucket_groups: &[Vec<u16>],
+    ) -> Self {
+        let mut buckets = vec![AvailBucket::EMPTY; bucket_groups.len()];
+        let mut scarce_sym_groups: Vec<u16> = Vec::new();
+        let mut sparse_masks: Vec<(u16, u128)> = Vec::new();
+        let mut dag_node_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut dag_edges_mg: Vec<u16> = Vec::new();
+        let mut dag_edges_child: Vec<u32> = Vec::new();
+
+        // Collect `(bucket_idx, kernel_sets)` for every scarce bucket with `1 <= U <= 128`.
+        let mut mask_slots: Vec<(usize, Vec<Vec<u16>>)> = Vec::new();
+
+        for (bucket_idx, raw_slice) in bucket_groups.iter().enumerate() {
+            if raw_slice.is_empty() {
+                continue;
+            }
+            let mut raw_groups = raw_slice.clone();
+            raw_groups.sort_unstable();
+            raw_groups.dedup();
+
+            let mut sym_cands: Vec<u16> = Vec::new();
+            let mut sets: Vec<Vec<u16>> = Vec::with_capacity(raw_groups.len());
+            for mg in raw_groups {
+                if cat.symmetry_classes.contains_key(&mg) {
+                    sym_cands.push(mg);
+                } else {
+                    sets.push(Self::blocker_mod_groups(cat, excl_key_to_mgs, mg));
+                }
+            }
+
+            let sym_cap: usize = sym_cands
+                .iter()
+                .map(|mg| {
+                    cat.symmetry_classes
+                        .get(mg)
+                        .map_or(1, |sc| sc.members.len())
+                })
+                .sum();
+            if sym_cap >= Self::SUNFLOWER_THRESHOLD {
+                buckets[bucket_idx] = AvailBucket::ALWAYS_AVAIL;
+                continue;
+            }
+
+            Self::prune_supersets(&mut sets);
+
+            let mut is_always_avail = false;
+            loop {
+                if sets.iter().any(Vec::is_empty) {
+                    is_always_avail = true;
+                    break;
+                }
+                let mut pure_indep: Vec<&[u16]> = Vec::with_capacity(Self::SUNFLOWER_THRESHOLD);
+                for s in &sets {
+                    if pure_indep
+                        .iter()
+                        .all(|&prev| !Self::sorted_slices_intersect(prev, s))
+                    {
+                        pure_indep.push(s.as_slice());
+                        if pure_indep.len() >= Self::SUNFLOWER_THRESHOLD {
+                            break;
+                        }
+                    }
+                }
+                if pure_indep.len() >= Self::SUNFLOWER_THRESHOLD {
+                    is_always_avail = true;
+                    break;
+                }
+                if sym_cap > 0 {
+                    let mut combined_indep: Vec<&[u16]> =
+                        Vec::with_capacity(Self::SUNFLOWER_THRESHOLD);
+                    for s in &sets {
+                        let hits_sym = sym_cands.iter().any(|smg| s.binary_search(smg).is_ok());
+                        if !hits_sym
+                            && combined_indep
+                                .iter()
+                                .all(|&prev| !Self::sorted_slices_intersect(prev, s))
+                        {
+                            combined_indep.push(s.as_slice());
+                            if sym_cap + combined_indep.len() >= Self::SUNFLOWER_THRESHOLD {
+                                break;
+                            }
+                        }
+                    }
+                    if sym_cap + combined_indep.len() >= Self::SUNFLOWER_THRESHOLD {
+                        is_always_avail = true;
+                        break;
+                    }
+                }
+
+                let cand_refs: Vec<&[u16]> = sets.iter().map(Vec::as_slice).collect();
+                let mut forbidden_buf: Vec<u16> = Vec::new();
+                if let Some(new_core) =
+                    Self::find_nonempty_sunflower_core(&cand_refs, &[], &mut forbidden_buf, 0, 6)
+                    && !sets.iter().any(|existing| existing == &new_core)
+                {
+                    sets.push(new_core);
+                    Self::prune_supersets(&mut sets);
+                } else {
+                    break;
+                }
+            }
+
+            if is_always_avail {
+                buckets[bucket_idx] = AvailBucket::ALWAYS_AVAIL;
+            } else {
+                let u = sets.len();
+                if u > 128 {
+                    let root = Self::compile_witness_dag(
+                        &sets,
+                        &mut dag_node_ranges,
+                        &mut dag_edges_mg,
+                        &mut dag_edges_child,
+                    );
+                    if root == Self::DAG_UNBLOCKED {
+                        buckets[bucket_idx] = AvailBucket::ALWAYS_AVAIL;
+                    } else {
+                        let sym_start = scarce_sym_groups.len() as u32;
+                        let sym_len = sym_cands.len() as u32;
+                        scarce_sym_groups.extend_from_slice(&sym_cands);
+                        buckets[bucket_idx] = AvailBucket {
+                            kind: AvailBucketKind::Scarce,
+                            sym_range: (sym_start, sym_len),
+                            full_mask: 0,
+                            dense_row: 0,
+                            sparse_range: (0, 0),
+                            dag_root: root,
+                        };
+                    }
+                } else {
+                    let sym_start = scarce_sym_groups.len() as u32;
+                    let sym_len = sym_cands.len() as u32;
+                    scarce_sym_groups.extend_from_slice(&sym_cands);
+                    let full_mask = if u == 0 {
+                        0
+                    } else if u == 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << u) - 1
+                    };
+                    if u > 0 {
+                        mask_slots.push((bucket_idx, sets));
+                    }
+                    buckets[bucket_idx] = AvailBucket {
+                        kind: if u == 0 && sym_len == 0 {
+                            AvailBucketKind::Empty
+                        } else {
+                            AvailBucketKind::Scarce
+                        },
+                        sym_range: (sym_start, sym_len),
+                        full_mask,
+                        dense_row: 0,
+                        sparse_range: (0, 0),
+                        dag_root: Self::DAG_EMPTY,
+                    };
+                }
+            }
+        }
+
+        // Compile all `1 <= U <= 128` scarce buckets into either an O(1) direct-indexed `u128`
+        // present-affix lookup table (`<= 6` ops) or compact sparse CSR rows.
+        let mut distinct_mgs: Vec<u16> = Vec::new();
+        for (_, sets) in &mask_slots {
+            for s in sets {
+                distinct_mgs.extend_from_slice(s);
+            }
+        }
+        distinct_mgs.sort_unstable();
+        distinct_mgs.dedup();
+
+        let mut dense_stride = 0usize;
+        let mut mg_to_dense: Vec<u16> = Vec::new();
+        let mut dense_mask_table: Vec<u128> = Vec::new();
+        let num_rows = mask_slots.len();
+        let num_mgs = distinct_mgs.len();
+        if num_rows > 0
+            && num_mgs > 0
+            && num_mgs < usize::from(u16::MAX)
+            && num_rows.saturating_mul(num_mgs) <= Self::MAX_DENSE_TABLE_ENTRIES
+        {
+            let max_mg = distinct_mgs[num_mgs - 1];
+            mg_to_dense = vec![u16::MAX; usize::from(max_mg) + 1];
+            for (d_idx, &mg) in distinct_mgs.iter().enumerate() {
+                mg_to_dense[usize::from(mg)] = d_idx as u16;
+            }
+            dense_stride = num_mgs;
+            dense_mask_table = vec![0u128; num_rows * dense_stride];
+            for (row_idx, (bucket_idx, sets)) in mask_slots.into_iter().enumerate() {
+                buckets[bucket_idx].dense_row = row_idx as u16;
+                let row_base = row_idx * dense_stride;
+                for (bit_i, s) in sets.into_iter().enumerate() {
+                    let bit = 1u128 << bit_i;
+                    for mg in s {
+                        let d = usize::from(mg_to_dense[usize::from(mg)]);
+                        dense_mask_table[row_base + d] |= bit;
+                    }
+                }
+            }
+        } else {
+            let mut row_map: HashMap<u16, u128> = HashMap::new();
+            for (bucket_idx, sets) in mask_slots {
+                row_map.clear();
+                for (bit_i, s) in sets.into_iter().enumerate() {
+                    let bit = 1u128 << bit_i;
+                    for mg in s {
+                        *row_map.entry(mg).or_insert(0) |= bit;
+                    }
+                }
+                let start = sparse_masks.len() as u32;
+                let mut entries: Vec<(u16, u128)> = row_map.drain().collect();
+                entries.sort_unstable_by_key(|&(mg, _)| mg);
+                let len = entries.len() as u32;
+                sparse_masks.extend(entries);
+                buckets[bucket_idx].sparse_range = (start, len);
+            }
+        }
+
+        Self {
+            buckets,
+            scarce_sym_groups,
+            dense_stride,
+            mg_to_dense,
+            dense_mask_table,
+            sparse_masks,
+            dag_node_ranges,
+            dag_edges_mg,
+            dag_edges_child,
+        }
+    }
+
+    #[inline]
+    fn is_bucket_available(
+        &self,
+        bucket_idx: usize,
+        present: &[u16],
+        cat: &CanonicalCatalog,
+    ) -> (bool, usize) {
+        let Some(&b) = self.buckets.get(bucket_idx) else {
+            return (false, 0);
+        };
+        match b.kind {
+            AvailBucketKind::Empty => (false, 0),
+            AvailBucketKind::AlwaysAvail => (true, 0),
+            AvailBucketKind::Scarce => {
+                let (sym_start, sym_len) = b.sym_range;
+                if sym_len != 0 {
+                    let sym_lo = sym_start as usize;
+                    let sym_hi = sym_lo + (sym_len as usize);
+                    for &mg in &self.scarce_sym_groups[sym_lo..sym_hi] {
+                        if cat.remaining_class_multiplicity(present, mg) > 0 {
+                            return (true, 0);
+                        }
+                    }
+                }
+                if b.full_mask != 0 {
+                    let mut covered = 0u128;
+                    if self.dense_mask_table.is_empty() {
+                        let (sp_off, sp_len) = b.sparse_range;
+                        let sp_lo = sp_off as usize;
+                        let sp_hi = sp_lo + (sp_len as usize);
+                        let row = &self.sparse_masks[sp_lo..sp_hi];
+                        for &m in present {
+                            if let Ok(pos) = row.binary_search_by_key(&m, |&(mg, _)| mg) {
+                                covered |= row[pos].1;
+                            }
+                        }
+                    } else {
+                        let row_base = usize::from(b.dense_row) * self.dense_stride;
+                        for &m in present {
+                            if let Some(&d) = self.mg_to_dense.get(usize::from(m))
+                                && d != u16::MAX
+                            {
+                                covered |= self.dense_mask_table[row_base + usize::from(d)];
+                            }
+                        }
+                    }
+                    return (covered != b.full_mask, 0);
+                }
+                if b.dag_root != Self::DAG_EMPTY {
+                    return self.query_dag(b.dag_root, present);
+                }
+                (false, 0)
+            }
+        }
+    }
+}
+
+/// Precomputed per-side, per-tag-bit O(1) Homogenising Exaltation legality index.
+///
+/// Built once during [`NeuralFeatureContext::from_catalog`] atop [`CandidateAvailIndex`].
+#[derive(Clone, Debug)]
+struct HomogTagIndex {
+    /// Bit `b` set iff `std_pool` has `>= 1` positive-weight mod with tag `b` on side (`0=P, 1=S`).
+    any_tags: [u64; 2],
+    /// Bit `b` set iff tag `b` on side has blocking capacity `>= 7` (impossible for any `<= 6`-mod
+    /// item to block all candidates).
+    always_avail_tags: [u64; 2],
+    /// 128 buckets indexed by `side_idx * 64 + tag_bit`.
+    avail: CandidateAvailIndex,
+}
+
+impl HomogTagIndex {
+    #[cfg(test)]
+    const fn empty() -> Self {
+        Self {
+            any_tags: [0; 2],
+            always_avail_tags: [0; 2],
+            avail: CandidateAvailIndex::empty(),
+        }
+    }
+
+    #[cfg(test)]
+    fn scarce_check_count(&self, side_idx: usize, tag_bit: usize) -> usize {
+        self.avail.scarce_check_count(side_idx * 64 + tag_bit)
+    }
+
+    #[cfg(test)]
+    fn uses_u128_mask_lookup(&self, side_idx: usize, tag_bit: usize) -> bool {
+        self.avail.uses_u128_mask_lookup(side_idx * 64 + tag_bit)
+    }
+
+    #[cfg(test)]
+    fn uses_witness_dag(&self, side_idx: usize, tag_bit: usize) -> bool {
+        self.avail.uses_witness_dag(side_idx * 64 + tag_bit)
+    }
+
+    fn build(cat: &CanonicalCatalog, excl_key_to_mgs: &HashMap<u16, Vec<u16>>) -> Self {
+        let mut any_tags = [0u64; 2];
+        let mut bucket_groups: Vec<Vec<u16>> = vec![Vec::new(); 128];
+
+        for (side_idx, slot) in [(0usize, AffixSlot::Prefix), (1usize, AffixSlot::Suffix)] {
+            let mut side_union = 0u64;
+            for entry in &cat.std_pool {
+                if entry.slot == slot && entry.weight > 0.0 && entry.tag_mask != 0 {
+                    side_union |= entry.tag_mask;
+                    let mut rem_bits = entry.tag_mask;
+                    while rem_bits != 0 {
+                        let b = rem_bits.trailing_zeros() as usize;
+                        rem_bits &= rem_bits - 1;
+                        bucket_groups[side_idx * 64 + b].push(entry.mod_group);
+                    }
+                }
+            }
+            any_tags[side_idx] = side_union;
+        }
+
+        let avail = CandidateAvailIndex::build(cat, excl_key_to_mgs, &bucket_groups);
+        let mut always_avail_tags = [0u64; 2];
+        for side_idx in 0..2 {
+            let mut rem_bits = any_tags[side_idx];
+            while rem_bits != 0 {
+                let b = rem_bits.trailing_zeros() as usize;
+                rem_bits &= rem_bits - 1;
+                if avail.bucket_kind(side_idx * 64 + b) == AvailBucketKind::AlwaysAvail {
+                    always_avail_tags[side_idx] |= 1u64 << b;
+                }
+            }
+        }
+
+        Self {
+            any_tags,
+            always_avail_tags,
+            avail,
+        }
+    }
+
+    #[inline]
+    fn has_legal_candidate(&self, key: ItemKey, cat: &CanonicalCatalog) -> bool {
+        self.has_legal_candidate_inner(key, cat).0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn has_legal_candidate_with_dag_hops(
+        &self,
+        key: ItemKey,
+        cat: &CanonicalCatalog,
+    ) -> (bool, usize) {
+        self.has_legal_candidate_inner(key, cat)
+    }
+
+    #[inline]
+    fn has_legal_candidate_inner(&self, key: ItemKey, cat: &CanonicalCatalog) -> (bool, usize) {
+        let can_p = key.prefix_count() < 3;
+        let can_s = key.suffix_count() < 3;
+        if !can_p && !can_s {
+            return (false, 0);
+        }
+        let req_tags = key.combined_tag_mask(&cat.affix_defs);
+        if req_tags == 0 {
+            return (false, 0);
+        }
+        let p_any = if can_p {
+            req_tags & self.any_tags[0]
+        } else {
+            0
+        };
+        let s_any = if can_s {
+            req_tags & self.any_tags[1]
+        } else {
+            0
+        };
+        if (p_any | s_any) == 0 {
+            return (false, 0);
+        }
+        if (p_any & self.always_avail_tags[0]) != 0 || (s_any & self.always_avail_tags[1]) != 0 {
+            return (true, 0);
+        }
+        let (present_groups, pg_len) = cat.present_all_groups(key);
+        let present = &present_groups[..pg_len];
+        let mut total_dag_hops = 0usize;
+        for (side_idx, mut bits) in [(0usize, p_any), (1usize, s_any)] {
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let (unblocked, hops) =
+                    self.avail
+                        .is_bucket_available(side_idx * 64 + b, present, cat);
+                total_dag_hops += hops;
+                if unblocked {
+                    return (true, total_dag_hops);
+                }
+            }
+        }
+        (false, total_dag_hops)
+    }
+}
+
+/// Compiles the 8 `BoneTier::Ancient` Desecration availability buckets (`side: 0..2`, `lich: 0..4`)
+/// matching `CanonicalCatalog::has_desec_mods_for_side(key, side, BoneTier::Ancient, lich)` 1-to-1.
+fn build_ancient_desec_avail(
+    cat: &CanonicalCatalog,
+    excl_key_to_mgs: &HashMap<u16, Vec<u16>>,
+) -> CandidateAvailIndex {
+    let min_lvl = BoneTier::Ancient.min_mod_level();
+    let mut bucket_groups: [Vec<u16>; 8] = std::array::from_fn(|_| Vec::new());
+    for entry in &cat.desec_pool {
+        let side_idx = usize::from(entry.slot == AffixSlot::Suffix);
+        let s_code = slot_code(entry.slot);
+        let max_fam_ilvl = cat
+            .max_desec_ilvl
+            .get(&(entry.mod_group, s_code))
+            .copied()
+            .unwrap_or(0);
+        let mut has_tier = false;
+        let mut lich_bits = 0u8;
+        for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
+            if *t_w > 0.0
+                && !rvars.is_empty()
+                && (min_lvl == 0
+                    || *t_ilvl >= min_lvl
+                    || (max_fam_ilvl < min_lvl && *t_ilvl == max_fam_ilvl))
+            {
+                has_tier = true;
+                if *t_lich != LichTarget::None {
+                    lich_bits |= 1u8 << (*t_lich as u8);
+                }
+            }
+        }
+        if has_tier {
+            bucket_groups[side_idx * 4].push(entry.mod_group);
+            for lt in [LichTarget::Ulaman, LichTarget::Amanamu, LichTarget::Kurgal] {
+                if (lich_bits & (1u8 << (lt as u8))) != 0 {
+                    bucket_groups[side_idx * 4 + (lt as usize)].push(entry.mod_group);
+                }
+            }
+        }
+    }
+    CandidateAvailIndex::build(cat, excl_key_to_mgs, &bucket_groups)
+}
+
+/// Precomputed per-solve context enabling zero-allocation 96-feature extraction from `ItemKey`.
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct NeuralFeatureContext {
     pub price_scale: f64,
     rule_profile: RuleProfile,
+    all_required_mask: u16,
     required_prefix_mask: u16,
     required_suffix_mask: u16,
     group_need_total: u8,
     group_prefix_need: u8,
     group_suffix_need: u8,
     total_goal_units: u8,
+    allow_whittling: bool,
+    can_fracture_static: bool,
+    lock_enabled_static: bool,
+    has_blessed_reset: bool,
+    has_divine_reset: bool,
+    has_light_reset: bool,
+    can_putrefy_static: bool,
+    can_sanctify_static: bool,
+    can_vaal_static: bool,
+    can_catalysing_static: bool,
+    can_homogenising_static: bool,
+    has_any_desec_prefix: bool,
+    has_any_desec_suffix: bool,
+    has_prefix_lich_target: bool,
+    has_suffix_lich_target: bool,
+    /// Per-side (`0 = Prefix, 1 = Suffix`) bitmask of active `LichTarget`s with positive-weight
+    /// `BoneTier::Ancient`-eligible Desecration mods and finite non-negative Lich omen price.
+    active_ancient_lich_mask: [u8; 2],
+    needs_sanctification_static: bool,
+    keep_base: bool,
+    beyond_cap_sanctify_groups: [u16; 6],
+    beyond_cap_sanctify_len: u8,
+    /// Precomputed O(1) per-side, per-tag Homogenising Exaltation legality index.
+    homog_index: HomogTagIndex,
+    /// Precomputed O(1) (`<= 6` ops) `BoneTier::Ancient` Desecration legality index across
+    /// `8` buckets (`side: 0..2`, `lich: 0..4`), matching `has_desec_mods_for_side(..., Ancient, ...)`.
+    desec_ancient_avail: CandidateAvailIndex,
+    /// Small list (`<= 4` entries) of `(mod_group, prefix_blocked_frac, suffix_blocked_frac)`.
+    blocker_frac_by_group: Vec<(u16, f32, f32)>,
+    /// Flat dense lookup indexed by `AffixId::raw()` for O(1) zero-alloc blocker fraction queries.
+    blocker_non_goal_frac_by_affix: Vec<(f32, f32)>,
     affix_entries: Vec<AffixFeatureEntry>,
-    static_features: [f32; 32],
+    static_features: [f32; 48],
 }
 
 impl NeuralFeatureContext {
@@ -10036,6 +11105,24 @@ impl NeuralFeatureContext {
         validate_pool(pool, &CraftSolveConfig::default())?;
         let cat = CanonicalCatalog::build_internal(pool, false, true)?;
         Ok(Self::from_catalog(&cat, pool))
+    }
+
+    #[inline]
+    fn beyond_cap_groups(&self) -> &[u16] {
+        &self.beyond_cap_sanctify_groups[..usize::from(self.beyond_cap_sanctify_len)]
+    }
+
+    #[inline]
+    fn lookup_blocker_frac_for_def(&self, def: &AffixDef) -> (f32, f32) {
+        if !matches!(def.special, AffixSpecial::None) || def.id.is_empty() {
+            return (0.0, 0.0);
+        }
+        for &(mg, pb, sb) in &self.blocker_frac_by_group {
+            if mg == def.mod_group {
+                return (pb, sb);
+            }
+        }
+        (0.0, 0.0)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -10054,6 +11141,11 @@ impl NeuralFeatureContext {
         }
 
         let required_count = pool.goal.required.len().min(16) as u8;
+        let all_required_mask = if required_count >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << required_count).wrapping_sub(1)
+        };
         let mut required_prefix_mask = 0u16;
         let mut required_suffix_mask = 0u16;
         for (idx, req) in pool.goal.required.iter().take(16).enumerate() {
@@ -10085,20 +11177,205 @@ impl NeuralFeatureContext {
         }
         let total_goal_units = required_count.saturating_add(group_need_total).max(1);
 
+        // Precompute beyond-cap Sanctification targets (`<= 6` unique mod groups).
+        let mut beyond_cap_sanctify_groups = [0u16; 6];
+        let mut beyond_cap_sanctify_len = 0u8;
+        let mut needs_sanctification_static = false;
+        for st in &pool.sanctify_targets {
+            if st.needs_sanctification() {
+                needs_sanctification_static = true;
+                let cur_len = usize::from(beyond_cap_sanctify_len);
+                if cur_len < beyond_cap_sanctify_groups.len()
+                    && !beyond_cap_sanctify_groups[..cur_len].contains(&st.mod_group)
+                {
+                    beyond_cap_sanctify_groups[cur_len] = st.mod_group;
+                    beyond_cap_sanctify_len += 1;
+                }
+            }
+        }
+
+        // Precompute non-goal Desecration blocker blocked-weight fractions once per pool.
+        let mut blocker_frac_by_group: Vec<(u16, f32, f32)> =
+            Vec::with_capacity(cat.desec_blocker_groups.len());
+        if !cat.desec_blocker_groups.is_empty() {
+            fn fam_excl_slice(f: &ModFamilySpec) -> &[u16] {
+                if f.exclusion_groups.is_empty() {
+                    std::slice::from_ref(&f.mod_group)
+                } else {
+                    &f.exclusion_groups
+                }
+            }
+            let mut goal_groups_set: HashSet<u16> = HashSet::new();
+            for req in &pool.goal.required {
+                goal_groups_set.insert(req.mod_group);
+            }
+            for grp in &pool.goal.groups {
+                for req in &grp.requirements {
+                    goal_groups_set.insert(req.mod_group);
+                }
+            }
+            for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
+                let total_non_goal_std_w: f64 = pool
+                    .families
+                    .iter()
+                    .filter(|f| f.slot == side && !goal_groups_set.contains(&f.mod_group))
+                    .flat_map(|f| f.tiers.iter())
+                    .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
+                    .map(|t| t.weight)
+                    .sum();
+                if total_non_goal_std_w <= 0.0 {
+                    continue;
+                }
+                for &mg in &cat.desec_blocker_groups {
+                    let Some(cand) = pool
+                        .families
+                        .iter()
+                        .find(|f| f.mod_group == mg && f.slot == side)
+                    else {
+                        continue;
+                    };
+                    let cand_excl = fam_excl_slice(cand);
+                    let mut blocked_w = 0.0f64;
+                    for other in &pool.families {
+                        if other.slot != side || goal_groups_set.contains(&other.mod_group) {
+                            continue;
+                        }
+                        let other_excl = fam_excl_slice(other);
+                        if cand_excl.iter().any(|x| other_excl.contains(x)) {
+                            blocked_w += other
+                                .tiers
+                                .iter()
+                                .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
+                                .map(|t| t.weight)
+                                .sum::<f64>();
+                        }
+                    }
+                    let frac = (blocked_w / total_non_goal_std_w).clamp(0.0, 1.0) as f32;
+                    if frac > 0.0 {
+                        match side {
+                            AffixSlot::Prefix => blocker_frac_by_group.push((mg, frac, 0.0)),
+                            AffixSlot::Suffix => blocker_frac_by_group.push((mg, 0.0, frac)),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Precompute static eligibility flags matching `build_wand_craft_graph_core`.
+        let has_any_roll_bound = goal_has_any_roll_bound(&pool.goal);
+        let has_blessed_reset = pool.has_rerollable_implicit
+            && pool.prices.blessed_orb.is_finite()
+            && pool.prices.blessed_orb > 0.0;
+        let has_divine_reset =
+            !has_any_roll_bound && pool.prices.divine.is_finite() && pool.prices.divine > 0.0;
+        let has_light_reset = pool.prices.omen_light.is_finite()
+            && pool.prices.omen_light > 0.0
+            && pool.prices.annul.is_finite()
+            && pool.prices.annul > 0.0;
+        let lock_enabled_static = pool.allow_hinekora_lock
+            && pool.prices.hinekoras_lock.is_finite()
+            && pool.prices.hinekoras_lock > 0.0
+            && (has_blessed_reset || has_divine_reset || has_light_reset);
+        let putr_bone_ok = (pool.item_ilvl <= 64
+            && pool.prices.gnawed_bone.is_finite()
+            && pool.prices.gnawed_bone >= 0.0
+            && pool.prices.gnawed_bone < pool.prices.abyssal_bone)
+            || (pool.prices.abyssal_bone.is_finite() && pool.prices.abyssal_bone >= 0.0);
+        let can_putrefy_static = pool.allow_putrefaction
+            && pool.allow_desecration
+            && pool.prices.omen_putrefaction.is_finite()
+            && pool.prices.omen_putrefaction > 0.0
+            && putr_bone_ok;
+        let can_sanctify_static = pool.allow_sanctification
+            && !pool.sanctify_targets.is_empty()
+            && pool.prices.omen_sanctification.is_finite()
+            && pool.prices.omen_sanctification > 0.0
+            && pool.prices.divine.is_finite()
+            && pool.prices.divine > 0.0;
+        let can_vaal_static =
+            pool.allow_vaal && pool.prices.vaal_orb.is_finite() && pool.prices.vaal_orb > 0.0;
+        let can_catalysing_static = pool.allow_catalysing
+            && pool.prices.omen_catalysing_exalt.is_finite()
+            && pool.prices.omen_catalysing_exalt > 0.0
+            && pool.catalyst_weight_mult > 1.0
+            && !cat.active_catalysts.is_empty();
+        let can_homogenising_static = pool.allow_homogenising
+            && pool.prices.omen_homogenising_exalt.is_finite()
+            && pool.prices.omen_homogenising_exalt > 0.0;
+        let excl_key_to_mgs = CandidateAvailIndex::build_excl_key_to_mgs(cat);
+        let desec_ancient_avail = build_ancient_desec_avail(cat, &excl_key_to_mgs);
+        let has_any_desec_prefix =
+            pool.allow_desecration && desec_ancient_avail.is_bucket_available(0, &[], cat).0;
+        let has_any_desec_suffix =
+            pool.allow_desecration && desec_ancient_avail.is_bucket_available(4, &[], cat).0;
+        let mut active_ancient_lich_mask = [0u8; 2];
+        if pool.allow_desecration && pool.allow_lich_omens {
+            for (lt, price) in [
+                (LichTarget::Ulaman, pool.prices.omen_sovereign),
+                (LichTarget::Amanamu, pool.prices.omen_liege),
+                (LichTarget::Kurgal, pool.prices.omen_blackblooded),
+            ] {
+                if cat.has_lich_mods[lt as usize] && price.is_finite() && price >= 0.0 {
+                    let bit = 1u8 << (lt as u8);
+                    if desec_ancient_avail
+                        .is_bucket_available(lt as usize, &[], cat)
+                        .0
+                    {
+                        active_ancient_lich_mask[0] |= bit;
+                    }
+                    if desec_ancient_avail
+                        .is_bucket_available(4 + (lt as usize), &[], cat)
+                        .0
+                    {
+                        active_ancient_lich_mask[1] |= bit;
+                    }
+                }
+            }
+        }
+        let has_prefix_lich_target = active_ancient_lich_mask[0] != 0;
+        let has_suffix_lich_target = active_ancient_lich_mask[1] != 0;
+        let homog_index = HomogTagIndex::build(cat, &excl_key_to_mgs);
+
         // Pre-size with headroom for lazily interned affixes (pending desecration, marks,
-        // fractured/crafted variants) so LAO* rounds never reallocate `affix_entries`.
+        // fractured/crafted variants) so LAO* rounds never reallocate `affix_entries` or
+        // `blocker_non_goal_frac_by_affix`.
         let pool_affix_cap = (cat.affix_defs.len().saturating_mul(3) + 64).max(256);
         let mut ctx = Self {
             price_scale,
             rule_profile: pool.rule_profile,
+            all_required_mask,
             required_prefix_mask,
             required_suffix_mask,
             group_need_total,
             group_prefix_need,
             group_suffix_need,
             total_goal_units,
+            allow_whittling: cat.allow_whittling,
+            can_fracture_static: pool.allow_fracturing,
+            lock_enabled_static,
+            has_blessed_reset,
+            has_divine_reset,
+            has_light_reset,
+            can_putrefy_static,
+            can_sanctify_static,
+            can_vaal_static,
+            can_catalysing_static,
+            can_homogenising_static,
+            has_any_desec_prefix,
+            has_any_desec_suffix,
+            has_prefix_lich_target,
+            has_suffix_lich_target,
+            active_ancient_lich_mask,
+            needs_sanctification_static,
+            keep_base: pool.keep_base,
+            beyond_cap_sanctify_groups,
+            beyond_cap_sanctify_len,
+            homog_index,
+            desec_ancient_avail,
+            blocker_frac_by_group,
+            blocker_non_goal_frac_by_affix: Vec::with_capacity(pool_affix_cap),
             affix_entries: Vec::with_capacity(pool_affix_cap),
-            static_features: [0.0f32; 32],
+            static_features: [0.0f32; 48],
         };
         ctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
 
@@ -10202,6 +11479,41 @@ impl NeuralFeatureContext {
             .filter(|o| !o.symbolic_only && o.price.is_finite() && o.price >= 0.0)
             .map(|o| o.price)
             .fold(f64::INFINITY, f64::min);
+        let cheapest_repeatable_entry = pool
+            .entry_bases
+            .iter()
+            .filter(|o| !o.symbolic_only && o.repeatable && o.price.is_finite() && o.price >= 0.0)
+            .map(|o| o.price)
+            .fold(f64::INFINITY, f64::min);
+        let cheapest_in_place_reset = [pool.prices.chaos, pool.prices.annul]
+            .into_iter()
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let cheapest_reset_or_base = if !pool.keep_base && cheapest_repeatable_entry.is_finite() {
+            cheapest_repeatable_entry
+        } else if cheapest_in_place_reset.is_finite() {
+            cheapest_in_place_reset
+        } else if cheapest_entry.is_finite() {
+            cheapest_entry
+        } else {
+            0.0
+        };
+        let real_reset_cost_norm =
+            ((cheapest_reset_or_base / price_scale).ln_1p() / 10.0).clamp(0.0, 3.0) as f32;
+
+        let cheapest_lich_omen = if pool.allow_lich_omens {
+            [
+                pool.prices.omen_sovereign,
+                pool.prices.omen_liege,
+                pool.prices.omen_blackblooded,
+            ]
+            .into_iter()
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .fold(f64::INFINITY, f64::min)
+        } else {
+            f64::INFINITY
+        };
+
         let cheapest_essence = pool
             .essences
             .iter()
@@ -10221,6 +11533,7 @@ impl NeuralFeatureContext {
             (required_suffix_mask.count_ones() as u8).saturating_add(group_suffix_need);
 
         let sf = &mut ctx.static_features;
+        // Static [48..79] (sf[0..31]): goal shape, pool hit-mass, core prices, fracture/desec flags.
         sf[0] = (f32::from(total_goal_units) / 6.0).min(1.5);
         sf[1] = (f32::from(prefix_goal_total) / 3.0).min(1.5);
         sf[2] = (f32::from(suffix_goal_total) / 3.0).min(1.5);
@@ -10270,10 +11583,34 @@ impl NeuralFeatureContext {
         };
         sf[29] = if pool.allow_fracturing { 1.0 } else { 0.0 };
         sf[30] = if pool.allow_desecration { 1.0 } else { 0.0 };
-        sf[31] = 0.25 * f32::from(u8::from(pool.allow_whittling))
-            + 0.25 * f32::from(u8::from(pool.allow_hinekora_lock))
-            + 0.25 * f32::from(u8::from(pool.allow_astrids_creativity))
-            + 0.25 * f32::from(u8::from(has_active_essences));
+        // Static [79..87] (sf[31..39]): unpacked individual feature flags.
+        sf[31] = if pool.allow_whittling { 1.0 } else { 0.0 };
+        sf[32] = if pool.allow_hinekora_lock { 1.0 } else { 0.0 };
+        sf[33] = if pool.allow_astrids_creativity {
+            1.0
+        } else {
+            0.0
+        };
+        sf[34] = if pool.allow_catalysing { 1.0 } else { 0.0 };
+        sf[35] = if pool.allow_homogenising { 1.0 } else { 0.0 };
+        sf[36] = if pool.allow_putrefaction { 1.0 } else { 0.0 };
+        sf[37] = if pool.allow_sanctification { 1.0 } else { 0.0 };
+        sf[38] = if pool.allow_vaal { 1.0 } else { 0.0 };
+        // Static [87] (sf[39]): has_essences, [88] (sf[40]): real_reset_cost_norm.
+        sf[39] = if has_active_essences { 1.0 } else { 0.0 };
+        sf[40] = real_reset_cost_norm;
+        // Static [89..96] (sf[41..48]): 0.5.5 meta-craft prices.
+        sf[41] = log_price(pool.prices.hinekoras_lock);
+        sf[42] = log_price(pool.prices.astrids_creativity);
+        sf[43] = log_price(pool.prices.omen_putrefaction);
+        sf[44] = log_price(pool.prices.omen_sanctification);
+        sf[45] = log_price(pool.prices.vaal_orb);
+        sf[46] = if cheapest_lich_omen.is_finite() {
+            log_price(cheapest_lich_omen)
+        } else {
+            0.0
+        };
+        sf[47] = log_price(pool.prices.omen_catalysing_exalt);
 
         ctx
     }
@@ -10283,9 +11620,69 @@ impl NeuralFeatureContext {
         if self.affix_entries.len() >= affix_defs.len() {
             return;
         }
-        for def in &affix_defs[self.affix_entries.len()..] {
-            self.affix_entries
-                .push(compute_affix_feature_entry(def, goal));
+        let start = self.affix_entries.len();
+        for def in &affix_defs[start..] {
+            let entry = compute_affix_feature_entry(def, goal, self.beyond_cap_groups());
+            let blocker_frac = self.lookup_blocker_frac_for_def(def);
+            self.affix_entries.push(entry);
+            self.blocker_non_goal_frac_by_affix.push(blocker_frac);
+        }
+    }
+
+    /// O(1) zero-allocation exact check whether `Omen of Homogenising Exaltation` has at least one
+    /// legal step-1 candidate mod on an open side of `key` (never scans `cat.std_pool`).
+    #[inline]
+    fn has_legal_homogenising_candidate(&self, key: ItemKey, cat: &CanonicalCatalog) -> bool {
+        self.homog_index.has_legal_candidate(key, cat)
+    }
+
+    /// O(1) (`<= 6` ops) zero-allocation exact check whether `BoneTier::Ancient` Desecration on
+    /// `side` for `lich` has at least one legal candidate mod for `key` (1-to-1 with
+    /// `cat.has_desec_mods_for_side(key, side, BoneTier::Ancient, lich)`, never scans `desec_pool`).
+    #[inline]
+    fn has_ancient_desec_candidate(
+        &self,
+        key: ItemKey,
+        side: AffixSlot,
+        lich: LichTarget,
+        cat: &CanonicalCatalog,
+    ) -> bool {
+        self.has_ancient_desec_candidate_inner(key, side, lich, cat)
+            .0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn has_ancient_desec_candidate_with_dag_hops(
+        &self,
+        key: ItemKey,
+        side: AffixSlot,
+        lich: LichTarget,
+        cat: &CanonicalCatalog,
+    ) -> (bool, usize) {
+        self.has_ancient_desec_candidate_inner(key, side, lich, cat)
+    }
+
+    #[inline]
+    fn has_ancient_desec_candidate_inner(
+        &self,
+        key: ItemKey,
+        side: AffixSlot,
+        lich: LichTarget,
+        cat: &CanonicalCatalog,
+    ) -> (bool, usize) {
+        let bucket_idx = usize::from(side == AffixSlot::Suffix) * 4 + (lich as usize);
+        match self.desec_ancient_avail.bucket_kind(bucket_idx) {
+            AvailBucketKind::Empty => (false, 0),
+            AvailBucketKind::AlwaysAvail => (true, 0),
+            AvailBucketKind::Scarce => {
+                let (present_groups, pg_len) = cat.present_all_groups(key);
+                self.desec_ancient_avail.is_bucket_available(
+                    bucket_idx,
+                    &present_groups[..pg_len],
+                    cat,
+                )
+            }
         }
     }
 }
@@ -10294,8 +11691,13 @@ impl NeuralFeatureContext {
 /// used both during setup caching and on-the-fly for dynamically interned Fracture / Pending
 /// Desecrate / Mark affixes during Pass-1 neural scoring.
 #[inline]
-fn compute_affix_feature_entry(def: &AffixDef, goal: &GoalSpec) -> AffixFeatureEntry {
+fn compute_affix_feature_entry(
+    def: &AffixDef,
+    goal: &GoalSpec,
+    beyond_cap_sanctify_groups: &[u16],
+) -> AffixFeatureEntry {
     let mut req_mask = 0u16;
+    let mut req_tier_mask = 0u16;
     let mut group_req_mask = 0u16;
     let mut is_goal_match = false;
     let mut is_goal_tier_match = false;
@@ -10307,6 +11709,7 @@ fn compute_affix_feature_entry(def: &AffixDef, goal: &GoalSpec) -> AffixFeatureE
                 matches_any_goal_group = true;
                 if def.tier >= req.min_tier && def.tier <= req.max_tier {
                     is_goal_tier_match = true;
+                    req_tier_mask |= 1u16 << idx;
                     if req.matches(def) {
                         is_goal_match = true;
                         req_mask |= 1u16 << idx;
@@ -10341,6 +11744,9 @@ fn compute_affix_feature_entry(def: &AffixDef, goal: &GoalSpec) -> AffixFeatureE
             ..
         }
     );
+    let is_beyond_cap_sanctify_target = matches!(def.special, AffixSpecial::None)
+        && !def.id.is_empty()
+        && beyond_cap_sanctify_groups.contains(&def.mod_group);
     AffixFeatureEntry {
         slot_is_suffix: def.slot == AffixSlot::Suffix,
         is_goal_match,
@@ -10352,13 +11758,16 @@ fn compute_affix_feature_entry(def: &AffixDef, goal: &GoalSpec) -> AffixFeatureE
         is_pending_ancient,
         is_crafted: def.counts_as_crafted(),
         is_mark: def.is_mark_of_abyssal_lord(),
+        is_beyond_cap_sanctify_target,
+        ilvl: def.ilvl,
         ilvl_norm: (f32::from(def.ilvl) / 100.0).clamp(0.0, 1.5),
         req_mask,
+        req_tier_mask,
         group_req_mask,
     }
 }
 
-/// Zero-allocation extraction of all 64 normalized `f32` [`CraftNet`] features from `ItemKey(u128)`.
+/// Zero-allocation extraction of all 96 normalized `f32` [`CraftNet`] features from `ItemKey(u128)`.
 pub fn extract_neural_features(
     key: ItemKey,
     ctx: &NeuralFeatureContext,
@@ -10369,7 +11778,7 @@ pub fn extract_neural_features(
     extract_neural_features_with_defs(key, ctx, None, None, h_admissible, has_restart, out);
 }
 
-/// Zero-allocation 64-feature extraction that also resolves any dynamically interned `AffixId`
+/// Zero-allocation 96-feature extraction that also resolves any dynamically interned `AffixId`
 /// (e.g. Fracture / Pending Desecrate / Mark) directly from `(affix_defs, goal)` on the stack when
 /// not yet appended to `ctx.affix_entries`.
 #[allow(clippy::too_many_lines)]
@@ -10391,6 +11800,7 @@ pub fn extract_neural_features_with_defs(
     let total_mods = p_cnt + s_cnt;
 
     let mut matched_req_mask = 0u16;
+    let mut matched_req_tier_mask = 0u16;
     let mut group_matched_slots = 0u8;
     let mut group_matched_p = 0u8;
     let mut group_matched_s = 0u8;
@@ -10403,29 +11813,78 @@ pub fn extract_neural_features_with_defs(
     let mut frac_useful = 0u8;
     let mut frac_junk = 0u8;
     let mut has_desecrated = false;
-    let mut has_pending_desec = false;
+    let mut has_removable_desecrated = false;
+    let mut pending_desec_cnt = 0u8;
+    let mut pending_prefix_cnt = 0u8;
+    let mut pending_suffix_cnt = 0u8;
     let mut has_pending_ancient = false;
     let mut has_mark = false;
     let mut crafted_cnt = 0u8;
     let mut fracturable_cnt = 0u8;
+    let mut rem_all_cnt = 0u8;
+    let mut has_fractured_beyond_cap = false;
     let mut min_rem_junk_ilvl = 2.0f32;
-    let mut min_rem_useful_ilvl = 2.0f32;
+    let mut whit_min_all = u8::MAX;
+    let mut whit_junk_all = 0u8;
+    let mut whit_tot_all = 0u8;
+    let mut whit_min_p = u8::MAX;
+    let mut whit_junk_p = 0u8;
+    let mut whit_tot_p = 0u8;
+    let mut whit_min_s = u8::MAX;
+    let mut whit_junk_s = 0u8;
+    let mut whit_tot_s = 0u8;
+    let mut has_prefix_blocker = false;
+    let mut has_suffix_blocker = false;
+    let mut prefix_blocked_frac = 0.0f32;
+    let mut suffix_blocked_frac = 0.0f32;
+
+    let update_whit = |min_lv: &mut u8, junk_c: &mut u8, tot_c: &mut u8, lv: u8, is_junk: bool| {
+        if lv < *min_lv {
+            *min_lv = lv;
+            *tot_c = 1;
+            *junk_c = u8::from(is_junk);
+        } else if lv == *min_lv {
+            *tot_c = tot_c.saturating_add(1);
+            if is_junk {
+                *junk_c = junk_c.saturating_add(1);
+            }
+        }
+    };
 
     let raw_ids = [p[0], p[1], p[2], s[0], s[1], s[2]];
     for id in raw_ids {
         if id.is_empty() {
             continue;
         }
-        let entry = if let Some(&cached) = ctx.affix_entries.get(id.as_usize()) {
-            cached
+        let (entry, (pb, sb)) = if let Some(&cached) = ctx.affix_entries.get(id.as_usize()) {
+            let bf = ctx
+                .blocker_non_goal_frac_by_affix
+                .get(id.as_usize())
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            (cached, bf)
         } else if let (Some(defs), Some(g)) = (affix_defs, goal)
             && let Some(def) = defs.get(id.as_usize())
         {
-            compute_affix_feature_entry(def, g)
+            (
+                compute_affix_feature_entry(def, g, ctx.beyond_cap_groups()),
+                ctx.lookup_blocker_frac_for_def(def),
+            )
         } else {
             continue;
         };
+
+        if pb > 0.0 {
+            has_prefix_blocker = true;
+            prefix_blocked_frac = (prefix_blocked_frac + pb).clamp(0.0, 1.0);
+        }
+        if sb > 0.0 {
+            has_suffix_blocker = true;
+            suffix_blocked_frac = (suffix_blocked_frac + sb).clamp(0.0, 1.0);
+        }
+
         matched_req_mask |= entry.req_mask;
+        matched_req_tier_mask |= entry.req_tier_mask;
         if entry.group_req_mask != 0 {
             group_matched_slots = group_matched_slots.saturating_add(1);
             if entry.slot_is_suffix {
@@ -10436,11 +11895,19 @@ pub fn extract_neural_features_with_defs(
         }
         if entry.is_desecrated {
             has_desecrated = true;
+            if !entry.is_locked {
+                has_removable_desecrated = true;
+            }
         } else {
             fracturable_cnt = fracturable_cnt.saturating_add(1);
         }
         if entry.is_pending_desecrate {
-            has_pending_desec = true;
+            pending_desec_cnt = pending_desec_cnt.saturating_add(1);
+            if entry.slot_is_suffix {
+                pending_suffix_cnt = pending_suffix_cnt.saturating_add(1);
+            } else {
+                pending_prefix_cnt = pending_prefix_cnt.saturating_add(1);
+            }
         }
         if entry.is_pending_ancient {
             has_pending_ancient = true;
@@ -10451,6 +11918,9 @@ pub fn extract_neural_features_with_defs(
         if entry.is_crafted {
             crafted_cnt = crafted_cnt.saturating_add(1);
         }
+        if entry.is_beyond_cap_sanctify_target && entry.is_locked {
+            has_fractured_beyond_cap = true;
+        }
 
         let is_useful = entry.is_goal_match || (!entry.is_locked && entry.is_goal_tier_match);
         if entry.is_goal_tier_match && !entry.is_goal_match && !entry.is_locked {
@@ -10459,7 +11929,37 @@ pub fn extract_neural_features_with_defs(
         if entry.is_goal_group_low_tier {
             wrong_tier_blockers = wrong_tier_blockers.saturating_add(1);
         }
+        if !entry.is_locked {
+            let is_junk = !is_useful;
+            update_whit(
+                &mut whit_min_all,
+                &mut whit_junk_all,
+                &mut whit_tot_all,
+                entry.ilvl,
+                is_junk,
+            );
+            if entry.slot_is_suffix {
+                update_whit(
+                    &mut whit_min_s,
+                    &mut whit_junk_s,
+                    &mut whit_tot_s,
+                    entry.ilvl,
+                    is_junk,
+                );
+            } else {
+                update_whit(
+                    &mut whit_min_p,
+                    &mut whit_junk_p,
+                    &mut whit_tot_p,
+                    entry.ilvl,
+                    is_junk,
+                );
+            }
+        }
         if !entry.is_pending_desecrate {
+            if !entry.is_locked {
+                rem_all_cnt = rem_all_cnt.saturating_add(1);
+            }
             if is_useful {
                 if entry.slot_is_suffix {
                     useful_s = useful_s.saturating_add(1);
@@ -10468,8 +11968,6 @@ pub fn extract_neural_features_with_defs(
                 }
                 if entry.is_locked {
                     frac_useful = frac_useful.saturating_add(1);
-                } else if entry.ilvl_norm < min_rem_useful_ilvl {
-                    min_rem_useful_ilvl = entry.ilvl_norm;
                 }
             } else {
                 if entry.slot_is_suffix {
@@ -10500,27 +11998,66 @@ pub fn extract_neural_features_with_defs(
     let missing_p = missing_req_p.saturating_add(missing_grp_p);
     let missing_s = missing_req_s.saturating_add(missing_grp_s);
 
+    let has_pending_desec = pending_desec_cnt > 0;
+    let is_rare_uncorrupted =
+        rarity == Rarity::Rare && !flags.is_corrupted() && !flags.is_mirrored();
+
     let frac_min_ok = if ctx.rule_profile.desecrated_counts_for_fracture_min() {
         total_mods >= 4 && fracturable_cnt >= 1
     } else {
         fracturable_cnt >= 4
     };
-    let can_fracture_now = rarity == Rarity::Rare
-        && !flags.has_fractured()
-        && !flags.is_corrupted()
-        && !flags.is_mirrored()
-        && frac_min_ok;
+    let can_fracture_now =
+        ctx.can_fracture_static && is_rare_uncorrupted && !flags.has_fractured() && frac_min_ok;
+
+    let can_putrefy_now = ctx.can_putrefy_static
+        && is_rare_uncorrupted
+        && !has_pending_desec
+        && !has_mark
+        && !has_desecrated
+        && frac_useful.saturating_add(frac_junk) < 6;
+
+    let all_req_tiers_present =
+        (matched_req_tier_mask & ctx.all_required_mask) == ctx.all_required_mask;
+    let can_sanctify_now = ctx.can_sanctify_static
+        && is_rare_uncorrupted
+        && !has_pending_desec
+        && !has_mark
+        && all_req_tiers_present
+        && !has_fractured_beyond_cap;
+
+    let can_vaal_now =
+        ctx.can_vaal_static && is_rare_uncorrupted && !has_pending_desec && rem_all_cnt > 0;
+
+    let state_has_lock_reset = ctx.has_blessed_reset
+        || (ctx.has_divine_reset && total_mods > 0)
+        || (ctx.has_light_reset && has_removable_desecrated);
+    let lock_junk = usize::from(junk_p.saturating_add(junk_s))
+        + usize::from(has_pending_ancient)
+        + if frac_junk > 0 { 4 } else { 0 };
+    let useful_mods = total_mods.saturating_sub(lock_junk + usize::from(has_pending_desec));
+    let has_special_lockable = can_fracture_now || can_sanctify_now || can_vaal_now;
+    let lock_high_value = (total_mods >= 2
+        && (useful_mods >= 3
+            || (flags.has_fractured() && useful_mods >= 2)
+            || (total_mods >= 4 && useful_mods >= 2)))
+        || (has_special_lockable && useful_mods >= 1);
+    let can_lock_now =
+        ctx.lock_enabled_static && is_rare_uncorrupted && state_has_lock_reset && lock_high_value;
+
+    let needs_sanctification = ctx.needs_sanctification_static && !flags.is_corrupted();
 
     let has_rem_junk = min_rem_junk_ilvl <= 1.5;
-    let whittling_targets_junk = if !has_rem_junk {
-        0.0
-    } else if min_rem_junk_ilvl + 1e-4 < min_rem_useful_ilvl {
-        1.0
-    } else if (min_rem_junk_ilvl - min_rem_useful_ilvl).abs() <= 1e-4 {
-        0.5
-    } else {
-        0.0
+    let whit_ratio = |min_lv: u8, junk_c: u8, tot_c: u8| -> f32 {
+        if !ctx.allow_whittling || min_lv == 0 || min_lv == u8::MAX || tot_c == 0 {
+            0.0
+        } else {
+            f32::from(junk_c) / f32::from(tot_c)
+        }
     };
+    let whittling_junk_ratio = whit_ratio(whit_min_all, whit_junk_all, whit_tot_all);
+    let whittling_prefix_junk_ratio = whit_ratio(whit_min_p, whit_junk_p, whit_tot_p);
+    let whittling_suffix_junk_ratio = whit_ratio(whit_min_s, whit_junk_s, whit_tot_s);
 
     let h_log_norm = if h_admissible.is_finite() && h_admissible >= 0.0 {
         ((h_admissible / ctx.price_scale).ln_1p() / 10.0).clamp(0.0, 3.0) as f32
@@ -10528,6 +12065,7 @@ pub fn extract_neural_features_with_defs(
         1.5
     };
 
+    // Dynamic [0..48]
     out[0] = if rarity == Rarity::Normal { 1.0 } else { 0.0 };
     out[1] = if rarity == Rarity::Magic { 1.0 } else { 0.0 };
     out[2] = if rarity == Rarity::Rare { 1.0 } else { 0.0 };
@@ -10557,10 +12095,246 @@ pub fn extract_neural_features_with_defs(
     out[26] = if flags.is_astrid_socketed() { 1.0 } else { 0.0 };
     out[27] = if can_fracture_now { 1.0 } else { 0.0 };
     out[28] = if has_rem_junk { min_rem_junk_ilvl } else { 1.0 };
-    out[29] = whittling_targets_junk;
+    out[29] = whittling_junk_ratio;
     out[30] = h_log_norm;
     out[31] = if has_restart { 1.0 } else { 0.0 };
-    out[32..CRAFT_NET_INPUT_DIM].copy_from_slice(&ctx.static_features);
+    out[32] = whittling_prefix_junk_ratio;
+    out[33] = whittling_suffix_junk_ratio;
+    out[34] = if has_prefix_blocker { 1.0 } else { 0.0 };
+    out[35] = if has_suffix_blocker { 1.0 } else { 0.0 };
+    out[36] = prefix_blocked_frac;
+    out[37] = suffix_blocked_frac;
+    out[38] = f32::from(pending_desec_cnt) / 6.0;
+    out[39] = f32::from(pending_prefix_cnt) / 3.0;
+    out[40] = f32::from(pending_suffix_cnt) / 3.0;
+    out[41] = if flags.is_corrupted() { 1.0 } else { 0.0 };
+    out[42] = if can_lock_now { 1.0 } else { 0.0 };
+    out[43] = if can_putrefy_now { 1.0 } else { 0.0 };
+    out[44] = if can_sanctify_now { 1.0 } else { 0.0 };
+    out[45] = if can_vaal_now { 1.0 } else { 0.0 };
+    out[46] = if needs_sanctification { 1.0 } else { 0.0 };
+    out[47] = if ctx.keep_base || !has_restart {
+        1.0
+    } else {
+        0.0
+    };
+    // Static [48..96]
+    out[48..CRAFT_NET_INPUT_DIM].copy_from_slice(&ctx.static_features);
+}
+
+#[inline]
+const fn family_bit(family: NeuralActionFamily) -> u32 {
+    1u32 << family.index()
+}
+
+/// Computes the exact emitted [`NeuralActionFamily`] bitmask for a finalized slice of actions.
+#[inline]
+fn emitted_family_mask_for_actions(actions: &[PendingAction]) -> u32 {
+    let mut mask = 0u32;
+    for pa in actions {
+        mask |= family_bit(classify_action_id(&pa.meta.id));
+    }
+    mask
+}
+
+/// Zero-allocation per-state legality-gated neural priority logit and exact batch-legal family
+/// bitmask for `pass2_broad`.
+///
+/// Gates every family logit by BOTH pool flags AND exact per-state graph rules so illegal
+/// actions (e.g. `GreaterSideExalt` on a `2P+2S` item, or `Homogenising` when no remaining
+/// open-side pool mod shares the item's tags) never pollute state ordering or `legal_mask`.
+/// Returns `(f32::NEG_INFINITY, 0)` if no `pass2_broad` family is legal on `key`.
+#[inline]
+fn score_pass2_broad_logit(
+    key: ItemKey,
+    cat: &CanonicalCatalog,
+    ctx: &NeuralFeatureContext,
+    has_homog: bool,
+    logits: &[f32; CRAFT_NET_ACTION_FAMILIES],
+) -> (f32, u32) {
+    let flags = key.flags();
+    if flags.is_corrupted() || flags.is_mirrored() {
+        return (f32::NEG_INFINITY, 0);
+    }
+    match flags.rarity() {
+        Rarity::Normal | Rarity::Magic => (
+            logits[NeuralActionFamily::MagicUpgrade.index()],
+            family_bit(NeuralActionFamily::MagicUpgrade),
+        ),
+        Rarity::Rare => {
+            let open_p = 3usize.saturating_sub(key.prefix_count());
+            let open_s = 3usize.saturating_sub(key.suffix_count());
+            let open_slots = open_p + open_s;
+            let has_mark = cat.has_mark_of_abyssal_lord(key);
+            let mut l = f32::NEG_INFINITY;
+            let mut batch_mask = 0u32;
+            if open_slots >= 2 {
+                l = l.max(logits[NeuralActionFamily::GreaterExalt.index()]);
+                batch_mask |= family_bit(NeuralActionFamily::GreaterExalt);
+                if !has_mark && ((open_p >= 2 && open_s >= 1) || (open_s >= 2 && open_p >= 1)) {
+                    l = l.max(logits[NeuralActionFamily::GreaterSideExalt.index()]);
+                    batch_mask |= family_bit(NeuralActionFamily::GreaterSideExalt);
+                }
+                if ctx.can_catalysing_static {
+                    l = l.max(logits[NeuralActionFamily::CatalysingExalt.index()]);
+                    batch_mask |= family_bit(NeuralActionFamily::CatalysingExalt);
+                }
+                if has_homog {
+                    l = l.max(logits[NeuralActionFamily::Homogenising.index()]);
+                    batch_mask |= family_bit(NeuralActionFamily::Homogenising);
+                }
+            }
+            (l, batch_mask)
+        }
+        Rarity::Unique => (f32::NEG_INFINITY, 0),
+    }
+}
+
+/// Converts a per-state action logit into a shift-invariant `[0.0, 1.0]` preference bonus
+/// relative to the peak finite logit STRICTLY over action families whose bit is set in
+/// `legal_mask`, so illegal/masked-out families never depress legal-family preference bonuses.
+#[inline]
+fn normalized_logit_bonus(
+    action_logits: &[f32; CRAFT_NET_ACTION_FAMILIES],
+    best_logit: f32,
+    legal_mask: u32,
+) -> f32 {
+    if !best_logit.is_finite() || legal_mask == 0 {
+        return 0.0;
+    }
+    let mut max_l = f32::NEG_INFINITY;
+    let mut bits = legal_mask & ((1u32 << CRAFT_NET_ACTION_FAMILIES) - 1);
+    while bits != 0 {
+        let idx = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let l = action_logits[idx];
+        if l.is_finite() && l > max_l {
+            max_l = l;
+        }
+    }
+    if !max_l.is_finite() {
+        return 0.0;
+    }
+    (best_logit - max_l).clamp(-12.0, 0.0).exp()
+}
+
+/// Zero-allocation exact 1-to-1 mirror of `extra_batch`'s deferred `BoneTier::Ancient` emission
+/// guards (`MarkOfAbyssalLord` replacement, open-slot addition, or 6-mod removable replacement).
+#[inline]
+fn can_emit_ancient_desec_for_lich(
+    key: ItemKey,
+    cat: &CanonicalCatalog,
+    ctx: &NeuralFeatureContext,
+    has_prefix_pool: bool,
+    has_suffix_pool: bool,
+    lich: LichTarget,
+) -> bool {
+    if !has_prefix_pool && !has_suffix_pool {
+        return false;
+    }
+    if let Some((m_slot, m_idx)) = cat.find_removable_mark(key) {
+        let side_ok = match m_slot {
+            AffixSlot::Prefix => has_prefix_pool,
+            AffixSlot::Suffix => has_suffix_pool,
+        };
+        return side_ok
+            && key
+                .with_removed_slot(m_slot, m_idx)
+                .is_some_and(|after_rm| {
+                    ctx.has_ancient_desec_candidate(after_rm, m_slot, lich, cat)
+                });
+    }
+    let p_cnt = key.prefix_count();
+    let s_cnt = key.suffix_count();
+    if p_cnt + s_cnt < 6 {
+        let can_p = has_prefix_pool
+            && p_cnt < 3
+            && ctx.has_ancient_desec_candidate(key, AffixSlot::Prefix, lich, cat);
+        let can_s = has_suffix_pool
+            && s_cnt < 3
+            && ctx.has_ancient_desec_candidate(key, AffixSlot::Suffix, lich, cat);
+        return can_p || can_s;
+    }
+    if has_prefix_pool {
+        for (idx, id) in key.prefixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && !cat.affix_defs[id.as_usize()].is_locked()
+                && let Some(after_rm) = key.with_removed_slot(AffixSlot::Prefix, idx)
+                && ctx.has_ancient_desec_candidate(after_rm, AffixSlot::Prefix, lich, cat)
+            {
+                return true;
+            }
+        }
+    }
+    if has_suffix_pool {
+        for (idx, id) in key.suffixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && !cat.affix_defs[id.as_usize()].is_locked()
+                && let Some(after_rm) = key.with_removed_slot(AffixSlot::Suffix, idx)
+                && ctx.has_ancient_desec_candidate(after_rm, AffixSlot::Suffix, lich, cat)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-allocation per-state legality-gated neural priority logit and exact batch-legal family
+/// bitmask for `extra_batch` (deferred Ancient Bone Desecration + deferred 0-useful-mod Fracturing
+/// Orb). Returns `(f32::NEG_INFINITY, 0)` if no `extra_batch` family is legal on `key`.
+#[inline]
+fn score_extra_batch_logit(
+    key: ItemKey,
+    cat: &CanonicalCatalog,
+    ctx: &NeuralFeatureContext,
+    defer_ancient_to_pass2: bool,
+    already_has_frac: bool,
+    can_fracture_now: bool,
+    logits: &[f32; CRAFT_NET_ACTION_FAMILIES],
+) -> (f32, u32) {
+    let flags = key.flags();
+    if flags.rarity() != Rarity::Rare || flags.is_corrupted() || flags.is_mirrored() {
+        return (f32::NEG_INFINITY, 0);
+    }
+    let mut l = f32::NEG_INFINITY;
+    let mut batch_mask = 0u32;
+    if defer_ancient_to_pass2 && !cat.has_desecrated(key) {
+        if can_emit_ancient_desec_for_lich(
+            key,
+            cat,
+            ctx,
+            ctx.has_any_desec_prefix,
+            ctx.has_any_desec_suffix,
+            LichTarget::None,
+        ) {
+            l = l.max(logits[NeuralActionFamily::Desecrate.index()]);
+            batch_mask |= family_bit(NeuralActionFamily::Desecrate);
+        }
+        if ctx.has_prefix_lich_target || ctx.has_suffix_lich_target {
+            let mut can_lich = false;
+            for lt in [LichTarget::Ulaman, LichTarget::Amanamu, LichTarget::Kurgal] {
+                let bit = 1u8 << (lt as u8);
+                let has_p = (ctx.active_ancient_lich_mask[0] & bit) != 0;
+                let has_s = (ctx.active_ancient_lich_mask[1] & bit) != 0;
+                if (has_p || has_s)
+                    && can_emit_ancient_desec_for_lich(key, cat, ctx, has_p, has_s, lt)
+                {
+                    can_lich = true;
+                    break;
+                }
+            }
+            if can_lich {
+                l = l.max(logits[NeuralActionFamily::LichDesecrate.index()]);
+                batch_mask |= family_bit(NeuralActionFamily::LichDesecrate);
+            }
+        }
+    }
+    if can_fracture_now && !already_has_frac {
+        l = l.max(logits[NeuralActionFamily::Fracture.index()]);
+        batch_mask |= family_bit(NeuralActionFamily::Fracture);
+    }
+    (l, batch_mask)
 }
 
 /// Zero-allocation in-place neural fringe reranking used by LAO* frontier expansion.
@@ -10604,9 +12378,9 @@ pub fn rerank_fringe_zero_alloc(
             has_hub,
             feats_buf,
         );
-        let out = net.infer(feats_buf);
+        let v_log = net.infer_v_log(feats_buf);
         guide_stats.states_scored = guide_stats.states_scored.saturating_add(1);
-        let v_hat = f64::from(out.v_log).exp_m1() * nctx.price_scale;
+        let v_hat = f64::from(v_log).exp_m1() * nctx.price_scale;
         // Blend admissible lower bound with neural cost-to-go prediction without
         // ever underestimating below provable `h_admissible`.
         let prio_cost = if h_s.is_finite() {
@@ -10619,9 +12393,13 @@ pub fn rerank_fringe_zero_alloc(
     if !scored_buf.is_empty() {
         guide_stats.neural_warm_start_used = true;
     }
+    // Keep `m` (missing goal mods) primary so goal-closing `m = 1` states are never starved
+    // behind higher-`m` branches under tight state budgets, while letting CraftNet freely
+    // reorder states across different `j` (e.g. whittling bait / Desecration blockers) and
+    // within identical `(m, j)` strata.
     scored_buf.sort_unstable_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.total_cmp(&b.0))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
@@ -10904,6 +12682,7 @@ fn build_wand_craft_graph_core(
     let mut state_pending_extra = vec![false; FIRST_ITEM_STATE as usize];
     let mut state_pending_broad = vec![false; FIRST_ITEM_STATE as usize];
     let mut state_pending_lock = vec![false; FIRST_ITEM_STATE as usize];
+    let mut state_emitted_family_mask = vec![0u32; FIRST_ITEM_STATE as usize];
     let mut key_to_state: HashMap<ItemKey, u32> = HashMap::new();
     // One goal-guided min-heap per distinct entry root so WhiteBase and fractured/partial
     // offers share expansion budget fairly (crucial for both White-only and Break-Even solves).
@@ -10927,7 +12706,8 @@ fn build_wand_craft_graph_core(
                                heaps: &mut Vec<RootFrontier>,
                                truncated: &mut bool,
                                affix_defs: &[AffixDef],
-                               pass1_neural: Option<Pass1NeuralCtx<'_>>|
+                               pass1_neural: Option<Pass1NeuralCtx<'_>>,
+                               state_limit: usize|
      -> Option<u32> {
         if pool.goal.is_satisfied(key, affix_defs) {
             return Some(GOAL_STATE);
@@ -10935,7 +12715,7 @@ fn build_wand_craft_graph_core(
         if let Some(&sid) = key_to_state.get(&key) {
             return Some(sid);
         }
-        if states.len() >= config.max_states
+        if states.len() >= state_limit
             || !mem_ok_graph(states.len().saturating_add(1), total_outcomes_cell.get())
         {
             *truncated = true;
@@ -10978,6 +12758,7 @@ fn build_wand_craft_graph_core(
             truncated,
             affix_defs,
             None,
+            config.max_states,
         )
     };
 
@@ -11398,7 +13179,7 @@ fn build_wand_craft_graph_core(
     };
     let mut neural_extra_buf: Vec<(f64, u8, u8, usize, u32)> = Vec::with_capacity(neural_init_cap);
     let mut neural_broad_buf: Vec<(f64, u8, u8, usize, u32)> = Vec::with_capacity(neural_init_cap);
-    let mut neural_lock_buf: Vec<(f64, u32)> = Vec::with_capacity(neural_init_cap);
+    let mut neural_lock_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(neural_init_cap);
     let mut neural_fringe_buf: Vec<(f64, u8, u8, u32)> = Vec::with_capacity(neural_init_cap);
     let mut neural_stats = NeuralGuideStats {
         enabled: neural_net.is_some(),
@@ -11425,6 +13206,7 @@ fn build_wand_craft_graph_core(
         state_pending_extra.resize(states.len(), false);
         state_pending_broad.resize(states.len(), false);
         state_pending_lock.resize(states.len(), false);
+        state_emitted_family_mask.resize(states.len(), 0);
     }
 
     // Bounded LAO* optimistic envelope expansion (falls back to classic two-pass best-first when
@@ -11461,8 +13243,11 @@ fn build_wand_craft_graph_core(
     let defer_ancient_to_pass2 =
         emit_ancient_bone && pool.prices.ancient_bone >= pool.prices.abyssal_bone;
 
-    let lao_mode = heuristic.guidance_valid && !root_truncated;
+    let lao_mode = training_capture.is_none() && heuristic.guidance_valid && !root_truncated;
     let seed_expand_limit = (config.max_states / 4).clamp(16, 2_048);
+    let seed_state_limit = (config.max_states / 2)
+        .max(FIRST_ITEM_STATE as usize + 1)
+        .min(config.max_states);
     let round_expand_batch = (config.max_states / 6).clamp(64, 4_096);
     let max_lao_rounds: u32 = 64;
     let extra_roots: Vec<u32> = extra_eval_states
@@ -11556,7 +13341,9 @@ fn build_wand_craft_graph_core(
     loop {
         while let Some((root_idx, sid)) = if let Some(pair) = pass1_queue.pop() {
             Some(pair)
-        } else if !lao_mode || (!seed_done && seed_expanded < seed_expand_limit) {
+        } else if !lao_mode
+            || (!seed_done && seed_expanded < seed_expand_limit && states.len() < seed_state_limit)
+        {
             if total_outcomes >= config.max_outcomes
                 || !mem_ok_graph(states.len(), total_outcomes)
                 || !time_ok(build_started, config.max_build_ms)
@@ -11596,6 +13383,18 @@ fn build_wand_craft_graph_core(
                 let pct = (25.0 + ratio * 45.0).round().clamp(25.0, 70.0) as u8;
                 prog.set(SolveProgressShared::STAGE_GRAPH, cur, tot, pct);
             }
+            let in_seed_phase = lao_mode && !seed_done;
+            let active_state_limit = if in_seed_phase {
+                seed_state_limit
+            } else {
+                config.max_states
+            };
+            let seed_snap_states_len = states.len();
+            let seed_snap_item_actions_len = item_actions.len();
+            let seed_snap_pending_extra = state_pending_extra[sid as usize];
+            let seed_snap_pending_broad = state_pending_broad[sid as usize];
+            let seed_snap_pending_lock = state_pending_lock[sid as usize];
+            let seed_limit_hit = std::cell::Cell::new(false);
             if !seed_done {
                 seed_expanded += 1;
             }
@@ -11652,6 +13451,7 @@ fn build_wand_craft_graph_core(
             {
                 total_outcomes += state_outcomes_cell.get();
                 total_outcomes_cell.set(total_outcomes);
+                state_emitted_family_mask[sid as usize] |= emitted_family_mask_for_actions(&acts);
                 item_actions[local_idx] = acts;
                 continue;
             }
@@ -11659,11 +13459,17 @@ fn build_wand_craft_graph_core(
             if flags.has_unrevealed_desecrated() && pending_desec.is_none() {
                 total_outcomes += state_outcomes_cell.get();
                 total_outcomes_cell.set(total_outcomes);
+                state_emitted_family_mask[sid as usize] |= emitted_family_mask_for_actions(&acts);
                 item_actions[local_idx] = acts;
                 continue;
             }
 
-            let pass1_neural = if !seed_done || !lao_mode {
+            // Score heap pushes only in classic non-LAO* mode; during LAO*'s Round 0 seed phase,
+            // keep BFS `sid` order inside `(m, j)` strata so shallow stepping-stone states are
+            // expanded before deep Rare/Desecrate branches, then let LAO* + CraftNet guide rounds.
+            let pass1_neural = if lao_mode {
+                None
+            } else {
                 match (neural_net, neural_ctx.as_ref()) {
                     (Some(net), Some(nctx)) => Some(Pass1NeuralCtx {
                         net,
@@ -11675,8 +13481,6 @@ fn build_wand_craft_graph_core(
                     }),
                     _ => None,
                 }
-            } else {
-                None
             };
             let mut push_stochastic =
                 |dist: Vec<(ItemKey, f64)>,
@@ -11689,7 +13493,7 @@ fn build_wand_craft_graph_core(
                  heaps: &mut Vec<RootFrontier>,
                  truncated: &mut bool,
                  affix_defs: &[AffixDef]| {
-                    if dist.is_empty() {
+                    if dist.is_empty() || seed_limit_hit.get() {
                         return;
                     }
                     // Aggregate probability by canonical `ItemKey` with flags derived from slots.
@@ -11738,7 +13542,13 @@ fn build_wand_craft_graph_core(
                         }
                     }
 
-                    let rem_slots = config.max_states.saturating_sub(states.len());
+                    let rem_slots = active_state_limit.saturating_sub(states.len());
+                    if in_seed_phase && unseen.len() > rem_slots {
+                        // Defer this state to LAO* Round 1 without exhausting `config.max_states`
+                        // or setting `truncated`.
+                        seed_limit_hit.set(true);
+                        return;
+                    }
                     let cur_outcomes = total_outcomes_cell.get();
                     let projected_states = states.len().saturating_add(unseen.len());
                     let projected_outcomes = cur_outcomes
@@ -11831,6 +13641,7 @@ fn build_wand_craft_graph_core(
                             truncated,
                             affix_defs,
                             pass1_neural,
+                            active_state_limit,
                         );
                         if reg.is_none() {
                             any_refused = true;
@@ -12403,7 +14214,12 @@ fn build_wand_craft_graph_core(
                                         .get()
                                         .saturating_add(total_instances)
                                         .saturating_add(resolve_outcomes_needed);
-                                    if proj_states > config.max_states
+                                    if seed_limit_hit.get() {
+                                        false
+                                    } else if in_seed_phase && proj_states > active_state_limit {
+                                        seed_limit_hit.set(true);
+                                        false
+                                    } else if proj_states > config.max_states
                                         || !mem_ok_graph(proj_states, proj_outcomes)
                                     {
                                         truncated = true;
@@ -12492,6 +14308,7 @@ fn build_wand_craft_graph_core(
                                                 &mut truncated,
                                                 &cat.affix_defs,
                                                 pass1_neural,
+                                                active_state_limit,
                                             ) {
                                                 (ns, ns, false)
                                             } else {
@@ -12501,7 +14318,7 @@ fn build_wand_craft_graph_core(
                                                     .map_or(HUB_MARKET_STATE, encode_opt_sink);
                                                 (HUB_MARKET_STATE, opt_ns, false)
                                             }
-                                        } else if states.len() < config.max_states
+                                        } else if states.len() < active_state_limit
                                             && mem_ok_graph(
                                                 states.len().saturating_add(1),
                                                 total_outcomes_cell
@@ -12548,6 +14365,7 @@ fn build_wand_craft_graph_core(
                                                     &mut truncated,
                                                     &cat.affix_defs,
                                                     pass1_neural,
+                                                    active_state_limit,
                                                 ) {
                                                     (s, s)
                                                 } else {
@@ -14193,8 +16011,11 @@ fn build_wand_craft_graph_core(
                                                     states_len: usize,
                                                     key_to_state: &HashMap<ItemKey, u32>|
                              -> bool {
+                                if seed_limit_hit.get() {
+                                    return false;
+                                }
                                 let cur_out = total_outcomes_cell.get();
-                                let rem_slots = config.max_states.saturating_sub(states_len);
+                                let rem_slots = active_state_limit.saturating_sub(states_len);
                                 let mut known_cnt = 0usize;
                                 let mut unseen_cnt = 0usize;
                                 for &(nk, w) in dist {
@@ -14209,6 +16030,10 @@ fn build_wand_craft_graph_core(
                                         unseen_cnt += 1;
                                     }
                                 }
+                                if in_seed_phase && unseen_cnt > rem_slots {
+                                    seed_limit_hit.set(true);
+                                    return false;
+                                }
                                 if !has_hub && unseen_cnt > rem_slots {
                                     return false;
                                 }
@@ -14219,7 +16044,7 @@ fn build_wand_craft_graph_core(
                                     .saturating_add(hub_tail);
                                 let proj_states = states_len.saturating_add(added_states);
                                 let proj_outcomes = cur_out.saturating_add(added_outcomes);
-                                proj_states <= config.max_states
+                                proj_states <= active_state_limit
                                     && proj_outcomes <= config.max_outcomes
                                     && mem_ok_graph(proj_states, proj_outcomes)
                             };
@@ -14756,7 +16581,7 @@ fn build_wand_craft_graph_core(
                              heaps: &mut Vec<RootFrontier>,
                              truncated: &mut bool,
                              affix_defs: &[AffixDef]| {
-                                if !(p_hit.is_finite() && p_hit > 0.0) {
+                                if !(p_hit.is_finite() && p_hit > 0.0) || seed_limit_hit.get() {
                                     return;
                                 }
                                 let p_goal = p_hit.clamp(0.0, 1.0);
@@ -14774,6 +16599,9 @@ fn build_wand_craft_graph_core(
                                     let brick_sid = if let Some(&ex) = key_to_state.get(&brick_key)
                                     {
                                         Some(ex)
+                                    } else if in_seed_phase && states.len() >= active_state_limit {
+                                        seed_limit_hit.set(true);
+                                        return;
                                     } else {
                                         register_item_state(
                                             brick_key,
@@ -14784,6 +16612,7 @@ fn build_wand_craft_graph_core(
                                             truncated,
                                             affix_defs,
                                             pass1_neural,
+                                            active_state_limit,
                                         )
                                     };
                                     match brick_sid {
@@ -14935,6 +16764,34 @@ fn build_wand_craft_graph_core(
                 Rarity::Unique => {}
             }
 
+            if seed_limit_hit.get() {
+                // Roll back this partial Round-0 expansion cleanly so `sid` stays unexpanded on
+                // the frontier for LAO* Round 1 with the full `config.max_states` budget.
+                for (offset, k) in states.drain(seed_snap_states_len..).enumerate() {
+                    let removed_sid = (seed_snap_states_len + offset) as u32;
+                    if key_to_state.get(&k).copied() == Some(removed_sid) {
+                        key_to_state.remove(&k);
+                    }
+                }
+                item_actions.truncate(seed_snap_item_actions_len);
+                if local_idx < item_actions.len() {
+                    item_actions[local_idx].clear();
+                }
+                if let Some(heap) = heaps.get_mut(root_idx) {
+                    heap.retain(|Reverse((_, _, _, s))| (*s as usize) < seed_snap_states_len);
+                    let (missing, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+                    heap.push(Reverse((missing, junk, 0, sid)));
+                }
+                state_expanded[sid as usize] = false;
+                seed_expanded = seed_expanded.saturating_sub(1);
+                state_pending_extra[sid as usize] = seed_snap_pending_extra;
+                state_pending_broad[sid as usize] = seed_snap_pending_broad;
+                state_pending_lock[sid as usize] = seed_snap_pending_lock;
+                total_outcomes_cell.set(total_outcomes);
+                truncated = prev_trunc;
+                break;
+            }
+
             let state_had_trunc = truncated;
             truncated |= prev_trunc | chaos_truncated;
             if !has_hub && state_had_trunc && heuristic.guidance_valid {
@@ -14963,6 +16820,7 @@ fn build_wand_craft_graph_core(
             total_outcomes +=
                 resolve_outcomes_added + acts.iter().map(|a| a.outcomes.len()).sum::<usize>();
             total_outcomes_cell.set(total_outcomes);
+            state_emitted_family_mask[sid as usize] |= emitted_family_mask_for_actions(&acts);
             item_actions[local_idx] = acts;
             for (cost_v, sink_raw) in local_opt_trunc
                 .into_iter()
@@ -14978,10 +16836,16 @@ fn build_wand_craft_graph_core(
                 state_pending_extra.resize(states.len(), false);
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
+                state_emitted_family_mask.resize(states.len(), 0);
             }
             for syn_sid in newly_synthetic {
                 state_expanded[syn_sid as usize] = true;
                 state_is_synthetic[syn_sid as usize] = true;
+                let syn_local = (syn_sid - FIRST_ITEM_STATE) as usize;
+                if let Some(syn_acts) = item_actions.get(syn_local) {
+                    state_emitted_family_mask[syn_sid as usize] |=
+                        emitted_family_mask_for_actions(syn_acts);
+                }
             }
             if lock_enabled
                 && rarity == Rarity::Rare
@@ -14990,7 +16854,7 @@ fn build_wand_craft_graph_core(
             {
                 let state_has_lock_reset = has_blessed_reset
                     || (has_divine_reset && total_mods > 0)
-                    || (has_light_reset && !cat.desecrated_removable_slots(key).is_empty());
+                    || (has_light_reset && cat.has_desecrated_removable_slot(key));
                 if state_has_lock_reset {
                     let (_, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
                     let pending_cnt = usize::from(pending_desec.is_some());
@@ -15011,6 +16875,9 @@ fn build_wand_craft_graph_core(
                         || (has_special_lockable && useful_mods >= 1);
                     if high_value {
                         state_pending_lock[sid as usize] = true;
+                        if !lao_mode {
+                            lock_batch_next.push(sid);
+                        }
                     }
                 }
             }
@@ -15045,19 +16912,38 @@ fn build_wand_craft_graph_core(
                 neural_extra_buf.clear();
                 for &(r_idx, sid) in &extra_batch {
                     let key = states[sid as usize];
+                    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+                    let already_has_frac = item_actions[local_idx]
+                        .iter()
+                        .any(|a| a.meta.id == "fracturing_orb");
                     let (m, j) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
                     let h_s = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
                     extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
                     let out = net.infer(&neural_feats_buf);
                     neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
-                    let logit = out.action_logits[NeuralActionFamily::DesecrateBone.index()]
-                        .max(out.action_logits[NeuralActionFamily::FractureLockAstrid.index()]);
-                    let score = f64::from(out.v_log) - 0.35 * f64::from(logit);
+                    let (logit, extra_batch_legal_mask) = score_extra_batch_logit(
+                        key,
+                        &cat,
+                        nctx,
+                        defer_ancient_to_pass2,
+                        already_has_frac,
+                        neural_feats_buf[27] > 0.5,
+                        &out.action_logits,
+                    );
+                    let legal_mask =
+                        state_emitted_family_mask[sid as usize] | extra_batch_legal_mask;
+                    let score = f64::from(out.v_log)
+                        - 0.35
+                            * f64::from(normalized_logit_bonus(
+                                &out.action_logits,
+                                logit,
+                                legal_mask,
+                            ));
                     neural_extra_buf.push((score, m, j, r_idx, sid));
                 }
                 neural_extra_buf.sort_unstable_by(|a, b| {
-                    a.0.total_cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.0.total_cmp(&b.0))
                         .then_with(|| a.2.cmp(&b.2))
                         .then_with(|| a.4.cmp(&b.4))
                 });
@@ -15248,6 +17134,7 @@ fn build_wand_craft_graph_core(
                         truncated,
                         affix_defs,
                         extra_neural,
+                        config.max_states,
                     );
                     if reg.is_none() {
                         any_refused = true;
@@ -15311,6 +17198,7 @@ fn build_wand_craft_graph_core(
                 let cid = cur.intern(pool, comps, 0.0);
                 total_outcomes += outcomes.len();
                 total_outcomes_cell.set(total_outcomes);
+                state_emitted_family_mask[sid as usize] |= family_bit(classify_action_id(&id));
                 item_actions[local_idx].push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: cid,
@@ -15641,6 +17529,7 @@ fn build_wand_craft_graph_core(
                 state_pending_extra.resize(states.len(), false);
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
+                state_emitted_family_mask.resize(states.len(), 0);
             }
             // Re-arm incremental Lock preview generation if `extra_batch` added new lockable actions
             // (e.g. `fracturing_orb`, `whittling_*`, `catalysing_*`, `homogenising_*`, `greater_annul`).
@@ -15679,13 +17568,24 @@ fn build_wand_craft_graph_core(
                     extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
                     let out = net.infer(&neural_feats_buf);
                     neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
-                    let broad_logit = out.action_logits[NeuralActionFamily::GreaterExalt.index()];
-                    let score = f64::from(out.v_log) - 0.35 * f64::from(broad_logit);
+                    let has_homog = nctx.can_homogenising_static
+                        && nctx.has_legal_homogenising_candidate(key, &cat);
+                    let (broad_logit, pass2_broad_legal_mask) =
+                        score_pass2_broad_logit(key, &cat, nctx, has_homog, &out.action_logits);
+                    let legal_mask =
+                        state_emitted_family_mask[sid as usize] | pass2_broad_legal_mask;
+                    let score = f64::from(out.v_log)
+                        - 0.35
+                            * f64::from(normalized_logit_bonus(
+                                &out.action_logits,
+                                broad_logit,
+                                legal_mask,
+                            ));
                     neural_broad_buf.push((score, m, j, r_idx, sid));
                 }
                 neural_broad_buf.sort_unstable_by(|a, b| {
-                    a.0.total_cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.0.total_cmp(&b.0))
                         .then_with(|| a.2.cmp(&b.2))
                         .then_with(|| a.4.cmp(&b.4))
                 });
@@ -15898,6 +17798,7 @@ fn build_wand_craft_graph_core(
                             truncated,
                             &cat.affix_defs,
                             broad_neural,
+                            config.max_states,
                         );
                         if r.is_some() {
                             broad_registered += 1;
@@ -15976,6 +17877,7 @@ fn build_wand_craft_graph_core(
                 let cid = cur.intern(pool, comps, 0.0);
                 total_outcomes += outcomes.len();
                 total_outcomes_cell.set(total_outcomes);
+                state_emitted_family_mask[sid as usize] |= family_bit(classify_action_id(&id));
                 item_actions[local_idx].push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: cid,
@@ -16486,6 +18388,7 @@ fn build_wand_craft_graph_core(
                 state_pending_extra.resize(states.len(), false);
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
+                state_emitted_family_mask.resize(states.len(), 0);
             }
             // Re-arm incremental Lock preview generation if `broad_batch` added new lockable actions
             // (e.g. `greater_omen_*`, `greater_sinistral_*`, `greater_dextral_*`, stacked Greater Exalts).
@@ -16522,21 +18425,53 @@ fn build_wand_craft_graph_core(
                 neural_lock_buf.clear();
                 for &sid in &lock_batch {
                     let key = states[sid as usize];
+                    let (m, j) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
                     let h_s = heuristic.eval_h(&pool.goal, key, &cat.affix_defs);
                     extract_neural_features(key, nctx, h_s, has_hub, &mut neural_feats_buf);
                     let out = net.infer(&neural_feats_buf);
                     neural_stats.states_scored = neural_stats.states_scored.saturating_add(1);
-                    let lock_logit =
-                        out.action_logits[NeuralActionFamily::FractureLockAstrid.index()];
-                    let score = f64::from(out.v_log) - 0.35 * f64::from(lock_logit);
-                    neural_lock_buf.push((score, sid));
+                    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+                    let lock_eligible = is_state_lock_eligible(
+                        key,
+                        &item_actions[local_idx],
+                        &cat,
+                        pool,
+                        has_blessed_reset,
+                        has_divine_reset,
+                        has_light_reset,
+                    );
+                    let lock_batch_legal_mask = if lock_eligible {
+                        family_bit(NeuralActionFamily::LockPreview)
+                    } else {
+                        0
+                    };
+                    let legal_mask =
+                        state_emitted_family_mask[sid as usize] | lock_batch_legal_mask;
+                    let lock_bonus = if lock_batch_legal_mask != 0 {
+                        f64::from(normalized_logit_bonus(
+                            &out.action_logits,
+                            out.action_logits[NeuralActionFamily::LockPreview.index()],
+                            legal_mask,
+                        ))
+                    } else {
+                        0.0
+                    };
+                    let score = f64::from(out.v_log) - 0.35 * lock_bonus;
+                    neural_lock_buf.push((score, m, j, sid));
                 }
-                neural_lock_buf
-                    .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                if neural_lock_buf.windows(2).any(|w| w[0].1 > w[1].1) {
+                neural_lock_buf.sort_unstable_by(|a, b| {
+                    a.1.cmp(&b.1)
+                        .then_with(|| a.0.total_cmp(&b.0))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                if neural_lock_buf
+                    .windows(2)
+                    .any(|w| (w[0].1, w[0].2, w[0].3) > (w[1].1, w[1].2, w[1].3))
+                {
                     neural_stats.fringe_reranks = neural_stats.fringe_reranks.saturating_add(1);
                 }
-                for (slot, &(_, sid)) in lock_batch.iter_mut().zip(neural_lock_buf.iter()) {
+                for (slot, &(_, _, _, sid)) in lock_batch.iter_mut().zip(neural_lock_buf.iter()) {
                     *slot = sid;
                 }
             }
@@ -16569,6 +18504,7 @@ fn build_wand_craft_graph_core(
                         state_pending_extra: &mut state_pending_extra,
                         state_pending_broad: &mut state_pending_broad,
                         state_pending_lock: &mut state_pending_lock,
+                        state_emitted_family_mask: &mut state_emitted_family_mask,
                         item_actions: &mut item_actions,
                         preview_dedup: &mut preview_dedup,
                         joint_preview_dedup: &mut joint_preview_dedup,
@@ -17079,6 +19015,7 @@ fn build_wand_craft_graph_core(
                     state_pending_extra: &mut state_pending_extra,
                     state_pending_broad: &mut state_pending_broad,
                     state_pending_lock: &mut state_pending_lock,
+                    state_emitted_family_mask: &mut state_emitted_family_mask,
                     item_actions: &mut item_actions,
                     preview_dedup: &mut preview_dedup,
                     joint_preview_dedup: &mut joint_preview_dedup,
@@ -17117,6 +19054,8 @@ fn build_wand_craft_graph_core(
                         entry_offer_id: None,
                     },
                 });
+                state_emitted_family_mask[sid_usize] |=
+                    family_bit(NeuralActionFamily::RestartOrBuy);
             }
         }
     }
@@ -17336,6 +19275,8 @@ fn build_wand_craft_graph_core(
         },
         expanded_states: state_expanded,
         desecration_goal_outcomes,
+        #[cfg(test)]
+        state_emitted_family_mask,
     })
 }
 
@@ -17357,6 +19298,7 @@ struct LockExpandArgs<'a> {
     state_pending_extra: &'a mut Vec<bool>,
     state_pending_broad: &'a mut Vec<bool>,
     state_pending_lock: &'a mut Vec<bool>,
+    state_emitted_family_mask: &'a mut Vec<u32>,
     item_actions: &'a mut Vec<Vec<PendingAction>>,
     preview_dedup: &'a mut HashMap<(u32, CurrencyId, u32), u32>,
     joint_preview_dedup: &'a mut HashMap<(u32, CurrencyId, u32, CurrencyId, u32), u32>,
@@ -17385,6 +19327,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         state_pending_extra,
         state_pending_broad,
         state_pending_lock,
+        state_emitted_family_mask,
         item_actions,
         preview_dedup,
         joint_preview_dedup,
@@ -17448,6 +19391,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     state_pending_extra.push(false);
                     state_pending_broad.push(false);
                     state_pending_lock.push(false);
+                    state_emitted_family_mask.push(0);
                     let (missing, junk) = goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
                     if heaps.len() <= root_idx {
                         heaps.resize_with(root_idx + 1, BinaryHeap::new);
@@ -17617,6 +19561,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 state_pending_extra.push(false);
                 state_pending_broad.push(false);
                 state_pending_lock.push(false);
+                state_emitted_family_mask.push(0);
                 preview_dedup.insert((sid, *act_cid, o.next_state), psid);
                 let p_local = (psid - FIRST_ITEM_STATE) as usize;
                 if item_actions.len() <= p_local {
@@ -17641,6 +19586,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     },
                 });
                 p_acts.extend(reject_actions.iter().cloned());
+                state_emitted_family_mask[psid as usize] |=
+                    emitted_family_mask_for_actions(&p_acts);
                 item_actions[p_local] = p_acts;
                 let (out_en, out_ru) = describe_item_state(states, &cat.affix_labels, o.next_state);
                 preview_state_meta.insert(
@@ -17660,6 +19607,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         }
         if !lock_outcomes.is_empty() {
             *total_outcomes += lock_outcomes.len();
+            state_emitted_family_mask[sid as usize] |=
+                family_bit(classify_action_id(&single_lock_id));
             item_actions[local_idx].push(PendingAction {
                 kind: ActionKind::Stochastic,
                 currency_id: lock_cid,
@@ -17776,6 +19725,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     state_pending_extra.push(false);
                     state_pending_broad.push(false);
                     state_pending_lock.push(false);
+                    state_emitted_family_mask.push(0);
                     joint_preview_dedup.insert((sid, cid_a, na, cid_b, nb), psid);
                     let p_local = (psid - FIRST_ITEM_STATE) as usize;
                     if item_actions.len() <= p_local {
@@ -17816,6 +19766,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                         },
                     });
                     p_acts.extend(reject_actions.iter().cloned());
+                    state_emitted_family_mask[psid as usize] |=
+                        emitted_family_mask_for_actions(&p_acts);
                     item_actions[p_local] = p_acts;
                     let (first_en, first_ru) = describe_item_state(states, &cat.affix_labels, na);
                     let (second_en, second_ru) = describe_item_state(states, &cat.affix_labels, nb);
@@ -17840,6 +19792,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             }
             if !joint_outcomes.is_empty() {
                 *total_outcomes += joint_outcomes.len();
+                state_emitted_family_mask[sid as usize] |=
+                    family_bit(classify_action_id(&joint_lock_id));
                 item_actions[local_idx].push(PendingAction {
                     kind: ActionKind::Stochastic,
                     currency_id: lock_cid,
@@ -17878,7 +19832,7 @@ fn is_state_lock_eligible(
     let total_mods = key.total_affix_count();
     let state_has_lock_reset = has_blessed_reset
         || (has_divine_reset && total_mods > 0)
-        || (has_light_reset && !cat.desecrated_removable_slots(key).is_empty());
+        || (has_light_reset && cat.has_desecrated_removable_slot(key));
     if !state_has_lock_reset {
         return false;
     }
@@ -19969,7 +21923,12 @@ fn build_strategy_report_from_solved(
     {
         *dst = spec.monetary_cost;
     }
-    let mc = run_monte_carlo_with_theta(
+    let mc_budget = if config.budget > 0.0 {
+        config.budget
+    } else {
+        f64::INFINITY
+    };
+    let mut mc = run_monte_carlo_with_theta(
         &built.graph,
         policy_buf,
         values_buf,
@@ -19977,10 +21936,13 @@ fn build_strategy_report_from_solved(
         risk_theta,
         config.mc_rollouts,
         config.mc_seed,
-        config.budget,
+        mc_budget,
         rayon_pool,
         mc_scratch,
     );
+    if config.budget <= 0.0 {
+        mc.prob_within_budget = 1.0;
+    }
 
     // Restore costs with penalty.
     for (dst, spec) in built
@@ -21268,7 +23230,12 @@ fn solve_wand_craft_internal(
         prog.set(SolveProgressShared::STAGE_STRATEGIES, 1, 4, 72);
     }
     let n = built.graph.num_states();
-    let buckets = config.budget_buckets.max(1);
+    let has_budget = config.budget > 0.0;
+    let buckets = if has_budget {
+        config.budget_buckets.max(1)
+    } else {
+        0
+    };
     let mut scratch = SolverScratch::for_graph(&built.graph, buckets);
     let mut mc_scratch = McScratch::for_graph(config.mc_rollouts.max(1), &built.graph);
     let rayon_pool = rayon::ThreadPoolBuilder::new()
@@ -21298,24 +23265,29 @@ fn solve_wand_craft_internal(
         ));
     }
 
-    // 2. Monetary Budget-Risk DP (strip trade_time_penalty so DP tracks pure monetary spend!).
-    for (dst, spec) in built
-        .graph
-        .currency_costs
-        .iter_mut()
-        .zip(built.currency_specs.iter())
-    {
-        *dst = spec.monetary_cost;
-    }
-    let dp_budget = solve_budget_risk(&built.graph, config.budget, buckets, &mut scratch)?;
-    for (dst, spec) in built
-        .graph
-        .currency_costs
-        .iter_mut()
-        .zip(built.currency_specs.iter())
-    {
-        *dst = spec.monetary_cost + spec.trade_penalty;
-    }
+    // 2. Monetary Budget-Risk DP (skipped when budget <= 0.0 / unlimited).
+    let dp_prob_within_budget = if has_budget {
+        for (dst, spec) in built
+            .graph
+            .currency_costs
+            .iter_mut()
+            .zip(built.currency_specs.iter())
+        {
+            *dst = spec.monetary_cost;
+        }
+        let dp_budget = solve_budget_risk(&built.graph, config.budget, buckets, &mut scratch)?;
+        for (dst, spec) in built
+            .graph
+            .currency_costs
+            .iter_mut()
+            .zip(built.currency_specs.iter())
+        {
+            *dst = spec.monetary_cost + spec.trade_penalty;
+        }
+        dp_budget.prob_within_budget
+    } else {
+        1.0
+    };
 
     // Select representative lambdas from Pareto frontier.
     let cheapest_lambda = frontier[0].lambda_time;
@@ -21381,7 +23353,7 @@ fn solve_wand_craft_internal(
                 config,
                 kind,
                 lam,
-                dp_budget.prob_within_budget,
+                dp_prob_within_budget,
                 capture_policies,
                 &mut scratch,
                 &mut mc_scratch,
@@ -21406,7 +23378,7 @@ fn solve_wand_craft_internal(
         pool,
         config,
         baseline_cost,
-        dp_budget.prob_within_budget,
+        dp_prob_within_budget,
         capture_policies,
         &mut scratch,
         &mut mc_scratch,
@@ -21426,37 +23398,38 @@ fn solve_wand_craft_internal(
         None => (None, None),
     };
 
-    // BudgetSafe: pick the candidate policy with highest empirical prob_within_budget
-    // (tie-broken by lower CVaR90, lower p90, and lower expected cost), tagged with DP bound.
-    let (best_idx, mut budget_safe) = strategies
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| {
-            a.monte_carlo
-                .prob_within_budget
-                .total_cmp(&b.monte_carlo.prob_within_budget)
-                .then_with(|| b.monte_carlo.cvar_90.total_cmp(&a.monte_carlo.cvar_90))
-                .then_with(|| b.monte_carlo.p90.total_cmp(&a.monte_carlo.p90))
-                .then_with(|| b.expected_cost.total_cmp(&a.expected_cost))
-        })
-        .map(|(i, s)| (i, s.clone()))
-        .ok_or_else(|| {
-            map_unreachable_on_truncated(SolverError::GoalUnreachable, built.truncated)
-        })?;
-    // Preserve the ACTUAL winning policy + `risk_theta` (even if `RiskAverse` won!).
-    let budget_policy = candidate_policies
-        .get(best_idx)
-        .and_then(Clone::clone)
-        .map(|mut p| {
-            p.kind = StrategyKind::BudgetSafe;
-            p
-        });
-    budget_safe.kind = StrategyKind::BudgetSafe;
-    budget_safe.certainty_equivalent_cost = None;
-    budget_safe.risk_theta = None;
-    let budget_sig = strategy_sigs[best_idx].1.clone();
-    push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, budget_safe, budget_sig);
-    candidate_policies.push(budget_policy);
+    // BudgetSafe: only emitted when a finite positive budget cap is active.
+    if has_budget {
+        let (best_idx, mut budget_safe) = strategies
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.monte_carlo
+                    .prob_within_budget
+                    .total_cmp(&b.monte_carlo.prob_within_budget)
+                    .then_with(|| b.monte_carlo.cvar_90.total_cmp(&a.monte_carlo.cvar_90))
+                    .then_with(|| b.monte_carlo.p90.total_cmp(&a.monte_carlo.p90))
+                    .then_with(|| b.expected_cost.total_cmp(&a.expected_cost))
+            })
+            .map(|(i, s)| (i, s.clone()))
+            .ok_or_else(|| {
+                map_unreachable_on_truncated(SolverError::GoalUnreachable, built.truncated)
+            })?;
+        // Preserve the ACTUAL winning policy + `risk_theta` (even if `RiskAverse` won!).
+        let budget_policy = candidate_policies
+            .get(best_idx)
+            .and_then(Clone::clone)
+            .map(|mut p| {
+                p.kind = StrategyKind::BudgetSafe;
+                p
+            });
+        budget_safe.kind = StrategyKind::BudgetSafe;
+        budget_safe.certainty_equivalent_cost = None;
+        budget_safe.risk_theta = None;
+        let budget_sig = strategy_sigs[best_idx].1.clone();
+        push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, budget_safe, budget_sig);
+        candidate_policies.push(budget_policy);
+    }
 
     let mut cached_policies: HashMap<StrategyKind, CachedStrategyPolicy> =
         HashMap::with_capacity(if capture_policies { 5 } else { 0 });
@@ -21679,6 +23652,12 @@ fn solve_strategy_policy_for_kind_internal(
         mc_prob_within_budget: f64,
     }
 
+    if kind == StrategyKind::BudgetSafe && !(cfg.budget.is_finite() && cfg.budget > 0.0) {
+        return Err(SolverError::InvalidInput(
+            "BudgetSafe strategy requires a positive budget limit",
+        ));
+    }
+
     let mut scratch = SolverScratch::for_graph(&built.graph, 0);
     let need_mc = mc_rayon_pool.is_some() || kind == StrategyKind::BudgetSafe;
     let owned_pool;
@@ -21725,6 +23704,11 @@ fn solve_strategy_policy_for_kind_internal(
         let (p50, p90, cvar_90, prob_within_budget) =
             if let (Some(rp), Some(mcs)) = (active_pool, mc_sc.as_mut()) {
                 let mc_rollouts = cfg.mc_rollouts.min(mcs.capacity());
+                let mc_budget = if cfg.budget > 0.0 {
+                    cfg.budget
+                } else {
+                    f64::INFINITY
+                };
                 let mc = run_monte_carlo_with_theta(
                     &b.graph,
                     &policy,
@@ -21733,11 +23717,16 @@ fn solve_strategy_policy_for_kind_internal(
                     theta,
                     mc_rollouts,
                     cfg.mc_seed,
-                    cfg.budget,
+                    mc_budget,
                     rp,
                     mcs,
                 );
-                (mc.p50, mc.p90, mc.cvar_90, mc.prob_within_budget)
+                let prob_within = if cfg.budget > 0.0 {
+                    mc.prob_within_budget
+                } else {
+                    1.0
+                };
+                (mc.p50, mc.p90, mc.cvar_90, prob_within)
             } else {
                 (
                     br_monetary.expected_currency_cost,
@@ -32269,14 +34258,39 @@ mod tests {
         let ctx = NeuralFeatureContext {
             price_scale: 100.0,
             rule_profile: RuleProfile::Patch05,
+            all_required_mask: 0,
             required_prefix_mask: 0,
             required_suffix_mask: 0,
             group_need_total: 0,
             group_prefix_need: 0,
             group_suffix_need: 0,
             total_goal_units: 1,
+            allow_whittling: false,
+            can_fracture_static: false,
+            lock_enabled_static: false,
+            has_blessed_reset: false,
+            has_divine_reset: false,
+            has_light_reset: false,
+            can_putrefy_static: false,
+            can_sanctify_static: false,
+            can_vaal_static: false,
+            can_catalysing_static: false,
+            can_homogenising_static: false,
+            has_any_desec_prefix: false,
+            has_any_desec_suffix: false,
+            has_prefix_lich_target: false,
+            has_suffix_lich_target: false,
+            active_ancient_lich_mask: [0; 2],
+            needs_sanctification_static: false,
+            keep_base: false,
+            beyond_cap_sanctify_groups: [0; 6],
+            beyond_cap_sanctify_len: 0,
+            homog_index: HomogTagIndex::empty(),
+            desec_ancient_avail: CandidateAvailIndex::empty(),
+            blocker_frac_by_group: Vec::new(),
+            blocker_non_goal_frac_by_affix: Vec::new(),
             affix_entries: Vec::new(),
-            static_features: [0.0f32; 32],
+            static_features: [0.0f32; 48],
         };
         let capture = TrainingGraphCapture {
             ctx,
@@ -32297,8 +34311,8 @@ mod tests {
         .unwrap();
         assert_eq!(samples.len(), 1, "expected exactly state 3 sample");
         let s3 = &samples[0];
-        let restart_idx = NeuralActionFamily::Restart.index();
-        let chaos_idx = NeuralActionFamily::PlainChaos.index();
+        let restart_idx = NeuralActionFamily::RestartOrBuy.index();
+        let chaos_idx = NeuralActionFamily::Chaos.index();
         assert!(s3.action_mask[restart_idx]);
         assert!(s3.action_mask[chaos_idx]);
         assert!(
@@ -32310,6 +34324,2559 @@ mod tests {
             s3.target_action_probs[chaos_idx].abs() < 1e-6,
             "1M Ex PlainChaos self-loop must receive probability 0.0, got {}",
             s3.target_action_probs[chaos_idx]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn neural_features_v2_exact_whittling_ratios_blockers_and_meta_flags() {
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                ModFamilySpec {
+                    mod_group: 10,
+                    exclusion_groups: vec![10],
+                    name_en: "Goal Prefix".to_owned(),
+                    name_ru: "Цель преф".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0b1,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 200.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 20,
+                    exclusion_groups: vec![20],
+                    name_en: "Goal Suffix".to_owned(),
+                    name_ru: "Цель суфф".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: 0b10,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 75,
+                        weight: 200.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 50,
+                    exclusion_groups: vec![500],
+                    name_en: "Amanamu Blocker".to_owned(),
+                    name_ru: "Блокер".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 50,
+                        weight: 0.0,
+                        desecration_weight: 500.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::Amanamu,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 91,
+                    exclusion_groups: vec![500],
+                    name_en: "Blocked Junk P1".to_owned(),
+                    name_ru: "Мусор П1".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 750.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 92,
+                    exclusion_groups: vec![92],
+                    name_en: "Unblocked Junk P2".to_owned(),
+                    name_ru: "Мусор П2".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 250.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 93,
+                    exclusion_groups: vec![93],
+                    name_en: "Low Junk S1".to_owned(),
+                    name_ru: "Мусор С1".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 20,
+                        weight: 500.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+            ],
+            essences: vec![],
+            prices: CurrencyPriceTable {
+                hinekoras_lock: 100.0,
+                omen_putrefaction: 50.0,
+                omen_sanctification: 80.0,
+                vaal_orb: 3.0,
+                ..CurrencyPriceTable::default()
+            },
+            current_item: None,
+            current_item_affixes: vec![],
+            entry_bases: vec![],
+            goal: GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: true,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: true,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: true,
+            has_rerollable_implicit: true,
+            allow_astrids_creativity: true,
+            allow_putrefaction: true,
+            allow_sanctification: true,
+            allow_vaal: true,
+            sanctify_targets: vec![SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                tier_roll_min: 100,
+                tier_roll_max: 110,
+                target_min_roll: 120,
+                target_max_roll: None,
+                roll_class_range: None,
+                req_min_roll_class: None,
+            }],
+            keep_base: true,
+        };
+
+        let cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
+        let ctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+
+        // Locate affix IDs for GoalP(ilvl 30), JunkP1(ilvl 30), JunkP2(ilvl 30), GoalS(ilvl 75),
+        // JunkS1(ilvl 20), and Amanamu Blocker(mod_group 50, blocks 750/(750+250) = 0.75 of prefix non-goal weight).
+        let find_aid = |mg: u16| -> AffixId {
+            cat.affix_defs
+                .iter()
+                .find(|d| {
+                    d.mod_group == mg && matches!(d.special, AffixSpecial::None) && !d.id.is_empty()
+                })
+                .map(|d| d.id)
+                .unwrap()
+        };
+        let aid_goal_p = find_aid(10);
+        let aid_goal_s = find_aid(20);
+        let aid_blocker_p = find_aid(50);
+        let aid_blocked_pref = find_aid(91);
+        let aid_other_pref = find_aid(92);
+        let aid_low_suff = find_aid(93);
+
+        // 1. Tie test: 3 Prefixes at ilvl 30 (1 useful + 2 junk) + 1 Suffix at ilvl 75 (useful).
+        //    Exact global & prefix whittling_junk_ratio must be 2/3 (NOT 0.5!), suffix ratio = 0.0!
+        let tie_key = ItemKey::new(
+            [aid_goal_p, aid_blocked_pref, aid_other_pref],
+            [aid_goal_s, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(tie_key, &ctx, 20.0, false, &mut feats);
+        assert!(
+            (feats[29] - (2.0 / 3.0)).abs() < 1e-5,
+            "global tie ratio=2/3, got {}",
+            feats[29]
+        );
+        assert!(
+            (feats[32] - (2.0 / 3.0)).abs() < 1e-5,
+            "prefix tie ratio=2/3, got {}",
+            feats[32]
+        );
+        assert!(
+            (feats[33] - 0.0).abs() < 1e-5,
+            "suffix ratio=0.0, got {}",
+            feats[33]
+        );
+        assert_eq!(feats[41], 0.0, "not corrupted");
+        assert_eq!(
+            feats[42], 1.0,
+            "can_lock_now on 4-mod rare with 2 useful mods"
+        );
+        assert_eq!(feats[43], 1.0, "can_putrefy_now");
+        assert_eq!(
+            feats[44], 1.0,
+            "can_sanctify_now (both required tiers present, unfractured)"
+        );
+        assert_eq!(feats[45], 1.0, "can_vaal_now");
+        assert_eq!(feats[46], 1.0, "needs_sanctification");
+        assert_eq!(feats[47], 1.0, "keep_base_flag");
+        assert_eq!(feats[79], 1.0, "allow_whittling");
+        assert_eq!(feats[80], 1.0, "allow_hinekora_lock");
+        assert_eq!(feats[81], 1.0, "allow_astrids_creativity");
+        assert_eq!(feats[82], 1.0, "allow_catalysing");
+        assert_eq!(feats[83], 1.0, "allow_homogenising");
+        assert_eq!(feats[84], 1.0, "allow_putrefaction");
+        assert_eq!(feats[85], 1.0, "allow_sanctification");
+        assert_eq!(feats[86], 1.0, "allow_vaal");
+        assert!(
+            feats[89] > 0.0
+                && feats[91] > 0.0
+                && feats[92] > 0.0
+                && feats[93] > 0.0
+                && feats[94] > 0.0
+        );
+
+        // 2. Blocker + Suffix low-ilvl test: Amanamu blocker on Prefix (75% of prefix non-goal weight)
+        //    + low-ilvl 20 Suffix junk -> global=1.0, suffix=1.0, prefix_blocker=1.0, frac=0.75.
+        let blocker_key = ItemKey::new(
+            [aid_goal_p, aid_blocker_p, AffixId::EMPTY],
+            [aid_goal_s, aid_low_suff, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        extract_neural_features(blocker_key, &ctx, 20.0, false, &mut feats);
+        assert_eq!(feats[34], 1.0, "has_prefix_blocker");
+        assert_eq!(feats[35], 0.0, "has_suffix_blocker");
+        assert!(
+            (feats[36] - 0.75).abs() < 1e-5,
+            "prefix_blocked_non_goal_frac=0.75, got {}",
+            feats[36]
+        );
+        assert_eq!(feats[29], 1.0, "global whittling hits ilvl 20 suffix junk");
+        assert_eq!(feats[33], 1.0, "suffix whittling hits ilvl 20 suffix junk");
+    }
+
+    #[test]
+    fn pending_desecrate_whittling_and_light_lock_feature_alignment() {
+        let prices = CurrencyPriceTable {
+            divine: 0.0, // Disable Divine reset so ONLY Omen of Light + Annul enables Lock.
+            blessed_orb: 0.0,
+            hinekoras_lock: 100.0,
+            omen_light: 20.0,
+            annul: 5.0,
+            ..CurrencyPriceTable::default()
+        };
+
+        let mut pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                ModFamilySpec {
+                    mod_group: 10,
+                    exclusion_groups: vec![10],
+                    name_en: "GoalP".to_owned(),
+                    name_ru: "GoalP".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0b1,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 200.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 91,
+                    exclusion_groups: vec![91],
+                    name_en: "JunkP1".to_owned(),
+                    name_ru: "JunkP1".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 400.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 92,
+                    exclusion_groups: vec![92],
+                    name_en: "JunkP2".to_owned(),
+                    name_ru: "JunkP2".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0b100,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 30,
+                        weight: 450.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 20,
+                    exclusion_groups: vec![20],
+                    name_en: "GoalS".to_owned(),
+                    name_ru: "GoalS".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: 0b10,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 75,
+                        weight: 200.0,
+                        desecration_weight: 200.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+            ],
+            essences: Vec::new(),
+            goal: GoalSpec {
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: Vec::new(),
+                allowed_bases: vec![1],
+            },
+            entry_bases: Vec::new(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            prices,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: true,
+            allow_fracturing: false,
+            allow_desecration: true,
+            allow_hinekora_lock: true,
+            allow_catalysing: false,
+            catalyst_weight_mult: 1.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: Vec::new(),
+            keep_base: true,
+        };
+
+        let Ok(mut cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog build must succeed");
+        };
+        let Ok(pend_s) =
+            cat.intern_pending_desecrate(AffixSlot::Suffix, BoneTier::Preserved, LichTarget::None)
+        else {
+            panic!("intern pending suffix desecrate must succeed");
+        };
+        let Ok(pend_p) =
+            cat.intern_pending_desecrate(AffixSlot::Prefix, BoneTier::Preserved, LichTarget::None)
+        else {
+            panic!("intern pending prefix desecrate must succeed");
+        };
+        let ctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+
+        let find_aid = |mg: u16| -> AffixId {
+            let Some(def) = cat.affix_defs.iter().find(|d| {
+                d.mod_group == mg && matches!(d.special, AffixSpecial::None) && !d.id.is_empty()
+            }) else {
+                panic!("missing affix def for mod_group {mg}");
+            };
+            def.id
+        };
+        let aid_goal_p = find_aid(10);
+        let aid_junk_p1 = find_aid(91);
+        let aid_junk_p2 = find_aid(92);
+        let aid_goal_s = find_aid(20);
+
+        // 3 Prefixes at ilvl 30 (1 useful + 2 junk) + 1 Suffix GoalS (ilvl 75) + 1 PendingDesecrate Suffix (ilvl 1).
+        // Global whittling hits ONLY PendingDesecrate (ilvl 1 -> 1.0, NOT 2/3!), Prefix hits 2/3, Suffix hits 1.0!
+        // Lock is enabled ONLY via Omen of Light + Annul on PendingDesecrate -> [42] == 1.0 matching is_state_lock_eligible!
+        let key_pend_s = ItemKey::new(
+            [aid_goal_p, aid_junk_p1, aid_junk_p2],
+            [aid_goal_s, pend_s, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert_eq!(cat.whittling_removable_slots(key_pend_s).len(), 1);
+        assert_eq!(
+            cat.whittling_removable_slots_on_side(key_pend_s, Some(AffixSlot::Prefix))
+                .len(),
+            3
+        );
+        assert_eq!(
+            cat.whittling_removable_slots_on_side(key_pend_s, Some(AffixSlot::Suffix))
+                .len(),
+            1
+        );
+        assert!(is_state_lock_eligible(
+            key_pend_s,
+            &[],
+            &cat,
+            &pool,
+            false,
+            false,
+            true,
+        ));
+
+        let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(key_pend_s, &ctx, 20.0, false, &mut feats);
+        assert!(
+            (feats[29] - 1.0).abs() < 1e-5,
+            "global whittling must target ilvl=1 PendingDesecrate (1.0, not 2/3), got {}",
+            feats[29]
+        );
+        assert!(
+            (feats[32] - (2.0 / 3.0)).abs() < 1e-5,
+            "prefix whittling must remain 2/3 across ilvl=30 prefixes, got {}",
+            feats[32]
+        );
+        assert!(
+            (feats[33] - 1.0).abs() < 1e-5,
+            "suffix whittling must target ilvl=1 PendingDesecrate (1.0), got {}",
+            feats[33]
+        );
+        assert_eq!(
+            feats[42], 1.0,
+            "can_lock_now must be 1.0 via PendingDesecrate Light+Annul reset"
+        );
+
+        // Prefix PendingDesecrate variant: global=1.0, prefix=1.0, suffix=0.0 (only useful GoalS ilvl 75).
+        let key_pend_p = ItemKey::new(
+            [aid_goal_p, aid_junk_p1, pend_p],
+            [aid_goal_s, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        extract_neural_features(key_pend_p, &ctx, 20.0, false, &mut feats);
+        assert!((feats[29] - 1.0).abs() < 1e-5);
+        assert!((feats[32] - 1.0).abs() < 1e-5);
+        assert!((feats[33] - 0.0).abs() < 1e-5);
+        assert_eq!(feats[42], 1.0);
+
+        // When allow_whittling == false, whittling_removable_slots_on_side returns empty -> all ratios 0.0.
+        pool.allow_whittling = false;
+        let Ok(mut cat_nowhit) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog build (no whittling) must succeed");
+        };
+        let Ok(pend_s_nw) = cat_nowhit.intern_pending_desecrate(
+            AffixSlot::Suffix,
+            BoneTier::Preserved,
+            LichTarget::None,
+        ) else {
+            panic!("intern pending desecrate (no whittling) must succeed");
+        };
+        let ctx_nw = NeuralFeatureContext::from_catalog(&cat_nowhit, &pool);
+        let key_nw = ItemKey::new(
+            [aid_goal_p, aid_junk_p1, aid_junk_p2],
+            [aid_goal_s, pend_s_nw, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        extract_neural_features(key_nw, &ctx_nw, 20.0, false, &mut feats);
+        assert_eq!(feats[29], 0.0);
+        assert_eq!(feats[32], 0.0);
+        assert_eq!(feats[33], 0.0);
+        assert_eq!(feats[42], 1.0);
+    }
+
+    #[test]
+    fn pass2_broad_and_extra_batch_state_legality_gating() {
+        let prices = CurrencyPriceTable {
+            omen_catalysing_exalt: 0.0,
+            omen_homogenising_exalt: 0.0,
+            ..CurrencyPriceTable::default()
+        };
+
+        let mut pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                r1_family(
+                    10,
+                    "P1",
+                    AffixSlot::Prefix,
+                    0b1,
+                    1,
+                    200.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    11,
+                    "P2",
+                    AffixSlot::Prefix,
+                    0b100,
+                    1,
+                    250.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "S1",
+                    AffixSlot::Suffix,
+                    0b10,
+                    1,
+                    200.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "S2",
+                    AffixSlot::Suffix,
+                    0b1000,
+                    1,
+                    250.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            essences: Vec::new(),
+            goal: GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+                allowed_bases: vec![1],
+            },
+            entry_bases: Vec::new(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            prices,
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: true,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_hinekora_lock: false,
+            allow_catalysing: true,
+            catalyst_weight_mult: 4.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: true,
+            allow_putrefaction: true,
+            allow_sanctification: true,
+            allow_vaal: true,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        };
+
+        let Ok(cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog build must succeed");
+        };
+        let ctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+        let find_aid = |mg: u16| -> AffixId {
+            let Some(def) = cat.affix_defs.iter().find(|d| {
+                d.mod_group == mg && matches!(d.special, AffixSpecial::None) && !d.id.is_empty()
+            }) else {
+                panic!("missing affix def for mod_group {mg}");
+            };
+            def.id
+        };
+        let p1 = find_aid(10);
+        let p2 = find_aid(11);
+        let s1 = find_aid(20);
+        let s2 = find_aid(21);
+
+        // Portable custom CraftNet round-tripped through `to_bytes`/`from_bytes`:
+        // huge logit on `GreaterSideExalt`, `CatalysingExalt`, `Homogenising`, and Pass-1-only
+        // extra families; 0.0 on legal `GreaterExalt`.
+        let mut biases = [0.0f32; CRAFT_NET_ACTION_FAMILIES];
+        biases[NeuralActionFamily::GreaterSideExalt.index()] = 25.0;
+        biases[NeuralActionFamily::CatalysingExalt.index()] = 20.0;
+        biases[NeuralActionFamily::Homogenising.index()] = 15.0;
+        biases[NeuralActionFamily::Putrefaction.index()] = 22.0;
+        biases[NeuralActionFamily::AstridSocket.index()] = 18.0;
+        biases[NeuralActionFamily::Sanctify.index()] = 16.0;
+        biases[NeuralActionFamily::Vaal.index()] = 14.0;
+        let net_bytes = CraftNet::with_action_biases(biases).to_bytes();
+        let Ok(net) = CraftNet::from_bytes(&net_bytes) else {
+            panic!("custom portable CraftNet must deserialize cleanly");
+        };
+
+        // 2P+2S state (`open_p == 1`, `open_s == 1`): `GreaterSideExalt` is ILLEGAL, and
+        // Catalysing/Homogenising omens have price 0.0 -> `pass2_broad` priority logit MUST be 0.0!
+        let key_2p2s = ItemKey::new(
+            [p1, p2, AffixId::EMPTY],
+            [s1, s2, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let mut feats = [0.0f32; CRAFT_NET_INPUT_DIM];
+        extract_neural_features(key_2p2s, &ctx, 10.0, true, &mut feats);
+        let out_2p2s = net.infer(&feats);
+        let has_homog_zero_price =
+            ctx.can_homogenising_static && ctx.has_legal_homogenising_candidate(key_2p2s, &cat);
+        assert!(!has_homog_zero_price);
+        let pass1_emitted_2p2s = family_bit(NeuralActionFamily::RestartOrBuy)
+            | family_bit(NeuralActionFamily::Exalt)
+            | family_bit(NeuralActionFamily::SideExalt)
+            | family_bit(NeuralActionFamily::Chaos)
+            | family_bit(NeuralActionFamily::Annul);
+        let (broad_2p2s, broad_mask_2p2s) = score_pass2_broad_logit(
+            key_2p2s,
+            &cat,
+            &ctx,
+            has_homog_zero_price,
+            &out_2p2s.action_logits,
+        );
+        assert_eq!(
+            broad_2p2s, 0.0,
+            "2P+2S state must ignore illegal GreaterSideExalt & zero-priced Catalysing/Homogenising logits, got {broad_2p2s}"
+        );
+        assert_eq!(
+            broad_mask_2p2s,
+            family_bit(NeuralActionFamily::GreaterExalt)
+        );
+
+        // `extra_batch` must NEVER be polluted by Pass-1-only families (Putrefaction/Astrid/Sanctify/Vaal).
+        let (extra_2p2s, extra_mask_2p2s) = score_extra_batch_logit(
+            key_2p2s,
+            &cat,
+            &ctx,
+            false,
+            false,
+            false,
+            &out_2p2s.action_logits,
+        );
+        assert!(
+            !extra_2p2s.is_finite(),
+            "extra_batch with no legal extra families must return -inf sentinel, got {extra_2p2s}"
+        );
+        assert_eq!(extra_mask_2p2s, 0);
+        assert_eq!(
+            normalized_logit_bonus(
+                &out_2p2s.action_logits,
+                extra_2p2s,
+                pass1_emitted_2p2s | extra_mask_2p2s
+            ),
+            0.0,
+            "extra_batch with no legal extra families must produce 0.0 bonus"
+        );
+
+        // 1P+2S state (`open_p == 2`, `open_s == 1`): `GreaterSideExalt` IS legal -> logit == 25.0!
+        let key_1p2s = ItemKey::new(
+            [p1, AffixId::EMPTY, AffixId::EMPTY],
+            [s1, s2, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (broad_1p2s, broad_mask_1p2s) =
+            score_pass2_broad_logit(key_1p2s, &cat, &ctx, false, &out_2p2s.action_logits);
+        assert_eq!(
+            broad_1p2s, 25.0,
+            "1P+2S state must include legal GreaterSideExalt logit, got {broad_1p2s}"
+        );
+        assert_ne!(
+            broad_mask_1p2s & family_bit(NeuralActionFamily::GreaterSideExalt),
+            0
+        );
+
+        // Enabling nonzero Homogenising omen price on `key_2p2s` when ALL pool families are already
+        // present on the item (so NO remaining open-side pool mod shares `item_tags`) MUST still
+        // ignore the `Homogenising` logit and match `GreaterExalt` instead!
+        pool.prices.omen_homogenising_exalt = 15.0;
+        let ctx_homog_priced = NeuralFeatureContext::from_catalog(&cat, &pool);
+        extract_neural_features(key_2p2s, &ctx_homog_priced, 10.0, true, &mut feats);
+        let has_homog_exhausted = ctx_homog_priced.can_homogenising_static
+            && ctx_homog_priced.has_legal_homogenising_candidate(key_2p2s, &cat);
+        assert!(!has_homog_exhausted);
+        assert!(!cat.has_legal_homogenising_candidate(key_2p2s));
+        let (broad_homog_exhausted, _) = score_pass2_broad_logit(
+            key_2p2s,
+            &cat,
+            &ctx_homog_priced,
+            has_homog_exhausted,
+            &out_2p2s.action_logits,
+        );
+        assert_eq!(
+            broad_homog_exhausted, 0.0,
+            "2P+2S state with item_tags != 0 but NO remaining legal tag-matching pool mod must ignore Homogenising logit"
+        );
+
+        // Reproduce exact negative-logit scenario: item has tags (`item_tags != 0`), NO remaining
+        // pool mod shares those tags, `GreaterExalt` logit is `-15.0`, `Homogenising` logit is
+        // `-11.53` -> `pass2_broad` MUST return `-15.0` (available `GreaterExalt`), NOT `-11.53`,
+        // AND `normalized_logit_bonus` MUST normalize strictly over `emitted | batch_mask` -> `1.0`!
+        let mut neg_logits = [-20.0f32; CRAFT_NET_ACTION_FAMILIES];
+        neg_logits[NeuralActionFamily::GreaterExalt.index()] = -15.0;
+        neg_logits[NeuralActionFamily::Homogenising.index()] = -11.53;
+        let (broad_neg_exhausted, broad_mask_exhausted) = score_pass2_broad_logit(
+            key_2p2s,
+            &cat,
+            &ctx_homog_priced,
+            has_homog_exhausted,
+            &neg_logits,
+        );
+        assert_eq!(
+            broad_neg_exhausted, -15.0,
+            "Unavailable Homogenising (-11.53) must not override available GreaterExalt (-15.0)"
+        );
+        let legal_mask_exhausted = pass1_emitted_2p2s | broad_mask_exhausted;
+        assert_eq!(
+            legal_mask_exhausted & family_bit(NeuralActionFamily::Homogenising),
+            0,
+            "Homogenising bit must be cleared in legal_mask when pool has no legal tag-matching candidate"
+        );
+        assert_ne!(
+            legal_mask_exhausted & family_bit(NeuralActionFamily::GreaterExalt),
+            0,
+            "GreaterExalt bit must be set in legal_mask on 2P+2S Rare"
+        );
+        let bonus_exhausted =
+            normalized_logit_bonus(&neg_logits, broad_neg_exhausted, legal_mask_exhausted);
+        assert!(
+            (bonus_exhausted - 1.0).abs() < 1e-6,
+            "normalized_logit_bonus must return 1.0 (not 0.031) when illegal Homogenising (-11.53) exceeds highest legal GreaterExalt (-15.0), got {bonus_exhausted}"
+        );
+
+        // Now add a 5th normal-pool Prefix sharing tag `0b1` with `p1`: `key_2p2s` has an open
+        // prefix slot and a legal unblocked tag-matching mod -> Homogenising IS legal!
+        pool.families.push(r1_family(
+            12,
+            "P3 Tagged",
+            AffixSlot::Prefix,
+            0b1,
+            1,
+            200.0,
+            0.0,
+            LichTarget::None,
+        ));
+        let Ok(cat_with_p3) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog with P3 must build");
+        };
+        let ctx_with_p3 = NeuralFeatureContext::from_catalog(&cat_with_p3, &pool);
+        extract_neural_features(key_2p2s, &ctx_with_p3, 10.0, true, &mut feats);
+        let has_homog_legal = ctx_with_p3.can_homogenising_static
+            && ctx_with_p3.has_legal_homogenising_candidate(key_2p2s, &cat_with_p3);
+        assert!(has_homog_legal);
+        assert!(cat_with_p3.has_legal_homogenising_candidate(key_2p2s));
+        let (broad_homog_legal, _) = score_pass2_broad_logit(
+            key_2p2s,
+            &cat_with_p3,
+            &ctx_with_p3,
+            has_homog_legal,
+            &out_2p2s.action_logits,
+        );
+        assert_eq!(broad_homog_legal, 15.0);
+        let (broad_neg_legal, broad_mask_legal) = score_pass2_broad_logit(
+            key_2p2s,
+            &cat_with_p3,
+            &ctx_with_p3,
+            has_homog_legal,
+            &neg_logits,
+        );
+        assert_eq!(broad_neg_legal, -11.53);
+        let legal_mask_legal = pass1_emitted_2p2s | broad_mask_legal;
+        assert_ne!(
+            legal_mask_legal & family_bit(NeuralActionFamily::Homogenising),
+            0
+        );
+        let bonus_legal = normalized_logit_bonus(&neg_logits, broad_neg_legal, legal_mask_legal);
+        assert!((bonus_legal - 1.0).abs() < 1e-6);
+        let bonus_suboptimal_when_homog_legal =
+            normalized_logit_bonus(&neg_logits, -15.0, legal_mask_legal);
+        assert!(
+            (bonus_suboptimal_when_homog_legal - (-3.47f32).exp()).abs() < 1e-5,
+            "when Homogenising (-11.53) IS legal, GreaterExalt (-15.0) bonus must be exp(-3.47) ≈ 0.0311, got {bonus_suboptimal_when_homog_legal}"
+        );
+
+        // Codex P1 #1 exact end-to-end graph regression:
+        // State has 2 removable mods (`P1`, `S1`) and 2 missing goal mods, where 1 goal mod
+        // (`S_desec_only`) is Desecration-only (`std_weight == 0.0`, `desec_weight > 0.0`).
+        // Even though `missing_tier_lb == 2 <= rem_all.min(3)`, `vaal_reroll_goal_probability == 0.0`
+        // so the graph emits `GreaterExalt` & `Desecrate` (Bone) and SKIPS `Vaal`.
+        // Exact `state_emitted_family_mask[sid]` therefore has `Vaal` bit == 0, and
+        // `normalized_logit_bonus` for `GreaterExalt` (-15.0) vs `Vaal` (-11.53) MUST return `1.0`!
+        let mut pool_desec_vaal = pool.clone();
+        pool_desec_vaal.allow_vaal = true;
+        pool_desec_vaal.allow_desecration = true;
+        pool_desec_vaal.allow_homogenising = false;
+        pool_desec_vaal.allow_catalysing = false;
+        pool_desec_vaal.prices.vaal_orb = 5.0;
+        pool_desec_vaal.prices.abyssal_bone = 10.0;
+        pool_desec_vaal.prices.omen_greater_exalt = 10.0;
+        pool_desec_vaal.prices.exalted = 1.0;
+        pool_desec_vaal.families.push(r1_family(
+            22,
+            "S Desec Only",
+            AffixSlot::Suffix,
+            0,
+            1,
+            0.0,
+            250.0,
+            LichTarget::None,
+        ));
+        pool_desec_vaal.goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 12,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 22,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        pool_desec_vaal.entry_bases = vec![EntryBaseOffer {
+            id: "rare_2mod_desec_vaal_case".to_owned(),
+            name_en: "Rare 2-mod base".to_owned(),
+            name_ru: "Редкая база (2 мода)".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+
+        let Ok(cat_dv) = CanonicalCatalog::build_internal(&pool_desec_vaal, false, true) else {
+            panic!("desec-only vaal catalog must build");
+        };
+        let Ok(built_dv) = build_wand_craft_graph(
+            &pool_desec_vaal,
+            &CraftSolveConfig {
+                max_states: 256,
+                max_outcomes: 8_192,
+                use_neural_guide: true,
+                ..CraftSolveConfig::default()
+            },
+        ) else {
+            panic!("desec-only vaal graph must build");
+        };
+        let root_sid = FIRST_ITEM_STATE;
+        let root_key = built_dv.graph.states[root_sid as usize];
+        assert_eq!(
+            AdmissibleHeuristic::missing_new_mods_lb(
+                &pool_desec_vaal.goal,
+                root_key,
+                &built_dv.affix_defs
+            ),
+            2,
+            "root state must have exactly 2 missing goal mods (1 standard, 1 Desecration-only)"
+        );
+        assert_eq!(
+            cat_dv.vaal_reroll_goal_probability(&pool_desec_vaal, root_key),
+            0.0,
+            "Vaal must have 0 goal probability when 1 of 2 missing mods is Desecration-only"
+        );
+        let emitted_mask = built_dv.state_emitted_family_mask[root_sid as usize];
+        assert_ne!(
+            emitted_mask & family_bit(NeuralActionFamily::GreaterExalt),
+            0,
+            "graph must emit GreaterExalt on 2-mod Rare state"
+        );
+        assert_ne!(
+            emitted_mask & family_bit(NeuralActionFamily::Desecrate),
+            0,
+            "graph must emit Bone Desecrate on 2-mod Rare state"
+        );
+        assert_eq!(
+            emitted_mask & family_bit(NeuralActionFamily::Vaal),
+            0,
+            "state_emitted_family_mask[sid] must NOT contain Vaal when Vaal was skipped"
+        );
+        let ctx_dv = NeuralFeatureContext::from_catalog(&cat_dv, &pool_desec_vaal);
+        let mut vaal_neg_logits = [-20.0f32; CRAFT_NET_ACTION_FAMILIES];
+        vaal_neg_logits[NeuralActionFamily::GreaterExalt.index()] = -15.0;
+        vaal_neg_logits[NeuralActionFamily::Vaal.index()] = -11.53;
+        let (broad_dv, broad_mask_dv) =
+            score_pass2_broad_logit(root_key, &cat_dv, &ctx_dv, false, &vaal_neg_logits);
+        assert_eq!(broad_dv, -15.0);
+        let exact_legal_mask = emitted_mask | broad_mask_dv;
+        assert_eq!(exact_legal_mask & family_bit(NeuralActionFamily::Vaal), 0);
+        let bonus_dv = normalized_logit_bonus(&vaal_neg_logits, broad_dv, exact_legal_mask);
+        assert!(
+            (bonus_dv - 1.0).abs() < 1e-6,
+            "normalized_logit_bonus for GreaterExalt (-15.0) vs skipped Vaal (-11.53) must be 1.0 (not 0.031), got {bonus_dv}"
+        );
+
+        // Codex Phase 3 P1 #1 exact regression:
+        // 3 prefixes full (`p1, p2, p3`), open Suffixes (`s1`), NOT 6-mod full rare;
+        // Lich Desecration target (`Ulaman`) exists ONLY on Prefix, plain Desecration exists on
+        // Suffix (with a low-ilvl tier so `defer_ancient_to_pass2 == true`).
+        // `extra_batch` emits plain `Ancient Bone` on Suffix and does NOT emit `LichDesecrate`,
+        // so `score_extra_batch_logit` MUST exclude `LichDesecrate` from `batch_legal_mask` and
+        // `best_logit`, keeping `normalized_logit_bonus ≈ 0.0067` (NOT `0.2165`)!
+        let mut pool_lich = pool.clone();
+        pool_lich.allow_desecration = true;
+        pool_lich.allow_lich_omens = true;
+        pool_lich.allow_fracturing = false;
+        pool_lich.allow_homogenising = false;
+        pool_lich.allow_catalysing = false;
+        pool_lich.allow_vaal = false;
+        pool_lich.allow_putrefaction = false;
+        pool_lich.allow_sanctification = false;
+        pool_lich.prices.abyssal_bone = 5.0;
+        pool_lich.prices.ancient_bone = 25.0;
+        pool_lich.prices.omen_sovereign = 12.0;
+        pool_lich.families.push(r1_family(
+            13,
+            "P4 Lich Ulaman",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            200.0,
+            LichTarget::Ulaman,
+        ));
+        // Plain Suffix Desecration family with both a low-ilvl tier (`ilvl 10`) and high-ilvl tier
+        // (`ilvl 50`) so `any_filtered_by_ancient == true` and `defer_ancient_to_pass2 == true`.
+        let mut suffix_desec_fam = r1_family(
+            23,
+            "S Plain Desec",
+            AffixSlot::Suffix,
+            0,
+            1,
+            0.0,
+            200.0,
+            LichTarget::None,
+        );
+        suffix_desec_fam.tiers.push(ModTierSpec {
+            tier: 2,
+            ilvl_req: 10,
+            weight: 0.0,
+            desecration_weight: 200.0,
+            lich_target: LichTarget::None,
+            roll_class_weights: vec![1.0],
+        });
+        pool_lich.families.push(r1_family(
+            24,
+            "S3 Normal",
+            AffixSlot::Suffix,
+            0,
+            1,
+            200.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool_lich.families.push(suffix_desec_fam);
+        pool_lich.goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 13,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 23,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        pool_lich.entry_bases = vec![EntryBaseOffer {
+            id: "rare_3p1s_lich_prefix_only".to_owned(),
+            name_en: "Rare 3P+1S base".to_owned(),
+            name_ru: "Редкая база (3П+1С)".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 11,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 12,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+        let Ok(mut cat_lich) = CanonicalCatalog::build_internal(&pool_lich, false, true) else {
+            panic!("lich side-aware catalog must build");
+        };
+        let ctx_lich = NeuralFeatureContext::from_catalog(&cat_lich, &pool_lich);
+        assert!(ctx_lich.has_prefix_lich_target);
+        assert!(!ctx_lich.has_suffix_lich_target);
+        assert!(ctx_lich.has_any_desec_prefix);
+        assert!(ctx_lich.has_any_desec_suffix);
+
+        let find_lich_aid = |mg: u16| -> AffixId {
+            cat_lich
+                .affix_defs
+                .iter()
+                .find(|d| {
+                    d.mod_group == mg && matches!(d.special, AffixSpecial::None) && !d.id.is_empty()
+                })
+                .map_or_else(|| panic!("missing affix for mod_group {mg}"), |d| d.id)
+        };
+        let lp1 = find_lich_aid(10);
+        let lp2 = find_lich_aid(11);
+        let lp3 = find_lich_aid(12);
+        let ls1 = find_lich_aid(20);
+        let ls2 = find_lich_aid(21);
+        let key_3p1s = ItemKey::new(
+            [lp1, lp2, lp3],
+            [ls1, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let mut lich_logits = [-20.0f32; CRAFT_NET_ACTION_FAMILIES];
+        lich_logits[NeuralActionFamily::Exalt.index()] = -10.0;
+        lich_logits[NeuralActionFamily::Desecrate.index()] = -15.0;
+        lich_logits[NeuralActionFamily::LichDesecrate.index()] = -11.53;
+        let (extra_3p1s, extra_mask_3p1s) = score_extra_batch_logit(
+            key_3p1s,
+            &cat_lich,
+            &ctx_lich,
+            true,
+            false,
+            false,
+            &lich_logits,
+        );
+        assert_eq!(
+            extra_mask_3p1s,
+            family_bit(NeuralActionFamily::Desecrate),
+            "3P+1S with Prefix-only Lich pool must include Desecrate and exclude LichDesecrate"
+        );
+        assert_eq!(
+            extra_3p1s, -15.0,
+            "unavailable Prefix-only LichDesecrate (-11.53) must NOT override plain Desecrate (-15.0)"
+        );
+        let emitted_pass1_3p1s = family_bit(NeuralActionFamily::Exalt)
+            | family_bit(NeuralActionFamily::Chaos)
+            | family_bit(NeuralActionFamily::Annul);
+        let bonus_3p1s = normalized_logit_bonus(
+            &lich_logits,
+            extra_3p1s,
+            emitted_pass1_3p1s | extra_mask_3p1s,
+        );
+        let expected_plain_bonus = (-5.0f32).exp();
+        assert!(
+            (bonus_3p1s - expected_plain_bonus).abs() < 1e-5,
+            "3P+1S extra_batch bonus must be exp(-5.0) ≈ 0.0067 (NOT 0.2165), got {bonus_3p1s}"
+        );
+
+        // End-to-end graph check on the exact 3P+1S root state: `extra_batch` emits plain
+        // `ancient_bone` (`Desecrate`) and NEVER emits `LichDesecrate`!
+        let Ok(built_lich) = build_wand_craft_graph(
+            &pool_lich,
+            &CraftSolveConfig {
+                max_states: 256,
+                max_outcomes: 8_192,
+                use_neural_guide: true,
+                ..CraftSolveConfig::default()
+            },
+        ) else {
+            panic!("lich side-aware graph must build");
+        };
+        let emitted_lich_root = built_lich.state_emitted_family_mask[FIRST_ITEM_STATE as usize];
+        assert_ne!(
+            emitted_lich_root & family_bit(NeuralActionFamily::Desecrate),
+            0,
+            "3P+1S root must emit plain Desecrate"
+        );
+        assert_eq!(
+            emitted_lich_root & family_bit(NeuralActionFamily::LichDesecrate),
+            0,
+            "3P+1S root with Prefix-only Lich pool must NOT emit LichDesecrate"
+        );
+
+        // 6-mod full rare (3P+3S, all Normal, removable Prefix exists): `extra_batch` CAN replace
+        // a Prefix with Lich Ancient Bone -> `LichDesecrate` IS legal!
+        let ls3_normal = find_lich_aid(24);
+        let key_3p3s = ItemKey::new(
+            [lp1, lp2, lp3],
+            [ls1, ls2, ls3_normal],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (extra_3p3s, extra_mask_3p3s) = score_extra_batch_logit(
+            key_3p3s,
+            &cat_lich,
+            &ctx_lich,
+            true,
+            false,
+            false,
+            &lich_logits,
+        );
+        assert_ne!(
+            extra_mask_3p3s & family_bit(NeuralActionFamily::LichDesecrate),
+            0,
+            "6-mod full rare with removable Prefix and Prefix Lich pool must allow LichDesecrate"
+        );
+        assert_eq!(extra_3p3s, -11.53);
+
+        // Already-desecrated 6-mod rare: neither `Desecrate` nor `LichDesecrate` is legal!
+        let ls3_desec = find_lich_aid(23);
+        let key_3p3s_desec = ItemKey::new(
+            [lp1, lp2, lp3],
+            [ls1, ls2, ls3_desec],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (extra_already_desec, mask_already_desec) = score_extra_batch_logit(
+            key_3p3s_desec,
+            &cat_lich,
+            &ctx_lich,
+            true,
+            false,
+            false,
+            &lich_logits,
+        );
+        assert!(!extra_already_desec.is_finite());
+        assert_eq!(mask_already_desec, 0);
+
+        // 2P+1S with removable `MarkOfAbyssalLord` on Suffix (Lich ONLY on Prefix):
+        // `extra_batch` consumes ONLY the Suffix Mark -> `Desecrate` IS legal, `LichDesecrate` is NOT!
+        let Ok(mark_s) = cat_lich.intern_mark_of_abyssal_lord(AffixSlot::Suffix, false) else {
+            panic!("suffix mark must intern");
+        };
+        let key_2p_mark_s = ItemKey::new(
+            [lp1, lp2, AffixId::EMPTY],
+            [mark_s, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (extra_mark_s, extra_mask_mark_s) = score_extra_batch_logit(
+            key_2p_mark_s,
+            &cat_lich,
+            &ctx_lich,
+            true,
+            false,
+            false,
+            &lich_logits,
+        );
+        assert_eq!(
+            extra_mask_mark_s,
+            family_bit(NeuralActionFamily::Desecrate),
+            "Suffix Mark of the Abyssal Lord must gate Ancient Bone strictly to Suffix (no Prefix-only LichDesecrate)"
+        );
+        assert_eq!(extra_mark_s, -15.0);
+    }
+
+    #[test]
+    fn homogenising_tag_index_exact_equivalence() {
+        // Adversarial multi-exclusion, superset-exclusion, symmetry-class, >=7 independent-tag,
+        // high-bit (bit 63), zero-weight, and exhausted-pool equivalence check against
+        // `CanonicalCatalog::has_legal_homogenising_candidate`.
+        let make_fam = |mg: u16,
+                        name: &str,
+                        slot: AffixSlot,
+                        tag_mask: u64,
+                        w: f64,
+                        excl: Vec<u16>|
+         -> ModFamilySpec {
+            let mut f = r1_family(mg, name, slot, tag_mask, 1, w, 0.0, LichTarget::None);
+            f.exclusion_groups = excl;
+            f
+        };
+
+        let tag_shared_excl: u64 = 1u64 << 0; // shared exclusion + superset exclusion
+        let tag_bridge: u64 = 1u64 << 1; // co-blocked by bridging multi-exclusion family
+        let tag_abundant: u64 = 1u64 << 2; // >= 7 pairwise-independent families -> always_avail
+        let tag_sym_small: u64 = 1u64 << 3; // 2-member symmetry class (exhaustible!)
+        let tag_sym_large: u64 = 1u64 << 4; // 7-member symmetry class -> always_avail
+        let tag_sunflower_single: u64 = 1u64 << 5; // 64-family single-core sunflower -> collapses to 1 check!
+        let tag_sunflower_double: u64 = 1u64 << 6; // 64-family double-core sunflower -> collapses to 1 check!
+        let tag_codex_64: u64 = 1u64 << 7; // Codex 64-key single blocker vs 64 single-key candidates -> U == 1!
+        let tag_codex_256: u64 = 1u64 << 8; // Codex 256-key single blocker vs 256 single-key candidates -> U == 1!
+        let tag_dag_144: u64 = 1u64 << 9; // Codex multi-blocker U = 144 (3x4x4x3) -> <=6-hop Witness DAG!
+        let tag_dag_180: u64 = 1u64 << 10; // Codex multi-blocker U = 180 (3x3x4x5) -> <=6-hop Witness DAG!
+        let tag_high_bit: u64 = 1u64 << 63; // high u64 tag bit
+        let tag_zero_w: u64 = 1u64 << 31; // only zero-weight candidate -> never legal
+
+        let mut families = vec![
+            // Tracked goal family
+            make_fam(
+                10,
+                "GoalP",
+                AffixSlot::Prefix,
+                tag_shared_excl,
+                100.0,
+                vec![500],
+            ),
+            // Same exclusion group [500] as GoalP (deduplicated)
+            make_fam(
+                11,
+                "SameExclP",
+                AffixSlot::Prefix,
+                tag_shared_excl,
+                100.0,
+                vec![500],
+            ),
+            // Strict superset exclusion [500, 501] (pruned against [500])
+            make_fam(
+                12,
+                "SupersetExclP",
+                AffixSlot::Prefix,
+                tag_shared_excl,
+                100.0,
+                vec![500, 501],
+            ),
+            // Independent exclusion [502] on same tag
+            make_fam(
+                13,
+                "OtherExclP",
+                AffixSlot::Prefix,
+                tag_shared_excl,
+                100.0,
+                vec![502],
+            ),
+            // Bridging test: 20 ([600]) and 21 ([601]) share no exclusion, yet 22 ([600, 601]) blocks BOTH!
+            make_fam(
+                20,
+                "BridgeA",
+                AffixSlot::Prefix,
+                tag_bridge,
+                100.0,
+                vec![600],
+            ),
+            make_fam(
+                21,
+                "BridgeB",
+                AffixSlot::Prefix,
+                tag_bridge,
+                100.0,
+                vec![601],
+            ),
+            make_fam(
+                22,
+                "BridgeBlocker",
+                AffixSlot::Suffix,
+                tag_bridge,
+                100.0,
+                vec![600, 601],
+            ),
+            // High bit 63 scarce suffix
+            make_fam(
+                30,
+                "HighBitS1",
+                AffixSlot::Suffix,
+                tag_high_bit,
+                150.0,
+                vec![700],
+            ),
+            make_fam(
+                31,
+                "HighBitS2",
+                AffixSlot::Suffix,
+                tag_high_bit,
+                150.0,
+                vec![700],
+            ),
+            // Zero-weight prefix on tag_zero_w
+            make_fam(
+                32,
+                "ZeroWeightP",
+                AffixSlot::Prefix,
+                tag_zero_w,
+                0.0,
+                vec![],
+            ),
+            // 2-member symmetry class on Suffix (identical weights/tags/no exclusions)
+            make_fam(
+                40,
+                "SymSmall1",
+                AffixSlot::Suffix,
+                tag_sym_small,
+                200.0,
+                vec![],
+            ),
+            make_fam(
+                41,
+                "SymSmall2",
+                AffixSlot::Suffix,
+                tag_sym_small,
+                200.0,
+                vec![],
+            ),
+        ];
+        // 7 pairwise-independent Prefixes on `tag_abundant` (different weights so not merged into symmetry)
+        for i in 0u16..7 {
+            families.push(make_fam(
+                100 + i,
+                &format!("AbundP{i}"),
+                AffixSlot::Prefix,
+                tag_abundant,
+                100.0 + f64::from(i) * 13.0,
+                vec![],
+            ));
+        }
+        // 7-member symmetry class on Suffix for `tag_sym_large`
+        for i in 0u16..7 {
+            families.push(make_fam(
+                200 + i,
+                &format!("SymLarge{i}"),
+                AffixSlot::Suffix,
+                tag_sym_large,
+                300.0,
+                vec![],
+            ));
+        }
+        // Codex P1 #2 repro: 64 Prefix families sharing common exclusion `900` with 64 distinct
+        // secondary exclusions `1000..1064` (distinct weights so no symmetry merge), plus a Suffix
+        // blocker carrying `[900]` (and carrying `tag_sunflower_single` so it queries that tag).
+        for i in 0u16..64 {
+            families.push(make_fam(
+                300 + i,
+                &format!("SunSingleP{i}"),
+                AffixSlot::Prefix,
+                tag_sunflower_single,
+                100.0 + f64::from(i) * 3.0,
+                vec![900, 1000 + i],
+            ));
+        }
+        families.push(make_fam(
+            390,
+            "SunSingleBlockerE",
+            AffixSlot::Suffix,
+            tag_sunflower_single,
+            100.0,
+            vec![900],
+        ));
+        // Double-core 64-family Sunflower on Suffix: all 64 share `[910, 911]` + distinct `1100..1164`.
+        for i in 0u16..64 {
+            families.push(make_fam(
+                400 + i,
+                &format!("SunDoubleS{i}"),
+                AffixSlot::Suffix,
+                tag_sunflower_double,
+                100.0 + f64::from(i) * 5.0,
+                vec![910, 911, 1100 + i],
+            ));
+        }
+        families.push(make_fam(
+            490,
+            "SunDoubleBlockerA",
+            AffixSlot::Prefix,
+            tag_sunflower_double,
+            100.0,
+            vec![910],
+        ));
+        families.push(make_fam(
+            491,
+            "SunDoubleBlockerB",
+            AffixSlot::Prefix,
+            tag_sunflower_double,
+            110.0,
+            vec![911],
+        ));
+        families.push(make_fam(
+            492,
+            "SunDoubleNeutral",
+            AffixSlot::Prefix,
+            tag_sunflower_double,
+            120.0,
+            vec![912],
+        ));
+        // Codex P1 #2 exact 64-family repro: 1 Suffix affix carrying 64 distinct exclusion keys
+        // blocking 64 Prefix candidates that each carry 1 distinct exclusion key (zero shared raw
+        // exclusion key between candidates -> collapses to U == 1 via mod_group Sunflower!).
+        families.push(make_fam(
+            600,
+            "CodexBlocker64",
+            AffixSlot::Suffix,
+            tag_codex_64,
+            100.0,
+            (2000u16..2064u16).collect(),
+        ));
+        for i in 0u16..64 {
+            families.push(make_fam(
+                601 + i,
+                &format!("CodexCand64_{i}"),
+                AffixSlot::Prefix,
+                tag_codex_64,
+                100.0 + f64::from(i) * 3.0,
+                vec![2000 + i],
+            ));
+        }
+        // Codex P1 #2 exact 256-family repro: 1 Suffix affix carrying 256 distinct exclusion keys
+        // blocking 256 Prefix candidates with distinct single exclusion keys -> collapses to U == 1!
+        families.push(make_fam(
+            700,
+            "CodexBlocker256",
+            AffixSlot::Suffix,
+            tag_codex_256,
+            100.0,
+            (3000u16..3256u16).collect(),
+        ));
+        for i in 0u16..256 {
+            families.push(make_fam(
+                701 + i,
+                &format!("CodexCand256_{i}"),
+                AffixSlot::Prefix,
+                tag_codex_256,
+                100.0 + f64::from(i) * 3.0,
+                vec![3000 + i],
+            ));
+        }
+
+        // Codex Phase 3 P1 #2 exact multi-blocker `U = 144` repro (`3 * 4 * 4 * 3 = 144`):
+        // Every candidate has a unique exclusion key (`4000..4144`), blocked by 4 multi-blockers
+        // `(S0_i, B1_j, B2_k, B3_l)`. Max pairwise-disjoint remainders for any core is `<= 4 < 7`,
+        // so ZERO 7-sunflowers exist and all `U = 144` sets compile into the `<= 6`-hop Witness DAG!
+        let mut dag144_f0: [Vec<u16>; 3] = Default::default();
+        let mut dag144_f1: [Vec<u16>; 4] = Default::default();
+        let mut dag144_f2: [Vec<u16>; 4] = Default::default();
+        let mut dag144_f3: [Vec<u16>; 3] = Default::default();
+        let mut idx144 = 0u16;
+        for f0 in &mut dag144_f0 {
+            for f1 in &mut dag144_f1 {
+                for f2 in &mut dag144_f2 {
+                    for f3 in &mut dag144_f3 {
+                        let ex_key = 4000u16 + idx144;
+                        families.push(make_fam(
+                            1100 + idx144,
+                            &format!("Dag144Cand_{idx144}"),
+                            AffixSlot::Prefix,
+                            tag_dag_144,
+                            100.0 + f64::from(idx144) * 2.0,
+                            vec![ex_key],
+                        ));
+                        f0.push(ex_key);
+                        f1.push(ex_key);
+                        f2.push(ex_key);
+                        f3.push(ex_key);
+                        idx144 += 1;
+                    }
+                }
+            }
+        }
+        for (i, keys) in dag144_f0.into_iter().enumerate() {
+            families.push(make_fam(
+                1000 + i as u16,
+                &format!("Dag144Blk0_{i}"),
+                AffixSlot::Suffix,
+                tag_dag_144,
+                100.0 + f64::from(i as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (j, keys) in dag144_f1.into_iter().enumerate() {
+            families.push(make_fam(
+                1010 + j as u16,
+                &format!("Dag144Blk1_{j}"),
+                AffixSlot::Suffix,
+                0,
+                100.0 + f64::from(j as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (k, keys) in dag144_f2.into_iter().enumerate() {
+            families.push(make_fam(
+                1020 + k as u16,
+                &format!("Dag144Blk2_{k}"),
+                AffixSlot::Suffix,
+                0,
+                100.0 + f64::from(k as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (l, keys) in dag144_f3.into_iter().enumerate() {
+            families.push(make_fam(
+                1030 + l as u16,
+                &format!("Dag144Blk3_{l}"),
+                AffixSlot::Suffix,
+                0,
+                100.0 + f64::from(l as u16) * 7.0,
+                keys,
+            ));
+        }
+
+        // Codex Phase 3 P1 #2 exact multi-blocker `U = 180` repro (`3 * 3 * 4 * 5 = 180`):
+        // Max pairwise-disjoint remainders is `<= 5 < 7`, so all `U = 180` sets compile into the
+        // `<= 6`-hop Witness DAG! Factor 3 has 2 Prefix + 3 Suffix blockers so a 5-mod item
+        // (2P+3S, 1 open Prefix slot) exercises a 5-hop negative DAG traversal.
+        let mut dag180_f0: [Vec<u16>; 3] = Default::default();
+        let mut dag180_f1: [Vec<u16>; 3] = Default::default();
+        let mut dag180_f2: [Vec<u16>; 4] = Default::default();
+        let mut dag180_f3: [Vec<u16>; 5] = Default::default();
+        let mut idx180 = 0u16;
+        for f0 in &mut dag180_f0 {
+            for f1 in &mut dag180_f1 {
+                for f2 in &mut dag180_f2 {
+                    for f3 in &mut dag180_f3 {
+                        let ex_key = 5000u16 + idx180;
+                        families.push(make_fam(
+                            1400 + idx180,
+                            &format!("Dag180Cand_{idx180}"),
+                            AffixSlot::Prefix,
+                            tag_dag_180,
+                            100.0 + f64::from(idx180) * 2.0,
+                            vec![ex_key],
+                        ));
+                        f0.push(ex_key);
+                        f1.push(ex_key);
+                        f2.push(ex_key);
+                        f3.push(ex_key);
+                        idx180 += 1;
+                    }
+                }
+            }
+        }
+        for (i, keys) in dag180_f0.into_iter().enumerate() {
+            families.push(make_fam(
+                1300 + i as u16,
+                &format!("Dag180Blk0_{i}"),
+                AffixSlot::Suffix,
+                tag_dag_180,
+                100.0 + f64::from(i as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (j, keys) in dag180_f1.into_iter().enumerate() {
+            families.push(make_fam(
+                1310 + j as u16,
+                &format!("Dag180Blk1_{j}"),
+                AffixSlot::Suffix,
+                0,
+                100.0 + f64::from(j as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (k, keys) in dag180_f2.into_iter().enumerate() {
+            families.push(make_fam(
+                1320 + k as u16,
+                &format!("Dag180Blk2_{k}"),
+                AffixSlot::Suffix,
+                0,
+                100.0 + f64::from(k as u16) * 7.0,
+                keys,
+            ));
+        }
+        for (l, keys) in dag180_f3.into_iter().enumerate() {
+            let (slot, tm) = if l < 2 {
+                (AffixSlot::Prefix, 0)
+            } else {
+                (AffixSlot::Suffix, tag_dag_180)
+            };
+            families.push(make_fam(
+                1330 + l as u16,
+                &format!("Dag180Blk3_{l}"),
+                slot,
+                tm,
+                100.0 + f64::from(l as u16) * 7.0,
+                keys,
+            ));
+        }
+
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families,
+            essences: Vec::new(),
+            goal: GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+                allowed_bases: vec![1],
+            },
+            entry_bases: Vec::new(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            prices: CurrencyPriceTable {
+                omen_homogenising_exalt: 10.0,
+                ..CurrencyPriceTable::default()
+            },
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: true,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 1.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        };
+
+        let Ok(cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("adversarial homog catalog must build");
+        };
+        let ctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+
+        // Verify `always_avail_tags` fast-path bits are set for >=7 independent & >=7 symmetry tags,
+        // and NOT set for scarce/bridged/exhaustible tags.
+        assert_ne!(ctx.homog_index.always_avail_tags[0] & tag_abundant, 0);
+        assert_ne!(ctx.homog_index.always_avail_tags[1] & tag_sym_large, 0);
+        assert_eq!(ctx.homog_index.always_avail_tags[0] & tag_shared_excl, 0);
+        assert_eq!(ctx.homog_index.always_avail_tags[0] & tag_bridge, 0);
+        assert_eq!(ctx.homog_index.always_avail_tags[1] & tag_sym_small, 0);
+        assert_eq!(ctx.homog_index.any_tags[0] & tag_zero_w, 0);
+        // Codex P1 #2: ALL sunflowers (including 1-affix 64-key & 256-key repros) MUST collapse to
+        // U == 1 single check AND execute via the O(6) `u128` present-affix bitmask lookup!
+        assert_eq!(
+            ctx.homog_index.scarce_check_count(0, 5),
+            1,
+            "64-family single-core sunflower must collapse to 1 check (got {})",
+            ctx.homog_index.scarce_check_count(0, 5)
+        );
+        assert_eq!(
+            ctx.homog_index.scarce_check_count(1, 6),
+            1,
+            "64-family double-core sunflower must collapse to 1 check (got {})",
+            ctx.homog_index.scarce_check_count(1, 6)
+        );
+        assert_eq!(
+            ctx.homog_index.scarce_check_count(0, 7),
+            1,
+            "Codex 64-family single-blocker repro must collapse to U == 1 (got {})",
+            ctx.homog_index.scarce_check_count(0, 7)
+        );
+        assert_eq!(
+            ctx.homog_index.scarce_check_count(0, 8),
+            1,
+            "Codex 256-family single-blocker repro must collapse to U == 1 (got {})",
+            ctx.homog_index.scarce_check_count(0, 8)
+        );
+        assert!(ctx.homog_index.uses_u128_mask_lookup(0, 5));
+        assert!(ctx.homog_index.uses_u128_mask_lookup(1, 6));
+        assert!(ctx.homog_index.uses_u128_mask_lookup(0, 7));
+        assert!(ctx.homog_index.uses_u128_mask_lookup(0, 8));
+        // Codex Phase 3 P1 #2: BOTH `U = 144` and `U = 180` multi-blocker repros MUST compile
+        // into the `<= 6`-hop Witness Decision DAG (zero linear fallback!).
+        assert!(
+            ctx.homog_index.uses_witness_dag(0, 9),
+            "U = 144 multi-blocker repro must compile into the Witness Decision DAG"
+        );
+        assert!(
+            ctx.homog_index.uses_witness_dag(0, 10),
+            "U = 180 multi-blocker repro must compile into the Witness Decision DAG"
+        );
+        assert!(!ctx.homog_index.uses_u128_mask_lookup(0, 9));
+        assert!(!ctx.homog_index.uses_u128_mask_lookup(0, 10));
+        assert_eq!(ctx.homog_index.always_avail_tags[0] & tag_dag_144, 0);
+        assert_eq!(ctx.homog_index.always_avail_tags[0] & tag_dag_180, 0);
+        assert!(
+            !ctx.homog_index.avail.dense_mask_table.is_empty(),
+            "kernelized HomogTagIndex must compile into O(1) direct-indexed u128 lookup table"
+        );
+
+        let prefix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Prefix)
+            .map(|d| d.id)
+            .collect();
+        let suffix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Suffix)
+            .map(|d| d.id)
+            .collect();
+
+        // Exhaustive deterministic randomized fuzz across 2,000 states (0..=3 prefixes x 0..=3 suffixes),
+        // including duplicate symmetry-class mods, full sides, empty items, and bridging blockers.
+        let mut rng: u64 = 0x5EED_C0DE_1234_5678;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut true_cnt = 0usize;
+        let mut false_cnt = 0usize;
+        for _ in 0..2_000 {
+            let pc = (next_u64() % 4) as usize;
+            let sc = (next_u64() % 4) as usize;
+            let mut p_arr = [AffixId::EMPTY; 3];
+            let mut s_arr = [AffixId::EMPTY; 3];
+            for slot in p_arr.iter_mut().take(pc) {
+                *slot = prefix_ids[(next_u64() as usize) % prefix_ids.len()];
+            }
+            for slot in s_arr.iter_mut().take(sc) {
+                *slot = suffix_ids[(next_u64() as usize) % suffix_ids.len()];
+            }
+            let key = ItemKey::new(p_arr, s_arr, ItemFlags::with_rarity(Rarity::Rare));
+            let fast = ctx.has_legal_homogenising_candidate(key, &cat);
+            let oracle = cat.has_legal_homogenising_candidate(key);
+            assert_eq!(
+                fast, oracle,
+                "HomogTagIndex mismatch for key={key:?}: fast={fast}, oracle={oracle}"
+            );
+            if oracle {
+                true_cnt += 1;
+            } else {
+                false_cnt += 1;
+            }
+        }
+        assert!(
+            true_cnt > 100 && false_cnt > 100,
+            "both outcomes must be exercised (true={true_cnt}, false={false_cnt})"
+        );
+
+        // Targeted check: `BridgeBlocker` alone on suffix blocks BOTH `BridgeA` and `BridgeB` on prefix!
+        let bridge_blocker_id = cat
+            .affix_defs
+            .iter()
+            .find(|d| d.mod_group == 22 && !d.id.is_empty())
+            .map(|d| d.id)
+            .expect("BridgeBlocker id");
+        let key_bridged = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [bridge_blocker_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_bridged));
+        assert!(!ctx.has_legal_homogenising_candidate(key_bridged, &cat));
+
+        // Targeted check: 2 copies of 2-member symmetry class exhaust `tag_sym_small` completely!
+        let sym_small_id = cat
+            .affix_defs
+            .iter()
+            .find(|d| d.slot == AffixSlot::Suffix && (d.tag_mask & tag_sym_small) != 0)
+            .map(|d| d.id)
+            .expect("SymSmall id");
+        let key_sym_1 = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [sym_small_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let key_sym_2 = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [sym_small_id, sym_small_id, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(ctx.has_legal_homogenising_candidate(key_sym_1, &cat));
+        assert!(cat.has_legal_homogenising_candidate(key_sym_1));
+        assert!(!ctx.has_legal_homogenising_candidate(key_sym_2, &cat));
+        assert!(!cat.has_legal_homogenising_candidate(key_sym_2));
+
+        // Codex P1 #2 targeted checks: 64-family single-core & double-core sunflowers match oracle
+        // on BOTH blocked states (holding core key) and unblocked states (holding non-core keys)!
+        let find_mg = |mg: u16| -> AffixId {
+            cat.affix_defs
+                .iter()
+                .find(|d| d.mod_group == mg && !d.id.is_empty())
+                .map_or_else(|| panic!("missing mod_group {mg}"), |d| d.id)
+        };
+        let sun_blocker_e = find_mg(390);
+        let key_sun_blocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [sun_blocker_e, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_sun_blocked));
+        assert!(!ctx.has_legal_homogenising_candidate(key_sun_blocked, &cat));
+
+        let sun_double_a = find_mg(490);
+        let sun_double_b = find_mg(491);
+        let sun_double_neutral = find_mg(492);
+        // Holding `[910]` or `[911]` blocks all 64 double-core suffixes (and prefix 490/491/492 still
+        // exist on prefix side, so fill all 3 prefixes to test ONLY the collapsed suffix side!).
+        let key_double_blocked_a = ItemKey::new(
+            [sun_double_a, find_mg(10), find_mg(13)],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_double_blocked_a));
+        assert!(!ctx.has_legal_homogenising_candidate(key_double_blocked_a, &cat));
+
+        let key_double_blocked_b = ItemKey::new(
+            [sun_double_b, find_mg(10), find_mg(13)],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_double_blocked_b));
+        assert!(!ctx.has_legal_homogenising_candidate(key_double_blocked_b, &cat));
+
+        // Holding neutral prefix `[912]` (neither `910` nor `911`) leaves all 64 suffixes legal!
+        let key_double_unblocked = ItemKey::new(
+            [sun_double_neutral, find_mg(10), find_mg(13)],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(cat.has_legal_homogenising_candidate(key_double_unblocked));
+        assert!(ctx.has_legal_homogenising_candidate(key_double_unblocked, &cat));
+
+        // Codex P1 #2 targeted checks: 64-key & 256-key single-blocker repros!
+        let blocker_64 = find_mg(600);
+        let key_codex64_blocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [blocker_64, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_codex64_blocked));
+        assert!(!ctx.has_legal_homogenising_candidate(key_codex64_blocked, &cat));
+
+        let key_codex64_unblocked = ItemKey::new(
+            [find_mg(601), find_mg(602), AffixId::EMPTY],
+            [find_mg(30), find_mg(31), find_mg(40)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(cat.has_legal_homogenising_candidate(key_codex64_unblocked));
+        assert!(ctx.has_legal_homogenising_candidate(key_codex64_unblocked, &cat));
+
+        let blocker_256 = find_mg(700);
+        let key_codex256_blocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [blocker_256, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(!cat.has_legal_homogenising_candidate(key_codex256_blocked));
+        assert!(!ctx.has_legal_homogenising_candidate(key_codex256_blocked, &cat));
+
+        let key_codex256_unblocked = ItemKey::new(
+            [find_mg(701), find_mg(702), AffixId::EMPTY],
+            [find_mg(30), find_mg(31), find_mg(40)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        assert!(cat.has_legal_homogenising_candidate(key_codex256_unblocked));
+        assert!(ctx.has_legal_homogenising_candidate(key_codex256_unblocked, &cat));
+
+        // Codex Phase 3 P1 #2 targeted checks: `U = 144` & `U = 180` Witness Decision DAG!
+        // Negative queries MUST return `false` in `<= 6` DAG hops (NOT 144 or 180!).
+        let key_dag144_blocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [find_mg(1000), find_mg(1001), find_mg(1002)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (dag144_neg, dag144_neg_hops) = ctx
+            .homog_index
+            .has_legal_candidate_with_dag_hops(key_dag144_blocked, &cat);
+        assert!(!cat.has_legal_homogenising_candidate(key_dag144_blocked));
+        assert!(!dag144_neg);
+        assert!(
+            (1..=6).contains(&dag144_neg_hops),
+            "U=144 negative DAG query must visit 1..=6 nodes (got {dag144_neg_hops})"
+        );
+
+        let key_dag144_unblocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [find_mg(1000), find_mg(1001), find_mg(1010)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (dag144_pos, dag144_pos_hops) = ctx
+            .homog_index
+            .has_legal_candidate_with_dag_hops(key_dag144_unblocked, &cat);
+        assert!(cat.has_legal_homogenising_candidate(key_dag144_unblocked));
+        assert!(dag144_pos);
+        assert!(
+            dag144_pos_hops <= 6,
+            "U=144 positive DAG query must visit <= 6 nodes (got {dag144_pos_hops})"
+        );
+
+        // `U = 180`: 3-mod negative query (0P+3S, 3 open Prefix slots) AND 5-mod negative query
+        // (2P+3S, 1 open Prefix slot) MUST both return `false` in `<= 6` DAG hops!
+        let key_dag180_blocked_3 = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [find_mg(1300), find_mg(1301), find_mg(1302)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (dag180_neg3, dag180_neg3_hops) = ctx
+            .homog_index
+            .has_legal_candidate_with_dag_hops(key_dag180_blocked_3, &cat);
+        assert!(!cat.has_legal_homogenising_candidate(key_dag180_blocked_3));
+        assert!(!dag180_neg3);
+        assert!(
+            (1..=6).contains(&dag180_neg3_hops),
+            "U=180 3-mod negative DAG query must visit 1..=6 nodes (got {dag180_neg3_hops})"
+        );
+
+        let key_dag180_blocked_5 = ItemKey::new(
+            [find_mg(1330), find_mg(1331), AffixId::EMPTY],
+            [find_mg(1332), find_mg(1333), find_mg(1334)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (dag180_neg5, dag180_neg5_hops) = ctx
+            .homog_index
+            .has_legal_candidate_with_dag_hops(key_dag180_blocked_5, &cat);
+        assert!(!cat.has_legal_homogenising_candidate(key_dag180_blocked_5));
+        assert!(!dag180_neg5);
+        assert!(
+            (1..=6).contains(&dag180_neg5_hops),
+            "U=180 5-mod negative DAG query must visit 1..=6 nodes (got {dag180_neg5_hops})"
+        );
+
+        let key_dag180_unblocked_4 = ItemKey::new(
+            [find_mg(1330), find_mg(1331), AffixId::EMPTY],
+            [find_mg(1332), find_mg(1333), find_mg(1310)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (dag180_pos4, dag180_pos4_hops) = ctx
+            .homog_index
+            .has_legal_candidate_with_dag_hops(key_dag180_unblocked_4, &cat);
+        assert!(cat.has_legal_homogenising_candidate(key_dag180_unblocked_4));
+        assert!(dag180_pos4);
+        assert!(
+            dag180_pos4_hops <= 6,
+            "U=180 positive DAG query must visit <= 6 nodes (got {dag180_pos4_hops})"
+        );
+
+        // Additional 500 focused randomized DAG fuzz states sampling strictly from the `U=144` &
+        // `U=180` blocker/candidate pools to stress every branch depth against the exact oracle.
+        let dag_prefix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Prefix && d.mod_group >= 1000)
+            .map(|d| d.id)
+            .collect();
+        let dag_suffix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Suffix && d.mod_group >= 1000)
+            .map(|d| d.id)
+            .collect();
+        for _ in 0..500 {
+            let pc = (next_u64() % 4) as usize;
+            let sc = (next_u64() % 4) as usize;
+            let mut p_arr = [AffixId::EMPTY; 3];
+            let mut s_arr = [AffixId::EMPTY; 3];
+            for slot in p_arr.iter_mut().take(pc) {
+                *slot = dag_prefix_ids[(next_u64() as usize) % dag_prefix_ids.len()];
+            }
+            for slot in s_arr.iter_mut().take(sc) {
+                *slot = dag_suffix_ids[(next_u64() as usize) % dag_suffix_ids.len()];
+            }
+            let key = ItemKey::new(p_arr, s_arr, ItemFlags::with_rarity(Rarity::Rare));
+            let (fast, hops) = ctx.homog_index.has_legal_candidate_with_dag_hops(key, &cat);
+            let oracle = cat.has_legal_homogenising_candidate(key);
+            assert_eq!(
+                fast, oracle,
+                "Witness DAG mismatch for key={key:?}: fast={fast}, oracle={oracle}"
+            );
+            assert!(
+                hops <= 12,
+                "at most 2 DAG tags active (<= 6 hops each), got {hops}"
+            );
+        }
+    }
+
+    #[test]
+    fn ancient_desec_avail_index_exact_equivalence() {
+        // Exact 1-to-1 equivalence between `NeuralFeatureContext::has_ancient_desec_candidate`
+        // (O(6) zero-alloc `CandidateAvailIndex`) and `CanonicalCatalog::has_desec_mods_for_side`
+        // for `BoneTier::Ancient` across plain + all 3 Lich variants, both sides, 64-entry and
+        // 256-entry single-blocker pools, `U = 144` Witness DAG pool, Ancient-floor + GGG
+        // family-exception rule, and zero `desec_pool` reads inside `score_extra_batch_logit`.
+        let make_fam = |mg: u16,
+                        name: &str,
+                        slot: AffixSlot,
+                        ilvl_req: u8,
+                        std_w: f64,
+                        desec_w: f64,
+                        lich: LichTarget,
+                        excl: Vec<u16>|
+         -> ModFamilySpec {
+            let mut f = r1_family(mg, name, slot, 0, ilvl_req, std_w, desec_w, lich);
+            f.exclusion_groups = excl;
+            f
+        };
+
+        let mut families: Vec<ModFamilySpec> = vec![
+            // Goal family (std only, non-desec)
+            make_fam(
+                10,
+                "GoalP",
+                AffixSlot::Prefix,
+                60,
+                100.0,
+                0.0,
+                LichTarget::None,
+                vec![500],
+            ),
+            // Low-ilvl family-exception rule (`max_fam_ilvl = 25 < 40`): eligible under Ancient!
+            make_fam(
+                20,
+                "FamExceptS_Ulaman",
+                AffixSlot::Suffix,
+                25,
+                0.0,
+                100.0,
+                LichTarget::Ulaman,
+                vec![510],
+            ),
+            // Blocker for FamExceptS_Ulaman on Prefix
+            make_fam(
+                21,
+                "FamExceptBlkP",
+                AffixSlot::Prefix,
+                60,
+                100.0,
+                0.0,
+                LichTarget::None,
+                vec![510],
+            ),
+            // Multi-tier family where Kurgal tier is ilvl 20 (< 40) while plain tier is ilvl 60 (>= 40):
+            // Plain tier survives Ancient floor; Kurgal tier MUST be filtered out!
+            ModFamilySpec {
+                mod_group: 22,
+                exclusion_groups: vec![520],
+                name_en: "FilteredKurgalS".to_owned(),
+                name_ru: "FilteredKurgalS".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 60,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 20,
+                        weight: 0.0,
+                        desecration_weight: 100.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::Kurgal,
+                    },
+                ],
+            },
+            // Scarce Amanamu Prefix (bridged by Suffix blocker 32)
+            make_fam(
+                30,
+                "AmanamuP_A",
+                AffixSlot::Prefix,
+                50,
+                0.0,
+                100.0,
+                LichTarget::Amanamu,
+                vec![600],
+            ),
+            make_fam(
+                31,
+                "AmanamuP_B",
+                AffixSlot::Prefix,
+                50,
+                0.0,
+                100.0,
+                LichTarget::Amanamu,
+                vec![601],
+            ),
+            make_fam(
+                32,
+                "AmanamuBridgeBlkS",
+                AffixSlot::Suffix,
+                50,
+                100.0,
+                0.0,
+                LichTarget::None,
+                vec![600, 601],
+            ),
+        ];
+
+        // 64-entry single-blocker sunflower Desecration pool (Prefix, Ulaman) -> collapses to U == 1!
+        families.push(make_fam(
+            100,
+            "UlamanBlk64_S",
+            AffixSlot::Suffix,
+            60,
+            100.0,
+            0.0,
+            LichTarget::None,
+            (2000u16..2064u16).collect(),
+        ));
+        for i in 0u16..64 {
+            families.push(make_fam(
+                101 + i,
+                &format!("UlamanDesec64_{i}"),
+                AffixSlot::Prefix,
+                50,
+                0.0,
+                100.0 + f64::from(i) * 3.0,
+                LichTarget::Ulaman,
+                vec![2000 + i],
+            ));
+        }
+
+        // 256-entry single-blocker sunflower Desecration pool (Suffix, Amanamu) -> collapses to U == 1!
+        families.push(make_fam(
+            200,
+            "AmanamuBlk256_P",
+            AffixSlot::Prefix,
+            60,
+            100.0,
+            0.0,
+            LichTarget::None,
+            (3000u16..3256u16).collect(),
+        ));
+        for i in 0u16..256 {
+            families.push(make_fam(
+                201 + i,
+                &format!("AmanamuDesec256_{i}"),
+                AffixSlot::Suffix,
+                50,
+                0.0,
+                100.0 + f64::from(i) * 3.0,
+                LichTarget::Amanamu,
+                vec![3000 + i],
+            ));
+        }
+
+        // `U = 144` multi-blocker Desecration pool (Prefix, Kurgal: 3 * 4 * 4 * 3 = 144) -> Witness DAG!
+        let mut dag144_f0: [Vec<u16>; 3] = Default::default();
+        let mut dag144_f1: [Vec<u16>; 4] = Default::default();
+        let mut dag144_f2: [Vec<u16>; 4] = Default::default();
+        let mut dag144_f3: [Vec<u16>; 3] = Default::default();
+        let mut idx144 = 0u16;
+        for f0 in &mut dag144_f0 {
+            for f1 in &mut dag144_f1 {
+                for f2 in &mut dag144_f2 {
+                    for f3 in &mut dag144_f3 {
+                        let ex_key = 4000u16 + idx144;
+                        families.push(make_fam(
+                            700 + idx144,
+                            &format!("KurgalDag144_{idx144}"),
+                            AffixSlot::Prefix,
+                            50,
+                            0.0,
+                            100.0 + f64::from(idx144) * 2.0,
+                            LichTarget::Kurgal,
+                            vec![ex_key],
+                        ));
+                        f0.push(ex_key);
+                        f1.push(ex_key);
+                        f2.push(ex_key);
+                        f3.push(ex_key);
+                        idx144 += 1;
+                    }
+                }
+            }
+        }
+        for (i, keys) in dag144_f0.into_iter().enumerate() {
+            families.push(make_fam(
+                600 + i as u16,
+                &format!("KurgalDagBlk0_{i}"),
+                AffixSlot::Suffix,
+                60,
+                100.0 + f64::from(i as u16) * 7.0,
+                0.0,
+                LichTarget::None,
+                keys,
+            ));
+        }
+        for (j, keys) in dag144_f1.into_iter().enumerate() {
+            families.push(make_fam(
+                610 + j as u16,
+                &format!("KurgalDagBlk1_{j}"),
+                AffixSlot::Suffix,
+                60,
+                100.0 + f64::from(j as u16) * 7.0,
+                0.0,
+                LichTarget::None,
+                keys,
+            ));
+        }
+        for (k, keys) in dag144_f2.into_iter().enumerate() {
+            families.push(make_fam(
+                620 + k as u16,
+                &format!("KurgalDagBlk2_{k}"),
+                AffixSlot::Suffix,
+                60,
+                100.0 + f64::from(k as u16) * 7.0,
+                0.0,
+                LichTarget::None,
+                keys,
+            ));
+        }
+        for (l, keys) in dag144_f3.into_iter().enumerate() {
+            families.push(make_fam(
+                630 + l as u16,
+                &format!("KurgalDagBlk3_{l}"),
+                AffixSlot::Suffix,
+                60,
+                100.0 + f64::from(l as u16) * 7.0,
+                0.0,
+                LichTarget::None,
+                keys,
+            ));
+        }
+
+        // Plain `>= 7` pairwise-independent Desecration Prefixes -> `AlwaysAvail` for `(Prefix, None)`.
+        for i in 0u16..7 {
+            families.push(make_fam(
+                900 + i,
+                &format!("PlainAbundP_{i}"),
+                AffixSlot::Prefix,
+                55,
+                0.0,
+                100.0 + f64::from(i) * 11.0,
+                LichTarget::None,
+                vec![],
+            ));
+        }
+
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families,
+            essences: Vec::new(),
+            goal: GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![poe2_core::AffixGroupReq {
+                    required_count: 1,
+                    requirements: vec![
+                        ModRequirement {
+                            mod_group: 101,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 0,
+                            max_roll_class: u8::MAX,
+                        },
+                        ModRequirement {
+                            mod_group: 201,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 0,
+                            max_roll_class: u8::MAX,
+                        },
+                        ModRequirement {
+                            mod_group: 700,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 0,
+                            max_roll_class: u8::MAX,
+                        },
+                    ],
+                }],
+                allowed_bases: vec![1],
+            },
+            entry_bases: Vec::new(),
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            prices: CurrencyPriceTable {
+                ancient_bone: 25.0,
+                omen_sovereign: 10.0,
+                omen_liege: 10.0,
+                omen_blackblooded: 10.0,
+                ..CurrencyPriceTable::default()
+            },
+            rule_profile: RuleProfile::Patch05,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 1.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: true,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        };
+
+        let Ok(mut cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("adversarial desec catalog must build");
+        };
+        let ctx = NeuralFeatureContext::from_catalog(&cat, &pool);
+
+        // Structural assertions across all 8 Ancient Desecration buckets (`side * 4 + lich`):
+        // - `(Prefix, None)` -> AlwaysAvail (7 independent plain prefixes)
+        // - `(Prefix, Ulaman)` (64-entry single-blocker) -> U == 1 u128 mask lookup
+        // - `(Prefix, Amanamu)` (bridged 2-entry) -> u128 mask lookup
+        // - `(Prefix, Kurgal)` (144-entry multi-blocker) -> Witness Decision DAG
+        // - `(Suffix, None)` -> scarce u128 mask lookup (FamExceptS_Ulaman + FilteredKurgalS + 256 Amanamu -> U == 3)
+        // - `(Suffix, Ulaman)` -> scarce u128 mask lookup (FamExceptS_Ulaman, U == 1)
+        // - `(Suffix, Amanamu)` (256-entry single-blocker) -> U == 1 u128 mask lookup
+        // - `(Suffix, Kurgal)` -> Empty (ilvl 20 tier filtered out by Ancient floor!)
+        assert_eq!(
+            ctx.desec_ancient_avail.bucket_kind(0),
+            AvailBucketKind::AlwaysAvail
+        );
+        assert!(ctx.desec_ancient_avail.uses_u128_mask_lookup(1));
+        assert_eq!(ctx.desec_ancient_avail.scarce_check_count(1), 1);
+        assert!(ctx.desec_ancient_avail.uses_u128_mask_lookup(2));
+        assert!(ctx.desec_ancient_avail.uses_witness_dag(3));
+        assert!(ctx.desec_ancient_avail.uses_u128_mask_lookup(4));
+        assert_eq!(ctx.desec_ancient_avail.scarce_check_count(4), 3);
+        assert!(ctx.desec_ancient_avail.uses_u128_mask_lookup(5));
+        assert_eq!(ctx.desec_ancient_avail.scarce_check_count(5), 1);
+        assert!(ctx.desec_ancient_avail.uses_u128_mask_lookup(6));
+        assert_eq!(ctx.desec_ancient_avail.scarce_check_count(6), 1);
+        assert_eq!(
+            ctx.desec_ancient_avail.bucket_kind(7),
+            AvailBucketKind::Empty
+        );
+
+        let prefix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Prefix)
+            .map(|d| d.id)
+            .collect();
+        let suffix_ids: Vec<AffixId> = cat
+            .affix_defs
+            .iter()
+            .filter(|d| !d.id.is_empty() && d.slot == AffixSlot::Suffix)
+            .map(|d| d.id)
+            .collect();
+        let find_mg = |mg: u16| -> AffixId {
+            cat.affix_defs
+                .iter()
+                .find(|d| !d.id.is_empty() && d.mod_group == mg)
+                .map(|d| d.id)
+                .expect("affix id for mod_group")
+        };
+
+        // Targeted DAG negative/positive checks (`<= 6` hops) for `(Prefix, Kurgal)`
+        let key_kurgal_blocked = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [find_mg(600), find_mg(601), find_mg(602)],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let (k_neg, k_neg_hops) = ctx.has_ancient_desec_candidate_with_dag_hops(
+            key_kurgal_blocked,
+            AffixSlot::Prefix,
+            LichTarget::Kurgal,
+            &cat,
+        );
+        assert!(!cat.has_desec_mods_for_side(
+            key_kurgal_blocked,
+            AffixSlot::Prefix,
+            BoneTier::Ancient,
+            LichTarget::Kurgal,
+        ));
+        assert!(!k_neg);
+        assert!((1..=6).contains(&k_neg_hops));
+
+        // 2,000 randomized states x 2 sides x 4 LichTargets = 16,000 exact oracle checks!
+        let mut rng: u64 = 0xD35E_C0DE_ABCD_4321;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut true_cnt = 0usize;
+        let mut false_cnt = 0usize;
+        let mut sample_keys: Vec<ItemKey> = Vec::with_capacity(64);
+        for iter in 0..2_000 {
+            let pc = (next_u64() % 4) as usize;
+            let sc = (next_u64() % 4) as usize;
+            let mut p_arr = [AffixId::EMPTY; 3];
+            let mut s_arr = [AffixId::EMPTY; 3];
+            for slot in p_arr.iter_mut().take(pc) {
+                *slot = prefix_ids[(next_u64() as usize) % prefix_ids.len()];
+            }
+            for slot in s_arr.iter_mut().take(sc) {
+                *slot = suffix_ids[(next_u64() as usize) % suffix_ids.len()];
+            }
+            let key = ItemKey::new(p_arr, s_arr, ItemFlags::with_rarity(Rarity::Rare));
+            if iter < 64 {
+                sample_keys.push(key);
+            }
+            for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
+                for lich in [
+                    LichTarget::None,
+                    LichTarget::Ulaman,
+                    LichTarget::Amanamu,
+                    LichTarget::Kurgal,
+                ] {
+                    let (fast, hops) =
+                        ctx.has_ancient_desec_candidate_with_dag_hops(key, side, lich, &cat);
+                    let oracle = cat.has_desec_mods_for_side(key, side, BoneTier::Ancient, lich);
+                    assert_eq!(
+                        fast, oracle,
+                        "Ancient desec mismatch for key={key:?}, side={side:?}, lich={lich:?}: fast={fast}, oracle={oracle}"
+                    );
+                    assert!(hops <= 6, "DAG hops must be <= 6 (got {hops})");
+                    if oracle {
+                        true_cnt += 1;
+                    } else {
+                        false_cnt += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            true_cnt > 500 && false_cnt > 500,
+            "both outcomes must be well-exercised (true={true_cnt}, false={false_cnt})"
+        );
+
+        // Add targeted Mark-of-Abyssal-Lord, blocked-Lich, and 6-mod-removable states to
+        // prove `score_extra_batch_logit` visits ZERO `desec_pool` entries.
+        let goal_p = find_mg(10);
+        let fam_blk_p = find_mg(21);
+        let bridge_blk_s = find_mg(32);
+        let ulaman_blk_s = find_mg(100);
+        let amanamu_blk_p = find_mg(200);
+        let kurgal_blk_s = find_mg(600);
+        let mark_p = cat
+            .intern_mark_of_abyssal_lord(AffixSlot::Prefix, false)
+            .expect("intern mark");
+        sample_keys.push(ItemKey::new(
+            [mark_p, amanamu_blk_p, fam_blk_p],
+            [ulaman_blk_s, bridge_blk_s, kurgal_blk_s],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        sample_keys.push(ItemKey::new(
+            [goal_p, fam_blk_p, amanamu_blk_p],
+            [ulaman_blk_s, bridge_blk_s, kurgal_blk_s],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        sample_keys.push(key_kurgal_blocked);
+
+        let mut logits = [-20.0f32; CRAFT_NET_ACTION_FAMILIES];
+        logits[NeuralActionFamily::Desecrate.index()] = -3.0;
+        logits[NeuralActionFamily::LichDesecrate.index()] = -1.5;
+
+        let expected: Vec<(f32, u32)> = sample_keys
+            .iter()
+            .map(|&k| score_extra_batch_logit(k, &cat, &ctx, true, false, false, &logits))
+            .collect();
+
+        // Wipe `cat.desec_pool` completely: if `score_extra_batch_logit` scanned even 1 entry,
+        // every Desecrate / LichDesecrate decision would drop to `(NEG_INFINITY, 0)`!
+        cat.desec_pool.clear();
+        assert!(cat.desec_pool.is_empty());
+
+        let mut saw_desec = false;
+        let mut saw_lich = false;
+        for (&k, &exp) in sample_keys.iter().zip(expected.iter()) {
+            let got = score_extra_batch_logit(k, &cat, &ctx, true, false, false, &logits);
+            assert_eq!(
+                got, exp,
+                "score_extra_batch_logit must never touch cat.desec_pool for key={k:?}"
+            );
+            if (got.1 & family_bit(NeuralActionFamily::Desecrate)) != 0 {
+                saw_desec = true;
+            }
+            if (got.1 & family_bit(NeuralActionFamily::LichDesecrate)) != 0 {
+                saw_lich = true;
+            }
+        }
+        assert!(
+            saw_desec && saw_lich,
+            "must exercise both Desecrate and LichDesecrate emission with empty desec_pool"
         );
     }
 
@@ -38689,6 +43256,290 @@ mod tests {
         assert!(
             (p_goal - expected).abs() < 1e-12,
             "expected emitted sanctify_divine goal prob 17/45 ({expected:.12}), got {p_goal:.12}"
+        );
+    }
+
+    #[test]
+    fn unlimited_budget_default_skips_budget_safe_and_reports_full_prob() {
+        let pool = sorceress_wand_pool();
+        let cfg = CraftSolveConfig {
+            max_states: 600,
+            mc_rollouts: 500,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        assert_eq!(cfg.budget, 0.0);
+        let report = solve_wand_craft(&pool, &cfg).unwrap();
+        assert!(
+            !report
+                .strategies
+                .iter()
+                .any(|s| s.kind == StrategyKind::BudgetSafe),
+            "unlimited budget must not emit BudgetSafe strategy"
+        );
+        for s in &report.strategies {
+            assert!((s.dp_prob_within_budget - 1.0).abs() < 1e-12);
+            assert!((s.monte_carlo.prob_within_budget - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn solve_strategy_policy_for_kind_rejects_budget_safe_without_positive_budget() {
+        let pool = sorceress_wand_pool();
+        let rayon_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let base_cfg = CraftSolveConfig {
+            budget: 0.0,
+            max_states: 600,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let mut built = build_wand_craft_graph(&pool, &base_cfg).unwrap();
+        for bad_budget in [0.0, -5.0, f64::NAN] {
+            let cfg = CraftSolveConfig {
+                budget: bad_budget,
+                ..base_cfg.clone()
+            };
+            let err = solve_strategy_policy_for_kind(
+                &mut built,
+                &cfg,
+                StrategyKind::BudgetSafe,
+                &rayon_pool,
+            )
+            .expect_err("BudgetSafe without positive budget must fail");
+            assert!(
+                matches!(err, SolverError::InvalidInput(_)),
+                "expected SolverError::InvalidInput for budget={bad_budget}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round0_seed_defers_252_family_expansion_to_lao_round1_without_exhausting_budget() {
+        // Codex P1 #1 regression: `max_states = 256` (`seed_state_limit = 128`) with 252 distinct
+        // non-mergeable mod families (distinct weights disable symmetry compression).
+        // 1) Single root: Round 0 defers `Normal 0-mod` cleanly without setting `truncated`, and
+        //    LAO* Round 1 expands `Normal 0-mod` with the full `max_states = 256` budget and zero
+        //    dropped outcomes.
+        // 2) Two roots (expensive Normal 0-mod + cheap Magic base): Round 0 MUST NOT exhaust all
+        //    256 slots on Root 0, leaving LAO* Round 1 free to expand Root 1 and certify optimality.
+        let families: Vec<ModFamilySpec> = (1..=252u16)
+            .map(|mg| {
+                p2_family(
+                    mg,
+                    &format!("Fam {mg}"),
+                    AffixSlot::Prefix,
+                    100.0 + f64::from(mg),
+                    0.0,
+                    LichTarget::None,
+                )
+            })
+            .collect();
+        let total_w: f64 = (1..=252u16).map(|mg| 100.0 + f64::from(mg)).sum();
+        let target_w = 101.0;
+
+        let prices = CurrencyPriceTable {
+            transmute: 1.0,
+            greater_transmute: 10_000.0,
+            perfect_transmute: 10_000.0,
+            augment: 10_000.0,
+            greater_augment: 10_000.0,
+            perfect_augment: 10_000.0,
+            regal: 10_000.0,
+            greater_regal: 10_000.0,
+            perfect_regal: 10_000.0,
+            alchemy: 10_000.0,
+            exalted: 10_000.0,
+            greater_exalted: 10_000.0,
+            perfect_exalted: 10_000.0,
+            chaos: 10_000.0,
+            greater_chaos: 10_000.0,
+            perfect_chaos: 10_000.0,
+            annul: 10_000.0,
+            ..CurrencyPriceTable::default()
+        };
+
+        let normal_offer = EntryBaseOffer {
+            id: "normal_base".to_owned(),
+            name_en: "Normal Base".to_owned(),
+            name_ru: "Обычная база".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: Vec::new(),
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        };
+
+        let base_pool = CraftPool {
+            families: families.clone(),
+            essences: Vec::new(),
+            entry_bases: vec![normal_offer.clone()],
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            prices: prices.clone(),
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![ModRequirement {
+                    mod_group: 1,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+            },
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_whittling: false,
+            allow_homogenising: false,
+            allow_catalysing: false,
+            allow_hinekora_lock: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            has_rerollable_implicit: false,
+            ..sorceress_wand_pool()
+        };
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            mc_rollouts: 100,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&base_pool, &cfg).unwrap();
+        assert!(
+            !built.truncated,
+            "LAO* Round 1 must expand all 252 families cleanly inside max_states=256 without truncation"
+        );
+        assert_eq!(
+            built.explored_states, 255,
+            "expected START+GOAL+HUB+Normal+251 non-goal Magic states"
+        );
+        let normal_sid = FIRST_ITEM_STATE as usize;
+        let act_start = built.graph.state_action_offsets[normal_sid] as usize;
+        let act_end = built.graph.state_action_offsets[normal_sid + 1] as usize;
+        let transmute_act = (act_start..act_end)
+            .find(|&ai| built.action_id(ai) == Some("transmute"))
+            .expect("Normal 0-mod must have transmute action");
+        let outs = built
+            .graph
+            .action_outcomes(&built.graph.actions[transmute_act]);
+        assert_eq!(
+            outs.len(),
+            252,
+            "transmute must retain all 252 exact outcomes"
+        );
+        assert!(
+            !outs.iter().any(|o| o.next_state == HUB_MARKET_STATE),
+            "transmute must not collapse any outcome into HUB_MARKET_STATE"
+        );
+        let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+        let sol = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch).unwrap();
+        let expected_cost = (1.0 + 1.0) * (total_w / target_w);
+        assert!(
+            (sol.expected_cost - expected_cost).abs() < 1e-4,
+            "expected exact transmute-restart cost {expected_cost:.4}, got {:.4}",
+            sol.expected_cost
+        );
+
+        // Subcase 2: Root 0 is expensive Normal 0-mod (252 non-goal Prefixes + 1 target Suffix),
+        // Root 1 is cheap 3-Prefix Rare (Prefixes full!) needing 1 Exalt to hit the target Suffix
+        // with prob 1.0. Round 0 MUST defer Root 0 without exhausting `max_states = 256`, leaving
+        // LAO* Round 1 free to expand ONLY Root 1 and certify global optimality.
+        let mut two_root_families = families;
+        two_root_families.push(p2_family(
+            300,
+            "Target Suffix",
+            AffixSlot::Suffix,
+            100.0,
+            0.0,
+            LichTarget::None,
+        ));
+        let mut two_root_prices = prices;
+        two_root_prices.exalted = 1.0;
+        let mut expensive_normal = normal_offer;
+        expensive_normal.price = 100.0;
+        let cheap_rare = EntryBaseOffer {
+            id: "cheap_rare".to_owned(),
+            name_en: "Cheap 3-Prefix Rare Base".to_owned(),
+            name_ru: "Дешёвая редкая база с 3 префиксами".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 1,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 2,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 3,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        };
+        let two_root_pool = CraftPool {
+            families: two_root_families,
+            entry_bases: vec![expensive_normal, cheap_rare],
+            prices: two_root_prices,
+            goal: GoalSpec {
+                allowed_bases: Vec::new(),
+                required: vec![ModRequirement {
+                    mod_group: 300,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+            },
+            ..base_pool
+        };
+        let built2 = build_wand_craft_graph(&two_root_pool, &cfg).unwrap();
+        assert!(
+            !built2.truncated,
+            "Round 0 must defer expensive 252-family Root 0 without truncating"
+        );
+        assert!(
+            built2.certified_optimal,
+            "LAO* Round 1 must expand cheap Root 1 and certify global optimality"
+        );
+        assert!(
+            !built2.expanded_states[FIRST_ITEM_STATE as usize],
+            "expensive 252-family Root 0 must remain unexpanded after Round-0 deferral"
+        );
+        assert!(
+            built2.expanded_states[FIRST_ITEM_STATE as usize + 1],
+            "LAO* Round 1 must expand cheap Root 1 using the preserved max_states budget"
+        );
+        let mut scratch2 = SolverScratch::for_graph(&built2.graph, 0);
+        let sol2 = solve_ssp(&built2.graph, 0.0, cfg.ssp_config, &mut scratch2).unwrap();
+        assert!(
+            (sol2.expected_cost - 2.0).abs() < 1e-6,
+            "expected exact optimal cost 2.0 via cheap Rare root, got {:.6}",
+            sol2.expected_cost
         );
     }
 }

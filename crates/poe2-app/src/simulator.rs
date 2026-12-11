@@ -867,7 +867,7 @@ fn build_sim_context(
         groups: goal_groups.to_vec(),
         current_item: Some(current_item.clone()),
         entry_offers: Vec::new(),
-        budget: 25.0,
+        budget: None,
         budget_unit: "div".to_owned(),
         trade_time_penalty: 0.0,
         sensitivity_pct: 0.0,
@@ -8431,6 +8431,14 @@ pub fn run_strategy_simulation_resolved(
         effective_solve_req.allow_vaal = true;
     }
     let solve_req = &effective_solve_req;
+    let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+    if strategy_kind == StrategyKind::BudgetSafe
+        && !solve_req.budget.is_some_and(|b| b.is_finite() && b > 0.0)
+    {
+        return Err(AppError::BadRequest(
+            "BudgetSafe strategy requires a positive budget limit".to_owned(),
+        ));
+    }
     let class_spec = match solve_req
         .item_class
         .as_deref()
@@ -8467,7 +8475,6 @@ pub fn run_strategy_simulation_resolved(
     )?;
 
     let mut built = build_wand_craft_graph(&pool, &cfg)?;
-    let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
     let rayon_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(
             std::thread::available_parallelism()
@@ -9866,7 +9873,13 @@ mod tests {
     #[test]
     fn phase1_p1_2_divine_goal_transition_preserves_fractured_roll() {
         let catalog = build_fallback_wand_catalog();
-        let prices = default_fallback_prices("Standard");
+        let mut prices = default_fallback_prices("Standard");
+        // On the compact 28-mod fallback catalog, Chaos + Desecration recrafts 3 T1 mods for
+        // ~203 Ex (< 240 Ex for 2x default Divine); price Divine at 30 Ex so Divine (~60 Ex) is
+        // genuinely strictly optimal under `Cheapest`.
+        if let Some(div) = prices.items.get_mut("divine") {
+            div.exalted_value = 30.0;
+        }
         let tmp = std::env::temp_dir();
         let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, &tmp);
 

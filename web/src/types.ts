@@ -305,7 +305,7 @@ export interface SolveRequest {
   groups: SolveGroupReqInput[];
   current_item: CurrentItemInput | null;
   entry_offers: CustomEntryOfferInput[];
-  budget: number;
+  budget?: number | null;
   budget_unit: 'div' | 'ex';
   salvage_good_miss_ex?: number;
   white_base_price_ex?: number | null;
@@ -727,7 +727,7 @@ export interface CraftEditorDraft {
   required: PersistedModRef[];
   groups: PersistedGroupRef[];
   check_trade_bases: boolean;
-  budget: number;
+  budget?: number | null;
   budget_unit: 'div' | 'ex';
   salvage_good_miss_ex: number;
   speed_priority: number;

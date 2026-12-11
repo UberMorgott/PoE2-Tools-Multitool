@@ -687,8 +687,8 @@ pub struct SolveRequest {
     pub current_item: Option<CurrentItemInput>,
     #[serde(default)]
     pub entry_offers: Vec<CustomEntryOfferInput>,
-    #[serde(default = "default_budget_div")]
-    pub budget: f64,
+    #[serde(default)]
+    pub budget: Option<f64>,
     #[serde(default = "default_budget_unit")]
     pub budget_unit: String,
     #[serde(default)]
@@ -859,9 +859,6 @@ const fn default_true() -> bool {
 }
 const fn default_ilvl() -> u8 {
     82
-}
-const fn default_budget_div() -> f64 {
-    25.0
 }
 fn default_budget_unit() -> String {
     "div".to_owned()
@@ -3529,7 +3526,9 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             "select at least one required mod or K-of-N group".to_owned(),
         ));
     }
-    if !req.budget.is_finite() || req.budget <= 0.0 {
+    if let Some(b) = req.budget
+        && (!b.is_finite() || b <= 0.0)
+    {
         return Err(AppError::BadRequest(
             "budget must be positive and finite".to_owned(),
         ));
@@ -3833,10 +3832,15 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         allow_lich_omens: item_class_supports_lich_omens(class_spec.id),
     };
 
-    let budget_ex = if req.budget_unit.eq_ignore_ascii_case("ex") {
-        req.budget
-    } else {
-        req.budget * div_rate
+    let budget_ex = match req.budget {
+        Some(b) => {
+            if req.budget_unit.eq_ignore_ascii_case("ex") {
+                b
+            } else {
+                b * div_rate
+            }
+        }
+        None => 0.0,
     };
     if !req.salvage_good_miss_ex.is_finite() || req.salvage_good_miss_ex < 0.0 {
         return Err(AppError::BadRequest(
@@ -5445,7 +5449,9 @@ pub fn select_optimal_base_and_ilvl_with_progress(
             "select at least one required mod or K-of-N group".to_owned(),
         ));
     }
-    if !req.budget.is_finite() || req.budget <= 0.0 {
+    if let Some(b) = req.budget
+        && (!b.is_finite() || b <= 0.0)
+    {
         return Err(AppError::BadRequest(
             "budget must be positive and finite".to_owned(),
         ));
@@ -8877,7 +8883,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 25.0,
+            budget: Some(25.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -9071,7 +9077,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 10.0,
+            budget: Some(10.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -9243,7 +9249,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 25.0,
+            budget: Some(25.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -9378,7 +9384,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 25.0,
+            budget: Some(25.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -9565,7 +9571,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 25.0,
+            budget: Some(25.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -10134,7 +10140,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 25.0,
+            budget: Some(25.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -10306,7 +10312,7 @@ mod tests {
                     groups: Vec::new(),
                     current_item: None,
                     entry_offers: Vec::new(),
-                    budget: 25.0,
+                    budget: Some(25.0),
                     budget_unit: "div".to_owned(),
                     salvage_good_miss_ex: 0.0,
                     white_base_price_ex: None,
@@ -10576,7 +10582,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 500.0,
+            budget: Some(500.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -10919,7 +10925,7 @@ mod tests {
             groups: vec![],
             current_item: None,
             entry_offers: vec![],
-            budget: 50.0,
+            budget: Some(50.0),
             budget_unit: "div".to_owned(),
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
@@ -11413,7 +11419,7 @@ mod tests {
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 50.0,
+            budget: Some(50.0),
             budget_unit: "div".to_owned(),
             salvage_good_miss_ex: 0.0,
             white_base_price_ex: None,
@@ -11676,7 +11682,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             groups: Vec::new(),
             current_item: None,
             entry_offers: Vec::new(),
-            budget: 100.0,
+            budget: Some(100.0),
             budget_unit: "div".to_owned(),
             trade_time_penalty: 0.0,
             sensitivity_pct: 0.0,
