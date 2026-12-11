@@ -507,6 +507,10 @@ fn verify_built_wand_graph_zero_alloc() {
         allow_lich_omens: true,
         has_rerollable_implicit: true,
         allow_astrids_creativity: false,
+        allow_putrefaction: false,
+        allow_sanctification: false,
+        allow_vaal: false,
+        sanctify_targets: vec![],
         keep_base: false,
     };
 
@@ -1206,6 +1210,10 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         allow_lich_omens: true,
         has_rerollable_implicit: false,
         allow_astrids_creativity: false,
+        allow_putrefaction: false,
+        allow_sanctification: false,
+        allow_vaal: false,
+        sanctify_targets: vec![],
         keep_base: false,
     };
 

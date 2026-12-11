@@ -73,10 +73,14 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
         return NeuralActionFamily::Restart;
     }
 
-    if matches!(action_id, "fracturing_orb" | "lock_reject_reset")
-        || action_id.starts_with("socket_astrids_creativity")
+    if matches!(
+        action_id,
+        "fracturing_orb" | "sanctify_divine" | "vaal_orb" | "corruption_vaal_orb"
+    ) || action_id.starts_with("socket_astrids_creativity")
         || action_id.starts_with("hinekora_lock_")
+        || action_id.starts_with("lock_joint_")
         || action_id.starts_with("lock_accept_")
+        || action_id.starts_with("lock_reject_")
     {
         return NeuralActionFamily::FractureLockAstrid;
     }
@@ -106,6 +110,7 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
     if action_id.starts_with("sinistral_necromancy_")
         || action_id.starts_with("dextral_necromancy_")
         || action_id.contains("_bone")
+        || action_id == "putrefaction_desecrate"
     {
         return NeuralActionFamily::DesecrateBone;
     }

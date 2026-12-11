@@ -317,6 +317,9 @@ pub enum BoneTier {
     Preserved = 1,
     /// Ancient Jawbone / Rib / Collarbone (`min_mod_level = 40` with family-exception rule).
     Ancient = 2,
+    /// `Omen of Putrefaction`: replaces all non-fractured mods with up to 6 unrevealed normal-pool
+    /// modifiers (no Ancient floor, no Desecration-exclusive/Lich mods) and corrupts the item.
+    Putrefaction = 3,
 }
 
 impl BoneTier {
@@ -325,7 +328,7 @@ impl BoneTier {
     pub const fn max_item_ilvl(self) -> Option<u8> {
         match self {
             Self::Gnawed => Some(64),
-            Self::Preserved | Self::Ancient => None,
+            Self::Preserved | Self::Ancient | Self::Putrefaction => None,
         }
     }
 
@@ -334,7 +337,7 @@ impl BoneTier {
     pub const fn min_mod_level(self) -> u8 {
         match self {
             Self::Ancient => 40,
-            Self::Gnawed | Self::Preserved => 0,
+            Self::Gnawed | Self::Preserved | Self::Putrefaction => 0,
         }
     }
 }

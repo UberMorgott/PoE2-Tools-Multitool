@@ -197,7 +197,7 @@ export interface StartingAffixSpec {
   provenance: Provenance;
 }
 
-export type BoneTier = 'Gnawed' | 'Preserved' | 'Ancient';
+export type BoneTier = 'Gnawed' | 'Preserved' | 'Ancient' | 'Putrefaction';
 export type LichTarget = 'None' | 'Ulaman' | 'Amanamu' | 'Kurgal';
 export type AffixSpecial =
   | 'None'
@@ -225,6 +225,7 @@ export interface CurrentItemInput {
   astrid_socketed?: boolean;
   has_open_augment_socket?: boolean;
   can_add_augment_socket?: boolean;
+  lock_seed?: string | number | null;
 }
 
 export interface CustomEntryOfferInput {
@@ -319,6 +320,9 @@ export interface SolveRequest {
   allow_catalysing?: boolean;
   allow_legacy_omens?: boolean;
   allow_astrids_creativity?: boolean;
+  allow_putrefaction?: boolean;
+  allow_sanctification?: boolean;
+  allow_vaal?: boolean;
   keep_base?: boolean;
   auto_ilvl?: boolean;
   auto_base?: boolean;
@@ -734,6 +738,9 @@ export interface CraftEditorDraft {
   allow_whittling: boolean;
   allow_legacy: boolean;
   allow_astrids_creativity?: boolean;
+  allow_putrefaction?: boolean;
+  allow_sanctification?: boolean;
+  allow_vaal?: boolean;
   keep_base?: boolean;
   use_neural_guide?: boolean;
   rule_profile: RuleProfile;
@@ -934,6 +941,10 @@ export interface SimActionsRequest {
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
   allow_catalysing?: boolean;
+  allow_hinekora_lock?: boolean;
+  allow_putrefaction?: boolean;
+  allow_sanctification?: boolean;
+  allow_vaal?: boolean;
   keep_base?: boolean;
   white_base_price_ex?: number | null;
 }
@@ -1017,6 +1028,10 @@ export interface SimStepRequest {
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
   allow_catalysing?: boolean;
+  allow_hinekora_lock?: boolean;
+  allow_putrefaction?: boolean;
+  allow_sanctification?: boolean;
+  allow_vaal?: boolean;
   keep_base?: boolean;
   white_base_price_ex?: number | null;
   seed?: string | null;
@@ -1048,6 +1063,10 @@ export interface SimStrategyRequest {
   cached_solve_id?: string | null;
   keep_base?: boolean;
   allow_catalysing?: boolean;
+  allow_hinekora_lock?: boolean;
+  allow_putrefaction?: boolean;
+  allow_sanctification?: boolean;
+  allow_vaal?: boolean;
 }
 
 export interface SimCurrencySpent {

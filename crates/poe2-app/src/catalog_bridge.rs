@@ -18,7 +18,8 @@ use poe2_solver::{
     BuiltWandGraph, CachedStrategyPolicy, CatalystKind, CopilotDesecrationChoice,
     CopilotStepEvaluation, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
     EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
-    ModTierSpec, StartingAffixSpec, StrategyKind, recommend_copilot_step_from_cached,
+    ModTierSpec, SanctifyTargetSpec, StartingAffixSpec, StrategyKind,
+    recommend_copilot_step_from_cached, sanctify_hit_probability, sanctify_min_pre_roll,
     solve_copilot_recommendation_for_strategy, solve_wand_craft_min_cost_info,
 };
 use rayon::prelude::*;
@@ -41,6 +42,26 @@ pub struct ItemClassSpec {
     pub primary_base_tag: &'static str,
     pub abyssal_bone_keys: &'static [&'static str],
     pub clipboard_aliases: &'static [&'static str],
+}
+
+/// Maximum integer roll reachable via `Omen of Sanctification` (`* 0.78..=1.22`, round-to-nearest).
+#[must_use]
+pub fn sanctify_max_roll(val: i32) -> i32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let lo = (f64::from(val) * 0.78).round() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let hi = (f64::from(val) * 1.22).round() as i32;
+    lo.max(hi)
+}
+
+/// Minimum integer roll reachable via `Omen of Sanctification` (`* 0.78..=1.22`, round-to-nearest).
+#[must_use]
+pub fn sanctify_min_roll(val: i32) -> i32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let lo = (f64::from(val) * 0.78).round() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let hi = (f64::from(val) * 1.22).round() as i32;
+    lo.min(hi)
 }
 
 /// Realistic ilvl-tiered Exalted white-base defaults (calibrated at 120 Ex/Div baseline)
@@ -636,6 +657,14 @@ pub struct CurrentItemInput {
     pub has_open_augment_socket: bool,
     #[serde(default = "default_true")]
     pub can_add_augment_socket: bool,
+    /// Optional deterministic Hinekora's Lock preview seed (manual simulator only; cleared on
+    /// accept, reject, or any subsequent currency application).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::simulator::serde_opt_u64_string"
+    )]
+    pub lock_seed: Option<u64>,
 }
 
 /// Request body for `POST /api/solve`.
@@ -696,6 +725,15 @@ pub struct SolveRequest {
     /// Allow socketing `Astrid's Creativity` rune (`+1` crafted/alloy mod cap on socketable equipment; 0.5.3).
     #[serde(default)]
     pub allow_astrids_creativity: bool,
+    /// Opt-in `Omen of Putrefaction` (replaces all non-fractured mods with up to 6 unrevealed normal-pool mods and corrupts; default `false`).
+    #[serde(default)]
+    pub allow_putrefaction: bool,
+    /// Opt-in `Omen of Sanctification` (`Divine Orb` discrete uniform `0.78..=1.22` scaling + permanent lock/corrupt; default `false`).
+    #[serde(default)]
+    pub allow_sanctification: bool,
+    /// Opt-in `Vaal Orb` (and `Omen of Corruption` when `allow_legacy_omens` is enabled; default `false`).
+    #[serde(default)]
+    pub allow_vaal: bool,
     /// Keep the base item — forbids replacing the base on brick (no market resets / restarts).
     #[serde(default)]
     pub keep_base: bool,
@@ -2314,6 +2352,9 @@ fn currency_sort_rank(c: &CatalogCurrencyDto) -> (u8, u16) {
         "omen-of-whittling" => (1, 23),
         "omen-of-homogenising-exaltation" => (1, 24),
         "omen-of-homogenising-coronation" => (1, 25),
+        "omen-of-putrefaction" => (1, 26),
+        "omen-of-sanctification" => (1, 27),
+        "omen-of-corruption" => (1, 28),
         "preserved-jawbone" => (2, 1),
         "ancient-jawbone" => (2, 2),
         "gnawed-jawbone" => (2, 3),
@@ -2410,6 +2451,12 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         if let Some(inner) = action_id.strip_prefix("hinekora_lock_") {
             push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
             action_id = inner;
+        } else if let Some(inner) = action_id.strip_prefix("lock_preview_") {
+            push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
+            action_id = inner;
+        } else if let Some(inner) = action_id.strip_prefix("lock_joint_") {
+            push_slug_icon(&mut out, currency_icons, "hinekoras-lock");
+            action_id = inner.split("__or__").next().unwrap_or(inner);
         } else if let Some(inner) = action_id.strip_prefix("lock_accept_") {
             action_id = inner;
         } else {
@@ -2434,6 +2481,15 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
     }
     if action_id == "lock_reject_reset" {
         push_slug_icon(&mut out, currency_icons, "blessed-orb");
+        return out;
+    }
+    if action_id == "lock_reject_divine" {
+        push_slug_icon(&mut out, currency_icons, "divine-orb");
+        return out;
+    }
+    if action_id == "lock_reject_light_annul" {
+        push_slug_icon(&mut out, currency_icons, "omen-of-light");
+        push_slug_icon(&mut out, currency_icons, "orb-of-annulment");
         return out;
     }
     if action_id.starts_with("lock_") || action_id.starts_with("hinekora_lock") {
@@ -2529,6 +2585,23 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         }
         "fracturing_orb" => push_slug_icon(&mut out, currency_icons, "fracturing-orb"),
         "divine" => push_slug_icon(&mut out, currency_icons, "divine-orb"),
+        "sanctify_divine" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-sanctification");
+            push_slug_icon(&mut out, currency_icons, "divine-orb");
+        }
+        "vaal_orb" => push_slug_icon(&mut out, currency_icons, "vaal-orb"),
+        "corruption_vaal_orb" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-corruption");
+            push_slug_icon(&mut out, currency_icons, "vaal-orb");
+        }
+        "putrefaction_desecrate" => {
+            push_slug_icon(&mut out, currency_icons, "omen-of-putrefaction");
+            if currency_icons.contains_key(preserved_bone_slug) {
+                push_slug_icon(&mut out, currency_icons, preserved_bone_slug);
+            } else {
+                push_slug_icon(&mut out, currency_icons, gnawed_bone_slug);
+            }
+        }
         "socket_astrids_creativity" => {
             push_slug_icon(&mut out, currency_icons, "astrids-creativity");
         }
@@ -2754,6 +2827,7 @@ fn lookup_currency_price_ex(prices: &MarketPrices, slug: &str, name_en: &str) ->
             "orb-of-augmentation" => prices.price_in_exalted("augment"),
             "artificers-orb" => prices.price_in_exalted("artificers"),
             "blessed-orb" => prices.price_in_exalted("blessed"),
+            "vaal-orb" => prices.price_in_exalted("vaal"),
             _ => None,
         })
 }
@@ -2897,6 +2971,10 @@ pub fn market_to_price_table_for_class(
         omen_greater_annul: get(&["omen-of-greater-annulment"], def.omen_greater_annul),
         omen_sinistral_alchemy: get(&["omen-of-sinistral-alchemy"], def.omen_sinistral_alchemy),
         omen_dextral_alchemy: get(&["omen-of-dextral-alchemy"], def.omen_dextral_alchemy),
+        omen_putrefaction: get(&["omen-of-putrefaction"], def.omen_putrefaction),
+        omen_sanctification: get(&["omen-of-sanctification"], def.omen_sanctification),
+        omen_corruption: get(&["omen-of-corruption"], def.omen_corruption),
+        vaal_orb: get(&["vaal-orb", "vaal"], def.vaal_orb),
         hinekoras_lock: get(&["hinekoras-lock", "hinekora-s-lock"], def.hinekoras_lock),
         blessed_orb: get(&["blessed-orb", "blessed"], def.blessed_orb),
         artificers_orb: get(
@@ -2975,6 +3053,10 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::OmenGreaterAnnul => "omen-of-greater-annulment",
         CraftCurrency::OmenSinistralAlchemy => "omen-of-sinistral-alchemy",
         CraftCurrency::OmenDextralAlchemy => "omen-of-dextral-alchemy",
+        CraftCurrency::OmenPutrefaction => "omen-of-putrefaction",
+        CraftCurrency::OmenSanctification => "omen-of-sanctification",
+        CraftCurrency::OmenCorruption => "omen-of-corruption",
+        CraftCurrency::VaalOrb => "vaal-orb",
         CraftCurrency::HinekorasLock => "hinekoras-lock",
         CraftCurrency::BlessedOrb => "blessed-orb",
         CraftCurrency::ArtificersOrb => "artificers-orb",
@@ -3193,31 +3275,10 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
     dto: &WandCatalogDto,
     mod_by_id: &HashMap<&str, &ModRecord, S>,
 ) -> BasePoolBundle {
-    // Collect ALL unique per-family `min_roll_value` thresholds so distinct goal requirements on
-    // the same family (e.g. required >= 80 and group >= 100) get exact multi-class roll buckets.
-    let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
-    for r in &req.required {
-        if let Some(min_val) = r.min_roll_value {
-            roll_thresholds
-                .entry(r.mod_group)
-                .or_default()
-                .push(min_val);
-        }
-    }
-    for g in &req.groups {
-        for r in &g.requirements {
-            if let Some(min_val) = r.min_roll_value {
-                roll_thresholds
-                    .entry(r.mod_group)
-                    .or_default()
-                    .push(min_val);
-            }
-        }
-    }
-    for ts in roll_thresholds.values_mut() {
-        ts.sort_unstable();
-        ts.dedup();
-    }
+    // Collect ALL unique per-family `min_roll_value` thresholds (plus exact Sanctification
+    // `min_pre_roll` cutoffs when Sanctification is active) so distinct goal requirements and
+    // unreachable pre-Sanctification rolls get exact multi-class roll buckets.
+    let roll_thresholds = collect_roll_thresholds(req, dto);
 
     // Build solver ModFamilySpec list using exact base-specific weights for `selected_base_tags`.
     let mut solver_families = Vec::with_capacity(dto.families.len());
@@ -3727,6 +3788,17 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         }
     }
 
+    let (any_goal_requires_sanctification, sanctify_targets) = build_sanctify_targets_for_request(
+        req,
+        effective_ilvl,
+        dto,
+        &solver_families,
+        &essences,
+        &roll_thresholds,
+    );
+    let effective_allow_sanctification =
+        req.allow_sanctification || any_goal_requires_sanctification;
+
     let pool = CraftPool {
         item_ilvl: effective_ilvl,
         base_id: selected_base_id,
@@ -3750,6 +3822,10 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         has_rerollable_implicit,
         allow_astrids_creativity: req.allow_astrids_creativity
             && item_class_supports_astrid(class_spec.id),
+        allow_putrefaction: req.allow_putrefaction,
+        allow_sanctification: effective_allow_sanctification,
+        allow_vaal: req.allow_vaal,
+        sanctify_targets,
         keep_base: req.keep_base,
         allow_catalysing: req.allow_catalysing && item_class_supports_catalysing(class_spec.id),
         catalyst_weight_mult: 5.0,
@@ -3792,6 +3868,189 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     };
 
     Ok((pool, config))
+}
+
+type SanctifyTargetKey = (u16, Option<u8>, Option<(u8, i32, i32)>, Option<u8>);
+
+#[allow(clippy::too_many_lines)]
+fn build_sanctify_targets_for_request(
+    req: &SolveRequest,
+    effective_ilvl: u8,
+    dto: &WandCatalogDto,
+    solver_families: &[ModFamilySpec],
+    essences: &[EssenceSpec],
+    roll_thresholds: &HashMap<u16, Vec<i32>>,
+) -> (bool, Vec<SanctifyTargetSpec>) {
+    let mut any_goal_requires_sanctification = false;
+    let all_reqs: Vec<&SolveModReqInput> = req
+        .required
+        .iter()
+        .chain(req.groups.iter().flat_map(|g| g.requirements.iter()))
+        .collect();
+
+    for r in &all_reqs {
+        let Some(target_min) = r.min_roll_value else {
+            continue;
+        };
+        let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+            continue;
+        };
+        let Some(solver_fam) = solver_families.iter().find(|f| f.mod_group == r.mod_group) else {
+            continue;
+        };
+        let min_t = r.min_tier.max(1);
+        let max_t = r.max_tier.max(min_t);
+        let mut best_allowed_max: Option<i32> = None;
+        for dto_tier in dto_fam
+            .tiers
+            .iter()
+            .filter(|t| t.tier >= min_t && t.tier <= max_t)
+        {
+            let Some(stat) = dto_tier.stats.first() else {
+                continue;
+            };
+            let has_essence_source = essences.iter().any(|e| {
+                (e.target_mod_group == r.mod_group && e.target_tier == dto_tier.tier)
+                    || e.alt_targets
+                        .iter()
+                        .any(|&(mg, tier)| mg == r.mod_group && tier == dto_tier.tier)
+            });
+            let eligible = has_essence_source
+                || solver_fam
+                    .tiers
+                    .iter()
+                    .find(|t| t.tier == dto_tier.tier)
+                    .is_some_and(|st| {
+                        st.ilvl_req <= effective_ilvl
+                            && (st.weight > 0.0
+                                || (req.allow_desecration && st.desecration_weight > 0.0))
+                    });
+            if eligible {
+                let hi = stat.min.max(stat.max);
+                best_allowed_max = Some(best_allowed_max.map_or(hi, |cur| cur.max(hi)));
+            }
+        }
+        if let Some(best_max) = best_allowed_max
+            && target_min > best_max
+            && target_min <= sanctify_max_roll(best_max)
+        {
+            any_goal_requires_sanctification = true;
+        }
+    }
+
+    if !req.allow_sanctification && !any_goal_requires_sanctification {
+        return (false, Vec::new());
+    }
+
+    // Deduplicate by `(mod_group, tier, roll_class_range, req_min_roll_class)` so distinct
+    // `required` vs optional `K-of-N` thresholds on the same `mod_group` stay strictly separate
+    // (an optional group threshold must NEVER tighten a required threshold!).
+    let mut specs_map: BTreeMap<SanctifyTargetKey, (i32, i32, i32)> = BTreeMap::new();
+    let mut insert_spec = |mg: u16,
+                           tier: u8,
+                           rc_range: Option<(u8, i32, i32)>,
+                           req_min_rc: Option<u8>,
+                           lo: i32,
+                           hi: i32,
+                           target: i32| {
+        specs_map
+            .entry((mg, Some(tier), rc_range, req_min_rc))
+            .or_insert((lo, hi, target));
+    };
+
+    for r in all_reqs {
+        let Some(target_min) = r.min_roll_value else {
+            continue;
+        };
+        let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+            continue;
+        };
+        let min_t = r.min_tier.max(1);
+        let max_t = r.max_tier.max(min_t);
+        let thresholds = roll_thresholds.get(&r.mod_group).map(Vec::as_slice);
+        let req_min_rc = {
+            let rc = min_roll_class_for_threshold(r.min_roll_value, thresholds);
+            (rc > 0).then_some(rc)
+        };
+
+        for dto_tier in dto_fam
+            .tiers
+            .iter()
+            .filter(|t| t.tier >= min_t && t.tier <= max_t)
+        {
+            let Some(stat) = dto_tier.stats.first() else {
+                continue;
+            };
+            let tier_min = stat.min.min(stat.max);
+            let tier_max = stat.min.max(stat.max);
+            if target_min > sanctify_max_roll(tier_max)
+                || sanctify_hit_probability(tier_min, tier_max, target_min, None) <= 0.0
+            {
+                continue;
+            }
+            if let Some(ts) = thresholds
+                && !ts.is_empty()
+            {
+                for idx in 0..=ts.len() {
+                    let b_lo = if idx == 0 {
+                        tier_min
+                    } else {
+                        tier_min.max(ts[idx - 1])
+                    };
+                    let b_hi = if idx == ts.len() {
+                        tier_max
+                    } else {
+                        tier_max.min(ts[idx].saturating_sub(1))
+                    };
+                    if b_lo <= b_hi
+                        && let Ok(rc) = u8::try_from(idx)
+                    {
+                        insert_spec(
+                            r.mod_group,
+                            dto_tier.tier,
+                            Some((rc, b_lo, b_hi)),
+                            req_min_rc,
+                            tier_min,
+                            tier_max,
+                            target_min,
+                        );
+                    }
+                }
+            }
+            insert_spec(
+                r.mod_group,
+                dto_tier.tier,
+                None,
+                req_min_rc,
+                tier_min,
+                tier_max,
+                target_min,
+            );
+        }
+    }
+
+    let targets = specs_map
+        .into_iter()
+        .map(
+            |(
+                (mod_group, tier, roll_class_range, req_min_roll_class),
+                (tier_roll_min, tier_roll_max, target_min_roll),
+            )| {
+                SanctifyTargetSpec {
+                    mod_group,
+                    tier,
+                    tier_roll_min,
+                    tier_roll_max,
+                    target_min_roll,
+                    target_max_roll: None,
+                    roll_class_range,
+                    req_min_roll_class,
+                }
+            },
+        )
+        .collect();
+
+    (any_goal_requires_sanctification, targets)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3886,7 +4145,10 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
             continue;
         }
         if let Some(min_v) = r.min_roll_value
-            && dto_tier.stats.first().is_some_and(|s| min_v > s.max)
+            && dto_tier.stats.first().is_some_and(|s| {
+                let hi = s.min.max(s.max);
+                min_v > hi && min_v > sanctify_max_roll(hi)
+            })
         {
             continue;
         }
@@ -3910,8 +4172,9 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
         if let (Some(min_v), Some(max_r)) = (r.min_roll_value, max_possible_roll)
             && min_v > max_r
         {
+            let sanc_cap = sanctify_max_roll(max_r);
             return Err(AppError::Unreachable(format!(
-                "Для мода «{}» (T{min_t}–T{max_t}) запрошен ролл ≥ {min_v}, но максимум этих тиров — {max_r}.",
+                "Для мода «{}» (T{min_t}–T{max_t}) запрошен ролл ≥ {min_v}, но максимум этих тиров — {max_r} (с Освящением ×1.22 до {sanc_cap}).",
                 fam.label_ru
             )));
         }
@@ -6394,6 +6657,7 @@ pub fn parse_trade_listing_to_offer(
         astrid_socketed: listing_astrid_socketed,
         has_open_augment_socket: listing_has_open_socket,
         can_add_augment_socket: listing_can_add_socket,
+        lock_seed: None,
     };
 
     // Build goal/pool for this listing's actual base & actual ilvl and verify strictly.
@@ -6469,17 +6733,111 @@ pub fn parse_trade_listing_to_offer(
     })
 }
 
-fn collect_roll_thresholds(req: &SolveRequest) -> HashMap<u16, Vec<i32>> {
+#[allow(clippy::too_many_lines)]
+fn collect_roll_thresholds(req: &SolveRequest, dto: &WandCatalogDto) -> HashMap<u16, Vec<i32>> {
     let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
-    for r in &req.required {
+    let all_reqs: Vec<&SolveModReqInput> = req
+        .required
+        .iter()
+        .chain(req.groups.iter().flat_map(|g| g.requirements.iter()))
+        .collect();
+    let mut sanctify_active = req.allow_sanctification;
+    for r in &all_reqs {
         if let Some(v) = r.min_roll_value {
             roll_thresholds.entry(r.mod_group).or_default().push(v);
+            if !sanctify_active
+                && let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group)
+            {
+                let min_t = r.min_tier.max(1);
+                let max_t = r.max_tier.max(min_t);
+                if dto_fam
+                    .tiers
+                    .iter()
+                    .filter(|t| t.tier >= min_t && t.tier <= max_t)
+                    .filter_map(|t| t.stats.first())
+                    .any(|s| {
+                        let hi = s.min.max(s.max);
+                        v > hi && v <= sanctify_max_roll(hi)
+                    })
+                {
+                    sanctify_active = true;
+                }
+            }
         }
     }
-    for g in &req.groups {
-        for r in &g.requirements {
-            if let Some(v) = r.min_roll_value {
-                roll_thresholds.entry(r.mod_group).or_default().push(v);
+    if sanctify_active {
+        for r in &all_reqs {
+            let Some(target_min) = r.min_roll_value else {
+                continue;
+            };
+            let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+                continue;
+            };
+            let min_t = r.min_tier.max(1);
+            let max_t = r.max_tier.max(min_t);
+            for dto_tier in dto_fam
+                .tiers
+                .iter()
+                .filter(|t| t.tier >= min_t && t.tier <= max_t)
+            {
+                let Some(stat) = dto_tier.stats.first() else {
+                    continue;
+                };
+                let tier_min = stat.min.min(stat.max);
+                let tier_max = stat.min.max(stat.max);
+                if let Some(min_pre) = sanctify_min_pre_roll(tier_min, tier_max, target_min)
+                    && min_pre > tier_min
+                    && min_pre <= tier_max
+                {
+                    roll_thresholds
+                        .entry(r.mod_group)
+                        .or_default()
+                        .push(min_pre);
+                }
+            }
+        }
+        // Split any known explicit `current_item` roll `r` into its own exact singleton bucket
+        // `[r, r]` so Sanctification evaluates `P(round(r * m) >= target)` exactly without
+        // averaging across `[min_pre..=tier_max]` while `Divine Orb` stays exact.
+        if let Some(cur) = req.current_item.as_ref() {
+            for a in &cur.affixes {
+                if !matches!(a.special, AffixSpecial::None) {
+                    continue;
+                }
+                let Some(rolled) = a.rolled_value else {
+                    continue;
+                };
+                let is_roll_goal = all_reqs.iter().any(|r| {
+                    r.mod_group == a.mod_group
+                        && r.min_roll_value.is_some()
+                        && a.tier >= r.min_tier.max(1)
+                        && a.tier <= r.max_tier.max(r.min_tier.max(1))
+                });
+                if !is_roll_goal {
+                    continue;
+                }
+                let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
+                    continue;
+                };
+                let Some(stat) = dto_fam
+                    .tiers
+                    .iter()
+                    .find(|t| t.tier == a.tier)
+                    .and_then(|t| t.stats.first())
+                else {
+                    continue;
+                };
+                let tier_min = stat.min.min(stat.max);
+                let tier_max = stat.min.max(stat.max);
+                if rolled >= tier_min && rolled <= tier_max {
+                    let entry = roll_thresholds.entry(a.mod_group).or_default();
+                    if rolled > tier_min {
+                        entry.push(rolled);
+                    }
+                    if rolled < tier_max {
+                        entry.push(rolled.saturating_add(1));
+                    }
+                }
             }
         }
     }
@@ -6532,7 +6890,7 @@ pub fn evaluate_copilot_step_cached(
     effective_ilvl: u8,
     div_rate: f64,
 ) -> Result<Option<CopilotStepResponse>, AppError> {
-    let roll_thresholds = collect_roll_thresholds(&copilot_req.solve_request);
+    let roll_thresholds = collect_roll_thresholds(&copilot_req.solve_request, dto);
     let (curr_key_opt, curr_defs) = encode_current_item(
         &copilot_req.live_item,
         class_spec.id,
@@ -6668,7 +7026,7 @@ pub fn evaluate_copilot_step(
     )?;
 
     let div_rate = pool.prices.divine_to_exalted.max(1.0);
-    let roll_thresholds = collect_roll_thresholds(&locked_req);
+    let roll_thresholds = collect_roll_thresholds(&locked_req, &dto);
     let desec_specs = build_desecration_specs(&copilot_req.desecration_choices, &roll_thresholds);
     let strategy_kind = copilot_req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
     let eval = solve_copilot_recommendation_for_strategy(&pool, &cfg, strategy_kind, &desec_specs)?;
@@ -7277,6 +7635,7 @@ fn format_copilot_step_response(
                     astrid_socketed: o.next_astrid_socketed,
                     has_open_augment_socket: o.next_has_open_augment_socket,
                     can_add_augment_socket: o.next_can_add_augment_socket,
+                    lock_seed: None,
                 })
             };
             let next_icon_files = if o.is_restart {
@@ -7538,8 +7897,16 @@ fn validate_current_item_roll_bounds(
                 a.mod_group, a.tier
             )));
         };
-        let lo = stat.min.min(stat.max);
-        let hi = stat.min.max(stat.max);
+        let raw_lo = stat.min.min(stat.max);
+        let raw_hi = stat.min.max(stat.max);
+        let (lo, hi) = if cur.corrupted && a.provenance != Provenance::Fractured {
+            (
+                raw_lo.min(sanctify_min_roll(raw_lo)),
+                raw_hi.max(sanctify_max_roll(raw_hi)),
+            )
+        } else {
+            (raw_lo, raw_hi)
+        };
         if rolled < lo || rolled > hi {
             return Err(AppError::BadRequest(format!(
                 "Значение ролла {rolled} для мода #{} T{} выходит за пределы каталога ({lo}..={hi}).",
@@ -7934,6 +8301,7 @@ pub fn parse_and_match_clipboard(
             astrid_socketed: start_astrid,
             has_open_augment_socket: start_usable_socket,
             can_add_augment_socket: start_can_add_socket,
+            lock_seed: None,
         })
     } else {
         None
@@ -8524,6 +8892,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -8715,6 +9086,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -8884,6 +9258,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: true,
             auto_base: false,
@@ -8959,6 +9336,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
         let locked_sel =
             select_optimal_base_and_ilvl(&locked_req, &cat, &weights, &prices, &dto).unwrap();
@@ -9015,6 +9393,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: true,
             auto_base: true,
@@ -9199,6 +9580,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -9765,6 +10149,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -9934,6 +10321,9 @@ mod tests {
                     allow_catalysing: true,
                     allow_legacy_omens: false,
                     allow_astrids_creativity: false,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     auto_ilvl: false,
                     auto_base: false,
@@ -10201,6 +10591,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -10541,6 +10934,9 @@ mod tests {
             allow_catalysing: true,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -10748,6 +11144,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let (enc_key, enc_defs) = encode_current_item(
             &cur_special,
@@ -11031,6 +11428,9 @@ mod tests {
             allow_catalysing: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: true,
             auto_base: true,
@@ -11142,6 +11542,7 @@ mod tests {
             astrid_socketed: true,
             has_open_augment_socket: false,
             can_add_augment_socket: false,
+            lock_seed: None,
         };
         let ring_err =
             encode_current_item(&cur_astrid, "Ring", "Кольца", None, &[], &HashMap::new())
@@ -11290,6 +11691,9 @@ Socket-bound: +15% increased Spell Damage (rune)
             allow_catalysing: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             auto_ilvl: false,
             auto_base: false,
@@ -12064,6 +12468,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
 
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
@@ -12313,6 +12718,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let make_opt = |diff_en: &str, diff_ru: &str, prob: f64, next_act: &str, tier: u8| {
             CopilotOutcomeOption {
@@ -12511,6 +12917,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let target_opt = CopilotOutcomeOption {
             label_en: "Rare [T1 Cast Speed]".to_owned(),
@@ -13682,6 +14089,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
         let Ok((pool_cur, _)) = build_solve_inputs_for_base_at_ilvl(
             &req_cur,
@@ -13699,5 +14107,924 @@ Socket-bound: +15% increased Spell Damage (rune)
             pool_cur.entry_bases.is_empty(),
             "keep_base with current_item=Some must emit NO white_base and NO repeatable market offers"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase2b_icons_prices_and_beyond_cap_sanctify_targets_wire_cleanly() {
+        // 1. All Phase 2 action IDs resolve iteratively to non-empty ordered icon lists.
+        let mut icons: HashMap<String, String> = HashMap::new();
+        for slug in [
+            "omen-of-putrefaction",
+            "preserved-jawbone",
+            "gnawed-jawbone",
+            "omen-of-sanctification",
+            "divine-orb",
+            "vaal-orb",
+            "omen-of-corruption",
+            "omen-of-light",
+            "orb-of-annulment",
+            "blessed-orb",
+            "hinekoras-lock",
+            "fracturing-orb",
+        ] {
+            icons.insert(slug.to_owned(), format!("{slug}.png"));
+        }
+
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "putrefaction_desecrate",
+                &["omen-of-putrefaction.png", "preserved-jawbone.png"],
+            ),
+            (
+                "sanctify_divine",
+                &["omen-of-sanctification.png", "divine-orb.png"],
+            ),
+            ("vaal_orb", &["vaal-orb.png"]),
+            (
+                "corruption_vaal_orb",
+                &["omen-of-corruption.png", "vaal-orb.png"],
+            ),
+            (
+                "lock_reject_light_annul",
+                &["omen-of-light.png", "orb-of-annulment.png"],
+            ),
+            ("lock_reject_divine", &["divine-orb.png"]),
+            ("lock_reject_reset", &["blessed-orb.png"]),
+            (
+                "lock_joint_sanctify_divine__or__vaal_orb",
+                &[
+                    "hinekoras-lock.png",
+                    "omen-of-sanctification.png",
+                    "divine-orb.png",
+                ],
+            ),
+            (
+                "lock_joint_fracturing_orb__or__annul",
+                &["hinekoras-lock.png", "fracturing-orb.png"],
+            ),
+            (
+                "lock_preview_sanctify_divine",
+                &[
+                    "hinekoras-lock.png",
+                    "omen-of-sanctification.png",
+                    "divine-orb.png",
+                ],
+            ),
+            (
+                "lock_accept_sanctify_divine",
+                &["omen-of-sanctification.png", "divine-orb.png"],
+            ),
+            (
+                "lock_accept_corruption_vaal_orb",
+                &["omen-of-corruption.png", "vaal-orb.png"],
+            ),
+        ];
+        for &(aid, want) in cases {
+            let got = resolve_action_icons_for_class(aid, "Wand", &icons, None);
+            let want_vec: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+            assert!(!got.is_empty(), "Phase 2 action `{aid}` must have icons");
+            assert_eq!(got, want_vec, "icon order mismatch for `{aid}`");
+        }
+
+        // Verify putrefaction_desecrate falls back to gnawed bone when preserved bone icon is absent.
+        let mut icons_gnawed_only = icons;
+        icons_gnawed_only.remove("preserved-jawbone");
+        assert_eq!(
+            resolve_action_icons_for_class(
+                "putrefaction_desecrate",
+                "Wand",
+                &icons_gnawed_only,
+                None
+            ),
+            vec![
+                "omen-of-putrefaction.png".to_owned(),
+                "gnawed-jawbone.png".to_owned(),
+            ]
+        );
+
+        // 2. Price mapping for all 4 Phase 2 currencies (live values + scaled fallback).
+        let mut live = poe2_market::default_fallback_prices("Standard");
+        let insert_live = |mp: &mut MarketPrices, id: &str, name: &str, cat: &str, ex: f64| {
+            mp.items.insert(
+                id.to_owned(),
+                poe2_market::CurrencyPriceEntry {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    category: cat.to_owned(),
+                    exalted_value: ex,
+                    divine_value: ex / mp.divine_to_exalted,
+                    volume: 100.0,
+                    primary_unit: None,
+                },
+            );
+        };
+        insert_live(
+            &mut live,
+            "omen-of-putrefaction",
+            "Omen of Putrefaction",
+            "Omens",
+            333.0,
+        );
+        insert_live(
+            &mut live,
+            "omen-of-sanctification",
+            "Omen of Sanctification",
+            "Omens",
+            444.0,
+        );
+        insert_live(
+            &mut live,
+            "omen-of-corruption",
+            "Omen of Corruption",
+            "Omens",
+            77.0,
+        );
+        insert_live(&mut live, "vaal-orb", "Vaal Orb", "Currency", 5.5);
+        let pt = market_to_price_table_for_class(&live, "Wand");
+        assert!((pt.omen_putrefaction - 333.0).abs() < 1e-9);
+        assert!((pt.omen_sanctification - 444.0).abs() < 1e-9);
+        assert!((pt.omen_corruption - 77.0).abs() < 1e-9);
+        assert!((pt.vaal_orb - 5.5).abs() < 1e-9);
+
+        // 3. Beyond-cap `min_roll_value` auto-enables `allow_sanctification`, sets `min_roll_class >= 1`
+        //    with `0.0` natural weight on that class, and populates `sanctify_targets` with exact bounds.
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let Some((fam, t1, stat_max)) = dto.families.iter().find_map(|f| {
+            let t = f.tiers.iter().find(|t| t.tier == 1)?;
+            let st = t.stats.first()?;
+            let hi = st.min.max(st.max);
+            (sanctify_max_roll(hi) > hi).then_some((f, t, hi))
+        }) else {
+            panic!("fallback catalog must contain a T1 mod expandable by Sanctification x1.22");
+        };
+        let beyond_target = stat_max + 1;
+        assert!(beyond_target <= sanctify_max_roll(stat_max));
+
+        let mut req: SolveRequest = match serde_json::from_str("{}") {
+            Ok(r) => r,
+            Err(e) => panic!("default SolveRequest serde failed: {e}"),
+        };
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![base.base_id];
+        req.ilvl = 82;
+        req.auto_base = false;
+        req.auto_ilvl = false;
+        req.allow_sanctification = false; // MUST auto-enable because target exceeds tier max!
+        req.allow_putrefaction = true;
+        req.allow_vaal = true;
+        req.required = vec![SolveModReqInput {
+            mod_group: fam.mod_group,
+            min_tier: t1.tier,
+            max_tier: t1.tier,
+            min_roll_value: Some(beyond_target),
+        }];
+
+        let Ok((pool, _)) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base.base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("beyond-cap Sanctification goal must build cleanly");
+        };
+        assert!(pool.allow_putrefaction);
+        assert!(pool.allow_vaal);
+        assert!(
+            pool.allow_sanctification,
+            "beyond-cap min_roll_value must auto-enable pool.allow_sanctification"
+        );
+        let goal_req = &pool.goal.required[0];
+        assert!(
+            goal_req.min_roll_class >= 1,
+            "beyond-cap goal must require min_roll_class >= 1"
+        );
+        let Some(stier) = pool
+            .families
+            .iter()
+            .find(|f| f.mod_group == fam.mod_group)
+            .and_then(|f| f.tiers.iter().find(|t| t.tier == t1.tier))
+        else {
+            panic!("solver tier missing");
+        };
+        assert_eq!(
+            stier
+                .roll_class_weights
+                .get(usize::from(goal_req.min_roll_class))
+                .copied()
+                .unwrap_or(-1.0),
+            0.0,
+            "beyond-cap roll class must have 0.0 natural weight so unsanctified rolls never satisfy GoalSpec early"
+        );
+        assert!(
+            pool.sanctify_targets.iter().any(|st| {
+                st.mod_group == fam.mod_group
+                    && st.tier == Some(t1.tier)
+                    && st.tier_roll_max == stat_max
+                    && st.target_min_roll == beyond_target
+                    && st.needs_sanctification()
+            }),
+            "pool.sanctify_targets must contain exact beyond-cap SanctifyTargetSpec"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_2_sanctify_unreachable_roll_forces_divine_and_blocks_lock_blessed() {
+        // Synthetic Wand catalog with a rerollable implicit base and a T1 Prefix mod with range `90..=109`.
+        // Target `>= 120` requires `min_pre_roll = 98` (`round(97*1.22)=118 < 120`, `round(98*1.22)=120`).
+        // A `current_item` with known explicit roll `90` (`round(90*1.22)=110 < 120`) MUST NOT be
+        // offered `sanctify_divine` directly (even with Blessed Lock reset!); it must Divine first,
+        // or return `GoalUnreachable` when the mod is Fractured (Divine unavailable).
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.truncate(1);
+        catalog.base_items[0].implicit_mods_en = vec!["(20-30)% increased Spell Damage".to_owned()];
+        catalog.mods = vec![ModRecord {
+            id: "TestSpellDmgT1".to_owned(),
+            name_en: "Test Spell Damage".to_owned(),
+            name_ru: Some("Урон от чар".to_owned()),
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_PREFIX,
+            level: 1,
+            families: vec!["TestSpellDamage".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 90,
+                max: 109,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1000,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        }];
+        catalog.essences.clear();
+        catalog.essence_mods.clear();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let mg = dto.families[0].mod_group;
+        let base_id = dto.bases[0].base_id;
+
+        let mut req: SolveRequest = match serde_json::from_str("{}") {
+            Ok(r) => r,
+            Err(e) => panic!("SolveRequest serde failed: {e}"),
+        };
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![base_id];
+        req.ilvl = 82;
+        req.auto_base = false;
+        req.auto_ilvl = false;
+        req.keep_base = true;
+        req.allow_hinekora_lock = true;
+        req.allow_sanctification = true;
+        req.required = vec![SolveModReqInput {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: Some(120),
+        }];
+        req.current_item = Some(CurrentItemInput {
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            rarity: Rarity::Rare,
+            corrupted: false,
+            mirrored: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            lock_seed: None,
+            astrid_socketed: false,
+            affixes: vec![CurrentAffixInput {
+                mod_group: mg,
+                tier: 1,
+                roll_class: 0,
+                rolled_value: Some(90),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                slot: None,
+                special: AffixSpecial::None,
+            }],
+        });
+
+        let Ok((pool, cfg)) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("roll=90 Sanctification request must build cleanly");
+        };
+        assert!(pool.has_rerollable_implicit);
+        let Ok(built) = poe2_solver::build_wand_craft_graph(&pool, &cfg) else {
+            panic!("graph build must succeed");
+        };
+        let Some(curr_key) = pool.current_item else {
+            panic!("expected pool.current_item");
+        };
+        let Some(cur_sid) = built.lookup_canonical_state(curr_key, &pool.current_item_affixes)
+        else {
+            panic!("expected current_item canonical state in built graph");
+        };
+        let start_act = built.graph.state_action_offsets[cur_sid as usize] as usize;
+        let end_act = built.graph.state_action_offsets[(cur_sid + 1) as usize] as usize;
+        let cur_action_ids: Vec<&str> = (start_act..end_act)
+            .filter_map(|i| built.action_id(i))
+            .collect();
+        assert!(
+            !cur_action_ids.contains(&"sanctify_divine"),
+            "sanctify_divine MUST NOT be offered on roll=90 (90..=97 cannot reach 120 at x1.22): {cur_action_ids:?}"
+        );
+        assert!(
+            cur_action_ids.contains(&"divine"),
+            "divine must be offered on roll=90 so solver can roll into 98..=109 before Sanctification"
+        );
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("solve must succeed via Divine -> Sanctification");
+        };
+        assert!(sol.expected_cost.is_finite() && sol.expected_cost > 0.0);
+
+        // When the mod is Fractured (Divine cannot reroll it & Sanctification is immune), it MUST be unreachable!
+        if let Some(ref mut cur) = req.current_item {
+            cur.affixes[0].provenance = Provenance::Fractured;
+        }
+        let Ok((pool_frac, cfg_frac)) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("fractured roll=90 request must build");
+        };
+        assert!(
+            matches!(
+                solve_wand_craft_min_cost_info(&pool_frac, &cfg_frac),
+                Err(poe2_solver::SolverError::GoalUnreachable)
+            ),
+            "fractured roll=90 with target >= 120 must be GoalUnreachable"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_3_sanctify_registers_min_roll_eq_tier_min_exact_probability() {
+        // Fixed rolls `4` (4..=4, target >= 5 -> 10/45) and `50` (50..=50, target >= 50 -> 24/45),
+        // plus a 3rd mod with NO min_roll bound (keeps tier with prob 1.0).
+        // Joint Sanctification hit probability = (10/45) * (24/45) = 16/135 ≈ 11.85185%, NOT GoalUnreachable!
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.truncate(1);
+        catalog.mods = vec![
+            ModRecord {
+                id: "TestPlusSkillsT1".to_owned(),
+                name_en: "Test Plus Skills".to_owned(),
+                name_ru: Some("+ к уровню умений".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 1,
+                families: vec!["TestPlusSkills".to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: "all_spell_skill_gem_level_+".to_owned(),
+                    min: 4,
+                    max: 4,
+                }],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "TestFixed50T1".to_owned(),
+                name_en: "Test Fixed 50".to_owned(),
+                name_ru: Some("Фикс 50".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 1,
+                families: vec!["TestFixed50".to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: "cast_speed_+%".to_owned(),
+                    min: 50,
+                    max: 50,
+                }],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "TestUnboundedT1".to_owned(),
+                name_en: "Test Unbounded".to_owned(),
+                name_ru: Some("Без порога".to_owned()),
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 1,
+                families: vec!["TestUnbounded".to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: "mana_regeneration_rate_+%".to_owned(),
+                    min: 10,
+                    max: 20,
+                }],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+        ];
+        catalog.essences.clear();
+        catalog.essence_mods.clear();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let find_mg = |stat_id: &str| -> u16 {
+            dto.families
+                .iter()
+                .find(|f| {
+                    f.tiers
+                        .iter()
+                        .any(|t| t.stats.iter().any(|s| s.stat_id == stat_id))
+                })
+                .map_or(0, |f| f.mod_group)
+        };
+        let mg_4 = find_mg("all_spell_skill_gem_level_+");
+        let mg_50 = find_mg("cast_speed_+%");
+        let mg_unb = find_mg("mana_regeneration_rate_+%");
+        assert!(mg_4 > 0 && mg_50 > 0 && mg_unb > 0);
+
+        let mut req: SolveRequest = match serde_json::from_str("{}") {
+            Ok(r) => r,
+            Err(e) => panic!("SolveRequest serde failed: {e}"),
+        };
+        req.item_class = Some("Wand".to_owned());
+        req.allowed_base_ids = vec![base_id];
+        req.ilvl = 82;
+        req.auto_base = false;
+        req.auto_ilvl = false;
+        req.allow_sanctification = false; // auto-enabled by `4 -> >=5`, must STILL register `50 -> >=50`!
+        req.required = vec![
+            SolveModReqInput {
+                mod_group: mg_4,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(5),
+            },
+            SolveModReqInput {
+                mod_group: mg_50,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(50),
+            },
+            SolveModReqInput {
+                mod_group: mg_unb,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+            },
+        ];
+        req.current_item = Some(CurrentItemInput {
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            rarity: Rarity::Rare,
+            corrupted: false,
+            mirrored: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            lock_seed: None,
+            astrid_socketed: false,
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: mg_4,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(4),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: None,
+                    special: AffixSpecial::None,
+                },
+                CurrentAffixInput {
+                    mod_group: mg_50,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(50),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: None,
+                    special: AffixSpecial::None,
+                },
+                CurrentAffixInput {
+                    mod_group: mg_unb,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(12),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: None,
+                    special: AffixSpecial::None,
+                },
+            ],
+        });
+
+        let Ok((pool, cfg)) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base_id,
+            Some(82),
+            &catalog,
+            &weights,
+            &prices,
+            &dto,
+        ) else {
+            panic!("fixed-roll 4 & 50 Sanctification request must build cleanly");
+        };
+        assert!(
+            pool.sanctify_targets
+                .iter()
+                .any(|st| st.mod_group == mg_50 && st.target_min_roll == 50),
+            "pool.sanctify_targets must register min_roll_value == tier_min (50 in 50..=50)"
+        );
+        let Ok(built) = poe2_solver::build_wand_craft_graph(&pool, &cfg) else {
+            panic!("graph build must succeed");
+        };
+        let Some(curr_key) = pool.current_item else {
+            panic!("expected pool.current_item");
+        };
+        let Some(cur_sid) = built.lookup_canonical_state(curr_key, &pool.current_item_affixes)
+        else {
+            panic!("expected current_item canonical state");
+        };
+        let start_act = built.graph.state_action_offsets[cur_sid as usize] as usize;
+        let end_act = built.graph.state_action_offsets[(cur_sid + 1) as usize] as usize;
+        let Some(sanc_idx) =
+            (start_act..end_act).find(|&i| built.action_id(i) == Some("sanctify_divine"))
+        else {
+            panic!("expected sanctify_divine on current_item_state");
+        };
+        let p_goal = built
+            .graph
+            .action_outcomes(&built.graph.actions[sanc_idx])
+            .iter()
+            .find(|o| o.next_state == 2) // GOAL_STATE = 2
+            .map_or(0.0, |o| o.weight);
+        let expected_p = (10.0 / 45.0) * (24.0 / 45.0);
+        assert!(
+            (p_goal - expected_p).abs() < 1e-12,
+            "expected exact joint Sanctification prob {expected_p:.8} (~11.85%), got {p_goal:.8}"
+        );
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("Sanctification with min_roll == tier_min must succeed, NOT GoalUnreachable");
+        };
+        assert!(sol.expected_cost.is_finite() && sol.expected_cost > 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_1_sanctification_exact_known_roll_singleton_98_vs_109() {
+        // Mod A has natural roll range `90..=109`, goal target `>= 120` (needs Sanctification).
+        // `current_item` with roll `98` must yield exact `1/45`; roll `109` must yield exact `13/45`
+        // (NEVER averaged to `7/45`), while `Divine Orb` re-rolls across `90..=109` in exact proportion.
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.truncate(1);
+        catalog.mods = vec![ModRecord {
+            id: "SpellDamage90To109".to_owned(),
+            name_en: "Runic".to_owned(),
+            name_ru: None,
+            domain: DOMAIN_ITEM,
+            generation_type: GEN_PREFIX,
+            level: 1,
+            families: vec!["SpellDamage".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 90,
+                max: 109,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1000,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        }];
+        catalog.essences.clear();
+        catalog.essence_mods.clear();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let mg_a = dto.families[0].mod_group;
+
+        let check_roll = |rolled: i32, expected_p: f64| {
+            let mut req: SolveRequest = match serde_json::from_str("{}") {
+                Ok(r) => r,
+                Err(e) => panic!("SolveRequest serde failed: {e}"),
+            };
+            req.item_class = Some("Wand".to_owned());
+            req.allowed_base_ids = vec![base_id];
+            req.ilvl = 82;
+            req.auto_base = false;
+            req.auto_ilvl = false;
+            req.allow_sanctification = true;
+            req.required = vec![SolveModReqInput {
+                mod_group: mg_a,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(120),
+            }];
+            req.current_item = Some(CurrentItemInput {
+                base_id: Some(base_id),
+                ilvl: Some(82),
+                rarity: Rarity::Rare,
+                corrupted: false,
+                mirrored: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: false,
+                lock_seed: None,
+                astrid_socketed: false,
+                affixes: vec![CurrentAffixInput {
+                    mod_group: mg_a,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(rolled),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: None,
+                    special: AffixSpecial::None,
+                }],
+            });
+
+            let Ok((pool, cfg)) = build_solve_inputs_for_base_at_ilvl(
+                &req,
+                base_id,
+                Some(82),
+                &catalog,
+                &weights,
+                &prices,
+                &dto,
+            ) else {
+                panic!("build_solve_inputs failed for roll {rolled}");
+            };
+            let Ok(built) = poe2_solver::build_wand_craft_graph(&pool, &cfg) else {
+                panic!("graph build failed for roll {rolled}");
+            };
+            let Some(curr_key) = pool.current_item else {
+                panic!("missing pool.current_item");
+            };
+            let Some(cur_sid) = built.lookup_canonical_state(curr_key, &pool.current_item_affixes)
+            else {
+                panic!("missing canonical state for roll {rolled}");
+            };
+            let start_act = built.graph.state_action_offsets[cur_sid as usize] as usize;
+            let end_act = built.graph.state_action_offsets[(cur_sid + 1) as usize] as usize;
+            let Some(sanc_idx) =
+                (start_act..end_act).find(|&i| built.action_id(i) == Some("sanctify_divine"))
+            else {
+                panic!("expected sanctify_divine action for roll {rolled}");
+            };
+            let p_goal = built
+                .graph
+                .action_outcomes(&built.graph.actions[sanc_idx])
+                .iter()
+                .find(|o| o.next_state == 2)
+                .map_or(0.0, |o| o.weight);
+            assert!(
+                (p_goal - expected_p).abs() < 1e-12,
+                "roll {rolled} on [90..=109] targeting >= 120: expected exact {expected_p:.10}, got {p_goal:.10}"
+            );
+            // Verify Divine Orb roll_class_weights sum to 20 (`90..=109`) with singleton weight 1.0!
+            let fam = pool.families.iter().find(|f| f.mod_group == mg_a);
+            let Some(tier) = fam.and_then(|f| f.tiers.first()) else {
+                panic!("expected tier spec for mod_group {mg_a}");
+            };
+            let w_sum: f64 = tier.roll_class_weights.iter().sum();
+            assert!(
+                (w_sum - 20.0).abs() < 1e-12,
+                "expected weight sum 20.0, got {w_sum}"
+            );
+            let cur_rc = usize::from(pool.current_item_affixes[1].roll_class);
+            assert!(
+                (tier.roll_class_weights[cur_rc] - 1.0).abs() < 1e-12,
+                "singleton roll class {cur_rc} for roll {rolled} must have exact Divine weight 1/20, got {}",
+                tier.roll_class_weights[cur_rc]
+            );
+        };
+
+        check_roll(98, 1.0 / 45.0);
+        check_roll(109, 13.0 / 45.0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_2_sanctification_optional_kofn_does_not_override_required_threshold() {
+        // Codex's exact case:
+        // Mod A (`90..=109`, current roll `100`), Mod B (`10..=20`, tier-only).
+        // Goal: `required: [A >= 105]`, `groups: [1-of(A >= 115, B)]`.
+        // - With B already present: Sanctification only needs `A >= 105` -> exact `18/45` (NOT `8/45`!).
+        // - Without B present: Sanctification needs `A >= 115` -> exact `8/45`!
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.truncate(1);
+        catalog.mods = vec![
+            ModRecord {
+                id: "ModA90To109".to_owned(),
+                name_en: "Runic".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 1,
+                families: vec!["SpellDamage".to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 90,
+                    max: 109,
+                }],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "ModBCastSpeed".to_owned(),
+                name_en: "of Finesse".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 1,
+                families: vec!["CastSpeed".to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: "cast_speed_+%".to_owned(),
+                    min: 10,
+                    max: 20,
+                }],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+        ];
+        catalog.essences.clear();
+        catalog.essence_mods.clear();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let find_mg = |stat_id: &str| -> u16 {
+            dto.families
+                .iter()
+                .find(|f| {
+                    f.tiers
+                        .iter()
+                        .any(|t| t.stats.iter().any(|s| s.stat_id == stat_id))
+                })
+                .map_or(0, |f| f.mod_group)
+        };
+        let mg_a = find_mg("spell_damage_+%");
+        let mg_b = find_mg("cast_speed_+%");
+        assert!(mg_a > 0 && mg_b > 0);
+
+        let eval_case = |include_b: bool, expected_p: f64| {
+            let mut req: SolveRequest = match serde_json::from_str("{}") {
+                Ok(r) => r,
+                Err(e) => panic!("SolveRequest serde failed: {e}"),
+            };
+            req.item_class = Some("Wand".to_owned());
+            req.allowed_base_ids = vec![base_id];
+            req.ilvl = 82;
+            req.auto_base = false;
+            req.auto_ilvl = false;
+            req.allow_sanctification = true;
+            req.required = vec![SolveModReqInput {
+                mod_group: mg_a,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(105),
+            }];
+            req.groups = vec![SolveGroupReqInput {
+                required_count: 1,
+                requirements: vec![
+                    SolveModReqInput {
+                        mod_group: mg_a,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_value: Some(115),
+                    },
+                    SolveModReqInput {
+                        mod_group: mg_b,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_value: None,
+                    },
+                ],
+            }];
+            let mut affixes = vec![CurrentAffixInput {
+                mod_group: mg_a,
+                tier: 1,
+                roll_class: 0,
+                rolled_value: Some(100),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                slot: None,
+                special: AffixSpecial::None,
+            }];
+            if include_b {
+                affixes.push(CurrentAffixInput {
+                    mod_group: mg_b,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(15),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: None,
+                    special: AffixSpecial::None,
+                });
+            }
+            req.current_item = Some(CurrentItemInput {
+                base_id: Some(base_id),
+                ilvl: Some(82),
+                rarity: Rarity::Rare,
+                corrupted: false,
+                mirrored: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: false,
+                lock_seed: None,
+                astrid_socketed: false,
+                affixes,
+            });
+
+            let Ok((pool, cfg)) = build_solve_inputs_for_base_at_ilvl(
+                &req,
+                base_id,
+                Some(82),
+                &catalog,
+                &weights,
+                &prices,
+                &dto,
+            ) else {
+                panic!("build_solve_inputs failed (include_b={include_b})");
+            };
+            let Ok(built) = poe2_solver::build_wand_craft_graph(&pool, &cfg) else {
+                panic!("graph build failed (include_b={include_b})");
+            };
+            let Some(curr_key) = pool.current_item else {
+                panic!("missing pool.current_item");
+            };
+            let Some(cur_sid) = built.lookup_canonical_state(curr_key, &pool.current_item_affixes)
+            else {
+                panic!("missing canonical state (include_b={include_b})");
+            };
+            let start_act = built.graph.state_action_offsets[cur_sid as usize] as usize;
+            let end_act = built.graph.state_action_offsets[(cur_sid + 1) as usize] as usize;
+            let Some(sanc_idx) =
+                (start_act..end_act).find(|&i| built.action_id(i) == Some("sanctify_divine"))
+            else {
+                panic!("expected sanctify_divine action (include_b={include_b})");
+            };
+            let p_goal = built
+                .graph
+                .action_outcomes(&built.graph.actions[sanc_idx])
+                .iter()
+                .find(|o| o.next_state == 2)
+                .map_or(0.0, |o| o.weight);
+            assert!(
+                (p_goal - expected_p).abs() < 1e-12,
+                "include_b={include_b}: expected exact Sanctification prob {expected_p:.10}, got {p_goal:.10}"
+            );
+        };
+
+        eval_case(true, 18.0 / 45.0);
+        eval_case(false, 8.0 / 45.0);
     }
 }

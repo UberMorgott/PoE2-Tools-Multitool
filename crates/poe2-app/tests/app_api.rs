@@ -635,7 +635,8 @@ Item Level: 82\r\n\
         solved_off["report"]["neural_stats"]
     );
 
-    // 8. Impossible fixed-roll min_roll_value (e.g. >= 6 on fixed +5 Lightning) -> 422 localized Russian error.
+    // 8. Impossible fixed-roll min_roll_value (e.g. >= 7 on fixed +5 Lightning, exceeding even
+    //    Omen of Sanctification x1.22 cap of 6) -> 422 localized Russian error.
     let impossible_resp = client
         .post(format!("{base}/api/solve"))
         .header("X-Session-Token", &token)
@@ -643,7 +644,7 @@ Item Level: 82\r\n\
             "allowed_base_ids": [catalog["bases"][5]["base_id"]],
             "ilvl": 82,
             "required": [
-                { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": 6 }
+                { "mod_group": lightning_lvl["mod_group"], "min_tier": 1, "max_tier": 1, "min_roll_value": 7 }
             ],
             "groups": [],
             "budget": 50.0,

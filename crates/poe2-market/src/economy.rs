@@ -294,6 +294,12 @@ const FALLBACK_PRICE_ROWS: &[(&str, &str, &str, FallbackQuote)] = &[
         FallbackQuote::ExAt120(1.0),
     ),
     (
+        "vaal-orb",
+        "Vaal Orb",
+        "Currency",
+        FallbackQuote::ExAt120(2.0),
+    ),
+    (
         "artificers-orb",
         "Artificer's Orb",
         "Currency",
@@ -508,6 +514,24 @@ const FALLBACK_PRICE_ROWS: &[(&str, &str, &str, FallbackQuote)] = &[
         "Omen of Dextral Alchemy",
         "Omens",
         FallbackQuote::ExAt120(25.0),
+    ),
+    (
+        "omen-of-putrefaction",
+        "Omen of Putrefaction",
+        "Omens",
+        FallbackQuote::ExAt120(120.0),
+    ),
+    (
+        "omen-of-sanctification",
+        "Omen of Sanctification",
+        "Omens",
+        FallbackQuote::ExAt120(180.0),
+    ),
+    (
+        "omen-of-corruption",
+        "Omen of Corruption",
+        "Omens",
+        FallbackQuote::ExAt120(40.0),
     ),
     (
         "essence-of-the-abyss",

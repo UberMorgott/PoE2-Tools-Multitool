@@ -143,6 +143,9 @@ const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
 const allowLegacy = ref(false);
 const allowAstridsCreativity = ref(false);
+const allowPutrefaction = ref(false);
+const allowSanctification = ref(false);
+const allowVaal = ref(false);
 const keepBase = ref(false);
 const useNeuralGuide = ref(true);
 const ruleProfile = ref<RuleProfile>('Patch05');
@@ -933,6 +936,9 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     allow_whittling: allowWhittling.value,
     allow_legacy: allowLegacy.value,
     allow_astrids_creativity: allowAstridsCreativity.value,
+    allow_putrefaction: allowPutrefaction.value,
+    allow_sanctification: allowSanctification.value,
+    allow_vaal: allowVaal.value,
     keep_base: keepBase.value,
     use_neural_guide: useNeuralGuide.value,
     rule_profile: ruleProfile.value,
@@ -974,6 +980,9 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   allowWhittling.value = Boolean(draft.allow_whittling);
   allowLegacy.value = Boolean(draft.allow_legacy);
   allowAstridsCreativity.value = Boolean(draft.allow_astrids_creativity);
+  allowPutrefaction.value = Boolean(draft.allow_putrefaction);
+  allowSanctification.value = Boolean(draft.allow_sanctification);
+  allowVaal.value = Boolean(draft.allow_vaal);
   keepBase.value = Boolean(draft.keep_base);
   useNeuralGuide.value =
     typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : true;
@@ -1310,6 +1319,9 @@ watch(
     allowWhittling,
     allowLegacy,
     allowAstridsCreativity,
+    allowPutrefaction,
+    allowSanctification,
+    allowVaal,
     keepBase,
     useNeuralGuide,
     ruleProfile,
@@ -1868,6 +1880,9 @@ function buildSolveRequest(): SolveRequest {
     allow_catalysing: allowCatalysing.value,
     allow_legacy_omens: allowLegacy.value,
     allow_astrids_creativity: allowAstridsCreativity.value && isAstridSocketableClass.value,
+    allow_putrefaction: allowPutrefaction.value,
+    allow_sanctification: allowSanctification.value,
+    allow_vaal: allowVaal.value,
     keep_base: keepBase.value,
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
@@ -3296,6 +3311,21 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy). По умолчанию выключено."
                 >
                   <input v-model="allowLegacy" type="checkbox" /> Legacy-омены (Homogenising / Greater Annul)
+                </label>
+                <label
+                  title="Omen of Putrefaction: заменяет все нерасколотые моды редкого предмета на до 6 нераскрытых обычных модов (3P+3S) и оскверняет предмет (Corrupt)."
+                >
+                  <input v-model="allowPutrefaction" type="checkbox" /> Предзн. разложения (Putrefaction)
+                </label>
+                <label
+                  title="Omen of Sanctification + Divine Orb: масштабирует роллы нерасколотых модов на ×0.78–1.22 (расколотые защищены) и навсегда блокирует предмет (Corrupt)."
+                >
+                  <input v-model="allowSanctification" type="checkbox" /> Освящение (Sanctification ×0.78–1.22)
+                </label>
+                <label
+                  title="Сфера Ваал (и Предзнаменование осквернения при включённых Legacy-оменах): терминальное осквернение редкого предмета."
+                >
+                  <input v-model="allowVaal" type="checkbox" /> Сфера Ваал (Corrupt)
                 </label>
                 <label
                   title="Запрещает заменять базу на новую при неудачном исходе — крафтить текущую базу до конца (для дорогих 2-сокетных или расколотых баз)."

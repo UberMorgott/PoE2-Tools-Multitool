@@ -3834,6 +3834,18 @@ async fn handle_simulator_test_strategy(
     if !req.allow_catalysing {
         req.solve_request.allow_catalysing = false;
     }
+    if !req.allow_hinekora_lock {
+        req.solve_request.allow_hinekora_lock = false;
+    }
+    if req.allow_putrefaction {
+        req.solve_request.allow_putrefaction = true;
+    }
+    if req.allow_sanctification {
+        req.solve_request.allow_sanctification = true;
+    }
+    if req.allow_vaal {
+        req.solve_request.allow_vaal = true;
+    }
     // Fast cached path: reuse `cached.built` + `cached.policies[strategy_kind]` + self-contained
     // `cached.data_snapshot` directly without rebuilding/re-solving the graph.
     // `SingleTrace` stays permit-free; parallel `Batch` acquires `solve_semaphore` so a 200-run
@@ -5807,6 +5819,10 @@ mod trade_preview_tests {
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
             keep_base: false,
             allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
         };
         let single_out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -5826,6 +5842,10 @@ mod trade_preview_tests {
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
             keep_base: false,
             allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
         };
         let mut batch_handle = tokio::spawn(handle_simulator_test_strategy(
             State(Arc::clone(&state)),

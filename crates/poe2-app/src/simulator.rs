@@ -25,8 +25,9 @@ use crate::catalog_bridge::{
     craft_currency_slug_for_class, find_item_class_spec, item_class_supports_astrid,
     item_class_supports_catalysing, item_class_supports_lich_omens,
     market_to_price_table_for_class, min_roll_class_for_threshold, normalize_currency_key,
-    resolve_action_icons_for_class, roll_class_for_value, scaled_default_white_base_price_ex,
-    select_optimal_base_and_ilvl, validate_global_required_structure,
+    resolve_action_icons_for_class, roll_class_for_value, sanctify_max_roll, sanctify_min_roll,
+    scaled_default_white_base_price_ex, select_optimal_base_and_ilvl,
+    validate_global_required_structure,
 };
 use crate::error::AppError;
 
@@ -89,7 +90,7 @@ mod serde_u64_string {
 }
 
 /// Optional variant of [`serde_u64_string`] for `Option<u64>` request/response fields.
-mod serde_opt_u64_string {
+pub(crate) mod serde_opt_u64_string {
     use std::fmt;
 
     use serde::de::{self, Visitor};
@@ -170,6 +171,14 @@ pub struct SimActionsRequest {
     pub allow_desecration: bool,
     #[serde(default = "default_true")]
     pub allow_catalysing: bool,
+    #[serde(default = "default_true")]
+    pub allow_hinekora_lock: bool,
+    #[serde(default)]
+    pub allow_putrefaction: bool,
+    #[serde(default)]
+    pub allow_sanctification: bool,
+    #[serde(default)]
+    pub allow_vaal: bool,
     #[serde(default)]
     pub keep_base: bool,
     #[serde(default)]
@@ -285,6 +294,14 @@ pub struct SimStepRequest {
     pub allow_desecration: bool,
     #[serde(default = "default_true")]
     pub allow_catalysing: bool,
+    #[serde(default = "default_true")]
+    pub allow_hinekora_lock: bool,
+    #[serde(default)]
+    pub allow_putrefaction: bool,
+    #[serde(default)]
+    pub allow_sanctification: bool,
+    #[serde(default)]
+    pub allow_vaal: bool,
     #[serde(default)]
     pub keep_base: bool,
     #[serde(default)]
@@ -325,6 +342,7 @@ pub enum SimStrategyMode {
 
 /// Request body for `POST /api/simulator/test-strategy`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SimStrategyRequest {
     pub solve_request: SolveRequest,
     #[serde(default)]
@@ -341,6 +359,14 @@ pub struct SimStrategyRequest {
     pub keep_base: bool,
     #[serde(default = "default_true")]
     pub allow_catalysing: bool,
+    #[serde(default = "default_true")]
+    pub allow_hinekora_lock: bool,
+    #[serde(default)]
+    pub allow_putrefaction: bool,
+    #[serde(default)]
+    pub allow_sanctification: bool,
+    #[serde(default)]
+    pub allow_vaal: bool,
 }
 
 /// Aggregated spend for a single base currency or market offer during strategy simulation.
@@ -365,6 +391,8 @@ pub struct SimTraceStep {
     pub step_cost_ex: f64,
     pub cumulative_cost_ex: f64,
     pub rarity: Rarity,
+    #[serde(default)]
+    pub corrupted: bool,
     pub affix_lines: Vec<SimAffixLine>,
     pub is_goal: bool,
     pub is_restart: bool,
@@ -534,6 +562,7 @@ struct ItemFingerprint {
     base_id: u16,
     ilvl: u8,
     rarity: u8,
+    unveil_slot: u8,
     affixes: Vec<AffixFingerprint>,
 }
 
@@ -713,6 +742,10 @@ struct SimFlags {
     allow_fracturing: bool,
     allow_desecration: bool,
     allow_catalysing: bool,
+    allow_hinekora_lock: bool,
+    allow_putrefaction: bool,
+    allow_sanctification: bool,
+    allow_vaal: bool,
     keep_base: bool,
 }
 
@@ -822,6 +855,9 @@ fn build_sim_context(
     let ilvl = current_item.ilvl.or(ilvl_opt).unwrap_or(82).clamp(1, 100);
 
     // Construct a lightweight dummy SolveRequest strictly for goal validation & thresholds reuse.
+    // Forward `current_item` so `collect_roll_thresholds` produces the exact same per-family
+    // roll-class index scale (including singleton `current_item` roll buckets under
+    // Sanctification) as `catalog_bridge::build_base_families_and_essences`.
     let threshold_req = SolveRequest {
         item_class: Some(class_spec.id.to_owned()),
         allowed_base_keys: Vec::new(),
@@ -829,7 +865,7 @@ fn build_sim_context(
         ilvl,
         required: goal_required.to_vec(),
         groups: goal_groups.to_vec(),
-        current_item: None,
+        current_item: Some(current_item.clone()),
         entry_offers: Vec::new(),
         budget: 25.0,
         budget_unit: "div".to_owned(),
@@ -842,10 +878,13 @@ fn build_sim_context(
         allow_fracturing: flags.allow_fracturing,
         allow_desecration: flags.allow_desecration,
         rule_profile: flags.rule_profile,
-        allow_hinekora_lock: false,
+        allow_hinekora_lock: flags.allow_hinekora_lock,
         allow_catalysing: flags.allow_catalysing && item_class_supports_catalysing(class_spec.id),
         allow_legacy_omens: flags.allow_legacy_omens,
         allow_astrids_creativity: flags.allow_astrids_creativity,
+        allow_putrefaction: flags.allow_putrefaction,
+        allow_sanctification: flags.allow_sanctification,
+        allow_vaal: flags.allow_vaal,
         keep_base: flags.keep_base,
         auto_ilvl: false,
         auto_base: false,
@@ -906,7 +945,8 @@ fn build_sim_context(
     let mut s_cnt = 0usize;
     let mut mark_cnt = 0usize;
     let mut fractured_cnt = 0usize;
-    let mut pending_desecrate_cnt = 0usize;
+    let mut non_putrefaction_pending_cnt = 0usize;
+    let mut putrefaction_pending_cnt = 0usize;
     let mut desecrated_cnt = 0usize;
     let mut crafted_cnt = 0usize;
     let mut seen_families: HashSet<u16> = HashSet::with_capacity(current_item.affixes.len());
@@ -943,11 +983,19 @@ fn build_sim_context(
                     .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
                     .and_then(|t| t.stats.first())
                     .map(|st| (st.min.min(st.max), st.min.max(st.max)));
-                let Some((lo, hi)) = bounds else {
+                let Some((raw_lo, raw_hi)) = bounds else {
                     return Err(AppError::BadRequest(format!(
                         "Для мода #{} T{} не задан числовой диапазон ролла, но передано значение {rolled}.",
                         a.mod_group, a.tier
                     )));
+                };
+                let (lo, hi) = if current_item.corrupted && a.provenance != Provenance::Fractured {
+                    (
+                        raw_lo.min(sanctify_min_roll(raw_lo)),
+                        raw_hi.max(sanctify_max_roll(raw_hi)),
+                    )
+                } else {
+                    (raw_lo, raw_hi)
                 };
                 if rolled < lo || rolled > hi {
                     return Err(AppError::BadRequest(format!(
@@ -986,14 +1034,18 @@ fn build_sim_context(
                 AffixSpecial::MarkOfAbyssalLord => {
                     mark_cnt += 1;
                 }
-                AffixSpecial::PendingDesecrate { .. } => {
+                AffixSpecial::PendingDesecrate { bone, .. } => {
                     if a.provenance == Provenance::Fractured {
                         return Err(AppError::BadRequest(
                             "Нераскрытый мод Бездны (PendingDesecrate) не может быть расколотым."
                                 .to_owned(),
                         ));
                     }
-                    pending_desecrate_cnt += 1;
+                    if bone == BoneTier::Putrefaction {
+                        putrefaction_pending_cnt += 1;
+                    } else {
+                        non_putrefaction_pending_cnt += 1;
+                    }
                 }
                 AffixSpecial::None => {}
             }
@@ -1013,6 +1065,7 @@ fn build_sim_context(
             AffixSlot::Suffix => s_cnt += 1,
         }
     }
+    let pending_desecrate_cnt = non_putrefaction_pending_cnt + putrefaction_pending_cnt;
     if mark_cnt > 1 {
         return Err(AppError::BadRequest(format!(
             "Предмет может содержать не более 1 Метки Владыки Бездны (передано: {mark_cnt})."
@@ -1023,10 +1076,17 @@ fn build_sim_context(
             "Предмет может содержать не более 1 расколотого мода (передано: {fractured_cnt})."
         )));
     }
-    if pending_desecrate_cnt > 1 {
+    if non_putrefaction_pending_cnt > 1 {
         return Err(AppError::BadRequest(format!(
-            "Предмет может содержать не более 1 нераскрытого мода Бездны (передано: {pending_desecrate_cnt})."
+            "Предмет может содержать не более 1 нераскрытого мода Бездны (передано: {non_putrefaction_pending_cnt})."
         )));
+    }
+    if putrefaction_pending_cnt > 0 && (!current_item.corrupted || non_putrefaction_pending_cnt > 0)
+    {
+        return Err(AppError::BadRequest(
+            "Нераскрытые слоты Разложения (Putrefaction) допустимы только на осквернённом редком предмете."
+                .to_owned(),
+        ));
     }
     if pending_desecrate_cnt > 0 && current_item.rarity != Rarity::Rare {
         return Err(AppError::BadRequest(format!(
@@ -1034,7 +1094,7 @@ fn build_sim_context(
             current_item.rarity
         )));
     }
-    if desecrated_cnt > 1 {
+    if desecrated_cnt > 1 && !current_item.corrupted {
         return Err(AppError::BadRequest(format!(
             "Предмет может содержать не более 1 мода Бездны (передано: {desecrated_cnt})."
         )));
@@ -1230,7 +1290,11 @@ impl SimContext {
         !Self::is_affix_locked(a) && !Self::is_affix_desecrated(a)
     }
 
-    fn item_fingerprint(&self, item: &CurrentItemInput) -> ItemFingerprint {
+    fn item_fingerprint_for_slot(
+        &self,
+        item: &CurrentItemInput,
+        unveil_slot: AffixSlot,
+    ) -> ItemFingerprint {
         let mut affixes: Vec<AffixFingerprint> = item
             .affixes
             .iter()
@@ -1261,6 +1325,7 @@ impl SimContext {
             base_id: self.base_id,
             ilvl: self.ilvl,
             rarity: rarity_code(item.rarity),
+            unveil_slot: slot_code(unveil_slot),
             affixes,
         }
     }
@@ -1398,17 +1463,27 @@ impl SimContext {
             .collect()
     }
 
+    fn find_pending_desecrate_on_side(
+        &self,
+        item: &CurrentItemInput,
+        side: Option<AffixSlot>,
+    ) -> Option<(usize, AffixSlot, BoneTier, LichTarget)> {
+        item.affixes.iter().enumerate().find_map(|(i, a)| {
+            if let AffixSpecial::PendingDesecrate { bone, lich } = a.special {
+                let slot = self.affix_slot(a);
+                if side.is_none_or(|want| slot == want) {
+                    return Some((i, slot, bone, lich));
+                }
+            }
+            None
+        })
+    }
+
     fn find_pending_desecrate(
         &self,
         item: &CurrentItemInput,
     ) -> Option<(usize, AffixSlot, BoneTier, LichTarget)> {
-        item.affixes.iter().enumerate().find_map(|(i, a)| {
-            if let AffixSpecial::PendingDesecrate { bone, lich } = a.special {
-                Some((i, self.affix_slot(a), bone, lich))
-            } else {
-                None
-            }
-        })
+        self.find_pending_desecrate_on_side(item, None)
     }
 
     fn find_removable_mark(&self, item: &CurrentItemInput) -> Option<(usize, AffixSlot)> {
@@ -1541,6 +1616,7 @@ impl SimContext {
             return Vec::new();
         }
         let min_lvl = bone.min_mod_level();
+        let is_putrefaction = bone == BoneTier::Putrefaction;
         let sc = slot_code(side);
         let excl = self.present_exclusion_set(item_after_strip);
         let mut out = Vec::new();
@@ -1561,7 +1637,15 @@ impl SimContext {
             let mut fam_lich = LichTarget::None;
             let mut tiers = Vec::new();
             for t in &fam.tiers {
-                if t.ilvl_req > self.ilvl || t.desecration_weight <= 0.0 {
+                let w = if is_putrefaction {
+                    t.weight
+                } else {
+                    t.desecration_weight
+                };
+                if t.ilvl_req > self.ilvl || w <= 0.0 {
+                    continue;
+                }
+                if is_putrefaction && t.lich_target != LichTarget::None {
                     continue;
                 }
                 if min_lvl > 0
@@ -1570,17 +1654,40 @@ impl SimContext {
                 {
                     continue;
                 }
-                total_w += t.desecration_weight;
-                if t.lich_target != LichTarget::None && fam_lich == LichTarget::None {
+                total_w += w;
+                if !is_putrefaction
+                    && t.lich_target != LichTarget::None
+                    && fam_lich == LichTarget::None
+                {
                     fam_lich = t.lich_target;
                 }
-                tiers.push((t.tier, t.ilvl_req, t.desecration_weight));
+                tiers.push((t.tier, t.ilvl_req, w));
             }
             if total_w > 0.0 && !tiers.is_empty() {
                 out.push((fam.mod_group, total_w, fam_lich, tiers));
             }
         }
         out
+    }
+
+    fn putrefaction_pending_slots_on_side(
+        &self,
+        item_preserved: &CurrentItemInput,
+        side: AffixSlot,
+    ) -> usize {
+        let (p_cnt, s_cnt) = self.slot_counts(item_preserved);
+        let occupied = match side {
+            AffixSlot::Prefix => p_cnt,
+            AffixSlot::Suffix => s_cnt,
+        };
+        let open = 3usize.saturating_sub(occupied);
+        if open == 0 {
+            return 0;
+        }
+        let available = self
+            .eligible_desecration_families(item_preserved, side, BoneTier::Putrefaction)
+            .len();
+        open.min(available)
     }
 
     fn has_desec_mods_for_side(
@@ -1767,6 +1874,7 @@ impl SimContext {
                     BoneTier::Gnawed => "Обглоданная",
                     BoneTier::Preserved => "Сохранившаяся",
                     BoneTier::Ancient => "Древняя",
+                    BoneTier::Putrefaction => "Разложение",
                 };
                 let lich_suffix = match lich {
                     LichTarget::None => "",
@@ -1925,6 +2033,22 @@ enum ParsedSimAction {
     Fracturing {
         cost_ex: f64,
     },
+    Divine {
+        cost_ex: f64,
+    },
+    BlessedReset {
+        cost_ex: f64,
+    },
+    PutrefactionDesecrate {
+        cost_ex: f64,
+    },
+    SanctifyDivine {
+        cost_ex: f64,
+    },
+    VaalOrb {
+        with_omen_corruption: bool,
+        cost_ex: f64,
+    },
     ApplyBone {
         bone: BoneTier,
         side: Option<AffixSlot>,
@@ -1935,6 +2059,7 @@ enum ParsedSimAction {
     },
     RevealWell {
         with_echo: bool,
+        side: Option<AffixSlot>,
         cost_ex: f64,
     },
     Essence {
@@ -1946,6 +2071,11 @@ enum ParsedSimAction {
     },
     SocketAstrid {
         needs_artificer: bool,
+        cost_ex: f64,
+    },
+    HinekoraLockPreview {
+        inner_ids: Vec<String>,
+        inner_actions: Vec<Self>,
         cost_ex: f64,
     },
 }
@@ -1970,7 +2100,10 @@ enum AnnulMode {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedSimAction)> {
+fn build_all_sim_actions(
+    ctx: &SimContext,
+    item_locked: bool,
+) -> Vec<(String, &'static str, ParsedSimAction)> {
     let p = &ctx.prices;
     let mut list: Vec<(String, &'static str, ParsedSimAction)> = Vec::with_capacity(64);
 
@@ -2150,6 +2283,19 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
             cost_ex: p.alchemy,
             en: "Orb of Alchemy",
             ru: "Сфера алхимии",
+        },
+    ));
+    list.push((
+        "divine".to_owned(),
+        CAT_BASE_ORBS,
+        ParsedSimAction::Divine { cost_ex: p.divine },
+    ));
+    list.push((
+        "vaal_orb".to_owned(),
+        CAT_BASE_ORBS,
+        ParsedSimAction::VaalOrb {
+            with_omen_corruption: false,
+            cost_ex: p.vaal_orb,
         },
     ));
     list.push((
@@ -2620,11 +2766,46 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
             }
         }
     }
+    let putr_bone_cost = if ctx.ilvl <= 64
+        && p.gnawed_bone.is_finite()
+        && p.gnawed_bone >= 0.0
+        && p.gnawed_bone < p.abyssal_bone
+    {
+        p.gnawed_bone
+    } else {
+        p.abyssal_bone
+    };
+    list.push((
+        "putrefaction_desecrate".to_owned(),
+        CAT_ABYSS,
+        ParsedSimAction::PutrefactionDesecrate {
+            cost_ex: p.omen_putrefaction + putr_bone_cost,
+        },
+    ));
     list.push((
         "reveal_well".to_owned(),
         CAT_ABYSS,
         ParsedSimAction::RevealWell {
             with_echo: false,
+            side: None,
+            cost_ex: 0.0,
+        },
+    ));
+    list.push((
+        "reveal_well_prefix".to_owned(),
+        CAT_ABYSS,
+        ParsedSimAction::RevealWell {
+            with_echo: false,
+            side: Some(AffixSlot::Prefix),
+            cost_ex: 0.0,
+        },
+    ));
+    list.push((
+        "reveal_well_suffix".to_owned(),
+        CAT_ABYSS,
+        ParsedSimAction::RevealWell {
+            with_echo: false,
+            side: Some(AffixSlot::Suffix),
             cost_ex: 0.0,
         },
     ));
@@ -2633,6 +2814,25 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
         CAT_ABYSS,
         ParsedSimAction::RevealWell {
             with_echo: true,
+            side: None,
+            cost_ex: p.omen_abyssal_echoes,
+        },
+    ));
+    list.push((
+        "abyssal_echoes_reveal_prefix".to_owned(),
+        CAT_ABYSS,
+        ParsedSimAction::RevealWell {
+            with_echo: true,
+            side: Some(AffixSlot::Prefix),
+            cost_ex: p.omen_abyssal_echoes,
+        },
+    ));
+    list.push((
+        "abyssal_echoes_reveal_suffix".to_owned(),
+        CAT_ABYSS,
+        ParsedSimAction::RevealWell {
+            with_echo: true,
+            side: Some(AffixSlot::Suffix),
             cost_ex: p.omen_abyssal_echoes,
         },
     ));
@@ -2676,7 +2876,55 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
         }
     }
 
-    // 5. Special (Astrid's Creativity)
+    // 5. Special (Astrid's Creativity, Sanctification, Omen of Corruption, Lock Blessed Reset)
+    list.push((
+        "sanctify_divine".to_owned(),
+        CAT_SPECIAL,
+        ParsedSimAction::SanctifyDivine {
+            cost_ex: p.omen_sanctification + p.divine,
+        },
+    ));
+    list.push((
+        "corruption_vaal_orb".to_owned(),
+        CAT_SPECIAL,
+        ParsedSimAction::VaalOrb {
+            with_omen_corruption: true,
+            cost_ex: p.omen_corruption + p.vaal_orb,
+        },
+    ));
+    list.push((
+        "lock_reject_reset".to_owned(),
+        CAT_SPECIAL,
+        ParsedSimAction::BlessedReset {
+            cost_ex: p.blessed_orb,
+        },
+    ));
+    if ctx.flags.allow_hinekora_lock && p.hinekoras_lock.is_finite() && p.hinekoras_lock > 0.0 {
+        const LOCK_PREVIEW_CANDIDATES: [&str; 6] = [
+            "fracturing_orb",
+            "annul",
+            "chaos",
+            "exalt",
+            "sanctify_divine",
+            "vaal_orb",
+        ];
+        let lock_preview_cost_ex = if item_locked { 0.0 } else { p.hinekoras_lock };
+        let mut lock_entries = Vec::with_capacity(LOCK_PREVIEW_CANDIDATES.len());
+        for cand_id in LOCK_PREVIEW_CANDIDATES {
+            if let Some((_, _, inner_parsed)) = list.iter().find(|(aid, _, _)| aid == cand_id) {
+                lock_entries.push((
+                    format!("hinekora_lock_{cand_id}"),
+                    CAT_SPECIAL,
+                    ParsedSimAction::HinekoraLockPreview {
+                        inner_ids: vec![cand_id.to_owned()],
+                        inner_actions: vec![inner_parsed.clone()],
+                        cost_ex: lock_preview_cost_ex,
+                    },
+                ));
+            }
+        }
+        list.extend(lock_entries);
+    }
     list.push((
         "socket_astrids_creativity".to_owned(),
         CAT_SPECIAL,
@@ -2697,6 +2945,7 @@ fn build_all_sim_actions(ctx: &SimContext) -> Vec<(String, &'static str, ParsedS
     list
 }
 
+#[allow(clippy::too_many_lines)]
 fn action_display_meta(
     action: &ParsedSimAction,
     white_base_price_ex: f64,
@@ -2739,17 +2988,60 @@ fn action_display_meta(
             "Раскалывающая сфера".to_owned(),
             *cost_ex,
         ),
-        ParsedSimAction::RevealWell { with_echo, cost_ex } => {
+        ParsedSimAction::Divine { cost_ex } => (
+            "Divine Orb".to_owned(),
+            "Божественная сфера".to_owned(),
+            *cost_ex,
+        ),
+        ParsedSimAction::BlessedReset { cost_ex } => (
+            "Blessed Orb (Reset Lock)".to_owned(),
+            "Благодатная сфера (Сброс Пряди)".to_owned(),
+            *cost_ex,
+        ),
+        ParsedSimAction::PutrefactionDesecrate { cost_ex } => (
+            "Omen of Putrefaction + Abyssal Bone".to_owned(),
+            "Предзнаменование разложения + Кость Бездны".to_owned(),
+            *cost_ex,
+        ),
+        ParsedSimAction::SanctifyDivine { cost_ex } => (
+            "Omen of Sanctification + Divine Orb".to_owned(),
+            "Предзнаменование освящения + Божественная сфера".to_owned(),
+            *cost_ex,
+        ),
+        ParsedSimAction::VaalOrb {
+            with_omen_corruption,
+            cost_ex,
+        } => {
+            if *with_omen_corruption {
+                (
+                    "Omen of Corruption + Vaal Orb".to_owned(),
+                    "Предзнаменование осквернения + Сфера Ваал".to_owned(),
+                    *cost_ex,
+                )
+            } else {
+                ("Vaal Orb".to_owned(), "Сфера Ваал".to_owned(), *cost_ex)
+            }
+        }
+        ParsedSimAction::RevealWell {
+            with_echo,
+            side,
+            cost_ex,
+        } => {
+            let (side_en, side_ru) = match side {
+                Some(AffixSlot::Prefix) => (" (Prefix)", " (Префикс)"),
+                Some(AffixSlot::Suffix) => (" (Suffix)", " (Суффикс)"),
+                None => ("", ""),
+            };
             if *with_echo {
                 (
-                    "Omen of Abyssal Echoes + Well of Souls".to_owned(),
-                    "Предзн. эха Бездны + Колодец душ".to_owned(),
+                    format!("Omen of Abyssal Echoes + Well of Souls{side_en}"),
+                    format!("Предзн. эха Бездны + Колодец душ{side_ru}"),
                     *cost_ex,
                 )
             } else {
                 (
-                    "Reveal at Well of Souls".to_owned(),
-                    "Раскрыть в Колодце душ".to_owned(),
+                    format!("Reveal at Well of Souls{side_en}"),
+                    format!("Раскрыть в Колодце душ{side_ru}"),
                     *cost_ex,
                 )
             }
@@ -2772,6 +3064,32 @@ fn action_display_meta(
                 )
             }
         }
+        ParsedSimAction::HinekoraLockPreview {
+            inner_actions,
+            cost_ex,
+            ..
+        } => {
+            let mut ens = Vec::with_capacity(inner_actions.len());
+            let mut rus = Vec::with_capacity(inner_actions.len());
+            for inner in inner_actions {
+                let (e, r, _) = action_display_meta(inner, white_base_price_ex);
+                ens.push(e);
+                rus.push(r);
+            }
+            if inner_actions.len() == 1 {
+                (
+                    format!("Hinekora's Lock → {}", ens[0]),
+                    format!("Прядь Хинекоры → {}", rus[0]),
+                    *cost_ex,
+                )
+            } else {
+                (
+                    format!("Hinekora's Lock ({})", ens.join(" / ")),
+                    format!("Прядь Хинекоры ({})", rus.join(" / ")),
+                    *cost_ex,
+                )
+            }
+        }
     }
 }
 
@@ -2789,7 +3107,17 @@ fn evaluate_action_legality(
         return Ok(());
     }
     if item.corrupted {
-        return Err("Предмет осквернён (Corrupted) — модификация невозможна.".to_owned());
+        // Under Omen of Putrefaction, a Corrupted item with `BoneTier::Putrefaction` pending
+        // slots CAN still be unveiled sequentially at the Well of Souls, while all orbs are blocked.
+        let allow_corrupted_unveil = match action {
+            ParsedSimAction::RevealWell { side, .. } => ctx
+                .find_pending_desecrate_on_side(item, *side)
+                .is_some_and(|(_, _, b, _)| b == BoneTier::Putrefaction),
+            _ => false,
+        };
+        if !allow_corrupted_unveil {
+            return Err("Предмет осквернён (Corrupted) — модификация невозможна.".to_owned());
+        }
     }
     if item.mirrored {
         return Err("Предмет отражён (Mirrored) — модификация невозможна.".to_owned());
@@ -3198,12 +3526,20 @@ fn evaluate_action_legality(
                 Ok(())
             }
         }
-        ParsedSimAction::RevealWell { .. } => {
+        ParsedSimAction::RevealWell { side, .. } => {
             if !ctx.flags.allow_desecration {
                 return Err("Осквернение Бездны отключено в настройках.".to_owned());
             }
-            if ctx.find_pending_desecrate(item).is_none() {
-                return Err("На предмете нет нераскрытого мода Бездны.".to_owned());
+            if ctx.find_pending_desecrate_on_side(item, *side).is_none() {
+                return Err(match side {
+                    Some(AffixSlot::Prefix) => {
+                        "На предмете нет нераскрытого префикса Бездны.".to_owned()
+                    }
+                    Some(AffixSlot::Suffix) => {
+                        "На предмете нет нераскрытого суффикса Бездны.".to_owned()
+                    }
+                    None => "На предмете нет нераскрытого мода Бездны.".to_owned(),
+                });
             }
             Ok(())
         }
@@ -3299,6 +3635,111 @@ fn evaluate_action_legality(
                 }
             }
         }
+        ParsedSimAction::Divine { .. } => {
+            if !matches!(item.rarity, Rarity::Magic | Rarity::Rare) {
+                return Err("Требуется магический или редкий предмет.".to_owned());
+            }
+            let has_rerollable = item.affixes.iter().any(|a| {
+                matches!(a.special, AffixSpecial::None) && a.provenance != Provenance::Fractured
+            });
+            if !has_rerollable {
+                return Err("На предмете нет нерасколотых модов для Божественной сферы.".to_owned());
+            }
+            Ok(())
+        }
+        ParsedSimAction::BlessedReset { .. } => {
+            if !ctx.flags.allow_hinekora_lock {
+                return Err("Прядь Хинекоры отключена в настройках.".to_owned());
+            }
+            if !matches!(item.rarity, Rarity::Normal | Rarity::Magic | Rarity::Rare) {
+                return Err("Недопустимая редкость предмета.".to_owned());
+            }
+            Ok(())
+        }
+        ParsedSimAction::PutrefactionDesecrate { .. } => {
+            if !ctx.flags.allow_putrefaction {
+                return Err(
+                    "Предзнаменование разложения (Putrefaction) отключено в настройках.".to_owned(),
+                );
+            }
+            if !ctx.flags.allow_desecration {
+                return Err("Осквернение Бездны отключено в настройках.".to_owned());
+            }
+            if item.rarity != Rarity::Rare {
+                return Err("Применяется только к редким (жёлтым) предметам.".to_owned());
+            }
+            if ctx.find_pending_desecrate(item).is_some() {
+                return Err("Сначала раскройте текущий мод Бездны в Колодце душ.".to_owned());
+            }
+            if SimContext::has_any_mark(item) {
+                return Err(
+                    "Предзнаменование разложения нельзя применить при наличии Метки Владыки Бездны."
+                        .to_owned(),
+                );
+            }
+            if SimContext::has_any_desecrated(item) {
+                return Err("На предмете уже есть мод Бездны.".to_owned());
+            }
+            let mut preserved = item.clone();
+            preserved
+                .affixes
+                .retain(|a| a.provenance == Provenance::Fractured);
+            let add_p = ctx.putrefaction_pending_slots_on_side(&preserved, AffixSlot::Prefix);
+            let add_s = ctx.putrefaction_pending_slots_on_side(&preserved, AffixSlot::Suffix);
+            if add_p + add_s == 0 {
+                return Err(
+                    "Нет доступных обычных модов для Предзнаменования разложения.".to_owned(),
+                );
+            }
+            Ok(())
+        }
+        ParsedSimAction::SanctifyDivine { .. } => {
+            if !ctx.flags.allow_sanctification {
+                return Err(
+                    "Предзнаменование освящения (Sanctification) отключено в настройках."
+                        .to_owned(),
+                );
+            }
+            if item.rarity != Rarity::Rare {
+                return Err("Освящение применяется только к редким (жёлтым) предметам.".to_owned());
+            }
+            if ctx.find_pending_desecrate(item).is_some() {
+                return Err("Сначала раскройте мод Бездны в Колодце душ.".to_owned());
+            }
+            if SimContext::has_any_mark(item) {
+                return Err("Нельзя освятить предмет с активной Меткой Владыки Бездны.".to_owned());
+            }
+            let has_non_fractured = item.affixes.iter().any(|a| {
+                matches!(a.special, AffixSpecial::None) && a.provenance != Provenance::Fractured
+            });
+            if !has_non_fractured {
+                return Err(
+                    "На предмете нет нерасколотых модов для масштабирования Освящением.".to_owned(),
+                );
+            }
+            Ok(())
+        }
+        ParsedSimAction::VaalOrb {
+            with_omen_corruption,
+            ..
+        } => {
+            if !ctx.flags.allow_vaal {
+                return Err("Сфера Ваал отключена в настройках.".to_owned());
+            }
+            if *with_omen_corruption && !ctx.flags.allow_legacy_omens {
+                return Err("Легаси-предзнаменования отключены в настройках.".to_owned());
+            }
+            if item.rarity != Rarity::Rare {
+                return Err("Применяется только к редким (жёлтым) предметам.".to_owned());
+            }
+            if ctx.find_pending_desecrate(item).is_some() {
+                return Err("Сначала раскройте мод Бездны в Колодце душ.".to_owned());
+            }
+            if rem_all.is_empty() {
+                return Err("Нет нерасколотых модов для Сферы Ваал.".to_owned());
+            }
+            Ok(())
+        }
         ParsedSimAction::SocketAstrid {
             needs_artificer, ..
         } => {
@@ -3330,6 +3771,24 @@ fn evaluate_action_legality(
                     "Нет открытого гнезда усиления — используйте вариант со Сферой ремесленника."
                         .to_owned(),
                 );
+            }
+            Ok(())
+        }
+        ParsedSimAction::HinekoraLockPreview { inner_actions, .. } => {
+            if !ctx.flags.allow_hinekora_lock {
+                return Err("Прядь Хинекоры отключена в настройках.".to_owned());
+            }
+            if !ctx.prices.hinekoras_lock.is_finite() || ctx.prices.hinekoras_lock <= 0.0 {
+                return Err("Цена Пряди Хинекоры не задана.".to_owned());
+            }
+            if ctx.find_pending_desecrate(item).is_some() {
+                return Err("Сначала раскройте мод Бездны в Колодце душ.".to_owned());
+            }
+            if inner_actions.is_empty() {
+                return Err("Не указано действие для предпросмотра Прядью Хинекоры.".to_owned());
+            }
+            for inner in inner_actions {
+                evaluate_action_legality(ctx, item, inner)?;
             }
             Ok(())
         }
@@ -3368,6 +3827,10 @@ pub fn list_simulator_actions(
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
             allow_catalysing: req.allow_catalysing,
+            allow_hinekora_lock: req.allow_hinekora_lock,
+            allow_putrefaction: req.allow_putrefaction,
+            allow_sanctification: req.allow_sanctification,
+            allow_vaal: req.allow_vaal,
             keep_base: req.keep_base,
         },
         req.white_base_price_ex,
@@ -3377,7 +3840,7 @@ pub fn list_simulator_actions(
         data_dir,
     )?;
 
-    let all_actions = build_all_sim_actions(&ctx);
+    let all_actions = build_all_sim_actions(&ctx, req.current_item.lock_seed.is_some());
     let mut actions = Vec::with_capacity(all_actions.len());
     for (action_id, category_ru, parsed) in all_actions {
         let (name_en, name_ru, cost_ex) = action_display_meta(&parsed, ctx.white_base_price_ex);
@@ -3612,11 +4075,19 @@ fn format_affix_short_en(ctx: &SimContext, a: &CurrentAffixInput) -> String {
 }
 
 fn normalize_sim_action_id(raw_id: &str) -> Cow<'_, str> {
-    match raw_id.trim() {
+    let mut trimmed = raw_id.trim();
+    while let Some(inner) = trimmed.strip_prefix("lock_accept_") {
+        trimmed = inner;
+    }
+    match trimmed {
         "scour" | "restart" | "sell_and_restart" => Cow::Borrowed("new_white_base"),
         "alchemy_magic" => Cow::Borrowed("alchemy"),
         "sinistral_alchemy_magic" => Cow::Borrowed("sinistral_alchemy"),
         "dextral_alchemy_magic" => Cow::Borrowed("dextral_alchemy"),
+        "lock_reject_light_annul" => Cow::Borrowed("light_annul"),
+        "lock_reject_divine" => Cow::Borrowed("divine"),
+        "reveal_desecrated" => Cow::Borrowed("reveal_well"),
+        "reveal_desecrated_echo" => Cow::Borrowed("abyssal_echoes_reveal"),
         "homogenising_greater_perfect_exalt" => {
             Cow::Borrowed("homogenising_greater_exaltation_perfect_exalt")
         }
@@ -3624,7 +4095,36 @@ fn normalize_sim_action_id(raw_id: &str) -> Cow<'_, str> {
             Cow::Borrowed("homogenising_greater_exaltation_greater_exalt")
         }
         other => {
-            if let Some(tail) = other.strip_prefix("greater_omen_") {
+            if other.starts_with("reveal_well_") || other.starts_with("reveal_desecrated_") {
+                let is_echo = other.starts_with("reveal_desecrated_echo_");
+                if other.contains("_prefix") {
+                    Cow::Borrowed(if is_echo {
+                        "abyssal_echoes_reveal_prefix"
+                    } else {
+                        "reveal_well_prefix"
+                    })
+                } else if other.contains("_suffix") {
+                    Cow::Borrowed(if is_echo {
+                        "abyssal_echoes_reveal_suffix"
+                    } else {
+                        "reveal_well_suffix"
+                    })
+                } else {
+                    Cow::Borrowed(if is_echo {
+                        "abyssal_echoes_reveal"
+                    } else {
+                        "reveal_well"
+                    })
+                }
+            } else if other.starts_with("abyssal_echoes_reveal_") {
+                if other.contains("_prefix") {
+                    Cow::Borrowed("abyssal_echoes_reveal_prefix")
+                } else if other.contains("_suffix") {
+                    Cow::Borrowed("abyssal_echoes_reveal_suffix")
+                } else {
+                    Cow::Borrowed("abyssal_echoes_reveal")
+                }
+            } else if let Some(tail) = other.strip_prefix("greater_omen_") {
                 Cow::Owned(format!("greater_exaltation_{tail}"))
             } else if let Some(tail) = other.strip_prefix("homogenising_greater_")
                 && (tail.starts_with("sinistral_") || tail.starts_with("dextral_"))
@@ -3639,6 +4139,99 @@ fn normalize_sim_action_id(raw_id: &str) -> Cow<'_, str> {
             }
         }
     }
+}
+
+fn is_lockable_inner_action(action: &ParsedSimAction) -> bool {
+    !matches!(
+        action,
+        ParsedSimAction::NewWhiteBase
+            | ParsedSimAction::BlessedReset { .. }
+            | ParsedSimAction::RevealWell { .. }
+            | ParsedSimAction::HinekoraLockPreview { .. }
+    )
+}
+
+fn resolve_sim_action(
+    ctx: &SimContext,
+    raw_action_id: &str,
+    item_locked: bool,
+) -> Option<(String, ParsedSimAction)> {
+    let all_actions = build_all_sim_actions(ctx, item_locked);
+    let normalized = normalize_sim_action_id(raw_action_id);
+    if let Some((aid, _cat, parsed)) = all_actions
+        .iter()
+        .find(|(aid, _, _)| aid == normalized.as_ref())
+    {
+        return Some((aid.clone(), parsed.clone()));
+    }
+
+    let trimmed = raw_action_id.trim();
+    let lock_preview_cost_ex = if item_locked {
+        0.0
+    } else {
+        ctx.prices.hinekoras_lock
+    };
+    let find_lockable_inner = |raw_inner: &str| -> Option<(String, ParsedSimAction)> {
+        let t = raw_inner.trim();
+        if t.is_empty()
+            || t.starts_with("hinekora_lock_")
+            || t.starts_with("lock_preview_")
+            || t.starts_with("lock_joint_")
+        {
+            return None;
+        }
+        let norm_inner = normalize_sim_action_id(t);
+        let (aid, _cat, parsed) = all_actions
+            .iter()
+            .find(|(aid, _, _)| aid == norm_inner.as_ref())?;
+        is_lockable_inner_action(parsed).then(|| (aid.clone(), parsed.clone()))
+    };
+
+    if let Some(inner_raw) = trimmed
+        .strip_prefix("hinekora_lock_")
+        .or_else(|| trimmed.strip_prefix("lock_preview_"))
+    {
+        let (inner_id, inner_act) = find_lockable_inner(inner_raw)?;
+        return Some((
+            trimmed.to_owned(),
+            ParsedSimAction::HinekoraLockPreview {
+                inner_ids: vec![inner_id],
+                inner_actions: vec![inner_act],
+                cost_ex: lock_preview_cost_ex,
+            },
+        ));
+    }
+
+    if let Some(joint_raw) = trimmed.strip_prefix("lock_joint_") {
+        let (a_raw, b_raw) = joint_raw.split_once("__or__")?;
+        if b_raw.contains("__or__") {
+            return None;
+        }
+        let (id_a, act_a) = find_lockable_inner(a_raw)?;
+        let (id_b, act_b) = find_lockable_inner(b_raw)?;
+        return Some((
+            trimmed.to_owned(),
+            ParsedSimAction::HinekoraLockPreview {
+                inner_ids: vec![id_a, id_b],
+                inner_actions: vec![act_a, act_b],
+                cost_ex: lock_preview_cost_ex,
+            },
+        ));
+    }
+
+    None
+}
+
+fn lock_action_rng(lock_seed: u64, canonical_action_id: &str) -> SplitMix64 {
+    // Deterministic 64-bit FNV-1a hash of the canonical inner action ID paired with `lock_seed`
+    // so `hinekora_lock_*` / `lock_preview_*` / `lock_joint_*` and `lock_accept_*` share the
+    // exact same PRNG stream across requests and restarts.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in canonical_action_id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    SplitMix64::from_seed_and_index(lock_seed, h)
 }
 
 /// Executes a single deterministic crafting step against the live Steam catalog rules.
@@ -3671,6 +4264,10 @@ pub fn execute_simulator_step(
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
             allow_catalysing: req.allow_catalysing,
+            allow_hinekora_lock: req.allow_hinekora_lock,
+            allow_putrefaction: req.allow_putrefaction,
+            allow_sanctification: req.allow_sanctification,
+            allow_vaal: req.allow_vaal,
             keep_base: req.keep_base,
         },
         req.white_base_price_ex,
@@ -3683,12 +4280,8 @@ pub fn execute_simulator_step(
     let seed_used = resolve_seed(req.seed)?;
     let mut rng = SplitMix64::from_seed(seed_used);
 
-    let normalized_action_id = normalize_sim_action_id(&req.action_id);
-
-    let all_actions = build_all_sim_actions(&ctx);
-    let Some((action_id, _cat, parsed_action)) = all_actions
-        .into_iter()
-        .find(|(aid, _, _)| aid == normalized_action_id.as_ref())
+    let Some((action_id, parsed_action)) =
+        resolve_sim_action(&ctx, &req.action_id, req.current_item.lock_seed.is_some())
     else {
         return Err(AppError::BadRequest(format!(
             "Неизвестное действие симулятора `{}`.",
@@ -3724,368 +4317,20 @@ pub fn execute_simulator_step(
     let log_line_en: String;
 
     match parsed_action {
-        ParsedSimAction::NewWhiteBase => {
-            next_item = CurrentItemInput {
-                rarity: Rarity::Normal,
-                base_id: Some(ctx.base_id),
-                ilvl: Some(ctx.ilvl),
-                affixes: Vec::new(),
-                corrupted: false,
-                mirrored: false,
-                astrid_socketed: false,
-                has_open_augment_socket: false,
-                can_add_augment_socket: item_class_supports_astrid(ctx.item_class_id),
-            };
-            log_line_ru = format!(
-                "Взята новая белая база «{}» (ilvl {}).",
-                ctx.base_name_ru, ctx.ilvl
-            );
-            log_line_en = format!(
-                "Reset to fresh white base {} (ilvl {}).",
-                ctx.base_name_en, ctx.ilvl
-            );
-        }
-        ParsedSimAction::Transmute {
-            min_ilvl, en, ru, ..
+        ParsedSimAction::RevealWell {
+            with_echo, side, ..
         } => {
-            next_item.rarity = Rarity::Magic;
-            let added = add_one_standard_mod(&ctx, &mut next_item, None, min_ilvl, 1, &mut rng)
-                .ok_or_else(|| {
-                    AppError::BadRequest("Нет доступных модов для сферы превращения.".to_owned())
-                })?;
-            log_line_ru = format!("{ru} → добавлен {}", format_affix_short_ru(&ctx, &added));
-            log_line_en = format!("{en} → added {}", format_affix_short_en(&ctx, &added));
-        }
-        ParsedSimAction::Augment {
-            min_ilvl, en, ru, ..
-        } => {
-            let added = add_one_standard_mod(&ctx, &mut next_item, None, min_ilvl, 1, &mut rng)
-                .ok_or_else(|| {
-                    AppError::BadRequest("Нет доступных модов для сферы усиления.".to_owned())
-                })?;
-            log_line_ru = format!("{ru} → добавлен {}", format_affix_short_ru(&ctx, &added));
-            log_line_en = format!("{en} → added {}", format_affix_short_en(&ctx, &added));
-        }
-        ParsedSimAction::Regal {
-            min_ilvl,
-            homogenising,
-            en,
-            ru,
-            ..
-        } => {
-            let req_tags = if homogenising {
-                let m = ctx.combined_tag_mask(&next_item);
-                (m != 0).then_some(m)
-            } else {
-                None
-            };
-            next_item.rarity = Rarity::Rare;
-            let added = add_one_standard_mod_opts(
-                &ctx,
-                &mut next_item,
-                None,
-                min_ilvl,
-                req_tags,
-                0,
-                1.0,
-                3,
-                &mut rng,
-            )
-            .ok_or_else(|| {
-                AppError::BadRequest("Нет доступных модов для сферы царей.".to_owned())
-            })?;
-            log_line_ru = format!("{ru} → Редкий + {}", format_affix_short_ru(&ctx, &added));
-            log_line_en = format!("{en} → Rare + {}", format_affix_short_en(&ctx, &added));
-        }
-        ParsedSimAction::Alchemy {
-            side_bias, en, ru, ..
-        } => {
-            next_item.affixes.retain(SimContext::is_affix_locked);
-            next_item.rarity = Rarity::Rare;
-            let mut added_ru = Vec::new();
-            let mut added_en = Vec::new();
-            if let Some(max_side) = side_bias {
-                let (tp, ts) = match max_side {
-                    AffixSlot::Prefix => (3usize, 1usize),
-                    AffixSlot::Suffix => (1usize, 3usize),
-                };
-                let (cur_p, cur_s) = ctx.slot_counts(&next_item);
-                for _ in cur_p..tp {
-                    if let Some(a) = add_one_standard_mod(
-                        &ctx,
-                        &mut next_item,
-                        Some(AffixSlot::Prefix),
-                        0,
-                        3,
-                        &mut rng,
-                    ) {
-                        added_ru.push(format_affix_short_ru(&ctx, &a));
-                        added_en.push(format_affix_short_en(&ctx, &a));
-                    }
-                }
-                for _ in cur_s..ts {
-                    if let Some(a) = add_one_standard_mod(
-                        &ctx,
-                        &mut next_item,
-                        Some(AffixSlot::Suffix),
-                        0,
-                        3,
-                        &mut rng,
-                    ) {
-                        added_ru.push(format_affix_short_ru(&ctx, &a));
-                        added_en.push(format_affix_short_en(&ctx, &a));
-                    }
-                }
-            } else {
-                let needed = 4usize.saturating_sub(next_item.affixes.len());
-                for _ in 0..needed {
-                    if let Some(a) =
-                        add_one_standard_mod(&ctx, &mut next_item, None, 0, 3, &mut rng)
-                    {
-                        added_ru.push(format_affix_short_ru(&ctx, &a));
-                        added_en.push(format_affix_short_en(&ctx, &a));
-                    }
-                }
-            }
-            log_line_ru = format!("{ru} → Редкий ({})", added_ru.join(", "));
-            log_line_en = format!("{en} → Rare ({})", added_en.join(", "));
-        }
-        ParsedSimAction::Exalt {
-            min_ilvl,
-            side,
-            count,
-            homogenising,
-            catalyst,
-            en,
-            ru,
-            ..
-        } => {
-            let (boost_mask, boost_mult) = match catalyst {
-                Some(c) => (c.tag_bit(), CATALYST_WEIGHT_MULT),
-                None => (0u64, 1.0),
-            };
-            let mut added_ru = Vec::new();
-            let mut added_en = Vec::new();
-            for _ in 0..count {
-                let req_tags = if homogenising {
-                    let m = ctx.combined_tag_mask(&next_item);
-                    if m == 0 {
-                        break;
-                    }
-                    Some(m)
-                } else {
-                    None
-                };
-                if let Some(a) = add_one_standard_mod_opts(
-                    &ctx,
-                    &mut next_item,
-                    side,
-                    min_ilvl,
-                    req_tags,
-                    boost_mask,
-                    boost_mult,
-                    3,
-                    &mut rng,
-                ) {
-                    added_ru.push(format_affix_short_ru(&ctx, &a));
-                    added_en.push(format_affix_short_en(&ctx, &a));
-                }
-            }
-            if added_ru.is_empty() {
-                return Err(AppError::BadRequest(
-                    "Нет доступных модов для сферы возвышения.".to_owned(),
-                ));
-            }
-            log_line_ru = format!("{ru} → добавлено: {}", added_ru.join(", "));
-            log_line_en = format!("{en} → added: {}", added_en.join(", "));
-        }
-        ParsedSimAction::Chaos {
-            min_ilvl,
-            mode,
-            en,
-            ru,
-            ..
-        } => {
-            let rem_pool = match mode {
-                ChaosMode::Plain => ctx.removable_indices(&next_item, None),
-                ChaosMode::Whittling => ctx.whittling_indices_on_side(&next_item, None),
-                ChaosMode::WhittlingSinistral => {
-                    ctx.whittling_indices_on_side(&next_item, Some(AffixSlot::Prefix))
-                }
-                ChaosMode::WhittlingDextral => {
-                    ctx.whittling_indices_on_side(&next_item, Some(AffixSlot::Suffix))
-                }
-                ChaosMode::SinistralErasure => {
-                    ctx.removable_indices(&next_item, Some(AffixSlot::Prefix))
-                }
-                ChaosMode::DextralErasure => {
-                    ctx.removable_indices(&next_item, Some(AffixSlot::Suffix))
-                }
-            };
-            let rm_pos = rem_pool[rng.gen_usize(rem_pool.len())];
-            let removed = next_item.affixes.remove(rm_pos);
-            let added = add_one_standard_mod(&ctx, &mut next_item, None, min_ilvl, 3, &mut rng);
-            let rm_ru = format_affix_short_ru(&ctx, &removed);
-            let rm_en = format_affix_short_en(&ctx, &removed);
-            if let Some(a) = added {
-                log_line_ru = format!(
-                    "{ru} → удалён {rm_ru}, добавлен {}",
-                    format_affix_short_ru(&ctx, &a)
-                );
-                log_line_en = format!(
-                    "{en} → removed {rm_en}, added {}",
-                    format_affix_short_en(&ctx, &a)
-                );
-            } else {
-                log_line_ru = format!("{ru} → удалён {rm_ru}");
-                log_line_en = format!("{en} → removed {rm_en}");
-            }
-        }
-        ParsedSimAction::Annul { mode, en, ru, .. } => {
-            let rem_count = if mode == AnnulMode::Greater { 2 } else { 1 };
-            let mut removed_ru = Vec::new();
-            let mut removed_en = Vec::new();
-            for _ in 0..rem_count {
-                let pool = match mode {
-                    AnnulMode::Plain | AnnulMode::Greater => {
-                        ctx.removable_indices(&next_item, None)
-                    }
-                    AnnulMode::Sinistral => {
-                        ctx.removable_indices(&next_item, Some(AffixSlot::Prefix))
-                    }
-                    AnnulMode::Dextral => {
-                        ctx.removable_indices(&next_item, Some(AffixSlot::Suffix))
-                    }
-                    AnnulMode::Light => SimContext::desecrated_removable_indices(&next_item),
-                };
-                if pool.is_empty() {
-                    break;
-                }
-                let rm_pos = pool[rng.gen_usize(pool.len())];
-                let removed = next_item.affixes.remove(rm_pos);
-                removed_ru.push(format_affix_short_ru(&ctx, &removed));
-                removed_en.push(format_affix_short_en(&ctx, &removed));
-            }
-            log_line_ru = format!("{ru} → удалён {}", removed_ru.join(", "));
-            log_line_en = format!("{en} → removed {}", removed_en.join(", "));
-        }
-        ParsedSimAction::Fracturing { .. } => {
-            let frac_indices: Vec<usize> = next_item
-                .affixes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, a)| SimContext::is_affix_fracturable(a).then_some(i))
-                .collect();
-            let chosen = frac_indices[rng.gen_usize(frac_indices.len())];
-            next_item.affixes[chosen].provenance = Provenance::Fractured;
-            let locked_affix = &next_item.affixes[chosen];
-            log_line_ru = format!(
-                "Раскалывающая сфера (1 из {}) → расколот {}",
-                frac_indices.len(),
-                format_affix_short_ru(&ctx, locked_affix)
-            );
-            log_line_en = format!(
-                "Fracturing Orb (1 of {}) → fractured {}",
-                frac_indices.len(),
-                format_affix_short_en(&ctx, locked_affix)
-            );
-        }
-        ParsedSimAction::ApplyBone {
-            bone,
-            side,
-            lich,
-            en,
-            ru,
-            ..
-        } => {
-            let (p_cnt, s_cnt) = ctx.slot_counts(&next_item);
-            let chosen_side: AffixSlot;
-            let mut replaced_ru: Option<String> = None;
-            let mut replaced_en: Option<String> = None;
-
-            if let Some((mark_idx, mark_slot)) = ctx.find_removable_mark(&next_item) {
-                let removed = next_item.affixes.remove(mark_idx);
-                replaced_ru = Some(format_affix_short_ru(&ctx, &removed));
-                replaced_en = Some(format_affix_short_en(&ctx, &removed));
-                chosen_side = mark_slot;
-            } else if p_cnt + s_cnt < 6 {
-                let can_p = p_cnt < 3
-                    && !matches!(side, Some(AffixSlot::Suffix))
-                    && ctx.has_desec_mods_for_side(&next_item, AffixSlot::Prefix, bone, lich);
-                let can_s = s_cnt < 3
-                    && !matches!(side, Some(AffixSlot::Prefix))
-                    && ctx.has_desec_mods_for_side(&next_item, AffixSlot::Suffix, bone, lich);
-                chosen_side = match (can_p, can_s) {
-                    (true, true) => {
-                        if rng.gen_usize(2) == 0 {
-                            AffixSlot::Prefix
-                        } else {
-                            AffixSlot::Suffix
-                        }
-                    }
-                    (true, false) => AffixSlot::Prefix,
-                    (false, true) => AffixSlot::Suffix,
-                    (false, false) => {
-                        return Err(AppError::BadRequest(
-                            "Нет доступной стороны для кости Бездны.".to_owned(),
-                        ));
-                    }
-                };
-            } else {
-                let rem_pool: Vec<usize> = ctx
-                    .removable_indices(&next_item, side)
-                    .into_iter()
-                    .filter(|&idx| {
-                        let sl = ctx.affix_slot(&next_item.affixes[idx]);
-                        let mut after = next_item.clone();
-                        after.affixes.remove(idx);
-                        ctx.has_desec_mods_for_side(&after, sl, bone, lich)
-                    })
-                    .collect();
-                let rm_pos = rem_pool[rng.gen_usize(rem_pool.len())];
-                let removed = next_item.affixes.remove(rm_pos);
-                chosen_side = ctx.affix_slot(&removed);
-                replaced_ru = Some(format_affix_short_ru(&ctx, &removed));
-                replaced_en = Some(format_affix_short_en(&ctx, &removed));
-            }
-
-            next_item.affixes.push(CurrentAffixInput {
-                mod_group: 0,
-                tier: 1,
-                roll_class: 0,
-                provenance: Provenance::Desecrated,
-                rolled_value: None,
-                is_crafted: false,
-                special: AffixSpecial::PendingDesecrate { bone, lich },
-                slot: Some(chosen_side),
+            let effective_side = side.or_else(|| {
+                req.unveil_choice_index
+                    .and_then(|_| req.pending_unveil.as_ref().and_then(|u| u.slot))
             });
-            let side_ru = if chosen_side == AffixSlot::Prefix {
-                "префикс"
-            } else {
-                "суффикс"
-            };
-            let side_en = if chosen_side == AffixSlot::Prefix {
-                "Prefix"
-            } else {
-                "Suffix"
-            };
-            if let (Some(rr), Some(re)) = (replaced_ru, replaced_en) {
-                log_line_ru =
-                    format!("{ru} → заменён {rr}, добавлен нераскрытый мод Бездны ({side_ru})");
-                log_line_en =
-                    format!("{en} → replaced {re}, added unrevealed Desecrated {side_en}");
-            } else {
-                log_line_ru = format!("{ru} → добавлен нераскрытый мод Бездны ({side_ru})");
-                log_line_en = format!("{en} → added unrevealed Desecrated {side_en}");
-            }
-        }
-        ParsedSimAction::RevealWell { with_echo, .. } => {
-            let (pend_idx, pend_slot, bone, lich) =
-                ctx.find_pending_desecrate(&next_item).ok_or_else(|| {
+            let (pend_idx, pend_slot, bone, lich) = ctx
+                .find_pending_desecrate_on_side(&next_item, effective_side)
+                .ok_or_else(|| {
                     AppError::BadRequest("На предмете нет нераскрытого мода Бездны.".to_owned())
                 })?;
 
-            let fp = ctx.item_fingerprint(&next_item);
+            let fp = ctx.item_fingerprint_for_slot(&next_item, pend_slot);
             let mut store = offer_store.lock().map_err(|_| {
                 AppError::Internal("simulator offer store lock poisoned".to_owned())
             })?;
@@ -4140,6 +4385,7 @@ pub fn execute_simulator_step(
                     slot: Some(choice.slot),
                 };
                 next_item.affixes.push(chosen_affix.clone());
+                next_item.lock_seed = None;
                 log_line_ru = format!(
                     "Колодец душ → выбран {}",
                     format_affix_short_ru(&ctx, &chosen_affix)
@@ -4233,6 +4479,416 @@ pub fn execute_simulator_step(
                 log_line_en = format!("Well of Souls → {cnt} choices offered.");
             }
         }
+        ParsedSimAction::HinekoraLockPreview {
+            inner_ids,
+            inner_actions,
+            ..
+        } => {
+            if next_item.lock_seed.is_some() {
+                // Item is already Hinekora-locked: hovering/previewing another orb consumes 0 extra Locks.
+                cost_ex = 0.0;
+            }
+            let lock_seed = next_item.lock_seed.unwrap_or_else(|| rng.next_u64());
+            let mut previews_ru = Vec::with_capacity(inner_actions.len());
+            let mut previews_en = Vec::with_capacity(inner_actions.len());
+            for (inner_id, inner_act) in inner_ids.iter().zip(inner_actions) {
+                let mut preview_item = next_item.clone();
+                preview_item.lock_seed = None;
+                let mut branch_rng = lock_action_rng(lock_seed, inner_id);
+                let (p_ru, p_en) =
+                    apply_direct_sim_action(&ctx, &mut preview_item, inner_act, &mut branch_rng)?;
+                let hit_goal = ctx.evaluate_goal_achieved(&preview_item);
+                let goal_tag_ru = if hit_goal { " [Цель!]" } else { "" };
+                let goal_tag_en = if hit_goal { " [Goal!]" } else { "" };
+                previews_ru.push(format!("`{inner_id}`: {p_ru}{goal_tag_ru}"));
+                previews_en.push(format!("`{inner_id}`: {p_en}{goal_tag_en}"));
+            }
+            next_item.lock_seed = Some(lock_seed);
+            if previews_ru.len() == 1 {
+                log_line_ru = format!("Прядь Хинекоры (предпросмотр) → {}", previews_ru[0]);
+                log_line_en = format!("Hinekora's Lock (preview) → {}", previews_en[0]);
+            } else {
+                log_line_ru = format!(
+                    "Прядь Хинекоры (совм. предпросмотр) → {}",
+                    previews_ru.join(" | ")
+                );
+                log_line_en = format!(
+                    "Hinekora's Lock (joint preview) → {}",
+                    previews_en.join(" | ")
+                );
+            }
+        }
+        other => {
+            let (ru, en) = if let Some(lock_seed) = next_item.lock_seed
+                && is_lockable_inner_action(&other)
+            {
+                let mut accept_rng = lock_action_rng(lock_seed, &action_id);
+                apply_direct_sim_action(&ctx, &mut next_item, other, &mut accept_rng)?
+            } else {
+                apply_direct_sim_action(&ctx, &mut next_item, other, &mut rng)?
+            };
+            next_item.lock_seed = None;
+            log_line_ru = ru;
+            log_line_en = en;
+        }
+    }
+
+    let affix_lines = ctx.render_affix_lines(&next_item);
+    let goal_achieved = ctx.evaluate_goal_achieved(&next_item);
+
+    Ok(SimStepResponse {
+        next_item,
+        affix_lines,
+        cost_ex,
+        icon_files,
+        log_line_ru,
+        log_line_en,
+        goal_achieved,
+        pending_unveil,
+        seed_used,
+        divine_to_exalted: ctx.prices.divine_to_exalted,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_direct_sim_action(
+    ctx: &SimContext,
+    next_item: &mut CurrentItemInput,
+    parsed_action: ParsedSimAction,
+    rng: &mut SplitMix64,
+) -> Result<(String, String), AppError> {
+    let log_line_ru: String;
+    let log_line_en: String;
+
+    match parsed_action {
+        ParsedSimAction::NewWhiteBase => {
+            *next_item = CurrentItemInput {
+                rarity: Rarity::Normal,
+                base_id: Some(ctx.base_id),
+                ilvl: Some(ctx.ilvl),
+                affixes: Vec::new(),
+                corrupted: false,
+                mirrored: false,
+                astrid_socketed: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: item_class_supports_astrid(ctx.item_class_id),
+                lock_seed: None,
+            };
+            log_line_ru = format!(
+                "Взята новая белая база «{}» (ilvl {}).",
+                ctx.base_name_ru, ctx.ilvl
+            );
+            log_line_en = format!(
+                "Reset to fresh white base {} (ilvl {}).",
+                ctx.base_name_en, ctx.ilvl
+            );
+        }
+        ParsedSimAction::Transmute {
+            min_ilvl, en, ru, ..
+        } => {
+            next_item.rarity = Rarity::Magic;
+            let added =
+                add_one_standard_mod(ctx, next_item, None, min_ilvl, 1, rng).ok_or_else(|| {
+                    AppError::BadRequest("Нет доступных модов для сферы превращения.".to_owned())
+                })?;
+            log_line_ru = format!("{ru} → добавлен {}", format_affix_short_ru(ctx, &added));
+            log_line_en = format!("{en} → added {}", format_affix_short_en(ctx, &added));
+        }
+        ParsedSimAction::Augment {
+            min_ilvl, en, ru, ..
+        } => {
+            let added =
+                add_one_standard_mod(ctx, next_item, None, min_ilvl, 1, rng).ok_or_else(|| {
+                    AppError::BadRequest("Нет доступных модов для сферы усиления.".to_owned())
+                })?;
+            log_line_ru = format!("{ru} → добавлен {}", format_affix_short_ru(ctx, &added));
+            log_line_en = format!("{en} → added {}", format_affix_short_en(ctx, &added));
+        }
+        ParsedSimAction::Regal {
+            min_ilvl,
+            homogenising,
+            en,
+            ru,
+            ..
+        } => {
+            let req_tags = if homogenising {
+                let m = ctx.combined_tag_mask(next_item);
+                (m != 0).then_some(m)
+            } else {
+                None
+            };
+            next_item.rarity = Rarity::Rare;
+            let added =
+                add_one_standard_mod_opts(ctx, next_item, None, min_ilvl, req_tags, 0, 1.0, 3, rng)
+                    .ok_or_else(|| {
+                        AppError::BadRequest("Нет доступных модов для сферы царей.".to_owned())
+                    })?;
+            log_line_ru = format!("{ru} → Редкий + {}", format_affix_short_ru(ctx, &added));
+            log_line_en = format!("{en} → Rare + {}", format_affix_short_en(ctx, &added));
+        }
+        ParsedSimAction::Alchemy {
+            side_bias, en, ru, ..
+        } => {
+            next_item.affixes.retain(SimContext::is_affix_locked);
+            next_item.rarity = Rarity::Rare;
+            let mut added_ru = Vec::new();
+            let mut added_en = Vec::new();
+            if let Some(max_side) = side_bias {
+                let (tp, ts) = match max_side {
+                    AffixSlot::Prefix => (3usize, 1usize),
+                    AffixSlot::Suffix => (1usize, 3usize),
+                };
+                let (cur_p, cur_s) = ctx.slot_counts(next_item);
+                for _ in cur_p..tp {
+                    if let Some(a) =
+                        add_one_standard_mod(ctx, next_item, Some(AffixSlot::Prefix), 0, 3, rng)
+                    {
+                        added_ru.push(format_affix_short_ru(ctx, &a));
+                        added_en.push(format_affix_short_en(ctx, &a));
+                    }
+                }
+                for _ in cur_s..ts {
+                    if let Some(a) =
+                        add_one_standard_mod(ctx, next_item, Some(AffixSlot::Suffix), 0, 3, rng)
+                    {
+                        added_ru.push(format_affix_short_ru(ctx, &a));
+                        added_en.push(format_affix_short_en(ctx, &a));
+                    }
+                }
+            } else {
+                let needed = 4usize.saturating_sub(next_item.affixes.len());
+                for _ in 0..needed {
+                    if let Some(a) = add_one_standard_mod(ctx, next_item, None, 0, 3, rng) {
+                        added_ru.push(format_affix_short_ru(ctx, &a));
+                        added_en.push(format_affix_short_en(ctx, &a));
+                    }
+                }
+            }
+            log_line_ru = format!("{ru} → Редкий ({})", added_ru.join(", "));
+            log_line_en = format!("{en} → Rare ({})", added_en.join(", "));
+        }
+        ParsedSimAction::Exalt {
+            min_ilvl,
+            side,
+            count,
+            homogenising,
+            catalyst,
+            en,
+            ru,
+            ..
+        } => {
+            let (boost_mask, boost_mult) = match catalyst {
+                Some(c) => (c.tag_bit(), CATALYST_WEIGHT_MULT),
+                None => (0u64, 1.0),
+            };
+            let mut added_ru = Vec::new();
+            let mut added_en = Vec::new();
+            for _ in 0..count {
+                let req_tags = if homogenising {
+                    let m = ctx.combined_tag_mask(next_item);
+                    if m == 0 {
+                        break;
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+                if let Some(a) = add_one_standard_mod_opts(
+                    ctx, next_item, side, min_ilvl, req_tags, boost_mask, boost_mult, 3, rng,
+                ) {
+                    added_ru.push(format_affix_short_ru(ctx, &a));
+                    added_en.push(format_affix_short_en(ctx, &a));
+                }
+            }
+            if added_ru.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Нет доступных модов для сферы возвышения.".to_owned(),
+                ));
+            }
+            log_line_ru = format!("{ru} → добавлено: {}", added_ru.join(", "));
+            log_line_en = format!("{en} → added: {}", added_en.join(", "));
+        }
+        ParsedSimAction::Chaos {
+            min_ilvl,
+            mode,
+            en,
+            ru,
+            ..
+        } => {
+            let rem_pool = match mode {
+                ChaosMode::Plain => ctx.removable_indices(next_item, None),
+                ChaosMode::Whittling => ctx.whittling_indices_on_side(next_item, None),
+                ChaosMode::WhittlingSinistral => {
+                    ctx.whittling_indices_on_side(next_item, Some(AffixSlot::Prefix))
+                }
+                ChaosMode::WhittlingDextral => {
+                    ctx.whittling_indices_on_side(next_item, Some(AffixSlot::Suffix))
+                }
+                ChaosMode::SinistralErasure => {
+                    ctx.removable_indices(next_item, Some(AffixSlot::Prefix))
+                }
+                ChaosMode::DextralErasure => {
+                    ctx.removable_indices(next_item, Some(AffixSlot::Suffix))
+                }
+            };
+            let rm_pos = rem_pool[rng.gen_usize(rem_pool.len())];
+            let removed = next_item.affixes.remove(rm_pos);
+            let added = add_one_standard_mod(ctx, next_item, None, min_ilvl, 3, rng);
+            let rm_ru = format_affix_short_ru(ctx, &removed);
+            let rm_en = format_affix_short_en(ctx, &removed);
+            if let Some(a) = added {
+                log_line_ru = format!(
+                    "{ru} → удалён {rm_ru}, добавлен {}",
+                    format_affix_short_ru(ctx, &a)
+                );
+                log_line_en = format!(
+                    "{en} → removed {rm_en}, added {}",
+                    format_affix_short_en(ctx, &a)
+                );
+            } else {
+                log_line_ru = format!("{ru} → удалён {rm_ru}");
+                log_line_en = format!("{en} → removed {rm_en}");
+            }
+        }
+        ParsedSimAction::Annul { mode, en, ru, .. } => {
+            let rem_count = if mode == AnnulMode::Greater { 2 } else { 1 };
+            let mut removed_ru = Vec::new();
+            let mut removed_en = Vec::new();
+            for _ in 0..rem_count {
+                let pool = match mode {
+                    AnnulMode::Plain | AnnulMode::Greater => ctx.removable_indices(next_item, None),
+                    AnnulMode::Sinistral => {
+                        ctx.removable_indices(next_item, Some(AffixSlot::Prefix))
+                    }
+                    AnnulMode::Dextral => ctx.removable_indices(next_item, Some(AffixSlot::Suffix)),
+                    AnnulMode::Light => SimContext::desecrated_removable_indices(next_item),
+                };
+                if pool.is_empty() {
+                    break;
+                }
+                let rm_pos = pool[rng.gen_usize(pool.len())];
+                let removed = next_item.affixes.remove(rm_pos);
+                removed_ru.push(format_affix_short_ru(ctx, &removed));
+                removed_en.push(format_affix_short_en(ctx, &removed));
+            }
+            log_line_ru = format!("{ru} → удалён {}", removed_ru.join(", "));
+            log_line_en = format!("{en} → removed {}", removed_en.join(", "));
+        }
+        ParsedSimAction::Fracturing { .. } => {
+            let frac_indices: Vec<usize> = next_item
+                .affixes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| SimContext::is_affix_fracturable(a).then_some(i))
+                .collect();
+            let chosen = frac_indices[rng.gen_usize(frac_indices.len())];
+            next_item.affixes[chosen].provenance = Provenance::Fractured;
+            let locked_affix = &next_item.affixes[chosen];
+            log_line_ru = format!(
+                "Раскалывающая сфера (1 из {}) → расколот {}",
+                frac_indices.len(),
+                format_affix_short_ru(ctx, locked_affix)
+            );
+            log_line_en = format!(
+                "Fracturing Orb (1 of {}) → fractured {}",
+                frac_indices.len(),
+                format_affix_short_en(ctx, locked_affix)
+            );
+        }
+        ParsedSimAction::ApplyBone {
+            bone,
+            side,
+            lich,
+            en,
+            ru,
+            ..
+        } => {
+            let (p_cnt, s_cnt) = ctx.slot_counts(next_item);
+            let chosen_side: AffixSlot;
+            let mut replaced_ru: Option<String> = None;
+            let mut replaced_en: Option<String> = None;
+
+            if let Some((mark_idx, mark_slot)) = ctx.find_removable_mark(next_item) {
+                let removed = next_item.affixes.remove(mark_idx);
+                replaced_ru = Some(format_affix_short_ru(ctx, &removed));
+                replaced_en = Some(format_affix_short_en(ctx, &removed));
+                chosen_side = mark_slot;
+            } else if p_cnt + s_cnt < 6 {
+                let can_p = p_cnt < 3
+                    && !matches!(side, Some(AffixSlot::Suffix))
+                    && ctx.has_desec_mods_for_side(next_item, AffixSlot::Prefix, bone, lich);
+                let can_s = s_cnt < 3
+                    && !matches!(side, Some(AffixSlot::Prefix))
+                    && ctx.has_desec_mods_for_side(next_item, AffixSlot::Suffix, bone, lich);
+                chosen_side = match (can_p, can_s) {
+                    (true, true) => {
+                        if rng.gen_usize(2) == 0 {
+                            AffixSlot::Prefix
+                        } else {
+                            AffixSlot::Suffix
+                        }
+                    }
+                    (true, false) => AffixSlot::Prefix,
+                    (false, true) => AffixSlot::Suffix,
+                    (false, false) => {
+                        return Err(AppError::BadRequest(
+                            "Нет доступной стороны для кости Бездны.".to_owned(),
+                        ));
+                    }
+                };
+            } else {
+                let rem_pool: Vec<usize> = ctx
+                    .removable_indices(next_item, side)
+                    .into_iter()
+                    .filter(|&idx| {
+                        let sl = ctx.affix_slot(&next_item.affixes[idx]);
+                        let mut after = next_item.clone();
+                        after.affixes.remove(idx);
+                        ctx.has_desec_mods_for_side(&after, sl, bone, lich)
+                    })
+                    .collect();
+                let rm_pos = rem_pool[rng.gen_usize(rem_pool.len())];
+                let removed = next_item.affixes.remove(rm_pos);
+                chosen_side = ctx.affix_slot(&removed);
+                replaced_ru = Some(format_affix_short_ru(ctx, &removed));
+                replaced_en = Some(format_affix_short_en(ctx, &removed));
+            }
+
+            next_item.affixes.push(CurrentAffixInput {
+                mod_group: 0,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Desecrated,
+                rolled_value: None,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate { bone, lich },
+                slot: Some(chosen_side),
+            });
+            let side_ru = if chosen_side == AffixSlot::Prefix {
+                "префикс"
+            } else {
+                "суффикс"
+            };
+            let side_en = if chosen_side == AffixSlot::Prefix {
+                "Prefix"
+            } else {
+                "Suffix"
+            };
+            if let (Some(rr), Some(re)) = (replaced_ru, replaced_en) {
+                log_line_ru =
+                    format!("{ru} → заменён {rr}, добавлен нераскрытый мод Бездны ({side_ru})");
+                log_line_en =
+                    format!("{en} → replaced {re}, added unrevealed Desecrated {side_en}");
+            } else {
+                log_line_ru = format!("{ru} → добавлен нераскрытый мод Бездны ({side_ru})");
+                log_line_en = format!("{en} → added unrevealed Desecrated {side_en}");
+            }
+        }
+        ParsedSimAction::RevealWell { .. } | ParsedSimAction::HinekoraLockPreview { .. } => {
+            return Err(AppError::Internal(
+                "non-direct simulator action passed to apply_direct_sim_action".to_owned(),
+            ));
+        }
         ParsedSimAction::Essence {
             essence_idx,
             crystallisation_side,
@@ -4243,7 +4899,7 @@ pub fn execute_simulator_step(
             let ess = &ctx.essences[essence_idx];
             match ess.mode {
                 EssenceMode::UpgradeMagicToRare => {
-                    let excl = ctx.present_exclusion_set(&next_item);
+                    let excl = ctx.present_exclusion_set(next_item);
                     let valid_targets: Vec<(u16, u8)> =
                         std::iter::once((ess.target_mod_group, ess.target_tier))
                             .chain(ess.alt_targets.iter().copied())
@@ -4254,8 +4910,7 @@ pub fn execute_simulator_step(
                             .collect();
                     let (mg, tier) = valid_targets[rng.gen_usize(valid_targets.len())];
                     let slot = ctx.solver_family(mg).map_or(AffixSlot::Prefix, |f| f.slot);
-                    let rolled_value =
-                        ctx.sample_tier_roll(mg, tier, ess.target_roll_class, &mut rng);
+                    let rolled_value = ctx.sample_tier_roll(mg, tier, ess.target_roll_class, rng);
                     let roll_class = ctx.compute_roll_class(mg, rolled_value);
                     next_item.rarity = Rarity::Rare;
                     let added = CurrentAffixInput {
@@ -4269,16 +4924,15 @@ pub fn execute_simulator_step(
                         slot: Some(slot),
                     };
                     next_item.affixes.push(added.clone());
-                    log_line_ru =
-                        format!("{ru} → Редкий + {}", format_affix_short_ru(&ctx, &added));
-                    log_line_en = format!("{en} → Rare + {}", format_affix_short_en(&ctx, &added));
+                    log_line_ru = format!("{ru} → Редкий + {}", format_affix_short_ru(ctx, &added));
+                    log_line_en = format!("{en} → Rare + {}", format_affix_short_en(ctx, &added));
                 }
                 EssenceMode::ReplaceOnRare => {
                     if ess.is_abyss_mark {
-                        let base_rem = ctx.removable_indices(&next_item, crystallisation_side);
+                        let base_rem = ctx.removable_indices(next_item, crystallisation_side);
                         let rm_pos = base_rem[rng.gen_usize(base_rem.len())];
                         let removed = next_item.affixes.remove(rm_pos);
-                        let (p_cnt, s_cnt) = ctx.slot_counts(&next_item);
+                        let (p_cnt, s_cnt) = ctx.slot_counts(next_item);
                         let mark_slot = match (p_cnt < 3, s_cnt < 3) {
                             (true, true) => {
                                 if rng.gen_usize(2) == 0 {
@@ -4303,18 +4957,18 @@ pub fn execute_simulator_step(
                         next_item.affixes.push(mark.clone());
                         log_line_ru = format!(
                             "{ru} → удалён {}, добавлена {}",
-                            format_affix_short_ru(&ctx, &removed),
-                            format_affix_short_ru(&ctx, &mark)
+                            format_affix_short_ru(ctx, &removed),
+                            format_affix_short_ru(ctx, &mark)
                         );
                         log_line_en = format!(
                             "{en} → removed {}, added {}",
-                            format_affix_short_en(&ctx, &removed),
-                            format_affix_short_en(&ctx, &mark)
+                            format_affix_short_en(ctx, &removed),
+                            format_affix_short_en(ctx, &mark)
                         );
                     } else {
-                        let (p_cnt, s_cnt) = ctx.slot_counts(&next_item);
-                        let base_rem = ctx.removable_indices(&next_item, crystallisation_side);
-                        let excl = ctx.present_exclusion_set(&next_item);
+                        let (p_cnt, s_cnt) = ctx.slot_counts(next_item);
+                        let base_rem = ctx.removable_indices(next_item, crystallisation_side);
+                        let excl = ctx.present_exclusion_set(next_item);
                         let valid_targets: Vec<(u16, u8, AffixSlot)> =
                             std::iter::once((ess.target_mod_group, ess.target_tier))
                                 .chain(ess.alt_targets.iter().copied())
@@ -4354,7 +5008,7 @@ pub fn execute_simulator_step(
                         let rm_pos = eligible_rem[rng.gen_usize(eligible_rem.len())];
                         let removed = next_item.affixes.remove(rm_pos);
                         let rolled_value =
-                            ctx.sample_tier_roll(mg, tier, ess.target_roll_class, &mut rng);
+                            ctx.sample_tier_roll(mg, tier, ess.target_roll_class, rng);
                         let roll_class = ctx.compute_roll_class(mg, rolled_value);
                         let added = CurrentAffixInput {
                             mod_group: mg,
@@ -4369,17 +5023,203 @@ pub fn execute_simulator_step(
                         next_item.affixes.push(added.clone());
                         log_line_ru = format!(
                             "{ru} → удалён {}, добавлен {}",
-                            format_affix_short_ru(&ctx, &removed),
-                            format_affix_short_ru(&ctx, &added)
+                            format_affix_short_ru(ctx, &removed),
+                            format_affix_short_ru(ctx, &added)
                         );
                         log_line_en = format!(
                             "{en} → removed {}, added {}",
-                            format_affix_short_en(&ctx, &removed),
-                            format_affix_short_en(&ctx, &added)
+                            format_affix_short_en(ctx, &removed),
+                            format_affix_short_en(ctx, &added)
                         );
                     }
                 }
             }
+        }
+        ParsedSimAction::Divine { .. } => {
+            let mut rerolled = 0usize;
+            for a in &mut next_item.affixes {
+                if matches!(a.special, AffixSpecial::None) && a.provenance != Provenance::Fractured
+                {
+                    a.rolled_value = ctx.sample_tier_roll(a.mod_group, a.tier, None, rng);
+                    a.roll_class = ctx.compute_roll_class(a.mod_group, a.rolled_value);
+                    rerolled += 1;
+                }
+            }
+            log_line_ru = format!(
+                "Божественная сфера → переброшены числовые значения ({rerolled} модов; расколотые защищены)."
+            );
+            log_line_en =
+                format!("Divine Orb → rerolled numeric values on {rerolled} non-fractured mod(s).");
+        }
+        ParsedSimAction::BlessedReset { .. } => {
+            log_line_ru =
+                "Благодатная сфера → переброшен имплисит и сброшен сид Пряди Хинекоры.".to_owned();
+            log_line_en =
+                "Blessed Orb → rerolled implicit and reset Hinekora's Lock seed.".to_owned();
+        }
+        ParsedSimAction::PutrefactionDesecrate { .. } => {
+            next_item
+                .affixes
+                .retain(|a| a.provenance == Provenance::Fractured);
+            let preserved_frac = next_item.affixes.len();
+            let add_p = ctx.putrefaction_pending_slots_on_side(next_item, AffixSlot::Prefix);
+            let add_s = ctx.putrefaction_pending_slots_on_side(next_item, AffixSlot::Suffix);
+            for _ in 0..add_p {
+                next_item.affixes.push(CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    },
+                    slot: Some(AffixSlot::Prefix),
+                });
+            }
+            for _ in 0..add_s {
+                next_item.affixes.push(CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    },
+                    slot: Some(AffixSlot::Suffix),
+                });
+            }
+            next_item.corrupted = true;
+            let added_total = add_p + add_s;
+            log_line_ru = format!(
+                "Предзн. разложения + Кость Бездны → сохранено расколотых: {preserved_frac}, добавлено {added_total} нераскрытых слотов ({add_p}P/{add_s}S), предмет осквернён (раскройте в Колодце душ)."
+            );
+            log_line_en = format!(
+                "Omen of Putrefaction + Abyssal Bone → kept {preserved_frac} fractured mod(s), added {added_total} unrevealed normal-pool slots ({add_p}P/{add_s}S), item Corrupted."
+            );
+        }
+        ParsedSimAction::SanctifyDivine { .. } => {
+            let mut scaled_cnt = 0usize;
+            let mut immune_cnt = 0usize;
+            for a in &mut next_item.affixes {
+                if !matches!(a.special, AffixSpecial::None) {
+                    continue;
+                }
+                if a.provenance == Provenance::Fractured {
+                    immune_cnt += 1;
+                    continue;
+                }
+                let cur_val = a
+                    .rolled_value
+                    .or_else(|| ctx.sample_tier_roll(a.mod_group, a.tier, None, rng));
+                if let Some(r) = cur_val {
+                    let m_pct = rng.gen_i32_inclusive(78, 122);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let scaled = (f64::from(r) * (f64::from(m_pct) / 100.0)).round() as i32;
+                    a.rolled_value = Some(scaled);
+                    a.roll_class = ctx.compute_roll_class(a.mod_group, Some(scaled));
+                    scaled_cnt += 1;
+                }
+            }
+            next_item.corrupted = true;
+            log_line_ru = format!(
+                "Предзн. освящения + Божественная сфера → масштабировано {scaled_cnt} модов (×0.78–1.22), защищено расколотых: {immune_cnt}; предмет заблокирован (Corrupted)."
+            );
+            log_line_en = format!(
+                "Omen of Sanctification + Divine Orb → scaled {scaled_cnt} mod(s) (×0.78–1.22), {immune_cnt} fractured immune; item permanently locked (Corrupted)."
+            );
+        }
+        ParsedSimAction::VaalOrb {
+            with_omen_corruption,
+            ..
+        } => {
+            let roll_outcome = if with_omen_corruption {
+                // Omen of Corruption removes the 1/4 "do nothing" branch -> 3 equiprobable outcomes.
+                rng.gen_usize(3) + 1
+            } else {
+                rng.gen_usize(4)
+            };
+            let prefix_ru = if with_omen_corruption {
+                "Предзн. осквернения + Сфера Ваал"
+            } else {
+                "Сфера Ваал"
+            };
+            let prefix_en = if with_omen_corruption {
+                "Omen of Corruption + Vaal Orb"
+            } else {
+                "Vaal Orb"
+            };
+            match roll_outcome {
+                0 => {
+                    log_line_ru = format!("{prefix_ru} → без изменений, предмет осквернён.");
+                    log_line_en = format!("{prefix_en} → no change, item Corrupted.");
+                }
+                1 => {
+                    log_line_ru = format!(
+                        "{prefix_ru} → добавлено осквернённое зачарование (моды сохранены), предмет осквернён."
+                    );
+                    log_line_en = format!(
+                        "{prefix_en} → added Vaal corruption enchant (mods preserved), item Corrupted."
+                    );
+                }
+                2 => {
+                    if item_class_supports_astrid(ctx.item_class_id) {
+                        next_item.has_open_augment_socket = true;
+                    }
+                    log_line_ru = format!(
+                        "{prefix_ru} → добавлено гнездо усиления (моды сохранены), предмет осквернён."
+                    );
+                    log_line_en = format!(
+                        "{prefix_en} → added Vaal augment socket (mods preserved), item Corrupted."
+                    );
+                }
+                _ => {
+                    let rem = ctx.removable_indices(next_item, None);
+                    let k = if rem.is_empty() {
+                        0
+                    } else {
+                        (rng.gen_usize(3) + 1).min(rem.len())
+                    };
+                    let mut removed_ru = Vec::with_capacity(k);
+                    let mut removed_en = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        let cur_rem = ctx.removable_indices(next_item, None);
+                        if cur_rem.is_empty() {
+                            break;
+                        }
+                        let rm_idx = cur_rem[rng.gen_usize(cur_rem.len())];
+                        let rm = next_item.affixes.remove(rm_idx);
+                        removed_ru.push(format_affix_short_ru(ctx, &rm));
+                        removed_en.push(format_affix_short_en(ctx, &rm));
+                    }
+                    let mut added_ru = Vec::with_capacity(k);
+                    let mut added_en = Vec::with_capacity(k);
+                    for _ in 0..removed_ru.len() {
+                        if let Some(add) = add_one_standard_mod(ctx, next_item, None, 0, 3, rng) {
+                            added_ru.push(format_affix_short_ru(ctx, &add));
+                            added_en.push(format_affix_short_en(ctx, &add));
+                        }
+                    }
+                    log_line_ru = format!(
+                        "{prefix_ru} → переброшено {} мод(а): -{} / +{}, предмет осквернён.",
+                        removed_ru.len(),
+                        removed_ru.join(", "),
+                        added_ru.join(", ")
+                    );
+                    log_line_en = format!(
+                        "{prefix_en} → rerolled {} mod(s): -{} / +{}, item Corrupted.",
+                        removed_en.len(),
+                        removed_en.join(", "),
+                        added_en.join(", ")
+                    );
+                }
+            }
+            next_item.corrupted = true;
         }
         ParsedSimAction::SocketAstrid {
             needs_artificer, ..
@@ -4401,21 +5241,7 @@ pub fn execute_simulator_step(
         }
     }
 
-    let affix_lines = ctx.render_affix_lines(&next_item);
-    let goal_achieved = ctx.evaluate_goal_achieved(&next_item);
-
-    Ok(SimStepResponse {
-        next_item,
-        affix_lines,
-        cost_ex,
-        icon_files,
-        log_line_ru,
-        log_line_en,
-        goal_achieved,
-        pending_unveil,
-        seed_used,
-        divine_to_exalted: ctx.prices.divine_to_exalted,
-    })
+    Ok((log_line_ru, log_line_en))
 }
 
 // ---------------------------------------------------------------------------
@@ -4706,6 +5532,7 @@ fn winning_min_roll_class_for_ctx(
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: true,
+        lock_seed: None,
     };
     let mut probe_affs = Vec::with_capacity(base_affs.len() + 1);
     probe_affs.extend_from_slice(base_affs);
@@ -4779,6 +5606,7 @@ fn collect_two_stage_chaos_goal_winners(
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let cands = ctx.eligible_standard_rolls(&after_item, None, min_action_ilvl, 3);
         let total_pool_weight: f64 = cands.iter().map(|c| c.4).sum();
@@ -4801,6 +5629,413 @@ fn collect_two_stage_chaos_goal_winners(
                     winners.push((rem_idx, mg, slot, tier, min_rc, prob));
                 }
             }
+        }
+    }
+    winners
+}
+
+#[derive(Clone, Debug)]
+struct VaalGoalWinner {
+    rm_mask: u8,
+    added_goal_mods: Vec<(u16, AffixSlot, u8, Option<u8>)>,
+    /// Exact intermediate non-goal families added before goal completion (tracking exclusions and
+    /// side slot caps step-by-step so mutually exclusive non-goal mods never leak into goal paths).
+    added_non_goal_fams: Vec<(u16, AffixSlot)>,
+    /// Fillers drawn AFTER goal is already satisfied (any remaining legal non-conflicting mod).
+    post_goal_fillers: u8,
+    prob: f64,
+}
+
+type VaalGoalTierEntry = (u8, f64, Vec<(Option<u8>, Option<i32>, f64)>);
+
+struct VaalFamInfo {
+    mod_group: u16,
+    slot: AffixSlot,
+    is_goal: bool,
+    total_weight: f64,
+    goal_tiers: Vec<VaalGoalTierEntry>,
+    conflict_words: Vec<u64>,
+}
+
+fn concrete_affix_satisfies_req(ctx: &SimContext, ca: &ConcreteAffix, req: ModRequirement) -> bool {
+    matches!(ca.special, AffixSpecial::None)
+        && ca.mod_group == req.mod_group
+        && ca.tier >= req.min_tier
+        && ca.tier <= req.max_tier
+        && ctx.compute_roll_class(ca.mod_group, ca.rolled_value) >= req.min_roll_class
+}
+
+fn missing_goal_mods_lb(ctx: &SimContext, affs: &[ConcreteAffix]) -> usize {
+    let mut missing_req_groups: HashSet<u16> = HashSet::new();
+    for &req in &ctx.goal.required {
+        if !affs
+            .iter()
+            .any(|ca| concrete_affix_satisfies_req(ctx, ca, req))
+        {
+            missing_req_groups.insert(req.mod_group);
+        }
+    }
+    let mut max_grp_deficit = 0usize;
+    for grp in &ctx.goal.groups {
+        let sat = grp
+            .requirements
+            .iter()
+            .filter(|&&req| {
+                affs.iter()
+                    .any(|ca| concrete_affix_satisfies_req(ctx, ca, req))
+            })
+            .count()
+            .min(affs.len());
+        let deficit = usize::from(grp.required_count).saturating_sub(sat);
+        max_grp_deficit = max_grp_deficit.max(deficit);
+    }
+    missing_req_groups.len().max(max_grp_deficit)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn dfs_vaal_goal_adds(
+    ctx: &SimContext,
+    fams: &[VaalFamInfo],
+    cur_affs: &mut Vec<ConcreteAffix>,
+    p_cnt: usize,
+    s_cnt: usize,
+    blocked_levels: &mut [Vec<u64>],
+    rem_adds: usize,
+    rm_mask: u8,
+    chosen_goal: &mut Vec<(u16, AffixSlot, u8, Option<u8>)>,
+    chosen_non_goal: &mut Vec<(u16, AffixSlot)>,
+    cur_prob: f64,
+    out_winners: &mut Vec<VaalGoalWinner>,
+) {
+    if cur_prob <= 0.0 {
+        return;
+    }
+    let lb = missing_goal_mods_lb(ctx, cur_affs);
+    if lb > rem_adds {
+        return;
+    }
+    let make_item = |affs: &[ConcreteAffix]| CurrentItemInput {
+        rarity: Rarity::Rare,
+        base_id: Some(ctx.base_id),
+        ilvl: Some(ctx.ilvl),
+        affixes: affs.iter().map(|a| a.to_current_affix(ctx)).collect(),
+        corrupted: false,
+        mirrored: false,
+        astrid_socketed: false,
+        has_open_augment_socket: false,
+        can_add_augment_socket: true,
+        lock_seed: None,
+    };
+    if rem_adds == 0 {
+        if ctx.evaluate_goal_achieved(&make_item(cur_affs)) {
+            out_winners.push(VaalGoalWinner {
+                rm_mask,
+                added_goal_mods: chosen_goal.clone(),
+                added_non_goal_fams: chosen_non_goal.clone(),
+                post_goal_fillers: 0,
+                prob: cur_prob,
+            });
+        }
+        return;
+    }
+    if lb == 0 && ctx.evaluate_goal_achieved(&make_item(cur_affs)) {
+        out_winners.push(VaalGoalWinner {
+            rm_mask,
+            added_goal_mods: chosen_goal.clone(),
+            added_non_goal_fams: chosen_non_goal.clone(),
+            post_goal_fillers: u8::try_from(rem_adds).unwrap_or(0),
+            prob: cur_prob,
+        });
+        return;
+    }
+
+    let can_p = p_cnt < 3;
+    let can_s = s_cnt < 3;
+    if !can_p && !can_s {
+        return;
+    }
+
+    let (cur_slice, rest) = blocked_levels.split_at_mut(1);
+    let cur_blocked = &cur_slice[0];
+    let is_fam_open = |fi: usize, slot: AffixSlot| -> bool {
+        let slot_ok = match slot {
+            AffixSlot::Prefix => can_p,
+            AffixSlot::Suffix => can_s,
+        };
+        slot_ok && (cur_blocked[fi >> 6] & (1u64 << (fi & 63))) == 0
+    };
+
+    let mut total_w = 0.0f64;
+    for (fi, f) in fams.iter().enumerate() {
+        if is_fam_open(fi, f.slot) {
+            total_w += f.total_weight;
+        }
+    }
+    if total_w <= 0.0 {
+        if ctx.evaluate_goal_achieved(&make_item(cur_affs)) {
+            out_winners.push(VaalGoalWinner {
+                rm_mask,
+                added_goal_mods: chosen_goal.clone(),
+                added_non_goal_fams: chosen_non_goal.clone(),
+                post_goal_fillers: 0,
+                prob: cur_prob,
+            });
+        }
+        return;
+    }
+
+    for (fi, f) in fams.iter().enumerate() {
+        if !is_fam_open(fi, f.slot) {
+            continue;
+        }
+        let next_prefixes = p_cnt + usize::from(f.slot == AffixSlot::Prefix);
+        let next_suffixes = s_cnt + usize::from(f.slot == AffixSlot::Suffix);
+
+        if f.is_goal {
+            let next_blocked = &mut rest[0];
+            for (dst, (&src, &c)) in next_blocked
+                .iter_mut()
+                .zip(cur_blocked.iter().zip(f.conflict_words.iter()))
+            {
+                *dst = src | c;
+            }
+            for (tier, tw, buckets) in &f.goal_tiers {
+                let p_mod = *tw / total_w;
+                for &(rc_opt, probe_val, frac) in buckets {
+                    let next_p = cur_prob * p_mod * frac;
+                    if next_p <= 0.0 {
+                        continue;
+                    }
+                    cur_affs.push(ConcreteAffix {
+                        abstract_id: AffixId::EMPTY,
+                        slot: f.slot,
+                        mod_group: f.mod_group,
+                        tier: *tier,
+                        rolled_value: probe_val,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    });
+                    chosen_goal.push((f.mod_group, f.slot, *tier, rc_opt));
+                    dfs_vaal_goal_adds(
+                        ctx,
+                        fams,
+                        cur_affs,
+                        next_prefixes,
+                        next_suffixes,
+                        rest,
+                        rem_adds - 1,
+                        rm_mask,
+                        chosen_goal,
+                        chosen_non_goal,
+                        next_p,
+                        out_winners,
+                    );
+                    chosen_goal.pop();
+                    cur_affs.pop();
+                }
+            }
+        } else if rem_adds > lb {
+            let next_p = cur_prob * (f.total_weight / total_w);
+            if next_p <= 0.0 {
+                continue;
+            }
+            let next_blocked = &mut rest[0];
+            for (dst, (&src, &c)) in next_blocked
+                .iter_mut()
+                .zip(cur_blocked.iter().zip(f.conflict_words.iter()))
+            {
+                *dst = src | c;
+            }
+            chosen_non_goal.push((f.mod_group, f.slot));
+            dfs_vaal_goal_adds(
+                ctx,
+                fams,
+                cur_affs,
+                next_prefixes,
+                next_suffixes,
+                rest,
+                rem_adds - 1,
+                rm_mask,
+                chosen_goal,
+                chosen_non_goal,
+                next_p,
+                out_winners,
+            );
+            chosen_non_goal.pop();
+        }
+    }
+}
+
+/// Enumerates winning Vaal Orb / Omen of Corruption outcomes across `raw_k in {1, 2, 3}`
+/// (capped to `n_rem` removable non-fractured mods), matching `wand_craft.rs` including exact
+/// step-by-step `exclusion_groups` and prefix/suffix slot tracking for intermediate non-goal mods.
+#[allow(clippy::too_many_lines)]
+fn collect_vaal_goal_winners(
+    ctx: &SimContext,
+    prev: &[ConcreteAffix],
+    rem_indices: &[usize],
+) -> Vec<VaalGoalWinner> {
+    let n_rem = rem_indices.len();
+    if n_rem == 0 {
+        return Vec::new();
+    }
+    let mut k_weights = [0.0f64; 4];
+    for raw_k in 1..=3usize {
+        let k_eff = raw_k.min(n_rem);
+        k_weights[k_eff] += 1.0 / 3.0;
+    }
+    let mut goal_mgs: HashSet<u16> = HashSet::new();
+    for r in &ctx.goal.required {
+        goal_mgs.insert(r.mod_group);
+    }
+    for g in &ctx.goal.groups {
+        for r in &g.requirements {
+            goal_mgs.insert(r.mod_group);
+        }
+    }
+
+    // Precompute eligible families and exact mutual-exclusion bitsets once per Vaal call.
+    let mut fams: Vec<VaalFamInfo> = Vec::new();
+    let mut fam_excls: Vec<Vec<u16>> = Vec::new();
+    for fam in &ctx.solver_families {
+        let is_goal = goal_mgs.contains(&fam.mod_group);
+        let mut total_weight = 0.0f64;
+        let mut goal_tiers = Vec::new();
+        for t in &fam.tiers {
+            if t.ilvl_req > ctx.ilvl || t.weight <= 0.0 {
+                continue;
+            }
+            total_weight += t.weight;
+            if is_goal {
+                let buckets = tier_roll_class_buckets(ctx, fam.mod_group, t.tier);
+                goal_tiers.push((t.tier, t.weight, buckets));
+            }
+        }
+        if total_weight <= 0.0 {
+            continue;
+        }
+        let excls = if fam.exclusion_groups.is_empty() {
+            vec![fam.mod_group]
+        } else {
+            fam.exclusion_groups.clone()
+        };
+        fam_excls.push(excls);
+        fams.push(VaalFamInfo {
+            mod_group: fam.mod_group,
+            slot: fam.slot,
+            is_goal,
+            total_weight,
+            goal_tiers,
+            conflict_words: Vec::new(),
+        });
+    }
+    let n_words = fams.len().div_ceil(64).max(1);
+    for i in 0..fams.len() {
+        let mut words = vec![0u64; n_words];
+        for j in 0..fams.len() {
+            if i == j
+                || fams[i].mod_group == fams[j].mod_group
+                || fam_excls[i].iter().any(|eg| fam_excls[j].contains(eg))
+            {
+                words[j >> 6] |= 1u64 << (j & 63);
+            }
+        }
+        fams[i].conflict_words = words;
+    }
+
+    let mut winners = Vec::new();
+    let mut chosen_goal = Vec::with_capacity(3);
+    let mut chosen_non_goal = Vec::with_capacity(3);
+    let mut blocked_levels: Vec<Vec<u64>> = (0..4).map(|_| vec![0u64; n_words]).collect();
+
+    for (k_eff, &w_k) in k_weights.iter().enumerate().skip(1) {
+        if w_k <= 0.0 {
+            continue;
+        }
+        let mut subsets: Vec<u8> = Vec::new();
+        match k_eff {
+            1 => {
+                for &idx_a in rem_indices {
+                    if idx_a < 8 {
+                        subsets.push(1u8 << idx_a);
+                    }
+                }
+            }
+            2 => {
+                for a in 0..n_rem {
+                    for b in (a + 1)..n_rem {
+                        let ia = rem_indices[a];
+                        let ib = rem_indices[b];
+                        if ia < 8 && ib < 8 {
+                            subsets.push((1u8 << ia) | (1u8 << ib));
+                        }
+                    }
+                }
+            }
+            3 => {
+                for a in 0..n_rem {
+                    for b in (a + 1)..n_rem {
+                        for c in (b + 1)..n_rem {
+                            let ia = rem_indices[a];
+                            let ib = rem_indices[b];
+                            let ic = rem_indices[c];
+                            if ia < 8 && ib < 8 && ic < 8 {
+                                subsets.push((1u8 << ia) | (1u8 << ib) | (1u8 << ic));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => continue,
+        }
+        if subsets.is_empty() {
+            continue;
+        }
+        let p_subset = w_k / (subsets.len() as f64);
+        for rm_mask in subsets {
+            let mut after_rm: Vec<ConcreteAffix> = prev
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i >= 8 || (rm_mask & (1u8 << i)) == 0)
+                .map(|(_, a)| a.clone())
+                .collect();
+            let after_item = CurrentItemInput {
+                rarity: Rarity::Rare,
+                base_id: Some(ctx.base_id),
+                ilvl: Some(ctx.ilvl),
+                affixes: after_rm.iter().map(|a| a.to_current_affix(ctx)).collect(),
+                corrupted: false,
+                mirrored: false,
+                astrid_socketed: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: true,
+                lock_seed: None,
+            };
+            let (p_cnt, s_cnt) = ctx.slot_counts(&after_item);
+            let init_excl = ctx.present_exclusion_set(&after_item);
+            blocked_levels[0].fill(0);
+            for (fi, f) in fams.iter().enumerate() {
+                if ctx.conflicts_with_exclusions(&init_excl, f.mod_group) {
+                    blocked_levels[0][fi >> 6] |= 1u64 << (fi & 63);
+                }
+            }
+            chosen_goal.clear();
+            chosen_non_goal.clear();
+            dfs_vaal_goal_adds(
+                ctx,
+                &fams,
+                &mut after_rm,
+                p_cnt,
+                s_cnt,
+                &mut blocked_levels,
+                k_eff,
+                rm_mask,
+                &mut chosen_goal,
+                &mut chosen_non_goal,
+                p_subset,
+                &mut winners,
+            );
         }
     }
     winners
@@ -4871,6 +6106,7 @@ fn collect_rare_essence_goal_winners(
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: true,
+        lock_seed: None,
     };
     let excl_before = ctx.present_exclusion_set(&prev_item);
     let (p_cnt_before, s_cnt_before) = ctx.slot_counts(&prev_item);
@@ -4980,6 +6216,7 @@ fn collect_greater_omen_goal_winners(
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: true,
+        lock_seed: None,
     };
     let goal_groups: HashSet<u16> = ctx
         .goal
@@ -5290,7 +6527,11 @@ fn concretize_goal_item(
     ctx: &SimContext,
     rng: &mut SplitMix64,
 ) -> (Rarity, Vec<ConcreteAffix>) {
-    let aid = built.action_id(act_idx).unwrap_or("");
+    let raw_aid = built.action_id(act_idx).unwrap_or("");
+    let mut aid = raw_aid;
+    while let Some(inner) = aid.strip_prefix("lock_accept_") {
+        aid = inner;
+    }
 
     // Case 0: `continue_current` hitting `GOAL_STATE` directly preserves the exact input item
     // (rarity, affixes, and rolled values) rather than synthesizing a Rare item from `GoalSpec`!
@@ -5411,6 +6652,228 @@ fn concretize_goal_item(
         return (prev_rarity, item_affixes);
     }
 
+    // Case 2b: `Omen of Sanctification + Divine Orb` (`sanctify_divine` / `lock_accept_sanctify_divine`)
+    // scales every non-fractured normal affix ONCE by discrete uniform `78..=122 / 100.0`
+    // (round-to-nearest) directly from its REAL current roll, leaving Fractured affixes strictly
+    // immune (`1.0x`), conditioned on hitting the tightest combined `ctx.goal` / `pool.sanctify_targets`
+    // bounds when reachable from that real roll (never substituting a synthetic base roll).
+    if aid == "sanctify_divine" {
+        let mut item_affixes: Vec<ConcreteAffix> = prev.to_vec();
+        let orig_rolls: Vec<Option<i32>> = item_affixes
+            .iter()
+            .map(|ca| {
+                if !matches!(ca.special, AffixSpecial::None)
+                    || ca.provenance == Provenance::Fractured
+                {
+                    ca.rolled_value
+                } else {
+                    ca.rolled_value
+                        .or_else(|| ctx.sample_tier_roll(ca.mod_group, ca.tier, None, rng))
+                }
+            })
+            .collect();
+
+        let valid_sanctify_rolls =
+            |cur_val: i32, tmin: Option<i32>, tmax: Option<i32>| -> Vec<i32> {
+                let mut valid = Vec::with_capacity(45);
+                for m_pct in 78..=122i32 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sc = (f64::from(cur_val) * (f64::from(m_pct) / 100.0)).round() as i32;
+                    if tmin.is_none_or(|mn| sc >= mn) && tmax.is_none_or(|mx| sc <= mx) {
+                        valid.push(sc);
+                    }
+                }
+                valid
+            };
+
+        let merge_bounds = |a: (Option<i32>, Option<i32>), b: (Option<i32>, Option<i32>)| {
+            let lo = match (a.0, b.0) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            };
+            let hi = match (a.1, b.1) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            };
+            (lo, hi)
+        };
+
+        let bounds_imply =
+            |existing: (Option<i32>, Option<i32>), req_b: (Option<i32>, Option<i32>)| -> bool {
+                req_b
+                    .0
+                    .is_none_or(|rmin| existing.0.is_some_and(|emin| emin >= rmin))
+                    && req_b
+                        .1
+                        .is_none_or(|rmax| existing.1.is_some_and(|emax| emax <= rmax))
+            };
+
+        let target_bounds_for_req =
+            |ca: &ConcreteAffix, req: &ModRequirement| -> (Option<i32>, Option<i32>) {
+                let find_st = |want_req_rc: Option<u8>| {
+                    pool.sanctify_targets
+                        .iter()
+                        .find(|st| {
+                            st.mod_group == ca.mod_group
+                                && st.req_min_roll_class == want_req_rc
+                                && st.tier == Some(ca.tier)
+                        })
+                        .or_else(|| {
+                            pool.sanctify_targets.iter().find(|st| {
+                                st.mod_group == ca.mod_group
+                                    && st.req_min_roll_class == want_req_rc
+                                    && st.tier.is_none()
+                            })
+                        })
+                };
+                let matching_st = find_st(Some(req.min_roll_class)).or_else(|| find_st(None));
+                let rc_min = if req.min_roll_class > 0 {
+                    ctx.roll_thresholds
+                        .get(&ca.mod_group)
+                        .and_then(|ts| ts.get(usize::from(req.min_roll_class - 1)))
+                        .copied()
+                } else {
+                    None
+                };
+                let tmin = rc_min.or_else(|| matching_st.map(|st| st.target_min_roll));
+                let tmax = matching_st.and_then(|st| st.target_max_roll);
+                (tmin, tmax)
+            };
+
+        let mut affix_bounds: Vec<(Option<i32>, Option<i32>)> =
+            vec![(None, None); item_affixes.len()];
+
+        // 1. Collect tightest bounds across all `required` goal entries per physical affix.
+        for req in &ctx.goal.required {
+            for (i, ca) in item_affixes.iter().enumerate() {
+                if !matches!(ca.special, AffixSpecial::None)
+                    || ca.provenance == Provenance::Fractured
+                {
+                    continue;
+                }
+                if ca.mod_group == req.mod_group
+                    && ca.tier >= req.min_tier
+                    && ca.tier <= req.max_tier
+                {
+                    let rb = target_bounds_for_req(ca, req);
+                    affix_bounds[i] = merge_bounds(affix_bounds[i], rb);
+                }
+            }
+        }
+
+        // 2. Collect tightest bounds across all `K-of-N` groups without scaling any affix twice.
+        for grp in &ctx.goal.groups {
+            let target = usize::from(grp.required_count);
+            if target == 0 {
+                continue;
+            }
+            let mut used_slots = vec![false; item_affixes.len()];
+            let mut sat_reqs = vec![false; grp.requirements.len()];
+            let mut satisfied = 0usize;
+
+            // Count requirements already satisfied by Fractured affixes, tier-only requirements,
+            // or non-fractured affixes whose collected bounds already satisfy `req`.
+            for (r_idx, req) in grp.requirements.iter().enumerate() {
+                if satisfied >= target {
+                    break;
+                }
+                if let Some((slot_i, _)) = item_affixes.iter().enumerate().find(|(i, ca)| {
+                    if used_slots[*i]
+                        || !matches!(ca.special, AffixSpecial::None)
+                        || ca.mod_group != req.mod_group
+                        || ca.tier < req.min_tier
+                        || ca.tier > req.max_tier
+                    {
+                        return false;
+                    }
+                    if ca.provenance == Provenance::Fractured {
+                        return ctx.compute_roll_class(ca.mod_group, orig_rolls[*i])
+                            >= req.min_roll_class;
+                    }
+                    let rb = target_bounds_for_req(ca, req);
+                    if rb == (None, None) {
+                        return true;
+                    }
+                    bounds_imply(affix_bounds[*i], rb)
+                        && orig_rolls[*i].is_some_and(|v| {
+                            !valid_sanctify_rolls(v, affix_bounds[*i].0, affix_bounds[*i].1)
+                                .is_empty()
+                        })
+                }) {
+                    used_slots[slot_i] = true;
+                    sat_reqs[r_idx] = true;
+                    satisfied += 1;
+                }
+            }
+
+            // Constrain additional reachable non-fractured affixes to reach `target`.
+            for (r_idx, req) in grp.requirements.iter().enumerate() {
+                if satisfied >= target {
+                    break;
+                }
+                if sat_reqs[r_idx] {
+                    continue;
+                }
+                if let Some((slot_i, merged)) =
+                    item_affixes.iter().enumerate().find_map(|(i, ca)| {
+                        if used_slots[i]
+                            || !matches!(ca.special, AffixSpecial::None)
+                            || ca.provenance == Provenance::Fractured
+                            || ca.mod_group != req.mod_group
+                            || ca.tier < req.min_tier
+                            || ca.tier > req.max_tier
+                        {
+                            return None;
+                        }
+                        let rb = target_bounds_for_req(ca, req);
+                        let merged = merge_bounds(affix_bounds[i], rb);
+                        let cur_val = orig_rolls[i]?;
+                        (!valid_sanctify_rolls(cur_val, merged.0, merged.1).is_empty())
+                            .then_some((i, merged))
+                    })
+                {
+                    affix_bounds[slot_i] = merged;
+                    used_slots[slot_i] = true;
+                    sat_reqs[r_idx] = true;
+                    satisfied += 1;
+                }
+            }
+        }
+
+        // 3. Scale each non-fractured physical affix AT MOST ONCE directly from `orig_rolls[i]`.
+        for (i, ca) in item_affixes.iter_mut().enumerate() {
+            if !matches!(ca.special, AffixSpecial::None) || ca.provenance == Provenance::Fractured {
+                continue;
+            }
+            let Some(cur_val) = orig_rolls[i] else {
+                continue;
+            };
+            let (tmin, tmax) = affix_bounds[i];
+            let scaled = if tmin.is_some() || tmax.is_some() {
+                let valid = valid_sanctify_rolls(cur_val, tmin, tmax);
+                if valid.is_empty() {
+                    let m_pct = rng.gen_i32_inclusive(78, 122);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        (f64::from(cur_val) * (f64::from(m_pct) / 100.0)).round() as i32
+                    }
+                } else {
+                    valid[rng.gen_usize(valid.len())]
+                }
+            } else {
+                let m_pct = rng.gen_i32_inclusive(78, 122);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (f64::from(cur_val) * (f64::from(m_pct) / 100.0)).round() as i32
+                }
+            };
+            ca.rolled_value = Some(scaled);
+        }
+        return (prev_rarity, item_affixes);
+    }
+
     let make_current = |r: Rarity, affs: &[ConcreteAffix]| CurrentItemInput {
         rarity: r,
         base_id: Some(ctx.base_id),
@@ -5421,7 +6884,76 @@ fn concretize_goal_item(
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: true,
+        lock_seed: None,
     };
+
+    // Case 2c: `Vaal Orb` / `Omen of Corruption + Vaal Orb` reaching `GOAL_STATE` via the
+    // "reroll 1..=3 non-fractured mods" branch (matching `wand_craft.rs` and manual simulator).
+    if matches!(aid, "vaal_orb" | "corruption_vaal_orb") {
+        let prev_item = make_current(Rarity::Rare, prev);
+        let rem_indices = ctx.removable_indices(&prev_item, None);
+        let winners = collect_vaal_goal_winners(ctx, prev, &rem_indices);
+        if let Some(pick) = weighted_pick_index(&winners, |w| w.prob, rng) {
+            let winner = &winners[pick];
+            let mut out: Vec<ConcreteAffix> = prev
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i >= 8 || (winner.rm_mask & (1u8 << i)) == 0)
+                .map(|(_, a)| a.clone())
+                .collect();
+            for &(mg, slot, tier, rc_opt) in &winner.added_goal_mods {
+                out.push(ConcreteAffix {
+                    abstract_id: AffixId::EMPTY,
+                    slot,
+                    mod_group: mg,
+                    tier,
+                    rolled_value: ctx.sample_tier_roll(mg, tier, rc_opt, rng),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                });
+            }
+            for &(mg, slot) in &winner.added_non_goal_fams {
+                if let Some(fam) = ctx.solver_family(mg) {
+                    let elig_tiers: Vec<(u8, f64)> = fam
+                        .tiers
+                        .iter()
+                        .filter(|t| t.ilvl_req <= ctx.ilvl && t.weight > 0.0)
+                        .map(|t| (t.tier, t.weight))
+                        .collect();
+                    if let Some(ti) = weighted_pick_index(&elig_tiers, |x| x.1, rng) {
+                        let tier = elig_tiers[ti].0;
+                        out.push(ConcreteAffix {
+                            abstract_id: AffixId::EMPTY,
+                            slot,
+                            mod_group: mg,
+                            tier,
+                            rolled_value: ctx.sample_tier_roll(mg, tier, None, rng),
+                            provenance: Provenance::Normal,
+                            is_crafted: false,
+                            special: AffixSpecial::None,
+                        });
+                    }
+                }
+            }
+            for _ in 0..winner.post_goal_fillers {
+                let mut cur_item = make_current(Rarity::Rare, &out);
+                if let Some(added) = add_one_standard_mod(ctx, &mut cur_item, None, 0, 3, rng) {
+                    out.push(ConcreteAffix {
+                        abstract_id: AffixId::EMPTY,
+                        slot: ctx.affix_slot(&added),
+                        mod_group: added.mod_group,
+                        tier: added.tier,
+                        rolled_value: added.rolled_value,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    });
+                }
+            }
+            return (Rarity::Rare, out);
+        }
+    }
 
     // Returns `Some((min_rc, fraction_of_tier))` if adding `(mod_group, slot, tier, prov, crafted)`
     // to `base_affs` at `target_rarity` can satisfy `ctx.goal` within that tier's real roll bounds.
@@ -5464,9 +6996,10 @@ fn concretize_goal_item(
             0
         };
 
-    // Case 3: Well of Souls Reveal (`reveal_well*`, `abyssal_echoes_reveal*`, `resolve_desecration_roll`).
+    // Case 3: Well of Souls Reveal (`reveal_well*`, `abyssal_echoes_reveal*`, `reveal_desecrated*`, `resolve_desecration_roll`).
     let is_reveal = aid.starts_with("reveal_well")
         || aid.starts_with("abyssal_echoes_reveal")
+        || aid.starts_with("reveal_desecrated")
         || aid == "resolve_desecration_roll";
     if is_reveal {
         let prev_item = make_current(Rarity::Rare, prev);
@@ -5479,29 +7012,40 @@ fn concretize_goal_item(
         } else {
             LichTarget::None
         };
-        let (pending_side, bone, lich) = ctx.find_pending_desecrate(&prev_item).map_or_else(
-            || {
-                let s = if aid.contains("_suffix") {
-                    AffixSlot::Suffix
-                } else {
-                    AffixSlot::Prefix
-                };
-                (s, BoneTier::Preserved, parsed_lich)
-            },
-            |(_, side, bone, l)| {
-                let eff_lich = if l == LichTarget::None {
-                    parsed_lich
-                } else {
-                    l
-                };
-                (side, bone, eff_lich)
-            },
-        );
-        let stripped: Vec<ConcreteAffix> = prev
-            .iter()
-            .filter(|a| !matches!(a.special, AffixSpecial::PendingDesecrate { .. }))
-            .cloned()
-            .collect();
+        let explicit_side = if aid.contains("_suffix") {
+            Some(AffixSlot::Suffix)
+        } else if aid.contains("_prefix") {
+            Some(AffixSlot::Prefix)
+        } else {
+            None
+        };
+        let (pend_idx_opt, pending_side, bone, lich) = ctx
+            .find_pending_desecrate_on_side(&prev_item, explicit_side)
+            .map_or_else(
+                || {
+                    let s = explicit_side.unwrap_or(AffixSlot::Prefix);
+                    (None, s, BoneTier::Preserved, parsed_lich)
+                },
+                |(idx, side, bone, l)| {
+                    let eff_lich = if l == LichTarget::None {
+                        parsed_lich
+                    } else {
+                        l
+                    };
+                    (Some(idx), side, bone, eff_lich)
+                },
+            );
+        let stripped: Vec<ConcreteAffix> = if let Some(rm_idx) = pend_idx_opt {
+            prev.iter()
+                .enumerate()
+                .filter_map(|(i, a)| (i != rm_idx).then_some(a.clone()))
+                .collect()
+        } else {
+            prev.iter()
+                .filter(|a| !matches!(a.special, AffixSpecial::PendingDesecrate { .. }))
+                .cloned()
+                .collect()
+        };
         let stripped_item = make_current(Rarity::Rare, &stripped);
         let desec_pool = ctx.eligible_desecration_families(&stripped_item, pending_side, bone);
         let mut fam_weights: Vec<f64> = Vec::with_capacity(desec_pool.len());
@@ -5590,7 +7134,8 @@ fn concretize_goal_item(
             None
         }
         .or_else(|| {
-            let is_echo = aid.starts_with("abyssal_echoes_reveal");
+            let is_echo = aid.starts_with("abyssal_echoes_reveal")
+                || aid.starts_with("reveal_desecrated_echo");
             let fam_goal_probs = compute_desecration_goal_family_probs(
                 &fam_weights,
                 &fam_is_lich,
@@ -6533,18 +8078,20 @@ fn simulate_policy_rollout(
     let mut trace_truncated = false;
     let mut concrete_affixes: Vec<ConcreteAffix> = Vec::new();
     let mut current_rarity = Rarity::Normal;
+    let mut current_corrupted = false;
 
-    let render_lines = |r: Rarity, affs: &[ConcreteAffix]| -> Vec<SimAffixLine> {
+    let render_lines = |r: Rarity, corrupted: bool, affs: &[ConcreteAffix]| -> Vec<SimAffixLine> {
         let tmp = CurrentItemInput {
             rarity: r,
             base_id: Some(ctx.base_id),
             ilvl: Some(ctx.ilvl),
             affixes: affs.iter().map(|a| a.to_current_affix(ctx)).collect(),
-            corrupted: false,
+            corrupted,
             mirrored: false,
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         ctx.render_affix_lines(&tmp)
     };
@@ -6595,6 +8142,10 @@ fn simulate_policy_rollout(
             replayed_steps += 1;
             let is_goal = graph.is_goal[next_state];
 
+            let is_lock_preview_step = action_id_str.starts_with("hinekora_lock_")
+                || action_id_str.starts_with("lock_joint_")
+                || action_id_str.starts_with("lock_preview_");
+
             let mut display_rng =
                 SplitMix64::from_display_coords(base_seed, rollout_idx, r_attempts, r_steps);
             if is_goal {
@@ -6614,16 +8165,42 @@ fn simulate_policy_rollout(
                 );
                 current_rarity = fin_rarity;
                 concrete_affixes = fin_affs;
+                let mut inner_goal_aid = action_id_str;
+                while let Some(rest) = inner_goal_aid.strip_prefix("lock_accept_") {
+                    inner_goal_aid = rest;
+                }
+                current_corrupted = if inner_goal_aid == "continue_current" {
+                    initial_current_item.is_some_and(|i| i.corrupted)
+                } else if built.action_entry_offer_id(act_idx).is_some() {
+                    false
+                } else {
+                    current_corrupted
+                        || matches!(
+                            inner_goal_aid,
+                            "sanctify_divine"
+                                | "vaal_orb"
+                                | "corruption_vaal_orb"
+                                | "putrefaction_desecrate"
+                        )
+                };
             } else if action_id_str == "continue_current"
                 && let Some(inp) = initial_current_item
             {
                 let next_key = graph.states[next_state];
                 current_rarity = inp.rarity;
+                current_corrupted = inp.corrupted;
                 concrete_affixes = concrete_affixes_from_input(inp, Some(next_key), built, ctx);
+            } else if is_lock_preview_step && graph.states[next_state] == ItemKey::default() {
+                // Synthetic Hinekora's Lock preview state: keep the live item's concrete affixes
+                // intact so the subsequent `lock_accept_*` or `lock_reject_*` step operates on it.
             } else {
                 let next_key = graph.states[next_state];
                 current_rarity = next_key.flags().rarity();
-                let reroll = action_id_str == "divine";
+                current_corrupted = next_key.flags().is_corrupted();
+                let inner_aid = action_id_str
+                    .strip_prefix("lock_accept_")
+                    .unwrap_or(action_id_str);
+                let reroll = matches!(inner_aid, "divine" | "lock_reject_divine");
                 concrete_affixes = sync_concrete_affixes(
                     &concrete_affixes,
                     next_key,
@@ -6650,6 +8227,19 @@ fn simulate_policy_rollout(
                     } else if used_echo_reroll {
                         "Сработал реролл Эха Бездны (выбран лучший исход из 2-го набора)."
                             .to_owned()
+                    } else if action_id_str.starts_with("lock_joint_") {
+                        "Прядь Хинекоры: совместный предпросмотр двух действий.".to_owned()
+                    } else if is_lock_preview_step {
+                        "Прядь Хинекоры: предпросмотр исхода перед применением.".to_owned()
+                    } else if action_id_str == "lock_reject_light_annul" {
+                        "Предпросмотр Пряди отклонён — снят мод Бездны (Предзн. света + Отмена)."
+                            .to_owned()
+                    } else if action_id_str == "lock_reject_divine" {
+                        "Предпросмотр Пряди отклонён — сброс сида Божественной сферой.".to_owned()
+                    } else if action_id_str == "lock_reject_reset" {
+                        "Предпросмотр Пряди отклонён — сброс сида Благодатной сферой.".to_owned()
+                    } else if action_id_str.starts_with("lock_accept_") {
+                        "Предпросмотр Пряди принят.".to_owned()
                     } else {
                         String::new()
                     };
@@ -6662,7 +8252,12 @@ fn simulate_policy_rollout(
                         step_cost_ex: step_cost,
                         cumulative_cost_ex: r_cost,
                         rarity: current_rarity,
-                        affix_lines: render_lines(current_rarity, &concrete_affixes),
+                        corrupted: current_corrupted,
+                        affix_lines: render_lines(
+                            current_rarity,
+                            current_corrupted,
+                            &concrete_affixes,
+                        ),
                         is_goal,
                         is_restart: false,
                         note_ru,
@@ -6675,7 +8270,7 @@ fn simulate_policy_rollout(
     }
 
     let final_affix_lines = if completed && materialize_final {
-        render_lines(current_rarity, &concrete_affixes)
+        render_lines(current_rarity, current_corrupted, &concrete_affixes)
     } else {
         Vec::new()
     };
@@ -6823,6 +8418,18 @@ pub fn run_strategy_simulation_resolved(
     if !req.allow_catalysing {
         effective_solve_req.allow_catalysing = false;
     }
+    if !req.allow_hinekora_lock {
+        effective_solve_req.allow_hinekora_lock = false;
+    }
+    if req.allow_putrefaction {
+        effective_solve_req.allow_putrefaction = true;
+    }
+    if req.allow_sanctification {
+        effective_solve_req.allow_sanctification = true;
+    }
+    if req.allow_vaal {
+        effective_solve_req.allow_vaal = true;
+    }
     let solve_req = &effective_solve_req;
     let class_spec = match solve_req
         .item_class
@@ -6962,6 +8569,7 @@ fn run_strategy_simulation_with_policy(
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: item_class_supports_astrid(item_class_id),
+        lock_seed: None,
     });
     dummy_item.base_id = Some(best_base_id);
     dummy_item.ilvl = Some(effective_ilvl);
@@ -6981,6 +8589,10 @@ fn run_strategy_simulation_with_policy(
             allow_fracturing: solve_req.allow_fracturing,
             allow_desecration: solve_req.allow_desecration,
             allow_catalysing: solve_req.allow_catalysing && req.allow_catalysing,
+            allow_hinekora_lock: solve_req.allow_hinekora_lock && req.allow_hinekora_lock,
+            allow_putrefaction: solve_req.allow_putrefaction || req.allow_putrefaction,
+            allow_sanctification: solve_req.allow_sanctification || req.allow_sanctification,
+            allow_vaal: solve_req.allow_vaal || req.allow_vaal,
             keep_base: solve_req.keep_base || req.keep_base,
         },
         solve_req.white_base_price_ex,
@@ -7200,6 +8812,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
 
         let acts = list_simulator_actions(
@@ -7218,6 +8831,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
             },
@@ -7266,6 +8883,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(seed),
@@ -7320,6 +8941,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
             },
@@ -7409,6 +9034,10 @@ mod tests {
             allow_fracturing: true,
             allow_desecration: true,
             allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
             keep_base: false,
             white_base_price_ex: None,
             seed: Some(seed),
@@ -7426,6 +9055,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let s1 = execute_simulator_step(
             &mk_req(start, "alchemy", 101, None, None),
@@ -7648,6 +9278,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let err_mismatch = execute_simulator_step(
             &SimStepRequest {
@@ -7666,6 +9297,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(1),
@@ -7698,6 +9333,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(2),
@@ -7743,6 +9382,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
             },
@@ -7813,6 +9456,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         for profile in [RuleProfile::Patch05, RuleProfile::Patch10] {
             let acts = list_simulator_actions(
@@ -7831,6 +9475,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                 },
@@ -7863,6 +9511,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(77),
@@ -7929,6 +9581,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -7946,6 +9602,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -7999,6 +9659,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
         let magic_resp = run_strategy_simulation(
             &SimStrategyRequest {
@@ -8010,6 +9671,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -8047,6 +9712,10 @@ mod tests {
                     cached_solve_id: None,
                     keep_base: false,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                 },
                 &catalog,
                 &[],
@@ -8131,6 +9800,10 @@ mod tests {
                     cached_solve_id: None,
                     keep_base: false,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                 },
                 &catalog,
                 &[],
@@ -8285,6 +9958,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
 
         let mut solve_req: SolveRequest = serde_json::from_str("{}").unwrap();
@@ -8333,6 +10007,10 @@ mod tests {
                     cached_solve_id: None,
                     keep_base: false,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                 },
                 &catalog,
                 &[],
@@ -8454,6 +10132,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
 
         // Find a seed where Fracturing Orb locks `MarkOfAbyssalLord`.
@@ -8476,6 +10155,10 @@ mod tests {
                         allow_fracturing: true,
                         allow_desecration: true,
                         allow_catalysing: true,
+                        allow_hinekora_lock: true,
+                        allow_putrefaction: false,
+                        allow_sanctification: false,
+                        allow_vaal: false,
                         keep_base: false,
                         white_base_price_ex: None,
                         seed: Some(s),
@@ -8552,6 +10235,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(99),
@@ -8622,6 +10309,7 @@ mod tests {
                     astrid_socketed: false,
                     has_open_augment_socket: false,
                     can_add_augment_socket: true,
+                    lock_seed: None,
                 },
                 action_id: "transmute".to_owned(),
                 goal_required: Vec::new(),
@@ -8634,6 +10322,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(1),
@@ -8673,6 +10365,7 @@ mod tests {
                     astrid_socketed: false,
                     has_open_augment_socket: false,
                     can_add_augment_socket: true,
+                    lock_seed: None,
                 },
                 goal_required: Vec::new(),
                 goal_groups: Vec::new(),
@@ -8684,6 +10377,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
             },
@@ -8742,6 +10439,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -8768,6 +10469,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -8831,6 +10536,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
         // Goal: 1-of-2 [Cast Speed (Suffix), Spell Damage (Prefix)] — Cast Speed listed FIRST!
         // Augment on this 1-Suffix Magic wand can ONLY legally add a Prefix (Spell Damage).
@@ -8862,6 +10568,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &[],
@@ -9019,6 +10729,7 @@ mod tests {
             astrid_socketed: true,
             has_open_augment_socket: false,
             can_add_augment_socket: false,
+            lock_seed: None,
         };
 
         let listed = list_simulator_actions(
@@ -9037,6 +10748,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
             },
@@ -9083,6 +10798,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(42),
@@ -9133,6 +10852,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                 },
@@ -9163,6 +10886,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(1),
@@ -9203,6 +10930,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
         );
 
@@ -9228,6 +10956,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
         );
 
@@ -9262,6 +10991,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
         );
 
@@ -9299,6 +11029,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
         );
     }
@@ -9410,6 +11141,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
         };
@@ -9500,6 +11235,7 @@ mod tests {
                 astrid_socketed: astrid,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             };
 
         let check_rejected = |label: &str, item: CurrentItemInput| {
@@ -9520,6 +11256,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                 },
                 &catalog,
@@ -9554,6 +11294,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                 },
                 &catalog,
@@ -9767,6 +11511,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
             &catalog,
@@ -9827,6 +11575,7 @@ mod tests {
                         astrid_socketed: false,
                         has_open_augment_socket: false,
                         can_add_augment_socket: true,
+                        lock_seed: None,
                     },
                     goal_required: vec![SolveModReqInput {
                         mod_group: spell_dmg.mod_group,
@@ -9844,6 +11593,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                 },
                 &catalog,
@@ -9920,6 +11673,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
             &[SolveModReqInput {
                 mod_group: spell_dmg.mod_group,
@@ -9937,6 +11691,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
             None,
@@ -10069,6 +11827,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
             &[SolveModReqInput {
                 mod_group: spell_dmg.mod_group,
@@ -10086,6 +11845,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
             None,
@@ -10158,6 +11921,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let cands1 = ctx.eligible_standard_rolls(&base_item, None, 0, 3);
         let total_w1: f64 = cands1.iter().map(|c| c.4).sum();
@@ -10294,6 +12058,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let reqs = vec![
             SolveModReqInput {
@@ -10336,6 +12101,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
             None,
@@ -10471,6 +12240,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         });
 
         // Build & solve once, then find a deterministic seed with a >200-step single-attempt win.
@@ -10505,6 +12275,10 @@ mod tests {
                     cached_solve_id: None,
                     keep_base: false,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                 },
                 &solve_req,
                 "Wand",
@@ -10753,6 +12527,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let Ok(whit_acts) = list_simulator_actions(
             &SimActionsRequest {
@@ -10770,6 +12545,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
                 white_base_price_ex: None,
             },
@@ -10813,6 +12592,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
             },
             None,
@@ -10863,6 +12646,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
                 white_base_price_ex: None,
                 seed: Some(42),
@@ -10908,6 +12695,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
                 white_base_price_ex: None,
                 seed: Some(42),
@@ -10957,6 +12748,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: true,
                     white_base_price_ex: None,
                     seed: Some(42),
@@ -10993,6 +12788,7 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            lock_seed: None,
         };
         let Ok(gs_step) = execute_simulator_step(
             &SimStepRequest {
@@ -11011,6 +12807,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(101),
@@ -11061,6 +12861,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(202),
@@ -11096,6 +12900,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(303),
@@ -11134,6 +12942,10 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
                 white_base_price_ex: None,
                 seed: Some(304),
@@ -11171,6 +12983,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: false,
+                lock_seed: None,
             };
             let Ok(ring_acts_on) = list_simulator_actions(
                 &SimActionsRequest {
@@ -11188,6 +13001,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                 },
@@ -11223,6 +13040,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: false,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                 },
@@ -11258,6 +13079,10 @@ mod tests {
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: false,
+                    allow_vaal: false,
                     keep_base: false,
                     white_base_price_ex: None,
                     seed: Some(404),
@@ -11305,6 +13130,10 @@ mod tests {
                 cached_solve_id: None,
                 keep_base: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
             },
             &catalog,
             &weights,
@@ -11527,6 +13356,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -11642,10 +13475,14 @@ mod tests {
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: false,
             },
         };
-        let sim_action_ids: HashSet<String> = build_all_sim_actions(&sim_ctx)
+        let sim_action_ids: HashSet<String> = build_all_sim_actions(&sim_ctx, false)
             .into_iter()
             .map(|(aid, _, _)| aid)
             .collect();
@@ -11883,6 +13720,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: true,
         };
         let built = build_wand_craft_graph(&pool, &CraftSolveConfig::default())
@@ -11933,6 +13774,10 @@ mod tests {
                 allow_fracturing: false,
                 allow_desecration: false,
                 allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
             },
         };
@@ -12150,6 +13995,10 @@ mod tests {
                 allow_lich_omens: true,
                 has_rerollable_implicit: false,
                 allow_astrids_creativity: false,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
+                sanctify_targets: vec![],
                 keep_base: true,
             }
         };
@@ -12201,6 +14050,10 @@ mod tests {
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_catalysing: false,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
             },
         };
@@ -12447,6 +14300,10 @@ mod tests {
                 allow_lich_omens: true,
                 has_rerollable_implicit: false,
                 allow_astrids_creativity: false,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
+                sanctify_targets: vec![],
                 keep_base: true,
             }
         };
@@ -12498,6 +14355,10 @@ mod tests {
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_catalysing: false,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
             },
         };
@@ -12854,6 +14715,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: true,
         };
 
@@ -12904,6 +14769,10 @@ mod tests {
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_catalysing: false,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
                 keep_base: true,
             },
         };
@@ -13057,5 +14926,3840 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase2b_putrefaction_six_unveil_on_corrupted_item_preserves_fractured_and_blocks_orbs() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let Some(prefix_fam) = dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Prefix
+                && !f.is_desecrated
+                && f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+        }) else {
+            panic!("fallback catalog must have a normal Prefix family");
+        };
+        let Some(suffix_fam) = dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Suffix
+                && !f.is_desecrated
+                && f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+        }) else {
+            panic!("fallback catalog must have a normal Suffix family");
+        };
+        let Some(p_tier) = prefix_fam.tiers.first() else {
+            panic!("prefix family must have a tier");
+        };
+        let Some(s_tier) = suffix_fam.tiers.first() else {
+            panic!("suffix family must have a tier");
+        };
+
+        let start_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: prefix_fam.mod_group,
+                    tier: p_tier.tier,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: p_tier.stats.first().map(|st| st.min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: suffix_fam.mod_group,
+                    tier: s_tier.tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: s_tier.stats.first().map(|st| st.min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        let make_step_req = |item: &CurrentItemInput,
+                             action_id: &str,
+                             allow_putrefaction: bool,
+                             seed: u64,
+                             pending_unveil: Option<SimPendingUnveil>,
+                             choice: Option<usize>| SimStepRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item.clone(),
+            action_id: action_id.to_owned(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+            seed: Some(seed),
+            pending_unveil,
+            unveil_choice_index: choice,
+        };
+
+        let offer_store = Mutex::new(SimulatorOfferStore::new());
+        // Must be rejected when `allow_putrefaction == false`.
+        assert!(
+            execute_simulator_step(
+                &make_step_req(&start_item, "putrefaction_desecrate", false, 11, None, None),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            )
+            .is_err(),
+            "putrefaction_desecrate must be rejected when allow_putrefaction=false"
+        );
+
+        let Ok(putr_step) = execute_simulator_step(
+            &make_step_req(&start_item, "putrefaction_desecrate", true, 12, None, None),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+            &offer_store,
+        ) else {
+            panic!("putrefaction_desecrate must succeed on uncorrupted Rare item");
+        };
+        assert!(
+            putr_step.next_item.corrupted,
+            "putrefaction_desecrate must mark item Corrupted"
+        );
+        assert!(
+            putr_step.next_item.affixes.iter().any(|a| {
+                a.mod_group == prefix_fam.mod_group
+                    && a.tier == p_tier.tier
+                    && a.provenance == Provenance::Fractured
+            }),
+            "putrefaction_desecrate must preserve Fractured mod"
+        );
+        let pending_count = putr_step
+            .next_item
+            .affixes
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.special,
+                    AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    }
+                )
+            })
+            .count();
+        assert!(
+            pending_count >= 2 && putr_step.next_item.affixes.len() <= 6,
+            "putrefaction_desecrate must populate Putrefaction pending slots (got {pending_count})"
+        );
+        // All orbs must be blocked on the Corrupted item even while Putrefaction pending slots exist.
+        for blocked in [
+            "exalt",
+            "chaos",
+            "annul",
+            "divine",
+            "vaal_orb",
+            "sanctify_divine",
+        ] {
+            assert!(
+                execute_simulator_step(
+                    &make_step_req(&putr_step.next_item, blocked, true, 13, None, None),
+                    &catalog,
+                    &weights,
+                    &prices,
+                    Path::new("."),
+                    &offer_store,
+                )
+                .is_err(),
+                "orb `{blocked}` must be blocked on Corrupted Putrefaction item"
+            );
+        }
+
+        // Sequentially unveil ALL remaining Putrefaction pending slots from normal mod pool.
+        let mut cur_item = putr_step.next_item;
+        for step_num in 0..pending_count {
+            let Ok(open_step) = execute_simulator_step(
+                &make_step_req(
+                    &cur_item,
+                    "reveal_well",
+                    true,
+                    100 + step_num as u64,
+                    None,
+                    None,
+                ),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            ) else {
+                panic!("reveal_well open failed on Putrefaction slot #{step_num}");
+            };
+            let Some(offer) = open_step.pending_unveil else {
+                panic!("reveal_well must return a Well of Souls offer");
+            };
+            assert!(!offer.choices.is_empty());
+            for ch in &offer.choices {
+                let Some(fam) = dto.families.iter().find(|f| f.mod_group == ch.mod_group) else {
+                    panic!("unveiled mod group #{} missing from catalog", ch.mod_group);
+                };
+                assert!(
+                    !fam.is_desecrated,
+                    "Putrefaction unveil must draw strictly from normal pool, not Desecration-exclusive `{}`",
+                    fam.label_en
+                );
+            }
+            let Ok(pick_step) = execute_simulator_step(
+                &make_step_req(
+                    &cur_item,
+                    "reveal_well",
+                    true,
+                    200 + step_num as u64,
+                    Some(offer),
+                    Some(0),
+                ),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            ) else {
+                panic!("reveal_well choice failed on Putrefaction slot #{step_num}");
+            };
+            cur_item = pick_step.next_item;
+            assert!(cur_item.corrupted);
+        }
+
+        // All pending slots are now unveiled; reveal_well and orbs must all be rejected.
+        assert!(
+            !cur_item
+                .affixes
+                .iter()
+                .any(|a| matches!(a.special, AffixSpecial::PendingDesecrate { .. })),
+            "all Putrefaction pending slots must be unveiled"
+        );
+        assert!(
+            execute_simulator_step(
+                &make_step_req(&cur_item, "reveal_well", true, 300, None, None),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            )
+            .is_err(),
+            "reveal_well must fail once all Putrefaction slots are unveiled"
+        );
+    }
+
+    #[test]
+    fn phase2b_sanctification_scales_non_fractured_and_keeps_fractured_immune() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let Some((frac_fam, frac_tier, frac_roll)) = dto.families.iter().find_map(|f| {
+            (f.slot == AffixSlot::Prefix && !f.is_desecrated)
+                .then(|| {
+                    f.tiers.iter().find_map(|t| {
+                        let st = t.stats.first()?;
+                        (st.max >= 20).then_some((f, t, st.max))
+                    })
+                })
+                .flatten()
+        }) else {
+            panic!("fallback catalog must have a Prefix mod with roll >= 20");
+        };
+        let Some((norm_fam, norm_tier, norm_roll)) = dto.families.iter().find_map(|f| {
+            (f.slot == AffixSlot::Suffix && !f.is_desecrated)
+                .then(|| {
+                    f.tiers.iter().find_map(|t| {
+                        let st = t.stats.first()?;
+                        (st.max >= 20).then_some((f, t, st.max))
+                    })
+                })
+                .flatten()
+        }) else {
+            panic!("fallback catalog must have a Suffix mod with roll >= 20");
+        };
+
+        let item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: frac_fam.mod_group,
+                    tier: frac_tier.tier,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: Some(frac_roll),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: norm_fam.mod_group,
+                    tier: norm_tier.tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(norm_roll),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        let offer_store = Mutex::new(SimulatorOfferStore::new());
+        let make_req =
+            |cur: &CurrentItemInput, action_id: &str, allow_sanc: bool, seed: u64| SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(base.base_id),
+                ilvl: Some(82),
+                current_item: cur.clone(),
+                action_id: action_id.to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: allow_sanc,
+                allow_vaal: false,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(seed),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            };
+
+        assert!(
+            execute_simulator_step(
+                &make_req(&item, "sanctify_divine", false, 1),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            )
+            .is_err(),
+            "sanctify_divine must be rejected when allow_sanctification=false"
+        );
+
+        let expected_lo = sanctify_min_roll(norm_roll);
+        let expected_hi = sanctify_max_roll(norm_roll);
+        let mut observed_rolls: HashSet<i32> = HashSet::new();
+        let mut first_result: Option<CurrentItemInput> = None;
+
+        for seed in 1u64..=30 {
+            let Ok(step) = execute_simulator_step(
+                &make_req(&item, "sanctify_divine", true, seed),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            ) else {
+                panic!("sanctify_divine failed on seed {seed}");
+            };
+            assert!(
+                step.next_item.corrupted,
+                "sanctify_divine must permanently lock/corrupt the item"
+            );
+            let frac_after = step
+                .next_item
+                .affixes
+                .iter()
+                .find(|a| a.mod_group == frac_fam.mod_group);
+            assert_eq!(
+                frac_after.and_then(|a| a.rolled_value),
+                Some(frac_roll),
+                "Fractured mod must remain strictly immune (1.0x) to Sanctification"
+            );
+            let Some(norm_after) = step
+                .next_item
+                .affixes
+                .iter()
+                .find(|a| a.mod_group == norm_fam.mod_group)
+                .and_then(|a| a.rolled_value)
+            else {
+                panic!("non-fractured mod missing after Sanctification");
+            };
+            assert!(
+                norm_after >= expected_lo && norm_after <= expected_hi,
+                "Sanctified roll {norm_after} outside 0.78..=1.22 bounds ({expected_lo}..={expected_hi})"
+            );
+            observed_rolls.insert(norm_after);
+            if first_result.is_none() {
+                first_result = Some(step.next_item);
+            }
+        }
+        assert!(
+            observed_rolls.len() >= 5,
+            "Sanctification across 30 seeds must sample multiple scaled values, got {observed_rolls:?}"
+        );
+        if let Some(locked_item) = first_result {
+            assert!(
+                execute_simulator_step(
+                    &make_req(&locked_item, "divine", true, 99),
+                    &catalog,
+                    &weights,
+                    &prices,
+                    Path::new("."),
+                    &offer_store,
+                )
+                .is_err(),
+                "locked post-Sanctify item must reject further currency use"
+            );
+        }
+    }
+
+    #[test]
+    fn phase2b_vaal_and_omen_of_corruption_enforce_gates_and_outcomes() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let normal_fams: Vec<&WandModFamilyDto> = dto
+            .families
+            .iter()
+            .filter(|f| !f.is_desecrated && f.tiers.iter().any(|t| t.weight > 0.0))
+            .take(3)
+            .collect();
+        assert!(normal_fams.len() >= 2);
+        let frac_fam = normal_fams[0];
+        let norm_fam = normal_fams[1];
+        let item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: frac_fam.mod_group,
+                    tier: frac_fam.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: frac_fam.tiers[0].stats.first().map(|s| s.min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(frac_fam.slot),
+                },
+                CurrentAffixInput {
+                    mod_group: norm_fam.mod_group,
+                    tier: norm_fam.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: norm_fam.tiers[0].stats.first().map(|s| s.min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(norm_fam.slot),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        let offer_store = Mutex::new(SimulatorOfferStore::new());
+        let make_req =
+            |action_id: &str, allow_vaal: bool, allow_legacy: bool, seed: u64| SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(base.base_id),
+                ilvl: Some(82),
+                current_item: item.clone(),
+                action_id: action_id.to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: allow_legacy,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(seed),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            };
+
+        assert!(
+            execute_simulator_step(
+                &make_req("vaal_orb", false, false, 1),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            )
+            .is_err(),
+            "vaal_orb must be rejected when allow_vaal=false"
+        );
+        assert!(
+            execute_simulator_step(
+                &make_req("corruption_vaal_orb", true, false, 1),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            )
+            .is_err(),
+            "corruption_vaal_orb must require allow_legacy_omens=true"
+        );
+
+        let mut plain_nothing = 0usize;
+        let mut plain_reroll = 0usize;
+        for seed in 1u64..=60 {
+            let Ok(step) = execute_simulator_step(
+                &make_req("vaal_orb", true, false, seed),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            ) else {
+                panic!("vaal_orb failed on seed {seed}");
+            };
+            assert!(step.next_item.corrupted);
+            assert!(
+                step.next_item
+                    .affixes
+                    .iter()
+                    .any(|a| a.mod_group == frac_fam.mod_group
+                        && a.provenance == Provenance::Fractured),
+                "Vaal Orb must never remove Fractured mod"
+            );
+            if step.log_line_en.contains("no change") {
+                plain_nothing += 1;
+            }
+            if step.log_line_en.contains("rerolled") {
+                plain_reroll += 1;
+            }
+        }
+        assert!(
+            plain_nothing > 0 && plain_reroll > 0,
+            "plain Vaal Orb must exercise both no-change ({plain_nothing}) and reroll ({plain_reroll})"
+        );
+
+        let mut omen_nothing = 0usize;
+        let mut omen_reroll = 0usize;
+        for seed in 1u64..=60 {
+            let Ok(step) = execute_simulator_step(
+                &make_req("corruption_vaal_orb", true, true, seed),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &offer_store,
+            ) else {
+                panic!("corruption_vaal_orb failed on seed {seed}");
+            };
+            assert!(step.next_item.corrupted);
+            if step.log_line_en.contains("no change") {
+                omen_nothing += 1;
+            }
+            if step.log_line_en.contains("rerolled") {
+                omen_reroll += 1;
+            }
+        }
+        assert_eq!(
+            omen_nothing, 0,
+            "Omen of Corruption must skip the 'no change' Vaal outcome"
+        );
+        assert!(
+            omen_reroll > 0,
+            "Omen of Corruption + Vaal Orb must exercise mod reroll outcome"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase2b_hinekora_lock_policy_rollout_handles_light_annul_and_joint_lock() {
+        use poe2_solver::{ModTierSpec, SanctifyTargetSpec};
+
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![10],
+                name_en: "Spell Skill Level".to_owned(),
+                name_ru: "Уровень чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 1,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![1.0, 0.0],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![20],
+                name_en: "Desecrated Junk".to_owned(),
+                name_ru: "Мод Бездны".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 2,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 30,
+                exclusion_groups: vec![30],
+                name_en: "Spell Damage".to_owned(),
+                name_ru: "Урон чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 1,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 40,
+                exclusion_groups: vec![40],
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость сотворения".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 4,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+        ];
+
+        // Starting Rare item: Prefix #10 (T1 +4, needs Sanctify -> +5) + Suffix #20 (Desecrated,
+        // enabling `lock_reject_light_annul`!) + Suffix #40 (Cast Speed) + Prefix #30 (Spell Damage).
+        let Some(a10) = AffixId::new(1) else {
+            panic!("affix id 1");
+        };
+        let Some(a20) = AffixId::new(2) else {
+            panic!("affix id 2");
+        };
+        let Some(a30) = AffixId::new(3) else {
+            panic!("affix id 3");
+        };
+        let Some(a40) = AffixId::new(4) else {
+            panic!("affix id 4");
+        };
+        let cur_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: a10,
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 1,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: a20,
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 2,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: a30,
+                slot: AffixSlot::Prefix,
+                mod_group: 30,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 1,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: a40,
+                slot: AffixSlot::Suffix,
+                mod_group: 40,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 4,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let start_key = ItemKey::new(
+            [a10, a30, AffixId::EMPTY],
+            [a20, a40, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+
+        let prices = CurrencyPriceTable {
+            hinekoras_lock: 5.0,
+            omen_light: 2.0,
+            annul: 1.0,
+            omen_sanctification: 10.0,
+            divine: 10.0,
+            vaal_orb: 2.0,
+            fracturing: 20.0,
+            abyssal_bone: 2.0,
+            ..CurrencyPriceTable::default()
+        };
+
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 1,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: prices.clone(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affixes,
+            entry_bases: vec![poe2_solver::EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: "Wand".to_owned(),
+                name_ru: "Жезл".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 500.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+            }],
+            goal: goal.clone(),
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: true,
+            allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: true,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: true,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            sanctify_targets: vec![SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                tier_roll_min: 4,
+                tier_roll_max: 4,
+                target_min_roll: 5,
+                target_max_roll: None,
+                roll_class_range: None,
+                req_min_roll_class: None,
+            }],
+            keep_base: false,
+        };
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(mut built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("build_wand_craft_graph failed for Phase 2B Lock test");
+        };
+        let Ok(rayon_pool) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
+            panic!("rayon pool failed");
+        };
+        let Ok(solved) =
+            solve_strategy_policy_for_kind(&mut built, &cfg, StrategyKind::Cheapest, &rayon_pool)
+        else {
+            panic!("solve_strategy_policy_for_kind failed for Phase 2B Lock test");
+        };
+
+        let emitted_ids: Vec<&str> = (0..built.graph.actions.len())
+            .filter_map(|i| built.action_id(i))
+            .collect();
+        assert!(
+            emitted_ids.contains(&"lock_reject_light_annul"),
+            "graph must emit lock_reject_light_annul on Desecrated Rare state"
+        );
+        assert!(
+            emitted_ids.iter().any(|id| id.starts_with("lock_joint_")),
+            "graph must emit at least one lock_joint_* action"
+        );
+
+        let mut currency_icons: HashMap<String, String> = HashMap::new();
+        for slug in [
+            "hinekoras-lock",
+            "omen-of-sanctification",
+            "divine-orb",
+            "vaal-orb",
+            "omen-of-corruption",
+            "omen-of-putrefaction",
+            "omen-of-light",
+            "orb-of-annulment",
+            "omen-of-sinistral-annulment",
+            "omen-of-dextral-annulment",
+            "omen-of-greater-annulment",
+            "omen-of-sinistral-exaltation",
+            "omen-of-dextral-exaltation",
+            "omen-of-greater-exaltation",
+            "omen-of-sinistral-erasure",
+            "omen-of-dextral-erasure",
+            "omen-of-whittling",
+            "exalted-orb",
+            "greater-exalted-orb",
+            "perfect-exalted-orb",
+            "chaos-orb",
+            "greater-chaos-orb",
+            "perfect-chaos-orb",
+            "blessed-orb",
+            "fracturing-orb",
+            "preserved-jawbone",
+            "gnawed-jawbone",
+            "ancient-jawbone",
+            "omen-of-sinistral-necromancy",
+            "omen-of-dextral-necromancy",
+            "omen-of-abyssal-echoes",
+        ] {
+            currency_icons.insert(slug.to_owned(), format!("{slug}.png"));
+        }
+        for aid in &emitted_ids {
+            if aid.starts_with("lock_") || aid.starts_with("hinekora_lock_") {
+                assert!(
+                    !resolve_action_icons_for_class(aid, "Wand", &currency_icons, None).is_empty(),
+                    "emitted Lock action `{aid}` must resolve to non-empty icons"
+                );
+            }
+        }
+
+        let dto_families: Vec<WandModFamilyDto> = families
+            .iter()
+            .map(|f| WandModFamilyDto {
+                mod_group: f.mod_group,
+                exclusion_groups: f.exclusion_groups.clone(),
+                family_key: format!("fam_{}", f.mod_group),
+                label_en: f.name_en.clone(),
+                label_ru: f.name_ru.clone(),
+                slot: f.slot,
+                tags: Vec::new(),
+                is_desecrated: f.mod_group == 20,
+                can_desecrate: f.mod_group == 20,
+                primary_stat_id: format!("stat_{}", f.mod_group),
+                compatible_base_ids: vec![1],
+                tiers: vec![crate::catalog_bridge::WandModTierDto {
+                    tier: 1,
+                    mod_id: format!("m_{}", f.mod_group),
+                    name_en: f.name_en.clone(),
+                    name_ru: f.name_ru.clone(),
+                    ilvl_req: 1,
+                    stats: vec![poe2_data::ModStatBound {
+                        stat_id: format!("stat_{}", f.mod_group),
+                        min: 4,
+                        max: 4,
+                    }],
+                    roll_summary: "4".to_owned(),
+                    weight: f.tiers[0].weight,
+                    weight_source: "test".to_owned(),
+                    weight_confidence: "high".to_owned(),
+                    manual_override: false,
+                    is_unknown_weight: false,
+                    is_desecrated: f.mod_group == 20,
+                    can_desecrate: f.mod_group == 20,
+                    is_essence_only: false,
+                    essence_name_en: None,
+                    essence_name_ru: None,
+                    primary_base_tag: "wand".to_owned(),
+                    primary_roll_min: 4,
+                    primary_roll_max: 4,
+                    primary_stat_label_ru: f.name_ru.clone(),
+                    primary_stat_label_en: f.name_en.clone(),
+                    compatible_base_ids: vec![1],
+                }],
+            })
+            .collect();
+        let dto = WandCatalogDto {
+            item_class_id: "Wand".to_owned(),
+            item_class_name_en: "Wands".to_owned(),
+            item_class_name_ru: "Жезлы".to_owned(),
+            trade_category: "weapon.wand".to_owned(),
+            bases: Vec::new(),
+            families: dto_families,
+            currencies: Vec::new(),
+            divine_to_exalted: prices.divine_to_exalted,
+            unknown_weight_tiers: 0,
+        };
+        let mut roll_thresholds = HashMap::new();
+        roll_thresholds.insert(10u16, vec![5i32]);
+        let dto_family_by_group: HashMap<u16, usize> = dto
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let solver_family_by_group: HashMap<u16, usize> = families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let sim_ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto,
+            solver_families: families,
+            essences: Vec::new(),
+            prices,
+            white_base_price_ex: 500.0,
+            currency_icons,
+            goal,
+            has_goal: true,
+            roll_thresholds,
+            dto_family_by_group,
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: false,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: true,
+                allow_vaal: true,
+                keep_base: false,
+            },
+        };
+        let initial_input = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(4),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: Some(4),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: 30,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(4),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: 40,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(4),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        let mut saw_lock_step = false;
+        let mut saw_completed = false;
+        for rollout_idx in 0u64..20 {
+            let res = simulate_policy_rollout(
+                &built,
+                &pool,
+                &sim_ctx,
+                &solved,
+                Some(&initial_input),
+                0x2B2B_CAFE,
+                rollout_idx,
+                2_000,
+                true,
+                true,
+            );
+            if res.completed {
+                saw_completed = true;
+                assert!(
+                    res.final_affix_lines
+                        .iter()
+                        .any(|l| l.mod_group == 10 && l.rolled_value == Some(5)),
+                    "winning Sanctify/Lock rollout must materialize roll == 5 on mod #10, got {:?}",
+                    res.final_affix_lines
+                );
+            }
+            for step in &res.trace {
+                if step.action_id.starts_with("hinekora_lock_")
+                    || step.action_id.starts_with("lock_joint_")
+                    || step.action_id.starts_with("lock_accept_")
+                    || step.action_id.starts_with("lock_reject_")
+                {
+                    saw_lock_step = true;
+                    assert!(
+                        !step.affix_lines.is_empty(),
+                        "Lock trace step `{}` must preserve non-empty live affixes",
+                        step.action_id
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_completed,
+            "Phase 2B Hinekora's Lock + Sanctify policy rollout must reach GOAL"
+        );
+        assert!(
+            saw_lock_step,
+            "cheap Hinekora's Lock policy rollout must execute Lock preview/accept/reject steps"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_sanctify_replay_never_overwrites_real_roll_and_never_double_scales_k_of_n() {
+        use poe2_solver::{ModTierSpec, SanctifyTargetSpec};
+
+        let make_fam = |mg: u16, slot: AffixSlot| ModFamilySpec {
+            mod_group: mg,
+            slot,
+            name_en: format!("Mod {mg}"),
+            name_ru: format!("Мод {mg}"),
+            tag_mask: 1,
+            exclusion_groups: vec![mg],
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: if mg == 10 {
+                    vec![1.0, 0.0, 0.0]
+                } else {
+                    vec![1.0]
+                },
+            }],
+        };
+        let families = vec![
+            make_fam(10, AffixSlot::Prefix),
+            make_fam(20, AffixSlot::Suffix),
+            make_fam(30, AffixSlot::Prefix),
+            make_fam(40, AffixSlot::Suffix),
+        ];
+
+        let mk_ctx_and_graph =
+            |goal: GoalSpec,
+             sanctify_targets: Vec<SanctifyTargetSpec>,
+             roll_thresholds: HashMap<u16, Vec<i32>>| {
+                let Some(a10) = AffixId::new(1) else {
+                    panic!("affix id 1");
+                };
+                let Some(a20) = AffixId::new(2) else {
+                    panic!("affix id 2");
+                };
+                let Some(a30) = AffixId::new(3) else {
+                    panic!("affix id 3");
+                };
+                let Some(a40) = AffixId::new(4) else {
+                    panic!("affix id 4");
+                };
+                let cur_affixes = vec![
+                    AffixDef::EMPTY,
+                    AffixDef {
+                        id: a10,
+                        slot: AffixSlot::Prefix,
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        ilvl: 1,
+                        tag_mask: 1,
+                        provenance: Provenance::Normal,
+                        locked: false,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    },
+                    AffixDef {
+                        id: a20,
+                        slot: AffixSlot::Suffix,
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        ilvl: 1,
+                        tag_mask: 1,
+                        provenance: Provenance::Normal,
+                        locked: false,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    },
+                    AffixDef {
+                        id: a30,
+                        slot: AffixSlot::Prefix,
+                        mod_group: 30,
+                        tier: 1,
+                        roll_class: 0,
+                        ilvl: 1,
+                        tag_mask: 1,
+                        provenance: Provenance::Normal,
+                        locked: false,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    },
+                    AffixDef {
+                        id: a40,
+                        slot: AffixSlot::Suffix,
+                        mod_group: 40,
+                        tier: 1,
+                        roll_class: 0,
+                        ilvl: 1,
+                        tag_mask: 1,
+                        provenance: Provenance::Normal,
+                        locked: false,
+                        is_crafted: false,
+                        special: AffixSpecial::None,
+                    },
+                ];
+                let start_key = ItemKey::new(
+                    [a10, a30, AffixId::EMPTY],
+                    [a20, a40, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                );
+                let prices = CurrencyPriceTable {
+                    omen_sanctification: 10.0,
+                    divine: 10.0,
+                    ..CurrencyPriceTable::default()
+                };
+                let pool = CraftPool {
+                    item_ilvl: 82,
+                    base_id: 1,
+                    families: families.clone(),
+                    essences: Vec::new(),
+                    prices: prices.clone(),
+                    current_item: Some(start_key),
+                    current_item_affixes: cur_affixes,
+                    entry_bases: vec![poe2_solver::EntryBaseOffer {
+                        id: "white_base".to_owned(),
+                        name_en: "Wand".to_owned(),
+                        name_ru: "Жезл".to_owned(),
+                        kind: EntryBaseKind::WhiteBase,
+                        rarity: Rarity::Normal,
+                        affixes: Vec::new(),
+                        price: 500.0,
+                        repeatable: true,
+                        requires_trade: false,
+                        symbolic_only: false,
+                        augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+                    }],
+                    goal: goal.clone(),
+                    greater_magic_min_ilvl: 44,
+                    perfect_magic_min_ilvl: 70,
+                    greater_exalt_min_ilvl: 35,
+                    perfect_exalt_min_ilvl: 50,
+                    allow_homogenising: false,
+                    allow_whittling: false,
+                    allow_fracturing: false,
+                    allow_desecration: false,
+                    rule_profile: RuleProfile::Patch05,
+                    allow_hinekora_lock: false,
+                    allow_catalysing: false,
+                    catalyst_weight_mult: 5.0,
+                    allow_legacy_omens: false,
+                    allow_lich_omens: false,
+                    has_rerollable_implicit: false,
+                    allow_astrids_creativity: false,
+                    allow_putrefaction: false,
+                    allow_sanctification: true,
+                    allow_vaal: false,
+                    sanctify_targets,
+                    keep_base: true,
+                };
+                let cfg = CraftSolveConfig {
+                    max_states: 128,
+                    ..CraftSolveConfig::default()
+                };
+                let built = match build_wand_craft_graph(&pool, &cfg) {
+                    Ok(b) => b,
+                    Err(e) => panic!("build_wand_craft_graph failed for Sanctify P1 test: {e:?}"),
+                };
+                let dto_families: Vec<WandModFamilyDto> = families
+                    .iter()
+                    .map(|f| WandModFamilyDto {
+                        mod_group: f.mod_group,
+                        exclusion_groups: f.exclusion_groups.clone(),
+                        family_key: format!("fam_{}", f.mod_group),
+                        label_en: f.name_en.clone(),
+                        label_ru: f.name_ru.clone(),
+                        slot: f.slot,
+                        tags: Vec::new(),
+                        is_desecrated: false,
+                        can_desecrate: false,
+                        primary_stat_id: format!("stat_{}", f.mod_group),
+                        compatible_base_ids: vec![1],
+                        tiers: vec![crate::catalog_bridge::WandModTierDto {
+                            tier: 1,
+                            mod_id: format!("m_{}", f.mod_group),
+                            name_en: f.name_en.clone(),
+                            name_ru: f.name_ru.clone(),
+                            ilvl_req: 1,
+                            stats: vec![poe2_data::ModStatBound {
+                                stat_id: format!("stat_{}", f.mod_group),
+                                min: 90,
+                                max: 109,
+                            }],
+                            roll_summary: "90-109".to_owned(),
+                            weight: 100.0,
+                            weight_source: "test".to_owned(),
+                            weight_confidence: "high".to_owned(),
+                            manual_override: false,
+                            is_unknown_weight: false,
+                            is_desecrated: false,
+                            can_desecrate: false,
+                            is_essence_only: false,
+                            essence_name_en: None,
+                            essence_name_ru: None,
+                            primary_base_tag: "wand".to_owned(),
+                            primary_roll_min: 90,
+                            primary_roll_max: 109,
+                            primary_stat_label_ru: f.name_ru.clone(),
+                            primary_stat_label_en: f.name_en.clone(),
+                            compatible_base_ids: vec![1],
+                        }],
+                    })
+                    .collect();
+                let dto = WandCatalogDto {
+                    item_class_id: "Wand".to_owned(),
+                    item_class_name_en: "Wands".to_owned(),
+                    item_class_name_ru: "Жезлы".to_owned(),
+                    trade_category: "weapon.wand".to_owned(),
+                    bases: Vec::new(),
+                    families: dto_families,
+                    currencies: Vec::new(),
+                    divine_to_exalted: prices.divine_to_exalted,
+                    unknown_weight_tiers: 0,
+                };
+                let dto_family_by_group: HashMap<u16, usize> = dto
+                    .families
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (f.mod_group, i))
+                    .collect();
+                let solver_family_by_group: HashMap<u16, usize> = families
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (f.mod_group, i))
+                    .collect();
+                let ctx = SimContext {
+                    item_class_id: "Wand",
+                    base_id: 1,
+                    base_name_en: "Wand".to_owned(),
+                    base_name_ru: "Жезл".to_owned(),
+                    base_icon_file: None,
+                    ilvl: 82,
+                    dto,
+                    solver_families: families.clone(),
+                    essences: Vec::new(),
+                    prices,
+                    white_base_price_ex: 100.0,
+                    currency_icons: HashMap::new(),
+                    goal,
+                    has_goal: true,
+                    roll_thresholds,
+                    dto_family_by_group,
+                    solver_family_by_group,
+                    max_std_ilvl: HashMap::new(),
+                    max_desec_ilvl: HashMap::new(),
+                    flags: SimFlags {
+                        rule_profile: RuleProfile::Patch05,
+                        allow_legacy_omens: false,
+                        allow_homogenising: false,
+                        allow_astrids_creativity: false,
+                        allow_whittling: false,
+                        allow_fracturing: false,
+                        allow_desecration: false,
+                        allow_catalysing: false,
+                        allow_hinekora_lock: false,
+                        allow_putrefaction: false,
+                        allow_sanctification: true,
+                        allow_vaal: false,
+                        keep_base: true,
+                    },
+                };
+                (pool, built, ctx)
+            };
+
+        // P1 #2-sim: real roll 90 (tier 90-109) with target_min 120 (impossible from 90 since
+        // round(90 * 1.22) == 110 < 120) must NEVER substitute a synthetic base roll exceeding 110!
+        let mut rt_impossible = HashMap::new();
+        rt_impossible.insert(10u16, vec![120i32]);
+        let (pool_imp, built_imp, ctx_imp) = mk_ctx_and_graph(
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: Vec::new(),
+                allowed_bases: vec![1],
+            },
+            vec![SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                tier_roll_min: 90,
+                tier_roll_max: 109,
+                target_min_roll: 120,
+                target_max_roll: None,
+                roll_class_range: None,
+                req_min_roll_class: None,
+            }],
+            rt_impossible,
+        );
+        let Some(sanctify_idx_imp) = (0..built_imp.graph.actions.len())
+            .find(|&i| built_imp.action_id(i) == Some("sanctify_divine"))
+        else {
+            panic!("expected sanctify_divine action in graph");
+        };
+        let prev_90 = vec![ConcreteAffix {
+            abstract_id: AffixId::EMPTY,
+            slot: AffixSlot::Prefix,
+            mod_group: 10,
+            tier: 1,
+            rolled_value: Some(90),
+            provenance: Provenance::Normal,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        }];
+        for seed in 1u64..=200 {
+            let mut rng = SplitMix64::from_seed(seed);
+            let (_, out) = concretize_goal_item(
+                &prev_90,
+                Rarity::Rare,
+                sanctify_idx_imp,
+                None,
+                None,
+                &built_imp,
+                &pool_imp,
+                &ctx_imp,
+                &mut rng,
+            );
+            let Some(val) = out.first().and_then(|a| a.rolled_value) else {
+                panic!("sanctified affix must have rolled_value");
+            };
+            assert!(
+                (70..=110).contains(&val),
+                "roll 90 under Sanctification must stay in [70..=110] (never overwrite base roll), got {val}"
+            );
+        }
+
+        // P1 #3-sim: affix with real roll 100 referenced by TWO K-of-N groups (>= 110 and >= 115)
+        // must be scaled AT MOST ONCE (staying strictly in [115..=122], never > 122!).
+        let mut rt_kofn = HashMap::new();
+        rt_kofn.insert(10u16, vec![110i32, 115i32]);
+        let (pool_kofn, built_kofn, ctx_kofn) = mk_ctx_and_graph(
+            GoalSpec {
+                required: Vec::new(),
+                groups: vec![
+                    AffixGroupReq {
+                        required_count: 1,
+                        requirements: vec![ModRequirement {
+                            mod_group: 10,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 1,
+                            max_roll_class: u8::MAX,
+                        }],
+                    },
+                    AffixGroupReq {
+                        required_count: 1,
+                        requirements: vec![ModRequirement {
+                            mod_group: 10,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 2,
+                            max_roll_class: u8::MAX,
+                        }],
+                    },
+                ],
+                allowed_bases: vec![1],
+            },
+            vec![SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                tier_roll_min: 90,
+                tier_roll_max: 109,
+                target_min_roll: 115,
+                target_max_roll: None,
+                roll_class_range: None,
+                req_min_roll_class: None,
+            }],
+            rt_kofn,
+        );
+        let Some(sanctify_idx_kofn) = (0..built_kofn.graph.actions.len())
+            .find(|&i| built_kofn.action_id(i) == Some("sanctify_divine"))
+        else {
+            panic!("expected sanctify_divine action in K-of-N graph");
+        };
+        let prev_100 = vec![ConcreteAffix {
+            abstract_id: AffixId::EMPTY,
+            slot: AffixSlot::Prefix,
+            mod_group: 10,
+            tier: 1,
+            rolled_value: Some(100),
+            provenance: Provenance::Normal,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        }];
+        for seed in 1u64..=200 {
+            let mut rng = SplitMix64::from_seed(seed);
+            let (_, out) = concretize_goal_item(
+                &prev_100,
+                Rarity::Rare,
+                sanctify_idx_kofn,
+                None,
+                None,
+                &built_kofn,
+                &pool_kofn,
+                &ctx_kofn,
+                &mut rng,
+            );
+            let Some(val) = out.first().and_then(|a| a.rolled_value) else {
+                panic!("sanctified K-of-N affix must have rolled_value");
+            };
+            assert!(
+                (115..=122).contains(&val),
+                "roll 100 in TWO K-of-N groups must be scaled ONCE into [115..=122] (never > 122), got {val}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_vaal_replay_concretizes_two_missing_goal_mods_and_marks_corrupted() {
+        use poe2_solver::ModTierSpec;
+
+        let make_fam = |mg: u16, slot: AffixSlot| ModFamilySpec {
+            mod_group: mg,
+            slot,
+            name_en: format!("Mod {mg}"),
+            name_ru: format!("Мод {mg}"),
+            tag_mask: 1,
+            exclusion_groups: vec![mg],
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                lich_target: LichTarget::None,
+                roll_class_weights: if mg == 10 {
+                    vec![1.0, 0.0, 0.0]
+                } else {
+                    vec![1.0]
+                },
+            }],
+        };
+        // 6 families total: G0(10), G1(11), G2(12) are goal mods; J1(20), J2(21), J3(22) are junk.
+        let families = vec![
+            make_fam(10, AffixSlot::Prefix),
+            make_fam(11, AffixSlot::Prefix),
+            make_fam(12, AffixSlot::Suffix),
+            make_fam(20, AffixSlot::Prefix),
+            make_fam(21, AffixSlot::Suffix),
+            make_fam(22, AffixSlot::Suffix),
+        ];
+
+        let Some(a10) = AffixId::new(1) else {
+            panic!("id 1");
+        };
+        let Some(a20) = AffixId::new(2) else {
+            panic!("id 2");
+        };
+        let Some(a21) = AffixId::new(3) else {
+            panic!("id 3");
+        };
+        let Some(a22) = AffixId::new(4) else {
+            panic!("id 4");
+        };
+        let mk_def = |id: AffixId, mg: u16, slot: AffixSlot, frac: bool| AffixDef {
+            id,
+            slot,
+            mod_group: mg,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: 1,
+            provenance: if frac {
+                Provenance::Fractured
+            } else {
+                Provenance::Normal
+            },
+            locked: frac,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        };
+        let cur_affixes = vec![
+            AffixDef::EMPTY,
+            mk_def(a10, 10, AffixSlot::Prefix, true),
+            mk_def(a20, 20, AffixSlot::Prefix, false),
+            mk_def(a21, 21, AffixSlot::Suffix, false),
+            mk_def(a22, 22, AffixSlot::Suffix, false),
+        ];
+        // Start item has G0(10, Fractured) + 3 junk mods (missing BOTH G1(11) and G2(12)!).
+        let start_key = ItemKey::new(
+            [a10, a20, AffixId::EMPTY],
+            [a21, a22, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 12,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        // Make Vaal Orb dirt-cheap and all other orbs prohibitively expensive so optimal policy
+        // hits GOAL_STATE directly via `vaal_orb` (replacing >= 2 mods)!
+        let prices = CurrencyPriceTable {
+            vaal_orb: 0.01,
+            exalted: 10_000.0,
+            greater_exalted: 10_000.0,
+            perfect_exalted: 10_000.0,
+            chaos: 10_000.0,
+            greater_chaos: 10_000.0,
+            perfect_chaos: 10_000.0,
+            annul: 10_000.0,
+            ..CurrencyPriceTable::default()
+        };
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: prices.clone(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affixes,
+            entry_bases: vec![poe2_solver::EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: "Wand".to_owned(),
+                name_ru: "Жезл".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 5_000.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+            }],
+            goal: goal.clone(),
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: true,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        };
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            ..CraftSolveConfig::default()
+        };
+        let mut built = match build_wand_craft_graph(&pool, &cfg) {
+            Ok(b) => b,
+            Err(e) => panic!("build_wand_craft_graph failed for Vaal 2-missing-mods test: {e:?}"),
+        };
+        let Some(vaal_idx) = (0..built.graph.actions.len()).find(|&i| {
+            built.action_id(i) == Some("vaal_orb")
+                && built
+                    .graph
+                    .action_outcomes(&built.graph.actions[i])
+                    .iter()
+                    .any(|o| built.graph.is_goal[o.next_state as usize] && o.weight > 0.0)
+        }) else {
+            panic!("expected vaal_orb with positive probability to GOAL_STATE when missing 2 mods");
+        };
+
+        let dto_families: Vec<WandModFamilyDto> = families
+            .iter()
+            .map(|f| WandModFamilyDto {
+                mod_group: f.mod_group,
+                exclusion_groups: f.exclusion_groups.clone(),
+                family_key: format!("fam_{}", f.mod_group),
+                label_en: f.name_en.clone(),
+                label_ru: f.name_ru.clone(),
+                slot: f.slot,
+                tags: Vec::new(),
+                is_desecrated: false,
+                can_desecrate: false,
+                primary_stat_id: format!("stat_{}", f.mod_group),
+                compatible_base_ids: vec![1],
+                tiers: vec![crate::catalog_bridge::WandModTierDto {
+                    tier: 1,
+                    mod_id: format!("m_{}", f.mod_group),
+                    name_en: f.name_en.clone(),
+                    name_ru: f.name_ru.clone(),
+                    ilvl_req: 1,
+                    stats: vec![poe2_data::ModStatBound {
+                        stat_id: format!("stat_{}", f.mod_group),
+                        min: 10,
+                        max: 20,
+                    }],
+                    roll_summary: "10-20".to_owned(),
+                    weight: 100.0,
+                    weight_source: "test".to_owned(),
+                    weight_confidence: "high".to_owned(),
+                    manual_override: false,
+                    is_unknown_weight: false,
+                    is_desecrated: false,
+                    can_desecrate: false,
+                    is_essence_only: false,
+                    essence_name_en: None,
+                    essence_name_ru: None,
+                    primary_base_tag: "wand".to_owned(),
+                    primary_roll_min: 10,
+                    primary_roll_max: 20,
+                    primary_stat_label_ru: f.name_ru.clone(),
+                    primary_stat_label_en: f.name_en.clone(),
+                    compatible_base_ids: vec![1],
+                }],
+            })
+            .collect();
+        let dto = WandCatalogDto {
+            item_class_id: "Wand".to_owned(),
+            item_class_name_en: "Wands".to_owned(),
+            item_class_name_ru: "Жезлы".to_owned(),
+            trade_category: "weapon.wand".to_owned(),
+            bases: Vec::new(),
+            families: dto_families,
+            currencies: Vec::new(),
+            divine_to_exalted: prices.divine_to_exalted,
+            unknown_weight_tiers: 0,
+        };
+        let dto_family_by_group: HashMap<u16, usize> = dto
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let solver_family_by_group: HashMap<u16, usize> = families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto,
+            solver_families: families,
+            essences: Vec::new(),
+            prices,
+            white_base_price_ex: 5_000.0,
+            currency_icons: HashMap::new(),
+            goal,
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group,
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: false,
+                allow_catalysing: false,
+                allow_hinekora_lock: false,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: true,
+                keep_base: false,
+            },
+        };
+
+        let prev = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Fractured,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 20,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 21,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 22,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+
+        // Direct `concretize_goal_item` verification across 50 seeds.
+        for seed in 1u64..=50 {
+            let mut rng = SplitMix64::from_seed(seed);
+            let (rarity, out) = concretize_goal_item(
+                &prev,
+                Rarity::Rare,
+                vaal_idx,
+                None,
+                None,
+                &built,
+                &pool,
+                &ctx,
+                &mut rng,
+            );
+            assert_eq!(rarity, Rarity::Rare);
+            assert!(
+                out.iter()
+                    .any(|a| a.mod_group == 10 && a.provenance == Provenance::Fractured),
+                "fractured G0 must survive Vaal"
+            );
+            assert!(
+                out.iter().any(|a| a.mod_group == 11),
+                "Vaal replay must concretize missing goal mod #11"
+            );
+            assert!(
+                out.iter().any(|a| a.mod_group == 12),
+                "Vaal replay must concretize missing goal mod #12"
+            );
+        }
+
+        // End-to-end `simulate_policy_rollout` verification: force policy at the current-item state
+        // to execute `vaal_orb`, and verify final trace step concretizes BOTH #11 & #12 AND marks `corrupted == true`!
+        let Ok(rayon_pool) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
+            panic!("rayon pool failed");
+        };
+        let Ok(mut forced_solved) =
+            solve_strategy_policy_for_kind(&mut built, &cfg, StrategyKind::Cheapest, &rayon_pool)
+        else {
+            panic!("solve_strategy_policy_for_kind failed for Vaal test");
+        };
+        let start_s = built.graph.start_state as usize;
+        let (a_start, a_end) = built.graph.state_action_range(start_s);
+        let cont_act =
+            (a_start..a_end).find(|&ai| built.action_id(ai as usize) == Some("continue_current"));
+        let cur_state = if let Some(ca) = cont_act {
+            forced_solved.policy[start_s] = ca;
+            built
+                .graph
+                .action_outcomes(&built.graph.actions[ca as usize])[0]
+                .next_state as usize
+        } else {
+            start_s
+        };
+        forced_solved.policy[cur_state] = vaal_idx as u32;
+        let initial_input = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: prev.iter().map(|a| a.to_current_affix(&ctx)).collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        let mut saw_vaal_goal = false;
+        for rollout_idx in 0u64..2_000 {
+            let res = simulate_policy_rollout(
+                &built,
+                &pool,
+                &ctx,
+                &forced_solved,
+                Some(&initial_input),
+                0xBEEF_4444,
+                rollout_idx,
+                2,
+                true,
+                true,
+            );
+            if res.completed {
+                saw_vaal_goal = true;
+                assert!(
+                    res.final_affix_lines.iter().any(|l| l.mod_group == 11)
+                        && res.final_affix_lines.iter().any(|l| l.mod_group == 12),
+                    "Vaal GOAL rollout must materialize BOTH missing mods #11 and #12, got {:?}",
+                    res.final_affix_lines
+                );
+                let Some(last_step) = res.trace.last() else {
+                    panic!("completed trace must have final step");
+                };
+                assert_eq!(last_step.action_id, "vaal_orb");
+                assert!(last_step.is_goal);
+                assert!(
+                    last_step.corrupted,
+                    "Vaal GOAL step must mark trace step `corrupted == true`"
+                );
+                break;
+            }
+        }
+        assert!(
+            saw_vaal_goal,
+            "forced Vaal policy rollout must hit GOAL_STATE within 2000 rollouts"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_well_of_souls_respects_suffix_side_in_manual_and_replay_and_putrefaction_family_law() {
+        use poe2_solver::ModTierSpec;
+
+        // 1. Manual simulator: item with BOTH Prefix and Suffix Putrefaction pending slots;
+        //    calling `reveal_desecrated_suffix` / `reveal_well_suffix` MUST unveil a Suffix
+        //    and leave the Prefix pending slot untouched!
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+
+        let pending_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    },
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    },
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: true,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            lock_seed: None,
+        };
+
+        for suffix_action in [
+            "reveal_well_suffix",
+            "reveal_desecrated_suffix",
+            "reveal_desecrated_echo_suffix",
+        ] {
+            let store = Mutex::new(SimulatorOfferStore::new());
+            let open_req = SimStepRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(base.base_id),
+                ilvl: Some(82),
+                current_item: pending_item.clone(),
+                action_id: suffix_action.to_owned(),
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: true,
+                allow_sanctification: false,
+                allow_vaal: false,
+                keep_base: false,
+                white_base_price_ex: None,
+                seed: Some(777),
+                pending_unveil: None,
+                unveil_choice_index: None,
+            };
+            let Ok(open_reply) = execute_simulator_step(
+                &open_req,
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("manual Well `{suffix_action}` open must succeed");
+            };
+            let Some(offer) = open_reply.pending_unveil else {
+                panic!("`{suffix_action}` must return pending_unveil offer");
+            };
+            assert_eq!(
+                offer.slot,
+                Some(AffixSlot::Suffix),
+                "`{suffix_action}` offer must target Suffix"
+            );
+            assert!(
+                !offer.choices.is_empty()
+                    && offer.choices.iter().all(|c| c.slot == AffixSlot::Suffix),
+                "`{suffix_action}` choices must all be Suffixes"
+            );
+
+            let pick_req = SimStepRequest {
+                action_id: suffix_action.to_owned(),
+                pending_unveil: Some(offer),
+                unveil_choice_index: Some(0),
+                ..open_req
+            };
+            let Ok(pick_reply) = execute_simulator_step(
+                &pick_req,
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("manual Well `{suffix_action}` choice must succeed");
+            };
+            assert!(
+                pick_reply.next_item.affixes.iter().any(|a| {
+                    matches!(a.special, AffixSpecial::None)
+                        && a.provenance == Provenance::Desecrated
+                        && a.slot == Some(AffixSlot::Suffix)
+                }),
+                "`{suffix_action}` must unveil a Suffix mod"
+            );
+            assert!(
+                pick_reply.next_item.affixes.iter().any(|a| {
+                    matches!(
+                        a.special,
+                        AffixSpecial::PendingDesecrate {
+                            bone: BoneTier::Putrefaction,
+                            ..
+                        }
+                    ) && a.slot == Some(AffixSlot::Prefix)
+                }),
+                "`{suffix_action}` must leave the Prefix Putrefaction slot pending"
+            );
+            assert!(
+                !pick_reply.next_item.affixes.iter().any(|a| {
+                    matches!(a.special, AffixSpecial::PendingDesecrate { .. })
+                        && a.slot == Some(AffixSlot::Suffix)
+                }),
+                "`{suffix_action}` must consume the Suffix pending slot"
+            );
+        }
+
+        // 2. Terminal replay (`concretize_goal_item`) of `reveal_well_suffix` on an item with BOTH
+        //    Prefix and Suffix pending slots must unveil a Suffix and keep Prefix pending!
+        //    AND verify Putrefaction family-first draw law (equal-weight T1/T2 target family + 2
+        //    other families -> ~50% T1 chance, NOT 75%!).
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                slot: AffixSlot::Prefix,
+                name_en: "Prefix Mod".to_owned(),
+                name_ru: "Префикс".to_owned(),
+                tag_mask: 1,
+                exclusion_groups: vec![10],
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: vec![1.0],
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                slot: AffixSlot::Suffix,
+                name_en: "Target Suffix".to_owned(),
+                name_ru: "Целевой суффикс".to_owned(),
+                tag_mask: 1,
+                exclusion_groups: vec![20],
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 1,
+                        weight: 100.0,
+                        desecration_weight: 100.0,
+                        lich_target: LichTarget::None,
+                        roll_class_weights: vec![1.0],
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 1,
+                        weight: 100.0,
+                        desecration_weight: 100.0,
+                        lich_target: LichTarget::None,
+                        roll_class_weights: vec![1.0],
+                    },
+                ],
+            },
+            ModFamilySpec {
+                mod_group: 21,
+                slot: AffixSlot::Suffix,
+                name_en: "Other Suffix A".to_owned(),
+                name_ru: "Суффикс A".to_owned(),
+                tag_mask: 1,
+                exclusion_groups: vec![21],
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: vec![1.0],
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 22,
+                slot: AffixSlot::Suffix,
+                name_en: "Other Suffix B".to_owned(),
+                name_ru: "Суффикс B".to_owned(),
+                tag_mask: 1,
+                exclusion_groups: vec![22],
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 100.0,
+                    lich_target: LichTarget::None,
+                    roll_class_weights: vec![1.0],
+                }],
+            },
+        ];
+        let Some(p_pend) = AffixId::new(1) else {
+            panic!("id 1");
+        };
+        let Some(s_pend) = AffixId::new(2) else {
+            panic!("id 2");
+        };
+        let start_key = ItemKey::new(
+            [p_pend, AffixId::EMPTY, AffixId::EMPTY],
+            [s_pend, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_flag(ItemFlags::CORRUPTED, true)
+                .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+        );
+        let cur_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: p_pend,
+                slot: AffixSlot::Prefix,
+                mod_group: 0,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+            AffixDef {
+                id: s_pend,
+                slot: AffixSlot::Suffix,
+                mod_group: 0,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 20,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let pt = CurrencyPriceTable::default();
+        let pool = CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: families.clone(),
+            essences: Vec::new(),
+            prices: pt.clone(),
+            current_item: Some(start_key),
+            current_item_affixes: cur_affixes,
+            entry_bases: vec![poe2_solver::EntryBaseOffer {
+                id: "white_base".to_owned(),
+                name_en: "Wand".to_owned(),
+                name_ru: "Жезл".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: Vec::new(),
+                price: 500.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+            }],
+            goal: goal.clone(),
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: true,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: true,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: Vec::new(),
+            keep_base: true,
+        };
+        let cfg = CraftSolveConfig {
+            max_states: 128,
+            ..CraftSolveConfig::default()
+        };
+        let built = match build_wand_craft_graph(&pool, &cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                panic!("build_wand_craft_graph failed for Putrefaction suffix replay test: {e:?}")
+            }
+        };
+        let Some(reveal_suffix_idx) = (0..built.graph.actions.len())
+            .find(|&i| built.action_id(i) == Some("reveal_well_suffix"))
+        else {
+            panic!("expected reveal_well_suffix in Putrefaction graph");
+        };
+        let dto_families: Vec<WandModFamilyDto> = families
+            .iter()
+            .map(|f| WandModFamilyDto {
+                mod_group: f.mod_group,
+                exclusion_groups: f.exclusion_groups.clone(),
+                family_key: format!("fam_{}", f.mod_group),
+                label_en: f.name_en.clone(),
+                label_ru: f.name_ru.clone(),
+                slot: f.slot,
+                tags: Vec::new(),
+                is_desecrated: false,
+                can_desecrate: true,
+                primary_stat_id: format!("stat_{}", f.mod_group),
+                compatible_base_ids: vec![1],
+                tiers: f
+                    .tiers
+                    .iter()
+                    .map(|t| crate::catalog_bridge::WandModTierDto {
+                        tier: t.tier,
+                        mod_id: format!("m_{}_{}", f.mod_group, t.tier),
+                        name_en: f.name_en.clone(),
+                        name_ru: f.name_ru.clone(),
+                        ilvl_req: 1,
+                        stats: vec![poe2_data::ModStatBound {
+                            stat_id: format!("stat_{}", f.mod_group),
+                            min: 10,
+                            max: 20,
+                        }],
+                        roll_summary: "10-20".to_owned(),
+                        weight: t.weight,
+                        weight_source: "test".to_owned(),
+                        weight_confidence: "high".to_owned(),
+                        manual_override: false,
+                        is_unknown_weight: false,
+                        is_desecrated: false,
+                        can_desecrate: true,
+                        is_essence_only: false,
+                        essence_name_en: None,
+                        essence_name_ru: None,
+                        primary_base_tag: "wand".to_owned(),
+                        primary_roll_min: 10,
+                        primary_roll_max: 20,
+                        primary_stat_label_ru: f.name_ru.clone(),
+                        primary_stat_label_en: f.name_en.clone(),
+                        compatible_base_ids: vec![1],
+                    })
+                    .collect(),
+            })
+            .collect();
+        let sim_dto = WandCatalogDto {
+            item_class_id: "Wand".to_owned(),
+            item_class_name_en: "Wands".to_owned(),
+            item_class_name_ru: "Жезлы".to_owned(),
+            trade_category: "weapon.wand".to_owned(),
+            bases: Vec::new(),
+            families: dto_families,
+            currencies: Vec::new(),
+            divine_to_exalted: pt.divine_to_exalted,
+            unknown_weight_tiers: 0,
+        };
+        let dto_family_by_group: HashMap<u16, usize> = sim_dto
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let solver_family_by_group: HashMap<u16, usize> = families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let sim_ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Wand".to_owned(),
+            base_name_ru: "Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: sim_dto,
+            solver_families: families,
+            essences: Vec::new(),
+            prices: pt,
+            white_base_price_ex: 100.0,
+            currency_icons: HashMap::new(),
+            goal,
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group,
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: true,
+                allow_catalysing: false,
+                allow_hinekora_lock: false,
+                allow_putrefaction: true,
+                allow_sanctification: false,
+                allow_vaal: false,
+                keep_base: true,
+            },
+        };
+
+        let prev_both = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Prefix,
+                mod_group: 0,
+                tier: 1,
+                rolled_value: None,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 0,
+                tier: 1,
+                rolled_value: None,
+                provenance: Provenance::Desecrated,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+        let mut rng = SplitMix64::from_seed(0x5555_AAAA);
+        let (_, out) = concretize_goal_item(
+            &prev_both,
+            Rarity::Rare,
+            reveal_suffix_idx,
+            Some((20, 1)),
+            None,
+            &built,
+            &pool,
+            &sim_ctx,
+            &mut rng,
+        );
+        assert!(
+            out.iter().any(|a| {
+                matches!(a.special, AffixSpecial::None)
+                    && a.slot == AffixSlot::Suffix
+                    && a.mod_group == 20
+                    && a.tier == 1
+            }),
+            "terminal replay of reveal_well_suffix must unveil Suffix mod #20 T1"
+        );
+        assert!(
+            out.iter().any(|a| {
+                matches!(a.special, AffixSpecial::PendingDesecrate { .. })
+                    && a.slot == AffixSlot::Prefix
+            }),
+            "terminal replay of reveal_well_suffix must preserve pending Prefix slot"
+        );
+        assert!(
+            !out.iter().any(|a| {
+                matches!(a.special, AffixSpecial::PendingDesecrate { .. })
+                    && a.slot == AffixSlot::Suffix
+            }),
+            "terminal replay of reveal_well_suffix must consume pending Suffix slot"
+        );
+
+        // 3. Family-first without-replacement law for Putrefaction Well draw:
+        //    Target family #20 has equal-weight T1 (100) + T2 (100) alongside 2 other suffix families
+        //    (#21, #22) -> all 3 families appear once, so T1 probability MUST be ~50% (NOT 75%!).
+        let empty_rare = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(1),
+            ilvl: Some(82),
+            affixes: Vec::new(),
+            corrupted: true,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            lock_seed: None,
+        };
+        let trials = 4_000usize;
+        let mut t1_hits = 0usize;
+        for s in 0..trials {
+            let mut draw_rng = SplitMix64::from_seed(10_000 + s as u64);
+            let Ok(offer) = sample_desecration_unveil_offer(
+                &sim_ctx,
+                &empty_rare,
+                AffixSlot::Suffix,
+                BoneTier::Putrefaction,
+                LichTarget::None,
+                false,
+                false,
+                &mut draw_rng,
+            ) else {
+                panic!("Putrefaction Well sample must succeed");
+            };
+            assert_eq!(offer.choices.len(), 3);
+            let fam20_cnt = offer.choices.iter().filter(|c| c.mod_group == 20).count();
+            assert_eq!(
+                fam20_cnt, 1,
+                "family-first without-replacement draw must include target family #20 exactly once"
+            );
+            if offer
+                .choices
+                .iter()
+                .any(|c| c.mod_group == 20 && c.tier == 1)
+            {
+                t1_hits += 1;
+            }
+        }
+        let t1_rate = (t1_hits as f64) / (trials as f64);
+        assert!(
+            (0.46..=0.54).contains(&t1_rate),
+            "Putrefaction Well T1 rate for equal-weight T1/T2 + 2 families must be ~0.50 (not 0.75), got {t1_rate:.4}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_manual_simulator_supports_hinekora_lock_single_and_joint_previews() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let mut prices = poe2_market::default_fallback_prices("Standard");
+        if let Some(entry) = prices.items.get_mut("hinekoras-lock") {
+            entry.exalted_value = 250.0;
+        } else {
+            panic!("fallback prices must include hinekoras-lock");
+        }
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let Some(base) = dto
+            .bases
+            .iter()
+            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            .or_else(|| dto.bases.first())
+        else {
+            panic!("fallback catalog must have a Wand base");
+        };
+        let mut used_excl: HashSet<u16> = HashSet::new();
+        let mut pick_disjoint = |want_slot: AffixSlot| -> Vec<&WandModFamilyDto> {
+            let mut picked = Vec::new();
+            for f in &dto.families {
+                if f.slot != want_slot
+                    || f.is_desecrated
+                    || !f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+                {
+                    continue;
+                }
+                let egs: Vec<u16> = if f.exclusion_groups.is_empty() {
+                    vec![f.mod_group]
+                } else {
+                    f.exclusion_groups.clone()
+                };
+                if egs.iter().any(|eg| used_excl.contains(eg)) {
+                    continue;
+                }
+                used_excl.extend(egs);
+                picked.push(f);
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            picked
+        };
+        let prefixes = pick_disjoint(AffixSlot::Prefix);
+        let suffixes = pick_disjoint(AffixSlot::Suffix);
+        assert!(
+            prefixes.len() == 2 && suffixes.len() == 2,
+            "fallback catalog must provide at least 2 Prefix and 2 Suffix families"
+        );
+        let rare_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: prefixes
+                .iter()
+                .chain(suffixes.iter())
+                .map(|f| CurrentAffixInput {
+                    mod_group: f.mod_group,
+                    tier: f.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(f.tiers[0].primary_roll_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(f.slot),
+                })
+                .collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        // 1. `list_simulator_actions` with `allow_hinekora_lock: true` emits Lock preview actions!
+        let actions_req = SimActionsRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: rare_item.clone(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+        };
+        let listed =
+            match list_simulator_actions(&actions_req, &catalog, &weights, &prices, Path::new("."))
+            {
+                Ok(r) => r,
+                Err(e) => panic!("list_simulator_actions with Hinekora's Lock must succeed: {e:?}"),
+            };
+        for expected_lock_id in [
+            "hinekora_lock_fracturing_orb",
+            "hinekora_lock_annul",
+            "hinekora_lock_chaos",
+            "hinekora_lock_exalt",
+            "hinekora_lock_sanctify_divine",
+            "hinekora_lock_vaal_orb",
+        ] {
+            let Some(act) = listed
+                .actions
+                .iter()
+                .find(|a| a.action_id == expected_lock_id)
+            else {
+                panic!("expected `{expected_lock_id}` in build_all_sim_actions");
+            };
+            assert!(
+                act.legal,
+                "`{expected_lock_id}` must be legal on 4-mod uncorrupted Rare item, got {:?}",
+                act.disabled_reason
+            );
+            assert!((act.cost_ex - 250.0).abs() < 1e-6);
+        }
+
+        // 2. `execute_simulator_step` succeeds (Ok / HTTP 200) on `hinekora_lock_*`,
+        //    `lock_preview_*`, AND `lock_joint_*`, charging `hinekoras_lock` and reporting preview!
+        let store = Mutex::new(SimulatorOfferStore::new());
+        let mk_step = |action_id: &str, item: CurrentItemInput, allow_lock: bool| SimStepRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item,
+            action_id: action_id.to_owned(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: allow_lock,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+            seed: Some(4242),
+            pending_unveil: None,
+            unveil_choice_index: None,
+        };
+
+        for lock_aid in [
+            "hinekora_lock_fracturing_orb",
+            "lock_preview_exalt",
+            "lock_joint_sanctify_divine__or__vaal_orb",
+        ] {
+            let Ok(step_res) = execute_simulator_step(
+                &mk_step(lock_aid, rare_item.clone(), true),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("execute_simulator_step must succeed on `{lock_aid}`");
+            };
+            assert!(
+                (step_res.cost_ex - 250.0).abs() < 1e-6,
+                "`{lock_aid}` must charge hinekoras_lock (250 Ex), got {}",
+                step_res.cost_ex
+            );
+            assert_eq!(
+                step_res.next_item.affixes.len(),
+                rare_item.affixes.len(),
+                "`{lock_aid}` preview must preserve live item affixes"
+            );
+            assert!(
+                !step_res.next_item.corrupted,
+                "`{lock_aid}` preview must not corrupt live item before acceptance"
+            );
+            assert!(
+                step_res.log_line_en.contains("Hinekora's Lock")
+                    && step_res.log_line_ru.contains("Прядь Хинекоры"),
+                "`{lock_aid}` must describe previewed outcome in EN/RU logs"
+            );
+            if lock_aid.starts_with("lock_joint_") {
+                assert!(
+                    step_res.log_line_en.contains("sanctify_divine")
+                        && step_res.log_line_en.contains("vaal_orb"),
+                    "joint lock preview log must report both previewed actions: {}",
+                    step_res.log_line_en
+                );
+            }
+        }
+
+        // 3. Disabled lock flag or Corrupted item must reject Lock preview cleanly.
+        assert!(
+            execute_simulator_step(
+                &mk_step("hinekora_lock_fracturing_orb", rare_item.clone(), false),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            )
+            .is_err()
+        );
+        let mut corrupted_item = rare_item;
+        corrupted_item.corrupted = true;
+        assert!(
+            execute_simulator_step(
+                &mk_step("hinekora_lock_fracturing_orb", corrupted_item, true),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn p1_3_hinekora_lock_accept_replays_exact_preview_outcome() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base = &dto.bases[0];
+        let pick_disjoint = |slot: AffixSlot| -> Vec<&WandModFamilyDto> {
+            let mut picked: Vec<&WandModFamilyDto> = Vec::new();
+            let mut used_excl: HashSet<u16> = HashSet::new();
+            for f in &dto.families {
+                if f.slot != slot
+                    || f.is_desecrated
+                    || !f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+                {
+                    continue;
+                }
+                let egs: Vec<u16> = if f.exclusion_groups.is_empty() {
+                    vec![f.mod_group]
+                } else {
+                    f.exclusion_groups.clone()
+                };
+                if egs.iter().any(|eg| used_excl.contains(eg)) {
+                    continue;
+                }
+                used_excl.extend(egs);
+                picked.push(f);
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            picked
+        };
+        let mut fams = pick_disjoint(AffixSlot::Prefix);
+        fams.extend(pick_disjoint(AffixSlot::Suffix));
+        assert_eq!(fams.len(), 4, "need 4 disjoint families for Fracturing Orb");
+
+        let rare_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: fams
+                .iter()
+                .map(|f| CurrentAffixInput {
+                    mod_group: f.mod_group,
+                    tier: f.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(f.tiers[0].primary_roll_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(f.slot),
+                })
+                .collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        let store = Mutex::new(SimulatorOfferStore::new());
+        let mk_step = |action_id: &str, item: CurrentItemInput, seed: u64| SimStepRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item,
+            action_id: action_id.to_owned(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+            seed: Some(seed),
+            pending_unveil: None,
+            unveil_choice_index: None,
+        };
+
+        // Test `seed = 4243` plus 20 distinct seeds: `lock_accept_fracturing_orb` MUST fracture
+        // the EXACT same affix shown by `hinekora_lock_fracturing_orb` even when the accept step
+        // passes a completely different `req.seed`!
+        let mut distinct_fractured: HashSet<u16> = HashSet::new();
+        for seed in 4240..4260u64 {
+            let Ok(preview_res) = execute_simulator_step(
+                &mk_step("hinekora_lock_fracturing_orb", rare_item.clone(), seed),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("hinekora_lock_fracturing_orb preview failed for seed {seed}");
+            };
+            let Some(locked_seed) = preview_res.next_item.lock_seed else {
+                panic!("preview must attach lock_seed onto next_item (seed {seed})");
+            };
+
+            // Peeking a second orb on the same locked item preserves `lock_seed` consistently.
+            let Ok(peek2_res) = execute_simulator_step(
+                &mk_step(
+                    "lock_preview_exalt",
+                    preview_res.next_item.clone(),
+                    seed + 777,
+                ),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("secondary lock_preview_exalt failed for seed {seed}");
+            };
+            assert_eq!(
+                peek2_res.next_item.lock_seed,
+                Some(locked_seed),
+                "peeking another orb on an active Lock must preserve lock_seed"
+            );
+
+            // Accept fracturing orb with an unrelated step seed -> MUST replay exact previewed affix!
+            let Ok(accept_res) = execute_simulator_step(
+                &mk_step(
+                    "lock_accept_fracturing_orb",
+                    peek2_res.next_item,
+                    seed.wrapping_mul(31).wrapping_add(99_999),
+                ),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("lock_accept_fracturing_orb failed for seed {seed}");
+            };
+            assert_eq!(
+                accept_res.next_item.lock_seed, None,
+                "lock_accept_* must clear lock_seed after applying the locked outcome"
+            );
+            let Some(frac_aff) = accept_res
+                .next_item
+                .affixes
+                .iter()
+                .find(|a| a.provenance == Provenance::Fractured)
+            else {
+                panic!("lock_accept_fracturing_orb must fracture an affix (seed {seed})");
+            };
+            distinct_fractured.insert(frac_aff.mod_group);
+            let Some(frac_fam) = fams.iter().find(|f| f.mod_group == frac_aff.mod_group) else {
+                panic!("unexpected fractured mod_group {}", frac_aff.mod_group);
+            };
+            assert!(
+                preview_res.log_line_en.contains(&frac_fam.label_en),
+                "seed {seed}: lock_accept fractured `{}` (mg={}) which does NOT match preview log `{}`",
+                frac_fam.label_en,
+                frac_aff.mod_group,
+                preview_res.log_line_en
+            );
+
+            // Rejecting via `divine` (`lock_reject_divine`) must clear `lock_seed`.
+            let Ok(reject_res) = execute_simulator_step(
+                &mk_step("lock_reject_divine", preview_res.next_item, seed + 555),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("lock_reject_divine failed for seed {seed}");
+            };
+            assert_eq!(
+                reject_res.next_item.lock_seed, None,
+                "lock_reject_* must clear lock_seed"
+            );
+        }
+        assert!(
+            distinct_fractured.len() >= 2,
+            "test seeds must exercise multiple distinct fractured affixes, got {distinct_fractured:?}"
+        );
+    }
+
+    #[test]
+    fn p1_4_vaal_replay_respects_intermediate_non_goal_exclusions() {
+        // Codex's exact case:
+        // Equal-weight rollable families `A` (goal, excl `100`), `B` (non-goal, excl `100` ->
+        // mutually exclusive with `A`!), and `C` (non-goal, excl `200`).
+        // Starting Rare 2-mod item holds 2 zero-weight removable mods `J1`, `J2`:
+        // - `k_eff = 1` (`w = 1/3`): hits `A` with `1/3`.
+        // - `k_eff = 2` (`w = 2/3`): `A -> C` (`1/3`) + `C -> A` (`1/6`) + `B -> blocked` (`0`)
+        //   = exact `1/2` (NOT `5/9`!).
+        // - Total `p_reroll = (1/3)*(1/3) + (2/3)*(1/2) = 4/9` (NOT `13/27`!).
+        // - Reconstructed outcome on `vaal_orb` MUST NEVER contain both `A` and `B`, and whenever
+        //   both `J1` and `J2` are removed (`k = 2`), MUST contain `{A, C}`!
+        use poe2_solver::ModTierSpec;
+
+        let mk_fam = |mg: u16, slot: AffixSlot, excl: u16, w: f64, name: &str| ModFamilySpec {
+            mod_group: mg,
+            exclusion_groups: vec![excl],
+            name_en: name.to_owned(),
+            name_ru: name.to_owned(),
+            slot,
+            tag_mask: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: w,
+                desecration_weight: 0.0,
+                roll_class_weights: Vec::new(),
+                lich_target: LichTarget::None,
+            }],
+        };
+        let mk_dto_fam = |mg: u16, slot: AffixSlot, excl: u16, name: &str| WandModFamilyDto {
+            mod_group: mg,
+            family_key: format!("fam_{mg}"),
+            exclusion_groups: vec![excl],
+            slot,
+            label_en: name.to_owned(),
+            label_ru: name.to_owned(),
+            tags: Vec::new(),
+            is_desecrated: false,
+            can_desecrate: false,
+            primary_stat_id: format!("stat_{mg}"),
+            compatible_base_ids: vec![1],
+            tiers: vec![crate::catalog_bridge::WandModTierDto {
+                tier: 1,
+                mod_id: format!("Mod_{mg}"),
+                name_en: name.to_owned(),
+                name_ru: name.to_owned(),
+                ilvl_req: 1,
+                stats: vec![poe2_data::ModStatBound {
+                    stat_id: format!("stat_{mg}"),
+                    min: 10,
+                    max: 20,
+                }],
+                roll_summary: "10-20".to_owned(),
+                weight: 100.0,
+                weight_source: "test".to_owned(),
+                weight_confidence: "high".to_owned(),
+                manual_override: false,
+                is_unknown_weight: false,
+                is_desecrated: false,
+                can_desecrate: false,
+                is_essence_only: false,
+                essence_name_en: None,
+                essence_name_ru: None,
+                primary_base_tag: "wand".to_owned(),
+                primary_roll_min: 10,
+                primary_roll_max: 20,
+                primary_stat_label_ru: name.to_owned(),
+                primary_stat_label_en: name.to_owned(),
+                compatible_base_ids: vec![1],
+            }],
+        };
+
+        let solver_families = vec![
+            mk_fam(10, AffixSlot::Prefix, 100, 100.0, "Goal A"),
+            mk_fam(11, AffixSlot::Prefix, 100, 100.0, "Excl B"),
+            mk_fam(12, AffixSlot::Prefix, 200, 100.0, "Indep C"),
+            mk_fam(20, AffixSlot::Suffix, 300, 0.0, "Junk J1"),
+            mk_fam(21, AffixSlot::Suffix, 301, 0.0, "Junk J2"),
+        ];
+        let dto = WandCatalogDto {
+            item_class_id: "Wand".to_owned(),
+            item_class_name_en: "Wand".to_owned(),
+            item_class_name_ru: "Жезл".to_owned(),
+            trade_category: "weapon.wand".to_owned(),
+            bases: Vec::new(),
+            families: vec![
+                mk_dto_fam(10, AffixSlot::Prefix, 100, "Goal A"),
+                mk_dto_fam(11, AffixSlot::Prefix, 100, "Excl B"),
+                mk_dto_fam(12, AffixSlot::Prefix, 200, "Indep C"),
+                mk_dto_fam(20, AffixSlot::Suffix, 300, "Junk J1"),
+                mk_dto_fam(21, AffixSlot::Suffix, 301, "Junk J2"),
+            ],
+            currencies: Vec::new(),
+            divine_to_exalted: 100.0,
+            unknown_weight_tiers: 0,
+        };
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let dto_family_by_group: HashMap<u16, usize> = dto
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let solver_family_by_group: HashMap<u16, usize> = solver_families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id: 1,
+            base_name_en: "Test Wand".to_owned(),
+            base_name_ru: "Тест Жезл".to_owned(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto,
+            solver_families: solver_families.clone(),
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            white_base_price_ex: 1.0,
+            currency_icons: HashMap::new(),
+            goal: goal.clone(),
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group,
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch05,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_fracturing: false,
+                allow_desecration: false,
+                allow_catalysing: false,
+                allow_hinekora_lock: false,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: true,
+                keep_base: false,
+            },
+        };
+
+        let prev = vec![
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            ConcreteAffix {
+                abstract_id: AffixId::EMPTY,
+                slot: AffixSlot::Suffix,
+                mod_group: 21,
+                tier: 1,
+                rolled_value: Some(15),
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+
+        // 1. Verify exact `k_eff = 2` probability (`1/2`, NOT `5/9`) and total (`4/9`, NOT `13/27`).
+        let winners = collect_vaal_goal_winners(&ctx, &prev, &[0, 1]);
+        let total_p: f64 = winners.iter().map(|w| w.prob).sum();
+        let expected_total = (1.0 / 3.0) * (1.0 / 3.0) + (2.0 / 3.0) * 0.5;
+        assert!(
+            (total_p - expected_total).abs() < 1e-12,
+            "expected exact total Vaal prob 4/9 ({expected_total:.10}), got {total_p:.10}"
+        );
+        let k2_raw_p: f64 = winners
+            .iter()
+            .filter(|w| w.rm_mask == 0b11)
+            .map(|w| w.prob)
+            .sum();
+        let k2_cond_p = k2_raw_p / (2.0 / 3.0);
+        assert!(
+            (k2_cond_p - 0.5).abs() < 1e-12,
+            "expected exact k=2 conditional Vaal prob 1/2 (0.5), got {k2_cond_p:.10}"
+        );
+
+        // 2. Verify `concretize_goal_item` for `vaal_orb` across 200 seeds: ALWAYS valid,
+        //    NEVER contains mutually-exclusive `{A (10), B (11)}`, and every `k = 2` outcome is `{A, C}`!
+        let pool = CraftPool {
+            base_id: 1,
+            item_ilvl: 82,
+            families: solver_families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable::default(),
+            goal,
+            entry_bases: vec![poe2_solver::EntryBaseOffer {
+                id: "rare_2junk".to_owned(),
+                name_en: "Rare 2-junk".to_owned(),
+                name_ru: "Редкий 2-мусор".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    poe2_solver::StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    poe2_solver::StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 100.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: poe2_core::AugmentSocketState::CanAddSocket,
+            }],
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 1.0,
+            allow_hinekora_lock: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: true,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        };
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Vaal exclusion graph build failed");
+        };
+        let Some(vaal_idx) =
+            (0..built.graph.actions.len()).find(|&i| built.action_id(i) == Some("vaal_orb"))
+        else {
+            panic!("expected vaal_orb action in graph");
+        };
+        let mut saw_k2_ac = false;
+        for seed in 1..=200u64 {
+            let mut rng = SplitMix64::from_seed(seed);
+            let (rarity, out) = concretize_goal_item(
+                &prev,
+                Rarity::Rare,
+                vaal_idx,
+                None,
+                None,
+                &built,
+                &pool,
+                &ctx,
+                &mut rng,
+            );
+            assert_eq!(rarity, Rarity::Rare);
+            let mgs: Vec<u16> = out.iter().map(|a| a.mod_group).collect();
+            assert!(
+                mgs.contains(&10),
+                "seed {seed}: Vaal goal must contain A (10), got {mgs:?}"
+            );
+            assert!(
+                !(mgs.contains(&10) && mgs.contains(&11)),
+                "seed {seed}: Vaal outcome illegally contains mutually exclusive {{A, B}}: {mgs:?}"
+            );
+            if !mgs.contains(&20) && !mgs.contains(&21) {
+                assert!(
+                    mgs.len() == 2 && mgs.contains(&10) && mgs.contains(&12),
+                    "seed {seed}: k=2 Vaal outcome must be exact {{A (10), C (12)}}, got {mgs:?}"
+                );
+                saw_k2_ac = true;
+            }
+        }
+        assert!(
+            saw_k2_ac,
+            "must observe k=2 {{A, C}} outcomes across 200 seeds"
+        );
+    }
+
+    #[test]
+    fn p1_1_strategy_rollout_sanctify_current_item_matches_solver_roll_scale() {
+        // Codex's exact repro: `current_item` has Spell Damage T1 (`90..=109`) with explicit roll
+        // `98` or `105`, goal `>= 120` via Sanctification. `build_sim_context` MUST forward
+        // `current_item` into `collect_roll_thresholds` so the simulator's roll-class index scale
+        // matches the solver's 1-to-1; whenever `goal_achieved == true`, EVERY goal affix on the
+        // final trace item strictly satisfies `rolled_value >= 120` (never `84`!).
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.truncate(1);
+        catalog.mods = vec![poe2_data::ModRecord {
+            id: "SpellDamage90To109".to_owned(),
+            name_en: "Runic".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 1,
+            families: vec!["SpellDamage".to_owned()],
+            tags: Vec::new(),
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "spell_damage_+%".to_owned(),
+                min: 90,
+                max: 109,
+            }],
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1000,
+            }],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        }];
+        catalog.essences.clear();
+        catalog.essence_mods.clear();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let mg_a = dto.families[0].mod_group;
+
+        for start_roll in [98i32, 105i32] {
+            let mut solve_req: SolveRequest = match serde_json::from_str("{}") {
+                Ok(r) => r,
+                Err(e) => panic!("SolveRequest serde failed: {e}"),
+            };
+            solve_req.item_class = Some("Wand".to_owned());
+            solve_req.allowed_base_ids = vec![base_id];
+            solve_req.ilvl = 82;
+            solve_req.auto_base = false;
+            solve_req.auto_ilvl = false;
+            solve_req.allow_sanctification = true;
+            solve_req.required = vec![SolveModReqInput {
+                mod_group: mg_a,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(120),
+            }];
+            solve_req.current_item = Some(CurrentItemInput {
+                base_id: Some(base_id),
+                ilvl: Some(82),
+                rarity: Rarity::Rare,
+                corrupted: false,
+                mirrored: false,
+                astrid_socketed: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: false,
+                lock_seed: None,
+                affixes: vec![CurrentAffixInput {
+                    mod_group: mg_a,
+                    tier: 1,
+                    roll_class: 0,
+                    rolled_value: Some(start_roll),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    slot: Some(AffixSlot::Prefix),
+                    special: AffixSpecial::None,
+                }],
+            });
+
+            let mut goal_hits = 0usize;
+            for seed in 1..=20u64 {
+                let sim_req = SimStrategyRequest {
+                    solve_request: solve_req.clone(),
+                    strategy_kind: Some(StrategyKind::Cheapest),
+                    mode: SimStrategyMode::SingleTrace,
+                    seed: Some(seed),
+                    max_steps_per_run: Some(2_000),
+                    cached_solve_id: None,
+                    keep_base: false,
+                    allow_catalysing: true,
+                    allow_hinekora_lock: true,
+                    allow_putrefaction: false,
+                    allow_sanctification: true,
+                    allow_vaal: false,
+                };
+                let Ok(resp) =
+                    run_strategy_simulation(&sim_req, &catalog, &weights, &prices, Path::new("."))
+                else {
+                    panic!(
+                        "run_strategy_simulation failed for start_roll={start_roll} seed={seed}"
+                    );
+                };
+                let Some(summary) = resp.single_trace else {
+                    panic!("expected SingleTrace summary");
+                };
+                if summary.goal_achieved {
+                    goal_hits += 1;
+                    let goal_lines: Vec<&SimAffixLine> = summary
+                        .final_affix_lines
+                        .iter()
+                        .filter(|l| l.mod_group == mg_a)
+                        .collect();
+                    assert!(
+                        !goal_lines.is_empty(),
+                        "start_roll={start_roll} seed={seed}: missing goal affix on final item"
+                    );
+                    for line in goal_lines {
+                        assert!(
+                            line.rolled_value.is_some_and(|v| v >= 120),
+                            "start_roll={start_roll} seed={seed}: final goal affix roll {:?} < 120!",
+                            line.rolled_value
+                        );
+                    }
+                    if let Some(last_step) = summary.trace.last() {
+                        assert!(last_step.is_goal);
+                        for line in last_step.affix_lines.iter().filter(|l| l.mod_group == mg_a) {
+                            assert!(
+                                line.rolled_value.is_some_and(|v| v >= 120),
+                                "start_roll={start_roll} seed={seed}: trace final affix roll {:?} < 120!",
+                                line.rolled_value
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                goal_hits > 0,
+                "start_roll={start_roll}: expected at least one goal_achieved across seeds 1..=20"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_2_plain_currency_on_locked_item_consumes_lock_deterministically() {
+        // Codex's exact repro (seeds 4240..4260): preview `hinekora_lock_fracturing_orb`, then
+        // apply PLAIN `fracturing_orb` directly (just like clicking the normal currency button on
+        // a Locked item in real PoE 2). The fractured affix MUST match the previewed affix 100%
+        // of the time even under an unrelated step seed, and `lock_seed` MUST be cleared!
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base = &dto.bases[0];
+        let pick_disjoint = |slot: AffixSlot| -> Vec<&WandModFamilyDto> {
+            let mut picked: Vec<&WandModFamilyDto> = Vec::new();
+            let mut used_excl: HashSet<u16> = HashSet::new();
+            for f in &dto.families {
+                if f.slot != slot
+                    || f.is_desecrated
+                    || !f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+                {
+                    continue;
+                }
+                let egs: Vec<u16> = if f.exclusion_groups.is_empty() {
+                    vec![f.mod_group]
+                } else {
+                    f.exclusion_groups.clone()
+                };
+                if egs.iter().any(|eg| used_excl.contains(eg)) {
+                    continue;
+                }
+                used_excl.extend(egs);
+                picked.push(f);
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            picked
+        };
+        let mut fams = pick_disjoint(AffixSlot::Prefix);
+        fams.extend(pick_disjoint(AffixSlot::Suffix));
+        assert_eq!(fams.len(), 4);
+
+        let rare_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: fams
+                .iter()
+                .map(|f| CurrentAffixInput {
+                    mod_group: f.mod_group,
+                    tier: f.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(f.tiers[0].primary_roll_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(f.slot),
+                })
+                .collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        let store = Mutex::new(SimulatorOfferStore::new());
+        let mk_step = |action_id: &str, item: CurrentItemInput, seed: u64| SimStepRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item,
+            action_id: action_id.to_owned(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+            seed: Some(seed),
+            pending_unveil: None,
+            unveil_choice_index: None,
+        };
+
+        let mut distinct_fractured: HashSet<u16> = HashSet::new();
+        for seed in 4240..4260u64 {
+            let Ok(preview_res) = execute_simulator_step(
+                &mk_step("hinekora_lock_fracturing_orb", rare_item.clone(), seed),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("hinekora_lock_fracturing_orb preview failed for seed {seed}");
+            };
+            assert!(
+                preview_res.next_item.lock_seed.is_some(),
+                "seed {seed}: preview must attach lock_seed"
+            );
+
+            // Apply PLAIN `fracturing_orb` directly on the locked item with a different step seed.
+            let Ok(plain_res) = execute_simulator_step(
+                &mk_step(
+                    "fracturing_orb",
+                    preview_res.next_item,
+                    seed.wrapping_mul(17).wrapping_add(123_456),
+                ),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("plain fracturing_orb failed on locked item for seed {seed}");
+            };
+            assert_eq!(
+                plain_res.next_item.lock_seed, None,
+                "seed {seed}: plain currency on locked item must clear lock_seed"
+            );
+            let Some(frac_aff) = plain_res
+                .next_item
+                .affixes
+                .iter()
+                .find(|a| a.provenance == Provenance::Fractured)
+            else {
+                panic!("seed {seed}: plain fracturing_orb must fracture an affix");
+            };
+            distinct_fractured.insert(frac_aff.mod_group);
+            let Some(frac_fam) = fams.iter().find(|f| f.mod_group == frac_aff.mod_group) else {
+                panic!("unexpected fractured mod_group {}", frac_aff.mod_group);
+            };
+            assert!(
+                preview_res.log_line_en.contains(&frac_fam.label_en),
+                "seed {seed}: plain fracturing_orb fractured `{}` (mg={}) which does NOT match preview `{}`",
+                frac_fam.label_en,
+                frac_aff.mod_group,
+                preview_res.log_line_en
+            );
+        }
+        assert!(
+            distinct_fractured.len() >= 2,
+            "expected multiple distinct fractured affixes across seeds 4240..4260, got {distinct_fractured:?}"
+        );
+    }
+
+    #[test]
+    fn p1_hinekora_lock_repreview_is_free_while_locked() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let weights: Vec<WeightEntry> = Vec::new();
+        let mut prices = poe2_market::default_fallback_prices("Standard");
+        let lock_price = 250.0;
+        if let Some(entry) = prices.items.get_mut("hinekoras-lock") {
+            entry.exalted_value = lock_price;
+        } else {
+            panic!("fallback prices must include hinekoras-lock");
+        }
+        let dto = build_item_catalog_dto("Wand", &catalog, &weights, &prices, Path::new("."));
+        let base = &dto.bases[0];
+        let pick_disjoint = |slot: AffixSlot| -> Vec<&WandModFamilyDto> {
+            let mut picked: Vec<&WandModFamilyDto> = Vec::new();
+            let mut used_excl: HashSet<u16> = HashSet::new();
+            for f in &dto.families {
+                if f.slot != slot
+                    || f.is_desecrated
+                    || !f.tiers.iter().any(|t| !t.is_essence_only && t.weight > 0.0)
+                {
+                    continue;
+                }
+                let egs: Vec<u16> = if f.exclusion_groups.is_empty() {
+                    vec![f.mod_group]
+                } else {
+                    f.exclusion_groups.clone()
+                };
+                if egs.iter().any(|eg| used_excl.contains(eg)) {
+                    continue;
+                }
+                used_excl.extend(egs);
+                picked.push(f);
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            picked
+        };
+        let mut fams = pick_disjoint(AffixSlot::Prefix);
+        fams.extend(pick_disjoint(AffixSlot::Suffix));
+        assert_eq!(fams.len(), 4);
+
+        let rare_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            affixes: fams
+                .iter()
+                .map(|f| CurrentAffixInput {
+                    mod_group: f.mod_group,
+                    tier: f.tiers[0].tier,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(f.tiers[0].primary_roll_min),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(f.slot),
+                })
+                .collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        let mk_actions_req = |item: CurrentItemInput| SimActionsRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item,
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+        };
+        let mk_step = |action_id: &str, item: CurrentItemInput, seed: u64| SimStepRequest {
+            item_class: Some("Wand".to_owned()),
+            base_id: Some(base.base_id),
+            ilvl: Some(82),
+            current_item: item,
+            action_id: action_id.to_owned(),
+            goal_required: Vec::new(),
+            goal_groups: Vec::new(),
+            rule_profile: RuleProfile::Patch05,
+            allow_legacy_omens: false,
+            allow_homogenising: false,
+            allow_astrids_creativity: false,
+            allow_whittling: true,
+            allow_fracturing: true,
+            allow_desecration: true,
+            allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: true,
+            allow_vaal: true,
+            keep_base: false,
+            white_base_price_ex: None,
+            seed: Some(seed),
+            pending_unveil: None,
+            unveil_choice_index: None,
+        };
+
+        let store = Mutex::new(SimulatorOfferStore::new());
+
+        // 1. Unlocked item: UI lists `hinekora_lock_*` at 1x `prices.hinekoras_lock`.
+        let Ok(unlocked_acts) = list_simulator_actions(
+            &mk_actions_req(rare_item.clone()),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+        ) else {
+            panic!("list_simulator_actions failed for unlocked item");
+        };
+        let unlocked_locks: Vec<_> = unlocked_acts
+            .actions
+            .iter()
+            .filter(|a| a.action_id.starts_with("hinekora_lock_"))
+            .collect();
+        assert!(!unlocked_locks.is_empty());
+        for a in &unlocked_locks {
+            assert!(
+                (a.cost_ex - lock_price).abs() < 1e-6,
+                "unlocked `{}` must report cost {lock_price}, got {}",
+                a.action_id,
+                a.cost_ex
+            );
+        }
+
+        // 2. First preview (`None -> Some(seed)`): charges `prices.hinekoras_lock` ONCE.
+        let Ok(step1) = execute_simulator_step(
+            &mk_step("hinekora_lock_fracturing_orb", rare_item, 9001),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+            &store,
+        ) else {
+            panic!("hinekora_lock_fracturing_orb failed");
+        };
+        assert!(step1.next_item.lock_seed.is_some());
+        assert!((step1.cost_ex - lock_price).abs() < 1e-6);
+
+        // 3. While locked: `list_simulator_actions` (via `build_all_sim_actions`) reports `cost_ex == 0.0`
+        //    for ALL `hinekora_lock_*` preview actions.
+        let Ok(locked_acts) = list_simulator_actions(
+            &mk_actions_req(step1.next_item.clone()),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+        ) else {
+            panic!("list_simulator_actions failed for locked item");
+        };
+        for a in locked_acts
+            .actions
+            .iter()
+            .filter(|a| a.action_id.starts_with("hinekora_lock_"))
+        {
+            assert!(
+                a.cost_ex.abs() < 1e-9,
+                "locked `{}` must report cost_ex == 0.0, got {}",
+                a.action_id,
+                a.cost_ex
+            );
+        }
+
+        // 4. Second preview (`hinekora_lock_exalt`) plus `lock_preview_*` and `lock_joint_*` on
+        //    the already-locked item charge 0.0 Ex (total = 1x Lock, NOT 2x).
+        let Ok(step2) = execute_simulator_step(
+            &mk_step("hinekora_lock_exalt", step1.next_item.clone(), 9002),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+            &store,
+        ) else {
+            panic!("hinekora_lock_exalt on locked item failed");
+        };
+        assert_eq!(step2.next_item.lock_seed, step1.next_item.lock_seed);
+        assert!(
+            step2.cost_ex.abs() < 1e-9,
+            "re-previewing hinekora_lock_exalt on locked item must cost 0.0, got {}",
+            step2.cost_ex
+        );
+        assert!(
+            ((step1.cost_ex + step2.cost_ex) - lock_price).abs() < 1e-6,
+            "total cost across two lock previews on one Lock must be 1x ({lock_price}), got {}",
+            step1.cost_ex + step2.cost_ex
+        );
+
+        for extra_preview in [
+            "lock_preview_annul",
+            "lock_joint_sanctify_divine__or__vaal_orb",
+        ] {
+            let Ok(res) = execute_simulator_step(
+                &mk_step(extra_preview, step2.next_item.clone(), 9003),
+                &catalog,
+                &weights,
+                &prices,
+                Path::new("."),
+                &store,
+            ) else {
+                panic!("{extra_preview} on locked item failed");
+            };
+            assert_eq!(res.next_item.lock_seed, step1.next_item.lock_seed);
+            assert!(
+                res.cost_ex.abs() < 1e-9,
+                "`{extra_preview}` on already-locked item must cost 0.0, got {}",
+                res.cost_ex
+            );
+        }
+
+        // 5. After clearing Lock via `lock_reject_divine`, previews charge `lock_price` again.
+        let Ok(rejected) = execute_simulator_step(
+            &mk_step("lock_reject_divine", step2.next_item, 9004),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+            &store,
+        ) else {
+            panic!("lock_reject_divine failed");
+        };
+        assert_eq!(rejected.next_item.lock_seed, None);
+        let Ok(relock) = execute_simulator_step(
+            &mk_step("hinekora_lock_exalt", rejected.next_item, 9005),
+            &catalog,
+            &weights,
+            &prices,
+            Path::new("."),
+            &store,
+        ) else {
+            panic!("re-locking after reject failed");
+        };
+        assert!(relock.next_item.lock_seed.is_some());
+        assert!((relock.cost_ex - lock_price).abs() < 1e-6);
     }
 }

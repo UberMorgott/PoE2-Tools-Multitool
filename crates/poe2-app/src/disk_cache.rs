@@ -26,8 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-// v2: Phase 1 solver upgrades (stacked Omens, keep_base, Quiver Lich Omens).
-const P2SC_VERSION: u32 = 2;
+// v3: Phase 2 solver upgrades (Putrefaction, Sanctification, Vaal, Hinekora's Lock joint/Light/Divine resets).
+const P2SC_VERSION: u32 = 3;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -453,6 +453,7 @@ fn decode_special(tag: u8, a: u8, b: u8) -> Result<AffixSpecial, String> {
                 0 => BoneTier::Gnawed,
                 1 => BoneTier::Preserved,
                 2 => BoneTier::Ancient,
+                3 => BoneTier::Putrefaction,
                 other => return Err(format!("invalid BoneTier tag: {other}")),
             };
             let lich = match b {
@@ -1121,6 +1122,7 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                lock_seed: None,
             },
             desecration_choices: vec![],
             cached_solve_id: Some(solve_id.clone()),
@@ -1172,6 +1174,10 @@ mod tests {
             cached_solve_id: Some(solve_id),
             keep_base: false,
             allow_catalysing: true,
+            allow_hinekora_lock: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
         };
         let sim_orig = run_strategy_simulation_cached(
             &sim_req,

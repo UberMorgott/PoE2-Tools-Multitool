@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -184,6 +184,10 @@ pub enum CraftCurrency {
     OmenSovereign,
     OmenLiege,
     OmenBlackblooded,
+    OmenPutrefaction,
+    OmenSanctification,
+    OmenCorruption,
+    VaalOrb,
     GnawedBone,
     AbyssalBone,
     AncientBone,
@@ -309,6 +313,10 @@ impl CraftCurrency {
                 "Omen of the Blackblooded",
                 "Предзнаменование чернокровного (Кургал)",
             ),
+            Self::OmenPutrefaction => ("Omen of Putrefaction", "Предзнаменование разложения"),
+            Self::OmenSanctification => ("Omen of Sanctification", "Предзнаменование освящения"),
+            Self::OmenCorruption => ("Omen of Corruption", "Предзнаменование осквернения"),
+            Self::VaalOrb => ("Vaal Orb", "Сфера ваал"),
             Self::GnawedBone => ("Gnawed Abyssal Bone", "Обглоданная кость Бездны"),
             Self::AbyssalBone => ("Preserved Abyssal Bone", "Сохранившаяся кость Бездны"),
             Self::AncientBone => ("Ancient Abyssal Bone", "Древняя кость Бездны"),
@@ -395,6 +403,14 @@ pub struct CurrencyPriceTable {
     pub omen_sinistral_alchemy: f64,
     #[serde(default = "default_omen_dextral_alchemy_price")]
     pub omen_dextral_alchemy: f64,
+    #[serde(default = "default_omen_putrefaction_price")]
+    pub omen_putrefaction: f64,
+    #[serde(default = "default_omen_sanctification_price")]
+    pub omen_sanctification: f64,
+    #[serde(default = "default_omen_corruption_price")]
+    pub omen_corruption: f64,
+    #[serde(default = "default_vaal_orb_price")]
+    pub vaal_orb: f64,
     #[serde(default = "default_gnawed_bone_price")]
     pub gnawed_bone: f64,
     pub abyssal_bone: f64,
@@ -490,6 +506,18 @@ const fn default_omen_sinistral_alchemy_price() -> f64 {
 const fn default_omen_dextral_alchemy_price() -> f64 {
     25.0
 }
+const fn default_omen_putrefaction_price() -> f64 {
+    120.0
+}
+const fn default_omen_sanctification_price() -> f64 {
+    180.0
+}
+const fn default_omen_corruption_price() -> f64 {
+    40.0
+}
+const fn default_vaal_orb_price() -> f64 {
+    2.0
+}
 const fn default_gnawed_bone_price() -> f64 {
     5.0
 }
@@ -560,6 +588,10 @@ impl Default for CurrencyPriceTable {
             omen_greater_annul: default_omen_greater_annul_price(),
             omen_sinistral_alchemy: default_omen_sinistral_alchemy_price(),
             omen_dextral_alchemy: default_omen_dextral_alchemy_price(),
+            omen_putrefaction: default_omen_putrefaction_price(),
+            omen_sanctification: default_omen_sanctification_price(),
+            omen_corruption: default_omen_corruption_price(),
+            vaal_orb: default_vaal_orb_price(),
             gnawed_bone: default_gnawed_bone_price(),
             abyssal_bone: 15.0,
             ancient_bone: default_ancient_bone_price(),
@@ -624,6 +656,10 @@ impl CurrencyPriceTable {
             CraftCurrency::OmenSovereign => self.omen_sovereign,
             CraftCurrency::OmenLiege => self.omen_liege,
             CraftCurrency::OmenBlackblooded => self.omen_blackblooded,
+            CraftCurrency::OmenPutrefaction => self.omen_putrefaction,
+            CraftCurrency::OmenSanctification => self.omen_sanctification,
+            CraftCurrency::OmenCorruption => self.omen_corruption,
+            CraftCurrency::VaalOrb => self.vaal_orb,
             CraftCurrency::GnawedBone => self.gnawed_bone,
             CraftCurrency::AbyssalBone => self.abyssal_bone,
             CraftCurrency::AncientBone => self.ancient_bone,
@@ -756,6 +792,107 @@ pub struct EntryBaseOffer {
     pub augment_socket_state: AugmentSocketState,
 }
 
+/// Optional per-mod Sanctification target specification (`Omen of Sanctification` + `Divine Orb`).
+///
+/// Models `PoE` 2's exact discrete uniform multiplier `m in {78..=122} / 100.0` (45 values,
+/// round-to-nearest integer) applied independently to each non-fractured modifier's current roll;
+/// Fractured modifiers are strictly immune (`m = 1.0`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub struct SanctifyTargetSpec {
+    pub mod_group: u16,
+    /// Optional specific tier (`None` matches any tier of `mod_group`).
+    #[serde(default)]
+    pub tier: Option<u8>,
+    /// Natural integer roll bounds `(min, max)` inclusive for the tier (e.g. `(4, 4)` for `+4`).
+    pub tier_roll_min: i32,
+    pub tier_roll_max: i32,
+    /// Required minimum post-Sanctification integer roll (e.g. `5` on a `(4, 4)` tier).
+    /// When `target_min_roll > tier_roll_max`, this goal mod `needs_sanctification` and is ONLY
+    /// reachable via `sanctify_divine` on a non-fractured copy of the mod.
+    pub target_min_roll: i32,
+    /// Optional maximum post-Sanctification integer roll (`None` = unbounded upper roll).
+    #[serde(default)]
+    pub target_max_roll: Option<i32>,
+    /// Optional per-`roll_class` current roll subrange `(roll_class, min, max)` when discrete
+    /// roll classes are tracked prior to Sanctification.
+    #[serde(default)]
+    pub roll_class_range: Option<(u8, i32, i32)>,
+    /// Optional `ModRequirement::min_roll_class` this spec applies to. When `Some(rc)`, binds
+    /// strictly to requirements with `req.min_roll_class == rc` so an optional `K-of-N`
+    /// threshold never overrides a looser `required` threshold on the same `mod_group`.
+    #[serde(default)]
+    pub req_min_roll_class: Option<u8>,
+}
+
+impl SanctifyTargetSpec {
+    /// Returns `true` iff `target_min_roll` exceeds the natural tier cap `tier_roll_max`
+    /// (reachable ONLY via `Omen of Sanctification` on a non-fractured copy of the mod).
+    #[must_use]
+    pub const fn needs_sanctification(self) -> bool {
+        self.target_min_roll > self.tier_roll_max
+    }
+}
+
+/// Exact `PoE` 2 `Omen of Sanctification` hit probability for a single non-fractured modifier
+/// whose current integer roll is uniformly distributed in `cur_min..=cur_max`, scaled by discrete
+/// uniform `m in {78..=122} / 100.0` (`45` values, round-to-nearest integer).
+#[must_use]
+pub fn sanctify_hit_probability(
+    cur_min: i32,
+    cur_max: i32,
+    target_min: i32,
+    target_max: Option<i32>,
+) -> f64 {
+    let lo = cur_min.min(cur_max);
+    let hi = cur_min.max(cur_max);
+    let num_rolls = (i64::from(hi) - i64::from(lo) + 1).max(1);
+    let mut hits = 0u64;
+    let total = (num_rolls as u64).saturating_mul(45);
+    for r in lo..=hi {
+        for m_pct in 78..=122i32 {
+            #[allow(clippy::cast_possible_truncation)]
+            let scaled = (f64::from(r) * (f64::from(m_pct) / 100.0)).round() as i32;
+            if scaled >= target_min && target_max.is_none_or(|mx| scaled <= mx) {
+                hits += 1;
+            }
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        (hits as f64) / (total as f64)
+    }
+}
+
+/// Smallest integer pre-Sanctification roll `r in tier_min..=tier_max` that can reach
+/// `target_min` under the maximum Sanctification multiplier `1.22` (`round(r * 1.22) >= target_min`).
+#[must_use]
+pub fn sanctify_min_pre_roll(tier_min: i32, tier_max: i32, target_min: i32) -> Option<i32> {
+    let lo = tier_min.min(tier_max);
+    let hi = tier_min.max(tier_max);
+    let max_at = |r: i32| -> i64 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (f64::from(r) * (122.0 / 100.0)).round() as i64
+        }
+    };
+    let target = i64::from(target_min);
+    if max_at(hi) < target {
+        return None;
+    }
+    let mut left = i64::from(lo);
+    let mut right = i64::from(hi);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        #[allow(clippy::cast_possible_truncation)]
+        if max_at(mid as i32) >= target {
+            right = mid;
+        } else {
+            left = mid + 1;
+        }
+    }
+    i32::try_from(left).ok()
+}
+
 /// Pure-data input pool for `PoE` 2 Wand crafting optimization (zero I/O).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -826,6 +963,18 @@ pub struct CraftPool {
     /// equipment; `PoE` 2 `0.5.3` meta; default `false`).
     #[serde(default)]
     pub allow_astrids_creativity: bool,
+    /// Enables `Omen of Putrefaction` (`OmenOnAbyssVeilAllAndCorrupt`; default `false`).
+    #[serde(default)]
+    pub allow_putrefaction: bool,
+    /// Enables `Omen of Sanctification` (`OmenOnDivineSanctify`; default `false`).
+    #[serde(default)]
+    pub allow_sanctification: bool,
+    /// Enables `Vaal Orb` (and `Omen of Corruption` when `allow_legacy_omens` is set; default `false`).
+    #[serde(default)]
+    pub allow_vaal: bool,
+    /// Optional per-mod integer roll targets for `Omen of Sanctification` (`sanctify_divine`).
+    #[serde(default)]
+    pub sanctify_targets: Vec<SanctifyTargetSpec>,
     /// When `true`, forbids buying replacement bases or restarting to `HUB_MARKET`.
     /// - If `current_item` is `Some`, starts directly from `current_item` with no market offers.
     /// - If `current_item` is `None`, allows one-time initial base selection from `START`.
@@ -2074,14 +2223,16 @@ impl BuiltWandGraph {
                 continue;
             }
             let def = raw_defs.get(id.as_usize())?;
-            if self
-                .key_mapper
-                .conflicts_with_present(&seen_real_groups[..seen_real_len], def.mod_group)
-            {
-                return None;
+            if !matches!(def.special, AffixSpecial::PendingDesecrate { .. }) {
+                if self
+                    .key_mapper
+                    .conflicts_with_present(&seen_real_groups[..seen_real_len], def.mod_group)
+                {
+                    return None;
+                }
+                seen_real_groups[seen_real_len] = def.mod_group;
+                seen_real_len += 1;
             }
-            seen_real_groups[seen_real_len] = def.mod_group;
-            seen_real_len += 1;
 
             if def.is_locked() {
                 has_fractured = true;
@@ -2235,6 +2386,9 @@ struct CanonicalCatalog {
     max_desec_ilvl: HashMap<(u16, u8), u8>,
     /// Desecration pool entries (per tracked tier or per junk family + Lich target).
     desec_pool: Vec<DesecPoolEntry>,
+    /// Putrefaction unveil pool (normal standard-pool mods ONLY: `t.weight > 0.0`, no Lich mods,
+    /// no Desecration-exclusive mods, no Ancient level floor).
+    putrefaction_pool: Vec<DesecPoolEntry>,
     /// Which Lich pools (`Ulaman` / `Amanamu` / `Kurgal`) have `>= 1` positive-weight mod on this base.
     has_lich_mods: [bool; 4],
     /// Tracked mod groups (goal families + non-symbolic entry-base affixes + auto Desecration blockers).
@@ -2906,6 +3060,11 @@ impl CanonicalCatalog {
                     if !tracked_groups.contains_key(&fam.mod_group)
                         || desec_blocker_groups.contains(&fam.mod_group)
                         || roll_constrained.contains_key(&fam.mod_group)
+                        || (pool.allow_sanctification
+                            && pool
+                                .sanctify_targets
+                                .iter()
+                                .any(|st| st.mod_group == fam.mod_group))
                     {
                         continue;
                     }
@@ -3144,6 +3303,7 @@ impl CanonicalCatalog {
             max_std_ilvl: HashMap::new(),
             max_desec_ilvl: HashMap::new(),
             desec_pool: Vec::new(),
+            putrefaction_pool: Vec::new(),
             has_lich_mods: [false; 4],
             tracked_groups,
             desec_blocker_groups,
@@ -3168,6 +3328,26 @@ impl CanonicalCatalog {
             active_catalysts,
             active_essences,
         };
+
+        let current_item_has_putrefaction_pending = pool.current_item.is_some_and(|k| {
+            let p = k.prefixes();
+            let s = k.suffixes();
+            [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+                !id.is_empty()
+                    && pool
+                        .current_item_affixes
+                        .get(id.as_usize())
+                        .is_some_and(|d| {
+                            matches!(
+                                d.special,
+                                AffixSpecial::PendingDesecrate {
+                                    bone: BoneTier::Putrefaction,
+                                    ..
+                                }
+                            )
+                        })
+            })
+        });
 
         for fam in &pool.families {
             // Non-representative members of a Symmetry Class are represented by `canon_group`
@@ -3245,6 +3425,84 @@ impl CanonicalCatalog {
                             tag_mask: fam.tag_mask & cat.relevant_tag_mask,
                             weight: t.weight * frac,
                         });
+                    }
+
+                    // Putrefaction unveil pool: normal mod pool ONLY (`t.weight > 0.0`,
+                    // excluding Desecration-exclusive & Lich mods; no Ancient floor).
+                    // Group ALL tiers by `(mod_group, slot)` so Well of Souls draws 3 distinct
+                    // mod_group families without replacement, then rolls tier inside each family.
+                    if (pool.allow_putrefaction || current_item_has_putrefaction_pending)
+                        && pool.allow_desecration
+                        && t.lich_target == LichTarget::None
+                    {
+                        let tier_variants: Vec<(AffixId, f64)> =
+                            if is_tracked && !cat.desec_blocker_groups.contains(&fam.mod_group) {
+                                let mut roll_variants = Vec::with_capacity(rc_weights.len());
+                                for (rc_idx, &rc_w) in rc_weights.iter().enumerate() {
+                                    if rc_w <= 0.0 {
+                                        continue;
+                                    }
+                                    let aid = cat.intern_tracked(
+                                        fam,
+                                        t.tier,
+                                        rc_idx as u8,
+                                        t.ilvl_req,
+                                        Provenance::Desecrated,
+                                        false,
+                                    )?;
+                                    roll_variants.push((aid, rc_w / rc_total));
+                                }
+                                roll_variants
+                            } else {
+                                let aid = if cat.desec_blocker_groups.contains(&fam.mod_group) {
+                                    cat.intern_tracked(
+                                        fam,
+                                        t.tier,
+                                        0,
+                                        t.ilvl_req,
+                                        Provenance::Desecrated,
+                                        false,
+                                    )?
+                                } else {
+                                    cat.intern_junk(
+                                        fam.mod_group,
+                                        fam.slot,
+                                        t.ilvl_req,
+                                        fam.tag_mask,
+                                        Provenance::Desecrated,
+                                        false,
+                                        true,
+                                    )?
+                                };
+                                vec![(aid, 1.0)]
+                            };
+                        if !tier_variants.is_empty() {
+                            if let Some(existing) = cat
+                                .putrefaction_pool
+                                .iter_mut()
+                                .find(|e| e.mod_group == fam.mod_group && e.slot == fam.slot)
+                            {
+                                existing.tiers.push((
+                                    t.tier,
+                                    t.ilvl_req,
+                                    t.weight,
+                                    LichTarget::None,
+                                    tier_variants,
+                                ));
+                            } else {
+                                cat.putrefaction_pool.push(DesecPoolEntry {
+                                    mod_group: fam.mod_group,
+                                    slot: fam.slot,
+                                    tiers: vec![(
+                                        t.tier,
+                                        t.ilvl_req,
+                                        t.weight,
+                                        LichTarget::None,
+                                        tier_variants,
+                                    )],
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -3632,6 +3890,7 @@ impl CanonicalCatalog {
             BoneTier::Gnawed => ("Gnawed", "Обглоданная"),
             BoneTier::Preserved => ("Preserved", "Сохранившаяся"),
             BoneTier::Ancient => ("Ancient", "Древняя"),
+            BoneTier::Putrefaction => ("Putrefaction", "Разложение"),
         };
         let (lich_en, lich_ru) = match lich {
             LichTarget::None => ("", ""),
@@ -3783,13 +4042,15 @@ impl CanonicalCatalog {
                     .ok_or(SolverError::InvalidInput(
                         "current_item references AffixId missing from current_item_affixes",
                     ))?;
-            if self.conflicts_with_present(&seen_real_groups[..seen_real_len], def.mod_group) {
-                return Err(SolverError::InvalidInput(
-                    "current_item contains mutually exclusive affix families",
-                ));
+            if !matches!(def.special, AffixSpecial::PendingDesecrate { .. }) {
+                if self.conflicts_with_present(&seen_real_groups[..seen_real_len], def.mod_group) {
+                    return Err(SolverError::InvalidInput(
+                        "current_item contains mutually exclusive affix families",
+                    ));
+                }
+                seen_real_groups[seen_real_len] = def.mod_group;
+                seen_real_len += 1;
             }
-            seen_real_groups[seen_real_len] = def.mod_group;
-            seen_real_len += 1;
 
             if def.is_locked() {
                 has_fractured = true;
@@ -3994,6 +4255,77 @@ impl CanonicalCatalog {
             }
         }
         None
+    }
+
+    /// Returns one representative pending Desecration slot per side `[Prefix, Suffix]`
+    /// (needed for `Omen of Putrefaction`, which can place unrevealed slots on both sides).
+    fn find_pending_desecrate_sides(
+        &self,
+        key: ItemKey,
+    ) -> [Option<(AffixSlot, usize, BoneTier, LichTarget)>; 2] {
+        let mut out = [None, None];
+        for (idx, id) in key.prefixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && let AffixSpecial::PendingDesecrate { bone, lich } =
+                    self.affix_defs[id.as_usize()].special
+            {
+                out[0] = Some((AffixSlot::Prefix, idx, bone, lich));
+                break;
+            }
+        }
+        for (idx, id) in key.suffixes().into_iter().enumerate() {
+            if !id.is_empty()
+                && let AffixSpecial::PendingDesecrate { bone, lich } =
+                    self.affix_defs[id.as_usize()].special
+            {
+                out[1] = Some((AffixSlot::Suffix, idx, bone, lich));
+                break;
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff any slot (fractured or non-fractured) holds `Mark of the Abyssal Lord`.
+    fn has_any_mark(&self, key: ItemKey) -> bool {
+        let p = key.prefixes();
+        let s = key.suffixes();
+        [p[0], p[1], p[2], s[0], s[1], s[2]]
+            .into_iter()
+            .any(|id| !id.is_empty() && self.affix_defs[id.as_usize()].is_mark_of_abyssal_lord())
+    }
+
+    /// Maximum number of `Putrefaction` pending slots that can be legally unveiled on `side`
+    /// given `key_preserved` (containing only preserved fractured mods), capped by `3 - occupied`.
+    fn putrefaction_pending_slots_on_side(&self, key_preserved: ItemKey, side: AffixSlot) -> usize {
+        let occupied = match side {
+            AffixSlot::Prefix => key_preserved.prefix_count(),
+            AffixSlot::Suffix => key_preserved.suffix_count(),
+        };
+        let open = 3usize.saturating_sub(occupied);
+        if open == 0 {
+            return 0;
+        }
+        let (present_groups, pg_len) = self.present_all_groups(key_preserved);
+        let present = &present_groups[..pg_len];
+        let mut seen_groups: Vec<u16> = Vec::with_capacity(8);
+        let mut available = 0usize;
+        for entry in &self.putrefaction_pool {
+            if entry.slot != side {
+                continue;
+            }
+            if seen_groups.contains(&entry.mod_group) {
+                continue;
+            }
+            let mult = self.remaining_class_multiplicity(present, entry.mod_group);
+            if mult > 0 {
+                seen_groups.push(entry.mod_group);
+                available = available.saturating_add(mult);
+                if available >= open {
+                    return open;
+                }
+            }
+        }
+        available.min(open)
     }
 
     fn find_removable_mark(&self, key: ItemKey) -> Option<(AffixSlot, usize)> {
@@ -4811,6 +5143,7 @@ impl CanonicalCatalog {
     /// Raw un-coalesced Well of Souls reveal options for `base_after_strip` (already stripped of
     /// `PendingDesecrate`) on `side`, honoring `bone.min_mod_level()` (`40` for `Ancient` with GGG's
     /// family-exception rule) and tagging each option with its `LichTarget`.
+    #[allow(clippy::too_many_lines)]
     fn desecration_options_for_reveal(
         &self,
         base_after_strip: ItemKey,
@@ -4829,8 +5162,13 @@ impl CanonicalCatalog {
         let present = &present_groups[..pg_len];
         let s_code = slot_code(side);
 
+        let pool_entries = if bone == BoneTier::Putrefaction {
+            &self.putrefaction_pool
+        } else {
+            &self.desec_pool
+        };
         let mut opts = Vec::new();
-        for entry in &self.desec_pool {
+        for entry in pool_entries {
             if entry.slot != side {
                 continue;
             }
@@ -5064,6 +5402,752 @@ impl CanonicalCatalog {
         }
         normalize_sorted_dist(dist.into_values())
     }
+
+    /// Exact `Omen of Sanctification` + `Divine Orb` probability of reaching `pool.goal` from
+    /// `key`. Each non-fractured mod's current roll is independently scaled by discrete uniform
+    /// `m in {78..=122} / 100.0` (round-to-nearest integer); Fractured mods are strictly immune
+    /// (`m = 1.0`). Evaluates distinct per-requirement thresholds across `required` and `K-of-N`
+    /// groups without letting an optional group threshold tighten a required threshold.
+    #[allow(clippy::too_many_lines)]
+    fn sanctify_goal_probability(&self, pool: &CraftPool, key: ItemKey) -> f64 {
+        const MAX_SLOT_OUTCOMES: usize = 256;
+        const MAX_CUTS: usize = MAX_SLOT_OUTCOMES + 1;
+
+        #[inline]
+        fn scale_roll(r: i32, m_pct: i32) -> i32 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (f64::from(r) * (f64::from(m_pct) / 100.0)).round() as i32
+            }
+        }
+
+        #[inline]
+        fn multiplier_range(r: i32, m_lo: i32, m_hi: i32, lo: i32, hi: i32) -> Option<(i32, i32)> {
+            let mut first = None;
+            let mut last = m_lo;
+            for m_pct in m_lo..=m_hi {
+                let sc = scale_roll(r, m_pct);
+                if sc >= lo && sc <= hi {
+                    if first.is_none() {
+                        first = Some(m_pct);
+                    }
+                    last = m_pct;
+                }
+            }
+            first.map(|f| (f, last))
+        }
+
+        fn interval_hit_prob(cur_min: i32, cur_max: i32, lo: i32, hi: i32) -> f64 {
+            if lo > hi {
+                return 0.0;
+            }
+            let r_lo = i64::from(cur_min.min(cur_max));
+            let r_hi = i64::from(cur_min.max(cur_max));
+            let num_rolls = (r_hi - r_lo + 1).max(1) as u64;
+            let total = num_rolls.saturating_mul(45);
+            let mut hits = 0u64;
+            for m_pct in 78..=122i32 {
+                let start_r = if lo == i32::MIN {
+                    r_lo
+                } else {
+                    let mut l = r_lo;
+                    let mut r = r_hi + 1;
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        #[allow(clippy::cast_possible_truncation)]
+                        if scale_roll(mid as i32, m_pct) >= lo {
+                            r = mid;
+                        } else {
+                            l = mid + 1;
+                        }
+                    }
+                    l
+                };
+                let end_r = if hi == i32::MAX {
+                    r_hi + 1
+                } else {
+                    let mut l = start_r;
+                    let mut r = r_hi + 1;
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        #[allow(clippy::cast_possible_truncation)]
+                        if scale_roll(mid as i32, m_pct) > hi {
+                            r = mid;
+                        } else {
+                            l = mid + 1;
+                        }
+                    }
+                    l
+                };
+                if end_r > start_r {
+                    hits += (end_r - start_r) as u64;
+                }
+            }
+            #[allow(clippy::cast_precision_loss)]
+            {
+                (hits as f64) / (total as f64)
+            }
+        }
+
+        if pool.sanctify_targets.is_empty() {
+            return 0.0;
+        }
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let mut defs = [AffixDef::EMPTY; 6];
+        let mut n = 0usize;
+        for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+            if !id.is_empty() {
+                let d = self.affix_defs[id.as_usize()];
+                if matches!(d.special, AffixSpecial::None) {
+                    defs[n] = d;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            return 0.0;
+        }
+        let present = &defs[..n];
+        let matches_tier = |req: &poe2_core::ModRequirement, a: &AffixDef| -> bool {
+            a.mod_group == req.mod_group && a.tier >= req.min_tier && a.tier <= req.max_tier
+        };
+
+        // Quick rejection: all required tiers must already exist on `key`.
+        for req in &pool.goal.required {
+            if !present.iter().any(|a| matches_tier(req, a)) {
+                return 0.0;
+            }
+        }
+
+        let find_spec =
+            |d: &AffixDef, req: &poe2_core::ModRequirement| -> Option<&SanctifyTargetSpec> {
+                let find_with_req_rc = |want_req_rc: Option<u8>| -> Option<&SanctifyTargetSpec> {
+                    pool.sanctify_targets
+                        .iter()
+                        .find(|st| {
+                            st.mod_group == d.mod_group
+                                && st.req_min_roll_class == want_req_rc
+                                && st.tier == Some(d.tier)
+                                && st
+                                    .roll_class_range
+                                    .is_some_and(|(rc, _, _)| rc == d.roll_class)
+                        })
+                        .or_else(|| {
+                            pool.sanctify_targets.iter().find(|st| {
+                                st.mod_group == d.mod_group
+                                    && st.req_min_roll_class == want_req_rc
+                                    && st.tier == Some(d.tier)
+                                    && st.roll_class_range.is_none()
+                            })
+                        })
+                        .or_else(|| {
+                            pool.sanctify_targets.iter().find(|st| {
+                                st.mod_group == d.mod_group
+                                    && st.req_min_roll_class == want_req_rc
+                                    && st.tier.is_none()
+                                    && st
+                                        .roll_class_range
+                                        .is_some_and(|(rc, _, _)| rc == d.roll_class)
+                            })
+                        })
+                        .or_else(|| {
+                            pool.sanctify_targets.iter().find(|st| {
+                                st.mod_group == d.mod_group
+                                    && st.req_min_roll_class == want_req_rc
+                                    && st.tier.is_none()
+                                    && st.roll_class_range.is_none()
+                            })
+                        })
+                };
+                find_with_req_rc(Some(req.min_roll_class)).or_else(|| find_with_req_rc(None))
+            };
+
+        // Per-slot required bounds and exact discrete outcome distribution `(rep_scaled_roll, prob)`
+        // conditioned on passing `required`. Each elementary interval shares identical satisfaction
+        // across EVERY `K-of-N` threshold without any fixed cap on optional bound count.
+        let mut req_lo = [i32::MIN; 6];
+        let mut req_hi = [i32::MAX; 6];
+        let mut outcome_vals = [[0i32; MAX_SLOT_OUTCOMES]; 6];
+        let mut outcome_probs = [[0.0f64; MAX_SLOT_OUTCOMES]; 6];
+        let mut outcome_lens = [0usize; 6];
+
+        for (i, d) in present.iter().enumerate() {
+            let mut cur_range: Option<(i32, i32)> = None;
+
+            for req in &pool.goal.required {
+                if !matches_tier(req, d) {
+                    continue;
+                }
+                let is_roll_req = req.min_roll_class > 0 || req.max_roll_class < u8::MAX;
+                if !is_roll_req {
+                    continue;
+                }
+                let spec = find_spec(d, req);
+                if d.is_locked() {
+                    if spec.is_some_and(|st| st.needs_sanctification()) || !req.matches(d) {
+                        return 0.0;
+                    }
+                } else if let Some(st) = spec {
+                    let rng = st
+                        .roll_class_range
+                        .map_or((st.tier_roll_min, st.tier_roll_max), |(_, lo, hi)| (lo, hi));
+                    cur_range = Some(rng);
+                    req_lo[i] = req_lo[i].max(st.target_min_roll);
+                    if let Some(mx) = st.target_max_roll {
+                        req_hi[i] = req_hi[i].min(mx);
+                    }
+                } else {
+                    return 0.0;
+                }
+            }
+            if req_lo[i] > req_hi[i] {
+                return 0.0;
+            }
+
+            let mut has_group_roll_req = false;
+            if !d.is_locked() {
+                for grp in &pool.goal.groups {
+                    for req in &grp.requirements {
+                        if !matches_tier(req, d) {
+                            continue;
+                        }
+                        if req.min_roll_class == 0 && req.max_roll_class == u8::MAX {
+                            continue;
+                        }
+                        let Some(st) = find_spec(d, req) else {
+                            continue;
+                        };
+                        if cur_range.is_none() {
+                            cur_range =
+                                Some(st.roll_class_range.map_or(
+                                    (st.tier_roll_min, st.tier_roll_max),
+                                    |(_, lo, hi)| (lo, hi),
+                                ));
+                        }
+                        has_group_roll_req = true;
+                    }
+                }
+            }
+
+            if d.is_locked() || cur_range.is_none() {
+                outcome_vals[i][0] = 0;
+                outcome_probs[i][0] = 1.0;
+                outcome_lens[i] = 1;
+                continue;
+            }
+
+            let Some((cur_min, cur_max)) = cur_range else {
+                continue;
+            };
+            if !has_group_roll_req {
+                let p_req = interval_hit_prob(cur_min, cur_max, req_lo[i], req_hi[i]);
+                if p_req <= 0.0 {
+                    return 0.0;
+                }
+                outcome_vals[i][0] = 0;
+                outcome_probs[i][0] = p_req;
+                outcome_lens[i] = 1;
+                continue;
+            }
+
+            if cur_min == cur_max {
+                // Exact known singleton roll: only 45 discrete multipliers `78..=122` exist, so
+                // every requirement boundary maps onto a 46-bit multiplier cutpoint mask
+                // (`78..=123`) — exact and unbounded in threshold count with zero heap allocation.
+                let r = cur_min;
+                let Some((m_req_lo, m_req_hi)) = multiplier_range(r, 78, 122, req_lo[i], req_hi[i])
+                else {
+                    return 0.0;
+                };
+                let mut cut_bits: u64 = (1u64 << (m_req_lo - 78)) | (1u64 << (m_req_hi + 1 - 78));
+                for grp in &pool.goal.groups {
+                    for req in &grp.requirements {
+                        if !matches_tier(req, d) {
+                            continue;
+                        }
+                        if req.min_roll_class == 0 && req.max_roll_class == u8::MAX {
+                            continue;
+                        }
+                        let Some(st) = find_spec(d, req) else {
+                            continue;
+                        };
+                        let lo = st.target_min_roll;
+                        let hi = st.target_max_roll.unwrap_or(i32::MAX);
+                        if let Some((m_a, m_b)) = multiplier_range(r, m_req_lo, m_req_hi, lo, hi) {
+                            cut_bits |= (1u64 << (m_a - 78)) | (1u64 << (m_b + 1 - 78));
+                        }
+                    }
+                }
+                let mut bits = cut_bits;
+                let mut prev_b = bits.trailing_zeros();
+                bits &= bits - 1;
+                let mut out_len = 0usize;
+                while bits != 0 {
+                    let next_b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let m0 = 78 + prev_b as i32;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let m1 = 78 + next_b as i32;
+                    outcome_vals[i][out_len] = scale_roll(r, m0);
+                    outcome_probs[i][out_len] = f64::from(m1 - m0) / 45.0;
+                    out_len += 1;
+                    prev_b = next_b;
+                }
+                if out_len == 0 {
+                    return 0.0;
+                }
+                outcome_lens[i] = out_len;
+                continue;
+            }
+
+            let r_lo = cur_min.min(cur_max);
+            let r_hi = cur_min.max(cur_max);
+            let s_min = i64::from(scale_roll(r_lo, 78).min(scale_roll(r_lo, 122)));
+            let s_max = i64::from(scale_roll(r_hi, 78).max(scale_roll(r_hi, 122)));
+            let eff_lo = i64::from(req_lo[i]).max(s_min);
+            let eff_hi = i64::from(req_hi[i]).min(s_max);
+            if eff_lo > eff_hi {
+                return 0.0;
+            }
+
+            let mut cuts = [0i64; MAX_CUTS];
+            let mut cut_len = 0usize;
+            let mut push_cut = |c: i64| {
+                let clamped = c.clamp(eff_lo, eff_hi + 1);
+                if !cuts[..cut_len].contains(&clamped) && cut_len < MAX_CUTS {
+                    cuts[cut_len] = clamped;
+                    cut_len += 1;
+                }
+            };
+            push_cut(eff_lo);
+            push_cut(eff_hi + 1);
+            for grp in &pool.goal.groups {
+                for req in &grp.requirements {
+                    if !matches_tier(req, d) {
+                        continue;
+                    }
+                    if req.min_roll_class == 0 && req.max_roll_class == u8::MAX {
+                        continue;
+                    }
+                    let Some(st) = find_spec(d, req) else {
+                        continue;
+                    };
+                    let lo = st.target_min_roll;
+                    let hi = st.target_max_roll.unwrap_or(i32::MAX);
+                    if (lo <= req_lo[i] && hi >= req_hi[i]) || lo > req_hi[i] || hi < req_lo[i] {
+                        continue;
+                    }
+                    push_cut(i64::from(lo));
+                    push_cut(i64::from(hi) + 1);
+                }
+            }
+            cuts[..cut_len].sort_unstable();
+
+            let mut out_len = 0usize;
+            for idx in 0..cut_len.saturating_sub(1) {
+                let c_a = cuts[idx];
+                let c_b = cuts[idx + 1];
+                if c_a >= c_b {
+                    continue;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let iv_lo = c_a as i32;
+                #[allow(clippy::cast_possible_truncation)]
+                let iv_hi = (c_b - 1) as i32;
+                let prob = interval_hit_prob(cur_min, cur_max, iv_lo, iv_hi);
+                if prob <= 0.0 {
+                    continue;
+                }
+                outcome_vals[i][out_len] = iv_lo;
+                outcome_probs[i][out_len] = prob;
+                out_len += 1;
+            }
+            if out_len == 0 {
+                return 0.0;
+            }
+            outcome_lens[i] = out_len;
+        }
+
+        let slot_matches_group_req =
+            |slot_i: usize, req: &poe2_core::ModRequirement, chosen_val: i32| -> bool {
+                let d = &present[slot_i];
+                if !matches_tier(req, d) {
+                    return false;
+                }
+                if req.min_roll_class == 0 && req.max_roll_class == u8::MAX {
+                    return true;
+                }
+                let spec = find_spec(d, req);
+                if d.is_locked() {
+                    return req.matches(d) && !spec.is_some_and(|st| st.needs_sanctification());
+                }
+                let Some(st) = spec else {
+                    return false;
+                };
+                let lo = st.target_min_roll;
+                let hi = st.target_max_roll.unwrap_or(i32::MAX);
+                chosen_val >= lo && chosen_val <= hi
+            };
+
+        let groups_satisfied = |chosen_vals: &[i32; 6]| -> bool {
+            for grp in &pool.goal.groups {
+                let need = usize::from(grp.required_count);
+                if need == 0 {
+                    continue;
+                }
+                let mut reachable: u64 = 1u64;
+                for req in &grp.requirements {
+                    let mut m_slots = 0u8;
+                    for (i, &cv) in chosen_vals.iter().enumerate().take(n) {
+                        if slot_matches_group_req(i, req, cv) {
+                            m_slots |= 1u8 << i;
+                        }
+                    }
+                    if m_slots == 0 {
+                        continue;
+                    }
+                    let mut next = reachable;
+                    let mut bits = reachable;
+                    while bits != 0 {
+                        let bm = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let mut cands = m_slots & !(bm as u8);
+                        while cands != 0 {
+                            let sl = cands.trailing_zeros() as usize;
+                            cands &= cands - 1;
+                            next |= 1u64 << (bm | (1usize << sl));
+                        }
+                    }
+                    reachable = next;
+                }
+                let mut best = 0usize;
+                let mut bits = reachable;
+                while bits != 0 {
+                    let bm = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    best = best.max(bm.count_ones() as usize);
+                }
+                if best < need {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Exact independent product over `n <= 6` slot outcome tables (zero heap allocations).
+        let mut total_p = 0.0f64;
+        let mut idx = [0usize; 6];
+        let mut chosen_vals = [0i32; 6];
+        loop {
+            let mut prob = 1.0f64;
+            for i in 0..n {
+                let val = outcome_vals[i][idx[i]];
+                let p_i = outcome_probs[i][idx[i]];
+                chosen_vals[i] = val;
+                prob *= p_i;
+                if prob <= 0.0 {
+                    break;
+                }
+            }
+            if prob > 0.0 && groups_satisfied(&chosen_vals) {
+                total_p += prob;
+            }
+            let mut dim = n;
+            let mut advanced = false;
+            while dim > 0 {
+                dim -= 1;
+                idx[dim] += 1;
+                if idx[dim] < outcome_lens[dim] {
+                    advanced = true;
+                    break;
+                }
+                idx[dim] = 0;
+            }
+            if !advanced {
+                break;
+            }
+        }
+        total_p.clamp(0.0, 1.0)
+    }
+
+    /// Exact conditional probability that the `Vaal Orb` "reroll 1..=3 non-fractured mods" branch
+    /// hits `pool.goal` from Rare item `key` (uniform `raw_k in {1, 2, 3}`, capped by removable
+    /// non-fractured mod count, uniformly removing `k_eff` distinct slots then adding `k_eff` mods).
+    #[allow(clippy::too_many_lines)]
+    fn vaal_reroll_goal_probability(&self, pool: &CraftPool, key: ItemKey) -> f64 {
+        let rem = self.removable_slots(key, None);
+        let n_rem = rem.len();
+        if n_rem == 0 {
+            return 0.0;
+        }
+        if AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &self.affix_defs) > 3 {
+            return 0.0;
+        }
+
+        // Map `raw_k in {1, 2, 3}` (each prob 1/3) onto effective removal counts `k_eff in 1..=3`.
+        let mut k_weights = [0.0f64; 4];
+        for raw_k in 1..=3usize {
+            let k_eff = raw_k.min(n_rem);
+            k_weights[k_eff] += 1.0 / 3.0;
+        }
+
+        let orig_p = key.prefixes();
+        let orig_s = key.suffixes();
+        let flags = key.flags();
+        let remove_subset = |chosen: &[usize]| -> ItemKey {
+            let mut rm_p = [false; 3];
+            let mut rm_s = [false; 3];
+            for &ci in chosen {
+                let (slot, idx) = rem[ci];
+                match slot {
+                    AffixSlot::Prefix => rm_p[idx] = true,
+                    AffixSlot::Suffix => rm_s[idx] = true,
+                }
+            }
+            let mut np = [AffixId::EMPTY; 3];
+            let mut ns = [AffixId::EMPTY; 3];
+            let mut pi = 0usize;
+            let mut si = 0usize;
+            for idx in 0..3 {
+                if !orig_p[idx].is_empty() && !rm_p[idx] {
+                    np[pi] = orig_p[idx];
+                    pi += 1;
+                }
+                if !orig_s[idx].is_empty() && !rm_s[idx] {
+                    ns[si] = orig_s[idx];
+                    si += 1;
+                }
+            }
+            self.sync_item_flags(ItemKey::new(np, ns, flags))
+        };
+
+        let mut p_hit = 0.0f64;
+        for (k_eff, &w_k) in k_weights.iter().enumerate().skip(1) {
+            if w_k <= 0.0 {
+                continue;
+            }
+            // Enumerate all unordered `k_eff`-subsets of `0..n_rem` (`<= C(6, 3) = 20`).
+            let mut after_rm_dist: BTreeMap<u128, (ItemKey, f64)> = BTreeMap::new();
+            let mut num_subsets = 0u32;
+            match k_eff {
+                1 => {
+                    for a in 0..n_rem {
+                        num_subsets += 1;
+                        let nk = remove_subset(&[a]);
+                        if AdmissibleHeuristic::missing_new_mods_lb(
+                            &pool.goal,
+                            nk,
+                            &self.affix_defs,
+                        ) <= 1
+                        {
+                            after_rm_dist.entry(nk.raw()).or_insert((nk, 0.0)).1 += 1.0;
+                        }
+                    }
+                }
+                2 => {
+                    for a in 0..n_rem {
+                        for b in (a + 1)..n_rem {
+                            num_subsets += 1;
+                            let nk = remove_subset(&[a, b]);
+                            if AdmissibleHeuristic::missing_new_mods_lb(
+                                &pool.goal,
+                                nk,
+                                &self.affix_defs,
+                            ) <= 2
+                            {
+                                after_rm_dist.entry(nk.raw()).or_insert((nk, 0.0)).1 += 1.0;
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    for a in 0..n_rem {
+                        for b in (a + 1)..n_rem {
+                            for c in (b + 1)..n_rem {
+                                num_subsets += 1;
+                                let nk = remove_subset(&[a, b, c]);
+                                if AdmissibleHeuristic::missing_new_mods_lb(
+                                    &pool.goal,
+                                    nk,
+                                    &self.affix_defs,
+                                ) <= 3
+                                {
+                                    after_rm_dist.entry(nk.raw()).or_insert((nk, 0.0)).1 += 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            if num_subsets == 0 || after_rm_dist.is_empty() {
+                continue;
+            }
+            let inv_subsets = 1.0 / f64::from(num_subsets);
+            for (_, prob) in after_rm_dist.values_mut() {
+                *prob *= inv_subsets;
+            }
+
+            let mut cur_dist = after_rm_dist;
+            let mut p_k = 0.0f64;
+            for step in 0..k_eff {
+                let rem_after = k_eff - 1 - step;
+                if rem_after == 0 {
+                    for (_, (ck, prob)) in cur_dist {
+                        if prob <= 0.0 {
+                            continue;
+                        }
+                        let added = self.add_one_mod_distribution(ck, None, 0, None, 3);
+                        if added.is_empty() {
+                            if pool.goal.is_satisfied(ck, &self.affix_defs) {
+                                p_k += prob;
+                            }
+                            continue;
+                        }
+                        for (nk, p_add) in added {
+                            if p_add > 0.0 && pool.goal.is_satisfied(nk, &self.affix_defs) {
+                                p_k += prob * p_add;
+                            }
+                        }
+                    }
+                    break;
+                }
+                let mut next_dist: BTreeMap<u128, (ItemKey, f64)> = BTreeMap::new();
+                for (_, (ck, prob)) in cur_dist {
+                    if prob <= 0.0 {
+                        continue;
+                    }
+                    let added = self.add_one_mod_distribution(ck, None, 0, None, 3);
+                    if added.is_empty() {
+                        if AdmissibleHeuristic::missing_new_mods_lb(
+                            &pool.goal,
+                            ck,
+                            &self.affix_defs,
+                        ) == 0
+                        {
+                            next_dist.entry(ck.raw()).or_insert((ck, 0.0)).1 += prob;
+                        }
+                        continue;
+                    }
+                    for (nk, p_add) in added {
+                        if p_add <= 0.0 {
+                            continue;
+                        }
+                        if usize::from(AdmissibleHeuristic::missing_new_mods_lb(
+                            &pool.goal,
+                            nk,
+                            &self.affix_defs,
+                        )) <= rem_after
+                        {
+                            next_dist.entry(nk.raw()).or_insert((nk, 0.0)).1 += prob * p_add;
+                        }
+                    }
+                }
+                cur_dist = next_dist;
+                if cur_dist.is_empty() {
+                    break;
+                }
+            }
+            p_hit += w_k * p_k;
+        }
+        p_hit.clamp(0.0, 1.0)
+    }
+}
+
+fn goal_has_any_roll_bound(goal: &GoalSpec) -> bool {
+    goal.required
+        .iter()
+        .chain(goal.groups.iter().flat_map(|g| g.requirements.iter()))
+        .any(|r| r.min_roll_class > 0 || r.max_roll_class < u8::MAX)
+}
+
+/// Returns `true` iff at least one `goal.required` requirement strictly requires
+/// `Omen of Sanctification` (`sanctify_divine`) — i.e., `target_min_roll > tier_roll_max`,
+/// `min_roll_class > 0`, no natural tier/Essence can roll it, and no starting/partial base has it.
+fn goal_requires_sanctification(pool: &CraftPool, cat: &CanonicalCatalog) -> bool {
+    if pool.sanctify_targets.is_empty() {
+        return false;
+    }
+    for req in &pool.goal.required {
+        if req.min_roll_class == 0 {
+            continue;
+        }
+        let has_sanctify_push = pool.sanctify_targets.iter().any(|st| {
+            st.mod_group == req.mod_group
+                && st.needs_sanctification()
+                && st
+                    .req_min_roll_class
+                    .is_none_or(|rc| rc == req.min_roll_class)
+                && st
+                    .tier
+                    .is_none_or(|t| t >= req.min_tier && t <= req.max_tier)
+        });
+        if !has_sanctify_push {
+            continue;
+        }
+        let natural_can_pass = pool
+            .families
+            .iter()
+            .filter(|f| f.mod_group == req.mod_group)
+            .flat_map(|f| f.tiers.iter())
+            .filter(|t| {
+                t.ilvl_req <= pool.item_ilvl
+                    && t.tier >= req.min_tier
+                    && t.tier <= req.max_tier
+                    && (t.weight > 0.0 || t.desecration_weight > 0.0)
+            })
+            .any(|t| {
+                t.roll_class_weights.iter().enumerate().any(|(rc, &w)| {
+                    w > 0.0 && (rc as u8) >= req.min_roll_class && (rc as u8) <= req.max_roll_class
+                })
+            });
+        if natural_can_pass {
+            continue;
+        }
+        let essence_can_pass = pool.essences.iter().enumerate().any(|(i, ess)| {
+            cat.active_essences.get(i).copied().unwrap_or(false)
+                && !ess.is_abyss_mark
+                && ess
+                    .target_roll_class
+                    .is_some_and(|rc| rc >= req.min_roll_class && rc <= req.max_roll_class)
+                && ((ess.target_mod_group == req.mod_group
+                    && ess.target_tier >= req.min_tier
+                    && ess.target_tier <= req.max_tier)
+                    || ess.alt_targets.iter().any(|&(mg, t)| {
+                        mg == req.mod_group && t >= req.min_tier && t <= req.max_tier
+                    }))
+        });
+        if essence_can_pass {
+            continue;
+        }
+        let starting_already_satisfies = pool.current_item.is_some_and(|k| {
+            let p = k.prefixes();
+            let s = k.suffixes();
+            [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+                !id.is_empty()
+                    && pool
+                        .current_item_affixes
+                        .get(id.as_usize())
+                        .is_some_and(|d| req.matches(d))
+            })
+        }) || pool.entry_bases.iter().any(|o| {
+            !o.symbolic_only
+                && !matches!(o.kind, EntryBaseKind::FinishedItem)
+                && o.affixes.iter().any(|a| {
+                    a.mod_group == req.mod_group
+                        && a.tier >= req.min_tier
+                        && a.tier <= req.max_tier
+                        && a.roll_class >= req.min_roll_class
+                        && a.roll_class <= req.max_roll_class
+                })
+        });
+        if !starting_already_satisfies {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_sorted_dist(iter: impl IntoIterator<Item = (ItemKey, f64)>) -> Vec<(ItemKey, f64)> {
@@ -5183,6 +6267,7 @@ impl CurrencyInterner {
     }
 }
 
+#[derive(Clone)]
 struct PendingAction {
     kind: ActionKind,
     currency_id: CurrencyId,
@@ -5365,8 +6450,15 @@ struct SideRelaxation {
     pending_modes: Vec<(BoneTier, LichTarget)>,
     /// Flat abstract value table `h_side[idx]` (index 0 = `HUB`, then Normal, Magic, Rare0, `RarePend`).
     values: Vec<f64>,
+    /// Admissible lower bound for Corrupted `Omen of Putrefaction` states indexed by
+    /// `[pending_slots_on_side in 0..=3][missing_on_side in 0..=3]`.
+    corrupt_putr: [[f64; 4]; 4],
     /// `true` iff any eligible Desecration mod on `side` matches a goal requirement.
     has_goal_desec: bool,
+    /// `true` iff `goal` strictly requires `Omen of Sanctification` (`sanctify_divine`).
+    needs_sanctification: bool,
+    /// Cost `omen_sanctification + divine` (or `f64::INFINITY` if unavailable).
+    c_sanctify: f64,
 }
 
 impl SideRelaxation {
@@ -5503,7 +6595,10 @@ impl SideRelaxation {
             needed_slots_side: 0,
             pending_modes: Vec::new(),
             values: Vec::new(),
+            corrupt_putr: [[0.0; 4]; 4],
             has_goal_desec: false,
+            needs_sanctification: false,
+            c_sanctify: f64::INFINITY,
         }
     }
 
@@ -5620,9 +6715,7 @@ impl SideRelaxation {
                     .required
                     .iter()
                     .chain(goal.groups.iter().flat_map(|g| g.requirements.iter()))
-                    .any(|r| {
-                        d.mod_group == r.mod_group && d.tier >= r.min_tier && d.tier <= r.max_tier
-                    });
+                    .any(|r| r.matches(d));
                 if !matches_any {
                     locked_blockers += 1;
                 }
@@ -5631,6 +6724,7 @@ impl SideRelaxation {
         locked_blockers > 3u8.saturating_sub(self.needed_slots_side)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn eval_key(
         &self,
         goal: &GoalSpec,
@@ -5642,22 +6736,57 @@ impl SideRelaxation {
         if self.needed_slots_side == 0 || self.values.is_empty() {
             return (0.0, false);
         }
+        let hub_v = if has_hub {
+            self.values[Self::HUB_IDX]
+        } else {
+            f64::INFINITY
+        };
         if self.is_locked_dead(goal, key, affixes) {
-            let hub_v = if has_hub {
-                self.values[Self::HUB_IDX]
-            } else {
-                f64::INFINITY
-            };
             return (hub_v, true);
         }
         let missing = self.missing_side(goal, key, affixes);
-        if missing == 0 {
-            return (0.0, false);
-        }
         let ids = match self.side {
             AffixSlot::Prefix => key.prefixes(),
             AffixSlot::Suffix => key.suffixes(),
         };
+        if key.flags().is_corrupted() {
+            if self.needs_sanctification {
+                return (hub_v, true);
+            }
+            if missing == 0 {
+                return (0.0, false);
+            }
+            let mut putr_cnt = 0usize;
+            let mut other_pend_cnt = 0usize;
+            for id in ids {
+                if !id.is_empty()
+                    && let Some(d) = affixes.get(id.as_usize())
+                    && let AffixSpecial::PendingDesecrate { bone, .. } = d.special
+                {
+                    if bone == BoneTier::Putrefaction {
+                        putr_cnt += 1;
+                    } else {
+                        other_pend_cnt += 1;
+                    }
+                }
+            }
+            if other_pend_cnt > 0 {
+                return (0.0, false);
+            }
+            if putr_cnt < usize::from(missing) {
+                return (hub_v, true);
+            }
+            return (
+                self.corrupt_putr[putr_cnt.min(3)][usize::from(missing)],
+                false,
+            );
+        }
+        if missing == 0 {
+            if self.needs_sanctification {
+                return (self.c_sanctify.min(hub_v), false);
+            }
+            return (0.0, false);
+        }
         let side_cnt = ids.iter().filter(|id| !id.is_empty()).count();
         let open = (3usize.saturating_sub(side_cnt)) as u8;
 
@@ -5720,6 +6849,8 @@ impl SideRelaxation {
         cat: &CanonicalCatalog,
         hub_entries: &[(f64, Option<ItemKey>)],
         strict_side_groups: &HashMap<u16, Option<AffixSlot>>,
+        needs_sanctification: bool,
+        c_sanctify: f64,
     ) -> Self {
         let mut req_side_groups: Vec<u16> = Vec::new();
         for req in &pool.goal.required {
@@ -6227,14 +7358,157 @@ impl SideRelaxation {
             Vec::new()
         };
 
-        let lock_enabled = pool.allow_hinekora_lock
-            && pool.has_rerollable_implicit
-            && p_prices.hinekoras_lock.is_finite()
-            && p_prices.hinekoras_lock > 0.0
+        let has_any_roll_bound = goal_has_any_roll_bound(&pool.goal);
+        let has_blessed_reset = pool.has_rerollable_implicit
             && p_prices.blessed_orb.is_finite()
             && p_prices.blessed_orb > 0.0;
+        let has_divine_reset =
+            !has_any_roll_bound && p_prices.divine.is_finite() && p_prices.divine > 0.0;
+        let has_light_reset = p_prices.omen_light.is_finite()
+            && p_prices.omen_light > 0.0
+            && p_prices.annul.is_finite()
+            && p_prices.annul > 0.0;
+        let lock_enabled = pool.allow_hinekora_lock
+            && p_prices.hinekoras_lock.is_finite()
+            && p_prices.hinekoras_lock > 0.0
+            && (has_blessed_reset || has_divine_reset || has_light_reset);
         let c_lock = p_prices.hinekoras_lock;
         let c_blessed = p_prices.blessed_orb;
+        let c_divine = p_prices.divine;
+
+        // Precompute `Omen of Putrefaction` normal-pool Choose-3 upper-bound hit probabilities.
+        let putr_bone_cost = if pool.item_ilvl <= 64 && p_prices.gnawed_bone < p_prices.abyssal_bone
+        {
+            p_prices.gnawed_bone
+        } else {
+            p_prices.abyssal_bone
+        };
+        let putr_enabled = pool.allow_putrefaction
+            && pool.allow_desecration
+            && !needs_sanctification
+            && p_prices.omen_putrefaction.is_finite()
+            && p_prices.omen_putrefaction > 0.0
+            && putr_bone_cost.is_finite()
+            && putr_bone_cost >= 0.0;
+        let putr_pool_active =
+            (putr_enabled || !cat.putrefaction_pool.is_empty()) && !needs_sanctification;
+        let c_putr = p_prices.omen_putrefaction + putr_bone_cost;
+        let (p_putr_plain, p_putr_echo) = if putr_pool_active {
+            let mut pfam: HashMap<u16, (f64, bool, usize)> = HashMap::new();
+            for entry in &cat.putrefaction_pool {
+                if entry.slot != side {
+                    continue;
+                }
+                let mut fam_w = 0.0f64;
+                let mut fam_is_goal = false;
+                for (_, _, t_w, _, rvars) in &entry.tiers {
+                    if *t_w <= 0.0 {
+                        continue;
+                    }
+                    fam_w += *t_w;
+                    if !fam_is_goal {
+                        for &(aid, rprob) in rvars {
+                            if rprob > 0.0 {
+                                let d = cat.affix_defs[aid.as_usize()];
+                                if matches_side_goal(d.mod_group, d.tier) {
+                                    fam_is_goal = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if fam_w > 0.0 {
+                    let mult = cat
+                        .symmetry_classes
+                        .get(&entry.mod_group)
+                        .map_or(1, |sc| sc.members.len());
+                    pfam.entry(entry.mod_group)
+                        .and_modify(|(w, g, _)| {
+                            *w += fam_w;
+                            *g |= fam_is_goal;
+                        })
+                        .or_insert((fam_w, fam_is_goal, mult));
+                }
+            }
+            let mut w_goal_all = 0.0f64;
+            let mut w_ng_all = 0.0f64;
+            let mut indiv_ng_w: Vec<f64> = Vec::new();
+            for &(fw, is_g, mult) in pfam.values() {
+                if is_g {
+                    w_goal_all += fw * (mult as f64);
+                } else {
+                    w_ng_all += fw * (mult as f64);
+                    for _ in 0..mult.min(2) {
+                        indiv_ng_w.push(fw);
+                    }
+                }
+            }
+            indiv_ng_w.sort_unstable_by(|a, b| b.total_cmp(a));
+            let d1 = indiv_ng_w.first().copied().unwrap_or(0.0);
+            let d2 = indiv_ng_w.get(1).copied().unwrap_or(0.0);
+            let mut p_blocks: Vec<f64> = Vec::with_capacity(all_groups.len());
+            for &m in &all_groups {
+                if let Some(sc) = cat.symmetry_classes.get(&m) {
+                    if let Some(&(fw, is_g, _)) = pfam.get(&m)
+                        && !is_g
+                        && fw > 0.0
+                    {
+                        for _ in 0..sc.members.len().min(5) {
+                            p_blocks.push(fw);
+                        }
+                    }
+                } else {
+                    let mut bw = 0.0f64;
+                    for (&f_mg, &(fw, is_g, mult)) in &pfam {
+                        if !is_g
+                            && fw > 0.0
+                            && !cat.symmetry_classes.contains_key(&f_mg)
+                            && cat.groups_conflict(m, f_mg)
+                        {
+                            bw += fw * (mult as f64);
+                        }
+                    }
+                    if bw > 0.0 {
+                        p_blocks.push(bw);
+                    }
+                }
+            }
+            p_blocks.sort_unstable_by(|a, b| b.total_cmp(a));
+            let w_ng_min = (w_ng_all - p_blocks.iter().take(5).sum::<f64>()).max(0.0);
+            let p1 = if w_goal_all <= 0.0 {
+                0.0
+            } else {
+                (w_goal_all / (w_goal_all + w_ng_min)).clamp(0.0, 1.0)
+            };
+            let p2 = if w_goal_all <= 0.0 {
+                0.0
+            } else {
+                (w_goal_all / (w_goal_all + (w_ng_min - d1).max(0.0))).clamp(0.0, 1.0)
+            };
+            let p3 = if w_goal_all <= 0.0 {
+                0.0
+            } else {
+                (w_goal_all / (w_goal_all + (w_ng_min - d1 - d2).max(0.0))).clamp(0.0, 1.0)
+            };
+            let pp = (1.0 - (1.0 - p1) * (1.0 - p2) * (1.0 - p3)).clamp(0.0, 1.0);
+            let pe = (1.0 - (1.0 - pp).powi(2)).clamp(0.0, 1.0);
+            (pp, pe)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let vaal_enabled = pool.allow_vaal
+            && !needs_sanctification
+            && p_prices.vaal_orb.is_finite()
+            && p_prices.vaal_orb > 0.0;
+        let corr_vaal_enabled = vaal_enabled
+            && pool.allow_legacy_omens
+            && p_prices.omen_corruption.is_finite()
+            && p_prices.omen_corruption > 0.0;
+        let c_vaal = p_prices.vaal_orb;
+        let c_corr_vaal = p_prices.omen_corruption + p_prices.vaal_orb;
+        let p_chaos_std = chaos_tiers[0].1.0;
 
         let any_open_socket_entry = pool
             .current_item
@@ -6259,7 +7533,10 @@ impl SideRelaxation {
             needed_slots_side,
             pending_modes,
             values: vec![0.0; total_states],
+            corrupt_putr: [[0.0; 4]; 4],
             has_goal_desec,
+            needs_sanctification,
+            c_sanctify,
         };
 
         // Map repeatable HUB offers to their abstract target index (`None` => GOAL, cost 0).
@@ -6270,7 +7547,8 @@ impl SideRelaxation {
                 None => Some((cost, None)),
                 Some(key) => {
                     if pool.goal.is_satisfied(key, &cat.affix_defs)
-                        || relax.missing_side(&pool.goal, key, &cat.affix_defs) == 0
+                        || (!needs_sanctification
+                            && relax.missing_side(&pool.goal, key, &cat.affix_defs) == 0)
                     {
                         Some((cost, None))
                     } else if relax.is_locked_dead(&pool.goal, key, &cat.affix_defs) {
@@ -6347,6 +7625,8 @@ impl SideRelaxation {
             c_alch + e
         };
 
+        let mul_prob = |p: f64, v: f64| -> f64 { if p <= 0.0 { 0.0 } else { p * v } };
+        let mut corrupt_putr = [[0.0f64; 4]; 4];
         for _ in 0..256u32 {
             // HUB state
             let mut hub_best = f64::INFINITY;
@@ -6363,6 +7643,27 @@ impl SideRelaxation {
             } else {
                 f64::INFINITY
             };
+            let term_v = if needs_sanctification {
+                c_sanctify.min(hub_v)
+            } else {
+                0.0
+            };
+
+            if putr_pool_active {
+                corrupt_putr[0][0] = 0.0;
+                corrupt_putr[0][1..].fill(hub_v);
+                for k in 1..=3usize {
+                    corrupt_putr[k][0] = 0.0;
+                    for m in 1..=3usize {
+                        let plain = mul_prob(p_putr_plain, corrupt_putr[k - 1][m - 1])
+                            + mul_prob(1.0 - p_putr_plain, corrupt_putr[k - 1][m]);
+                        let echo = p_prices.omen_abyssal_echoes
+                            + mul_prob(p_putr_echo, corrupt_putr[k - 1][m - 1])
+                            + mul_prob(1.0 - p_putr_echo, corrupt_putr[k - 1][m]);
+                        corrupt_putr[k][m] = plain.min(echo).min(hub_v);
+                    }
+                }
+            }
 
             // Normal states
             for m in 0..=3u8 {
@@ -6370,7 +7671,7 @@ impl SideRelaxation {
                     for astrid in [false, true] {
                         let idx = Self::idx_normal(m, open, astrid);
                         if m == 0 {
-                            next_h[idx] = 0.0;
+                            next_h[idx] = term_v;
                             continue;
                         }
                         let c0 = if astrid {
@@ -6407,7 +7708,7 @@ impl SideRelaxation {
                     for c_st in 0..Self::NUM_C {
                         let idx = Self::idx_magic(m, open, c_st);
                         if m == 0 {
-                            next_h[idx] = 0.0;
+                            next_h[idx] = term_v;
                             continue;
                         }
                         let mut best = hub_v;
@@ -6494,7 +7795,7 @@ impl SideRelaxation {
                                     Self::idx_pend(pm_slot - 1, m, open, c_st)
                                 };
                                 if m == 0 {
-                                    next_h[idx] = 0.0;
+                                    next_h[idx] = term_v;
                                     continue;
                                 }
                                 let same_state = |mm: u8, oo: u8, cc: usize, dd: bool| -> f64 {
@@ -6518,11 +7819,13 @@ impl SideRelaxation {
                                     let (_, p_plain, p_echo) = pending_info[pm_slot - 1];
                                     let v_hit = h[Self::idx_rare(m - 1, open, c_st, true)];
                                     let v_miss = h[Self::idx_rare(m, open, c_st, true)];
-                                    best = best.min(p_plain * v_hit + (1.0 - p_plain) * v_miss);
+                                    best = best.min(
+                                        mul_prob(p_plain, v_hit) + mul_prob(1.0 - p_plain, v_miss),
+                                    );
                                     best = best.min(
                                         p_prices.omen_abyssal_echoes
-                                            + p_echo * v_hit
-                                            + (1.0 - p_echo) * v_miss,
+                                            + mul_prob(p_echo, v_hit)
+                                            + mul_prob(1.0 - p_echo, v_miss),
                                     );
                                 }
 
@@ -6562,6 +7865,24 @@ impl SideRelaxation {
                                     }
                                 }
 
+                                // Minimum legal Hinekora's Lock rejection value on this Rare state.
+                                let mut v_lock_reject = f64::INFINITY;
+                                if lock_enabled {
+                                    if has_blessed_reset {
+                                        v_lock_reject = v_lock_reject.min(c_blessed + h[idx]);
+                                    }
+                                    if has_divine_reset {
+                                        v_lock_reject = v_lock_reject.min(c_divine + h[idx]);
+                                    }
+                                    if has_light_reset && desec {
+                                        v_lock_reject = v_lock_reject.min(
+                                            p_prices.omen_light
+                                                + p_prices.annul
+                                                + h[Self::idx_rare(m, o_plus1, c_st, false)],
+                                        );
+                                    }
+                                }
+
                                 // 3. Exalt family (requires open >= 1 on `side`)
                                 if open >= 1 {
                                     for &(c_orb, (p, ok)) in &exalt_tiers {
@@ -6571,11 +7892,12 @@ impl SideRelaxation {
                                         let v_hit = same_state(m - 1, open - 1, c_st, desec);
                                         let v_miss = h[idx];
                                         best = best.min(c_orb + p * v_hit + (1.0 - p) * v_miss);
-                                        if lock_enabled && p > 0.0 {
+                                        if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
                                             best = best.min(
                                                 c_lock
-                                                    + p * (c_orb + v_hit)
-                                                    + (1.0 - p) * (c_blessed + v_miss),
+                                                    + p * (c_orb + v_hit).min(v_lock_reject)
+                                                    + (1.0 - p)
+                                                        * (c_orb + v_miss).min(v_lock_reject),
                                             );
                                         }
                                         if pool.allow_homogenising && p > 0.0 {
@@ -6598,6 +7920,17 @@ impl SideRelaxation {
                                                 + 2.0 * p * q1 * v_hit
                                                 + p * p * v_hit2;
                                             best = best.min(q_ge);
+                                            if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
+                                            {
+                                                let q_ge_lock = c_lock
+                                                    + q1 * q1 * (c_ge + v_miss).min(v_lock_reject)
+                                                    + 2.0
+                                                        * p
+                                                        * q1
+                                                        * (c_ge + v_hit).min(v_lock_reject)
+                                                    + p * p * (c_ge + v_hit2).min(v_lock_reject);
+                                                best = best.min(q_ge_lock);
+                                            }
                                             if pool.allow_homogenising && p > 0.0 {
                                                 best = best.min(
                                                     p_prices.omen_homogenising_exalt
@@ -6607,11 +7940,28 @@ impl SideRelaxation {
                                             }
                                         } else {
                                             best = best.min(c_ge + p * v_hit + (1.0 - p) * v_miss);
+                                            if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
+                                            {
+                                                best = best.min(
+                                                    c_lock
+                                                        + p * (c_ge + v_hit).min(v_lock_reject)
+                                                        + (1.0 - p)
+                                                            * (c_ge + v_miss).min(v_lock_reject),
+                                                );
+                                            }
                                         }
                                     }
                                     for &(c_cat, pc) in &cat_exalt_tiers {
                                         let v_hit = same_state(m - 1, open - 1, c_st, desec);
                                         best = best.min(c_cat + pc * v_hit + (1.0 - pc) * h[idx]);
+                                        if lock_enabled && pc > 0.0 && v_lock_reject.is_finite() {
+                                            best = best.min(
+                                                c_lock
+                                                    + pc * (c_cat + v_hit).min(v_lock_reject)
+                                                    + (1.0 - pc)
+                                                        * (c_cat + h[idx]).min(v_lock_reject),
+                                            );
+                                        }
                                         if open >= 2 {
                                             let qc = 1.0 - pc;
                                             let v_hit2 = same_state(
@@ -6620,16 +7970,28 @@ impl SideRelaxation {
                                                 c_st,
                                                 desec,
                                             );
-                                            let q_cge = (c_cat + p_prices.omen_greater_exalt)
+                                            let c_cge = c_cat + p_prices.omen_greater_exalt;
+                                            let q_cge = c_cge
                                                 + qc * qc * h[idx]
                                                 + 2.0 * pc * qc * v_hit
                                                 + pc * pc * v_hit2;
                                             best = best.min(q_cge);
+                                            if lock_enabled && pc > 0.0 && v_lock_reject.is_finite()
+                                            {
+                                                let q_cge_lock = c_lock
+                                                    + qc * qc * (c_cge + h[idx]).min(v_lock_reject)
+                                                    + 2.0
+                                                        * pc
+                                                        * qc
+                                                        * (c_cge + v_hit).min(v_lock_reject)
+                                                    + pc * pc * (c_cge + v_hit2).min(v_lock_reject);
+                                                best = best.min(q_cge_lock);
+                                            }
                                         }
                                     }
                                 }
 
-                                // 4. Phase 1 Bone (when `!desec`, `pm_slot == 0`)
+                                // 4. Phase 1 Bone (when `!desec`, `pm_slot == 0`) & Omen of Putrefaction
                                 if pm_slot == 0 && !desec {
                                     for (bm_idx, &(c_bone_lich, _, _)) in
                                         pending_info.iter().enumerate()
@@ -6648,6 +8010,9 @@ impl SideRelaxation {
                                         };
                                         best = best.min(c_bone_lich + v_next);
                                     }
+                                    if putr_enabled {
+                                        best = best.min(c_putr + corrupt_putr[3][usize::from(m)]);
+                                    }
                                 }
 
                                 // 5. Chaos family (Plain / Whittling / Erasure — all bounded by `c_orb`)
@@ -6660,12 +8025,67 @@ impl SideRelaxation {
                                     let v_miss = same_state(m, o_plus1, c_a1, desec)
                                         .min(h[Self::idx_rare(m, o_plus1, c_st, false)]);
                                     best = best.min(c_orb + p * v_hit + (1.0 - p) * v_miss);
-                                    if lock_enabled && p > 0.0 {
+                                    if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
                                         best = best.min(
                                             c_lock
-                                                + p * (c_orb + v_hit)
-                                                + (1.0 - p) * (c_blessed + h[idx]),
+                                                + p * (c_orb + v_hit).min(v_lock_reject)
+                                                + (1.0 - p) * (c_orb + v_miss).min(v_lock_reject),
                                         );
+                                    }
+                                }
+
+                                // 6. Vaal Orb & Omen of Corruption (terminal gamble: rerolls `k in {1,2,3}`
+                                //    non-fractured mods, so can hit GOAL whenever `1 <= m <= 3`).
+                                if (1..=3).contains(&m) && vaal_enabled && p_chaos_std > 0.0 {
+                                    let q_c = 1.0 - p_chaos_std;
+                                    let p_reroll_ub = match m {
+                                        1 => {
+                                            let p1 = p_chaos_std;
+                                            let p2 = 1.0 - q_c * q_c;
+                                            let p3 = 1.0 - q_c * q_c * q_c;
+                                            (p1 + p2 + p3) / 3.0
+                                        }
+                                        2 => {
+                                            let p2 = p_chaos_std * p_chaos_std;
+                                            let p3 = p2 * (3.0 - 2.0 * p_chaos_std);
+                                            (p2 + p3) / 3.0
+                                        }
+                                        3 => (p_chaos_std * p_chaos_std * p_chaos_std) / 3.0,
+                                        _ => 0.0,
+                                    };
+                                    let p_vaal = (0.25 * p_reroll_ub).clamp(0.0, 1.0);
+                                    best = best.min(c_vaal + mul_prob(1.0 - p_vaal, hub_v));
+                                    if lock_enabled && p_vaal > 0.0 && v_lock_reject.is_finite() {
+                                        best = best.min(
+                                            c_lock
+                                                + mul_prob(p_vaal, c_vaal.min(v_lock_reject))
+                                                + mul_prob(
+                                                    1.0 - p_vaal,
+                                                    (c_vaal + hub_v).min(v_lock_reject),
+                                                ),
+                                        );
+                                    }
+                                    if corr_vaal_enabled {
+                                        let p_corr_vaal =
+                                            ((1.0 / 3.0) * p_reroll_ub).clamp(0.0, 1.0);
+                                        best = best
+                                            .min(c_corr_vaal + mul_prob(1.0 - p_corr_vaal, hub_v));
+                                        if lock_enabled
+                                            && p_corr_vaal > 0.0
+                                            && v_lock_reject.is_finite()
+                                        {
+                                            best = best.min(
+                                                c_lock
+                                                    + mul_prob(
+                                                        p_corr_vaal,
+                                                        c_corr_vaal.min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        1.0 - p_corr_vaal,
+                                                        (c_corr_vaal + hub_v).min(v_lock_reject),
+                                                    ),
+                                            );
+                                        }
                                     }
                                 }
 
@@ -6690,12 +8110,14 @@ impl SideRelaxation {
         }
 
         relax.values = h;
+        relax.corrupt_putr = corrupt_putr;
         relax
     }
 }
 
 /// Strictly admissible lower-bound heuristic combining the 3-rarity global relaxation with the
 /// exact 1-side (`Prefix` / `Suffix`) Bellman relaxations `max(h_base, h_prefix, h_suffix)`.
+#[allow(clippy::struct_excessive_bools)]
 struct AdmissibleHeuristic {
     /// `true` iff all non-salvage currency/entry prices are finite and `>= 0.0` (safe for LAO\* guidance).
     guidance_valid: bool,
@@ -6715,6 +8137,8 @@ struct AdmissibleHeuristic {
     c_extra_min: f64,
     /// Copy of `CanonicalCatalog::exclusion_map` for exact locked-mod exclusion brick detection.
     exclusion_map: HashMap<u16, Vec<u16>>,
+    /// `true` iff `goal` strictly requires `Omen of Sanctification` (`sanctify_divine`).
+    needs_sanctification: bool,
 }
 
 impl AdmissibleHeuristic {
@@ -6771,6 +8195,10 @@ impl AdmissibleHeuristic {
             p.omen_greater_annul,
             p.omen_sinistral_alchemy,
             p.omen_dextral_alchemy,
+            p.omen_putrefaction,
+            p.omen_sanctification,
+            p.omen_corruption,
+            p.vaal_orb,
             p.gnawed_bone,
             p.abyssal_bone,
             p.ancient_bone,
@@ -6808,8 +8236,37 @@ impl AdmissibleHeuristic {
                 c_rare_2_min: 0.0,
                 c_extra_min: 0.0,
                 exclusion_map: cat.exclusion_map.clone(),
+                needs_sanctification: false,
             };
         }
+
+        let needs_sanctification = goal_requires_sanctification(pool, cat);
+        let c_sanctify = if pool.allow_sanctification
+            && p.omen_sanctification.is_finite()
+            && p.omen_sanctification > 0.0
+            && p.divine.is_finite()
+            && p.divine > 0.0
+        {
+            p.omen_sanctification + p.divine
+        } else {
+            f64::INFINITY
+        };
+        let putr_bone_cost = if pool.item_ilvl <= 64 && p.gnawed_bone < p.abyssal_bone {
+            p.gnawed_bone
+        } else {
+            p.abyssal_bone
+        };
+        let putr_enabled = pool.allow_putrefaction
+            && pool.allow_desecration
+            && !needs_sanctification
+            && p.omen_putrefaction.is_finite()
+            && p.omen_putrefaction > 0.0
+            && putr_bone_cost.is_finite()
+            && putr_bone_cost >= 0.0;
+        let c_putr = p.omen_putrefaction + putr_bone_cost;
+        let vaal_enabled =
+            pool.allow_vaal && !needs_sanctification && p.vaal_orb.is_finite() && p.vaal_orb > 0.0;
+        let c_vaal = p.vaal_orb;
 
         let c_exalt_min = p.exalted.min(p.greater_exalted).min(p.perfect_exalted);
         let c_chaos_min = p.chaos.min(p.greater_chaos).min(p.perfect_chaos);
@@ -6854,10 +8311,21 @@ impl AdmissibleHeuristic {
         }
 
         let mut h_table = [[0.0f64; 7]; 3];
+        if needs_sanctification && c_sanctify.is_finite() {
+            h_table[0][0] = c_sanctify;
+            h_table[1][0] = c_sanctify;
+            h_table[2][0] = c_sanctify;
+        }
         for m in 1..=6 {
             let v1 = c_rare_1 + h_table[2][m - 1];
             let v2 = c_rare_2 + h_table[2][m.saturating_sub(2)];
-            let v = v1.min(v2);
+            let mut v = v1.min(v2);
+            if putr_enabled {
+                v = v.min(c_putr);
+            }
+            if m <= 3 && vaal_enabled {
+                v = v.min(c_vaal);
+            }
             h_table[2][m] = if v.is_finite() { v.max(0.0) } else { 0.0 };
         }
         for m in 1..=6 {
@@ -6878,6 +8346,7 @@ impl AdmissibleHeuristic {
         for &(offer_c, key_opt) in hub_entries {
             let hv = match key_opt {
                 None => 0.0,
+                Some(k) if pool.goal.is_satisfied(k, &cat.affix_defs) => 0.0,
                 Some(k) => {
                     let r = usize::from(rarity_bucket(k.flags().rarity()));
                     let m = usize::from(Self::missing_new_mods_lb(&pool.goal, k, &cat.affix_defs));
@@ -6928,6 +8397,8 @@ impl AdmissibleHeuristic {
                     cat,
                     hub_entries,
                     &strict_side_groups,
+                    needs_sanctification,
+                    c_sanctify,
                 ),
                 SideRelaxation::build(
                     AffixSlot::Suffix,
@@ -6935,6 +8406,8 @@ impl AdmissibleHeuristic {
                     cat,
                     hub_entries,
                     &strict_side_groups,
+                    needs_sanctification,
+                    c_sanctify,
                 ),
             )
         } else {
@@ -6955,7 +8428,13 @@ impl AdmissibleHeuristic {
                 }
             }
         }
-        for &v in prefix.values.iter().chain(suffix.values.iter()) {
+        for &v in prefix
+            .values
+            .iter()
+            .chain(suffix.values.iter())
+            .chain(prefix.corrupt_putr.iter().flatten())
+            .chain(suffix.corrupt_putr.iter().flatten())
+        {
             if v.is_finite() && v > 0.0 {
                 let safe_v = (v - 1e-6 * v.max(1.0)).max(0.0);
                 raw_sinks.push(safe_v);
@@ -6998,6 +8477,7 @@ impl AdmissibleHeuristic {
             c_rare_2_min: c_rare_2,
             c_extra_min,
             exclusion_map: cat.exclusion_map.clone(),
+            needs_sanctification,
         }
     }
 
@@ -7041,9 +8521,8 @@ impl AdmissibleHeuristic {
             return false;
         }
         let locked_slice = &locked[..locked_len];
-        let req_tier_ok = |req: &poe2_core::ModRequirement, d: &AffixDef| -> bool {
-            d.mod_group == req.mod_group && d.tier >= req.min_tier && d.tier <= req.max_tier
-        };
+        let req_tier_ok =
+            |req: &poe2_core::ModRequirement, d: &AffixDef| -> bool { req.matches(d) };
 
         for req in &goal.required {
             let already_locked_ok = locked_slice.iter().any(|d| req_tier_ok(req, d));
@@ -7092,8 +8571,35 @@ impl AdmissibleHeuristic {
             return false;
         }
         let fl = key.flags();
-        if fl.is_corrupted() || fl.is_mirrored() {
+        if fl.is_mirrored() {
             return true;
+        }
+        let p = key.prefixes();
+        let s = key.suffixes();
+        let has_pending = [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
+            !id.is_empty()
+                && affixes
+                    .get(id.as_usize())
+                    .is_some_and(AffixDef::is_pending_desecrate)
+        });
+        if fl.is_corrupted() {
+            if !fl.has_unrevealed_desecrated() || !has_pending || self.needs_sanctification {
+                return true;
+            }
+            if Self::missing_new_mods_lb(goal, key, affixes) > 0 {
+                return true;
+            }
+            if self.bounds_valid {
+                let (_, p_dead) =
+                    self.prefix
+                        .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+                let (_, s_dead) =
+                    self.suffix
+                        .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+                if p_dead || s_dead {
+                    return true;
+                }
+            }
         }
         self.is_locked_exclusion_dead(goal, key, affixes)
             || self.prefix.is_locked_dead(goal, key, affixes)
@@ -7129,14 +8635,14 @@ impl AdmissibleHeuristic {
 
         let mut defs = [AffixDef::EMPTY; 6];
         let mut present_count = 0usize;
-        let mut has_pending = false;
+        let mut pending_count = 0usize;
         for id in raw_ids {
             if id.is_empty() {
                 continue;
             }
             if let Some(def) = affixes.get(id.as_usize()) {
                 if def.is_pending_desecrate() {
-                    has_pending = true;
+                    pending_count += 1;
                 }
                 defs[present_count] = *def;
                 present_count += 1;
@@ -7211,7 +8717,7 @@ impl AdmissibleHeuristic {
 
         // Take max across potentially overlapping `required` and `groups` so we NEVER overcount.
         let raw = req_missing.max(max_group_missing);
-        raw.saturating_sub(usize::from(has_pending)).min(6) as u8
+        raw.saturating_sub(pending_count).min(6) as u8
     }
 
     /// Evaluates provably admissible lower bound `h(key) <= V*(key)` (including Restart when `has_hub`).
@@ -7243,12 +8749,6 @@ impl AdmissibleHeuristic {
         } else {
             f64::INFINITY
         };
-        if fl.is_corrupted()
-            || fl.is_mirrored()
-            || self.is_locked_exclusion_dead(goal, key, affixes)
-        {
-            return hub_fallback;
-        }
         let p = key.prefixes();
         let s = key.suffixes();
         let has_pending = [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
@@ -7257,8 +8757,36 @@ impl AdmissibleHeuristic {
                     .get(id.as_usize())
                     .is_some_and(AffixDef::is_pending_desecrate)
         });
+        if fl.is_mirrored() || self.is_locked_exclusion_dead(goal, key, affixes) {
+            return hub_fallback;
+        }
         if fl.has_unrevealed_desecrated() && !has_pending {
             return hub_fallback;
+        }
+        if fl.is_corrupted() {
+            if !fl.has_unrevealed_desecrated() || !has_pending || self.needs_sanctification {
+                return hub_fallback;
+            }
+            if Self::missing_new_mods_lb(goal, key, affixes) > 0 {
+                return hub_fallback;
+            }
+            if !self.bounds_valid {
+                return 0.0;
+            }
+            let (hp, p_dead) =
+                self.prefix
+                    .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+            let (hs, s_dead) =
+                self.suffix
+                    .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+            if p_dead || s_dead {
+                return hub_fallback;
+            }
+            let h_1side = hp.max(hs);
+            if !h_1side.is_finite() {
+                return f64::INFINITY;
+            }
+            return (h_1side - 1e-6 * h_1side.max(1.0)).max(0.0);
         }
         let r = rarity_bucket(fl.rarity());
         let m = Self::missing_new_mods_lb(goal, key, affixes);
@@ -7320,12 +8848,6 @@ impl AdmissibleHeuristic {
             return Some(0);
         }
         let fl = key.flags();
-        if fl.is_corrupted()
-            || fl.is_mirrored()
-            || self.is_locked_exclusion_dead(goal, key, affixes)
-        {
-            return None;
-        }
         let p = key.prefixes();
         let s = key.suffixes();
         let has_pending = [p[0], p[1], p[2], s[0], s[1], s[2]].iter().any(|id| {
@@ -7334,8 +8856,37 @@ impl AdmissibleHeuristic {
                     .get(id.as_usize())
                     .is_some_and(AffixDef::is_pending_desecrate)
         });
+        if fl.is_mirrored() || self.is_locked_exclusion_dead(goal, key, affixes) {
+            return None;
+        }
         if fl.has_unrevealed_desecrated() && !has_pending {
             return None;
+        }
+        if fl.is_corrupted() {
+            if !fl.has_unrevealed_desecrated() || !has_pending || self.needs_sanctification {
+                return None;
+            }
+            if Self::missing_new_mods_lb(goal, key, affixes) > 0 {
+                return None;
+            }
+            if !self.bounds_valid {
+                return Some(0);
+            }
+            let (hp, p_dead) =
+                self.prefix
+                    .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+            let (hs, s_dead) =
+                self.suffix
+                    .eval_key(goal, key, affixes, self.max_crafted, self.has_hub);
+            if p_dead || s_dead {
+                return None;
+            }
+            let h_1side = hp.max(hs);
+            if !h_1side.is_finite() {
+                return None;
+            }
+            let h_1side_safe = (h_1side - 1e-6 * h_1side.max(1.0)).max(0.0);
+            return Some(self.sink_for_value(h_1side_safe));
         }
         let r = rarity_bucket(fl.rarity());
         let m = Self::missing_new_mods_lb(goal, key, affixes);
@@ -9317,16 +10868,33 @@ fn build_wand_craft_graph_core(
     let mut cur = CurrencyInterner::new();
     let zero_cid = cur.intern(pool, &[], 0.0);
 
-    let lock_enabled = pool.allow_hinekora_lock
-        && pool.has_rerollable_implicit
-        && pool.prices.hinekoras_lock.is_finite()
-        && pool.prices.hinekoras_lock > 0.0
+    let has_any_roll_bound = goal_has_any_roll_bound(&pool.goal);
+    let has_blessed_reset = pool.has_rerollable_implicit
         && pool.prices.blessed_orb.is_finite()
         && pool.prices.blessed_orb > 0.0;
+    let has_divine_reset =
+        !has_any_roll_bound && pool.prices.divine.is_finite() && pool.prices.divine > 0.0;
+    let has_light_reset = pool.prices.omen_light.is_finite()
+        && pool.prices.omen_light > 0.0
+        && pool.prices.annul.is_finite()
+        && pool.prices.annul > 0.0;
+    let lock_enabled = pool.allow_hinekora_lock
+        && pool.prices.hinekoras_lock.is_finite()
+        && pool.prices.hinekoras_lock > 0.0
+        && (has_blessed_reset || has_divine_reset || has_light_reset);
     let lock_cid_opt =
         lock_enabled.then(|| cur.intern(pool, &[(CraftCurrency::HinekorasLock, 1.0)], 0.0));
-    let reset_cid_opt =
-        lock_enabled.then(|| cur.intern(pool, &[(CraftCurrency::BlessedOrb, 1.0)], 0.0));
+    let blessed_reset_cid_opt = (lock_enabled && has_blessed_reset)
+        .then(|| cur.intern(pool, &[(CraftCurrency::BlessedOrb, 1.0)], 0.0));
+    let divine_reset_cid_opt = (lock_enabled && has_divine_reset)
+        .then(|| cur.intern(pool, &[(CraftCurrency::Divine, 1.0)], 0.0));
+    let light_reset_cid_opt = (lock_enabled && has_light_reset).then(|| {
+        cur.intern(
+            pool,
+            &[(CraftCurrency::OmenLight, 1.0), (CraftCurrency::Annul, 1.0)],
+            0.0,
+        )
+    });
 
     // State 0 = START, State 1 = HUB_MARKET, State 2 = GOAL, States 3.. = item keys.
     let mut states = vec![ItemKey::default(); FIRST_ITEM_STATE as usize];
@@ -9867,6 +11435,8 @@ fn build_wand_craft_graph_core(
     let mut opt_truncated_placeholders: Vec<Vec<(f64, u32)>> = Vec::new();
     let mut preview_state_meta: HashMap<u32, (u32, String, String)> = HashMap::new();
     let mut preview_dedup: HashMap<(u32, CurrencyId, u32), u32> = HashMap::new();
+    let mut joint_preview_dedup: HashMap<(u32, CurrencyId, u32, CurrencyId, u32), u32> =
+        HashMap::new();
     let max_alchemy_intermediate = config.max_states.max(256);
     let has_hub = !hub_actions.is_empty();
     let mut pass2_broad: Vec<(usize, u32)> = Vec::new();
@@ -10065,12 +11635,18 @@ fn build_wand_craft_graph_core(
                 total_outcomes_cell.set(total_outcomes + state_outcomes_cell.get());
             }
 
-            // Corrupted or mirrored items (or proven locked-mod bricks when `!has_hub`) cannot
-            // legally reach `GOAL` without restarting.
+            // Corrupted (unless carrying concrete unrevealed `PendingDesecrate` slots from
+            // `Omen of Putrefaction`), mirrored, or proven unrecoverable items cannot legally
+            // reach `GOAL` without restarting.
             // Unrevealed Desecrated slots are handled per-action (allowing 1/3 Fracture in Patch05,
             // Exalt/Annul/Omen of Light slot-blocking, and Phase 2 Reveal at Well of Souls).
             let flags = key.flags();
-            if flags.is_corrupted()
+            let pending_sides = cat.find_pending_desecrate_sides(key);
+            let pending_desec = pending_sides[0].or(pending_sides[1]);
+            let corrupted_with_pending = flags.is_corrupted()
+                && flags.has_unrevealed_desecrated()
+                && pending_desec.is_some();
+            if (flags.is_corrupted() && !corrupted_with_pending)
                 || flags.is_mirrored()
                 || (!has_hub && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
             {
@@ -10080,7 +11656,6 @@ fn build_wand_craft_graph_core(
                 continue;
             }
             // Legacy raw flag without a concrete `PendingDesecrate` slot cannot be revealed safely.
-            let pending_desec = cat.find_pending_desecrate(key);
             if flags.has_unrevealed_desecrated() && pending_desec.is_none() {
                 total_outcomes += state_outcomes_cell.get();
                 total_outcomes_cell.set(total_outcomes);
@@ -10761,68 +12336,32 @@ fn build_wand_craft_graph_core(
                     // 7) Chaos (+Whittling & Sinistral/Dextral Erasure, Perfect -> Greater -> Standard),
                     // 8) Omen of Greater Exaltation (2-mod).
 
-                    // 0. Phase 2 Well of Souls Reveal (when an unrevealed `PendingDesecrate` slot is present).
+                    // 0. Phase 2 Well of Souls Reveal (when one or more unrevealed `PendingDesecrate`
+                    //    slots are present — including `CORRUPTED | HAS_UNREVEALED_DESECRATED` items
+                    //    produced by `Omen of Putrefaction`, which may have pending slots on BOTH sides!).
                     //    Free Reveal (`zero_cid`) OR `Omen of Abyssal Echoes + Reveal`.
                     //    If the Bone was applied with a Lich Omen, Lich outcomes are placed FIRST in CSR
                     //    (`0..lich_count`) for exact `O(|L| * M)` Lich Choose-3 evaluation!
-                    if pool.allow_desecration
-                        && let Some((p_side, p_idx, bone_tier, lich_target)) = pending_desec
-                        && let Some(stripped_raw) = key.with_removed_slot(p_side, p_idx)
-                    {
-                        let base_after_strip = cat.sync_item_flags(stripped_raw);
-                        let opts =
-                            cat.desecration_options_for_reveal(base_after_strip, p_side, bone_tier);
-                        if !opts.is_empty() {
-                            let total_instances: usize =
-                                opts.iter().map(|(_, _, mult, _, _, _)| *mult).sum();
-                            let can_emit_reveal = if !mem_ok_graph(
-                                states.len(),
-                                total_outcomes_cell.get().saturating_add(total_instances),
-                            ) {
-                                truncated = true;
-                                if heuristic.guidance_valid {
-                                    let m_now = AdmissibleHeuristic::missing_new_mods_lb(
-                                        &pool.goal,
-                                        base_after_strip,
-                                        &cat.affix_defs,
-                                    );
-                                    reveal_opt_trunc.push((
-                                        0.0,
-                                        heuristic.sink_for_rm(2, m_now.saturating_sub(1)),
-                                    ));
-                                }
-                                false
-                            } else if has_hub {
-                                true
-                            } else {
-                                let mut unseen_keys: std::collections::HashSet<ItemKey> =
-                                    std::collections::HashSet::new();
-                                let mut resolve_states_needed = 0usize;
-                                let mut resolve_outcomes_needed = 0usize;
-                                for (variants, _, _, _, _, _) in &opts {
-                                    if variants.len() > 1 {
-                                        resolve_states_needed += 1;
-                                        resolve_outcomes_needed += variants.len();
-                                    }
-                                    for &(nk, _) in variants {
-                                        if !pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                            && !key_to_state.contains_key(&nk)
-                                        {
-                                            unseen_keys.insert(nk);
-                                        }
-                                    }
-                                }
-                                let proj_states = states
-                                    .len()
-                                    .saturating_add(unseen_keys.len())
-                                    .saturating_add(resolve_states_needed);
-                                let proj_outcomes = total_outcomes_cell
-                                    .get()
-                                    .saturating_add(total_instances)
-                                    .saturating_add(resolve_outcomes_needed);
-                                if proj_states > config.max_states
-                                    || !mem_ok_graph(proj_states, proj_outcomes)
-                                {
+                    if pool.allow_desecration {
+                        for (p_side, p_idx, bone_tier, lich_target) in
+                            pending_sides.into_iter().flatten()
+                        {
+                            let Some(stripped_raw) = key.with_removed_slot(p_side, p_idx) else {
+                                continue;
+                            };
+                            let base_after_strip = cat.sync_item_flags(stripped_raw);
+                            let opts = cat.desecration_options_for_reveal(
+                                base_after_strip,
+                                p_side,
+                                bone_tier,
+                            );
+                            if !opts.is_empty() {
+                                let total_instances: usize =
+                                    opts.iter().map(|(_, _, mult, _, _, _)| *mult).sum();
+                                let can_emit_reveal = if !mem_ok_graph(
+                                    states.len(),
+                                    total_outcomes_cell.get().saturating_add(total_instances),
+                                ) {
                                     truncated = true;
                                     if heuristic.guidance_valid {
                                         let m_now = AdmissibleHeuristic::missing_new_mods_lb(
@@ -10836,118 +12375,166 @@ fn build_wand_craft_graph_core(
                                         ));
                                     }
                                     false
-                                } else {
+                                } else if has_hub {
                                     true
-                                }
-                            };
-
-                            if can_emit_reveal {
-                                // Reserve the reveal action's own outcome row BEFORE registering any
-                                // child states or synthetic `resolve_desecration_roll` helpers.
-                                reveal_row_reserved = total_instances;
-                                total_outcomes_cell.set(
-                                    total_outcomes
-                                        + resolve_outcomes_added
-                                        + state_outcomes_cell.get()
-                                        + reveal_row_reserved,
-                                );
-                                let mut indexed_opts: Vec<(usize, bool, (u8, u8), f64)> = opts
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, (variants, w, _, opt_lich, _, _))| {
-                                        let is_target_lich = lich_target != LichTarget::None
-                                            && *opt_lich == lich_target;
-                                        let best_prio = variants
-                                            .iter()
-                                            .map(|(nk, _)| {
-                                                goal_progress_priority(
-                                                    &pool.goal,
-                                                    *nk,
-                                                    &cat.affix_defs,
-                                                )
-                                            })
-                                            .min()
-                                            .unwrap_or((u8::MAX, u8::MAX));
-                                        (i, is_target_lich, best_prio, *w)
-                                    })
-                                    .collect();
-                                // Guarantee ALL matching Lich options appear strictly FIRST (`0..lich_count`)!
-                                indexed_opts.sort_unstable_by(|a, b| {
-                                    b.1.cmp(&a.1)
-                                        .then_with(|| a.2.cmp(&b.2))
-                                        .then_with(|| b.3.total_cmp(&a.3))
-                                        .then_with(|| a.0.cmp(&b.0))
-                                });
-
-                                let mut outcomes = Vec::with_capacity(total_instances);
-                                let mut opt_reveal_outcomes = if heuristic.guidance_valid {
-                                    Vec::with_capacity(total_instances)
                                 } else {
-                                    Vec::new()
-                                };
-                                let mut reveal_overflowed = false;
-                                let mut lich_outcome_count = 0usize;
-                                let mut desec_goal_outcomes: Vec<DesecGoalOutcome> = Vec::new();
-                                for (opt_idx, is_target_lich, _, _) in indexed_opts {
-                                    let (ref variants, w, mult, _, opt_mod_group, opt_tier) =
-                                        opts[opt_idx];
-                                    let (target_sid, opt_target_sid, reaches_goal) = if variants
-                                        .len()
-                                        == 1
-                                    {
-                                        let nk = variants[0].0;
-                                        if pool.goal.is_satisfied(nk, &cat.affix_defs) {
-                                            (GOAL_STATE, GOAL_STATE, true)
-                                        } else if let Some(&ex_sid) = key_to_state.get(&nk) {
-                                            (ex_sid, ex_sid, false)
-                                        } else if let Some(ns) = register_item_state(
-                                            nk,
-                                            root_idx,
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                            pass1_neural,
-                                        ) {
-                                            (ns, ns, false)
-                                        } else {
-                                            reveal_overflowed = true;
-                                            let opt_ns = heuristic
-                                                .eval_sink(&pool.goal, nk, &cat.affix_defs)
-                                                .map_or(HUB_MARKET_STATE, encode_opt_sink);
-                                            (HUB_MARKET_STATE, opt_ns, false)
+                                    let mut unseen_keys: std::collections::HashSet<ItemKey> =
+                                        std::collections::HashSet::new();
+                                    let mut resolve_states_needed = 0usize;
+                                    let mut resolve_outcomes_needed = 0usize;
+                                    for (variants, _, _, _, _, _) in &opts {
+                                        if variants.len() > 1 {
+                                            resolve_states_needed += 1;
+                                            resolve_outcomes_needed += variants.len();
                                         }
-                                    } else if states.len() < config.max_states
-                                        && mem_ok_graph(
-                                            states.len().saturating_add(1),
-                                            total_outcomes_cell
-                                                .get()
-                                                .saturating_add(variants.len()),
-                                        )
+                                        for &(nk, _) in variants {
+                                            if !pool.goal.is_satisfied(nk, &cat.affix_defs)
+                                                && !key_to_state.contains_key(&nk)
+                                            {
+                                                unseen_keys.insert(nk);
+                                            }
+                                        }
+                                    }
+                                    let proj_states = states
+                                        .len()
+                                        .saturating_add(unseen_keys.len())
+                                        .saturating_add(resolve_states_needed);
+                                    let proj_outcomes = total_outcomes_cell
+                                        .get()
+                                        .saturating_add(total_instances)
+                                        .saturating_add(resolve_outcomes_needed);
+                                    if proj_states > config.max_states
+                                        || !mem_ok_graph(proj_states, proj_outcomes)
                                     {
-                                        // Reserve BOTH the synthetic helper state AND its full outcome
-                                        // row in `total_outcomes_cell` BEFORE registering child targets
-                                        // so child registrations see the true remaining memory budget!
-                                        let resolve_sid = states.len() as u32;
-                                        states.push(ItemKey::default());
-                                        newly_synthetic.push(resolve_sid);
-                                        let pre_reserve_outcomes = total_outcomes_cell.get();
-                                        total_outcomes_cell.set(
-                                            pre_reserve_outcomes.saturating_add(variants.len()),
-                                        );
-                                        let mut var_builder =
-                                            OutcomeRowBuilder::with_capacity(variants.len());
-                                        let mut var_opt_builder =
-                                            heuristic.guidance_valid.then(|| {
-                                                OptOutcomeRowBuilder::with_capacity(variants.len())
-                                            });
-                                        let mut var_overflowed = false;
-                                        let mut var_reaches_goal = false;
-                                        let mut sum_p = 0.0f64;
-                                        for &(nk, p) in variants {
-                                            let (ns, opt_ns) =
-                                                if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                                        truncated = true;
+                                        if heuristic.guidance_valid {
+                                            let m_now = AdmissibleHeuristic::missing_new_mods_lb(
+                                                &pool.goal,
+                                                base_after_strip,
+                                                &cat.affix_defs,
+                                            );
+                                            reveal_opt_trunc.push((
+                                                0.0,
+                                                heuristic.sink_for_rm(2, m_now.saturating_sub(1)),
+                                            ));
+                                        }
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                };
+
+                                if can_emit_reveal {
+                                    // Reserve the reveal action's own outcome row BEFORE registering any
+                                    // child states or synthetic `resolve_desecration_roll` helpers.
+                                    reveal_row_reserved += total_instances;
+                                    total_outcomes_cell.set(
+                                        total_outcomes
+                                            + resolve_outcomes_added
+                                            + state_outcomes_cell.get()
+                                            + reveal_row_reserved,
+                                    );
+                                    let mut indexed_opts: Vec<(usize, bool, (u8, u8), f64)> = opts
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, (variants, w, _, opt_lich, _, _))| {
+                                            let is_target_lich = lich_target != LichTarget::None
+                                                && *opt_lich == lich_target;
+                                            let best_prio = variants
+                                                .iter()
+                                                .map(|(nk, _)| {
+                                                    goal_progress_priority(
+                                                        &pool.goal,
+                                                        *nk,
+                                                        &cat.affix_defs,
+                                                    )
+                                                })
+                                                .min()
+                                                .unwrap_or((u8::MAX, u8::MAX));
+                                            (i, is_target_lich, best_prio, *w)
+                                        })
+                                        .collect();
+                                    // Guarantee ALL matching Lich options appear strictly FIRST (`0..lich_count`)!
+                                    indexed_opts.sort_unstable_by(|a, b| {
+                                        b.1.cmp(&a.1)
+                                            .then_with(|| a.2.cmp(&b.2))
+                                            .then_with(|| b.3.total_cmp(&a.3))
+                                            .then_with(|| a.0.cmp(&b.0))
+                                    });
+
+                                    let mut outcomes = Vec::with_capacity(total_instances);
+                                    let mut opt_reveal_outcomes = if heuristic.guidance_valid {
+                                        Vec::with_capacity(total_instances)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let mut reveal_overflowed = false;
+                                    let mut lich_outcome_count = 0usize;
+                                    let mut desec_goal_outcomes: Vec<DesecGoalOutcome> = Vec::new();
+                                    for (opt_idx, is_target_lich, _, _) in indexed_opts {
+                                        let (ref variants, w, mult, _, opt_mod_group, opt_tier) =
+                                            opts[opt_idx];
+                                        let (target_sid, opt_target_sid, reaches_goal) = if variants
+                                            .len()
+                                            == 1
+                                        {
+                                            let nk = variants[0].0;
+                                            if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                                                (GOAL_STATE, GOAL_STATE, true)
+                                            } else if let Some(&ex_sid) = key_to_state.get(&nk) {
+                                                (ex_sid, ex_sid, false)
+                                            } else if let Some(ns) = register_item_state(
+                                                nk,
+                                                root_idx,
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                                pass1_neural,
+                                            ) {
+                                                (ns, ns, false)
+                                            } else {
+                                                reveal_overflowed = true;
+                                                let opt_ns = heuristic
+                                                    .eval_sink(&pool.goal, nk, &cat.affix_defs)
+                                                    .map_or(HUB_MARKET_STATE, encode_opt_sink);
+                                                (HUB_MARKET_STATE, opt_ns, false)
+                                            }
+                                        } else if states.len() < config.max_states
+                                            && mem_ok_graph(
+                                                states.len().saturating_add(1),
+                                                total_outcomes_cell
+                                                    .get()
+                                                    .saturating_add(variants.len()),
+                                            )
+                                        {
+                                            // Reserve BOTH the synthetic helper state AND its full outcome
+                                            // row in `total_outcomes_cell` BEFORE registering child targets
+                                            // so child registrations see the true remaining memory budget!
+                                            let resolve_sid = states.len() as u32;
+                                            states.push(ItemKey::default());
+                                            newly_synthetic.push(resolve_sid);
+                                            let pre_reserve_outcomes = total_outcomes_cell.get();
+                                            total_outcomes_cell.set(
+                                                pre_reserve_outcomes.saturating_add(variants.len()),
+                                            );
+                                            let mut var_builder =
+                                                OutcomeRowBuilder::with_capacity(variants.len());
+                                            let mut var_opt_builder =
+                                                heuristic.guidance_valid.then(|| {
+                                                    OptOutcomeRowBuilder::with_capacity(
+                                                        variants.len(),
+                                                    )
+                                                });
+                                            let mut var_overflowed = false;
+                                            let mut var_reaches_goal = false;
+                                            let mut sum_p = 0.0f64;
+                                            for &(nk, p) in variants {
+                                                let (ns, opt_ns) = if pool
+                                                    .goal
+                                                    .is_satisfied(nk, &cat.affix_defs)
+                                                {
                                                     if p > 0.0 {
                                                         var_reaches_goal = true;
                                                     }
@@ -10970,403 +12557,263 @@ fn build_wand_craft_graph_core(
                                                         .map_or(HUB_MARKET_STATE, encode_opt_sink);
                                                     (HUB_MARKET_STATE, ons)
                                                 };
-                                            var_builder.push(ns, p);
-                                            if let Some(ref mut vob) = var_opt_builder {
-                                                vob.push(opt_ns, p);
+                                                var_builder.push(ns, p);
+                                                if let Some(ref mut vob) = var_opt_builder {
+                                                    vob.push(opt_ns, p);
+                                                }
+                                                sum_p += p;
                                             }
-                                            sum_p += p;
-                                        }
-                                        let mut var_outcomes = var_builder.into_vec();
-                                        let mut var_opt_outcomes =
-                                            var_opt_builder.map(OptOutcomeRowBuilder::into_vec);
-                                        if sum_p > 0.0 && !var_outcomes.is_empty() {
-                                            for o in &mut var_outcomes {
-                                                o.weight /= sum_p;
-                                            }
-                                            if var_overflowed
-                                                && let Some(ref mut vov) = var_opt_outcomes
-                                            {
-                                                for o in vov {
+                                            let mut var_outcomes = var_builder.into_vec();
+                                            let mut var_opt_outcomes =
+                                                var_opt_builder.map(OptOutcomeRowBuilder::into_vec);
+                                            if sum_p > 0.0 && !var_outcomes.is_empty() {
+                                                for o in &mut var_outcomes {
                                                     o.weight /= sum_p;
                                                 }
+                                                if var_overflowed
+                                                    && let Some(ref mut vov) = var_opt_outcomes
+                                                {
+                                                    for o in vov {
+                                                        o.weight /= sum_p;
+                                                    }
+                                                }
+                                                let r_local =
+                                                    (resolve_sid - FIRST_ITEM_STATE) as usize;
+                                                if item_actions.len() <= r_local {
+                                                    item_actions.resize_with(r_local + 1, Vec::new);
+                                                }
+                                                resolve_outcomes_added += var_outcomes.len();
+                                                total_outcomes_cell.set(
+                                                    total_outcomes
+                                                        + resolve_outcomes_added
+                                                        + state_outcomes_cell.get()
+                                                        + reveal_row_reserved,
+                                                );
+                                                item_actions[r_local] = vec![PendingAction {
+                                                    kind: ActionKind::Stochastic,
+                                                    currency_id: zero_cid,
+                                                    outcomes: var_outcomes,
+                                                    opt_outcomes: var_overflowed
+                                                        .then_some(var_opt_outcomes)
+                                                        .flatten(),
+                                                    share_prev_outcomes: false,
+                                                    meta: ActionMeta {
+                                                        id: "resolve_desecration_roll".to_owned(),
+                                                        name_en: "Resolve Desecration mod roll"
+                                                            .to_owned(),
+                                                        name_ru:
+                                                            "Определение ролла осквернённого мода"
+                                                                .to_owned(),
+                                                        entry_offer_id: None,
+                                                    },
+                                                }];
+                                                (resolve_sid, resolve_sid, var_reaches_goal)
+                                            } else {
+                                                total_outcomes_cell.set(
+                                                    total_outcomes
+                                                        + resolve_outcomes_added
+                                                        + state_outcomes_cell.get()
+                                                        + reveal_row_reserved,
+                                                );
+                                                (HUB_MARKET_STATE, HUB_MARKET_STATE, false)
                                             }
-                                            let r_local = (resolve_sid - FIRST_ITEM_STATE) as usize;
-                                            if item_actions.len() <= r_local {
-                                                item_actions.resize_with(r_local + 1, Vec::new);
-                                            }
-                                            resolve_outcomes_added += var_outcomes.len();
-                                            total_outcomes_cell.set(
-                                                total_outcomes
-                                                    + resolve_outcomes_added
-                                                    + state_outcomes_cell.get()
-                                                    + reveal_row_reserved,
-                                            );
-                                            item_actions[r_local] = vec![PendingAction {
-                                                kind: ActionKind::Stochastic,
-                                                currency_id: zero_cid,
-                                                outcomes: var_outcomes,
-                                                opt_outcomes: var_overflowed
-                                                    .then_some(var_opt_outcomes)
-                                                    .flatten(),
-                                                share_prev_outcomes: false,
-                                                meta: ActionMeta {
-                                                    id: "resolve_desecration_roll".to_owned(),
-                                                    name_en: "Resolve Desecration mod roll"
-                                                        .to_owned(),
-                                                    name_ru: "Определение ролла осквернённого мода"
-                                                        .to_owned(),
-                                                    entry_offer_id: None,
-                                                },
-                                            }];
-                                            (resolve_sid, resolve_sid, var_reaches_goal)
                                         } else {
-                                            total_outcomes_cell.set(
-                                                total_outcomes
-                                                    + resolve_outcomes_added
-                                                    + state_outcomes_cell.get()
-                                                    + reveal_row_reserved,
-                                            );
-                                            (HUB_MARKET_STATE, HUB_MARKET_STATE, false)
-                                        }
-                                    } else {
-                                        truncated = true;
-                                        reveal_overflowed = true;
-                                        let mut best_sink = HUB_MARKET_STATE;
-                                        let mut best_h = f64::INFINITY;
-                                        if heuristic.guidance_valid {
-                                            for &(nk, _) in variants {
-                                                if let Some(si) = heuristic.eval_sink(
-                                                    &pool.goal,
-                                                    nk,
-                                                    &cat.affix_defs,
-                                                ) {
-                                                    let hv = heuristic.sink_value(usize::from(si));
-                                                    if hv < best_h {
-                                                        best_h = hv;
-                                                        best_sink = encode_opt_sink(si);
+                                            truncated = true;
+                                            reveal_overflowed = true;
+                                            let mut best_sink = HUB_MARKET_STATE;
+                                            let mut best_h = f64::INFINITY;
+                                            if heuristic.guidance_valid {
+                                                for &(nk, _) in variants {
+                                                    if let Some(si) = heuristic.eval_sink(
+                                                        &pool.goal,
+                                                        nk,
+                                                        &cat.affix_defs,
+                                                    ) {
+                                                        let hv =
+                                                            heuristic.sink_value(usize::from(si));
+                                                        if hv < best_h {
+                                                            best_h = hv;
+                                                            best_sink = encode_opt_sink(si);
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        (HUB_MARKET_STATE, best_sink, false)
-                                    };
-                                    for _ in 0..mult {
-                                        if reaches_goal {
-                                            desec_goal_outcomes.push((
-                                                outcomes.len() as u32,
-                                                opt_mod_group,
-                                                opt_tier,
-                                            ));
-                                        }
-                                        outcomes.push(Outcome {
-                                            next_state: target_sid,
-                                            weight: w,
-                                        });
-                                        if heuristic.guidance_valid {
-                                            opt_reveal_outcomes.push(Outcome {
-                                                next_state: opt_target_sid,
+                                            (HUB_MARKET_STATE, best_sink, false)
+                                        };
+                                        for _ in 0..mult {
+                                            if reaches_goal {
+                                                desec_goal_outcomes.push((
+                                                    outcomes.len() as u32,
+                                                    opt_mod_group,
+                                                    opt_tier,
+                                                ));
+                                            }
+                                            outcomes.push(Outcome {
+                                                next_state: target_sid,
                                                 weight: w,
                                             });
-                                        }
-                                        if is_target_lich {
-                                            lich_outcome_count += 1;
+                                            if heuristic.guidance_valid {
+                                                opt_reveal_outcomes.push(Outcome {
+                                                    next_state: opt_target_sid,
+                                                    weight: w,
+                                                });
+                                            }
+                                            if is_target_lich {
+                                                lich_outcome_count += 1;
+                                            }
                                         }
                                     }
-                                }
-                                let has_non_hub =
-                                    outcomes.iter().any(|o| o.next_state != HUB_MARKET_STATE);
-                                if !outcomes.is_empty()
-                                    && has_hub
-                                    && !has_non_hub
-                                    && reveal_overflowed
-                                    && heuristic.guidance_valid
-                                {
-                                    let m_now = AdmissibleHeuristic::missing_new_mods_lb(
-                                        &pool.goal,
-                                        base_after_strip,
-                                        &cat.affix_defs,
-                                    );
-                                    reveal_opt_trunc.push((
-                                        0.0,
-                                        heuristic.sink_for_rm(2, m_now.saturating_sub(1)),
-                                    ));
-                                }
-                                let mut emitted_reveal = false;
-                                if !outcomes.is_empty() && (!has_hub || has_non_hub) {
-                                    let (kind_plain, kind_echo, valid_lich) = if lich_target
-                                        == LichTarget::None
+                                    let has_non_hub =
+                                        outcomes.iter().any(|o| o.next_state != HUB_MARKET_STATE);
+                                    if !outcomes.is_empty()
+                                        && has_hub
+                                        && !has_non_hub
+                                        && reveal_overflowed
+                                        && heuristic.guidance_valid
                                     {
-                                        (
-                                            ActionKind::DesecrationChoose3,
-                                            ActionKind::DesecrationChoose3Echo,
-                                            true,
-                                        )
-                                    } else if let Ok(lc) = u16::try_from(lich_outcome_count)
-                                        && lc > 0
-                                    {
-                                        (
-                                            ActionKind::DesecrationChoose3Lich { lich_count: lc },
-                                            ActionKind::DesecrationChoose3LichEcho {
-                                                lich_count: lc,
-                                            },
-                                            true,
-                                        )
-                                    } else {
-                                        (
-                                            ActionKind::DesecrationChoose3,
-                                            ActionKind::DesecrationChoose3Echo,
-                                            false,
-                                        )
-                                    };
-                                    if valid_lich {
-                                        emitted_reveal = true;
-                                        let (side_slug, side_en, side_ru) = match p_side {
-                                            AffixSlot::Prefix => ("prefix", "Prefix", "Префикс"),
-                                            AffixSlot::Suffix => ("suffix", "Suffix", "Суффикс"),
-                                        };
-                                        let (lich_slug, lich_en, lich_ru) = match lich_target {
-                                            LichTarget::None => ("", "", ""),
-                                            LichTarget::Ulaman => {
-                                                ("_ulaman", " [Ulaman]", " [Уламан]")
-                                            }
-                                            LichTarget::Amanamu => {
-                                                ("_amanamu", " [Amanamu]", " [Аманаму]")
-                                            }
-                                            LichTarget::Kurgal => {
-                                                ("_kurgal", " [Kurgal]", " [Кургал]")
-                                            }
-                                        };
-                                        let opt_rev_plain = (reveal_overflowed
-                                            && heuristic.guidance_valid)
-                                            .then_some(opt_reveal_outcomes);
-                                        // Store reveal pool ONCE on Plain Reveal; Echo shares its
-                                        // exact CSR outcome slice (and Lich prefix `0..lich_count`).
-                                        deferred_reveal.push((
-                                            PendingAction {
-                                                kind: kind_plain,
-                                                currency_id: zero_cid,
-                                                outcomes,
-                                                opt_outcomes: opt_rev_plain,
-                                                share_prev_outcomes: false,
-                                                meta: ActionMeta {
-                                                    id: format!(
-                                                        "reveal_well_{side_slug}{lich_slug}"
-                                                    ),
-                                                    name_en: format!(
-                                                        "Reveal at Well of Souls ({side_en}{lich_en}, Choose 1 of 3)"
-                                                    ),
-                                                    name_ru: format!(
-                                                        "Раскрыть в Колодце Душ ({side_ru}{lich_ru}, выбор 1 из 3)"
-                                                    ),
-                                                    entry_offer_id: None,
-                                                },
-                                            },
-                                            false,
-                                            desec_goal_outcomes,
-                                        ));
-                                        deferred_reveal.push((
-                                            PendingAction {
-                                                kind: kind_echo,
-                                                currency_id: zero_cid,
-                                                outcomes: Vec::new(),
-                                                opt_outcomes: None,
-                                                share_prev_outcomes: true,
-                                                meta: ActionMeta {
-                                                    id: format!(
-                                                        "abyssal_echoes_reveal_{side_slug}{lich_slug}"
-                                                    ),
-                                                    name_en: format!(
-                                                        "Omen of Abyssal Echoes + Reveal at Well of Souls ({side_en}{lich_en})"
-                                                    ),
-                                                    name_ru: format!(
-                                                        "Предзн. эха Бездны + Раскрыть в Колодце Душ ({side_ru}{lich_ru})"
-                                                    ),
-                                                    entry_offer_id: None,
-                                                },
-                                            },
-                                            true,
-                                            Vec::new(),
+                                        let m_now = AdmissibleHeuristic::missing_new_mods_lb(
+                                            &pool.goal,
+                                            base_after_strip,
+                                            &cat.affix_defs,
+                                        );
+                                        reveal_opt_trunc.push((
+                                            0.0,
+                                            heuristic.sink_for_rm(2, m_now.saturating_sub(1)),
                                         ));
                                     }
-                                }
-                                if !emitted_reveal {
-                                    reveal_row_reserved = 0;
-                                    total_outcomes_cell.set(
-                                        total_outcomes
-                                            + resolve_outcomes_added
-                                            + state_outcomes_cell.get(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // 1. Divine Orb (only when non-locked constrained roll_class mods exist on item).
-                    let divine_dist = cat.divine_distribution(pool, key);
-                    if divine_dist.len() > 1
-                        || divine_dist.first().is_some_and(|(nk, _)| *nk != key)
-                    {
-                        push_stochastic(
-                            divine_dist,
-                            &[(CraftCurrency::Divine, 1.0)],
-                            "divine".to_owned(),
-                            "Divine Orb (reroll numeric values)".to_owned(),
-                            "Божественная сфера (переролл значений)".to_owned(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
-                    }
-
-                    // 2. Annul family & Omen of Light (<= 6 outcomes each).
-                    let rem_all = cat.removable_slots(key, None);
-                    let rem_p = cat.removable_slots(key, Some(AffixSlot::Prefix));
-                    let rem_s = cat.removable_slots(key, Some(AffixSlot::Suffix));
-                    let rem_desec = cat.desecrated_removable_slots(key);
-
-                    if !rem_desec.is_empty() && rem_all.len() > rem_desec.len() {
-                        let pd = 1.0 / (rem_desec.len() as f64);
-                        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                        for &(slot, idx) in &rem_desec {
-                            if let Some(nk) = key.with_removed_slot(slot, idx) {
-                                *acc.entry(nk).or_insert(0.0) += pd;
-                            }
-                        }
-                        push_stochastic(
-                            normalize_dist(acc),
-                            &[(CraftCurrency::OmenLight, 1.0), (CraftCurrency::Annul, 1.0)],
-                            "light_annul".to_owned(),
-                            "Omen of Light + Orb of Annulment".to_owned(),
-                            "Предзн. света + Сфера отмены".to_owned(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
-                    }
-
-                    if !rem_all.is_empty() {
-                        let p_rem = 1.0 / (rem_all.len() as f64);
-                        let mut annul_acc: HashMap<ItemKey, f64> = HashMap::new();
-                        for &(slot, idx) in &rem_all {
-                            if let Some(nk) = key.with_removed_slot(slot, idx) {
-                                *annul_acc.entry(nk).or_insert(0.0) += p_rem;
-                            }
-                        }
-                        push_stochastic(
-                            normalize_dist(annul_acc),
-                            &[(CraftCurrency::Annul, 1.0)],
-                            "annul".to_owned(),
-                            "Orb of Annulment".to_owned(),
-                            "Сфера отмены".to_owned(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
-                    }
-
-                    // Omen of Sinistral Annulment (remove random non-fractured prefix; only needed if suffixes also exist).
-                    if !rem_p.is_empty() && !rem_s.is_empty() {
-                        let pp = 1.0 / (rem_p.len() as f64);
-                        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                        for &(slot, idx) in &rem_p {
-                            if let Some(nk) = key.with_removed_slot(slot, idx) {
-                                *acc.entry(nk).or_insert(0.0) += pp;
-                            }
-                        }
-                        push_stochastic(
-                            normalize_dist(acc),
-                            &[
-                                (CraftCurrency::OmenSinistralAnnul, 1.0),
-                                (CraftCurrency::Annul, 1.0),
-                            ],
-                            "sinistral_annul".to_owned(),
-                            "Omen of Sinistral Annulment + Orb of Annulment".to_owned(),
-                            "Предзн. левой отмены + Сфера отмены".to_owned(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
-                    }
-
-                    // Omen of Dextral Annulment (remove random non-fractured suffix; only needed if prefixes also exist).
-                    if !rem_s.is_empty() && !rem_p.is_empty() {
-                        let ps = 1.0 / (rem_s.len() as f64);
-                        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                        for &(slot, idx) in &rem_s {
-                            if let Some(nk) = key.with_removed_slot(slot, idx) {
-                                *acc.entry(nk).or_insert(0.0) += ps;
-                            }
-                        }
-                        push_stochastic(
-                            normalize_dist(acc),
-                            &[
-                                (CraftCurrency::OmenDextralAnnul, 1.0),
-                                (CraftCurrency::Annul, 1.0),
-                            ],
-                            "dextral_annul".to_owned(),
-                            "Omen of Dextral Annulment + Orb of Annulment".to_owned(),
-                            "Предзн. правой отмены + Сфера отмены".to_owned(),
-                            &mut states,
-                            &mut key_to_state,
-                            &mut heaps,
-                            &mut truncated,
-                            &cat.affix_defs,
-                        );
-                    }
-
-                    // Legacy Opt-In: `Omen of Greater Annulment` (removes 2 distinct non-fractured mods;
-                    // + optional Sinistral / Dextral Annulment when >= 2 removable mods exist on that side).
-                    if pool.allow_legacy_omens {
-                        let remove_two_dist =
-                            |slots: &[(AffixSlot, usize)]| -> Vec<(ItemKey, f64)> {
-                                let k = slots.len();
-                                if k < 2 {
-                                    return Vec::new();
-                                }
-                                let p_pair = 2.0 / ((k * (k - 1)) as f64);
-                                let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                                for i in 0..k {
-                                    let (s1, idx1) = slots[i];
-                                    for &(s2, idx2) in &slots[(i + 1)..k] {
-                                        // Remove higher index first on the same side so indices stay valid.
-                                        let removed = if s1 == s2 {
-                                            let (hi, lo) = if idx1 > idx2 {
-                                                (idx1, idx2)
+                                    let mut emitted_reveal = false;
+                                    if !outcomes.is_empty() && (!has_hub || has_non_hub) {
+                                        let (kind_plain, kind_echo, valid_lich) =
+                                            if lich_target == LichTarget::None {
+                                                (
+                                                    ActionKind::DesecrationChoose3,
+                                                    ActionKind::DesecrationChoose3Echo,
+                                                    true,
+                                                )
+                                            } else if let Ok(lc) = u16::try_from(lich_outcome_count)
+                                                && lc > 0
+                                            {
+                                                (
+                                                    ActionKind::DesecrationChoose3Lich {
+                                                        lich_count: lc,
+                                                    },
+                                                    ActionKind::DesecrationChoose3LichEcho {
+                                                        lich_count: lc,
+                                                    },
+                                                    true,
+                                                )
                                             } else {
-                                                (idx2, idx1)
+                                                (
+                                                    ActionKind::DesecrationChoose3,
+                                                    ActionKind::DesecrationChoose3Echo,
+                                                    false,
+                                                )
                                             };
-                                            key.with_removed_slot(s1, hi)
-                                                .and_then(|k1| k1.with_removed_slot(s2, lo))
-                                        } else {
-                                            key.with_removed_slot(s1, idx1)
-                                                .and_then(|k1| k1.with_removed_slot(s2, idx2))
-                                        };
-                                        if let Some(nk) = removed {
-                                            *acc.entry(nk).or_insert(0.0) += p_pair;
+                                        if valid_lich {
+                                            emitted_reveal = true;
+                                            let (side_slug, side_en, side_ru) = match p_side {
+                                                AffixSlot::Prefix => {
+                                                    ("prefix", "Prefix", "Префикс")
+                                                }
+                                                AffixSlot::Suffix => {
+                                                    ("suffix", "Suffix", "Суффикс")
+                                                }
+                                            };
+                                            let (lich_slug, lich_en, lich_ru) = match lich_target {
+                                                LichTarget::None => ("", "", ""),
+                                                LichTarget::Ulaman => {
+                                                    ("_ulaman", " [Ulaman]", " [Уламан]")
+                                                }
+                                                LichTarget::Amanamu => {
+                                                    ("_amanamu", " [Amanamu]", " [Аманаму]")
+                                                }
+                                                LichTarget::Kurgal => {
+                                                    ("_kurgal", " [Kurgal]", " [Кургал]")
+                                                }
+                                            };
+                                            let opt_rev_plain = (reveal_overflowed
+                                                && heuristic.guidance_valid)
+                                                .then_some(opt_reveal_outcomes);
+                                            // Store reveal pool ONCE on Plain Reveal; Echo shares its
+                                            // exact CSR outcome slice (and Lich prefix `0..lich_count`).
+                                            deferred_reveal.push((
+                                                PendingAction {
+                                                    kind: kind_plain,
+                                                    currency_id: zero_cid,
+                                                    outcomes,
+                                                    opt_outcomes: opt_rev_plain,
+                                                    share_prev_outcomes: false,
+                                                    meta: ActionMeta {
+                                                        id: format!(
+                                                            "reveal_well_{side_slug}{lich_slug}"
+                                                        ),
+                                                        name_en: format!(
+                                                            "Reveal at Well of Souls ({side_en}{lich_en}, Choose 1 of 3)"
+                                                        ),
+                                                        name_ru: format!(
+                                                            "Раскрыть в Колодце Душ ({side_ru}{lich_ru}, выбор 1 из 3)"
+                                                        ),
+                                                        entry_offer_id: None,
+                                                    },
+                                                },
+                                                false,
+                                                desec_goal_outcomes,
+                                            ));
+                                            deferred_reveal.push((
+                                                PendingAction {
+                                                    kind: kind_echo,
+                                                    currency_id: zero_cid,
+                                                    outcomes: Vec::new(),
+                                                    opt_outcomes: None,
+                                                    share_prev_outcomes: true,
+                                                    meta: ActionMeta {
+                                                        id: format!(
+                                                            "abyssal_echoes_reveal_{side_slug}{lich_slug}"
+                                                        ),
+                                                        name_en: format!(
+                                                            "Omen of Abyssal Echoes + Reveal at Well of Souls ({side_en}{lich_en})"
+                                                        ),
+                                                        name_ru: format!(
+                                                            "Предзн. эха Бездны + Раскрыть в Колодце Душ ({side_ru}{lich_ru})"
+                                                        ),
+                                                        entry_offer_id: None,
+                                                    },
+                                                },
+                                                true,
+                                                Vec::new(),
+                                            ));
                                         }
                                     }
+                                    if !emitted_reveal {
+                                        reveal_row_reserved =
+                                            reveal_row_reserved.saturating_sub(total_instances);
+                                        total_outcomes_cell.set(
+                                            total_outcomes
+                                                + resolve_outcomes_added
+                                                + state_outcomes_cell.get()
+                                                + reveal_row_reserved,
+                                        );
+                                    }
                                 }
-                                normalize_dist(acc)
-                            };
+                            }
+                        }
+                    }
 
-                        if rem_all.len() >= 2 {
+                    // On `CORRUPTED | HAS_UNREVEALED_DESECRATED` items (e.g. `Omen of Putrefaction`),
+                    // ONLY Well of Souls reveals are legal — block ALL orbs, essences, fractures,
+                    // Vaal, Sanctification, and Hinekora's Lock!
+                    if !flags.is_corrupted() {
+                        // 1. Divine Orb (only when non-locked constrained roll_class mods exist on item).
+                        let divine_dist = cat.divine_distribution(pool, key);
+                        if divine_dist.len() > 1
+                            || divine_dist.first().is_some_and(|(nk, _)| *nk != key)
+                        {
                             push_stochastic(
-                                remove_two_dist(&rem_all),
-                                &[
-                                    (CraftCurrency::OmenGreaterAnnul, 1.0),
-                                    (CraftCurrency::Annul, 1.0),
-                                ],
-                                "greater_annul".to_owned(),
-                                "Omen of Greater Annulment + Orb of Annulment".to_owned(),
-                                "Предзн. великой отмены + Сфера отмены".to_owned(),
+                                divine_dist,
+                                &[(CraftCurrency::Divine, 1.0)],
+                                "divine".to_owned(),
+                                "Divine Orb (reroll numeric values)".to_owned(),
+                                "Божественная сфера (переролл значений)".to_owned(),
                                 &mut states,
                                 &mut key_to_state,
                                 &mut heaps,
@@ -11374,18 +12821,75 @@ fn build_wand_craft_graph_core(
                                 &cat.affix_defs,
                             );
                         }
-                        if rem_p.len() >= 2 && !rem_s.is_empty() {
+
+                        // 2. Annul family & Omen of Light (<= 6 outcomes each).
+                        let rem_all = cat.removable_slots(key, None);
+                        let rem_p = cat.removable_slots(key, Some(AffixSlot::Prefix));
+                        let rem_s = cat.removable_slots(key, Some(AffixSlot::Suffix));
+                        let rem_desec = cat.desecrated_removable_slots(key);
+
+                        if !rem_desec.is_empty() && rem_all.len() > rem_desec.len() {
+                            let pd = 1.0 / (rem_desec.len() as f64);
+                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                            for &(slot, idx) in &rem_desec {
+                                if let Some(nk) = key.with_removed_slot(slot, idx) {
+                                    *acc.entry(nk).or_insert(0.0) += pd;
+                                }
+                            }
                             push_stochastic(
-                                remove_two_dist(&rem_p),
+                                normalize_dist(acc),
+                                &[(CraftCurrency::OmenLight, 1.0), (CraftCurrency::Annul, 1.0)],
+                                "light_annul".to_owned(),
+                                "Omen of Light + Orb of Annulment".to_owned(),
+                                "Предзн. света + Сфера отмены".to_owned(),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                        }
+
+                        if !rem_all.is_empty() {
+                            let p_rem = 1.0 / (rem_all.len() as f64);
+                            let mut annul_acc: HashMap<ItemKey, f64> = HashMap::new();
+                            for &(slot, idx) in &rem_all {
+                                if let Some(nk) = key.with_removed_slot(slot, idx) {
+                                    *annul_acc.entry(nk).or_insert(0.0) += p_rem;
+                                }
+                            }
+                            push_stochastic(
+                                normalize_dist(annul_acc),
+                                &[(CraftCurrency::Annul, 1.0)],
+                                "annul".to_owned(),
+                                "Orb of Annulment".to_owned(),
+                                "Сфера отмены".to_owned(),
+                                &mut states,
+                                &mut key_to_state,
+                                &mut heaps,
+                                &mut truncated,
+                                &cat.affix_defs,
+                            );
+                        }
+
+                        // Omen of Sinistral Annulment (remove random non-fractured prefix; only needed if suffixes also exist).
+                        if !rem_p.is_empty() && !rem_s.is_empty() {
+                            let pp = 1.0 / (rem_p.len() as f64);
+                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                            for &(slot, idx) in &rem_p {
+                                if let Some(nk) = key.with_removed_slot(slot, idx) {
+                                    *acc.entry(nk).or_insert(0.0) += pp;
+                                }
+                            }
+                            push_stochastic(
+                                normalize_dist(acc),
                                 &[
-                                    (CraftCurrency::OmenGreaterAnnul, 1.0),
                                     (CraftCurrency::OmenSinistralAnnul, 1.0),
                                     (CraftCurrency::Annul, 1.0),
                                 ],
-                                "greater_sinistral_annul".to_owned(),
-                                "Omen of Greater Annulment + Sinistral Annulment + Annul"
-                                    .to_owned(),
-                                "Предзн. великой + левой отмены + Сфера отмены".to_owned(),
+                                "sinistral_annul".to_owned(),
+                                "Omen of Sinistral Annulment + Orb of Annulment".to_owned(),
+                                "Предзн. левой отмены + Сфера отмены".to_owned(),
                                 &mut states,
                                 &mut key_to_state,
                                 &mut heaps,
@@ -11393,17 +12897,25 @@ fn build_wand_craft_graph_core(
                                 &cat.affix_defs,
                             );
                         }
-                        if rem_s.len() >= 2 && !rem_p.is_empty() {
+
+                        // Omen of Dextral Annulment (remove random non-fractured suffix; only needed if prefixes also exist).
+                        if !rem_s.is_empty() && !rem_p.is_empty() {
+                            let ps = 1.0 / (rem_s.len() as f64);
+                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                            for &(slot, idx) in &rem_s {
+                                if let Some(nk) = key.with_removed_slot(slot, idx) {
+                                    *acc.entry(nk).or_insert(0.0) += ps;
+                                }
+                            }
                             push_stochastic(
-                                remove_two_dist(&rem_s),
+                                normalize_dist(acc),
                                 &[
-                                    (CraftCurrency::OmenGreaterAnnul, 1.0),
                                     (CraftCurrency::OmenDextralAnnul, 1.0),
                                     (CraftCurrency::Annul, 1.0),
                                 ],
-                                "greater_dextral_annul".to_owned(),
-                                "Omen of Greater Annulment + Dextral Annulment + Annul".to_owned(),
-                                "Предзн. великой + правой отмены + Сфера отмены".to_owned(),
+                                "dextral_annul".to_owned(),
+                                "Omen of Dextral Annulment + Orb of Annulment".to_owned(),
+                                "Предзн. правой отмены + Сфера отмены".to_owned(),
                                 &mut states,
                                 &mut key_to_state,
                                 &mut heaps,
@@ -11411,119 +12923,215 @@ fn build_wand_craft_graph_core(
                                 &cat.affix_defs,
                             );
                         }
-                    }
 
-                    // 3. Fracturing Orb (`Patch05` vs `Patch10`):
-                    // - `Patch05`: requires `total_mods >= 4` (counting `PendingDesecrate` / Desecrated
-                    //   toward the 4-mod minimum!), while choosing uniformly among non-desecrated
-                    //   `is_fracturable()` targets -> `3 regular + 1 PendingDesecrate` = exact `1/3`!
-                    // - `Patch10`: requires `>= 4` fracturable (non-desecrated) mods -> rejects `3 + Pending`!
-                    if pool.allow_fracturing && !flags.has_fractured() && total_mods >= 4 {
-                        let mut frac_targets: Vec<(AffixSlot, usize, AffixId)> =
-                            Vec::with_capacity(6);
-                        for (idx, id) in key.prefixes().into_iter().enumerate() {
-                            if !id.is_empty() && cat.affix_defs[id.as_usize()].is_fracturable() {
-                                frac_targets.push((AffixSlot::Prefix, idx, id));
-                            }
-                        }
-                        for (idx, id) in key.suffixes().into_iter().enumerate() {
-                            if !id.is_empty() && cat.affix_defs[id.as_usize()].is_fracturable() {
-                                frac_targets.push((AffixSlot::Suffix, idx, id));
-                            }
-                        }
-                        let fracture_eligible =
-                            if pool.rule_profile.desecrated_counts_for_fracture_min() {
-                                !frac_targets.is_empty()
-                            } else {
-                                frac_targets.len() >= 4
-                            };
-                        if fracture_eligible {
-                            let has_useful_frac = frac_targets.iter().any(|&(_, _, id)| {
-                                let a = &cat.affix_defs[id.as_usize()];
-                                let m = |req: &poe2_core::ModRequirement| {
-                                    req.matches(a)
-                                        || (a.mod_group == req.mod_group
-                                            && a.tier >= req.min_tier
-                                            && a.tier <= req.max_tier)
+                        // Legacy Opt-In: `Omen of Greater Annulment` (removes 2 distinct non-fractured mods;
+                        // + optional Sinistral / Dextral Annulment when >= 2 removable mods exist on that side).
+                        if pool.allow_legacy_omens {
+                            let remove_two_dist =
+                                |slots: &[(AffixSlot, usize)]| -> Vec<(ItemKey, f64)> {
+                                    let k = slots.len();
+                                    if k < 2 {
+                                        return Vec::new();
+                                    }
+                                    let p_pair = 2.0 / ((k * (k - 1)) as f64);
+                                    let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                                    for i in 0..k {
+                                        let (s1, idx1) = slots[i];
+                                        for &(s2, idx2) in &slots[(i + 1)..k] {
+                                            // Remove higher index first on the same side so indices stay valid.
+                                            let removed = if s1 == s2 {
+                                                let (hi, lo) = if idx1 > idx2 {
+                                                    (idx1, idx2)
+                                                } else {
+                                                    (idx2, idx1)
+                                                };
+                                                key.with_removed_slot(s1, hi)
+                                                    .and_then(|k1| k1.with_removed_slot(s2, lo))
+                                            } else {
+                                                key.with_removed_slot(s1, idx1)
+                                                    .and_then(|k1| k1.with_removed_slot(s2, idx2))
+                                            };
+                                            if let Some(nk) = removed {
+                                                *acc.entry(nk).or_insert(0.0) += p_pair;
+                                            }
+                                        }
+                                    }
+                                    normalize_dist(acc)
                                 };
-                                pool.goal.required.iter().any(m)
-                                    || pool
-                                        .goal
-                                        .groups
-                                        .iter()
-                                        .any(|g| g.requirements.iter().any(m))
-                            });
-                            if has_useful_frac {
-                                let mut frac_acc: HashMap<ItemKey, f64> = HashMap::new();
-                                let p_each = 1.0 / (frac_targets.len() as f64);
-                                for (slot, idx, id) in frac_targets {
-                                    if let Ok(fid) = cat.intern_fractured_variant(pool, id)
-                                        && let Some(stripped) = key.with_removed_slot(slot, idx)
-                                        && let Some(nk) = stripped.with_added_affix(slot, fid)
-                                    {
-                                        let nk = nk.with_flags(
-                                            nk.flags().with_flag(ItemFlags::HAS_FRACTURED, true),
-                                        );
-                                        *frac_acc.entry(nk).or_insert(0.0) += p_each;
+
+                            if rem_all.len() >= 2 {
+                                push_stochastic(
+                                    remove_two_dist(&rem_all),
+                                    &[
+                                        (CraftCurrency::OmenGreaterAnnul, 1.0),
+                                        (CraftCurrency::Annul, 1.0),
+                                    ],
+                                    "greater_annul".to_owned(),
+                                    "Omen of Greater Annulment + Orb of Annulment".to_owned(),
+                                    "Предзн. великой отмены + Сфера отмены".to_owned(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            }
+                            if rem_p.len() >= 2 && !rem_s.is_empty() {
+                                push_stochastic(
+                                    remove_two_dist(&rem_p),
+                                    &[
+                                        (CraftCurrency::OmenGreaterAnnul, 1.0),
+                                        (CraftCurrency::OmenSinistralAnnul, 1.0),
+                                        (CraftCurrency::Annul, 1.0),
+                                    ],
+                                    "greater_sinistral_annul".to_owned(),
+                                    "Omen of Greater Annulment + Sinistral Annulment + Annul"
+                                        .to_owned(),
+                                    "Предзн. великой + левой отмены + Сфера отмены".to_owned(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            }
+                            if rem_s.len() >= 2 && !rem_p.is_empty() {
+                                push_stochastic(
+                                    remove_two_dist(&rem_s),
+                                    &[
+                                        (CraftCurrency::OmenGreaterAnnul, 1.0),
+                                        (CraftCurrency::OmenDextralAnnul, 1.0),
+                                        (CraftCurrency::Annul, 1.0),
+                                    ],
+                                    "greater_dextral_annul".to_owned(),
+                                    "Omen of Greater Annulment + Dextral Annulment + Annul"
+                                        .to_owned(),
+                                    "Предзн. великой + правой отмены + Сфера отмены".to_owned(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            }
+                        }
+
+                        // 3. Fracturing Orb (`Patch05` vs `Patch10`):
+                        // - `Patch05`: requires `total_mods >= 4` (counting `PendingDesecrate` / Desecrated
+                        //   toward the 4-mod minimum!), while choosing uniformly among non-desecrated
+                        //   `is_fracturable()` targets -> `3 regular + 1 PendingDesecrate` = exact `1/3`!
+                        // - `Patch10`: requires `>= 4` fracturable (non-desecrated) mods -> rejects `3 + Pending`!
+                        if pool.allow_fracturing && !flags.has_fractured() && total_mods >= 4 {
+                            let mut frac_targets: Vec<(AffixSlot, usize, AffixId)> =
+                                Vec::with_capacity(6);
+                            for (idx, id) in key.prefixes().into_iter().enumerate() {
+                                if !id.is_empty() && cat.affix_defs[id.as_usize()].is_fracturable()
+                                {
+                                    frac_targets.push((AffixSlot::Prefix, idx, id));
+                                }
+                            }
+                            for (idx, id) in key.suffixes().into_iter().enumerate() {
+                                if !id.is_empty() && cat.affix_defs[id.as_usize()].is_fracturable()
+                                {
+                                    frac_targets.push((AffixSlot::Suffix, idx, id));
+                                }
+                            }
+                            let fracture_eligible =
+                                if pool.rule_profile.desecrated_counts_for_fracture_min() {
+                                    !frac_targets.is_empty()
+                                } else {
+                                    frac_targets.len() >= 4
+                                };
+                            if fracture_eligible {
+                                let has_useful_frac = frac_targets.iter().any(|&(_, _, id)| {
+                                    let a = &cat.affix_defs[id.as_usize()];
+                                    let m = |req: &poe2_core::ModRequirement| {
+                                        req.matches(a)
+                                            || (a.mod_group == req.mod_group
+                                                && a.tier >= req.min_tier
+                                                && a.tier <= req.max_tier)
+                                    };
+                                    pool.goal.required.iter().any(m)
+                                        || pool
+                                            .goal
+                                            .groups
+                                            .iter()
+                                            .any(|g| g.requirements.iter().any(m))
+                                });
+                                if has_useful_frac {
+                                    let mut frac_acc: HashMap<ItemKey, f64> = HashMap::new();
+                                    let p_each = 1.0 / (frac_targets.len() as f64);
+                                    for (slot, idx, id) in frac_targets {
+                                        if let Ok(fid) = cat.intern_fractured_variant(pool, id)
+                                            && let Some(stripped) = key.with_removed_slot(slot, idx)
+                                            && let Some(nk) = stripped.with_added_affix(slot, fid)
+                                        {
+                                            let nk = nk.with_flags(
+                                                nk.flags()
+                                                    .with_flag(ItemFlags::HAS_FRACTURED, true),
+                                            );
+                                            *frac_acc.entry(nk).or_insert(0.0) += p_each;
+                                        }
+                                    }
+                                    push_stochastic(
+                                        normalize_dist(frac_acc),
+                                        &[(CraftCurrency::Fracturing, 1.0)],
+                                        "fracturing_orb".to_owned(),
+                                        "Fracturing Orb".to_owned(),
+                                        "Раскалывающая сфера".to_owned(),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                        &cat.affix_defs,
+                                    );
+                                } else {
+                                    state_pending_extra[sid as usize] = true;
+                                    if !lao_mode {
+                                        pass2_rare_extra.push((root_idx, sid));
                                     }
                                 }
-                                push_stochastic(
-                                    normalize_dist(frac_acc),
-                                    &[(CraftCurrency::Fracturing, 1.0)],
-                                    "fracturing_orb".to_owned(),
-                                    "Fracturing Orb".to_owned(),
-                                    "Раскалывающая сфера".to_owned(),
-                                    &mut states,
-                                    &mut key_to_state,
-                                    &mut heaps,
-                                    &mut truncated,
-                                    &cat.affix_defs,
-                                );
-                            } else {
-                                state_pending_extra[sid as usize] = true;
-                                if !lao_mode {
-                                    pass2_rare_extra.push((root_idx, sid));
-                                }
                             }
                         }
-                    }
 
-                    // 4. Perfect / Corrupted Essences, Verisium Alloys & `Essence of the Abyss`
-                    //    (plain + Omen of Sinistral/Dextral Crystallisation), plus optional
-                    //    `Astrid's Creativity` rune socketing (`+1` crafted modifier cap; 0.5.3).
-                    let base_max_crafted = pool.rule_profile.max_crafted_mods();
-                    let max_crafted = pool
-                        .rule_profile
-                        .max_crafted_mods_for_item(key.is_astrid_socketed());
-                    let cur_crafted = cat.crafted_count(key);
-                    if pool.allow_astrids_creativity
-                        && !flags.is_corrupted()
-                        && !flags.is_mirrored()
-                        && cur_crafted >= base_max_crafted
-                        && has_any_active_rare_essence
-                    {
-                        match key.augment_socket_state() {
-                            AugmentSocketState::UsableSocket => {
-                                let next_key = key
-                                    .with_augment_socket_state(AugmentSocketState::AstridSocketed);
-                                push_stochastic(
-                                    vec![(next_key, 1.0)],
-                                    &[(CraftCurrency::AstridsCreativity, 1.0)],
-                                    "socket_astrids_creativity".to_owned(),
-                                    "Socket Astrid's Creativity (+1 Crafted Mod)".to_owned(),
-                                    "Вставить Изобретательность Астрид (+1 крафтовый мод)"
-                                        .to_owned(),
-                                    &mut states,
-                                    &mut key_to_state,
-                                    &mut heaps,
-                                    &mut truncated,
-                                    &cat.affix_defs,
-                                );
-                            }
-                            AugmentSocketState::CanAddSocket => {
-                                let next_key = key
-                                    .with_augment_socket_state(AugmentSocketState::AstridSocketed);
-                                push_stochastic(
+                        // 4. Perfect / Corrupted Essences, Verisium Alloys & `Essence of the Abyss`
+                        //    (plain + Omen of Sinistral/Dextral Crystallisation), plus optional
+                        //    `Astrid's Creativity` rune socketing (`+1` crafted modifier cap; 0.5.3).
+                        let base_max_crafted = pool.rule_profile.max_crafted_mods();
+                        let max_crafted = pool
+                            .rule_profile
+                            .max_crafted_mods_for_item(key.is_astrid_socketed());
+                        let cur_crafted = cat.crafted_count(key);
+                        if pool.allow_astrids_creativity
+                            && !flags.is_corrupted()
+                            && !flags.is_mirrored()
+                            && cur_crafted >= base_max_crafted
+                            && has_any_active_rare_essence
+                        {
+                            match key.augment_socket_state() {
+                                AugmentSocketState::UsableSocket => {
+                                    let next_key = key.with_augment_socket_state(
+                                        AugmentSocketState::AstridSocketed,
+                                    );
+                                    push_stochastic(
+                                        vec![(next_key, 1.0)],
+                                        &[(CraftCurrency::AstridsCreativity, 1.0)],
+                                        "socket_astrids_creativity".to_owned(),
+                                        "Socket Astrid's Creativity (+1 Crafted Mod)".to_owned(),
+                                        "Вставить Изобретательность Астрид (+1 крафтовый мод)"
+                                            .to_owned(),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                        &cat.affix_defs,
+                                    );
+                                }
+                                AugmentSocketState::CanAddSocket => {
+                                    let next_key = key.with_augment_socket_state(
+                                        AugmentSocketState::AstridSocketed,
+                                    );
+                                    push_stochastic(
                                     vec![(next_key, 1.0)],
                                     &[
                                         (CraftCurrency::AstridsCreativity, 1.0),
@@ -11540,101 +13148,211 @@ fn build_wand_craft_graph_core(
                                     &mut truncated,
                                     &cat.affix_defs,
                                 );
+                                }
+                                AugmentSocketState::AstridSocketed
+                                | AugmentSocketState::CannotSocket => {}
                             }
-                            AugmentSocketState::AstridSocketed
-                            | AugmentSocketState::CannotSocket => {}
                         }
-                    }
-                    if !rem_all.is_empty() && cur_crafted < max_crafted {
-                        let (present_groups, pg_len) = cat.present_all_groups(key);
-                        let present = &present_groups[..pg_len];
-                        let crystallisation_modes = [
-                            (
-                                Some((
-                                    CraftCurrency::OmenSinistralCrystallisation,
-                                    AffixSlot::Prefix,
-                                    "sinistral_crystallisation",
-                                    "Omen of Sinistral Crystallisation",
-                                    "Предзн. левой кристаллизации",
-                                )),
-                                rem_p.as_slice(),
-                            ),
-                            (
-                                Some((
-                                    CraftCurrency::OmenDextralCrystallisation,
-                                    AffixSlot::Suffix,
-                                    "dextral_crystallisation",
-                                    "Omen of Dextral Crystallisation",
-                                    "Предзн. правой кристаллизации",
-                                )),
-                                rem_s.as_slice(),
-                            ),
-                            (None, rem_all.as_slice()),
-                        ];
-                        for (e_idx, ess) in pool.essences.iter().enumerate() {
-                            if !cat.active_essences[e_idx] || ess.mode != EssenceMode::ReplaceOnRare
-                            {
-                                continue;
-                            }
-                            if ess.is_abyss_mark {
-                                if cat.has_mark_of_abyssal_lord(key) || cat.has_desecrated(key) {
+                        if !rem_all.is_empty() && cur_crafted < max_crafted {
+                            let (present_groups, pg_len) = cat.present_all_groups(key);
+                            let present = &present_groups[..pg_len];
+                            let crystallisation_modes = [
+                                (
+                                    Some((
+                                        CraftCurrency::OmenSinistralCrystallisation,
+                                        AffixSlot::Prefix,
+                                        "sinistral_crystallisation",
+                                        "Omen of Sinistral Crystallisation",
+                                        "Предзн. левой кристаллизации",
+                                    )),
+                                    rem_p.as_slice(),
+                                ),
+                                (
+                                    Some((
+                                        CraftCurrency::OmenDextralCrystallisation,
+                                        AffixSlot::Suffix,
+                                        "dextral_crystallisation",
+                                        "Omen of Dextral Crystallisation",
+                                        "Предзн. правой кристаллизации",
+                                    )),
+                                    rem_s.as_slice(),
+                                ),
+                                (None, rem_all.as_slice()),
+                            ];
+                            for (e_idx, ess) in pool.essences.iter().enumerate() {
+                                if !cat.active_essences[e_idx]
+                                    || ess.mode != EssenceMode::ReplaceOnRare
+                                {
                                     continue;
                                 }
-                                let Ok(mark_p) =
-                                    cat.intern_mark_of_abyssal_lord(AffixSlot::Prefix, false)
-                                else {
+                                if ess.is_abyss_mark {
+                                    if cat.has_mark_of_abyssal_lord(key) || cat.has_desecrated(key)
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(mark_p) =
+                                        cat.intern_mark_of_abyssal_lord(AffixSlot::Prefix, false)
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(mark_s) =
+                                        cat.intern_mark_of_abyssal_lord(AffixSlot::Suffix, false)
+                                    else {
+                                        continue;
+                                    };
+                                    for &(omen_opt, base_rem_slots) in &crystallisation_modes {
+                                        if base_rem_slots.is_empty() {
+                                            continue;
+                                        }
+                                        if omen_opt.is_some()
+                                            && base_rem_slots.len() == rem_all.len()
+                                        {
+                                            continue;
+                                        }
+                                        let pr = 1.0 / (base_rem_slots.len() as f64);
+                                        let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                                        for &(slot, idx) in base_rem_slots {
+                                            let Some(after_rm) = key.with_removed_slot(slot, idx)
+                                            else {
+                                                continue;
+                                            };
+                                            let mark_prefix_open = after_rm.prefix_count() < 3;
+                                            let mark_suffix_open = after_rm.suffix_count() < 3;
+                                            match (mark_prefix_open, mark_suffix_open) {
+                                                (true, true) => {
+                                                    if let Some(nk) = after_rm
+                                                        .with_added_affix(AffixSlot::Prefix, mark_p)
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr * 0.5;
+                                                    }
+                                                    if let Some(nk) = after_rm
+                                                        .with_added_affix(AffixSlot::Suffix, mark_s)
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr * 0.5;
+                                                    }
+                                                }
+                                                (true, false) => {
+                                                    if let Some(nk) = after_rm
+                                                        .with_added_affix(AffixSlot::Prefix, mark_p)
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr;
+                                                    }
+                                                }
+                                                (false, true) => {
+                                                    if let Some(nk) = after_rm
+                                                        .with_added_affix(AffixSlot::Suffix, mark_s)
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr;
+                                                    }
+                                                }
+                                                (false, false) => {}
+                                            }
+                                        }
+                                        if let Some((omen_cur, _, o_slug, o_en, o_ru)) = omen_opt {
+                                            push_stochastic(
+                                                normalize_dist(acc),
+                                                &[
+                                                    (omen_cur, 1.0),
+                                                    (CraftCurrency::Essence(e_idx as u16), 1.0),
+                                                ],
+                                                format!("{o_slug}_essence_{}", ess.id),
+                                                format!("{o_en} + {}", ess.name_en),
+                                                format!("{o_ru} + {}", ess.name_ru),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else {
+                                            push_stochastic(
+                                                normalize_dist(acc),
+                                                &[(CraftCurrency::Essence(e_idx as u16), 1.0)],
+                                                format!("essence_{}", ess.id),
+                                                ess.name_en.clone(),
+                                                ess.name_ru.clone(),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        }
+                                    }
                                     continue;
-                                };
-                                let Ok(mark_s) =
-                                    cat.intern_mark_of_abyssal_lord(AffixSlot::Suffix, false)
-                                else {
+                                }
+                                let mut eligible_targets: Vec<(u16, u8)> =
+                                    Vec::with_capacity(1 + ess.alt_targets.len());
+                                for &(mg, tier) in
+                                    std::iter::once(&(ess.target_mod_group, ess.target_tier))
+                                        .chain(ess.alt_targets.iter())
+                                {
+                                    if !cat.conflicts_with_present(present, mg)
+                                        && pool.families.iter().any(|f| f.mod_group == mg)
+                                    {
+                                        eligible_targets.push((mg, tier));
+                                    }
+                                }
+                                if eligible_targets.is_empty() {
                                     continue;
-                                };
+                                }
                                 for &(omen_opt, base_rem_slots) in &crystallisation_modes {
                                     if base_rem_slots.is_empty() {
                                         continue;
                                     }
+                                    // Sinistral/Dextral Crystallisation is strictly dominated by plain Perfect Essence
+                                    // when all removable mods already belong to that single side.
                                     if omen_opt.is_some() && base_rem_slots.len() == rem_all.len() {
                                         continue;
                                     }
-                                    let pr = 1.0 / (base_rem_slots.len() as f64);
                                     let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                                    for &(slot, idx) in base_rem_slots {
-                                        let Some(after_rm) = key.with_removed_slot(slot, idx)
+                                    let mut valid_target_count = 0usize;
+                                    for &(mg, tier) in &eligible_targets {
+                                        let Some(fam) =
+                                            pool.families.iter().find(|f| f.mod_group == mg)
                                         else {
                                             continue;
                                         };
-                                        let mark_prefix_open = after_rm.prefix_count() < 3;
-                                        let mark_suffix_open = after_rm.suffix_count() < 3;
-                                        match (mark_prefix_open, mark_suffix_open) {
-                                            (true, true) => {
-                                                if let Some(nk) = after_rm
-                                                    .with_added_affix(AffixSlot::Prefix, mark_p)
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr * 0.5;
-                                                }
-                                                if let Some(nk) = after_rm
-                                                    .with_added_affix(AffixSlot::Suffix, mark_s)
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr * 0.5;
-                                                }
-                                            }
-                                            (true, false) => {
-                                                if let Some(nk) = after_rm
-                                                    .with_added_affix(AffixSlot::Prefix, mark_p)
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr;
-                                                }
-                                            }
-                                            (false, true) => {
-                                                if let Some(nk) = after_rm
-                                                    .with_added_affix(AffixSlot::Suffix, mark_s)
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr;
-                                                }
-                                            }
-                                            (false, false) => {}
+                                        let variants = cat
+                                            .essence_affix_variants_for_tier(pool, ess, fam, tier);
+                                        if variants.is_empty() {
+                                            continue;
                                         }
+                                        let target_full = match fam.slot {
+                                            AffixSlot::Prefix => p_cnt >= 3,
+                                            AffixSlot::Suffix => s_cnt >= 3,
+                                        };
+                                        // If target side is full (3/3), removal MUST free a slot on that
+                                        // exact side (e.g. Dextral Crystallisation cannot free a Prefix!).
+                                        let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
+                                            base_rem_slots
+                                                .iter()
+                                                .copied()
+                                                .filter(|(sl, _)| *sl == fam.slot)
+                                                .collect()
+                                        } else {
+                                            base_rem_slots.to_vec()
+                                        };
+                                        if eligible_rem.is_empty() {
+                                            continue;
+                                        }
+                                        valid_target_count += 1;
+                                        let pr = 1.0 / (eligible_rem.len() as f64);
+                                        for (slot, idx) in eligible_rem {
+                                            if let Some(after_rm) = key.with_removed_slot(slot, idx)
+                                            {
+                                                for &(eid, pv) in &variants {
+                                                    if let Some(nk) =
+                                                        after_rm.with_added_affix(fam.slot, eid)
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr * pv;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if valid_target_count == 0 {
+                                        continue;
                                     }
                                     if let Some((omen_cur, _, o_slug, o_en, o_ru)) = omen_opt {
                                         push_stochastic(
@@ -11667,359 +13385,63 @@ fn build_wand_craft_graph_core(
                                         );
                                     }
                                 }
-                                continue;
-                            }
-                            let mut eligible_targets: Vec<(u16, u8)> =
-                                Vec::with_capacity(1 + ess.alt_targets.len());
-                            for &(mg, tier) in
-                                std::iter::once(&(ess.target_mod_group, ess.target_tier))
-                                    .chain(ess.alt_targets.iter())
-                            {
-                                if !cat.conflicts_with_present(present, mg)
-                                    && pool.families.iter().any(|f| f.mod_group == mg)
-                                {
-                                    eligible_targets.push((mg, tier));
-                                }
-                            }
-                            if eligible_targets.is_empty() {
-                                continue;
-                            }
-                            for &(omen_opt, base_rem_slots) in &crystallisation_modes {
-                                if base_rem_slots.is_empty() {
-                                    continue;
-                                }
-                                // Sinistral/Dextral Crystallisation is strictly dominated by plain Perfect Essence
-                                // when all removable mods already belong to that single side.
-                                if omen_opt.is_some() && base_rem_slots.len() == rem_all.len() {
-                                    continue;
-                                }
-                                let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                                let mut valid_target_count = 0usize;
-                                for &(mg, tier) in &eligible_targets {
-                                    let Some(fam) =
-                                        pool.families.iter().find(|f| f.mod_group == mg)
-                                    else {
-                                        continue;
-                                    };
-                                    let variants =
-                                        cat.essence_affix_variants_for_tier(pool, ess, fam, tier);
-                                    if variants.is_empty() {
-                                        continue;
-                                    }
-                                    let target_full = match fam.slot {
-                                        AffixSlot::Prefix => p_cnt >= 3,
-                                        AffixSlot::Suffix => s_cnt >= 3,
-                                    };
-                                    // If target side is full (3/3), removal MUST free a slot on that
-                                    // exact side (e.g. Dextral Crystallisation cannot free a Prefix!).
-                                    let eligible_rem: Vec<(AffixSlot, usize)> = if target_full {
-                                        base_rem_slots
-                                            .iter()
-                                            .copied()
-                                            .filter(|(sl, _)| *sl == fam.slot)
-                                            .collect()
-                                    } else {
-                                        base_rem_slots.to_vec()
-                                    };
-                                    if eligible_rem.is_empty() {
-                                        continue;
-                                    }
-                                    valid_target_count += 1;
-                                    let pr = 1.0 / (eligible_rem.len() as f64);
-                                    for (slot, idx) in eligible_rem {
-                                        if let Some(after_rm) = key.with_removed_slot(slot, idx) {
-                                            for &(eid, pv) in &variants {
-                                                if let Some(nk) =
-                                                    after_rm.with_added_affix(fam.slot, eid)
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr * pv;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if valid_target_count == 0 {
-                                    continue;
-                                }
-                                if let Some((omen_cur, _, o_slug, o_en, o_ru)) = omen_opt {
-                                    push_stochastic(
-                                        normalize_dist(acc),
-                                        &[
-                                            (omen_cur, 1.0),
-                                            (CraftCurrency::Essence(e_idx as u16), 1.0),
-                                        ],
-                                        format!("{o_slug}_essence_{}", ess.id),
-                                        format!("{o_en} + {}", ess.name_en),
-                                        format!("{o_ru} + {}", ess.name_ru),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-                                } else {
-                                    push_stochastic(
-                                        normalize_dist(acc),
-                                        &[(CraftCurrency::Essence(e_idx as u16), 1.0)],
-                                        format!("essence_{}", ess.id),
-                                        ess.name_en.clone(),
-                                        ess.name_ru.clone(),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-                                }
                             }
                         }
-                    }
 
-                    // 5. Exalt family (Perfect 50 -> Greater 35 -> Standard 0; targeted Omens before Plain).
-                    let exalt_tiers = [
-                        (
-                            CraftCurrency::PerfectExalted,
-                            pool.perfect_exalt_min_ilvl,
-                            "perfect_exalt",
-                            "Perfect Exalted Orb",
-                            "Совершенная сфера возвышения",
-                        ),
-                        (
-                            CraftCurrency::GreaterExalted,
-                            pool.greater_exalt_min_ilvl,
-                            "greater_exalt",
-                            "Greater Exalted Orb",
-                            "Великая сфера возвышения",
-                        ),
-                        (
-                            CraftCurrency::Exalted,
-                            0u8,
-                            "exalt",
-                            "Exalted Orb",
-                            "Сфера возвышения",
-                        ),
-                    ];
+                        // 5. Exalt family (Perfect 50 -> Greater 35 -> Standard 0; targeted Omens before Plain).
+                        let exalt_tiers = [
+                            (
+                                CraftCurrency::PerfectExalted,
+                                pool.perfect_exalt_min_ilvl,
+                                "perfect_exalt",
+                                "Perfect Exalted Orb",
+                                "Совершенная сфера возвышения",
+                            ),
+                            (
+                                CraftCurrency::GreaterExalted,
+                                pool.greater_exalt_min_ilvl,
+                                "greater_exalt",
+                                "Greater Exalted Orb",
+                                "Великая сфера возвышения",
+                            ),
+                            (
+                                CraftCurrency::Exalted,
+                                0u8,
+                                "exalt",
+                                "Exalted Orb",
+                                "Сфера возвышения",
+                            ),
+                        ];
 
-                    if open_slots > 0 {
-                        let active_tags = key.combined_tag_mask(&cat.affix_defs);
-                        for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
-                            // Omen of Homogenising Exaltation (legacy; gated by `allow_homogenising`).
-                            if pool.allow_homogenising && active_tags != 0 {
-                                let rem_cap = dist_cap(states.len());
-                                let mut unsided_homog_dist: Option<Vec<(ItemKey, f64)>> = None;
-                                if let Some(dist_h) = cat.add_one_mod_distribution_bounded(
-                                    key,
-                                    None,
-                                    min_ilvl,
-                                    Some(active_tags),
-                                    3,
-                                    rem_cap,
-                                    &key_to_state,
-                                    &pool.goal,
-                                ) {
-                                    if p_cnt < 3 && s_cnt < 3 {
-                                        unsided_homog_dist = Some(dist_h.clone());
-                                    }
-                                    push_stochastic(
-                                        dist_h,
-                                        &[(CraftCurrency::OmenHomogenisingExalt, 1.0), (orb, 1.0)],
-                                        format!("homogenising_{slug}"),
-                                        format!("Omen of Homogenising Exaltation + {en}"),
-                                        format!("Предзн. однородного возвышения + {ru}"),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-                                } else {
-                                    truncated = true;
-                                }
-
-                                // Stacked `Omen of Homogenising Exaltation + Sinistral / Dextral Exaltation`.
-                                if p_cnt < 3 && s_cnt < 3 {
-                                    let side_specs = [
-                                        (
-                                            AffixSlot::Prefix,
-                                            CraftCurrency::OmenSinistralExalt,
-                                            "sinistral",
-                                            "Sinistral Exaltation",
-                                            "левого возвышения",
-                                        ),
-                                        (
-                                            AffixSlot::Suffix,
-                                            CraftCurrency::OmenDextralExalt,
-                                            "dextral",
-                                            "Dextral Exaltation",
-                                            "правого возвышения",
-                                        ),
-                                    ];
-                                    for (side_slot, side_omen, s_slug, s_en, s_ru) in side_specs {
-                                        let rem_cap_hs = dist_cap(states.len());
-                                        if let Some(dist_hs) = cat.add_one_mod_distribution_bounded(
-                                            key,
-                                            Some(side_slot),
-                                            min_ilvl,
-                                            Some(active_tags),
-                                            3,
-                                            rem_cap_hs,
-                                            &key_to_state,
-                                            &pool.goal,
-                                        ) {
-                                            let dominated_by_unsided = unsided_homog_dist
-                                                .as_ref()
-                                                .is_some_and(|u| u == &dist_hs);
-                                            if !dominated_by_unsided {
-                                                push_stochastic(
-                                                    dist_hs,
-                                                    &[
-                                                        (CraftCurrency::OmenHomogenisingExalt, 1.0),
-                                                        (side_omen, 1.0),
-                                                        (orb, 1.0),
-                                                    ],
-                                                    format!("homogenising_{s_slug}_{slug}"),
-                                                    format!("Omen of Homogenising + {s_en} + {en}"),
-                                                    format!("Предзн. однородного + {s_ru} + {ru}"),
-                                                    &mut states,
-                                                    &mut key_to_state,
-                                                    &mut heaps,
-                                                    &mut truncated,
-                                                    &cat.affix_defs,
-                                                );
-                                            }
-                                        } else {
-                                            truncated = true;
+                        if open_slots > 0 {
+                            let active_tags = key.combined_tag_mask(&cat.affix_defs);
+                            for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
+                                // Omen of Homogenising Exaltation (legacy; gated by `allow_homogenising`).
+                                if pool.allow_homogenising && active_tags != 0 {
+                                    let rem_cap = dist_cap(states.len());
+                                    let mut unsided_homog_dist: Option<Vec<(ItemKey, f64)>> = None;
+                                    if let Some(dist_h) = cat.add_one_mod_distribution_bounded(
+                                        key,
+                                        None,
+                                        min_ilvl,
+                                        Some(active_tags),
+                                        3,
+                                        rem_cap,
+                                        &key_to_state,
+                                        &pool.goal,
+                                    ) {
+                                        if p_cnt < 3 && s_cnt < 3 {
+                                            unsided_homog_dist = Some(dist_h.clone());
                                         }
-                                    }
-                                }
-                            }
-
-                            // Omen of Sinistral Exaltation (Prefix only; only non-dominated when suffixes are also open).
-                            if p_cnt < 3 && s_cnt < 3 {
-                                let rem_cap = dist_cap(states.len());
-                                if let Some(dist_p) = cat.add_one_mod_distribution_bounded(
-                                    key,
-                                    Some(AffixSlot::Prefix),
-                                    min_ilvl,
-                                    None,
-                                    3,
-                                    rem_cap,
-                                    &key_to_state,
-                                    &pool.goal,
-                                ) {
-                                    push_stochastic(
-                                        dist_p,
-                                        &[(CraftCurrency::OmenSinistralExalt, 1.0), (orb, 1.0)],
-                                        format!("sinistral_{slug}"),
-                                        format!("Omen of Sinistral Exaltation + {en}"),
-                                        format!("Предзн. левого возвышения + {ru}"),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-                                } else {
-                                    truncated = true;
-                                }
-                            }
-
-                            // Omen of Dextral Exaltation (Suffix only; only non-dominated when prefixes are also open).
-                            if s_cnt < 3 && p_cnt < 3 {
-                                let rem_cap = dist_cap(states.len());
-                                if let Some(dist_s) = cat.add_one_mod_distribution_bounded(
-                                    key,
-                                    Some(AffixSlot::Suffix),
-                                    min_ilvl,
-                                    None,
-                                    3,
-                                    rem_cap,
-                                    &key_to_state,
-                                    &pool.goal,
-                                ) {
-                                    push_stochastic(
-                                        dist_s,
-                                        &[(CraftCurrency::OmenDextralExalt, 1.0), (orb, 1.0)],
-                                        format!("dextral_{slug}"),
-                                        format!("Omen of Dextral Exaltation + {en}"),
-                                        format!("Предзн. правого возвышения + {ru}"),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-                                } else {
-                                    truncated = true;
-                                }
-                            }
-
-                            // Plain Exalt.
-                            let rem_cap = dist_cap(states.len());
-                            if let Some(dist) = cat.add_one_mod_distribution_bounded(
-                                key,
-                                None,
-                                min_ilvl,
-                                None,
-                                3,
-                                rem_cap,
-                                &key_to_state,
-                                &pool.goal,
-                            ) {
-                                push_stochastic(
-                                    dist,
-                                    &[(orb, 1.0)],
-                                    slug.to_owned(),
-                                    en.to_owned(),
-                                    ru.to_owned(),
-                                    &mut states,
-                                    &mut key_to_state,
-                                    &mut heaps,
-                                    &mut truncated,
-                                    &cat.affix_defs,
-                                );
-                            } else {
-                                truncated = true;
-                            }
-
-                            // Omen of Catalysing Exaltation (Rings & Amulets; consumes 20x Breach Catalyst)
-                            // + stacked `Sinistral` / `Dextral Exaltation` when both sides are open.
-                            if pool.allow_catalysing
-                                && pool.catalyst_weight_mult > 1.0
-                                && !cat.active_catalysts.is_empty()
-                            {
-                                for &cat_kind in &cat.active_catalysts {
-                                    let (c_en, c_ru) = cat_kind.names();
-                                    let c_slug = cat_kind.slug().replace('-', "_");
-                                    let rem_cap_c = dist_cap(states.len());
-                                    if let Some(dist_cat) = cat
-                                        .add_one_mod_distribution_weighted_bounded(
-                                            key,
-                                            None,
-                                            min_ilvl,
-                                            None,
-                                            cat_kind.tag_bit(),
-                                            pool.catalyst_weight_mult,
-                                            3,
-                                            rem_cap_c,
-                                            &key_to_state,
-                                            &pool.goal,
-                                        )
-                                    {
                                         push_stochastic(
-                                            dist_cat,
+                                            dist_h,
                                             &[
-                                                (CraftCurrency::OmenCatalysingExalt, 1.0),
-                                                (CraftCurrency::Catalyst(cat_kind), 20.0),
+                                                (CraftCurrency::OmenHomogenisingExalt, 1.0),
                                                 (orb, 1.0),
                                             ],
-                                            format!("catalysing_{c_slug}_{slug}"),
-                                            format!(
-                                                "Omen of Catalysing Exaltation + 20x {c_en} + {en}"
-                                            ),
-                                            format!(
-                                                "Предзн. катализируемого возвышения + 20× {c_ru} + {ru}"
-                                            ),
+                                            format!("homogenising_{slug}"),
+                                            format!("Omen of Homogenising Exaltation + {en}"),
+                                            format!("Предзн. однородного возвышения + {ru}"),
                                             &mut states,
                                             &mut key_to_state,
                                             &mut heaps,
@@ -12030,6 +13452,7 @@ fn build_wand_craft_graph_core(
                                         truncated = true;
                                     }
 
+                                    // Stacked `Omen of Homogenising Exaltation + Sinistral / Dextral Exaltation`.
                                     if p_cnt < 3 && s_cnt < 3 {
                                         let side_specs = [
                                             (
@@ -12049,40 +13472,486 @@ fn build_wand_craft_graph_core(
                                         ];
                                         for (side_slot, side_omen, s_slug, s_en, s_ru) in side_specs
                                         {
-                                            if !cat
-                                                .has_std_tag_on_side(side_slot, cat_kind.tag_bit())
-                                            {
-                                                continue;
-                                            }
-                                            let rem_cap_cs = dist_cap(states.len());
-                                            if let Some(dist_cs) = cat
-                                                .add_one_mod_distribution_weighted_bounded(
+                                            let rem_cap_hs = dist_cap(states.len());
+                                            if let Some(dist_hs) = cat
+                                                .add_one_mod_distribution_bounded(
                                                     key,
                                                     Some(side_slot),
                                                     min_ilvl,
-                                                    None,
-                                                    cat_kind.tag_bit(),
-                                                    pool.catalyst_weight_mult,
+                                                    Some(active_tags),
                                                     3,
-                                                    rem_cap_cs,
+                                                    rem_cap_hs,
                                                     &key_to_state,
                                                     &pool.goal,
                                                 )
                                             {
-                                                push_stochastic(
-                                                    dist_cs,
+                                                let dominated_by_unsided = unsided_homog_dist
+                                                    .as_ref()
+                                                    .is_some_and(|u| u == &dist_hs);
+                                                if !dominated_by_unsided {
+                                                    push_stochastic(
+                                                    dist_hs,
                                                     &[
-                                                        (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                        (CraftCurrency::OmenHomogenisingExalt, 1.0),
                                                         (side_omen, 1.0),
-                                                        (CraftCurrency::Catalyst(cat_kind), 20.0),
                                                         (orb, 1.0),
                                                     ],
-                                                    format!("catalysing_{s_slug}_{c_slug}_{slug}"),
+                                                    format!("homogenising_{s_slug}_{slug}"),
+                                                    format!("Omen of Homogenising + {s_en} + {en}"),
+                                                    format!("Предзн. однородного + {s_ru} + {ru}"),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                                }
+                                            } else {
+                                                truncated = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Omen of Sinistral Exaltation (Prefix only; only non-dominated when suffixes are also open).
+                                if p_cnt < 3 && s_cnt < 3 {
+                                    let rem_cap = dist_cap(states.len());
+                                    if let Some(dist_p) = cat.add_one_mod_distribution_bounded(
+                                        key,
+                                        Some(AffixSlot::Prefix),
+                                        min_ilvl,
+                                        None,
+                                        3,
+                                        rem_cap,
+                                        &key_to_state,
+                                        &pool.goal,
+                                    ) {
+                                        push_stochastic(
+                                            dist_p,
+                                            &[(CraftCurrency::OmenSinistralExalt, 1.0), (orb, 1.0)],
+                                            format!("sinistral_{slug}"),
+                                            format!("Omen of Sinistral Exaltation + {en}"),
+                                            format!("Предзн. левого возвышения + {ru}"),
+                                            &mut states,
+                                            &mut key_to_state,
+                                            &mut heaps,
+                                            &mut truncated,
+                                            &cat.affix_defs,
+                                        );
+                                    } else {
+                                        truncated = true;
+                                    }
+                                }
+
+                                // Omen of Dextral Exaltation (Suffix only; only non-dominated when prefixes are also open).
+                                if s_cnt < 3 && p_cnt < 3 {
+                                    let rem_cap = dist_cap(states.len());
+                                    if let Some(dist_s) = cat.add_one_mod_distribution_bounded(
+                                        key,
+                                        Some(AffixSlot::Suffix),
+                                        min_ilvl,
+                                        None,
+                                        3,
+                                        rem_cap,
+                                        &key_to_state,
+                                        &pool.goal,
+                                    ) {
+                                        push_stochastic(
+                                            dist_s,
+                                            &[(CraftCurrency::OmenDextralExalt, 1.0), (orb, 1.0)],
+                                            format!("dextral_{slug}"),
+                                            format!("Omen of Dextral Exaltation + {en}"),
+                                            format!("Предзн. правого возвышения + {ru}"),
+                                            &mut states,
+                                            &mut key_to_state,
+                                            &mut heaps,
+                                            &mut truncated,
+                                            &cat.affix_defs,
+                                        );
+                                    } else {
+                                        truncated = true;
+                                    }
+                                }
+
+                                // Plain Exalt.
+                                let rem_cap = dist_cap(states.len());
+                                if let Some(dist) = cat.add_one_mod_distribution_bounded(
+                                    key,
+                                    None,
+                                    min_ilvl,
+                                    None,
+                                    3,
+                                    rem_cap,
+                                    &key_to_state,
+                                    &pool.goal,
+                                ) {
+                                    push_stochastic(
+                                        dist,
+                                        &[(orb, 1.0)],
+                                        slug.to_owned(),
+                                        en.to_owned(),
+                                        ru.to_owned(),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                        &cat.affix_defs,
+                                    );
+                                } else {
+                                    truncated = true;
+                                }
+
+                                // Omen of Catalysing Exaltation (Rings & Amulets; consumes 20x Breach Catalyst)
+                                // + stacked `Sinistral` / `Dextral Exaltation` when both sides are open.
+                                if pool.allow_catalysing
+                                    && pool.catalyst_weight_mult > 1.0
+                                    && !cat.active_catalysts.is_empty()
+                                {
+                                    for &cat_kind in &cat.active_catalysts {
+                                        let (c_en, c_ru) = cat_kind.names();
+                                        let c_slug = cat_kind.slug().replace('-', "_");
+                                        let rem_cap_c = dist_cap(states.len());
+                                        if let Some(dist_cat) = cat
+                                            .add_one_mod_distribution_weighted_bounded(
+                                                key,
+                                                None,
+                                                min_ilvl,
+                                                None,
+                                                cat_kind.tag_bit(),
+                                                pool.catalyst_weight_mult,
+                                                3,
+                                                rem_cap_c,
+                                                &key_to_state,
+                                                &pool.goal,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                dist_cat,
+                                                &[
+                                                    (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                    (CraftCurrency::Catalyst(cat_kind), 20.0),
+                                                    (orb, 1.0),
+                                                ],
+                                                format!("catalysing_{c_slug}_{slug}"),
+                                                format!(
+                                                    "Omen of Catalysing Exaltation + 20x {c_en} + {en}"
+                                                ),
+                                                format!(
+                                                    "Предзн. катализируемого возвышения + 20× {c_ru} + {ru}"
+                                                ),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else {
+                                            truncated = true;
+                                        }
+
+                                        if p_cnt < 3 && s_cnt < 3 {
+                                            let side_specs = [
+                                                (
+                                                    AffixSlot::Prefix,
+                                                    CraftCurrency::OmenSinistralExalt,
+                                                    "sinistral",
+                                                    "Sinistral Exaltation",
+                                                    "левого возвышения",
+                                                ),
+                                                (
+                                                    AffixSlot::Suffix,
+                                                    CraftCurrency::OmenDextralExalt,
+                                                    "dextral",
+                                                    "Dextral Exaltation",
+                                                    "правого возвышения",
+                                                ),
+                                            ];
+                                            for (side_slot, side_omen, s_slug, s_en, s_ru) in
+                                                side_specs
+                                            {
+                                                if !cat.has_std_tag_on_side(
+                                                    side_slot,
+                                                    cat_kind.tag_bit(),
+                                                ) {
+                                                    continue;
+                                                }
+                                                let rem_cap_cs = dist_cap(states.len());
+                                                if let Some(dist_cs) = cat
+                                                    .add_one_mod_distribution_weighted_bounded(
+                                                        key,
+                                                        Some(side_slot),
+                                                        min_ilvl,
+                                                        None,
+                                                        cat_kind.tag_bit(),
+                                                        pool.catalyst_weight_mult,
+                                                        3,
+                                                        rem_cap_cs,
+                                                        &key_to_state,
+                                                        &pool.goal,
+                                                    )
+                                                {
+                                                    push_stochastic(
+                                                        dist_cs,
+                                                        &[
+                                                            (
+                                                                CraftCurrency::OmenCatalysingExalt,
+                                                                1.0,
+                                                            ),
+                                                            (side_omen, 1.0),
+                                                            (
+                                                                CraftCurrency::Catalyst(cat_kind),
+                                                                20.0,
+                                                            ),
+                                                            (orb, 1.0),
+                                                        ],
+                                                        format!(
+                                                            "catalysing_{s_slug}_{c_slug}_{slug}"
+                                                        ),
+                                                        format!(
+                                                            "Omen of Catalysing + {s_en} + 20x {c_en} + {en}"
+                                                        ),
+                                                        format!(
+                                                            "Предзн. катализируемого + {s_ru} + 20× {c_ru} + {ru}"
+                                                        ),
+                                                        &mut states,
+                                                        &mut key_to_state,
+                                                        &mut heaps,
+                                                        &mut truncated,
+                                                        &cat.affix_defs,
+                                                    );
+                                                } else {
+                                                    truncated = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 6. Phase 1 Abyssal Desecration (Apply Bone -> `PendingDesecrate(side, bone, lich)`):
+                        //    - Bone tiers: `Gnawed` (ilvl <= 64), `Preserved` (any ilvl), `Ancient` (min_mod_level 40).
+                        //    - Mark of the Abyssal Lord: deterministically replaces ONLY the Mark slot!
+                        //    - `< 6` mods: 50/50 Prefix/Suffix if both sides open, or forced side via Necromancy / full side.
+                        //    - `6` mods: removes 1 random non-fractured mod (or on Necromancy side) & places Pending on that side.
+                        //    - Optional Lich Omen (`Sovereign` / `Liege` / `Blackblooded`) paid on Bone application.
+                        if pool.allow_desecration && !cat.has_desecrated(key) {
+                            let mut bone_modes: Vec<(BoneTier, CraftCurrency, &str, &str, &str)> =
+                                Vec::with_capacity(3);
+                            if pool.item_ilvl <= 64 {
+                                bone_modes.push((
+                                    BoneTier::Gnawed,
+                                    CraftCurrency::GnawedBone,
+                                    "gnawed_bone",
+                                    "Gnawed Abyssal Bone",
+                                    "Обглоданная кость Бездны",
+                                ));
+                            }
+                            bone_modes.push((
+                                BoneTier::Preserved,
+                                CraftCurrency::AbyssalBone,
+                                "preserved_bone",
+                                "Preserved Abyssal Bone",
+                                "Сохранившаяся кость Бездны",
+                            ));
+                            if emit_ancient_bone && !defer_ancient_to_pass2 {
+                                bone_modes.push((
+                                    BoneTier::Ancient,
+                                    CraftCurrency::AncientBone,
+                                    "ancient_bone",
+                                    "Ancient Abyssal Bone",
+                                    "Древняя кость Бездны",
+                                ));
+                            } else if defer_ancient_to_pass2 {
+                                state_pending_extra[sid as usize] = true;
+                                if !lao_mode {
+                                    pass2_rare_extra.push((root_idx, sid));
+                                }
+                            }
+
+                            let mut lich_modes: Vec<(
+                                LichTarget,
+                                Option<CraftCurrency>,
+                                &str,
+                                &str,
+                                &str,
+                            )> = Vec::with_capacity(4);
+                            lich_modes.push((LichTarget::None, None, "", "", ""));
+                            if pool.allow_lich_omens {
+                                let all_liches = [
+                                    (
+                                        LichTarget::Ulaman,
+                                        CraftCurrency::OmenSovereign,
+                                        "sovereign_",
+                                        "Omen of the Sovereign + ",
+                                        "Предзн. владыки (Уламан) + ",
+                                    ),
+                                    (
+                                        LichTarget::Amanamu,
+                                        CraftCurrency::OmenLiege,
+                                        "liege_",
+                                        "Omen of the Liege + ",
+                                        "Предзн. сюзерена (Аманаму) + ",
+                                    ),
+                                    (
+                                        LichTarget::Kurgal,
+                                        CraftCurrency::OmenBlackblooded,
+                                        "blackblooded_",
+                                        "Omen of the Blackblooded + ",
+                                        "Предзн. чернокровного (Кургал) + ",
+                                    ),
+                                ];
+                                for (lt, cur_l, ls, le, lr) in all_liches {
+                                    if cat.has_lich_mods[lt as usize] {
+                                        lich_modes.push((lt, Some(cur_l), ls, le, lr));
+                                    }
+                                }
+                            }
+
+                            let removable_mark = cat.find_removable_mark(key);
+                            for &(bone, bone_cur, b_slug, b_en, b_ru) in &bone_modes {
+                                for &(lich, lich_cur_opt, l_slug, l_en, l_ru) in &lich_modes {
+                                    let Ok(pend_p) =
+                                        cat.intern_pending_desecrate(AffixSlot::Prefix, bone, lich)
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(pend_s) =
+                                        cat.intern_pending_desecrate(AffixSlot::Suffix, bone, lich)
+                                    else {
+                                        continue;
+                                    };
+                                    let pend_for = |sl: AffixSlot| match sl {
+                                        AffixSlot::Prefix => pend_p,
+                                        AffixSlot::Suffix => pend_s,
+                                    };
+
+                                    // Case 1: Mark of the Abyssal Lord -> deterministic replacement of ONLY the Mark slot!
+                                    if let Some((m_slot, m_idx)) = removable_mark {
+                                        if let Some(after_rm) = key.with_removed_slot(m_slot, m_idx)
+                                            && cat.has_desec_mods_for_side(
+                                                after_rm, m_slot, bone, lich,
+                                            )
+                                            && let Some(nk) =
+                                                after_rm.with_added_affix(m_slot, pend_for(m_slot))
+                                        {
+                                            let mut comps = Vec::with_capacity(2);
+                                            if let Some(lc) = lich_cur_opt {
+                                                comps.push((lc, 1.0));
+                                            }
+                                            comps.push((bone_cur, 1.0));
+                                            push_stochastic(
+                                                vec![(nk, 1.0)],
+                                                &comps,
+                                                format!("{l_slug}{b_slug}_consume_mark"),
+                                                format!(
+                                                    "{l_en}{b_en} (Consume Mark of the Abyssal Lord)"
+                                                ),
+                                                format!(
+                                                    "{l_ru}{b_ru} (Заменить Метку Владыки Бездны)"
+                                                ),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        }
+                                        continue;
+                                    }
+
+                                    // Case 2: `< 6` mods -> add `PendingDesecrate` into an open eligible side.
+                                    if open_slots > 0 {
+                                        let can_p = p_cnt < 3
+                                            && cat.has_desec_mods_for_side(
+                                                key,
+                                                AffixSlot::Prefix,
+                                                bone,
+                                                lich,
+                                            );
+                                        let can_s = s_cnt < 3
+                                            && cat.has_desec_mods_for_side(
+                                                key,
+                                                AffixSlot::Suffix,
+                                                bone,
+                                                lich,
+                                            );
+                                        // Plain Bone (+ optional Lich): 50/50 if both eligible sides open, else 100% open eligible side.
+                                        let mut plain_dist = Vec::with_capacity(2);
+                                        match (can_p, can_s) {
+                                            (true, true) => {
+                                                if let Some(nk) =
+                                                    key.with_added_affix(AffixSlot::Prefix, pend_p)
+                                                {
+                                                    plain_dist.push((nk, 0.5));
+                                                }
+                                                if let Some(nk) =
+                                                    key.with_added_affix(AffixSlot::Suffix, pend_s)
+                                                {
+                                                    plain_dist.push((nk, 0.5));
+                                                }
+                                            }
+                                            (true, false) => {
+                                                if let Some(nk) =
+                                                    key.with_added_affix(AffixSlot::Prefix, pend_p)
+                                                {
+                                                    plain_dist.push((nk, 1.0));
+                                                }
+                                            }
+                                            (false, true) => {
+                                                if let Some(nk) =
+                                                    key.with_added_affix(AffixSlot::Suffix, pend_s)
+                                                {
+                                                    plain_dist.push((nk, 1.0));
+                                                }
+                                            }
+                                            (false, false) => {}
+                                        }
+                                        if !plain_dist.is_empty() {
+                                            let mut comps = Vec::with_capacity(2);
+                                            if let Some(lc) = lich_cur_opt {
+                                                comps.push((lc, 1.0));
+                                            }
+                                            comps.push((bone_cur, 1.0));
+                                            push_stochastic(
+                                                plain_dist,
+                                                &comps,
+                                                format!("{l_slug}{b_slug}"),
+                                                format!("{l_en}{b_en}"),
+                                                format!("{l_ru}{b_ru}"),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        }
+
+                                        // Sinistral / Dextral Necromancy (only non-dominated when BOTH eligible sides are open).
+                                        if can_p && can_s {
+                                            if let Some(nk) =
+                                                key.with_added_affix(AffixSlot::Prefix, pend_p)
+                                            {
+                                                let mut comps = Vec::with_capacity(3);
+                                                comps.push((
+                                                    CraftCurrency::OmenSinistralNecromancy,
+                                                    1.0,
+                                                ));
+                                                if let Some(lc) = lich_cur_opt {
+                                                    comps.push((lc, 1.0));
+                                                }
+                                                comps.push((bone_cur, 1.0));
+                                                push_stochastic(
+                                                    vec![(nk, 1.0)],
+                                                    &comps,
                                                     format!(
-                                                        "Omen of Catalysing + {s_en} + 20x {c_en} + {en}"
+                                                        "sinistral_necromancy_{l_slug}{b_slug}"
                                                     ),
                                                     format!(
-                                                        "Предзн. катализируемого + {s_ru} + 20× {c_ru} + {ru}"
+                                                        "Omen of Sinistral Necromancy + {l_en}{b_en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. левой некромантии + {l_ru}{b_ru}"
                                                     ),
                                                     &mut states,
                                                     &mut key_to_state,
@@ -12090,257 +13959,127 @@ fn build_wand_craft_graph_core(
                                                     &mut truncated,
                                                     &cat.affix_defs,
                                                 );
-                                            } else {
-                                                truncated = true;
+                                            }
+                                            if let Some(nk) =
+                                                key.with_added_affix(AffixSlot::Suffix, pend_s)
+                                            {
+                                                let mut comps = Vec::with_capacity(3);
+                                                comps.push((
+                                                    CraftCurrency::OmenDextralNecromancy,
+                                                    1.0,
+                                                ));
+                                                if let Some(lc) = lich_cur_opt {
+                                                    comps.push((lc, 1.0));
+                                                }
+                                                comps.push((bone_cur, 1.0));
+                                                push_stochastic(
+                                                    vec![(nk, 1.0)],
+                                                    &comps,
+                                                    format!("dextral_necromancy_{l_slug}{b_slug}"),
+                                                    format!(
+                                                        "Omen of Dextral Necromancy + {l_en}{b_en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. правой некромантии + {l_ru}{b_ru}"
+                                                    ),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
                                             }
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                                    } else if !rem_all.is_empty() {
+                                        // Case 3: Full 6-mod Rare -> removes 1 random non-fractured mod
+                                        // and places `PendingDesecrate` on that freed side!
+                                        let build_replace_dist =
+                                            |slots: &[(AffixSlot, usize)]| -> Vec<(ItemKey, f64)> {
+                                                if slots.is_empty() {
+                                                    return Vec::new();
+                                                }
+                                                let pr = 1.0 / (slots.len() as f64);
+                                                let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                                                for &(sl, idx) in slots {
+                                                    if let Some(after_rm) =
+                                                        key.with_removed_slot(sl, idx)
+                                                        && cat.has_desec_mods_for_side(
+                                                            after_rm, sl, bone, lich,
+                                                        )
+                                                        && let Some(nk) = after_rm
+                                                            .with_added_affix(sl, pend_for(sl))
+                                                    {
+                                                        *acc.entry(nk).or_insert(0.0) += pr;
+                                                    }
+                                                }
+                                                normalize_dist(acc)
+                                            };
 
-                    // 6. Phase 1 Abyssal Desecration (Apply Bone -> `PendingDesecrate(side, bone, lich)`):
-                    //    - Bone tiers: `Gnawed` (ilvl <= 64), `Preserved` (any ilvl), `Ancient` (min_mod_level 40).
-                    //    - Mark of the Abyssal Lord: deterministically replaces ONLY the Mark slot!
-                    //    - `< 6` mods: 50/50 Prefix/Suffix if both sides open, or forced side via Necromancy / full side.
-                    //    - `6` mods: removes 1 random non-fractured mod (or on Necromancy side) & places Pending on that side.
-                    //    - Optional Lich Omen (`Sovereign` / `Liege` / `Blackblooded`) paid on Bone application.
-                    if pool.allow_desecration && !cat.has_desecrated(key) {
-                        let mut bone_modes: Vec<(BoneTier, CraftCurrency, &str, &str, &str)> =
-                            Vec::with_capacity(3);
-                        if pool.item_ilvl <= 64 {
-                            bone_modes.push((
-                                BoneTier::Gnawed,
-                                CraftCurrency::GnawedBone,
-                                "gnawed_bone",
-                                "Gnawed Abyssal Bone",
-                                "Обглоданная кость Бездны",
-                            ));
-                        }
-                        bone_modes.push((
-                            BoneTier::Preserved,
-                            CraftCurrency::AbyssalBone,
-                            "preserved_bone",
-                            "Preserved Abyssal Bone",
-                            "Сохранившаяся кость Бездны",
-                        ));
-                        if emit_ancient_bone && !defer_ancient_to_pass2 {
-                            bone_modes.push((
-                                BoneTier::Ancient,
-                                CraftCurrency::AncientBone,
-                                "ancient_bone",
-                                "Ancient Abyssal Bone",
-                                "Древняя кость Бездны",
-                            ));
-                        } else if defer_ancient_to_pass2 {
-                            state_pending_extra[sid as usize] = true;
-                            if !lao_mode {
-                                pass2_rare_extra.push((root_idx, sid));
-                            }
-                        }
-
-                        let mut lich_modes: Vec<(
-                            LichTarget,
-                            Option<CraftCurrency>,
-                            &str,
-                            &str,
-                            &str,
-                        )> = Vec::with_capacity(4);
-                        lich_modes.push((LichTarget::None, None, "", "", ""));
-                        if pool.allow_lich_omens {
-                            let all_liches = [
-                                (
-                                    LichTarget::Ulaman,
-                                    CraftCurrency::OmenSovereign,
-                                    "sovereign_",
-                                    "Omen of the Sovereign + ",
-                                    "Предзн. владыки (Уламан) + ",
-                                ),
-                                (
-                                    LichTarget::Amanamu,
-                                    CraftCurrency::OmenLiege,
-                                    "liege_",
-                                    "Omen of the Liege + ",
-                                    "Предзн. сюзерена (Аманаму) + ",
-                                ),
-                                (
-                                    LichTarget::Kurgal,
-                                    CraftCurrency::OmenBlackblooded,
-                                    "blackblooded_",
-                                    "Omen of the Blackblooded + ",
-                                    "Предзн. чернокровного (Кургал) + ",
-                                ),
-                            ];
-                            for (lt, cur_l, ls, le, lr) in all_liches {
-                                if cat.has_lich_mods[lt as usize] {
-                                    lich_modes.push((lt, Some(cur_l), ls, le, lr));
-                                }
-                            }
-                        }
-
-                        let removable_mark = cat.find_removable_mark(key);
-                        for &(bone, bone_cur, b_slug, b_en, b_ru) in &bone_modes {
-                            for &(lich, lich_cur_opt, l_slug, l_en, l_ru) in &lich_modes {
-                                let Ok(pend_p) =
-                                    cat.intern_pending_desecrate(AffixSlot::Prefix, bone, lich)
-                                else {
-                                    continue;
-                                };
-                                let Ok(pend_s) =
-                                    cat.intern_pending_desecrate(AffixSlot::Suffix, bone, lich)
-                                else {
-                                    continue;
-                                };
-                                let pend_for = |sl: AffixSlot| match sl {
-                                    AffixSlot::Prefix => pend_p,
-                                    AffixSlot::Suffix => pend_s,
-                                };
-
-                                // Case 1: Mark of the Abyssal Lord -> deterministic replacement of ONLY the Mark slot!
-                                if let Some((m_slot, m_idx)) = removable_mark {
-                                    if let Some(after_rm) = key.with_removed_slot(m_slot, m_idx)
-                                        && cat.has_desec_mods_for_side(after_rm, m_slot, bone, lich)
-                                        && let Some(nk) =
-                                            after_rm.with_added_affix(m_slot, pend_for(m_slot))
-                                    {
-                                        let mut comps = Vec::with_capacity(2);
+                                        let mut comps_plain = Vec::with_capacity(2);
                                         if let Some(lc) = lich_cur_opt {
-                                            comps.push((lc, 1.0));
+                                            comps_plain.push((lc, 1.0));
                                         }
-                                        comps.push((bone_cur, 1.0));
+                                        comps_plain.push((bone_cur, 1.0));
                                         push_stochastic(
-                                            vec![(nk, 1.0)],
-                                            &comps,
-                                            format!("{l_slug}{b_slug}_consume_mark"),
-                                            format!(
-                                                "{l_en}{b_en} (Consume Mark of the Abyssal Lord)"
-                                            ),
-                                            format!("{l_ru}{b_ru} (Заменить Метку Владыки Бездны)"),
+                                            build_replace_dist(&rem_all),
+                                            &comps_plain,
+                                            format!("{l_slug}{b_slug}_replace6"),
+                                            format!("{l_en}{b_en} (Replace 1 of 6 mods)"),
+                                            format!("{l_ru}{b_ru} (Замена 1 из 6 модов)"),
                                             &mut states,
                                             &mut key_to_state,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
                                         );
-                                    }
-                                    continue;
-                                }
 
-                                // Case 2: `< 6` mods -> add `PendingDesecrate` into an open eligible side.
-                                if open_slots > 0 {
-                                    let can_p = p_cnt < 3
-                                        && cat.has_desec_mods_for_side(
-                                            key,
-                                            AffixSlot::Prefix,
-                                            bone,
-                                            lich,
-                                        );
-                                    let can_s = s_cnt < 3
-                                        && cat.has_desec_mods_for_side(
-                                            key,
-                                            AffixSlot::Suffix,
-                                            bone,
-                                            lich,
-                                        );
-                                    // Plain Bone (+ optional Lich): 50/50 if both eligible sides open, else 100% open eligible side.
-                                    let mut plain_dist = Vec::with_capacity(2);
-                                    match (can_p, can_s) {
-                                        (true, true) => {
-                                            if let Some(nk) =
-                                                key.with_added_affix(AffixSlot::Prefix, pend_p)
-                                            {
-                                                plain_dist.push((nk, 0.5));
-                                            }
-                                            if let Some(nk) =
-                                                key.with_added_affix(AffixSlot::Suffix, pend_s)
-                                            {
-                                                plain_dist.push((nk, 0.5));
-                                            }
-                                        }
-                                        (true, false) => {
-                                            if let Some(nk) =
-                                                key.with_added_affix(AffixSlot::Prefix, pend_p)
-                                            {
-                                                plain_dist.push((nk, 1.0));
-                                            }
-                                        }
-                                        (false, true) => {
-                                            if let Some(nk) =
-                                                key.with_added_affix(AffixSlot::Suffix, pend_s)
-                                            {
-                                                plain_dist.push((nk, 1.0));
-                                            }
-                                        }
-                                        (false, false) => {}
-                                    }
-                                    if !plain_dist.is_empty() {
-                                        let mut comps = Vec::with_capacity(2);
-                                        if let Some(lc) = lich_cur_opt {
-                                            comps.push((lc, 1.0));
-                                        }
-                                        comps.push((bone_cur, 1.0));
-                                        push_stochastic(
-                                            plain_dist,
-                                            &comps,
-                                            format!("{l_slug}{b_slug}"),
-                                            format!("{l_en}{b_en}"),
-                                            format!("{l_ru}{b_ru}"),
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        );
-                                    }
-
-                                    // Sinistral / Dextral Necromancy (only non-dominated when BOTH eligible sides are open).
-                                    if can_p && can_s {
-                                        if let Some(nk) =
-                                            key.with_added_affix(AffixSlot::Prefix, pend_p)
-                                        {
-                                            let mut comps = Vec::with_capacity(3);
-                                            comps.push((
+                                        if !rem_p.is_empty() && !rem_s.is_empty() {
+                                            let mut comps_sin = Vec::with_capacity(3);
+                                            comps_sin.push((
                                                 CraftCurrency::OmenSinistralNecromancy,
                                                 1.0,
                                             ));
                                             if let Some(lc) = lich_cur_opt {
-                                                comps.push((lc, 1.0));
+                                                comps_sin.push((lc, 1.0));
                                             }
-                                            comps.push((bone_cur, 1.0));
+                                            comps_sin.push((bone_cur, 1.0));
                                             push_stochastic(
-                                                vec![(nk, 1.0)],
-                                                &comps,
-                                                format!("sinistral_necromancy_{l_slug}{b_slug}"),
+                                                build_replace_dist(&rem_p),
+                                                &comps_sin,
                                                 format!(
-                                                    "Omen of Sinistral Necromancy + {l_en}{b_en}"
+                                                    "sinistral_necromancy_{l_slug}{b_slug}_replace6"
                                                 ),
-                                                format!("Предзн. левой некромантии + {l_ru}{b_ru}"),
+                                                format!(
+                                                    "Omen of Sinistral Necromancy + {l_en}{b_en} (Replace Prefix)"
+                                                ),
+                                                format!(
+                                                    "Предзн. левой некромантии + {l_ru}{b_ru} (Замена префикса)"
+                                                ),
                                                 &mut states,
                                                 &mut key_to_state,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
                                             );
-                                        }
-                                        if let Some(nk) =
-                                            key.with_added_affix(AffixSlot::Suffix, pend_s)
-                                        {
-                                            let mut comps = Vec::with_capacity(3);
-                                            comps.push((CraftCurrency::OmenDextralNecromancy, 1.0));
+
+                                            let mut comps_dex = Vec::with_capacity(3);
+                                            comps_dex
+                                                .push((CraftCurrency::OmenDextralNecromancy, 1.0));
                                             if let Some(lc) = lich_cur_opt {
-                                                comps.push((lc, 1.0));
+                                                comps_dex.push((lc, 1.0));
                                             }
-                                            comps.push((bone_cur, 1.0));
+                                            comps_dex.push((bone_cur, 1.0));
                                             push_stochastic(
-                                                vec![(nk, 1.0)],
-                                                &comps,
-                                                format!("dextral_necromancy_{l_slug}{b_slug}"),
+                                                build_replace_dist(&rem_s),
+                                                &comps_dex,
                                                 format!(
-                                                    "Omen of Dextral Necromancy + {l_en}{b_en}"
+                                                    "dextral_necromancy_{l_slug}{b_slug}_replace6"
                                                 ),
                                                 format!(
-                                                    "Предзн. правой некромантии + {l_ru}{b_ru}"
+                                                    "Omen of Dextral Necromancy + {l_en}{b_en} (Replace Suffix)"
+                                                ),
+                                                format!(
+                                                    "Предзн. правой некромантии + {l_ru}{b_ru} (Замена суффикса)"
                                                 ),
                                                 &mut states,
                                                 &mut key_to_state,
@@ -12350,276 +14089,404 @@ fn build_wand_craft_graph_core(
                                             );
                                         }
                                     }
-                                } else if !rem_all.is_empty() {
-                                    // Case 3: Full 6-mod Rare -> removes 1 random non-fractured mod
-                                    // and places `PendingDesecrate` on that freed side!
-                                    let build_replace_dist =
-                                        |slots: &[(AffixSlot, usize)]| -> Vec<(ItemKey, f64)> {
-                                            if slots.is_empty() {
-                                                return Vec::new();
+                                }
+                            }
+                        }
+
+                        // 7. Chaos family (Perfect 50 -> Greater 35 -> Standard 0):
+                        //    Emit `Omen of Whittling` FIRST and independently for the `min_ilvl` slot(s)
+                        //    (preserving ties), then reuse those distributions when building wider
+                        //    `Sinistral`/`Dextral` Erasure and `Plain` Chaos rows. Overflowing
+                        //    `max_outcomes` or `max_states` on a non-Whittling slot NEVER drops Whittling!
+                        if !rem_all.is_empty() {
+                            let chaos_tiers = [
+                                (
+                                    CraftCurrency::PerfectChaos,
+                                    pool.perfect_exalt_min_ilvl,
+                                    "perfect_chaos",
+                                    "Perfect Chaos Orb",
+                                    "Совершенная сфера хаоса",
+                                ),
+                                (
+                                    CraftCurrency::GreaterChaos,
+                                    pool.greater_exalt_min_ilvl,
+                                    "greater_chaos",
+                                    "Greater Chaos Orb",
+                                    "Великая сфера хаоса",
+                                ),
+                                (
+                                    CraftCurrency::Chaos,
+                                    0u8,
+                                    "chaos",
+                                    "Chaos Orb",
+                                    "Сфера хаоса",
+                                ),
+                            ];
+                            let whit_slots = cat.whittling_removable_slots(key);
+                            let use_whit =
+                                !whit_slots.is_empty() && whit_slots.len() < rem_all.len();
+                            let use_side_erasure = !rem_p.is_empty() && !rem_s.is_empty();
+                            // Stacked `Omen of Whittling + Sinistral/Dextral Erasure`:
+                            // side-scoped lowest-ilvl check (immune to unknown `ilvl == 0` sentinel on
+                            // the opposite side!), strictly dominance-pruned whenever its removable
+                            // slot set equals plain `sinistral/dextral_erasure` / `chaos` OR equals
+                            // unfiltered `whittling` (checking exact cost ordering!).
+                            let whit_prefix_slots =
+                                cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Prefix));
+                            let whit_suffix_slots =
+                                cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Suffix));
+                            let dominated_by_sinistral_plain = whit_prefix_slots.len()
+                                == rem_p.len()
+                                && pool.prices.omen_whittling >= 0.0;
+                            let dominated_by_global_sinistral = use_whit
+                                && whit_prefix_slots == whit_slots
+                                && pool.prices.omen_sinistral_erasure >= 0.0;
+                            let use_whit_sinistral = !whit_prefix_slots.is_empty()
+                                && !dominated_by_sinistral_plain
+                                && !dominated_by_global_sinistral;
+                            let dominated_by_dextral_plain = whit_suffix_slots.len() == rem_s.len()
+                                && pool.prices.omen_whittling >= 0.0;
+                            let dominated_by_global_dextral = use_whit
+                                && whit_suffix_slots == whit_slots
+                                && pool.prices.omen_dextral_erasure >= 0.0;
+                            let use_whit_dextral = !whit_suffix_slots.is_empty()
+                                && !dominated_by_dextral_plain
+                                && !dominated_by_global_dextral;
+                            let m_chaos_now = AdmissibleHeuristic::missing_new_mods_lb(
+                                &pool.goal,
+                                key,
+                                &cat.affix_defs,
+                            );
+                            let chaos_opt_sink =
+                                heuristic.sink_for_rm(2, m_chaos_now.saturating_sub(1));
+
+                            let combine_slots =
+                                |entries: &[ChaosSlotDist],
+                                 pred: &dyn Fn(AffixSlot, usize) -> bool|
+                                 -> Vec<(ItemKey, f64)> {
+                                    let mut count = 0usize;
+                                    for &(sl, ix, _) in entries {
+                                        if pred(sl, ix) {
+                                            count += 1;
+                                        }
+                                    }
+                                    if count == 0 {
+                                        return Vec::new();
+                                    }
+                                    let p_rem = 1.0 / (count as f64);
+                                    let mut acc: HashMap<ItemKey, f64> = HashMap::new();
+                                    for (sl, ix, dist_slot) in entries {
+                                        if !pred(*sl, *ix) {
+                                            continue;
+                                        }
+                                        for &(nk, p_add) in dist_slot {
+                                            let contrib = p_rem * p_add;
+                                            if contrib > 0.0 {
+                                                *acc.entry(nk).or_insert(0.0) += contrib;
                                             }
-                                            let pr = 1.0 / (slots.len() as f64);
-                                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                                            for &(sl, idx) in slots {
-                                                if let Some(after_rm) =
-                                                    key.with_removed_slot(sl, idx)
-                                                    && cat.has_desec_mods_for_side(
-                                                        after_rm, sl, bone, lich,
-                                                    )
-                                                    && let Some(nk) =
-                                                        after_rm.with_added_affix(sl, pend_for(sl))
-                                                {
-                                                    *acc.entry(nk).or_insert(0.0) += pr;
+                                        }
+                                    }
+                                    normalize_dist(acc)
+                                };
+
+                            let chaos_batch_fits = |dist: &[(ItemKey, f64)],
+                                                    states_len: usize,
+                                                    key_to_state: &HashMap<ItemKey, u32>|
+                             -> bool {
+                                let cur_out = total_outcomes_cell.get();
+                                let rem_slots = config.max_states.saturating_sub(states_len);
+                                let mut known_cnt = 0usize;
+                                let mut unseen_cnt = 0usize;
+                                for &(nk, w) in dist {
+                                    if w <= 0.0 {
+                                        continue;
+                                    }
+                                    if pool.goal.is_satisfied(nk, &cat.affix_defs)
+                                        || key_to_state.contains_key(&nk)
+                                    {
+                                        known_cnt += 1;
+                                    } else {
+                                        unseen_cnt += 1;
+                                    }
+                                }
+                                if !has_hub && unseen_cnt > rem_slots {
+                                    return false;
+                                }
+                                let added_states = unseen_cnt.min(rem_slots);
+                                let hub_tail = usize::from(unseen_cnt > added_states);
+                                let added_outcomes = known_cnt
+                                    .saturating_add(added_states)
+                                    .saturating_add(hub_tail);
+                                let proj_states = states_len.saturating_add(added_states);
+                                let proj_outcomes = cur_out.saturating_add(added_outcomes);
+                                proj_states <= config.max_states
+                                    && proj_outcomes <= config.max_outcomes
+                                    && mem_ok_graph(proj_states, proj_outcomes)
+                            };
+
+                            // Step 7a: Compute, pre-check, and emit `Omen of Whittling` (+ stacked
+                            // `Whittling + Sinistral/Dextral Erasure`) across ALL Chaos tiers FIRST so
+                            // compact targeted Whittling is never starved by wide Plain Chaos / Erasure
+                            // from higher tiers under tight outcome or memory caps.
+                            let mut whit_union_slots: Vec<(AffixSlot, usize)> =
+                                Vec::with_capacity(6);
+                            if use_whit {
+                                for &s in &whit_slots {
+                                    if !whit_union_slots.contains(&s) {
+                                        whit_union_slots.push(s);
+                                    }
+                                }
+                            }
+                            if use_whit_sinistral {
+                                for &s in &whit_prefix_slots {
+                                    if !whit_union_slots.contains(&s) {
+                                        whit_union_slots.push(s);
+                                    }
+                                }
+                            }
+                            if use_whit_dextral {
+                                for &s in &whit_suffix_slots {
+                                    if !whit_union_slots.contains(&s) {
+                                        whit_union_slots.push(s);
+                                    }
+                                }
+                            }
+
+                            let mut tier_whit_cache: [Option<(Vec<ChaosSlotDist>, bool, bool)>; 3] =
+                                [None, None, None];
+                            if !whit_union_slots.is_empty() {
+                                for (t_idx, &(orb, min_ilvl, slug, en, ru)) in
+                                    chaos_tiers.iter().enumerate()
+                                {
+                                    if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
+                                        continue;
+                                    }
+                                    let rem_cap = dist_cap(states.len());
+                                    let mut whit_per_slot: Vec<ChaosSlotDist> =
+                                        Vec::with_capacity(whit_union_slots.len());
+                                    let mut whit_aborted_slots: Vec<(AffixSlot, usize)> =
+                                        Vec::with_capacity(whit_union_slots.len());
+                                    let mut whit_prefix_aborted = false;
+                                    let mut whit_suffix_aborted = false;
+                                    for &(slot, idx) in &whit_union_slots {
+                                        let Some(after_rm) = key.with_removed_slot(slot, idx)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(added) = cat.add_one_mod_distribution_bounded(
+                                            after_rm,
+                                            None,
+                                            min_ilvl,
+                                            None,
+                                            3,
+                                            rem_cap,
+                                            &key_to_state,
+                                            &pool.goal,
+                                        ) {
+                                            let dist_slot = if added.is_empty() {
+                                                vec![(after_rm, 1.0)]
+                                            } else {
+                                                added
+                                            };
+                                            whit_per_slot.push((slot, idx, dist_slot));
+                                        } else {
+                                            whit_aborted_slots.push((slot, idx));
+                                            chaos_truncated = true;
+                                            match slot {
+                                                AffixSlot::Prefix => whit_prefix_aborted = true,
+                                                AffixSlot::Suffix => whit_suffix_aborted = true,
+                                            }
+                                        }
+                                    }
+                                    let orb_price = pool.prices.unit_price(orb, pool);
+
+                                    if use_whit {
+                                        let any_aborted = whit_slots
+                                            .iter()
+                                            .any(|s| whit_aborted_slots.contains(s));
+                                        if !any_aborted {
+                                            let whit_dist =
+                                                combine_slots(&whit_per_slot, &|sl, ix| {
+                                                    whit_slots.contains(&(sl, ix))
+                                                });
+                                            if !whit_dist.is_empty()
+                                                && chaos_batch_fits(
+                                                    &whit_dist,
+                                                    states.len(),
+                                                    &key_to_state,
+                                                )
+                                            {
+                                                push_stochastic(
+                                                    whit_dist,
+                                                    &[
+                                                        (CraftCurrency::OmenWhittling, 1.0),
+                                                        (orb, 1.0),
+                                                    ],
+                                                    format!("whittling_{slug}"),
+                                                    format!("Omen of Whittling + {en}"),
+                                                    format!("Предзнаменование обтачивания + {ru}"),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            } else if !whit_dist.is_empty() {
+                                                chaos_truncated = true;
+                                                if heuristic.guidance_valid {
+                                                    let c = pool.prices.omen_whittling + orb_price;
+                                                    chaos_opt_trunc.push((c, chaos_opt_sink));
                                                 }
                                             }
-                                            normalize_dist(acc)
-                                        };
-
-                                    let mut comps_plain = Vec::with_capacity(2);
-                                    if let Some(lc) = lich_cur_opt {
-                                        comps_plain.push((lc, 1.0));
-                                    }
-                                    comps_plain.push((bone_cur, 1.0));
-                                    push_stochastic(
-                                        build_replace_dist(&rem_all),
-                                        &comps_plain,
-                                        format!("{l_slug}{b_slug}_replace6"),
-                                        format!("{l_en}{b_en} (Replace 1 of 6 mods)"),
-                                        format!("{l_ru}{b_ru} (Замена 1 из 6 модов)"),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
-                                        &cat.affix_defs,
-                                    );
-
-                                    if !rem_p.is_empty() && !rem_s.is_empty() {
-                                        let mut comps_sin = Vec::with_capacity(3);
-                                        comps_sin
-                                            .push((CraftCurrency::OmenSinistralNecromancy, 1.0));
-                                        if let Some(lc) = lich_cur_opt {
-                                            comps_sin.push((lc, 1.0));
+                                        } else if heuristic.guidance_valid {
+                                            let c = pool.prices.omen_whittling + orb_price;
+                                            chaos_opt_trunc.push((c, chaos_opt_sink));
                                         }
-                                        comps_sin.push((bone_cur, 1.0));
-                                        push_stochastic(
-                                            build_replace_dist(&rem_p),
-                                            &comps_sin,
-                                            format!(
-                                                "sinistral_necromancy_{l_slug}{b_slug}_replace6"
-                                            ),
-                                            format!(
-                                                "Omen of Sinistral Necromancy + {l_en}{b_en} (Replace Prefix)"
-                                            ),
-                                            format!(
-                                                "Предзн. левой некромантии + {l_ru}{b_ru} (Замена префикса)"
-                                            ),
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        );
+                                    }
 
-                                        let mut comps_dex = Vec::with_capacity(3);
-                                        comps_dex.push((CraftCurrency::OmenDextralNecromancy, 1.0));
-                                        if let Some(lc) = lich_cur_opt {
-                                            comps_dex.push((lc, 1.0));
+                                    if use_whit_sinistral {
+                                        let any_aborted = whit_prefix_slots
+                                            .iter()
+                                            .any(|s| whit_aborted_slots.contains(s));
+                                        let c_ws = pool.prices.omen_whittling
+                                            + pool.prices.omen_sinistral_erasure
+                                            + orb_price;
+                                        if !any_aborted {
+                                            let ws_dist =
+                                                combine_slots(&whit_per_slot, &|sl, ix| {
+                                                    whit_prefix_slots.contains(&(sl, ix))
+                                                });
+                                            if !ws_dist.is_empty()
+                                                && chaos_batch_fits(
+                                                    &ws_dist,
+                                                    states.len(),
+                                                    &key_to_state,
+                                                )
+                                            {
+                                                push_stochastic(
+                                                    ws_dist,
+                                                    &[
+                                                        (CraftCurrency::OmenWhittling, 1.0),
+                                                        (CraftCurrency::OmenSinistralErasure, 1.0),
+                                                        (orb, 1.0),
+                                                    ],
+                                                    format!("whittling_sinistral_{slug}"),
+                                                    format!(
+                                                        "Omen of Whittling + Sinistral Erasure + {en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. обтачивания + левого стирания + {ru}"
+                                                    ),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            } else if !ws_dist.is_empty() {
+                                                chaos_truncated = true;
+                                                if heuristic.guidance_valid {
+                                                    chaos_opt_trunc.push((c_ws, chaos_opt_sink));
+                                                }
+                                            }
+                                        } else if heuristic.guidance_valid {
+                                            chaos_opt_trunc.push((c_ws, chaos_opt_sink));
                                         }
-                                        comps_dex.push((bone_cur, 1.0));
-                                        push_stochastic(
-                                            build_replace_dist(&rem_s),
-                                            &comps_dex,
-                                            format!("dextral_necromancy_{l_slug}{b_slug}_replace6"),
-                                            format!(
-                                                "Omen of Dextral Necromancy + {l_en}{b_en} (Replace Suffix)"
-                                            ),
-                                            format!(
-                                                "Предзн. правой некромантии + {l_ru}{b_ru} (Замена суффикса)"
-                                            ),
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        );
                                     }
-                                }
-                            }
-                        }
-                    }
 
-                    // 7. Chaos family (Perfect 50 -> Greater 35 -> Standard 0):
-                    //    Emit `Omen of Whittling` FIRST and independently for the `min_ilvl` slot(s)
-                    //    (preserving ties), then reuse those distributions when building wider
-                    //    `Sinistral`/`Dextral` Erasure and `Plain` Chaos rows. Overflowing
-                    //    `max_outcomes` or `max_states` on a non-Whittling slot NEVER drops Whittling!
-                    if !rem_all.is_empty() {
-                        let chaos_tiers = [
-                            (
-                                CraftCurrency::PerfectChaos,
-                                pool.perfect_exalt_min_ilvl,
-                                "perfect_chaos",
-                                "Perfect Chaos Orb",
-                                "Совершенная сфера хаоса",
-                            ),
-                            (
-                                CraftCurrency::GreaterChaos,
-                                pool.greater_exalt_min_ilvl,
-                                "greater_chaos",
-                                "Greater Chaos Orb",
-                                "Великая сфера хаоса",
-                            ),
-                            (
-                                CraftCurrency::Chaos,
-                                0u8,
-                                "chaos",
-                                "Chaos Orb",
-                                "Сфера хаоса",
-                            ),
-                        ];
-                        let whit_slots = cat.whittling_removable_slots(key);
-                        let use_whit = !whit_slots.is_empty() && whit_slots.len() < rem_all.len();
-                        let use_side_erasure = !rem_p.is_empty() && !rem_s.is_empty();
-                        // Stacked `Omen of Whittling + Sinistral/Dextral Erasure`:
-                        // side-scoped lowest-ilvl check (immune to unknown `ilvl == 0` sentinel on
-                        // the opposite side!), strictly dominance-pruned whenever its removable
-                        // slot set equals plain `sinistral/dextral_erasure` / `chaos` OR equals
-                        // unfiltered `whittling` (checking exact cost ordering!).
-                        let whit_prefix_slots =
-                            cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Prefix));
-                        let whit_suffix_slots =
-                            cat.whittling_removable_slots_on_side(key, Some(AffixSlot::Suffix));
-                        let dominated_by_sinistral_plain = whit_prefix_slots.len() == rem_p.len()
-                            && pool.prices.omen_whittling >= 0.0;
-                        let dominated_by_global_sinistral = use_whit
-                            && whit_prefix_slots == whit_slots
-                            && pool.prices.omen_sinistral_erasure >= 0.0;
-                        let use_whit_sinistral = !whit_prefix_slots.is_empty()
-                            && !dominated_by_sinistral_plain
-                            && !dominated_by_global_sinistral;
-                        let dominated_by_dextral_plain = whit_suffix_slots.len() == rem_s.len()
-                            && pool.prices.omen_whittling >= 0.0;
-                        let dominated_by_global_dextral = use_whit
-                            && whit_suffix_slots == whit_slots
-                            && pool.prices.omen_dextral_erasure >= 0.0;
-                        let use_whit_dextral = !whit_suffix_slots.is_empty()
-                            && !dominated_by_dextral_plain
-                            && !dominated_by_global_dextral;
-                        let m_chaos_now = AdmissibleHeuristic::missing_new_mods_lb(
-                            &pool.goal,
-                            key,
-                            &cat.affix_defs,
-                        );
-                        let chaos_opt_sink =
-                            heuristic.sink_for_rm(2, m_chaos_now.saturating_sub(1));
-
-                        let combine_slots = |entries: &[ChaosSlotDist],
-                                             pred: &dyn Fn(AffixSlot, usize) -> bool|
-                         -> Vec<(ItemKey, f64)> {
-                            let mut count = 0usize;
-                            for &(sl, ix, _) in entries {
-                                if pred(sl, ix) {
-                                    count += 1;
-                                }
-                            }
-                            if count == 0 {
-                                return Vec::new();
-                            }
-                            let p_rem = 1.0 / (count as f64);
-                            let mut acc: HashMap<ItemKey, f64> = HashMap::new();
-                            for (sl, ix, dist_slot) in entries {
-                                if !pred(*sl, *ix) {
-                                    continue;
-                                }
-                                for &(nk, p_add) in dist_slot {
-                                    let contrib = p_rem * p_add;
-                                    if contrib > 0.0 {
-                                        *acc.entry(nk).or_insert(0.0) += contrib;
+                                    if use_whit_dextral {
+                                        let any_aborted = whit_suffix_slots
+                                            .iter()
+                                            .any(|s| whit_aborted_slots.contains(s));
+                                        let c_wd = pool.prices.omen_whittling
+                                            + pool.prices.omen_dextral_erasure
+                                            + orb_price;
+                                        if !any_aborted {
+                                            let wd_dist =
+                                                combine_slots(&whit_per_slot, &|sl, ix| {
+                                                    whit_suffix_slots.contains(&(sl, ix))
+                                                });
+                                            if !wd_dist.is_empty()
+                                                && chaos_batch_fits(
+                                                    &wd_dist,
+                                                    states.len(),
+                                                    &key_to_state,
+                                                )
+                                            {
+                                                push_stochastic(
+                                                    wd_dist,
+                                                    &[
+                                                        (CraftCurrency::OmenWhittling, 1.0),
+                                                        (CraftCurrency::OmenDextralErasure, 1.0),
+                                                        (orb, 1.0),
+                                                    ],
+                                                    format!("whittling_dextral_{slug}"),
+                                                    format!(
+                                                        "Omen of Whittling + Dextral Erasure + {en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. обтачивания + правого стирания + {ru}"
+                                                    ),
+                                                    &mut states,
+                                                    &mut key_to_state,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            } else if !wd_dist.is_empty() {
+                                                chaos_truncated = true;
+                                                if heuristic.guidance_valid {
+                                                    chaos_opt_trunc.push((c_wd, chaos_opt_sink));
+                                                }
+                                            }
+                                        } else if heuristic.guidance_valid {
+                                            chaos_opt_trunc.push((c_wd, chaos_opt_sink));
+                                        }
                                     }
-                                }
-                            }
-                            normalize_dist(acc)
-                        };
 
-                        let chaos_batch_fits = |dist: &[(ItemKey, f64)],
-                                                states_len: usize,
-                                                key_to_state: &HashMap<ItemKey, u32>|
-                         -> bool {
-                            let cur_out = total_outcomes_cell.get();
-                            let rem_slots = config.max_states.saturating_sub(states_len);
-                            let mut known_cnt = 0usize;
-                            let mut unseen_cnt = 0usize;
-                            for &(nk, w) in dist {
-                                if w <= 0.0 {
-                                    continue;
-                                }
-                                if pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                    || key_to_state.contains_key(&nk)
-                                {
-                                    known_cnt += 1;
-                                } else {
-                                    unseen_cnt += 1;
+                                    tier_whit_cache[t_idx] = Some((
+                                        whit_per_slot,
+                                        whit_prefix_aborted,
+                                        whit_suffix_aborted,
+                                    ));
                                 }
                             }
-                            if !has_hub && unseen_cnt > rem_slots {
-                                return false;
-                            }
-                            let added_states = unseen_cnt.min(rem_slots);
-                            let hub_tail = usize::from(unseen_cnt > added_states);
-                            let added_outcomes = known_cnt
-                                .saturating_add(added_states)
-                                .saturating_add(hub_tail);
-                            let proj_states = states_len.saturating_add(added_states);
-                            let proj_outcomes = cur_out.saturating_add(added_outcomes);
-                            proj_states <= config.max_states
-                                && proj_outcomes <= config.max_outcomes
-                                && mem_ok_graph(proj_states, proj_outcomes)
-                        };
 
-                        // Step 7a: Compute, pre-check, and emit `Omen of Whittling` (+ stacked
-                        // `Whittling + Sinistral/Dextral Erasure`) across ALL Chaos tiers FIRST so
-                        // compact targeted Whittling is never starved by wide Plain Chaos / Erasure
-                        // from higher tiers under tight outcome or memory caps.
-                        let mut whit_union_slots: Vec<(AffixSlot, usize)> = Vec::with_capacity(6);
-                        if use_whit {
-                            for &s in &whit_slots {
-                                if !whit_union_slots.contains(&s) {
-                                    whit_union_slots.push(s);
-                                }
-                            }
-                        }
-                        if use_whit_sinistral {
-                            for &s in &whit_prefix_slots {
-                                if !whit_union_slots.contains(&s) {
-                                    whit_union_slots.push(s);
-                                }
-                            }
-                        }
-                        if use_whit_dextral {
-                            for &s in &whit_suffix_slots {
-                                if !whit_union_slots.contains(&s) {
-                                    whit_union_slots.push(s);
-                                }
-                            }
-                        }
-
-                        let mut tier_whit_cache: [Option<(Vec<ChaosSlotDist>, bool, bool)>; 3] =
-                            [None, None, None];
-                        if !whit_union_slots.is_empty() {
-                            for (t_idx, &(orb, min_ilvl, slug, en, ru)) in
-                                chaos_tiers.iter().enumerate()
+                            for (t_idx, (orb, min_ilvl, slug, en, ru)) in
+                                chaos_tiers.into_iter().enumerate()
                             {
                                 if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
                                     continue;
                                 }
+                                let (mut per_slot, mut p_aborted, mut s_aborted) =
+                                    if let Some((cached, w_pref, w_suff)) =
+                                        tier_whit_cache[t_idx].take()
+                                    {
+                                        (cached, w_pref, w_suff)
+                                    } else {
+                                        (Vec::with_capacity(rem_all.len()), false, false)
+                                    };
+
+                                // Step 7b: Compute remaining non-Whittling slots (reusing `per_slot` for Whittling slots).
                                 let rem_cap = dist_cap(states.len());
-                                let mut whit_per_slot: Vec<ChaosSlotDist> =
-                                    Vec::with_capacity(whit_union_slots.len());
-                                let mut whit_aborted_slots: Vec<(AffixSlot, usize)> =
-                                    Vec::with_capacity(whit_union_slots.len());
-                                let mut whit_prefix_aborted = false;
-                                let mut whit_suffix_aborted = false;
-                                for &(slot, idx) in &whit_union_slots {
+                                for &(slot, idx) in &rem_all {
+                                    if whit_union_slots.contains(&(slot, idx)) {
+                                        continue;
+                                    }
+                                    let rem_out = config.max_outcomes.saturating_sub(
+                                        total_outcomes
+                                            + resolve_outcomes_added
+                                            + state_outcomes_cell.get()
+                                            + reveal_row_reserved,
+                                    );
+                                    if rem_out == 0 {
+                                        chaos_truncated = true;
+                                        match slot {
+                                            AffixSlot::Prefix => p_aborted = true,
+                                            AffixSlot::Suffix => s_aborted = true,
+                                        }
+                                        continue;
+                                    }
                                     let Some(after_rm) = key.with_removed_slot(slot, idx) else {
                                         continue;
                                     };
@@ -12638,344 +14505,432 @@ fn build_wand_craft_graph_core(
                                         } else {
                                             added
                                         };
-                                        whit_per_slot.push((slot, idx, dist_slot));
+                                        if dist_slot.len() > rem_out {
+                                            chaos_truncated = true;
+                                            match slot {
+                                                AffixSlot::Prefix => p_aborted = true,
+                                                AffixSlot::Suffix => s_aborted = true,
+                                            }
+                                        } else {
+                                            per_slot.push((slot, idx, dist_slot));
+                                        }
                                     } else {
-                                        whit_aborted_slots.push((slot, idx));
-                                        chaos_truncated = true;
-                                        match slot {
-                                            AffixSlot::Prefix => whit_prefix_aborted = true,
-                                            AffixSlot::Suffix => whit_suffix_aborted = true,
-                                        }
-                                    }
-                                }
-                                let orb_price = pool.prices.unit_price(orb, pool);
-
-                                if use_whit {
-                                    let any_aborted =
-                                        whit_slots.iter().any(|s| whit_aborted_slots.contains(s));
-                                    if !any_aborted {
-                                        let whit_dist = combine_slots(&whit_per_slot, &|sl, ix| {
-                                            whit_slots.contains(&(sl, ix))
-                                        });
-                                        if !whit_dist.is_empty()
-                                            && chaos_batch_fits(
-                                                &whit_dist,
-                                                states.len(),
-                                                &key_to_state,
-                                            )
-                                        {
-                                            push_stochastic(
-                                                whit_dist,
-                                                &[(CraftCurrency::OmenWhittling, 1.0), (orb, 1.0)],
-                                                format!("whittling_{slug}"),
-                                                format!("Omen of Whittling + {en}"),
-                                                format!("Предзнаменование обтачивания + {ru}"),
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
-                                            );
-                                        } else if !whit_dist.is_empty() {
-                                            chaos_truncated = true;
-                                            if heuristic.guidance_valid {
-                                                let c = pool.prices.omen_whittling + orb_price;
-                                                chaos_opt_trunc.push((c, chaos_opt_sink));
-                                            }
-                                        }
-                                    } else if heuristic.guidance_valid {
-                                        let c = pool.prices.omen_whittling + orb_price;
-                                        chaos_opt_trunc.push((c, chaos_opt_sink));
-                                    }
-                                }
-
-                                if use_whit_sinistral {
-                                    let any_aborted = whit_prefix_slots
-                                        .iter()
-                                        .any(|s| whit_aborted_slots.contains(s));
-                                    let c_ws = pool.prices.omen_whittling
-                                        + pool.prices.omen_sinistral_erasure
-                                        + orb_price;
-                                    if !any_aborted {
-                                        let ws_dist = combine_slots(&whit_per_slot, &|sl, ix| {
-                                            whit_prefix_slots.contains(&(sl, ix))
-                                        });
-                                        if !ws_dist.is_empty()
-                                            && chaos_batch_fits(
-                                                &ws_dist,
-                                                states.len(),
-                                                &key_to_state,
-                                            )
-                                        {
-                                            push_stochastic(
-                                                ws_dist,
-                                                &[
-                                                    (CraftCurrency::OmenWhittling, 1.0),
-                                                    (CraftCurrency::OmenSinistralErasure, 1.0),
-                                                    (orb, 1.0),
-                                                ],
-                                                format!("whittling_sinistral_{slug}"),
-                                                format!(
-                                                    "Omen of Whittling + Sinistral Erasure + {en}"
-                                                ),
-                                                format!(
-                                                    "Предзн. обтачивания + левого стирания + {ru}"
-                                                ),
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
-                                            );
-                                        } else if !ws_dist.is_empty() {
-                                            chaos_truncated = true;
-                                            if heuristic.guidance_valid {
-                                                chaos_opt_trunc.push((c_ws, chaos_opt_sink));
-                                            }
-                                        }
-                                    } else if heuristic.guidance_valid {
-                                        chaos_opt_trunc.push((c_ws, chaos_opt_sink));
-                                    }
-                                }
-
-                                if use_whit_dextral {
-                                    let any_aborted = whit_suffix_slots
-                                        .iter()
-                                        .any(|s| whit_aborted_slots.contains(s));
-                                    let c_wd = pool.prices.omen_whittling
-                                        + pool.prices.omen_dextral_erasure
-                                        + orb_price;
-                                    if !any_aborted {
-                                        let wd_dist = combine_slots(&whit_per_slot, &|sl, ix| {
-                                            whit_suffix_slots.contains(&(sl, ix))
-                                        });
-                                        if !wd_dist.is_empty()
-                                            && chaos_batch_fits(
-                                                &wd_dist,
-                                                states.len(),
-                                                &key_to_state,
-                                            )
-                                        {
-                                            push_stochastic(
-                                                wd_dist,
-                                                &[
-                                                    (CraftCurrency::OmenWhittling, 1.0),
-                                                    (CraftCurrency::OmenDextralErasure, 1.0),
-                                                    (orb, 1.0),
-                                                ],
-                                                format!("whittling_dextral_{slug}"),
-                                                format!(
-                                                    "Omen of Whittling + Dextral Erasure + {en}"
-                                                ),
-                                                format!(
-                                                    "Предзн. обтачивания + правого стирания + {ru}"
-                                                ),
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
-                                            );
-                                        } else if !wd_dist.is_empty() {
-                                            chaos_truncated = true;
-                                            if heuristic.guidance_valid {
-                                                chaos_opt_trunc.push((c_wd, chaos_opt_sink));
-                                            }
-                                        }
-                                    } else if heuristic.guidance_valid {
-                                        chaos_opt_trunc.push((c_wd, chaos_opt_sink));
-                                    }
-                                }
-
-                                tier_whit_cache[t_idx] =
-                                    Some((whit_per_slot, whit_prefix_aborted, whit_suffix_aborted));
-                            }
-                        }
-
-                        for (t_idx, (orb, min_ilvl, slug, en, ru)) in
-                            chaos_tiers.into_iter().enumerate()
-                        {
-                            if min_ilvl > 0 && pool.item_ilvl < min_ilvl {
-                                continue;
-                            }
-                            let (mut per_slot, mut p_aborted, mut s_aborted) =
-                                if let Some((cached, w_pref, w_suff)) =
-                                    tier_whit_cache[t_idx].take()
-                                {
-                                    (cached, w_pref, w_suff)
-                                } else {
-                                    (Vec::with_capacity(rem_all.len()), false, false)
-                                };
-
-                            // Step 7b: Compute remaining non-Whittling slots (reusing `per_slot` for Whittling slots).
-                            let rem_cap = dist_cap(states.len());
-                            for &(slot, idx) in &rem_all {
-                                if whit_union_slots.contains(&(slot, idx)) {
-                                    continue;
-                                }
-                                let rem_out = config.max_outcomes.saturating_sub(
-                                    total_outcomes
-                                        + resolve_outcomes_added
-                                        + state_outcomes_cell.get()
-                                        + reveal_row_reserved,
-                                );
-                                if rem_out == 0 {
-                                    chaos_truncated = true;
-                                    match slot {
-                                        AffixSlot::Prefix => p_aborted = true,
-                                        AffixSlot::Suffix => s_aborted = true,
-                                    }
-                                    continue;
-                                }
-                                let Some(after_rm) = key.with_removed_slot(slot, idx) else {
-                                    continue;
-                                };
-                                if let Some(added) = cat.add_one_mod_distribution_bounded(
-                                    after_rm,
-                                    None,
-                                    min_ilvl,
-                                    None,
-                                    3,
-                                    rem_cap,
-                                    &key_to_state,
-                                    &pool.goal,
-                                ) {
-                                    let dist_slot = if added.is_empty() {
-                                        vec![(after_rm, 1.0)]
-                                    } else {
-                                        added
-                                    };
-                                    if dist_slot.len() > rem_out {
                                         chaos_truncated = true;
                                         match slot {
                                             AffixSlot::Prefix => p_aborted = true,
                                             AffixSlot::Suffix => s_aborted = true,
                                         }
-                                    } else {
-                                        per_slot.push((slot, idx, dist_slot));
-                                    }
-                                } else {
-                                    chaos_truncated = true;
-                                    match slot {
-                                        AffixSlot::Prefix => p_aborted = true,
-                                        AffixSlot::Suffix => s_aborted = true,
                                     }
                                 }
-                            }
 
-                            let orb_price = pool.prices.unit_price(orb, pool);
-                            // Omen of Sinistral / Dextral Erasure + Chaos tier (only when both sides have removable mods).
-                            if use_side_erasure {
-                                if !p_aborted {
-                                    let se_dist =
-                                        combine_slots(&per_slot, &|sl, _| sl == AffixSlot::Prefix);
-                                    if !se_dist.is_empty()
-                                        && chaos_batch_fits(&se_dist, states.len(), &key_to_state)
+                                let orb_price = pool.prices.unit_price(orb, pool);
+                                // Omen of Sinistral / Dextral Erasure + Chaos tier (only when both sides have removable mods).
+                                if use_side_erasure {
+                                    if !p_aborted {
+                                        let se_dist = combine_slots(&per_slot, &|sl, _| {
+                                            sl == AffixSlot::Prefix
+                                        });
+                                        if !se_dist.is_empty()
+                                            && chaos_batch_fits(
+                                                &se_dist,
+                                                states.len(),
+                                                &key_to_state,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                se_dist,
+                                                &[
+                                                    (CraftCurrency::OmenSinistralErasure, 1.0),
+                                                    (orb, 1.0),
+                                                ],
+                                                format!("sinistral_erasure_{slug}"),
+                                                format!("Omen of Sinistral Erasure + {en}"),
+                                                format!("Предзн. левого стирания + {ru}"),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else if !se_dist.is_empty() {
+                                            chaos_truncated = true;
+                                            if heuristic.guidance_valid {
+                                                chaos_opt_trunc.push((
+                                                    pool.prices.omen_sinistral_erasure + orb_price,
+                                                    chaos_opt_sink,
+                                                ));
+                                            }
+                                        }
+                                    } else if heuristic.guidance_valid {
+                                        chaos_opt_trunc.push((
+                                            pool.prices.omen_sinistral_erasure + orb_price,
+                                            chaos_opt_sink,
+                                        ));
+                                    }
+
+                                    if !s_aborted {
+                                        let de_dist = combine_slots(&per_slot, &|sl, _| {
+                                            sl == AffixSlot::Suffix
+                                        });
+                                        if !de_dist.is_empty()
+                                            && chaos_batch_fits(
+                                                &de_dist,
+                                                states.len(),
+                                                &key_to_state,
+                                            )
+                                        {
+                                            push_stochastic(
+                                                de_dist,
+                                                &[
+                                                    (CraftCurrency::OmenDextralErasure, 1.0),
+                                                    (orb, 1.0),
+                                                ],
+                                                format!("dextral_erasure_{slug}"),
+                                                format!("Omen of Dextral Erasure + {en}"),
+                                                format!("Предзн. правого стирания + {ru}"),
+                                                &mut states,
+                                                &mut key_to_state,
+                                                &mut heaps,
+                                                &mut truncated,
+                                                &cat.affix_defs,
+                                            );
+                                        } else if !de_dist.is_empty() {
+                                            chaos_truncated = true;
+                                            if heuristic.guidance_valid {
+                                                chaos_opt_trunc.push((
+                                                    pool.prices.omen_dextral_erasure + orb_price,
+                                                    chaos_opt_sink,
+                                                ));
+                                            }
+                                        }
+                                    } else if heuristic.guidance_valid {
+                                        chaos_opt_trunc.push((
+                                            pool.prices.omen_dextral_erasure + orb_price,
+                                            chaos_opt_sink,
+                                        ));
+                                    }
+                                }
+
+                                // Plain Chaos tier.
+                                if !p_aborted && !s_aborted && !per_slot.is_empty() {
+                                    let chaos_dist = combine_slots(&per_slot, &|_, _| true);
+                                    if !chaos_dist.is_empty()
+                                        && chaos_batch_fits(
+                                            &chaos_dist,
+                                            states.len(),
+                                            &key_to_state,
+                                        )
                                     {
                                         push_stochastic(
-                                            se_dist,
-                                            &[
-                                                (CraftCurrency::OmenSinistralErasure, 1.0),
-                                                (orb, 1.0),
-                                            ],
-                                            format!("sinistral_erasure_{slug}"),
-                                            format!("Omen of Sinistral Erasure + {en}"),
-                                            format!("Предзн. левого стирания + {ru}"),
+                                            chaos_dist,
+                                            &[(orb, 1.0)],
+                                            slug.to_owned(),
+                                            en.to_owned(),
+                                            ru.to_owned(),
                                             &mut states,
                                             &mut key_to_state,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
                                         );
-                                    } else if !se_dist.is_empty() {
+                                    } else if !chaos_dist.is_empty() {
                                         chaos_truncated = true;
                                         if heuristic.guidance_valid {
-                                            chaos_opt_trunc.push((
-                                                pool.prices.omen_sinistral_erasure + orb_price,
-                                                chaos_opt_sink,
-                                            ));
+                                            chaos_opt_trunc.push((orb_price, chaos_opt_sink));
                                         }
                                     }
-                                } else if heuristic.guidance_valid {
-                                    chaos_opt_trunc.push((
-                                        pool.prices.omen_sinistral_erasure + orb_price,
-                                        chaos_opt_sink,
-                                    ));
-                                }
-
-                                if !s_aborted {
-                                    let de_dist =
-                                        combine_slots(&per_slot, &|sl, _| sl == AffixSlot::Suffix);
-                                    if !de_dist.is_empty()
-                                        && chaos_batch_fits(&de_dist, states.len(), &key_to_state)
-                                    {
-                                        push_stochastic(
-                                            de_dist,
-                                            &[(CraftCurrency::OmenDextralErasure, 1.0), (orb, 1.0)],
-                                            format!("dextral_erasure_{slug}"),
-                                            format!("Omen of Dextral Erasure + {en}"),
-                                            format!("Предзн. правого стирания + {ru}"),
-                                            &mut states,
-                                            &mut key_to_state,
-                                            &mut heaps,
-                                            &mut truncated,
-                                            &cat.affix_defs,
-                                        );
-                                    } else if !de_dist.is_empty() {
-                                        chaos_truncated = true;
-                                        if heuristic.guidance_valid {
-                                            chaos_opt_trunc.push((
-                                                pool.prices.omen_dextral_erasure + orb_price,
-                                                chaos_opt_sink,
-                                            ));
-                                        }
-                                    }
-                                } else if heuristic.guidance_valid {
-                                    chaos_opt_trunc.push((
-                                        pool.prices.omen_dextral_erasure + orb_price,
-                                        chaos_opt_sink,
-                                    ));
+                                } else if (p_aborted || s_aborted) && heuristic.guidance_valid {
+                                    chaos_opt_trunc.push((orb_price, chaos_opt_sink));
                                 }
                             }
+                        }
 
-                            // Plain Chaos tier.
-                            if !p_aborted && !s_aborted && !per_slot.is_empty() {
-                                let chaos_dist = combine_slots(&per_slot, &|_, _| true);
-                                if !chaos_dist.is_empty()
-                                    && chaos_batch_fits(&chaos_dist, states.len(), &key_to_state)
-                                {
+                        // 6b. `Omen of Putrefaction` (`OmenOnAbyssVeilAllAndCorrupt`):
+                        //     Preserves any Fractured mod(s) on their side, clears all non-fractured
+                        //     mods, fills remaining slots up to 3P + 3S with `Putrefaction` unrevealed
+                        //     normal-pool modifiers, and sets `CORRUPTED | HAS_UNREVEALED_DESECRATED`.
+                        if pool.allow_putrefaction
+                            && pool.allow_desecration
+                            && pool.prices.omen_putrefaction.is_finite()
+                            && pool.prices.omen_putrefaction > 0.0
+                            && pending_desec.is_none()
+                            && !cat.has_any_mark(key)
+                            && !cat.has_desecrated(key)
+                        {
+                            let (putr_bone_cur, putr_bone_ok) = if pool.item_ilvl <= 64
+                                && pool.prices.gnawed_bone.is_finite()
+                                && pool.prices.gnawed_bone >= 0.0
+                                && pool.prices.gnawed_bone < pool.prices.abyssal_bone
+                            {
+                                (CraftCurrency::GnawedBone, true)
+                            } else if pool.prices.abyssal_bone.is_finite()
+                                && pool.prices.abyssal_bone >= 0.0
+                            {
+                                (CraftCurrency::AbyssalBone, true)
+                            } else {
+                                (CraftCurrency::AbyssalBone, false)
+                            };
+                            if putr_bone_ok {
+                                let mut kept_p = [AffixId::EMPTY; 3];
+                                let mut kept_prefix_cnt = 0usize;
+                                for id in key.prefixes() {
+                                    if !id.is_empty() && cat.affix_defs[id.as_usize()].is_locked() {
+                                        kept_p[kept_prefix_cnt] = id;
+                                        kept_prefix_cnt += 1;
+                                    }
+                                }
+                                let mut kept_s = [AffixId::EMPTY; 3];
+                                let mut kept_suffix_cnt = 0usize;
+                                for id in key.suffixes() {
+                                    if !id.is_empty() && cat.affix_defs[id.as_usize()].is_locked() {
+                                        kept_s[kept_suffix_cnt] = id;
+                                        kept_suffix_cnt += 1;
+                                    }
+                                }
+                                let preserved_flags =
+                                    key.flags().set_rarity(Rarity::Rare).with_flag(
+                                        ItemFlags::HAS_FRACTURED,
+                                        kept_prefix_cnt + kept_suffix_cnt > 0,
+                                    );
+                                let preserved_key = ItemKey::new(kept_p, kept_s, preserved_flags);
+                                let add_p = cat.putrefaction_pending_slots_on_side(
+                                    preserved_key,
+                                    AffixSlot::Prefix,
+                                );
+                                let add_s = cat.putrefaction_pending_slots_on_side(
+                                    preserved_key,
+                                    AffixSlot::Suffix,
+                                );
+                                if add_p + add_s > 0 {
+                                    let pend_putr_p = cat.intern_pending_desecrate(
+                                        AffixSlot::Prefix,
+                                        BoneTier::Putrefaction,
+                                        LichTarget::None,
+                                    )?;
+                                    let pend_putr_s = cat.intern_pending_desecrate(
+                                        AffixSlot::Suffix,
+                                        BoneTier::Putrefaction,
+                                        LichTarget::None,
+                                    )?;
+                                    for slot in kept_p.iter_mut().skip(kept_prefix_cnt).take(add_p)
+                                    {
+                                        *slot = pend_putr_p;
+                                    }
+                                    for slot in kept_s.iter_mut().skip(kept_suffix_cnt).take(add_s)
+                                    {
+                                        *slot = pend_putr_s;
+                                    }
+                                    let putr_flags = preserved_flags
+                                        .with_flag(ItemFlags::CORRUPTED, true)
+                                        .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true);
+                                    let putr_key = ItemKey::new(kept_p, kept_s, putr_flags);
                                     push_stochastic(
-                                        chaos_dist,
-                                        &[(orb, 1.0)],
-                                        slug.to_owned(),
-                                        en.to_owned(),
-                                        ru.to_owned(),
+                                        vec![(putr_key, 1.0)],
+                                        &[
+                                            (CraftCurrency::OmenPutrefaction, 1.0),
+                                            (putr_bone_cur, 1.0),
+                                        ],
+                                        "putrefaction_desecrate".to_owned(),
+                                        "Omen of Putrefaction + Abyssal Bone".to_owned(),
+                                        "Предзнаменование разложения + Кость Бездны".to_owned(),
                                         &mut states,
                                         &mut key_to_state,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
                                     );
-                                } else if !chaos_dist.is_empty() {
-                                    chaos_truncated = true;
-                                    if heuristic.guidance_valid {
-                                        chaos_opt_trunc.push((orb_price, chaos_opt_sink));
-                                    }
                                 }
-                            } else if (p_aborted || s_aborted) && heuristic.guidance_valid {
-                                chaos_opt_trunc.push((orb_price, chaos_opt_sink));
                             }
                         }
-                    }
 
-                    // 8. Omen of Greater Exaltation (broad 2-mod action; deferred to Pass 2 / LAO* so
-                    //    single-mod routes reach GOAL without being starved by 2-mod junk pairs).
-                    if open_slots >= 2 {
-                        state_pending_broad[sid as usize] = true;
-                        if !lao_mode {
-                            pass2_broad.push((root_idx, sid));
+                        // 6c. Terminal Corruption Actions: `Omen of Sanctification` (`sanctify_divine`)
+                        //     and `Vaal Orb` / `Omen of Corruption` (`vaal_orb`, `corruption_vaal_orb`).
+                        let mut emit_terminal_corrupt_gamble =
+                            |p_hit: f64,
+                             comps: &[(CraftCurrency, f64)],
+                             id: String,
+                             name_en: String,
+                             name_ru: String,
+                             states: &mut Vec<ItemKey>,
+                             key_to_state: &mut HashMap<ItemKey, u32>,
+                             heaps: &mut Vec<RootFrontier>,
+                             truncated: &mut bool,
+                             affix_defs: &[AffixDef]| {
+                                if !(p_hit.is_finite() && p_hit > 0.0) {
+                                    return;
+                                }
+                                let p_goal = p_hit.clamp(0.0, 1.0);
+                                let p_brick = (1.0 - p_goal).max(0.0);
+                                let mut outcomes = Vec::with_capacity(2);
+                                let mut opt_outcomes_vec: Option<Vec<Outcome>> = None;
+                                outcomes.push(Outcome {
+                                    next_state: GOAL_STATE,
+                                    weight: p_goal,
+                                });
+                                if p_brick > 1e-12 {
+                                    let brick_key = key.with_flags(
+                                        key.flags().with_flag(ItemFlags::CORRUPTED, true),
+                                    );
+                                    let brick_sid = if let Some(&ex) = key_to_state.get(&brick_key)
+                                    {
+                                        Some(ex)
+                                    } else {
+                                        register_item_state(
+                                            brick_key,
+                                            root_idx,
+                                            states,
+                                            key_to_state,
+                                            heaps,
+                                            truncated,
+                                            affix_defs,
+                                            pass1_neural,
+                                        )
+                                    };
+                                    match brick_sid {
+                                        Some(bsid) => {
+                                            outcomes.push(Outcome {
+                                                next_state: bsid,
+                                                weight: p_brick,
+                                            });
+                                        }
+                                        None if has_hub => {
+                                            // Corrupted brick can only restart to HUB_MARKET_STATE anyway!
+                                            outcomes.push(Outcome {
+                                                next_state: HUB_MARKET_STATE,
+                                                weight: p_brick,
+                                            });
+                                            if heuristic.guidance_valid {
+                                                opt_outcomes_vec = Some(outcomes.clone());
+                                            }
+                                        }
+                                        None => {
+                                            if heuristic.guidance_valid {
+                                                let action_cost: f64 = comps
+                                                    .iter()
+                                                    .map(|&(c, q)| {
+                                                        pool.prices.unit_price(c, pool) * q
+                                                    })
+                                                    .sum();
+                                                local_opt_trunc
+                                                    .push((action_cost, encode_opt_sink(0)));
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                                let cur_out = total_outcomes_cell.get();
+                                let post_out = cur_out.saturating_add(outcomes.len());
+                                if !mem_ok_graph(states.len(), post_out) {
+                                    *truncated = true;
+                                    if heuristic.guidance_valid {
+                                        let action_cost: f64 = comps
+                                            .iter()
+                                            .map(|&(c, q)| pool.prices.unit_price(c, pool) * q)
+                                            .sum();
+                                        local_opt_trunc.push((action_cost, encode_opt_sink(0)));
+                                    }
+                                    return;
+                                }
+                                let cid = cur.intern(pool, comps, 0.0);
+                                state_outcomes_cell.set(state_outcomes_cell.get() + outcomes.len());
+                                total_outcomes_cell.set(post_out);
+                                acts.push(PendingAction {
+                                    kind: ActionKind::Stochastic,
+                                    currency_id: cid,
+                                    outcomes,
+                                    opt_outcomes: opt_outcomes_vec,
+                                    share_prev_outcomes: false,
+                                    meta: ActionMeta {
+                                        id,
+                                        name_en,
+                                        name_ru,
+                                        entry_offer_id: None,
+                                    },
+                                });
+                            };
+
+                        if pool.allow_sanctification
+                            && pool.prices.omen_sanctification.is_finite()
+                            && pool.prices.omen_sanctification > 0.0
+                            && pool.prices.divine.is_finite()
+                            && pool.prices.divine > 0.0
+                            && pending_desec.is_none()
+                            && !cat.has_any_mark(key)
+                        {
+                            let p_sanc = cat.sanctify_goal_probability(pool, key);
+                            if p_sanc > 0.0 {
+                                emit_terminal_corrupt_gamble(
+                                    p_sanc,
+                                    &[
+                                        (CraftCurrency::OmenSanctification, 1.0),
+                                        (CraftCurrency::Divine, 1.0),
+                                    ],
+                                    "sanctify_divine".to_owned(),
+                                    "Omen of Sanctification + Divine Orb".to_owned(),
+                                    "Предзнаменование освящения + Божественная сфера".to_owned(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                            }
                         }
-                    }
+
+                        if pool.allow_vaal
+                            && pool.prices.vaal_orb.is_finite()
+                            && pool.prices.vaal_orb > 0.0
+                            && pending_desec.is_none()
+                            && !rem_all.is_empty()
+                        {
+                            let p_reroll_goal = cat.vaal_reroll_goal_probability(pool, key);
+                            if p_reroll_goal > 0.0 {
+                                // Plain Vaal Orb on Rare: 3/4 preserve mods + corrupt, 1/4 reroll mods.
+                                emit_terminal_corrupt_gamble(
+                                    0.25 * p_reroll_goal,
+                                    &[(CraftCurrency::VaalOrb, 1.0)],
+                                    "vaal_orb".to_owned(),
+                                    "Vaal Orb".to_owned(),
+                                    "Сфера ваал".to_owned(),
+                                    &mut states,
+                                    &mut key_to_state,
+                                    &mut heaps,
+                                    &mut truncated,
+                                    &cat.affix_defs,
+                                );
+                                // Omen of Corruption + Vaal Orb: removes 1/4 do-nothing -> 2/3 preserve, 1/3 reroll.
+                                if pool.allow_legacy_omens
+                                    && pool.prices.omen_corruption.is_finite()
+                                    && pool.prices.omen_corruption > 0.0
+                                {
+                                    emit_terminal_corrupt_gamble(
+                                        (1.0 / 3.0) * p_reroll_goal,
+                                        &[
+                                            (CraftCurrency::OmenCorruption, 1.0),
+                                            (CraftCurrency::VaalOrb, 1.0),
+                                        ],
+                                        "corruption_vaal_orb".to_owned(),
+                                        "Omen of Corruption + Vaal Orb".to_owned(),
+                                        "Предзнаменование осквернения + Сфера ваал".to_owned(),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                        &cat.affix_defs,
+                                    );
+                                }
+                            }
+                        }
+
+                        // 8. Omen of Greater Exaltation (broad 2-mod action; deferred to Pass 2 / LAO* so
+                        //    single-mod routes reach GOAL without being starved by 2-mod junk pairs).
+                        if open_slots >= 2 {
+                            state_pending_broad[sid as usize] = true;
+                            if !lao_mode {
+                                pass2_broad.push((root_idx, sid));
+                            }
+                        }
+                    } // end `if !flags.is_corrupted()`
                 }
                 Rarity::Unique => {}
             }
@@ -13030,18 +14985,33 @@ fn build_wand_craft_graph_core(
             }
             if lock_enabled
                 && rarity == Rarity::Rare
-                && total_mods >= 2
                 && !flags.is_corrupted()
                 && !flags.is_mirrored()
             {
-                let (_, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
-                let pending_cnt = usize::from(pending_desec.is_some());
-                let useful_mods = total_mods.saturating_sub(usize::from(junk) + pending_cnt);
-                let high_value = useful_mods >= 3
-                    || (flags.has_fractured() && useful_mods >= 2)
-                    || (total_mods >= 5 && useful_mods >= 2);
-                if high_value {
-                    state_pending_lock[sid as usize] = true;
+                let state_has_lock_reset = has_blessed_reset
+                    || (has_divine_reset && total_mods > 0)
+                    || (has_light_reset && !cat.desecrated_removable_slots(key).is_empty());
+                if state_has_lock_reset {
+                    let (_, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+                    let pending_cnt = usize::from(pending_desec.is_some());
+                    let useful_mods = total_mods.saturating_sub(usize::from(junk) + pending_cnt);
+                    let has_special_lockable = item_actions[local_idx].iter().any(|pa| {
+                        matches!(
+                            pa.meta.id.as_str(),
+                            "sanctify_divine"
+                                | "vaal_orb"
+                                | "corruption_vaal_orb"
+                                | "fracturing_orb"
+                        )
+                    });
+                    let high_value = (total_mods >= 2
+                        && (useful_mods >= 3
+                            || (flags.has_fractured() && useful_mods >= 2)
+                            || (total_mods >= 4 && useful_mods >= 2)))
+                        || (has_special_lockable && useful_mods >= 1);
+                    if high_value {
+                        state_pending_lock[sid as usize] = true;
+                    }
                 }
             }
         }
@@ -13127,8 +15097,9 @@ fn build_wand_craft_graph_core(
             }
             state_pending_extra[sid as usize] = false;
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+            let prev_extra_act_len = item_actions[local_idx].len();
             let key = states[sid as usize];
-            if key.flags().rarity() != Rarity::Rare {
+            if key.flags().rarity() != Rarity::Rare || key.flags().is_corrupted() {
                 continue;
             }
             let p_cnt = key.prefix_count();
@@ -13671,6 +15642,29 @@ fn build_wand_craft_graph_core(
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
             }
+            // Re-arm incremental Lock preview generation if `extra_batch` added new lockable actions
+            // (e.g. `fracturing_orb`, `whittling_*`, `catalysing_*`, `homogenising_*`, `greater_annul`).
+            if lock_enabled
+                && lao_mode
+                && item_actions[local_idx][prev_extra_act_len..]
+                    .iter()
+                    .any(|pa| {
+                        pa.kind == ActionKind::Stochastic
+                            && pa.outcomes.len() >= 2
+                            && is_hinekora_previewable_action(&pa.meta.id)
+                    })
+                && is_state_lock_eligible(
+                    key,
+                    &item_actions[local_idx],
+                    &cat,
+                    pool,
+                    has_blessed_reset,
+                    has_divine_reset,
+                    has_light_reset,
+                )
+            {
+                state_pending_lock[sid as usize] = true;
+            }
         }
         if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut())
             && batch.len() <= neural_broad_buf.capacity()
@@ -13753,6 +15747,7 @@ fn build_wand_craft_graph_core(
             state_pending_broad[sid as usize] = false;
             let rem_cap = config.max_states.saturating_sub(states.len());
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+            let prev_broad_act_len = item_actions[local_idx].len();
             let key = states[sid as usize];
             let m_broad_now =
                 AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &cat.affix_defs);
@@ -14492,10 +16487,33 @@ fn build_wand_craft_graph_core(
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
             }
+            // Re-arm incremental Lock preview generation if `broad_batch` added new lockable actions
+            // (e.g. `greater_omen_*`, `greater_sinistral_*`, `greater_dextral_*`, stacked Greater Exalts).
+            if lock_enabled
+                && lao_mode
+                && item_actions[local_idx][prev_broad_act_len..]
+                    .iter()
+                    .any(|pa| {
+                        pa.kind == ActionKind::Stochastic
+                            && pa.outcomes.len() >= 2
+                            && is_hinekora_previewable_action(&pa.meta.id)
+                    })
+                && is_state_lock_eligible(
+                    key,
+                    &item_actions[local_idx],
+                    &cat,
+                    pool,
+                    has_blessed_reset,
+                    has_divine_reset,
+                    has_light_reset,
+                )
+            {
+                state_pending_lock[sid as usize] = true;
+            }
         }
 
         // Expand LAO*-requested Hinekora's Lock previews (only on states where `π_opt` selected Lock!).
-        if let (Some(lock_cid), Some(reset_cid)) = (lock_cid_opt, reset_cid_opt) {
+        if let Some(lock_cid) = lock_cid_opt {
             if lock_batch.len() > 1
                 && lock_batch.len() <= neural_lock_buf.capacity()
                 && let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut())
@@ -14531,163 +16549,37 @@ fn build_wand_craft_graph_core(
                     break;
                 }
                 state_pending_lock[sid as usize] = false;
-                let local_idx = (sid - FIRST_ITEM_STATE) as usize;
-                if local_idx >= item_actions.len() {
-                    continue;
-                }
-                let eligible_targets: Vec<(
-                    CurrencyId,
-                    Vec<Outcome>,
-                    bool,
-                    String,
-                    String,
-                    String,
-                )> = item_actions[local_idx]
-                    .iter()
-                    .filter(|pa| {
-                        pa.kind == ActionKind::Stochastic
-                            && pa.outcomes.len() >= 2
-                            && is_hinekora_previewable_action(&pa.meta.id)
-                    })
-                    .map(|pa| {
-                        (
-                            pa.currency_id,
-                            pa.outcomes.clone(),
-                            pa.opt_outcomes.is_some(),
-                            pa.meta.id.clone(),
-                            pa.meta.name_en.clone(),
-                            pa.meta.name_ru.clone(),
-                        )
-                    })
-                    .collect();
-                let mut any_lock_trunc = false;
-                for (act_cid, act_outcomes, had_opt_ov, act_id, act_en, act_ru) in eligible_targets
-                {
-                    if had_opt_ov {
-                        any_lock_trunc = true;
-                    }
-                    let mut unseen_previews = 0usize;
-                    let mut positive_outcomes = 0usize;
-                    for o in &act_outcomes {
-                        if o.weight > 0.0 {
-                            positive_outcomes += 1;
-                            if !preview_dedup.contains_key(&(sid, act_cid, o.next_state)) {
-                                unseen_previews += 1;
-                            }
-                        }
-                    }
-                    let projected_states = states.len().saturating_add(unseen_previews);
-                    let projected_outcomes = total_outcomes.saturating_add(
-                        unseen_previews
-                            .saturating_mul(2)
-                            .saturating_add(positive_outcomes),
-                    );
-                    if projected_states > config.max_states
-                        || projected_outcomes > config.max_outcomes
-                        || !mem_ok_graph(projected_states, projected_outcomes)
-                    {
-                        truncated = true;
-                        any_lock_trunc = true;
-                        continue;
-                    }
-                    let mut lock_outcomes: Vec<Outcome> = Vec::with_capacity(act_outcomes.len());
-                    for o in act_outcomes {
-                        if o.weight <= 0.0 {
-                            continue;
-                        }
-                        let preview_sid = if let Some(&existing_psid) =
-                            preview_dedup.get(&(sid, act_cid, o.next_state))
-                        {
-                            existing_psid
-                        } else {
-                            let psid = states.len() as u32;
-                            states.push(ItemKey::default());
-                            state_expanded.push(true);
-                            state_is_synthetic.push(true);
-                            state_root_idx.push(0);
-                            state_pending_extra.push(false);
-                            state_pending_broad.push(false);
-                            state_pending_lock.push(false);
-                            preview_dedup.insert((sid, act_cid, o.next_state), psid);
-                            let p_local = (psid - FIRST_ITEM_STATE) as usize;
-                            if item_actions.len() <= p_local {
-                                item_actions.resize_with(p_local + 1, Vec::new);
-                            }
-                            total_outcomes += 2;
-                            total_outcomes_cell.set(total_outcomes);
-                            item_actions[p_local] = vec![
-                                PendingAction {
-                                    kind: ActionKind::Stochastic,
-                                    currency_id: act_cid,
-                                    outcomes: vec![Outcome {
-                                        next_state: o.next_state,
-                                        weight: 1.0,
-                                    }],
-                                    opt_outcomes: None,
-                                    share_prev_outcomes: false,
-                                    meta: ActionMeta {
-                                        id: format!("lock_accept_{act_id}"),
-                                        name_en: format!("Accept Lock preview: {act_en}"),
-                                        name_ru: format!("Принять предпросмотр Пряди: {act_ru}"),
-                                        entry_offer_id: None,
-                                    },
-                                },
-                                PendingAction {
-                                    kind: ActionKind::Stochastic,
-                                    currency_id: reset_cid,
-                                    outcomes: vec![Outcome {
-                                        next_state: sid,
-                                        weight: 1.0,
-                                    }],
-                                    opt_outcomes: None,
-                                    share_prev_outcomes: false,
-                                    meta: ActionMeta {
-                                        id: "lock_reject_reset".to_owned(),
-                                        name_en: "Reject Lock preview & reset (Blessed Orb)"
-                                            .to_owned(),
-                                        name_ru:
-                                            "Отклонить предпросмотр Пряди и сбросить (Благодатная)"
-                                                .to_owned(),
-                                        entry_offer_id: None,
-                                    },
-                                },
-                            ];
-                            let (out_en, out_ru) =
-                                describe_item_state(&states, &cat.affix_labels, o.next_state);
-                            preview_state_meta.insert(
-                                psid,
-                                (
-                                    sid,
-                                    format!("Lock Preview ({act_en} → {out_en})"),
-                                    format!("Предпросмотр Пряди ({act_ru} → {out_ru})"),
-                                ),
-                            );
-                            psid
-                        };
-                        lock_outcomes.push(Outcome {
-                            next_state: preview_sid,
-                            weight: o.weight,
-                        });
-                    }
-                    if !lock_outcomes.is_empty() {
-                        total_outcomes += lock_outcomes.len();
-                        total_outcomes_cell.set(total_outcomes);
-                        item_actions[local_idx].push(PendingAction {
-                            kind: ActionKind::Stochastic,
-                            currency_id: lock_cid,
-                            outcomes: lock_outcomes,
-                            opt_outcomes: None,
-                            share_prev_outcomes: false,
-                            meta: ActionMeta {
-                                id: format!("hinekora_lock_{act_id}"),
-                                name_en: format!("Hinekora's Lock → preview {act_en}"),
-                                name_ru: format!("Прядь Хинекоры → предпросмотр {act_ru}"),
-                                entry_offer_id: None,
-                            },
-                        });
-                    }
-                }
+                let any_lock_trunc = expand_hinekora_lock_on_state(
+                    sid,
+                    LockExpandArgs {
+                        lock_cid,
+                        blessed_reset_cid_opt,
+                        divine_reset_cid_opt,
+                        light_reset_cid_opt,
+                        pool,
+                        config,
+                        cat: &cat,
+                        entry_outcomes: entry_outcomes_cell.get(),
+                        states: &mut states,
+                        key_to_state: &mut key_to_state,
+                        heaps: &mut heaps,
+                        state_expanded: &mut state_expanded,
+                        state_is_synthetic: &mut state_is_synthetic,
+                        state_root_idx: &mut state_root_idx,
+                        state_pending_extra: &mut state_pending_extra,
+                        state_pending_broad: &mut state_pending_broad,
+                        state_pending_lock: &mut state_pending_lock,
+                        item_actions: &mut item_actions,
+                        preview_dedup: &mut preview_dedup,
+                        joint_preview_dedup: &mut joint_preview_dedup,
+                        preview_state_meta: &mut preview_state_meta,
+                        total_outcomes: &mut total_outcomes,
+                        truncated: &mut truncated,
+                    },
+                );
+                total_outcomes_cell.set(total_outcomes);
                 if any_lock_trunc && heuristic.guidance_valid {
+                    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
                     push_opt_trunc(
                         &mut opt_truncated_placeholders,
                         local_idx,
@@ -15120,7 +17012,7 @@ fn build_wand_craft_graph_core(
     }
 
     // Salvage fallback mode only: expand Hinekora's Lock after classic two-pass loop.
-    if !lao_mode && let (Some(lock_cid), Some(reset_cid)) = (lock_cid_opt, reset_cid_opt) {
+    if !lao_mode && let Some(lock_cid) = lock_cid_opt {
         let item_state_limit = states.len();
         let mut lock_candidates: Vec<(u8, u8, u32)> = Vec::new();
         for (sid_usize, &key) in states
@@ -15137,15 +17029,29 @@ fn build_wand_craft_graph_core(
                 continue;
             }
             let total_mods = key.total_affix_count();
-            if total_mods < 2 {
+            let state_has_lock_reset = has_blessed_reset
+                || (has_divine_reset && total_mods > 0)
+                || (has_light_reset && !cat.desecrated_removable_slots(key).is_empty());
+            if !state_has_lock_reset {
                 continue;
             }
+            let local_idx = sid_usize - (FIRST_ITEM_STATE as usize);
+            let has_special_lockable = item_actions.get(local_idx).is_some_and(|acts| {
+                acts.iter().any(|pa| {
+                    matches!(
+                        pa.meta.id.as_str(),
+                        "sanctify_divine" | "vaal_orb" | "corruption_vaal_orb" | "fracturing_orb"
+                    )
+                })
+            });
             let (missing, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
             let pending_cnt = usize::from(cat.find_pending_desecrate(key).is_some());
             let useful_mods = total_mods.saturating_sub(usize::from(junk) + pending_cnt);
-            let high_value = useful_mods >= 3
-                || (fl.has_fractured() && useful_mods >= 2)
-                || (total_mods >= 5 && useful_mods >= 2);
+            let high_value = (total_mods >= 2
+                && (useful_mods >= 3
+                    || (fl.has_fractured() && useful_mods >= 2)
+                    || (total_mods >= 4 && useful_mods >= 2)))
+                || (has_special_lockable && useful_mods >= 1);
             if high_value {
                 lock_candidates.push((missing, junk, sid_usize as u32));
             }
@@ -15153,149 +17059,35 @@ fn build_wand_craft_graph_core(
         lock_candidates.sort_unstable();
 
         for (_, _, sid) in lock_candidates {
-            let local_idx = (sid - FIRST_ITEM_STATE) as usize;
-            if local_idx >= item_actions.len() {
-                continue;
-            }
-            let eligible_targets: Vec<(CurrencyId, Vec<Outcome>, String, String, String)> =
-                item_actions[local_idx]
-                    .iter()
-                    .filter(|pa| {
-                        pa.kind == ActionKind::Stochastic
-                            && pa.outcomes.len() >= 2
-                            && is_hinekora_previewable_action(&pa.meta.id)
-                    })
-                    .map(|pa| {
-                        (
-                            pa.currency_id,
-                            pa.outcomes.clone(),
-                            pa.meta.id.clone(),
-                            pa.meta.name_en.clone(),
-                            pa.meta.name_ru.clone(),
-                        )
-                    })
-                    .collect();
-
-            for (act_cid, act_outcomes, act_id, act_en, act_ru) in eligible_targets {
-                let mut unseen_previews = 0usize;
-                let mut positive_outcomes = 0usize;
-                for o in &act_outcomes {
-                    if o.weight > 0.0 {
-                        positive_outcomes += 1;
-                        if !preview_dedup.contains_key(&(sid, act_cid, o.next_state)) {
-                            unseen_previews += 1;
-                        }
-                    }
-                }
-                let projected_states = states.len().saturating_add(unseen_previews);
-                let projected_outcomes = total_outcomes.saturating_add(
-                    unseen_previews
-                        .saturating_mul(2)
-                        .saturating_add(positive_outcomes),
-                );
-                if projected_states > config.max_states
-                    || projected_outcomes > config.max_outcomes
-                    || !mem_ok_graph(projected_states, projected_outcomes)
-                {
-                    truncated = true;
-                    continue;
-                }
-                let mut lock_outcomes: Vec<Outcome> = Vec::with_capacity(act_outcomes.len());
-                for o in act_outcomes {
-                    if o.weight <= 0.0 {
-                        continue;
-                    }
-                    let preview_sid = if let Some(&existing_psid) =
-                        preview_dedup.get(&(sid, act_cid, o.next_state))
-                    {
-                        existing_psid
-                    } else {
-                        let psid = states.len() as u32;
-                        states.push(ItemKey::default());
-                        state_expanded.push(true);
-                        state_is_synthetic.push(true);
-                        state_root_idx.push(0);
-                        state_pending_extra.push(false);
-                        state_pending_broad.push(false);
-                        state_pending_lock.push(false);
-                        preview_dedup.insert((sid, act_cid, o.next_state), psid);
-                        let p_local = (psid - FIRST_ITEM_STATE) as usize;
-                        if item_actions.len() <= p_local {
-                            item_actions.resize_with(p_local + 1, Vec::new);
-                        }
-                        total_outcomes += 2;
-                        total_outcomes_cell.set(total_outcomes);
-                        item_actions[p_local] = vec![
-                            PendingAction {
-                                kind: ActionKind::Stochastic,
-                                currency_id: act_cid,
-                                outcomes: vec![Outcome {
-                                    next_state: o.next_state,
-                                    weight: 1.0,
-                                }],
-                                opt_outcomes: None,
-                                share_prev_outcomes: false,
-                                meta: ActionMeta {
-                                    id: format!("lock_accept_{act_id}"),
-                                    name_en: format!("Accept Lock preview: {act_en}"),
-                                    name_ru: format!("Принять предпросмотр Пряди: {act_ru}"),
-                                    entry_offer_id: None,
-                                },
-                            },
-                            PendingAction {
-                                kind: ActionKind::Stochastic,
-                                currency_id: reset_cid,
-                                outcomes: vec![Outcome {
-                                    next_state: sid,
-                                    weight: 1.0,
-                                }],
-                                opt_outcomes: None,
-                                share_prev_outcomes: false,
-                                meta: ActionMeta {
-                                    id: "lock_reject_reset".to_owned(),
-                                    name_en: "Reject Lock preview & reset (Blessed Orb)".to_owned(),
-                                    name_ru:
-                                        "Отклонить предпросмотр Пряди и сбросить (Благодатная)"
-                                            .to_owned(),
-                                    entry_offer_id: None,
-                                },
-                            },
-                        ];
-                        let (out_en, out_ru) =
-                            describe_item_state(&states, &cat.affix_labels, o.next_state);
-                        preview_state_meta.insert(
-                            psid,
-                            (
-                                sid,
-                                format!("Lock Preview ({act_en} → {out_en})"),
-                                format!("Предпросмотр Пряди ({act_ru} → {out_ru})"),
-                            ),
-                        );
-                        psid
-                    };
-                    lock_outcomes.push(Outcome {
-                        next_state: preview_sid,
-                        weight: o.weight,
-                    });
-                }
-                if !lock_outcomes.is_empty() {
-                    total_outcomes += lock_outcomes.len();
-                    total_outcomes_cell.set(total_outcomes);
-                    item_actions[local_idx].push(PendingAction {
-                        kind: ActionKind::Stochastic,
-                        currency_id: lock_cid,
-                        outcomes: lock_outcomes,
-                        opt_outcomes: None,
-                        share_prev_outcomes: false,
-                        meta: ActionMeta {
-                            id: format!("hinekora_lock_{act_id}"),
-                            name_en: format!("Hinekora's Lock → preview {act_en}"),
-                            name_ru: format!("Прядь Хинекоры → предпросмотр {act_ru}"),
-                            entry_offer_id: None,
-                        },
-                    });
-                }
-            }
+            let _ = expand_hinekora_lock_on_state(
+                sid,
+                LockExpandArgs {
+                    lock_cid,
+                    blessed_reset_cid_opt,
+                    divine_reset_cid_opt,
+                    light_reset_cid_opt,
+                    pool,
+                    config,
+                    cat: &cat,
+                    entry_outcomes: entry_outcomes_cell.get(),
+                    states: &mut states,
+                    key_to_state: &mut key_to_state,
+                    heaps: &mut heaps,
+                    state_expanded: &mut state_expanded,
+                    state_is_synthetic: &mut state_is_synthetic,
+                    state_root_idx: &mut state_root_idx,
+                    state_pending_extra: &mut state_pending_extra,
+                    state_pending_broad: &mut state_pending_broad,
+                    state_pending_lock: &mut state_pending_lock,
+                    item_actions: &mut item_actions,
+                    preview_dedup: &mut preview_dedup,
+                    joint_preview_dedup: &mut joint_preview_dedup,
+                    preview_state_meta: &mut preview_state_meta,
+                    total_outcomes: &mut total_outcomes,
+                    truncated: &mut truncated,
+                },
+            );
+            total_outcomes_cell.set(total_outcomes);
         }
     }
 
@@ -15547,20 +17339,606 @@ fn build_wand_craft_graph_core(
     })
 }
 
+struct LockExpandArgs<'a> {
+    lock_cid: CurrencyId,
+    blessed_reset_cid_opt: Option<CurrencyId>,
+    divine_reset_cid_opt: Option<CurrencyId>,
+    light_reset_cid_opt: Option<CurrencyId>,
+    pool: &'a CraftPool,
+    config: &'a CraftSolveConfig,
+    cat: &'a CanonicalCatalog,
+    entry_outcomes: usize,
+    states: &'a mut Vec<ItemKey>,
+    key_to_state: &'a mut HashMap<ItemKey, u32>,
+    heaps: &'a mut Vec<RootFrontier>,
+    state_expanded: &'a mut Vec<bool>,
+    state_is_synthetic: &'a mut Vec<bool>,
+    state_root_idx: &'a mut Vec<usize>,
+    state_pending_extra: &'a mut Vec<bool>,
+    state_pending_broad: &'a mut Vec<bool>,
+    state_pending_lock: &'a mut Vec<bool>,
+    item_actions: &'a mut Vec<Vec<PendingAction>>,
+    preview_dedup: &'a mut HashMap<(u32, CurrencyId, u32), u32>,
+    joint_preview_dedup: &'a mut HashMap<(u32, CurrencyId, u32, CurrencyId, u32), u32>,
+    preview_state_meta: &'a mut HashMap<u32, (u32, String, String)>,
+    total_outcomes: &'a mut usize,
+    truncated: &'a mut bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
+    let LockExpandArgs {
+        lock_cid,
+        blessed_reset_cid_opt,
+        divine_reset_cid_opt,
+        light_reset_cid_opt,
+        pool,
+        config,
+        cat,
+        entry_outcomes,
+        states,
+        key_to_state,
+        heaps,
+        state_expanded,
+        state_is_synthetic,
+        state_root_idx,
+        state_pending_extra,
+        state_pending_broad,
+        state_pending_lock,
+        item_actions,
+        preview_dedup,
+        joint_preview_dedup,
+        preview_state_meta,
+        total_outcomes,
+        truncated,
+    } = args;
+
+    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+    if local_idx >= item_actions.len() {
+        return false;
+    }
+    let key = states[sid as usize];
+    let flags = key.flags();
+    let root_idx = state_root_idx.get(sid as usize).copied().unwrap_or(0);
+    let mem_ok_lock = |n_st: usize, n_out: usize| -> bool {
+        mem_ok(
+            n_st,
+            n_out.saturating_add(entry_outcomes),
+            config.max_memory_bytes,
+        )
+    };
+
+    // 1. Build all legal PoE 2 Lock reject/reset actions for `sid`:
+    //    (a) `lock_reject_light_annul` -> real state WITHOUT the Desecrated mod (zero fake loops!)
+    //    (b) `lock_reject_reset` (Blessed Orb) -> `sid` (only when `has_rerollable_implicit`)
+    //    (c) `lock_reject_divine` (Divine Orb) -> `sid` (only when `!has_any_roll_bound`)
+    let mut reject_actions: Vec<PendingAction> = Vec::with_capacity(3);
+    let mut any_lock_trunc = false;
+
+    if let Some(light_cid) = light_reset_cid_opt {
+        let rem_desec = cat.desecrated_removable_slots(key);
+        if !rem_desec.is_empty() {
+            let pd = 1.0 / (rem_desec.len() as f64);
+            let mut acc: BTreeMap<u128, (ItemKey, f64)> = BTreeMap::new();
+            for &(slot, idx) in &rem_desec {
+                if let Some(raw_nk) = key.with_removed_slot(slot, idx) {
+                    let nk = cat.sync_item_flags(raw_nk);
+                    acc.entry(nk.raw()).or_insert((nk, 0.0)).1 += pd;
+                }
+            }
+            let mut row = OutcomeRowBuilder::with_capacity(acc.len());
+            let mut sum_w = 0.0f64;
+            let mut light_ok = true;
+            for (_, (nk, w)) in acc {
+                if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                    row.push(GOAL_STATE, w);
+                    sum_w += w;
+                } else if let Some(&ex_sid) = key_to_state.get(&nk) {
+                    row.push(ex_sid, w);
+                    sum_w += w;
+                } else if states.len() < config.max_states
+                    && mem_ok_lock(states.len().saturating_add(1), *total_outcomes)
+                {
+                    let nsid = states.len() as u32;
+                    states.push(nk);
+                    key_to_state.insert(nk, nsid);
+                    state_expanded.push(false);
+                    state_is_synthetic.push(false);
+                    state_root_idx.push(root_idx);
+                    state_pending_extra.push(false);
+                    state_pending_broad.push(false);
+                    state_pending_lock.push(false);
+                    let (missing, junk) = goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
+                    if heaps.len() <= root_idx {
+                        heaps.resize_with(root_idx + 1, BinaryHeap::new);
+                    }
+                    heaps[root_idx].push(Reverse((missing, junk, 0, nsid)));
+                    row.push(nsid, w);
+                    sum_w += w;
+                } else {
+                    *truncated = true;
+                    any_lock_trunc = true;
+                    light_ok = false;
+                    break;
+                }
+            }
+            if light_ok && sum_w > 0.0 {
+                let mut light_outcomes = row.into_vec();
+                for o in &mut light_outcomes {
+                    o.weight /= sum_w;
+                }
+                if !light_outcomes.is_empty() {
+                    reject_actions.push(PendingAction {
+                        kind: ActionKind::Stochastic,
+                        currency_id: light_cid,
+                        outcomes: light_outcomes,
+                        opt_outcomes: None,
+                        share_prev_outcomes: false,
+                        meta: ActionMeta {
+                            id: "lock_reject_light_annul".to_owned(),
+                            name_en: "Reject Lock preview & reset (Omen of Light + Annul)"
+                                .to_owned(),
+                            name_ru:
+                                "Отклонить предпросмотр Пряди и сбросить (Предзн. света + Отмена)"
+                                    .to_owned(),
+                            entry_offer_id: None,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(blessed_cid) = blessed_reset_cid_opt {
+        reject_actions.push(PendingAction {
+            kind: ActionKind::Stochastic,
+            currency_id: blessed_cid,
+            outcomes: vec![Outcome {
+                next_state: sid,
+                weight: 1.0,
+            }],
+            opt_outcomes: None,
+            share_prev_outcomes: false,
+            meta: ActionMeta {
+                id: "lock_reject_reset".to_owned(),
+                name_en: "Reject Lock preview & reset (Blessed Orb)".to_owned(),
+                name_ru: "Отклонить предпросмотр Пряди и сбросить (Благодатная)".to_owned(),
+                entry_offer_id: None,
+            },
+        });
+    }
+
+    if let Some(divine_cid) = divine_reset_cid_opt
+        && matches!(flags.rarity(), Rarity::Rare | Rarity::Magic)
+        && !flags.is_corrupted()
+        && key.total_affix_count() > 0
+    {
+        reject_actions.push(PendingAction {
+            kind: ActionKind::Stochastic,
+            currency_id: divine_cid,
+            outcomes: vec![Outcome {
+                next_state: sid,
+                weight: 1.0,
+            }],
+            opt_outcomes: None,
+            share_prev_outcomes: false,
+            meta: ActionMeta {
+                id: "lock_reject_divine".to_owned(),
+                name_en: "Reject Lock preview & reset (Divine Orb)".to_owned(),
+                name_ru: "Отклонить предпросмотр Пряди и сбросить (Божественная)".to_owned(),
+                entry_offer_id: None,
+            },
+        });
+    }
+
+    if reject_actions.is_empty() {
+        return any_lock_trunc;
+    }
+    let reject_outcomes_total: usize = reject_actions.iter().map(|a| a.outcomes.len()).sum();
+
+    // 2. Collect all stochastic previewable actions (`>= 2` outcomes) already emitted on `sid`,
+    //    plus existing Lock action IDs so incremental re-runs after `extra_batch` / `broad_batch`
+    //    never duplicate single or joint Lock previews.
+    let existing_lock_ids: HashSet<String> = item_actions[local_idx]
+        .iter()
+        .filter(|pa| {
+            pa.meta.id.starts_with("hinekora_lock_") || pa.meta.id.starts_with("lock_joint_")
+        })
+        .map(|pa| pa.meta.id.clone())
+        .collect();
+    let eligible_targets: Vec<(CurrencyId, Vec<Outcome>, bool, String, String, String)> =
+        item_actions[local_idx]
+            .iter()
+            .filter(|pa| {
+                pa.kind == ActionKind::Stochastic
+                    && pa.outcomes.len() >= 2
+                    && is_hinekora_previewable_action(&pa.meta.id)
+            })
+            .map(|pa| {
+                (
+                    pa.currency_id,
+                    pa.outcomes.clone(),
+                    pa.opt_outcomes.is_some(),
+                    pa.meta.id.clone(),
+                    pa.meta.name_en.clone(),
+                    pa.meta.name_ru.clone(),
+                )
+            })
+            .collect();
+
+    // 3. Emit single-action Hinekora's Lock previews (skipping already-emitted ones).
+    for (act_cid, act_outcomes, had_opt_ov, act_id, act_en, act_ru) in &eligible_targets {
+        let single_lock_id = format!("hinekora_lock_{act_id}");
+        if existing_lock_ids.contains(&single_lock_id) {
+            continue;
+        }
+        if *had_opt_ov {
+            any_lock_trunc = true;
+        }
+        let mut unseen_previews = 0usize;
+        let mut positive_outcomes = 0usize;
+        for o in act_outcomes {
+            if o.weight > 0.0 {
+                positive_outcomes += 1;
+                if !preview_dedup.contains_key(&(sid, *act_cid, o.next_state)) {
+                    unseen_previews += 1;
+                }
+            }
+        }
+        let projected_states = states.len().saturating_add(unseen_previews);
+        let projected_outcomes = (*total_outcomes).saturating_add(
+            unseen_previews
+                .saturating_mul(1 + reject_outcomes_total)
+                .saturating_add(positive_outcomes),
+        );
+        if projected_states > config.max_states
+            || projected_outcomes > config.max_outcomes
+            || !mem_ok_lock(projected_states, projected_outcomes)
+        {
+            *truncated = true;
+            any_lock_trunc = true;
+            continue;
+        }
+        let mut lock_outcomes: Vec<Outcome> = Vec::with_capacity(act_outcomes.len());
+        for o in act_outcomes {
+            if o.weight <= 0.0 {
+                continue;
+            }
+            let preview_sid = if let Some(&existing_psid) =
+                preview_dedup.get(&(sid, *act_cid, o.next_state))
+            {
+                existing_psid
+            } else {
+                let psid = states.len() as u32;
+                states.push(ItemKey::default());
+                state_expanded.push(true);
+                state_is_synthetic.push(true);
+                state_root_idx.push(0);
+                state_pending_extra.push(false);
+                state_pending_broad.push(false);
+                state_pending_lock.push(false);
+                preview_dedup.insert((sid, *act_cid, o.next_state), psid);
+                let p_local = (psid - FIRST_ITEM_STATE) as usize;
+                if item_actions.len() <= p_local {
+                    item_actions.resize_with(p_local + 1, Vec::new);
+                }
+                *total_outcomes += 1 + reject_outcomes_total;
+                let mut p_acts = Vec::with_capacity(1 + reject_actions.len());
+                p_acts.push(PendingAction {
+                    kind: ActionKind::Stochastic,
+                    currency_id: *act_cid,
+                    outcomes: vec![Outcome {
+                        next_state: o.next_state,
+                        weight: 1.0,
+                    }],
+                    opt_outcomes: None,
+                    share_prev_outcomes: false,
+                    meta: ActionMeta {
+                        id: format!("lock_accept_{act_id}"),
+                        name_en: format!("Accept Lock preview: {act_en}"),
+                        name_ru: format!("Принять предпросмотр Пряди: {act_ru}"),
+                        entry_offer_id: None,
+                    },
+                });
+                p_acts.extend(reject_actions.iter().cloned());
+                item_actions[p_local] = p_acts;
+                let (out_en, out_ru) = describe_item_state(states, &cat.affix_labels, o.next_state);
+                preview_state_meta.insert(
+                    psid,
+                    (
+                        sid,
+                        format!("Lock Preview ({act_en} → {out_en})"),
+                        format!("Предпросмотр Пряди ({act_ru} → {out_ru})"),
+                    ),
+                );
+                psid
+            };
+            lock_outcomes.push(Outcome {
+                next_state: preview_sid,
+                weight: o.weight,
+            });
+        }
+        if !lock_outcomes.is_empty() {
+            *total_outcomes += lock_outcomes.len();
+            item_actions[local_idx].push(PendingAction {
+                kind: ActionKind::Stochastic,
+                currency_id: lock_cid,
+                outcomes: lock_outcomes,
+                opt_outcomes: None,
+                share_prev_outcomes: false,
+                meta: ActionMeta {
+                    id: single_lock_id,
+                    name_en: format!("Hinekora's Lock → preview {act_en}"),
+                    name_ru: format!("Прядь Хинекоры → предпросмотр {act_ru}"),
+                    entry_offer_id: None,
+                },
+            });
+        }
+    }
+
+    // 4. Emit exact bounded Joint 2-Action Lock Previews for high-complementarity pairs:
+    //    - `(fracturing_orb, annul | sinistral_annul | dextral_annul | light_annul)`
+    //    - `(sanctify_divine, vaal_orb | corruption_vaal_orb)`
+    //    Pays `hinekoras_lock` once -> synthetic joint preview state -> player chooses
+    //    `lock_accept_{act_a}`, `lock_accept_{act_b}`, or any legal `lock_reject_*` reset.
+    if eligible_targets.len() >= 2 {
+        let mut joint_pairs: Vec<(usize, usize)> = Vec::with_capacity(6);
+        let frac_idx = eligible_targets
+            .iter()
+            .position(|t| t.3 == "fracturing_orb");
+        if let Some(fi) = frac_idx {
+            for (bi, t) in eligible_targets.iter().enumerate() {
+                if matches!(
+                    t.3.as_str(),
+                    "annul" | "sinistral_annul" | "dextral_annul" | "light_annul"
+                ) {
+                    joint_pairs.push((fi, bi));
+                }
+            }
+        }
+        let sanct_idx = eligible_targets
+            .iter()
+            .position(|t| t.3 == "sanctify_divine");
+        if let Some(si) = sanct_idx {
+            for (vi, t) in eligible_targets.iter().enumerate() {
+                if matches!(t.3.as_str(), "vaal_orb" | "corruption_vaal_orb") {
+                    joint_pairs.push((si, vi));
+                }
+            }
+        }
+
+        for (ia, ib) in joint_pairs {
+            let (cid_a, ref outs_a, had_ov_a, ref id_a, ref en_a, ref ru_a) = eligible_targets[ia];
+            let (cid_b, ref outs_b, had_ov_b, ref id_b, ref en_b, ref ru_b) = eligible_targets[ib];
+            let joint_lock_id = format!("lock_joint_{id_a}__or__{id_b}");
+            if existing_lock_ids.contains(&joint_lock_id) {
+                continue;
+            }
+            if had_ov_a || had_ov_b {
+                any_lock_trunc = true;
+            }
+            let mut joint_map: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+            for oa in outs_a {
+                if oa.weight <= 0.0 {
+                    continue;
+                }
+                for ob in outs_b {
+                    if ob.weight <= 0.0 {
+                        continue;
+                    }
+                    *joint_map
+                        .entry((oa.next_state, ob.next_state))
+                        .or_insert(0.0) += oa.weight * ob.weight;
+                }
+            }
+            if joint_map.len() < 2 || joint_map.len() > 16 {
+                continue;
+            }
+            let total_p: f64 = joint_map.values().sum();
+            if !total_p.is_finite() || (total_p - 1.0).abs() > 1e-6 {
+                continue;
+            }
+
+            let mut unseen_pairs = 0usize;
+            for &(na, nb) in joint_map.keys() {
+                if !joint_preview_dedup.contains_key(&(sid, cid_a, na, cid_b, nb)) {
+                    unseen_pairs += 1;
+                }
+            }
+            let projected_states = states.len().saturating_add(unseen_pairs);
+            let projected_outcomes = (*total_outcomes).saturating_add(
+                unseen_pairs
+                    .saturating_mul(2 + reject_outcomes_total)
+                    .saturating_add(joint_map.len()),
+            );
+            if projected_states > config.max_states
+                || projected_outcomes > config.max_outcomes
+                || !mem_ok_lock(projected_states, projected_outcomes)
+            {
+                *truncated = true;
+                any_lock_trunc = true;
+                continue;
+            }
+
+            let mut joint_outcomes: Vec<Outcome> = Vec::with_capacity(joint_map.len());
+            for ((na, nb), raw_p) in joint_map {
+                let p = raw_p / total_p;
+                let preview_sid = if let Some(&existing_psid) =
+                    joint_preview_dedup.get(&(sid, cid_a, na, cid_b, nb))
+                {
+                    existing_psid
+                } else {
+                    let psid = states.len() as u32;
+                    states.push(ItemKey::default());
+                    state_expanded.push(true);
+                    state_is_synthetic.push(true);
+                    state_root_idx.push(0);
+                    state_pending_extra.push(false);
+                    state_pending_broad.push(false);
+                    state_pending_lock.push(false);
+                    joint_preview_dedup.insert((sid, cid_a, na, cid_b, nb), psid);
+                    let p_local = (psid - FIRST_ITEM_STATE) as usize;
+                    if item_actions.len() <= p_local {
+                        item_actions.resize_with(p_local + 1, Vec::new);
+                    }
+                    *total_outcomes += 2 + reject_outcomes_total;
+                    let mut p_acts = Vec::with_capacity(2 + reject_actions.len());
+                    p_acts.push(PendingAction {
+                        kind: ActionKind::Stochastic,
+                        currency_id: cid_a,
+                        outcomes: vec![Outcome {
+                            next_state: na,
+                            weight: 1.0,
+                        }],
+                        opt_outcomes: None,
+                        share_prev_outcomes: false,
+                        meta: ActionMeta {
+                            id: format!("lock_accept_{id_a}"),
+                            name_en: format!("Accept Lock preview: {en_a}"),
+                            name_ru: format!("Принять предпросмотр Пряди: {ru_a}"),
+                            entry_offer_id: None,
+                        },
+                    });
+                    p_acts.push(PendingAction {
+                        kind: ActionKind::Stochastic,
+                        currency_id: cid_b,
+                        outcomes: vec![Outcome {
+                            next_state: nb,
+                            weight: 1.0,
+                        }],
+                        opt_outcomes: None,
+                        share_prev_outcomes: false,
+                        meta: ActionMeta {
+                            id: format!("lock_accept_{id_b}"),
+                            name_en: format!("Accept Lock preview: {en_b}"),
+                            name_ru: format!("Принять предпросмотр Пряди: {ru_b}"),
+                            entry_offer_id: None,
+                        },
+                    });
+                    p_acts.extend(reject_actions.iter().cloned());
+                    item_actions[p_local] = p_acts;
+                    let (first_en, first_ru) = describe_item_state(states, &cat.affix_labels, na);
+                    let (second_en, second_ru) = describe_item_state(states, &cat.affix_labels, nb);
+                    preview_state_meta.insert(
+                        psid,
+                        (
+                            sid,
+                            format!(
+                                "Joint Lock Preview ({en_a} → {first_en} | {en_b} → {second_en})"
+                            ),
+                            format!(
+                                "Совместный предпросмотр Пряди ({ru_a} → {first_ru} | {ru_b} → {second_ru})"
+                            ),
+                        ),
+                    );
+                    psid
+                };
+                joint_outcomes.push(Outcome {
+                    next_state: preview_sid,
+                    weight: p,
+                });
+            }
+            if !joint_outcomes.is_empty() {
+                *total_outcomes += joint_outcomes.len();
+                item_actions[local_idx].push(PendingAction {
+                    kind: ActionKind::Stochastic,
+                    currency_id: lock_cid,
+                    outcomes: joint_outcomes,
+                    opt_outcomes: None,
+                    share_prev_outcomes: false,
+                    meta: ActionMeta {
+                        id: joint_lock_id,
+                        name_en: format!("Hinekora's Lock → joint preview {en_a} / {en_b}"),
+                        name_ru: format!(
+                            "Прядь Хинекоры → совместный предпросмотр {ru_a} / {ru_b}"
+                        ),
+                        entry_offer_id: None,
+                    },
+                });
+            }
+        }
+    }
+
+    any_lock_trunc
+}
+
+fn is_state_lock_eligible(
+    key: ItemKey,
+    actions: &[PendingAction],
+    cat: &CanonicalCatalog,
+    pool: &CraftPool,
+    has_blessed_reset: bool,
+    has_divine_reset: bool,
+    has_light_reset: bool,
+) -> bool {
+    let flags = key.flags();
+    if flags.rarity() != Rarity::Rare || flags.is_corrupted() || flags.is_mirrored() {
+        return false;
+    }
+    let total_mods = key.total_affix_count();
+    let state_has_lock_reset = has_blessed_reset
+        || (has_divine_reset && total_mods > 0)
+        || (has_light_reset && !cat.desecrated_removable_slots(key).is_empty());
+    if !state_has_lock_reset {
+        return false;
+    }
+    let (_, junk) = goal_progress_priority(&pool.goal, key, &cat.affix_defs);
+    let pending_cnt = usize::from(cat.find_pending_desecrate(key).is_some());
+    let useful_mods = total_mods.saturating_sub(usize::from(junk) + pending_cnt);
+    let has_special_lockable = actions.iter().any(|pa| {
+        matches!(
+            pa.meta.id.as_str(),
+            "sanctify_divine" | "vaal_orb" | "corruption_vaal_orb" | "fracturing_orb"
+        )
+    });
+    (total_mods >= 2
+        && (useful_mods >= 3
+            || (flags.has_fractured() && useful_mods >= 2)
+            || (total_mods >= 4 && useful_mods >= 2)))
+        || (has_special_lockable && useful_mods >= 1)
+}
+
 fn is_hinekora_previewable_action(action_id: &str) -> bool {
+    if action_id.starts_with("reveal_")
+        || action_id.starts_with("abyssal_echoes_reveal_")
+        || action_id == "resolve_desecration_roll"
+        || action_id.starts_with("hinekora_lock_")
+        || action_id.starts_with("lock_")
+    {
+        return false;
+    }
     matches!(
         action_id,
         "exalt"
             | "greater_exalt"
             | "perfect_exalt"
+            | "sinistral_exalt"
+            | "sinistral_greater_exalt"
+            | "sinistral_perfect_exalt"
+            | "dextral_exalt"
+            | "dextral_greater_exalt"
+            | "dextral_perfect_exalt"
             | "annul"
             | "sinistral_annul"
             | "dextral_annul"
+            | "light_annul"
+            | "greater_annul"
+            | "greater_sinistral_annul"
+            | "greater_dextral_annul"
             | "fracturing_orb"
             | "chaos"
             | "greater_chaos"
             | "perfect_chaos"
-    ) || action_id.starts_with("essence_")
+            | "divine"
+            | "sanctify_divine"
+            | "vaal_orb"
+            | "corruption_vaal_orb"
+    ) || action_id.starts_with("greater_omen_")
+        || action_id.starts_with("greater_sinistral_")
+        || action_id.starts_with("greater_dextral_")
+        || action_id.starts_with("catalysing_")
+        || action_id.starts_with("homogenising_")
+        || action_id.starts_with("essence_")
         || action_id.starts_with("sinistral_crystallisation_")
         || action_id.starts_with("dextral_crystallisation_")
         || action_id.starts_with("whittling_")
@@ -20047,7 +22425,7 @@ fn build_copilot_eval_from_policy(
                             .action_outcomes(pa)
                             .first()
                             .map_or(curr_sid, |o| o.next_state);
-                        let is_reject = pm.id == "lock_reject_reset";
+                        let is_reject = pm.id.starts_with("lock_reject_");
                         let (tag_en, tag_ru) = if is_reject {
                             (" → Reject & Reset", " → Отклонить и сбросить")
                         } else {
@@ -20822,6 +23200,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
@@ -21035,6 +23417,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -21229,6 +23615,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -21342,6 +23732,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -21653,6 +24047,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
@@ -22191,6 +24589,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -22757,6 +25159,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
@@ -22956,6 +25362,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -23244,6 +25654,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: true,
@@ -23486,6 +25900,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -23752,6 +26170,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -24001,6 +26423,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -24187,6 +26613,10 @@ mod tests {
             allow_lich_omens: true,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_whittling: false,
             allow_fracturing: false,
@@ -24254,6 +26684,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         }
     }
@@ -26027,6 +28461,10 @@ mod tests {
             allow_hinekora_lock: true,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
@@ -28530,6 +30968,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: true,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -28839,6 +31281,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: true,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -29052,6 +31498,7 @@ mod tests {
             c_rare_2_min: 100.0,
             c_extra_min: 100.0,
             exclusion_map: HashMap::new(),
+            needs_sanctification: false,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.5 (buy_base), 3=1.0 (lock / good accept),
@@ -29276,6 +31723,7 @@ mod tests {
             c_rare_2_min: 100.0,
             c_extra_min: 100.0,
             exclusion_map: HashMap::new(),
+            needs_sanctification: false,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.8 (buy_base), 3=1.0 (craft_step).
@@ -29538,6 +31986,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -29690,6 +32142,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -29956,6 +32412,10 @@ mod tests {
             allow_lich_omens: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
             has_rerollable_implicit: false,
         };
@@ -33241,6 +35701,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: true,
         };
 
@@ -33430,6 +35894,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: false,
         };
 
@@ -33610,6 +36078,10 @@ mod tests {
             allow_lich_omens: false,
             has_rerollable_implicit: false,
             allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
             keep_base: true,
         };
 
@@ -33644,5 +36116,2579 @@ mod tests {
             panic!("full solve at 256 must succeed");
         };
         assert!(report.strategies[0].expected_cost.is_finite());
+    }
+
+    fn phase2_base_pool(families: Vec<ModFamilySpec>, goal: GoalSpec) -> CraftPool {
+        CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families,
+            essences: Vec::new(),
+            prices: CurrencyPriceTable {
+                exalted: 10.0,
+                greater_exalted: 500.0,
+                perfect_exalted: 1_000.0,
+                chaos: 500.0,
+                greater_chaos: 1_000.0,
+                perfect_chaos: 2_000.0,
+                annul: 10.0,
+                divine: 120.0,
+                fracturing: 20.0,
+                omen_sinistral_exalt: 500.0,
+                omen_dextral_exalt: 500.0,
+                omen_greater_exalt: 500.0,
+                omen_sinistral_annul: 15.0,
+                omen_dextral_annul: 15.0,
+                omen_light: 12.0,
+                omen_abyssal_echoes: 500.0,
+                abyssal_bone: 8.0,
+                ancient_bone: 500.0,
+                hinekoras_lock: 25.0,
+                blessed_orb: 1.0,
+                omen_putrefaction: 20.0,
+                omen_sanctification: 100.0,
+                omen_corruption: 5.0,
+                vaal_orb: 2.0,
+                ..CurrencyPriceTable::default()
+            },
+            current_item: None,
+            current_item_affixes: Vec::new(),
+            entry_bases: Vec::new(),
+            goal,
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: false,
+            catalyst_weight_mult: 5.0,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: false,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: Vec::new(),
+            keep_base: false,
+        }
+    }
+
+    fn p2_family(
+        mod_group: u16,
+        name: &str,
+        slot: AffixSlot,
+        weight: f64,
+        desec_weight: f64,
+        lich: LichTarget,
+    ) -> ModFamilySpec {
+        r1_family(mod_group, name, slot, 0, 50, weight, desec_weight, lich)
+    }
+
+    fn p2_affix_id(raw: u32) -> AffixId {
+        let Some(id) = AffixId::new(raw) else {
+            panic!("invalid test AffixId {raw}");
+        };
+        id
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hinekora_lock_resets_via_omen_of_light_without_blessed_orb() {
+        // Phalanx-style PoE 2 Lock loop: NO rerollable implicit (`has_rerollable_implicit = false`),
+        // `blessed_orb = 0.0`, `divine = 0.0` (so `lock_reject_light_annul` is the SOLE legal Lock
+        // reset!). Starting item is a 4-mod Rare with 1 rare `Goal P1` + 2 `Junk` Suffixes + 1
+        // unrevealed `PendingDesecrate` Suffix (so Patch05 Fracturing Orb is 1/3!). Goal needs
+        // `Goal P1` + 3 Goal Suffixes (`S1, S2, S3`), so fracturing either Junk Suffix permanently
+        // bricks the 50,000 Ex base! Optimal route MUST Lock -> preview `fracturing_orb`: accept on
+        // `Goal P1` (1/3), or reject via `lock_reject_light_annul` (real 3-mod state without
+        // `PendingDesecrate`, zero fake self-loop!) -> re-apply Bone -> retry Lock!
+        let families = vec![
+            p2_family(10, "Goal P1", AffixSlot::Prefix, 1.0, 0.0, LichTarget::None),
+            p2_family(
+                17,
+                "Junk P1",
+                AffixSlot::Prefix,
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                18,
+                "Junk P2",
+                AffixSlot::Prefix,
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                19,
+                "Junk P3",
+                AffixSlot::Prefix,
+                5_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                21,
+                "Goal S2",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                22,
+                "Goal S3",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                30,
+                "Junk S1",
+                AffixSlot::Suffix,
+                50.0,
+                100.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                31,
+                "Junk S2",
+                AffixSlot::Suffix,
+                50.0,
+                100.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                32,
+                "Junk S3",
+                AffixSlot::Suffix,
+                0.0,
+                100.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 21,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 22,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        let cur_affs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: p2_affix_id(1),
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: p2_affix_id(2),
+                slot: AffixSlot::Suffix,
+                mod_group: 30,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: p2_affix_id(3),
+                slot: AffixSlot::Suffix,
+                mod_group: 31,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: p2_affix_id(4),
+                slot: AffixSlot::Suffix,
+                mod_group: MOD_GROUP_PENDING_DESECRATE,
+                tier: 0,
+                roll_class: 0,
+                ilvl: 0,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+        let start_key = ItemKey::new(
+            [p2_affix_id(1), AffixId::EMPTY, AffixId::EMPTY],
+            [p2_affix_id(2), p2_affix_id(3), p2_affix_id(4)],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+        );
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.current_item = Some(start_key);
+        pool.current_item_affixes = cur_affs;
+        pool.allow_fracturing = true;
+        pool.allow_desecration = true;
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = false;
+        pool.prices.blessed_orb = 0.0;
+        pool.prices.divine = 0.0;
+        pool.prices.hinekoras_lock = 15.0;
+        pool.prices.omen_light = 5.0;
+        pool.prices.annul = 5.0;
+        pool.prices.omen_dextral_annul = 10_000.0;
+        pool.prices.omen_sinistral_annul = 10_000.0;
+        pool.prices.omen_dextral_erasure = 10_000.0;
+        pool.prices.omen_sinistral_erasure = 10_000.0;
+        pool.prices.abyssal_bone = 4.0;
+        pool.prices.exalted = 5.0;
+        pool.prices.chaos = 5.0;
+        pool.prices.fracturing = 10.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "expensive_base".to_owned(),
+            name_en: "Expensive Base".to_owned(),
+            name_ru: "Дорогая база".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 30,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 31,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 50_000.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("graph with Light-reset Hinekora Lock must build cleanly");
+        };
+
+        assert!(
+            built
+                .action_meta
+                .iter()
+                .any(|m| m.id == "hinekora_lock_fracturing_orb"),
+            "Hinekora's Lock must preview fracturing_orb without Blessed Orb"
+        );
+        assert!(
+            !built
+                .action_meta
+                .iter()
+                .any(|m| m.id == "lock_reject_reset"),
+            "Blessed reset must NOT be emitted when has_rerollable_implicit == false"
+        );
+        let light_reject_acts: Vec<usize> = built
+            .action_meta
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| (m.id == "lock_reject_light_annul").then_some(idx))
+            .collect();
+        assert!(
+            !light_reject_acts.is_empty(),
+            "lock_reject_light_annul must be emitted on Lock preview states with PendingDesecrate"
+        );
+
+        // Verify every `lock_reject_light_annul` transitions to the REAL stripped state WITHOUT
+        // `PendingDesecrate` (zero fake self-loops back to the owner state!).
+        for act_idx in light_reject_acts {
+            let act = &built.graph.actions[act_idx];
+            let outs = built.graph.action_outcomes(act);
+            assert_ne!(outs.len(), 0);
+            for o in outs {
+                let target_key = built.graph.states[o.next_state as usize];
+                assert!(
+                    !target_key.flags().has_unrevealed_desecrated(),
+                    "lock_reject_light_annul must transition to real state without PendingDesecrate"
+                );
+            }
+        }
+
+        // Verify Lock + Omen of Light strictly beats solving without Lock!
+        let Ok(sol_lock) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("solve with Light-reset Lock must succeed");
+        };
+        let mut pool_no_lock = pool.clone();
+        pool_no_lock.allow_hinekora_lock = false;
+        let Ok(sol_no_lock) = solve_wand_craft_min_cost_info(&pool_no_lock, &cfg) else {
+            panic!("solve without Lock must succeed");
+        };
+        assert!(
+            sol_lock.expected_cost < sol_no_lock.expected_cost,
+            "Light-reset Hinekora's Lock ({:.2}) must beat no-Lock ({:.2})",
+            sol_lock.expected_cost,
+            sol_no_lock.expected_cost
+        );
+
+        // Also check Divine reset works when `divine > 0.0` and `!has_any_roll_bound`.
+        let mut pool_div = pool.clone();
+        pool_div.prices.divine = 3.0;
+        let Ok(built_div) = build_wand_craft_graph(&pool_div, &cfg) else {
+            panic!("graph with Divine-reset Hinekora Lock must build cleanly");
+        };
+        assert!(
+            built_div
+                .action_meta
+                .iter()
+                .any(|m| m.id == "lock_reject_divine"),
+            "lock_reject_divine must be emitted when divine > 0 and no goal roll bound exists"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hinekora_lock_joint_two_action_preview_dominates_single_preview_and_preserves_mass() {
+        // Rare 1-mod item with `mod_group = 10` at `roll_class = 0` (`[90..104]`), goal wants
+        // `roll_class = 1` (`>= 105`). `roll_class_weights = [0.9, 0.1]` makes plain/locked Divine
+        // expensive (`p = 0.1`), while BOTH `sanctify_divine` (`p_s ≈ 0.35`) AND `vaal_orb`
+        // (`p_v = 0.25 * 0.1 = 0.025`) are legal 2-outcome terminal gambles! Joint Lock previews
+        // BOTH simultaneously (`2 * 2 = 4 <= 16` pairs), strictly dominating single-action Lock!
+        let families = vec![ModFamilySpec {
+            mod_group: 10,
+            exclusion_groups: vec![10],
+            name_en: "Spell Damage".to_owned(),
+            name_ru: "Урон от чар".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 50,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![0.9, 0.1],
+                lich_target: LichTarget::None,
+            }],
+        }];
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 1,
+                max_roll_class: 1,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_hinekora_lock = true;
+        pool.allow_sanctification = true;
+        pool.allow_vaal = true;
+        pool.has_rerollable_implicit = true;
+        pool.prices.divine = 40.0;
+        pool.prices.omen_sanctification = 1.0;
+        pool.prices.vaal_orb = 41.0;
+        pool.prices.hinekoras_lock = 5.0;
+        pool.prices.blessed_orb = 1.0;
+        pool.prices.annul = 50_000.0;
+        pool.prices.chaos = 50_000.0;
+        pool.prices.exalted = 50_000.0;
+        pool.sanctify_targets.push(SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            tier_roll_min: 90,
+            tier_roll_max: 109,
+            target_min_roll: 105,
+            target_max_roll: None,
+            roll_class_range: Some((0, 90, 104)),
+            req_min_roll_class: None,
+        });
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "base_low_roll".to_owned(),
+            name_en: "Low Roll Rare".to_owned(),
+            name_ru: "Низкий ролл".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![StartingAffixSpec {
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+            }],
+            price: 10_000.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("joint lock graph must build cleanly");
+        };
+
+        let Some(joint_idx) = built
+            .action_meta
+            .iter()
+            .position(|m| m.id == "lock_joint_sanctify_divine__or__vaal_orb")
+        else {
+            panic!(
+                "expected lock_joint_sanctify_divine__or__vaal_orb in actions: {:?}",
+                built
+                    .action_meta
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        };
+        let joint_outs = built.graph.action_outcomes(&built.graph.actions[joint_idx]);
+        assert!(
+            joint_outs.len() >= 2 && joint_outs.len() <= 16,
+            "joint outcomes len must be in 2..=16, got {}",
+            joint_outs.len()
+        );
+        let mass: f64 = joint_outs.iter().map(|o| o.weight).sum();
+        assert!(
+            (mass - 1.0).abs() < 1e-10,
+            "joint preview must preserve exact probability mass 1.0, got {mass}"
+        );
+
+        // Verify analytical dominance: Joint Lock on `(sanctify_divine, vaal_orb)` strictly beats
+        // single Lock on `sanctify_divine`, single Lock on `vaal_orb`, AND single Lock on `divine`!
+        let p_s = sanctify_hit_probability(90, 104, 105, None);
+        let p_v = 0.25 * 0.1;
+        let p_joint = 1.0 - (1.0 - p_s) * (1.0 - p_v);
+        let c_lock = 5.0;
+        let c_reset = 1.0;
+        let c_act = 41.0; // both sanctify (40 + 1) and vaal (41) cost 41.0 Ex
+        let v_single_s = (c_lock + (1.0 - p_s) * c_reset) / p_s + c_act;
+        let v_single_v = (c_lock + (1.0 - p_v) * c_reset) / p_v + c_act;
+        let v_joint_expected = (c_lock + (1.0 - p_joint) * c_reset) / p_joint + c_act;
+        assert!(v_joint_expected < v_single_s.min(v_single_v));
+
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("joint lock solve must succeed");
+        };
+        let expected_total = 10_000.0 + v_joint_expected;
+        assert!(
+            (sol.expected_cost - expected_total).abs() < 1e-4,
+            "expected joint lock cost {expected_total:.6}, got {:.6} (single_s={:.4}, single_v={:.4})",
+            sol.expected_cost,
+            10_000.0 + v_single_s,
+            10_000.0 + v_single_v,
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn omen_of_putrefaction_corrupts_preserves_fracture_and_unveils_sequentially() {
+        // Rare item starts with Fractured `Goal P1` + 2 non-fractured junk mods.
+        // Pool contains normal Prefix/Suffix mods, a Desecration-exclusive mod (`weight = 0.0`),
+        // and a Lich mod (`lich_target = Ulaman`).
+        // `Omen of Putrefaction` must preserve Fractured `Goal P1`, wipe non-fractured junk,
+        // set `CORRUPTED | HAS_UNREVEALED_DESECRATED`, unveil sequentially from normal mods ONLY,
+        // forbid all normal orbs while corrupted, and clear `HAS_UNREVEALED_DESECRATED` ONLY when
+        // 0 pending slots remain!
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                11,
+                "Goal P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                12,
+                "Junk P3",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                21,
+                "Junk S2",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                90,
+                "Desec Only P",
+                AffixSlot::Prefix,
+                0.0,
+                500.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                91,
+                "Lich Only S",
+                AffixSlot::Suffix,
+                100.0,
+                500.0,
+                LichTarget::Ulaman,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_desecration = true;
+        pool.allow_putrefaction = true;
+        pool.prices.omen_putrefaction = 10.0;
+        pool.prices.abyssal_bone = 5.0;
+        pool.prices.exalted = 500.0;
+        pool.prices.chaos = 500.0;
+        pool.prices.annul = 500.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "frac_p1_with_junk".to_owned(),
+            name_en: "Fractured P1 + Junk".to_owned(),
+            name_ru: "Расколотый P1 + мусор".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 12,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 21,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 20.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 1_024,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Putrefaction graph must build cleanly");
+        };
+
+        let Some(putr_act_idx) = built
+            .action_meta
+            .iter()
+            .position(|m| m.id == "putrefaction_desecrate")
+        else {
+            panic!("expected putrefaction_desecrate action in graph");
+        };
+        let putr_outs = built
+            .graph
+            .action_outcomes(&built.graph.actions[putr_act_idx]);
+        assert_eq!(putr_outs.len(), 1);
+        let putr_sid = putr_outs[0].next_state as usize;
+        let putr_key = built.graph.states[putr_sid];
+        assert!(
+            putr_key.flags().is_corrupted(),
+            "Putrefaction must corrupt item"
+        );
+        assert!(
+            putr_key.flags().has_unrevealed_desecrated(),
+            "Putrefaction must set HAS_UNREVEALED_DESECRATED"
+        );
+        assert!(
+            putr_key.flags().has_fractured(),
+            "Putrefaction must preserve Fractured mod"
+        );
+        // Preserved 1 Fractured Prefix (group 10) + 2 pending Putrefaction Prefixes + 2 pending
+        // Putrefaction Suffixes (capped by 2 normal non-Lich suffix families!).
+        let mut frac_kept = false;
+        let mut pend_putr_p = 0usize;
+        let mut pend_putr_s = 0usize;
+        for id in putr_key.prefixes() {
+            if !id.is_empty() {
+                let d = built.affix_defs[id.as_usize()];
+                if d.is_locked() && d.mod_group == 10 {
+                    frac_kept = true;
+                } else if matches!(
+                    d.special,
+                    AffixSpecial::PendingDesecrate {
+                        bone: BoneTier::Putrefaction,
+                        lich: LichTarget::None,
+                    }
+                ) {
+                    pend_putr_p += 1;
+                } else {
+                    panic!("unexpected non-fractured prefix after Putrefaction: {d:?}");
+                }
+            }
+        }
+        for id in putr_key.suffixes() {
+            if !id.is_empty() {
+                let d = built.affix_defs[id.as_usize()];
+                assert!(
+                    matches!(
+                        d.special,
+                        AffixSpecial::PendingDesecrate {
+                            bone: BoneTier::Putrefaction,
+                            lich: LichTarget::None,
+                        }
+                    ),
+                    "unexpected suffix after Putrefaction: {d:?}"
+                );
+                pend_putr_s += 1;
+            }
+        }
+        assert!(frac_kept, "Fractured mod_group 10 must be preserved");
+        assert_eq!(pend_putr_p, 2);
+        assert_eq!(pend_putr_s, 2);
+
+        // On `putr_sid` (CORRUPTED + HAS_UNREVEALED_DESECRATED):
+        // ONLY Well of Souls reveals (`reveal_well_*` / `abyssal_echoes_reveal_*`) + `restart` are allowed!
+        let act_start = built.graph.state_action_offsets[putr_sid] as usize;
+        let act_end = built.graph.state_action_offsets[putr_sid + 1] as usize;
+        let corrupt_state_actions: Vec<&str> = (act_start..act_end)
+            .map(|a| built.action_meta[a].id.as_str())
+            .collect();
+        assert!(corrupt_state_actions.contains(&"reveal_well_prefix"));
+        assert!(corrupt_state_actions.contains(&"reveal_well_suffix"));
+        for aid in &corrupt_state_actions {
+            assert!(
+                *aid == "restart"
+                    || aid.starts_with("reveal_well_")
+                    || aid.starts_with("abyssal_echoes_reveal_"),
+                "corrupted Putrefaction state must block orbs, found illegal action `{aid}`"
+            );
+        }
+
+        // Verify NO Desecration-exclusive (group 90) or Lich (group 91) mod ever appears in any
+        // corrupted state reached via Putrefaction unveils, and `HAS_UNREVEALED_DESECRATED` is
+        // strictly synced with remaining pending slots!
+        for &k in built.graph.states.iter().skip(FIRST_ITEM_STATE as usize) {
+            if !k.flags().is_corrupted() {
+                continue;
+            }
+            let mut rem_pend = 0usize;
+            for id in k
+                .prefixes()
+                .into_iter()
+                .chain(k.suffixes())
+                .filter(|id| !id.is_empty())
+            {
+                let d = built.affix_defs[id.as_usize()];
+                assert_ne!(
+                    d.mod_group, 90,
+                    "Putrefaction must exclude Desecration-exclusive mod 90"
+                );
+                assert_ne!(d.mod_group, 91, "Putrefaction must exclude Lich mod 91");
+                if d.is_pending_desecrate() {
+                    rem_pend += 1;
+                }
+            }
+            assert_eq!(
+                k.flags().has_unrevealed_desecrated(),
+                rem_pend > 0,
+                "HAS_UNREVEALED_DESECRATED must clear iff 0 pending slots remain"
+            );
+        }
+
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("Putrefaction solve must succeed");
+        };
+        assert!(sol.expected_cost.is_finite() && sol.expected_cost > 0.0);
+        assert!(
+            built.certified_optimal,
+            "Putrefaction solve must certify optimal with admissible heuristic"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn omen_of_sanctification_pushes_beyond_tier_cap_and_avoids_fracturing_target_mod() {
+        // Exact discrete uniform `m in {78..=122} / 100.0` (45 values, round-to-nearest integer):
+        // `+4` -> `+5` hits on `m in 113..=122` = `10/45 = 2/9`; `+4` -> `+6` is `0.0`.
+        let p_plus5 = sanctify_hit_probability(4, 4, 5, None);
+        assert!(
+            (p_plus5 - (10.0 / 45.0)).abs() < 1e-12,
+            "expected 10/45, got {p_plus5}"
+        );
+        assert!(sanctify_hit_probability(4, 4, 6, None).abs() < 1e-12);
+
+        let families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![10],
+                name_en: "+4 Lightning Skills".to_owned(),
+                name_ru: "+4 к умениям молнии".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![1.0, 0.0],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            p2_family(
+                20,
+                "Cast Speed",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                30,
+                "Junk P",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                31,
+                "Junk S",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        // Case A: Starting item has FRACTURED `+4` (mod_group 10) + `Cast Speed` (mod_group 20).
+        // Because Fractured mods are IMMUNE to Sanctification (`m = 1.0`), `sanctify_divine` has
+        // `p_hit = 0.0` -> mathematically UNSOLVABLE with `keep_base = true`!
+        let mut pool_frac = phase2_base_pool(families.clone(), goal.clone());
+        pool_frac.allow_sanctification = true;
+        pool_frac.keep_base = true;
+        pool_frac.sanctify_targets.push(SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            tier_roll_min: 4,
+            tier_roll_max: 4,
+            target_min_roll: 5,
+            target_max_roll: None,
+            roll_class_range: None,
+            req_min_roll_class: None,
+        });
+        pool_frac.entry_bases.push(EntryBaseOffer {
+            id: "frac_plus4_brick".to_owned(),
+            name_en: "Fractured +4".to_owned(),
+            name_ru: "Расколотый +4".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 100.0,
+            repeatable: false,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            ..CraftSolveConfig::default()
+        };
+        assert_eq!(
+            solve_wand_craft_min_cost_info(&pool_frac, &cfg).err(),
+            Some(SolverError::GoalUnreachable),
+            "Fractured +4 must be immune to Sanctification and unreachable for +5 goal"
+        );
+
+        // Case B: Starting item has NON-FRACTURED `+4` + `Cast Speed` + 2 junk mods (4 mods total,
+        // `allow_fracturing = true`, repeatable base `price = 1_000`, `omen_sanctification = 180`,
+        // `divine = 120` -> `c_sanctify = 300`). Solver MUST use `sanctify_divine` directly (never
+        // fracturing `+4`!) and achieve exact cost `(1000 + 300) / (10/45) = 5850.0`!
+        let mut pool_ok = phase2_base_pool(families, goal);
+        pool_ok.allow_sanctification = true;
+        pool_ok.allow_fracturing = true;
+        pool_ok.prices.omen_sanctification = 180.0;
+        pool_ok.prices.divine = 120.0;
+        pool_ok.prices.fracturing = 1.0; // Super cheap fracture to prove solver STILL avoids fracturing +4!
+        pool_ok.sanctify_targets.push(SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            tier_roll_min: 4,
+            tier_roll_max: 4,
+            target_min_roll: 5,
+            target_max_roll: None,
+            roll_class_range: None,
+            req_min_roll_class: None,
+        });
+        pool_ok.entry_bases.push(EntryBaseOffer {
+            id: "unfrac_plus4_4mod".to_owned(),
+            name_en: "Unfractured +4 4-mod".to_owned(),
+            name_ru: "Нерасколотый +4 4-мод".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 30,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 31,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 1_000.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool_ok, &cfg) else {
+            panic!("Sanctification solve on non-fractured +4 must succeed");
+        };
+        let expected_cost = (1_000.0 + 300.0) / (10.0 / 45.0);
+        assert!(
+            (sol.expected_cost - expected_cost).abs() < 1e-4,
+            "expected exact Sanctification cost {expected_cost:.4}, got {:.4}",
+            sol.expected_cost
+        );
+        let Ok(built_ok) = build_wand_craft_graph(&pool_ok, &cfg) else {
+            panic!("Sanctification graph must build cleanly");
+        };
+        assert!(built_ok.certified_optimal);
+
+        // Verify `AdmissibleHeuristic` includes `omen_sanctification + divine` (`300.0`).
+        let Ok(cat) = CanonicalCatalog::build_internal(&pool_ok, false, true) else {
+            panic!("catalog build failed");
+        };
+        let hub_entries = vec![(1_000.0, None)];
+        let heur = AdmissibleHeuristic::build(&pool_ok, &cfg, &cat, &hub_entries);
+        assert!(heur.needs_sanctification);
+        assert!(
+            (heur.h_table[2][0] - 300.0).abs() < 1e-9,
+            "h_table[Rare][0] must include omen_sanctification + divine (300.0), got {}",
+            heur.h_table[2][0]
+        );
+    }
+
+    #[test]
+    fn vaal_orb_and_omen_of_corruption_model_rare_outcomes_cleanly() {
+        // Rare 2-mod item: `Goal P1` (group 10) + `Junk S1` (group 30).
+        // Goal requires `Goal P1` (10) + `Goal S1` (20).
+        // Vaal reroll branch chooses `raw_k in {1, 2, 3}` uniformly, capped at `n_rem = 2`:
+        // - `k_eff = 1` (prob 1/3): removes `Junk S1` (1/2) then adds `Goal S1` (1/4) -> `1/8`.
+        // - `k_eff = 2` (prob 2/3): removes both then adds `{Goal P1, Goal S1}` in either order -> `2*(1/5)*(1/4) = 1/10`.
+        // Total `p_reroll_goal = (1/3)*(1/8) + (2/3)*(1/10) = 13/120`.
+        // - Plain `vaal_orb`: `p_hit = (1/4) * (13/120) = 13/480`.
+        // - `corruption_vaal_orb`: `p_hit = (1/3) * (13/120) = 13/360`.
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                30,
+                "Junk S1",
+                AffixSlot::Suffix,
+                300.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_vaal = true;
+        pool.allow_legacy_omens = false;
+        pool.prices.vaal_orb = 1.0;
+        pool.prices.omen_corruption = 1.0;
+        pool.prices.exalted = 5_000.0;
+        pool.prices.chaos = 5_000.0;
+        pool.prices.annul = 5_000.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_2mod".to_owned(),
+            name_en: "Rare 2-mod".to_owned(),
+            name_ru: "Редкий 2-мод".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 30,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 10.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built_plain) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Vaal graph must build cleanly");
+        };
+        let Some(v_idx) = built_plain
+            .action_meta
+            .iter()
+            .position(|m| m.id == "vaal_orb")
+        else {
+            panic!("expected vaal_orb action");
+        };
+        assert!(
+            !built_plain
+                .action_meta
+                .iter()
+                .any(|m| m.id == "corruption_vaal_orb"),
+            "corruption_vaal_orb must NOT be emitted when allow_legacy_omens == false"
+        );
+        let v_outs = built_plain
+            .graph
+            .action_outcomes(&built_plain.graph.actions[v_idx]);
+        assert_eq!(v_outs.len(), 2);
+        let p_goal_plain = v_outs
+            .iter()
+            .find(|o| o.next_state == GOAL_STATE)
+            .map_or(0.0, |o| o.weight);
+        assert!(
+            (p_goal_plain - (13.0 / 480.0)).abs() < 1e-12,
+            "expected plain Vaal GOAL prob 13/480, got {p_goal_plain}"
+        );
+
+        // Enable `allow_legacy_omens = true`: `corruption_vaal_orb` now has exact prob `13/360`.
+        pool.allow_legacy_omens = true;
+        let Ok(built_corr) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Omen of Corruption + Vaal graph must build cleanly");
+        };
+        let Some(cv_idx) = built_corr
+            .action_meta
+            .iter()
+            .position(|m| m.id == "corruption_vaal_orb")
+        else {
+            panic!("expected corruption_vaal_orb action when allow_legacy_omens == true");
+        };
+        let cv_outs = built_corr
+            .graph
+            .action_outcomes(&built_corr.graph.actions[cv_idx]);
+        assert_eq!(cv_outs.len(), 2);
+        let p_goal_corr = cv_outs
+            .iter()
+            .find(|o| o.next_state == GOAL_STATE)
+            .map_or(0.0, |o| o.weight);
+        assert!(
+            (p_goal_corr - (13.0 / 360.0)).abs() < 1e-12,
+            "expected Omen of Corruption + Vaal GOAL prob 13/360, got {p_goal_corr}"
+        );
+        // Verify exact SSP cost: `corruption_vaal_orb` costs (10 + 2) / (13/360) = 4320/13 < plain Vaal (10 + 1) / (13/480) = 5280/13!
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("Vaal + Omen of Corruption solve must succeed");
+        };
+        let expected_cost = 12.0 / (13.0 / 360.0);
+        assert!(
+            (sol.expected_cost - expected_cost).abs() < 1e-4,
+            "expected {expected_cost:.4} Ex via corruption_vaal_orb, got {:.4}",
+            sol.expected_cost
+        );
+        assert!(built_corr.certified_optimal);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phase2_actions_admissible_heuristic_all_reachable_states() {
+        let verify_pool_admissible = |label: &str, pool: &CraftPool| {
+            let cfg = CraftSolveConfig {
+                max_states: 4_096,
+                convergence_rel_gap: 0.0,
+                ..CraftSolveConfig::default()
+            };
+            let Ok(built) = build_wand_craft_graph(pool, &cfg) else {
+                panic!("{label}: graph build failed");
+            };
+            assert!(
+                !built.truncated,
+                "{label}: full reachable graph should not truncate"
+            );
+            assert!(
+                built.certified_optimal,
+                "{label}: LAO* must certify global optimality"
+            );
+            let mut scratch = SolverScratch::for_graph(&built.graph, 16);
+            let Ok(sol) = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch) else {
+                panic!("{label}: solve_ssp failed");
+            };
+            if let Some(lb) = built.lower_bound_cost {
+                assert!(
+                    lb <= sol.expected_cost + 1e-4 * sol.expected_cost.max(1.0),
+                    "{label}: LAO* lower_bound {lb} exceeded exact V* {}",
+                    sol.expected_cost
+                );
+            }
+
+            let Ok(mut cat) = CanonicalCatalog::build_internal(pool, false, true) else {
+                panic!("{label}: catalog rebuild failed");
+            };
+            let mut hub_entries: Vec<(f64, Option<ItemKey>)> = Vec::new();
+            for offer in &pool.entry_bases {
+                if offer.symbolic_only || !offer.repeatable {
+                    continue;
+                }
+                let cost = offer.price
+                    + if offer.requires_trade {
+                        cfg.trade_time_penalty
+                    } else {
+                        0.0
+                    };
+                match offer.kind {
+                    EntryBaseKind::FinishedItem => hub_entries.push((cost, None)),
+                    EntryBaseKind::WhiteBase | EntryBaseKind::PartialBase => {
+                        let Ok(k) = cat.build_key_from_specs(
+                            pool,
+                            offer.rarity,
+                            &offer.affixes,
+                            offer.augment_socket_state,
+                        ) else {
+                            panic!("{label}: build_key_from_specs failed");
+                        };
+                        hub_entries.push((cost, Some(k)));
+                    }
+                }
+            }
+            let heuristic = AdmissibleHeuristic::build(pool, &cfg, &cat, &hub_entries);
+            let vals = scratch.values(built.graph.num_states());
+
+            for sid in (FIRST_ITEM_STATE as usize)..built.graph.num_states() {
+                if built.preview_state_meta.contains_key(&(sid as u32))
+                    || built.is_resolve_desecration_roll_state(sid as u32)
+                {
+                    continue;
+                }
+                let key = built.graph.states[sid];
+                let v_star = vals[sid];
+                if !v_star.is_finite() {
+                    continue;
+                }
+                let h_val = heuristic.eval_h(&pool.goal, key, &built.affix_defs);
+                let tol = 1e-4 * v_star.max(1.0) + 1e-6;
+                assert!(
+                    h_val <= v_star + tol,
+                    "{label}: inadmissible heuristic at state {sid} (key={key:?}): h={h_val:.6} > V*={v_star:.6}"
+                );
+            }
+        };
+
+        // Sub-case A: Putrefaction + Vaal + Omen of Corruption + Hinekora's Lock (Light & Divine
+        // resets, NO Blessed Orb!) + Desecration + Fracturing all enabled simultaneously!
+        let families_a = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                100.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                11,
+                "Junk P2",
+                AffixSlot::Prefix,
+                200.0,
+                200.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                100.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                21,
+                "Junk S2",
+                AffixSlot::Suffix,
+                200.0,
+                200.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal_a = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool_a = phase2_base_pool(families_a, goal_a);
+        pool_a.allow_desecration = true;
+        pool_a.allow_fracturing = true;
+        pool_a.allow_hinekora_lock = true;
+        pool_a.allow_putrefaction = true;
+        pool_a.allow_vaal = true;
+        pool_a.allow_legacy_omens = true;
+        pool_a.has_rerollable_implicit = false;
+        pool_a.prices.hinekoras_lock = 15.0;
+        pool_a.prices.omen_putrefaction = 12.0;
+        pool_a.prices.vaal_orb = 1.5;
+        pool_a.prices.omen_corruption = 3.0;
+        pool_a.prices.divine = 8.0;
+        pool_a.entry_bases.push(EntryBaseOffer {
+            id: "rare_empty_a".to_owned(),
+            name_en: "Rare Empty".to_owned(),
+            name_ru: "Редкий".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: Vec::new(),
+            price: 15.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+        verify_pool_admissible("Phase2A_Putrefaction_Vaal_Lock", &pool_a);
+
+        // Sub-case B: `needs_sanctification` + `Omen of Sanctification` + `Hinekora's Lock` + `Vaal`.
+        let families_b = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![10],
+                name_en: "+4 Skills".to_owned(),
+                name_ru: "+4 к умениям".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![1.0, 0.0],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            p2_family(
+                11,
+                "Junk P",
+                AffixSlot::Prefix,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal_b = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool_b = phase2_base_pool(families_b, goal_b);
+        pool_b.allow_sanctification = true;
+        pool_b.allow_hinekora_lock = true;
+        pool_b.allow_vaal = true;
+        pool_b.has_rerollable_implicit = true;
+        pool_b.prices.omen_sanctification = 40.0;
+        pool_b.prices.divine = 30.0;
+        pool_b.prices.hinekoras_lock = 25.0;
+        pool_b.prices.blessed_orb = 1.0;
+        pool_b.sanctify_targets.push(SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            tier_roll_min: 4,
+            tier_roll_max: 4,
+            target_min_roll: 5,
+            target_max_roll: None,
+            roll_class_range: None,
+            req_min_roll_class: None,
+        });
+        pool_b.entry_bases.push(EntryBaseOffer {
+            id: "rare_empty_b".to_owned(),
+            name_en: "Rare Empty".to_owned(),
+            name_ru: "Редкий".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: Vec::new(),
+            price: 15.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+        verify_pool_admissible("Phase2A_Sanctify_Lock_Vaal", &pool_b);
+    }
+
+    #[test]
+    fn p1_1_lock_greater_exalt_beats_non_lock_and_certifies_optimal() {
+        // Rare 3-mod item (`Goal P1` + `Goal P2` + `Goal S1`, 3 useful mods, 3 open slots).
+        // Goal requires `{Goal P1, Goal P2, Goal P3, Goal S1, Goal S2}` (missing `Goal P3` + `Goal S2`).
+        // Pool has 5 remaining equal-weight mods `{Goal P3, Junk P4, Goal S2, Junk S3, Junk S4}`.
+        // `Greater Exalt` hits `{Goal P3, Goal S2}` directly with:
+        //   P(12 then 21) = (1/5)*(1/3) = 1/15 (prefix full after 12 -> 3 suffixes left)
+        //   P(21 then 12) = (1/5)*(1/4) = 1/20 (4 mods left after 21)
+        //   p_goal = 1/15 + 1/20 = 7/60.
+        // With `base = 50_000`, `exalted = 200`, `omen_greater_exalt = 1`, `lock = 5`, `blessed = 1`,
+        // `Lock + Greater Exalt + Blessed` (cost `201 + (5 + 53/60)/(7/60) = 201 + 353/7`) strictly
+        // dominates non-Lock Greater Exalt AND two single Exalts (`>= 400`).
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                11,
+                "Goal P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                12,
+                "Goal P3",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                13,
+                "Junk P4",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                21,
+                "Goal S2",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                22,
+                "Junk S3",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                23,
+                "Junk S4",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let req_mg = |mg: u16| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let goal = GoalSpec {
+            required: vec![req_mg(10), req_mg(11), req_mg(12), req_mg(20), req_mg(21)],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = true;
+        pool.prices.hinekoras_lock = 5.0;
+        pool.prices.blessed_orb = 1.0;
+        pool.prices.exalted = 200.0;
+        pool.prices.greater_exalted = 50_000.0;
+        pool.prices.perfect_exalted = 50_000.0;
+        pool.prices.omen_greater_exalt = 1.0;
+        pool.prices.omen_sinistral_exalt = 50_000.0;
+        pool.prices.omen_dextral_exalt = 50_000.0;
+        pool.prices.annul = 50_000.0;
+        pool.prices.chaos = 50_000.0;
+        pool.prices.greater_chaos = 50_000.0;
+        pool.prices.perfect_chaos = 50_000.0;
+        pool.prices.divine = 50_000.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_3mod".to_owned(),
+            name_en: "Rare 3-mod".to_owned(),
+            name_ru: "Редкий 3-мод".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 11,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 50_000.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 4_096,
+            convergence_rel_gap: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Lock + Greater Exalt graph must build cleanly");
+        };
+        assert!(
+            built.certified_optimal,
+            "Lock + Greater Exalt solve must certify optimality"
+        );
+        assert!(
+            built
+                .action_meta
+                .iter()
+                .any(|m| m.id == "hinekora_lock_greater_omen_exalt"),
+            "hinekora_lock_greater_omen_exalt must be emitted even when Lock ran before broad_batch"
+        );
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("Lock + Greater Exalt solve must succeed");
+        };
+        let expected = 50_000.0 + 201.0 + 353.0 / 7.0;
+        assert!(
+            (sol.expected_cost - expected).abs() < 1e-3,
+            "expected exact Lock + Greater Exalt cost {expected:.4}, got {:.4}",
+            sol.expected_cost
+        );
+    }
+
+    #[test]
+    fn p1_4_vaal_orb_rerolls_2_missing_mods_exact_and_admissible() {
+        // Rare 4-mod item: `Goal P1` (10) + `Junk P2` (13) + `Junk S2` (22) + `Junk S3` (23).
+        // Goal requires `Goal P1` (10) + `Goal P2` (11) + `Goal S1` (20) -> missing 2 mods!
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                11,
+                "Goal P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                13,
+                "Junk P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                22,
+                "Junk S2",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                23,
+                "Junk S3",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let req_mg = |mg: u16| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let goal = GoalSpec {
+            required: vec![req_mg(10), req_mg(11), req_mg(20)],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_vaal = true;
+        pool.allow_legacy_omens = true;
+        pool.prices.vaal_orb = 1.0;
+        pool.prices.omen_corruption = 1.0;
+        pool.prices.exalted = 10_000.0;
+        pool.prices.greater_exalted = 10_000.0;
+        pool.prices.perfect_exalted = 10_000.0;
+        pool.prices.chaos = 10_000.0;
+        pool.prices.greater_chaos = 10_000.0;
+        pool.prices.perfect_chaos = 10_000.0;
+        pool.prices.annul = 10_000.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_4mod_miss2".to_owned(),
+            name_en: "Rare 4-mod".to_owned(),
+            name_ru: "Редкий 4-мод".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 13,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 22,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 23,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 10.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            convergence_rel_gap: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Vaal 2-missing-mods graph must build cleanly");
+        };
+        assert!(built.certified_optimal);
+
+        let Some(v_idx) = built.action_meta.iter().position(|m| m.id == "vaal_orb") else {
+            panic!("expected vaal_orb on 2-missing-mods Rare item");
+        };
+        let Some(cv_idx) = built
+            .action_meta
+            .iter()
+            .position(|m| m.id == "corruption_vaal_orb")
+        else {
+            panic!("expected corruption_vaal_orb on 2-missing-mods Rare item");
+        };
+        let p_plain_vaal = built
+            .graph
+            .action_outcomes(&built.graph.actions[v_idx])
+            .iter()
+            .find(|o| o.next_state == GOAL_STATE)
+            .map_or(0.0, |o| o.weight);
+        let p_corrupt_vaal = built
+            .graph
+            .action_outcomes(&built.graph.actions[cv_idx])
+            .iter()
+            .find(|o| o.next_state == GOAL_STATE)
+            .map_or(0.0, |o| o.weight);
+        // k=2 alone contributes (1/3)*(1/12) = 1/36 to p_reroll, plus positive k=3 contribution.
+        assert!(
+            p_plain_vaal > 0.25 * (1.0 / 36.0),
+            "expected positive plain Vaal prob from k=2,3 rerolls, got {p_plain_vaal}"
+        );
+        assert!(
+            (p_corrupt_vaal - (4.0 / 3.0) * p_plain_vaal).abs() < 1e-12,
+            "Omen of Corruption + Vaal must be exact 4/3 * plain Vaal"
+        );
+
+        // Verify strict heuristic admissibility `h(s) <= V*(s)` across ALL reachable states.
+        let Ok(cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog build failed");
+        };
+        let hub_entries: Vec<(f64, Option<ItemKey>)> = pool
+            .entry_bases
+            .iter()
+            .map(|o| {
+                let mut p = [AffixId::EMPTY; 3];
+                let mut s = [AffixId::EMPTY; 3];
+                let mut pi = 0usize;
+                let mut si = 0usize;
+                for a in &o.affixes {
+                    if let Some(d) = cat.affix_defs.iter().find(|d| {
+                        !d.id.is_empty() && d.mod_group == a.mod_group && d.tier == a.tier
+                    }) {
+                        match d.slot {
+                            AffixSlot::Prefix if pi < 3 => {
+                                p[pi] = d.id;
+                                pi += 1;
+                            }
+                            AffixSlot::Suffix if si < 3 => {
+                                s[si] = d.id;
+                                si += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (
+                    o.price,
+                    Some(ItemKey::new(p, s, ItemFlags::with_rarity(o.rarity))),
+                )
+            })
+            .collect();
+        let heur = AdmissibleHeuristic::build(&pool, &cfg, &cat, &hub_entries);
+        let mut sc = SolverScratch::for_graph(&built.graph, 64);
+        if let Err(e) = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut sc) {
+            panic!("SSP solve failed: {e:?}");
+        }
+        for sid in (FIRST_ITEM_STATE as usize)..built.graph.states.len() {
+            let v_star = sc.values[sid];
+            if !v_star.is_finite() {
+                continue;
+            }
+            let h_s = heur.eval_h(&pool.goal, built.graph.states[sid], &built.affix_defs);
+            assert!(
+                h_s <= v_star + 1e-5 * v_star.max(1.0) + 1e-6,
+                "Vaal heuristic violated admissibility at sid={sid}: h={h_s:.6} > V*={v_star:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_5_putrefaction_multi_pending_normalizes_and_continues_when_flag_false() {
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Goal S1",
+                AffixSlot::Suffix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        // Part A: 2 `BoneTier::Putrefaction` pending slots (both `mod_group == u16::MAX`) normalize cleanly
+        // in BOTH `convert_item_key` AND cached Copilot `lookup_canonical_state`!
+        let Some(prefix_pend_id) = AffixId::new(1) else {
+            panic!("AffixId(1) invalid");
+        };
+        let Some(suffix_pend_id) = AffixId::new(2) else {
+            panic!("AffixId(2) invalid");
+        };
+        let curr_defs_2 = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: prefix_pend_id,
+                slot: AffixSlot::Prefix,
+                mod_group: u16::MAX,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+            AffixDef {
+                id: suffix_pend_id,
+                slot: AffixSlot::Suffix,
+                mod_group: u16::MAX,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+        let corrupt_unrevealed_flags = ItemFlags::with_rarity(Rarity::Rare)
+            .with_flag(ItemFlags::CORRUPTED, true)
+            .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true);
+        let curr_key_2 = ItemKey::new(
+            [prefix_pend_id, AffixId::EMPTY, AffixId::EMPTY],
+            [suffix_pend_id, AffixId::EMPTY, AffixId::EMPTY],
+            corrupt_unrevealed_flags,
+        );
+
+        let mut pool_2 = phase2_base_pool(families.clone(), goal);
+        pool_2.allow_desecration = true;
+        pool_2.allow_putrefaction = false; // MUST still build Putrefaction pool to continue!
+        pool_2.keep_base = true;
+        pool_2.current_item = Some(curr_key_2);
+        pool_2.current_item_affixes = curr_defs_2.clone();
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            convergence_rel_gap: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built_2) = build_wand_craft_graph(&pool_2, &cfg) else {
+            panic!("2-pending Putrefaction current_item must normalize and build cleanly");
+        };
+        assert_eq!(
+            built_2.lookup_canonical_state(curr_key_2, &curr_defs_2),
+            built_2.current_item_state,
+            "cached Copilot lookup_canonical_state must exempt PendingDesecrate from duplicate mod_group check"
+        );
+        let Ok(sol_2) = solve_wand_craft_min_cost_info(&pool_2, &cfg) else {
+            panic!("2-pending Putrefaction continuation must solve cleanly");
+        };
+        assert!(
+            sol_2.expected_cost.abs() < 1e-9,
+            "expected 0.0 cost for guaranteed free Putrefaction continuation, got {}",
+            sol_2.expected_cost
+        );
+
+        // Part B: 1 `BoneTier::Putrefaction` pending slot with `allow_putrefaction = false` solves at cost 0.0!
+        let goal_1 = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let curr_key_1 = ItemKey::new(
+            [prefix_pend_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            corrupt_unrevealed_flags,
+        );
+        let mut pool_1 = phase2_base_pool(families, goal_1);
+        pool_1.allow_desecration = true;
+        pool_1.allow_putrefaction = false;
+        pool_1.keep_base = true;
+        pool_1.current_item = Some(curr_key_1);
+        pool_1.current_item_affixes = curr_defs_2;
+        let Ok(sol_1) = solve_wand_craft_min_cost_info(&pool_1, &cfg) else {
+            panic!(
+                "1-pending Putrefaction continuation must solve even when allow_putrefaction == false"
+            );
+        };
+        assert!(
+            sol_1.expected_cost.abs() < 1e-9,
+            "expected 0.0 cost for 1-pending Putrefaction continuation, got {}",
+            sol_1.expected_cost
+        );
+    }
+
+    #[test]
+    fn p1_6_putrefaction_well_pool_family_first_parity_50pct_not_75pct() {
+        // Exact Codex repro: Target family (mod_group 10) has equal-weight T1 (goal) and T2 (non-goal),
+        // plus 2 other equal-weight non-goal families (20, 30).
+        // Real PoE 2 Well of Souls draws 3 distinct mod_group families without replacement, then rolls
+        // tier inside each offered family -> P(hit T1) = 1.0 * 0.5 = 50% (NOT 75% from 3-of-4 tiers!).
+        let target_fam = ModFamilySpec {
+            mod_group: 10,
+            exclusion_groups: vec![10],
+            name_en: "Target Multi-Tier".to_owned(),
+            name_ru: "Целевой мод".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            tiers: vec![
+                ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: Vec::new(),
+                    lich_target: LichTarget::None,
+                },
+                ModTierSpec {
+                    tier: 2,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: Vec::new(),
+                    lich_target: LichTarget::None,
+                },
+            ],
+        };
+        let families = vec![
+            target_fam,
+            p2_family(
+                20,
+                "Junk P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                30,
+                "Junk P3",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_desecration = true;
+        pool.allow_putrefaction = true;
+        pool.prices.omen_putrefaction = 100.0;
+        pool.prices.abyssal_bone = 0.0;
+        pool.prices.omen_abyssal_echoes = 50_000.0;
+        pool.prices.exalted = 50_000.0;
+        pool.prices.greater_exalted = 50_000.0;
+        pool.prices.perfect_exalted = 50_000.0;
+        pool.prices.chaos = 50_000.0;
+        pool.prices.greater_chaos = 50_000.0;
+        pool.prices.perfect_chaos = 50_000.0;
+        pool.prices.annul = 50_000.0;
+        pool.prices.alchemy = 50_000.0;
+        // Start from a Rare with 2 fractured suffixes (so Putrefaction creates 1 pending Prefix + 0 Suffixes?
+        // Even cleaner: 2 fractured junk prefixes + 3 fractured junk suffixes -> Putrefaction creates
+        // EXACTLY 1 pending Prefix slot on every try for cost `base(0) + putr(100) = 100`!).
+        pool.families.push(p2_family(
+            40,
+            "Frac P1",
+            AffixSlot::Prefix,
+            0.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool.families.push(p2_family(
+            41,
+            "Frac P2",
+            AffixSlot::Prefix,
+            0.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool.families.push(p2_family(
+            50,
+            "Frac S1",
+            AffixSlot::Suffix,
+            0.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool.families.push(p2_family(
+            51,
+            "Frac S2",
+            AffixSlot::Suffix,
+            0.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool.families.push(p2_family(
+            52,
+            "Frac S3",
+            AffixSlot::Suffix,
+            0.0,
+            0.0,
+            LichTarget::None,
+        ));
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_5frac".to_owned(),
+            name_en: "Rare 5-fractured".to_owned(),
+            name_ru: "Редкий 5-раскол".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: [40u16, 41, 50, 51, 52]
+                .into_iter()
+                .map(|mg| StartingAffixSpec {
+                    mod_group: mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                })
+                .collect(),
+            price: 0.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            convergence_rel_gap: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("Putrefaction family-first graph must build cleanly");
+        };
+        let Some(rev_idx) = built
+            .action_meta
+            .iter()
+            .position(|m| m.id == "reveal_well_prefix")
+        else {
+            panic!("expected reveal_well_prefix action");
+        };
+        let rev_outs = built.graph.action_outcomes(&built.graph.actions[rev_idx]);
+        assert_eq!(
+            rev_outs.len(),
+            3,
+            "Putrefaction Well must offer 3 distinct mod_group families (T1 & T2 grouped), got {}",
+            rev_outs.len()
+        );
+        // Expected cost = 100.0 / 0.50 = 200.0 Ex (under old tier-split bug it was 100 / 0.75 = 133.33 Ex!).
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("Putrefaction family-first solve must succeed");
+        };
+        assert!(
+            (sol.expected_cost - 200.0).abs() < 1e-3,
+            "expected exact family-first cost 200.0 Ex (50% hit), got {:.4} Ex",
+            sol.expected_cost
+        );
+    }
+
+    #[test]
+    fn p1_7_putrefaction_heuristic_zero_times_inf_under_keep_base() {
+        // Guaranteed free Putrefaction reveal (`p_putr_plain == 1.0`, <= 3 normal families) under
+        // `keep_base = true` (`has_hub == false`, `hub_v == f64::INFINITY`):
+        // `corrupt_putr[1][1]` must evaluate `0.0 * inf = 0.0` (NEVER NaN -> inf!) so `h(s) == 0.0`
+        // and `eval_sink` never prunes the corrupted Putrefaction state!
+        let families = vec![
+            p2_family(
+                10,
+                "Goal P1",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                20,
+                "Junk P2",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+            p2_family(
+                30,
+                "Junk P3",
+                AffixSlot::Prefix,
+                100.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let Some(pend_p_id) = AffixId::new(1) else {
+            panic!("AffixId(1) invalid");
+        };
+        let curr_defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: pend_p_id,
+                slot: AffixSlot::Prefix,
+                mod_group: u16::MAX,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask: 0,
+                provenance: Provenance::Desecrated,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Putrefaction,
+                    lich: LichTarget::None,
+                },
+            },
+        ];
+        let curr_key = ItemKey::new(
+            [pend_p_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_flag(ItemFlags::CORRUPTED, true)
+                .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+        );
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.allow_desecration = true;
+        pool.allow_putrefaction = true;
+        pool.keep_base = true;
+        pool.current_item = Some(curr_key);
+        pool.current_item_affixes = curr_defs;
+
+        let cfg = CraftSolveConfig {
+            max_states: 32,
+            convergence_rel_gap: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(cat) = CanonicalCatalog::build_internal(&pool, false, true) else {
+            panic!("catalog build failed");
+        };
+        let mut cat_mut = cat;
+        let Ok(canon_curr) = cat_mut.convert_item_key(&pool, curr_key) else {
+            panic!("convert_item_key failed");
+        };
+        let heur = AdmissibleHeuristic::build(&pool, &cfg, &cat_mut, &[]);
+        let h_val = heur.eval_h(&pool.goal, canon_curr, &cat_mut.affix_defs);
+        assert!(
+            h_val.is_finite() && h_val.abs() < 1e-12,
+            "expected h(s) == 0.0 for guaranteed free Putrefaction reveal under keep_base, got {h_val}"
+        );
+        assert_eq!(
+            heur.eval_sink(&pool.goal, canon_curr, &cat_mut.affix_defs),
+            Some(0),
+            "guaranteed free Putrefaction reveal under keep_base must NEVER be pruned by eval_sink"
+        );
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("guaranteed free Putrefaction graph must build");
+        };
+        assert!(built.certified_optimal);
+        let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
+            panic!("guaranteed free Putrefaction reveal under keep_base must solve");
+        };
+        assert!(sol.expected_cost.abs() < 1e-9);
+        assert!(!sol.truncated);
+    }
+
+    #[test]
+    fn p1_4_vaal_reroll_respects_intermediate_non_goal_exclusions_exact_half() {
+        // Rare 2-mod item holding 2 zero-weight removable mods (`J1`, `J2`); rollable pool has
+        // equal-weight `A` (goal, excl `100`), `B` (non-goal, excl `100` — excludes `A`!), and
+        // `C` (non-goal, excl `200`).
+        // - `k_eff = 1` (`w = 1/3`): 1 add from `{A, B, C}` -> hits `A` with `1/3`.
+        // - `k_eff = 2` (`w = 2/3`): 2 adds from `{A, B, C}`:
+        //   - `A` first (`1/3`) -> `{C}` (`1`) = `1/3`
+        //   - `C` first (`1/3`) -> `{A, B}` -> `A` (`1/2`) = `1/6`
+        //   - `B` first (`1/3`) -> blocks `A` (`0`)
+        //   Total for `k = 2` is EXACT `1/2` (NOT `5/9`!).
+        // Total `p_reroll = (1/3)*(1/3) + (2/3)*(1/2) = 4/9` (NOT `13/27`).
+        let mut fam_a = p2_family(
+            10,
+            "Goal A",
+            AffixSlot::Prefix,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_a.exclusion_groups = vec![100];
+        let mut fam_b = p2_family(
+            11,
+            "Excl B",
+            AffixSlot::Prefix,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_b.exclusion_groups = vec![100];
+        let mut fam_c = p2_family(
+            12,
+            "Indep C",
+            AffixSlot::Prefix,
+            100.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_c.exclusion_groups = vec![200];
+        let mut fam_j1 = p2_family(20, "Junk J1", AffixSlot::Suffix, 0.0, 0.0, LichTarget::None);
+        fam_j1.exclusion_groups = vec![300];
+        let mut fam_j2 = p2_family(21, "Junk J2", AffixSlot::Suffix, 0.0, 0.0, LichTarget::None);
+        fam_j2.exclusion_groups = vec![301];
+
+        let goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: Vec::new(),
+            allowed_bases: vec![1],
+        };
+        let mut pool = phase2_base_pool(vec![fam_a, fam_b, fam_c, fam_j1, fam_j2], goal);
+        pool.allow_vaal = true;
+        pool.prices.vaal_orb = 1.0;
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_2junk".to_owned(),
+            name_en: "Rare 2-junk".to_owned(),
+            name_ru: "Редкий 2-мусор".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 21,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 100.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let Ok(mut cat) = CanonicalCatalog::build_internal(&pool, false, false) else {
+            panic!("catalog build failed");
+        };
+        let Ok(j1_id) = cat.intern_starting_affix(&pool, pool.entry_bases[0].affixes[0]) else {
+            panic!("intern j1 failed");
+        };
+        let Ok(j2_id) = cat.intern_starting_affix(&pool, pool.entry_bases[0].affixes[1]) else {
+            panic!("intern j2 failed");
+        };
+        let key = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [j1_id, j2_id, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+        let p_reroll = cat.vaal_reroll_goal_probability(&pool, key);
+        let expected = (1.0 / 3.0) * (1.0 / 3.0) + (2.0 / 3.0) * 0.5;
+        assert!(
+            (p_reroll - expected).abs() < 1e-12,
+            "expected exact Vaal reroll prob 4/9 ({expected:.10}), got {p_reroll:.10}"
+        );
+    }
+
+    #[test]
+    fn p1_3_sanctify_k_of_n_unbounded_cutpoints_exact_17_over_45() {
+        // Codex's exact case:
+        // Group 1 has 16 distinct roll thresholds for `A` (80..=95) plus already-satisfied `B`;
+        // Group 2 requires `A >= 106` (17th distinct threshold on slot `A`) with current `A = 100`.
+        // `sanctify_goal_probability` must NEVER truncate at 16 bounds — `sanctify_divine` MUST be
+        // emitted with exact probability `17/45` (`m in 106..=122`).
+        let fam_a = ModFamilySpec {
+            mod_group: 10,
+            name_en: "Mod A".to_owned(),
+            name_ru: "Мод A".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            exclusion_groups: vec![100],
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![1.0; 18],
+                lich_target: LichTarget::None,
+            }],
+        };
+        let fam_b = p2_family(20, "Mod B", AffixSlot::Suffix, 100.0, 0.0, LichTarget::None);
+
+        let mut grp1_reqs: Vec<ModRequirement> = (1..=16u8)
+            .map(|rc| ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: rc,
+                max_roll_class: u8::MAX,
+            })
+            .collect();
+        grp1_reqs.push(ModRequirement {
+            mod_group: 20,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        });
+
+        let goal = GoalSpec {
+            required: Vec::new(),
+            groups: vec![
+                AffixGroupReq {
+                    required_count: 1,
+                    requirements: grp1_reqs,
+                },
+                AffixGroupReq {
+                    required_count: 1,
+                    requirements: vec![ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 17,
+                        max_roll_class: u8::MAX,
+                    }],
+                },
+            ],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(vec![fam_a, fam_b], goal);
+        pool.allow_sanctification = true;
+        pool.prices.omen_sanctification = 1.0;
+        pool.prices.divine = 1.0;
+
+        // Current `A` has `roll_class = 0` representing exact singleton roll `[100, 100]`.
+        for rc in 1..=16u8 {
+            pool.sanctify_targets.push(SanctifyTargetSpec {
+                mod_group: 10,
+                tier: Some(1),
+                req_min_roll_class: Some(rc),
+                tier_roll_min: 100,
+                tier_roll_max: 100,
+                roll_class_range: Some((0, 100, 100)),
+                target_min_roll: 79 + i32::from(rc), // 80..=95
+                target_max_roll: None,
+            });
+        }
+        pool.sanctify_targets.push(SanctifyTargetSpec {
+            mod_group: 10,
+            tier: Some(1),
+            req_min_roll_class: Some(17),
+            tier_roll_min: 100,
+            tier_roll_max: 100,
+            roll_class_range: Some((0, 100, 100)),
+            target_min_roll: 106,
+            target_max_roll: None,
+        });
+
+        pool.entry_bases.push(EntryBaseOffer {
+            id: "rare_ab".to_owned(),
+            name_en: "Rare AB".to_owned(),
+            name_ru: "Редкий AB".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 10,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 10.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        });
+
+        let Ok(mut cat) = CanonicalCatalog::build_internal(&pool, false, false) else {
+            panic!("catalog build failed");
+        };
+        let Ok(a_id) = cat.intern_starting_affix(&pool, pool.entry_bases[0].affixes[0]) else {
+            panic!("intern A failed");
+        };
+        let Ok(b_id) = cat.intern_starting_affix(&pool, pool.entry_bases[0].affixes[1]) else {
+            panic!("intern B failed");
+        };
+        let key = ItemKey::new(
+            [a_id, AffixId::EMPTY, AffixId::EMPTY],
+            [b_id, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+        let p_sanc = cat.sanctify_goal_probability(&pool, key);
+        let expected = 17.0 / 45.0;
+        assert!(
+            (p_sanc - expected).abs() < 1e-12,
+            "expected exact sanctify prob 17/45 ({expected:.12}), got {p_sanc:.12}"
+        );
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            ..CraftSolveConfig::default()
+        };
+        let Ok(built) = build_wand_craft_graph(&pool, &cfg) else {
+            panic!("graph build failed");
+        };
+        let Some(sid) = built.graph.states.iter().position(|&k| k == key) else {
+            panic!("expected starting Rare AB state in built graph");
+        };
+        let act_start = built.graph.state_action_offsets[sid] as usize;
+        let act_end = built.graph.state_action_offsets[sid + 1] as usize;
+        let Some(sanc_act) =
+            (act_start..act_end).find(|&ai| built.action_id(ai) == Some("sanctify_divine"))
+        else {
+            panic!("expected sanctify_divine action emitted on Rare AB state");
+        };
+        let p_goal: f64 = built
+            .graph
+            .action_outcomes(&built.graph.actions[sanc_act])
+            .iter()
+            .filter(|o| built.graph.is_goal[o.next_state as usize])
+            .map(|o| o.weight)
+            .sum();
+        assert!(
+            (p_goal - expected).abs() < 1e-12,
+            "expected emitted sanctify_divine goal prob 17/45 ({expected:.12}), got {p_goal:.12}"
+        );
     }
 }
