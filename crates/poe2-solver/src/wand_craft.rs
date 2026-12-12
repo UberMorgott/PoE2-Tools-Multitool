@@ -6783,9 +6783,9 @@ impl SideRelaxation {
     const NUM_C: usize = 5;
 
     const NORMAL_BASE: usize = 1; // 4 (missing) * 4 (open) * 2 (astrid) = 32
-    const MAGIC_BASE: usize = Self::NORMAL_BASE + 32; // 4 * 4 * 5 (c_state) = 80
-    const RARE_BASE: usize = Self::MAGIC_BASE + 80; // 4 * 4 * 5 * 2 (desec) = 160
-    const PEND_BASE: usize = Self::RARE_BASE + 160; // P * 4 * 4 * 5 (c_state)
+    const MAGIC_BASE: usize = Self::NORMAL_BASE + 32; // 4 * 4 * 5 (c_state) * 2 (frac_goal) = 160
+    const RARE_BASE: usize = Self::MAGIC_BASE + 160; // 4 * 4 * 5 * 2 (desec) * 2 (frac_goal) = 320
+    const PEND_BASE: usize = Self::RARE_BASE + 320; // P * 4 * 4 * 5 * 2 (frac_goal)
 
     #[inline]
     const fn idx_normal(missing: u8, open: u8, astrid: bool) -> usize {
@@ -6793,23 +6793,39 @@ impl SideRelaxation {
     }
 
     #[inline]
-    const fn idx_magic(missing: u8, open: u8, c_state: usize) -> usize {
-        Self::MAGIC_BASE + ((missing as usize) * 4 + (open as usize)) * Self::NUM_C + c_state
-    }
-
-    #[inline]
-    const fn idx_rare(missing: u8, open: u8, c_state: usize, desec: bool) -> usize {
-        Self::RARE_BASE
+    const fn idx_magic(missing: u8, open: u8, c_state: usize, frac_goal: bool) -> usize {
+        Self::MAGIC_BASE
             + (((missing as usize) * 4 + (open as usize)) * Self::NUM_C + c_state) * 2
-            + (desec as usize)
+            + (frac_goal as usize)
     }
 
     #[inline]
-    const fn idx_pend(pm_idx: usize, missing: u8, open: u8, c_state: usize) -> usize {
+    const fn idx_rare(
+        missing: u8,
+        open: u8,
+        c_state: usize,
+        desec: bool,
+        frac_goal: bool,
+    ) -> usize {
+        Self::RARE_BASE
+            + ((((missing as usize) * 4 + (open as usize)) * Self::NUM_C + c_state) * 2
+                + (desec as usize))
+                * 2
+            + (frac_goal as usize)
+    }
+
+    #[inline]
+    const fn idx_pend(
+        pm_idx: usize,
+        missing: u8,
+        open: u8,
+        c_state: usize,
+        frac_goal: bool,
+    ) -> usize {
         Self::PEND_BASE
-            + pm_idx * (16 * Self::NUM_C)
-            + ((missing as usize) * 4 + (open as usize)) * Self::NUM_C
-            + c_state
+            + pm_idx * (16 * Self::NUM_C * 2)
+            + (((missing as usize) * 4 + (open as usize)) * Self::NUM_C + c_state) * 2
+            + (frac_goal as usize)
     }
 
     #[inline]
@@ -7122,10 +7138,21 @@ impl SideRelaxation {
         }
         let astrid = key.is_astrid_socketed();
         let c_state = Self::classify_crafted_state(crafted_cnt, astrid, max_crafted);
+        let has_frac_goal = ids.iter().any(|id| {
+            !id.is_empty()
+                && affixes.get(id.as_usize()).is_some_and(|d| {
+                    d.is_locked()
+                        && goal
+                            .required
+                            .iter()
+                            .chain(goal.groups.iter().flat_map(|g| g.requirements.iter()))
+                            .any(|r| r.matches(d))
+                })
+        });
 
         let v = match key.flags().rarity() {
             Rarity::Normal => self.values[Self::idx_normal(missing, open, astrid)],
-            Rarity::Magic => self.values[Self::idx_magic(missing, open, c_state)],
+            Rarity::Magic => self.values[Self::idx_magic(missing, open, c_state, has_frac_goal)],
             Rarity::Rare | Rarity::Unique => {
                 if let Some((bone, lich)) = pend_here {
                     if let Some(pm_idx) = self
@@ -7133,15 +7160,21 @@ impl SideRelaxation {
                         .iter()
                         .position(|&(b, l)| b == bone && l == lich)
                     {
-                        self.values[Self::idx_pend(pm_idx, missing, open, c_state)]
+                        self.values[Self::idx_pend(pm_idx, missing, open, c_state, has_frac_goal)]
                     } else if self.has_goal_desec {
                         // Conservative fallback if starting item carries a pending mode not in active list.
-                        self.values[Self::idx_rare(missing.saturating_sub(1), open, c_state, true)]
+                        self.values[Self::idx_rare(
+                            missing.saturating_sub(1),
+                            open,
+                            c_state,
+                            true,
+                            has_frac_goal,
+                        )]
                     } else {
-                        self.values[Self::idx_rare(missing, open, c_state, true)]
+                        self.values[Self::idx_rare(missing, open, c_state, true, has_frac_goal)]
                     }
                 } else {
-                    self.values[Self::idx_rare(missing, open, c_state, has_desec)]
+                    self.values[Self::idx_rare(missing, open, c_state, has_desec, has_frac_goal)]
                 }
             }
         };
@@ -7541,6 +7574,7 @@ impl SideRelaxation {
         let mut c_ess_magic_other = f64::INFINITY;
         let mut c_ess_rare_goal = f64::INFINITY;
         let mut c_ess_rare_other = f64::INFINITY;
+        let mut c_ess_breach_goal = f64::INFINITY;
         let mut has_active_abyss_mark = false;
         if max_crafted > 0 {
             for (e_idx, ess) in pool.essences.iter().enumerate() {
@@ -7571,6 +7605,9 @@ impl SideRelaxation {
                     EssenceMode::ReplaceOnRare => {
                         if hits_side_goal {
                             c_ess_rare_goal = c_ess_rare_goal.min(ess.price);
+                            if ess.adds_fractured_crafted_for(pool.rule_profile) {
+                                c_ess_breach_goal = c_ess_breach_goal.min(ess.price);
+                            }
                         } else {
                             c_ess_rare_other = c_ess_rare_other.min(ess.price);
                         }
@@ -7578,6 +7615,25 @@ impl SideRelaxation {
                 }
             }
         }
+        let (c_opp_annul, c_opp_erasure, c_opp_cryst) = match side {
+            AffixSlot::Prefix => (
+                p_prices.omen_dextral_annul,
+                p_prices.omen_dextral_erasure,
+                p_prices.omen_dextral_crystallisation,
+            ),
+            AffixSlot::Suffix => (
+                p_prices.omen_sinistral_annul,
+                p_prices.omen_sinistral_erasure,
+                p_prices.omen_sinistral_crystallisation,
+            ),
+        };
+        let frac_orb_enabled =
+            pool.allow_fracturing && p_prices.fracturing.is_finite() && p_prices.fracturing >= 0.0;
+        let c_fracturing = p_prices.fracturing;
+        // Enable unfractured goal-mod destruction risk ONLY when all goal requirements on `side`
+        // come strictly from `goal.required` (no K-of-N groups where removing a matched mod might
+        // not increase `m`) so every break event strictly increments `m -> m + 1`.
+        let unfrac_break_active = group_side_meta.is_empty();
 
         // Precompute tiered currency hit probabilities.
         let transmute_tiers = [
@@ -7837,7 +7893,7 @@ impl SideRelaxation {
             pool.allow_astrids_creativity && c_astrid.is_finite() && c_astrid >= 0.0;
 
         let num_pm = pending_modes.len();
-        let total_states = Self::PEND_BASE + num_pm * (16 * Self::NUM_C);
+        let total_states = Self::PEND_BASE + num_pm * (16 * Self::NUM_C * 2);
         let mut relax = Self {
             side,
             req_side_groups,
@@ -7904,14 +7960,31 @@ impl SideRelaxation {
                         }
                         let astrid = key.is_astrid_socketed();
                         let c_st = Self::classify_crafted_state(c_cnt, astrid, max_crafted);
+                        let has_fg = ids.iter().any(|id| {
+                            !id.is_empty()
+                                && cat.affix_defs.get(id.as_usize()).is_some_and(|d| {
+                                    d.is_locked()
+                                        && pool
+                                            .goal
+                                            .required
+                                            .iter()
+                                            .chain(
+                                                pool.goal
+                                                    .groups
+                                                    .iter()
+                                                    .flat_map(|g| g.requirements.iter()),
+                                            )
+                                            .any(|r| r.matches(d))
+                                })
+                        });
                         let idx = match key.flags().rarity() {
                             Rarity::Normal => Self::idx_normal(m, open, astrid),
-                            Rarity::Magic => Self::idx_magic(m, open, c_st),
+                            Rarity::Magic => Self::idx_magic(m, open, c_st, has_fg),
                             Rarity::Rare | Rarity::Unique => {
                                 if let Some(pm_i) = pm_opt {
-                                    Self::idx_pend(pm_i, m, open, c_st)
+                                    Self::idx_pend(pm_i, m, open, c_st, has_fg)
                                 } else {
-                                    Self::idx_rare(m, open, c_st, has_d)
+                                    Self::idx_rare(m, open, c_st, has_d, has_fg)
                                 }
                             }
                         };
@@ -7930,10 +8003,10 @@ impl SideRelaxation {
             let p1 = 3.0 * p_alch * q1 * q1;
             let p2 = 3.0 * p_alch * p_alch * q1;
             let p3 = p_alch * p_alch * p_alch;
-            let e = p0 * h_cur[Self::idx_rare(m, 3, c_after_alch, false)]
-                + p1 * h_cur[Self::idx_rare(m.saturating_sub(1), 3, c_after_alch, false)]
-                + p2 * h_cur[Self::idx_rare(m.saturating_sub(2), 3, c_after_alch, false)]
-                + p3 * h_cur[Self::idx_rare(m.saturating_sub(3), 3, c_after_alch, false)];
+            let e = p0 * h_cur[Self::idx_rare(m, 3, c_after_alch, false, false)]
+                + p1 * h_cur[Self::idx_rare(m.saturating_sub(1), 3, c_after_alch, false, false)]
+                + p2 * h_cur[Self::idx_rare(m.saturating_sub(2), 3, c_after_alch, false, false)]
+                + p3 * h_cur[Self::idx_rare(m.saturating_sub(3), 3, c_after_alch, false, false)];
             c_alch + e
         };
 
@@ -8001,10 +8074,10 @@ impl SideRelaxation {
                             }
                             let q = if open >= 1 {
                                 c_orb
-                                    + p * h[Self::idx_magic(m - 1, open - 1, c0)]
-                                    + (1.0 - p) * h[Self::idx_magic(m, open, c0)]
+                                    + p * h[Self::idx_magic(m - 1, open - 1, c0, false)]
+                                    + (1.0 - p) * h[Self::idx_magic(m, open, c0, false)]
                             } else {
-                                c_orb + h[Self::idx_magic(m, 0, c0)]
+                                c_orb + h[Self::idx_magic(m, 0, c0, false)]
                             };
                             best = best.min(q);
                         }
@@ -8018,74 +8091,109 @@ impl SideRelaxation {
             for m in 0..=3u8 {
                 for open in 0..=3u8 {
                     for c_st in 0..Self::NUM_C {
-                        let idx = Self::idx_magic(m, open, c_st);
-                        if m == 0 {
-                            next_h[idx] = term_v;
-                            continue;
-                        }
-                        let mut best = hub_v;
-                        if astrid_enabled && let Some(c_ast) = Self::after_socket_astrid(c_st) {
-                            best = best.min(c_astrid + h[Self::idx_magic(m, open, c_ast)]);
-                        }
-                        // Annul
-                        best = best.min(
-                            p_prices.annul
-                                + h[Self::idx_magic(
+                        for fg in [false, true] {
+                            let idx = Self::idx_magic(m, open, c_st, fg);
+                            if m == 0 {
+                                next_h[idx] = term_v;
+                                continue;
+                            }
+                            let mut best = hub_v;
+                            if astrid_enabled && let Some(c_ast) = Self::after_socket_astrid(c_st) {
+                                best = best.min(c_astrid + h[Self::idx_magic(m, open, c_ast, fg)]);
+                            }
+                            // Annul (on Magic: <= 2 mods; if unfractured goal sits on `side`,
+                            // removing random mod breaks it with prob >= 1/2!)
+                            let magic_hit_goal = needed_slots_side.saturating_sub(m);
+                            let magic_unfrac_break =
+                                unfrac_break_active && !fg && magic_hit_goal >= 1;
+                            if magic_unfrac_break {
+                                let m_br = (m + 1).min(3);
+                                let v_keep = h[Self::idx_magic(
                                     m,
                                     (open + 1).min(3),
                                     Self::after_annul1(c_st),
-                                )],
-                        );
-                        // UpgradeMagicToRare Essences
-                        if Self::can_craft(c_st) {
-                            let c_after = Self::after_magic_craft(c_st, crafted_locks_slot);
-                            if c_ess_magic_goal.is_finite() && open >= 1 {
+                                    fg,
+                                )];
+                                let v_br = h[Self::idx_magic(
+                                    m_br,
+                                    (open + 1).min(3),
+                                    Self::after_annul1(c_st),
+                                    fg,
+                                )];
+                                best = best
+                                    .min(p_prices.annul + (0.5 * v_br + 0.5 * v_keep).min(v_br));
+                            } else {
                                 best = best.min(
-                                    c_ess_magic_goal
-                                        + h[Self::idx_rare(m - 1, open - 1, c_after, false)],
+                                    p_prices.annul
+                                        + h[Self::idx_magic(
+                                            m,
+                                            (open + 1).min(3),
+                                            Self::after_annul1(c_st),
+                                            fg,
+                                        )],
                                 );
                             }
-                            if c_ess_magic_other.is_finite() {
-                                best = best.min(
-                                    c_ess_magic_other + h[Self::idx_rare(m, open, c_after, false)],
-                                );
+                            // UpgradeMagicToRare Essences
+                            if Self::can_craft(c_st) {
+                                let c_after = Self::after_magic_craft(c_st, crafted_locks_slot);
+                                if c_ess_magic_goal.is_finite() && open >= 1 {
+                                    best = best.min(
+                                        c_ess_magic_goal
+                                            + h[Self::idx_rare(
+                                                m - 1,
+                                                open - 1,
+                                                c_after,
+                                                false,
+                                                fg,
+                                            )],
+                                    );
+                                }
+                                if c_ess_magic_other.is_finite() {
+                                    best = best.min(
+                                        c_ess_magic_other
+                                            + h[Self::idx_rare(m, open, c_after, false, fg)],
+                                    );
+                                }
                             }
-                        }
-                        // Augment (Magic max_per_side == 1 -> only adds to side when open == 3)
-                        if open == 3 {
-                            for &(c_orb, (p, ok)) in &augment_tiers {
+                            // Augment (Magic max_per_side == 1 -> only adds to side when open == 3)
+                            if open == 3 {
+                                for &(c_orb, (p, ok)) in &augment_tiers {
+                                    if !ok {
+                                        continue;
+                                    }
+                                    let q = c_orb
+                                        + p * h[Self::idx_magic(m - 1, 2, c_st, fg)]
+                                        + (1.0 - p) * h[Self::idx_magic(m, 3, c_st, fg)];
+                                    best = best.min(q);
+                                }
+                            }
+                            // Regal / Coronation
+                            for &(c_orb, (p, ok)) in &regal_tiers {
                                 if !ok {
                                     continue;
                                 }
-                                let q = c_orb
-                                    + p * h[Self::idx_magic(m - 1, 2, c_st)]
-                                    + (1.0 - p) * h[Self::idx_magic(m, 3, c_st)];
-                                best = best.min(q);
-                            }
-                        }
-                        // Regal / Coronation
-                        for &(c_orb, (p, ok)) in &regal_tiers {
-                            if !ok {
-                                continue;
-                            }
-                            if open >= 1 {
-                                let q = c_orb
-                                    + p * h[Self::idx_rare(m - 1, open - 1, c_st, false)]
-                                    + (1.0 - p) * h[Self::idx_rare(m, open, c_st, false)];
-                                best = best.min(q);
-                                if pool.allow_homogenising && p > 0.0 {
-                                    let qh = p_prices.omen_homogenising_coronation
-                                        + c_orb
-                                        + h[Self::idx_rare(m - 1, open - 1, c_st, false)];
-                                    best = best.min(qh);
+                                if open >= 1 {
+                                    let q = c_orb
+                                        + p * h[Self::idx_rare(m - 1, open - 1, c_st, false, fg)]
+                                        + (1.0 - p) * h[Self::idx_rare(m, open, c_st, false, fg)];
+                                    best = best.min(q);
+                                    if pool.allow_homogenising && p > 0.0 {
+                                        let qh = p_prices.omen_homogenising_coronation
+                                            + c_orb
+                                            + h[Self::idx_rare(m - 1, open - 1, c_st, false, fg)];
+                                        best = best.min(qh);
+                                    }
+                                } else {
+                                    best =
+                                        best.min(c_orb + h[Self::idx_rare(m, 0, c_st, false, fg)]);
                                 }
-                            } else {
-                                best = best.min(c_orb + h[Self::idx_rare(m, 0, c_st, false)]);
                             }
+                            // Alchemy (only legal on unfractured items; keeps fg=false)
+                            if !fg {
+                                best = best.min(alch_q(&h, m, Self::after_alchemy(c_st)));
+                            }
+                            next_h[idx] = best;
                         }
-                        // Alchemy
-                        best = best.min(alch_q(&h, m, Self::after_alchemy(c_st)));
-                        next_h[idx] = best;
                     }
                 }
             }
@@ -8101,344 +8209,727 @@ impl SideRelaxation {
                                 &[true]
                             };
                             for &desec in desec_variants {
-                                let idx = if pm_slot == 0 {
-                                    Self::idx_rare(m, open, c_st, desec)
-                                } else {
-                                    Self::idx_pend(pm_slot - 1, m, open, c_st)
-                                };
-                                if m == 0 {
-                                    next_h[idx] = term_v;
-                                    continue;
-                                }
-                                let same_state = |mm: u8, oo: u8, cc: usize, dd: bool| -> f64 {
-                                    if pm_slot == 0 || !dd {
-                                        h[Self::idx_rare(mm, oo, cc, dd)]
+                                for fg in [false, true] {
+                                    let idx = if pm_slot == 0 {
+                                        Self::idx_rare(m, open, c_st, desec, fg)
                                     } else {
-                                        h[Self::idx_pend(pm_slot - 1, mm, oo, cc)]
+                                        Self::idx_pend(pm_slot - 1, m, open, c_st, fg)
+                                    };
+                                    if m == 0 {
+                                        next_h[idx] = term_v;
+                                        continue;
                                     }
-                                };
-                                let mut best = hub_v;
+                                    let same_state =
+                                        |mm: u8, oo: u8, cc: usize, dd: bool, fgg: bool| -> f64 {
+                                            if pm_slot == 0 || !dd {
+                                                h[Self::idx_rare(mm, oo, cc, dd, fgg)]
+                                            } else {
+                                                h[Self::idx_pend(pm_slot - 1, mm, oo, cc, fgg)]
+                                            }
+                                        };
+                                    let mut best = hub_v;
 
-                                // 0a. Socket Astrid's Creativity (+1 max crafted mod cap)
-                                if astrid_enabled
-                                    && let Some(c_ast) = Self::after_socket_astrid(c_st)
-                                {
-                                    best = best.min(c_astrid + same_state(m, open, c_ast, desec));
-                                }
+                                    // Exact provable lower bound `p_break` on removing an
+                                    // unfractured required goal mod on `side` during uniform
+                                    // non-fractured removal (`Chaos`, `Annul`, `ReplaceOnRare`
+                                    // Essence). Strictly `0.0` whenever `fg == true` (`>= 1`
+                                    // fractured goal mod on `side`) or K-of-N groups exist.
+                                    let hit_goal = needed_slots_side.saturating_sub(m);
+                                    let p_break = if unfrac_break_active && !fg && hit_goal >= 1 {
+                                        let max_non_frac = (6usize
+                                            .saturating_sub(usize::from(open)))
+                                        .max(usize::from(hit_goal));
+                                        (f64::from(hit_goal) / (max_non_frac as f64))
+                                            .clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let m_broken = (m + 1).min(3);
 
-                                // 0. Phase 2 Reveal (if pending on `side`)
-                                if pm_slot > 0 {
-                                    let (_, p_plain, p_echo) = pending_info[pm_slot - 1];
-                                    let v_hit = h[Self::idx_rare(m - 1, open, c_st, true)];
-                                    let v_miss = h[Self::idx_rare(m, open, c_st, true)];
-                                    best = best.min(
-                                        mul_prob(p_plain, v_hit) + mul_prob(1.0 - p_plain, v_miss),
-                                    );
-                                    best = best.min(
-                                        p_prices.omen_abyssal_echoes
-                                            + mul_prob(p_echo, v_hit)
-                                            + mul_prob(1.0 - p_echo, v_miss),
-                                    );
-                                }
-
-                                // 1. Annul (removes 1 mod: can free 1 slot and clear EITHER 1 crafted OR desec)
-                                let o_plus1 = (open + 1).min(3);
-                                let c_a1 = Self::after_annul1(c_st);
-                                let v_annul = same_state(m, o_plus1, c_a1, desec)
-                                    .min(h[Self::idx_rare(m, o_plus1, c_st, false)]);
-                                best = best.min(p_prices.annul + v_annul);
-                                if pool.allow_legacy_omens {
-                                    let o_plus2 = (open + 2).min(3);
-                                    best = best.min(
-                                        p_prices.omen_greater_annul
-                                            + p_prices.annul
-                                            + h[Self::idx_rare(
-                                                m,
-                                                o_plus2,
-                                                Self::after_annul2(c_st),
-                                                false,
-                                            )],
-                                    );
-                                }
-
-                                // 2. ReplaceOnRare Essence / Alloy / Mark (when `can_craft(c_st)`)
-                                if Self::can_craft(c_st) {
-                                    let c_after =
-                                        Self::after_rare_replace_craft(c_st, crafted_locks_slot);
-                                    if c_ess_rare_goal.is_finite() {
-                                        let v_eg = same_state(m - 1, open, c_after, desec)
-                                            .min(h[Self::idx_rare(m - 1, open, c_after, false)]);
-                                        best = best.min(c_ess_rare_goal + v_eg);
+                                    // 0a. Socket Astrid's Creativity (+1 max crafted mod cap)
+                                    if astrid_enabled
+                                        && let Some(c_ast) = Self::after_socket_astrid(c_st)
+                                    {
+                                        best = best
+                                            .min(c_astrid + same_state(m, open, c_ast, desec, fg));
                                     }
-                                    if c_ess_rare_other.is_finite() {
-                                        let v_eo = same_state(m, o_plus1, c_after, desec)
-                                            .min(h[Self::idx_rare(m, o_plus1, c_after, false)]);
-                                        best = best.min(c_ess_rare_other + v_eo);
-                                    }
-                                }
 
-                                // Minimum legal Hinekora's Lock rejection value on this Rare state.
-                                let mut v_lock_reject = f64::INFINITY;
-                                if lock_enabled {
-                                    if has_blessed_reset {
-                                        v_lock_reject = v_lock_reject.min(c_blessed + h[idx]);
-                                    }
-                                    if has_divine_reset {
-                                        v_lock_reject = v_lock_reject.min(c_divine + h[idx]);
-                                    }
-                                    if has_light_reset && desec {
-                                        v_lock_reject = v_lock_reject.min(
-                                            p_prices.omen_light
-                                                + p_prices.annul
-                                                + h[Self::idx_rare(m, o_plus1, c_st, false)],
+                                    // 0b. Fracturing Orb (`fg: false -> true`).
+                                    // In `Patch05`, 3 normal mods + 1 Desecrated mod satisfies
+                                    // the 4-mod minimum while only the 3 non-Desecrated mods are
+                                    // eligible fracture targets (`p_f <= hit_goal / 3`, not `/ 4`!).
+                                    let frac_denom =
+                                        if desec && pool.rule_profile == RuleProfile::Patch05 {
+                                            3.0
+                                        } else {
+                                            4.0
+                                        };
+                                    if frac_orb_enabled && !fg && hit_goal >= 1 {
+                                        let p_f =
+                                            (f64::from(hit_goal) / frac_denom).clamp(0.0, 1.0);
+                                        let v_f_hit = same_state(m, open, c_st, desec, true);
+                                        let v_f_miss = h[idx].min(hub_v);
+                                        best = best.min(
+                                            c_fracturing
+                                                + mul_prob(p_f, v_f_hit)
+                                                + mul_prob(1.0 - p_f, v_f_miss),
                                         );
                                     }
-                                }
 
-                                // 3. Exalt family (requires open >= 1 on `side`)
-                                if open >= 1 {
-                                    for &(c_orb, (p, ok)) in &exalt_tiers {
-                                        if !ok {
-                                            continue;
-                                        }
-                                        let v_hit = same_state(m - 1, open - 1, c_st, desec);
-                                        let v_miss_side = same_state(m, open - 1, c_st, desec);
-                                        let v_miss = h[idx];
-                                        // Provably admissible slot-consuming single Exalt:
-                                        // exact min over `q = P(draw on side) in [0, 1]` and
-                                        // `p_real in [0, p]` (linear in both -> minimum at endpoints).
-                                        let on_side =
-                                            mul_prob(p, v_hit) + mul_prob(1.0 - p, v_miss_side);
-                                        best =
-                                            best.min(c_orb + v_miss.min(v_miss_side).min(on_side));
-                                        if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
-                                            let lk_hit = (c_orb + v_hit).min(v_lock_reject);
-                                            let lk_miss_side =
-                                                (c_orb + v_miss_side).min(v_lock_reject);
-                                            let lk_other = (c_orb + v_miss).min(v_lock_reject);
-                                            let lk_on_side = mul_prob(p, lk_hit)
-                                                + mul_prob(1.0 - p, lk_miss_side);
+                                    // 0. Phase 2 Reveal (if pending on `side`)
+                                    if pm_slot > 0 {
+                                        let (_, p_plain, p_echo) = pending_info[pm_slot - 1];
+                                        let v_hit = h[Self::idx_rare(m - 1, open, c_st, true, fg)];
+                                        let v_miss = h[Self::idx_rare(m, open, c_st, true, fg)];
+                                        best = best.min(
+                                            mul_prob(p_plain, v_hit)
+                                                + mul_prob(1.0 - p_plain, v_miss),
+                                        );
+                                        best = best.min(
+                                            p_prices.omen_abyssal_echoes
+                                                + mul_prob(p_echo, v_hit)
+                                                + mul_prob(1.0 - p_echo, v_miss),
+                                        );
+                                    }
+
+                                    // 1. Annul (Plain with exact `p_break`, plus targeted omens!)
+                                    let o_plus1 = (open + 1).min(3);
+                                    let c_a1 = Self::after_annul1(c_st);
+                                    let v_annul_keep = same_state(m, o_plus1, c_a1, desec, fg)
+                                        .min(h[Self::idx_rare(m, o_plus1, c_st, false, fg)]);
+                                    if p_break > 0.0 {
+                                        let v_annul_break = same_state(
+                                            m_broken, o_plus1, c_a1, desec, fg,
+                                        )
+                                        .min(h[Self::idx_rare(m_broken, o_plus1, c_st, false, fg)]);
+                                        let v_plain_a = (mul_prob(p_break, v_annul_break)
+                                            + mul_prob(1.0 - p_break, v_annul_keep))
+                                        .min(v_annul_break);
+                                        best = best.min(p_prices.annul + v_plain_a);
+                                        // Omen of Light + Annul: removes ONLY the Desecrated mod
+                                        // (0% break risk on non-desecrated goal mods, requires `desec`).
+                                        if desec && p_prices.omen_light.is_finite() {
                                             best = best.min(
-                                                c_lock + lk_other.min(lk_miss_side).min(lk_on_side),
+                                                p_prices.omen_light
+                                                    + p_prices.annul
+                                                    + h[Self::idx_rare(
+                                                        m, o_plus1, c_st, false, fg,
+                                                    )],
                                             );
                                         }
-                                        if pool.allow_homogenising && p > 0.0 {
-                                            best = best.min(
-                                                p_prices.omen_homogenising_exalt + c_orb + v_hit,
-                                            );
+                                        // Opposite-side Annul: 0% break risk on `side`, does NOT
+                                        // open a slot on `side`, but can clear crafted/desec on
+                                        // the opposite side.
+                                        if c_opp_annul.is_finite() {
+                                            let v_opp_a = same_state(m, open, c_a1, desec, fg)
+                                                .min(h[Self::idx_rare(m, open, c_st, false, fg)]);
+                                            best = best.min(c_opp_annul + p_prices.annul + v_opp_a);
                                         }
-                                        // Greater Exaltation (2-mod, plus stacked Homogenising + Greater)
-                                        let c_ge = p_prices.omen_greater_exalt + c_orb;
-                                        if open >= 2 {
-                                            let q1 = 1.0 - p;
-                                            let v_hit2 = same_state(
-                                                m.saturating_sub(2),
-                                                open - 2,
-                                                c_st,
+                                    } else {
+                                        best = best.min(p_prices.annul + v_annul_keep);
+                                    }
+                                    if pool.allow_legacy_omens {
+                                        let o_plus2 = (open + 2).min(3);
+                                        best = best.min(
+                                            p_prices.omen_greater_annul
+                                                + p_prices.annul
+                                                + h[Self::idx_rare(
+                                                    m,
+                                                    o_plus2,
+                                                    Self::after_annul2(c_st),
+                                                    false,
+                                                    fg,
+                                                )],
+                                        );
+                                    }
+
+                                    // 2. ReplaceOnRare Essence / Alloy / Mark (when `can_craft(c_st)`)
+                                    if Self::can_craft(c_st) {
+                                        let c_after = Self::after_rare_replace_craft(
+                                            c_st,
+                                            crafted_locks_slot,
+                                        );
+                                        if c_ess_rare_goal.is_finite() {
+                                            let v_eg_keep = same_state(
+                                                m - 1,
+                                                open,
+                                                c_after,
                                                 desec,
+                                                fg,
+                                            )
+                                            .min(
+                                                h[Self::idx_rare(m - 1, open, c_after, false, fg)],
                                             );
-                                            let q_ge = c_ge
-                                                + mul_prob(q1 * q1, v_miss)
-                                                + mul_prob(2.0 * p * q1, v_hit)
-                                                + mul_prob(p * p, v_hit2);
-                                            best = best.min(q_ge);
+                                            if p_break > 0.0 {
+                                                // Breaking a goal mod (`m+1`) then adding a goal
+                                                // essence (`-1`) lands at `m`!
+                                                let v_eg_break = same_state(
+                                                    m, open, c_after, desec, fg,
+                                                )
+                                                .min(
+                                                    h[Self::idx_rare(m, open, c_after, false, fg)],
+                                                );
+                                                let v_eg_plain = (mul_prob(p_break, v_eg_break)
+                                                    + mul_prob(1.0 - p_break, v_eg_keep))
+                                                .min(v_eg_break);
+                                                best = best.min(c_ess_rare_goal + v_eg_plain);
+                                                // Opposite-side Crystallisation: removes from other
+                                                // side (0% break risk on `side`, consumes 1 open slot).
+                                                if open >= 1 && c_opp_cryst.is_finite() {
+                                                    let v_eg_cryst = same_state(
+                                                        m - 1,
+                                                        open - 1,
+                                                        c_after,
+                                                        desec,
+                                                        fg,
+                                                    )
+                                                    .min(
+                                                        h[Self::idx_rare(
+                                                            m - 1,
+                                                            open - 1,
+                                                            c_after,
+                                                            false,
+                                                            fg,
+                                                        )],
+                                                    );
+                                                    best = best.min(
+                                                        c_opp_cryst + c_ess_rare_goal + v_eg_cryst,
+                                                    );
+                                                }
+                                            } else {
+                                                best = best.min(c_ess_rare_goal + v_eg_keep);
+                                            }
+                                        }
+                                        // Patch10 `Essence of the Breach` targeting a goal mod on
+                                        // `side` sets `fg = true` (blocked when `fg == true`).
+                                        if c_ess_breach_goal.is_finite() && !fg {
+                                            let v_bg_keep =
+                                                same_state(m - 1, open, c_after, desec, true).min(
+                                                    h[Self::idx_rare(
+                                                        m - 1,
+                                                        open,
+                                                        c_after,
+                                                        false,
+                                                        true,
+                                                    )],
+                                                );
+                                            best = best.min(c_ess_breach_goal + v_bg_keep);
+                                        }
+                                        if c_ess_rare_other.is_finite() {
+                                            let v_eo_keep = same_state(
+                                                m, o_plus1, c_after, desec, fg,
+                                            )
+                                            .min(h[Self::idx_rare(m, o_plus1, c_after, false, fg)]);
+                                            if p_break > 0.0 {
+                                                let v_eo_break = same_state(
+                                                    m_broken, o_plus1, c_after, desec, fg,
+                                                )
+                                                .min(
+                                                    h[Self::idx_rare(
+                                                        m_broken, o_plus1, c_after, false, fg,
+                                                    )],
+                                                );
+                                                let v_eo_plain = (mul_prob(p_break, v_eo_break)
+                                                    + mul_prob(1.0 - p_break, v_eo_keep))
+                                                .min(v_eo_break);
+                                                best = best.min(c_ess_rare_other + v_eo_plain);
+                                                if c_opp_cryst.is_finite() {
+                                                    let v_eo_cryst =
+                                                        same_state(m, open, c_after, desec, fg)
+                                                            .min(
+                                                                h[Self::idx_rare(
+                                                                    m, open, c_after, false, fg,
+                                                                )],
+                                                            );
+                                                    best = best.min(
+                                                        c_opp_cryst + c_ess_rare_other + v_eo_cryst,
+                                                    );
+                                                }
+                                            } else {
+                                                best = best.min(c_ess_rare_other + v_eo_keep);
+                                            }
+                                        }
+                                    }
+
+                                    // Minimum legal Hinekora's Lock rejection value on this Rare state.
+                                    let mut v_lock_reject = f64::INFINITY;
+                                    if lock_enabled {
+                                        if has_blessed_reset {
+                                            v_lock_reject = v_lock_reject.min(c_blessed + h[idx]);
+                                        }
+                                        if has_divine_reset {
+                                            v_lock_reject = v_lock_reject.min(c_divine + h[idx]);
+                                        }
+                                        if has_light_reset && desec {
+                                            v_lock_reject = v_lock_reject.min(
+                                                p_prices.omen_light
+                                                    + p_prices.annul
+                                                    + h[Self::idx_rare(
+                                                        m, o_plus1, c_st, false, fg,
+                                                    )],
+                                            );
+                                        }
+                                        if frac_orb_enabled
+                                            && !fg
+                                            && hit_goal >= 1
+                                            && v_lock_reject.is_finite()
+                                        {
+                                            let p_f =
+                                                (f64::from(hit_goal) / frac_denom).clamp(0.0, 1.0);
+                                            let v_f_hit = same_state(m, open, c_st, desec, true);
+                                            best = best.min(
+                                                c_lock
+                                                    + mul_prob(
+                                                        p_f,
+                                                        (c_fracturing + v_f_hit).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        1.0 - p_f,
+                                                        (c_fracturing + h[idx].min(hub_v))
+                                                            .min(v_lock_reject),
+                                                    ),
+                                            );
+                                        }
+                                        // Lock + Plain Annul (preview avoids breaking goal mod!)
+                                        if p_break > 0.0 && v_lock_reject.is_finite() {
+                                            let v_annul_break =
+                                                same_state(m_broken, o_plus1, c_a1, desec, fg).min(
+                                                    h[Self::idx_rare(
+                                                        m_broken, o_plus1, c_st, false, fg,
+                                                    )],
+                                                );
+                                            let lk_keep =
+                                                (p_prices.annul + v_annul_keep).min(v_lock_reject);
+                                            let lk_break =
+                                                (p_prices.annul + v_annul_break).min(v_lock_reject);
+                                            best = best.min(
+                                                c_lock
+                                                    + (mul_prob(p_break, lk_break)
+                                                        + mul_prob(1.0 - p_break, lk_keep))
+                                                    .min(lk_break),
+                                            );
+                                        }
+                                        // Lock + ReplaceOnRare Essence (preview avoids breaking
+                                        // unfractured goal mods on `side`!).
+                                        if Self::can_craft(c_st)
+                                            && p_break > 0.0
+                                            && v_lock_reject.is_finite()
+                                        {
+                                            let c_after = Self::after_rare_replace_craft(
+                                                c_st,
+                                                crafted_locks_slot,
+                                            );
+                                            if c_ess_rare_goal.is_finite() {
+                                                let v_eg_keep =
+                                                    same_state(m - 1, open, c_after, desec, fg)
+                                                        .min(
+                                                            h[Self::idx_rare(
+                                                                m - 1,
+                                                                open,
+                                                                c_after,
+                                                                false,
+                                                                fg,
+                                                            )],
+                                                        );
+                                                let v_eg_break = same_state(
+                                                    m, open, c_after, desec, fg,
+                                                )
+                                                .min(
+                                                    h[Self::idx_rare(m, open, c_after, false, fg)],
+                                                );
+                                                let lk_keep = (c_ess_rare_goal + v_eg_keep)
+                                                    .min(v_lock_reject);
+                                                let lk_break = (c_ess_rare_goal + v_eg_break)
+                                                    .min(v_lock_reject);
+                                                best = best.min(
+                                                    c_lock
+                                                        + (mul_prob(p_break, lk_break)
+                                                            + mul_prob(1.0 - p_break, lk_keep))
+                                                        .min(lk_break),
+                                                );
+                                            }
+                                            if c_ess_rare_other.is_finite() {
+                                                let v_eo_keep =
+                                                    same_state(m, o_plus1, c_after, desec, fg).min(
+                                                        h[Self::idx_rare(
+                                                            m, o_plus1, c_after, false, fg,
+                                                        )],
+                                                    );
+                                                let v_eo_break = same_state(
+                                                    m_broken, o_plus1, c_after, desec, fg,
+                                                )
+                                                .min(
+                                                    h[Self::idx_rare(
+                                                        m_broken, o_plus1, c_after, false, fg,
+                                                    )],
+                                                );
+                                                let lk_keep = (c_ess_rare_other + v_eo_keep)
+                                                    .min(v_lock_reject);
+                                                let lk_break = (c_ess_rare_other + v_eo_break)
+                                                    .min(v_lock_reject);
+                                                best = best.min(
+                                                    c_lock
+                                                        + (mul_prob(p_break, lk_break)
+                                                            + mul_prob(1.0 - p_break, lk_keep))
+                                                        .min(lk_break),
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Exalt family (requires open >= 1 on `side`)
+                                    if open >= 1 {
+                                        for &(c_orb, (p, ok)) in &exalt_tiers {
+                                            if !ok {
+                                                continue;
+                                            }
+                                            let v_hit =
+                                                same_state(m - 1, open - 1, c_st, desec, fg);
+                                            let v_miss_side =
+                                                same_state(m, open - 1, c_st, desec, fg);
+                                            let v_miss = h[idx];
+                                            let on_side =
+                                                mul_prob(p, v_hit) + mul_prob(1.0 - p, v_miss_side);
+                                            best = best
+                                                .min(c_orb + v_miss.min(v_miss_side).min(on_side));
                                             if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
                                             {
-                                                let q_ge_lock = c_lock
-                                                    + mul_prob(
-                                                        q1 * q1,
-                                                        (c_ge + v_miss).min(v_lock_reject),
-                                                    )
-                                                    + mul_prob(
-                                                        2.0 * p * q1,
-                                                        (c_ge + v_hit).min(v_lock_reject),
-                                                    )
-                                                    + mul_prob(
-                                                        p * p,
-                                                        (c_ge + v_hit2).min(v_lock_reject),
-                                                    );
-                                                best = best.min(q_ge_lock);
+                                                let lk_hit = (c_orb + v_hit).min(v_lock_reject);
+                                                let lk_miss_side =
+                                                    (c_orb + v_miss_side).min(v_lock_reject);
+                                                let lk_other = (c_orb + v_miss).min(v_lock_reject);
+                                                let lk_on_side = mul_prob(p, lk_hit)
+                                                    + mul_prob(1.0 - p, lk_miss_side);
+                                                best = best.min(
+                                                    c_lock
+                                                        + lk_other
+                                                            .min(lk_miss_side)
+                                                            .min(lk_on_side),
+                                                );
                                             }
                                             if pool.allow_homogenising && p > 0.0 {
                                                 best = best.min(
                                                     p_prices.omen_homogenising_exalt
-                                                        + c_ge
-                                                        + v_hit2,
+                                                        + c_orb
+                                                        + v_hit,
                                                 );
                                             }
+                                            // Greater Exaltation (2-mod, plus stacked Homogenising + Greater)
+                                            let c_ge = p_prices.omen_greater_exalt + c_orb;
+                                            if open >= 2 {
+                                                let q1 = 1.0 - p;
+                                                let v_hit2 = same_state(
+                                                    m.saturating_sub(2),
+                                                    open - 2,
+                                                    c_st,
+                                                    desec,
+                                                    fg,
+                                                );
+                                                let q_ge = c_ge
+                                                    + mul_prob(q1 * q1, v_miss)
+                                                    + mul_prob(2.0 * p * q1, v_hit)
+                                                    + mul_prob(p * p, v_hit2);
+                                                best = best.min(q_ge);
+                                                if lock_enabled
+                                                    && p > 0.0
+                                                    && v_lock_reject.is_finite()
+                                                {
+                                                    let q_ge_lock = c_lock
+                                                        + mul_prob(
+                                                            q1 * q1,
+                                                            (c_ge + v_miss).min(v_lock_reject),
+                                                        )
+                                                        + mul_prob(
+                                                            2.0 * p * q1,
+                                                            (c_ge + v_hit).min(v_lock_reject),
+                                                        )
+                                                        + mul_prob(
+                                                            p * p,
+                                                            (c_ge + v_hit2).min(v_lock_reject),
+                                                        );
+                                                    best = best.min(q_ge_lock);
+                                                }
+                                                if pool.allow_homogenising && p > 0.0 {
+                                                    best = best.min(
+                                                        p_prices.omen_homogenising_exalt
+                                                            + c_ge
+                                                            + v_hit2,
+                                                    );
+                                                }
+                                            } else {
+                                                best = best.min(
+                                                    c_ge + mul_prob(p, v_hit)
+                                                        + mul_prob(1.0 - p, v_miss),
+                                                );
+                                                if lock_enabled
+                                                    && p > 0.0
+                                                    && v_lock_reject.is_finite()
+                                                {
+                                                    best = best.min(
+                                                        c_lock
+                                                            + mul_prob(
+                                                                p,
+                                                                (c_ge + v_hit).min(v_lock_reject),
+                                                            )
+                                                            + mul_prob(
+                                                                1.0 - p,
+                                                                (c_ge + v_miss).min(v_lock_reject),
+                                                            ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        for &(c_cat, pc) in &cat_exalt_tiers {
+                                            let v_hit =
+                                                same_state(m - 1, open - 1, c_st, desec, fg);
+                                            let v_miss_side =
+                                                same_state(m, open - 1, c_st, desec, fg);
+                                            let on_side = mul_prob(pc, v_hit)
+                                                + mul_prob(1.0 - pc, v_miss_side);
+                                            best = best
+                                                .min(c_cat + h[idx].min(v_miss_side).min(on_side));
+                                            if lock_enabled && pc > 0.0 && v_lock_reject.is_finite()
+                                            {
+                                                let lk_hit = (c_cat + v_hit).min(v_lock_reject);
+                                                let lk_miss_side =
+                                                    (c_cat + v_miss_side).min(v_lock_reject);
+                                                let lk_other = (c_cat + h[idx]).min(v_lock_reject);
+                                                let lk_on_side = mul_prob(pc, lk_hit)
+                                                    + mul_prob(1.0 - pc, lk_miss_side);
+                                                best = best.min(
+                                                    c_lock
+                                                        + lk_other
+                                                            .min(lk_miss_side)
+                                                            .min(lk_on_side),
+                                                );
+                                            }
+                                            if open >= 2 {
+                                                let qc = 1.0 - pc;
+                                                let v_hit2 = same_state(
+                                                    m.saturating_sub(2),
+                                                    open - 2,
+                                                    c_st,
+                                                    desec,
+                                                    fg,
+                                                );
+                                                let c_cge = c_cat + p_prices.omen_greater_exalt;
+                                                let q_cge = c_cge
+                                                    + mul_prob(qc * qc, h[idx])
+                                                    + mul_prob(2.0 * pc * qc, v_hit)
+                                                    + mul_prob(pc * pc, v_hit2);
+                                                best = best.min(q_cge);
+                                                if lock_enabled
+                                                    && pc > 0.0
+                                                    && v_lock_reject.is_finite()
+                                                {
+                                                    let q_cge_lock = c_lock
+                                                        + mul_prob(
+                                                            qc * qc,
+                                                            (c_cge + h[idx]).min(v_lock_reject),
+                                                        )
+                                                        + mul_prob(
+                                                            2.0 * pc * qc,
+                                                            (c_cge + v_hit).min(v_lock_reject),
+                                                        )
+                                                        + mul_prob(
+                                                            pc * pc,
+                                                            (c_cge + v_hit2).min(v_lock_reject),
+                                                        );
+                                                    best = best.min(q_cge_lock);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 4. Phase 1 Bone (when `!desec`, `pm_slot == 0`) & Omen of Putrefaction
+                                    if pm_slot == 0 && !desec {
+                                        for (bm_idx, &(c_bone_lich, _, _)) in
+                                            pending_info.iter().enumerate()
+                                        {
+                                            let v_next = if open >= 1 {
+                                                let base_v = h
+                                                    [Self::idx_pend(bm_idx, m, open - 1, c_st, fg)];
+                                                if has_active_abyss_mark && c_a1 != c_st {
+                                                    base_v.min(
+                                                        h[Self::idx_pend(
+                                                            bm_idx, m, open, c_a1, fg,
+                                                        )],
+                                                    )
+                                                } else {
+                                                    base_v
+                                                }
+                                            } else {
+                                                // 6-mod replace (or Mark consume): removes 1 mod (could clear 1 crafted)
+                                                h[Self::idx_pend(bm_idx, m, 0, c_a1, fg)]
+                                            };
+                                            best = best.min(c_bone_lich + v_next);
+                                        }
+                                        if putr_enabled {
+                                            best =
+                                                best.min(c_putr + corrupt_putr[3][usize::from(m)]);
+                                        }
+                                    }
+
+                                    // 5. Chaos family (Plain with exact `p_break`, plus Whittling /
+                                    //    Opposite-side Erasure omens with their real cost!)
+                                    for &(c_orb, (p, ok)) in &chaos_tiers {
+                                        if !ok {
+                                            continue;
+                                        }
+                                        let v_hit = same_state(m - 1, open, c_a1, desec, fg)
+                                            .min(h[Self::idx_rare(m - 1, open, c_st, false, fg)]);
+                                        let v_miss = same_state(m, o_plus1, c_a1, desec, fg)
+                                            .min(h[Self::idx_rare(m, o_plus1, c_st, false, fg)]);
+                                        let v_keep = mul_prob(p, v_hit) + mul_prob(1.0 - p, v_miss);
+                                        if p_break > 0.0 {
+                                            let v_hit_br = same_state(m, open, c_a1, desec, fg)
+                                                .min(h[Self::idx_rare(m, open, c_st, false, fg)]);
+                                            let v_miss_br =
+                                                same_state(m_broken, o_plus1, c_a1, desec, fg).min(
+                                                    h[Self::idx_rare(
+                                                        m_broken, o_plus1, c_st, false, fg,
+                                                    )],
+                                                );
+                                            let v_break = mul_prob(p, v_hit_br)
+                                                + mul_prob(1.0 - p, v_miss_br);
+                                            let v_plain_c = (mul_prob(p_break, v_break)
+                                                + mul_prob(1.0 - p_break, v_keep))
+                                            .min(v_break);
+                                            best = best.min(c_orb + v_plain_c);
+
+                                            // Omen of Whittling + Chaos (when enabled): 0% break risk
+                                            if pool.allow_whittling
+                                                && p_prices.omen_whittling.is_finite()
+                                            {
+                                                best = best
+                                                    .min(p_prices.omen_whittling + c_orb + v_keep);
+                                            }
+                                            // Opposite-side Erasure + Chaos: removes from OTHER
+                                            // side (0% break risk on `side`; if `open >= 1`,
+                                            // adding to `side` consumes 1 open slot!).
+                                            if c_opp_erasure.is_finite() {
+                                                let c_oe = c_opp_erasure + c_orb;
+                                                let v_other_side = same_state(
+                                                    m, open, c_a1, desec, fg,
+                                                )
+                                                .min(h[Self::idx_rare(m, open, c_st, false, fg)]);
+                                                if open >= 1 {
+                                                    let v_oe_hit = same_state(
+                                                        m - 1,
+                                                        open - 1,
+                                                        c_a1,
+                                                        desec,
+                                                        fg,
+                                                    )
+                                                    .min(
+                                                        h[Self::idx_rare(
+                                                            m - 1,
+                                                            open - 1,
+                                                            c_st,
+                                                            false,
+                                                            fg,
+                                                        )],
+                                                    );
+                                                    let v_oe_miss =
+                                                        same_state(m, open - 1, c_a1, desec, fg)
+                                                            .min(
+                                                                h[Self::idx_rare(
+                                                                    m,
+                                                                    open - 1,
+                                                                    c_st,
+                                                                    false,
+                                                                    fg,
+                                                                )],
+                                                            );
+                                                    let v_oe_on = mul_prob(p, v_oe_hit)
+                                                        + mul_prob(1.0 - p, v_oe_miss);
+                                                    best = best.min(
+                                                        c_oe + v_other_side
+                                                            .min(v_oe_miss)
+                                                            .min(v_oe_on),
+                                                    );
+                                                } else {
+                                                    best = best.min(c_oe + v_other_side);
+                                                }
+                                            }
                                         } else {
+                                            best = best.min(c_orb + v_keep);
+                                        }
+                                        if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
                                             best = best.min(
-                                                c_ge + mul_prob(p, v_hit)
-                                                    + mul_prob(1.0 - p, v_miss),
+                                                c_lock
+                                                    + mul_prob(
+                                                        p,
+                                                        (c_orb + v_hit).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        1.0 - p,
+                                                        (c_orb + v_miss).min(v_lock_reject),
+                                                    ),
                                             );
-                                            if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
+                                        }
+                                    }
+
+                                    // 6. Vaal Orb & Omen of Corruption (terminal gamble: rerolls `k in {1,2,3}`
+                                    //    non-fractured mods, so can hit GOAL whenever `1 <= m <= 3`).
+                                    if (1..=3).contains(&m) && vaal_enabled && p_chaos_std > 0.0 {
+                                        let q_c = 1.0 - p_chaos_std;
+                                        let p_reroll_ub = match m {
+                                            1 => {
+                                                let p1 = p_chaos_std;
+                                                let p2 = 1.0 - q_c * q_c;
+                                                let p3 = 1.0 - q_c * q_c * q_c;
+                                                (p1 + p2 + p3) / 3.0
+                                            }
+                                            2 => {
+                                                let p2 = p_chaos_std * p_chaos_std;
+                                                let p3 = p2 * (3.0 - 2.0 * p_chaos_std);
+                                                (p2 + p3) / 3.0
+                                            }
+                                            3 => (p_chaos_std * p_chaos_std * p_chaos_std) / 3.0,
+                                            _ => 0.0,
+                                        };
+                                        let p_vaal = (0.25 * p_reroll_ub).clamp(0.0, 1.0);
+                                        best = best.min(c_vaal + mul_prob(1.0 - p_vaal, hub_v));
+                                        if lock_enabled && p_vaal > 0.0 && v_lock_reject.is_finite()
+                                        {
+                                            best = best.min(
+                                                c_lock
+                                                    + mul_prob(p_vaal, c_vaal.min(v_lock_reject))
+                                                    + mul_prob(
+                                                        1.0 - p_vaal,
+                                                        (c_vaal + hub_v).min(v_lock_reject),
+                                                    ),
+                                            );
+                                        }
+                                        if corr_vaal_enabled {
+                                            let p_corr_vaal =
+                                                ((1.0 / 3.0) * p_reroll_ub).clamp(0.0, 1.0);
+                                            best = best.min(
+                                                c_corr_vaal + mul_prob(1.0 - p_corr_vaal, hub_v),
+                                            );
+                                            if lock_enabled
+                                                && p_corr_vaal > 0.0
+                                                && v_lock_reject.is_finite()
                                             {
                                                 best = best.min(
                                                     c_lock
                                                         + mul_prob(
-                                                            p,
-                                                            (c_ge + v_hit).min(v_lock_reject),
+                                                            p_corr_vaal,
+                                                            c_corr_vaal.min(v_lock_reject),
                                                         )
                                                         + mul_prob(
-                                                            1.0 - p,
-                                                            (c_ge + v_miss).min(v_lock_reject),
+                                                            1.0 - p_corr_vaal,
+                                                            (c_corr_vaal + hub_v)
+                                                                .min(v_lock_reject),
                                                         ),
                                                 );
                                             }
                                         }
                                     }
-                                    for &(c_cat, pc) in &cat_exalt_tiers {
-                                        let v_hit = same_state(m - 1, open - 1, c_st, desec);
-                                        let v_miss_side = same_state(m, open - 1, c_st, desec);
-                                        let on_side =
-                                            mul_prob(pc, v_hit) + mul_prob(1.0 - pc, v_miss_side);
-                                        best =
-                                            best.min(c_cat + h[idx].min(v_miss_side).min(on_side));
-                                        if lock_enabled && pc > 0.0 && v_lock_reject.is_finite() {
-                                            let lk_hit = (c_cat + v_hit).min(v_lock_reject);
-                                            let lk_miss_side =
-                                                (c_cat + v_miss_side).min(v_lock_reject);
-                                            let lk_other = (c_cat + h[idx]).min(v_lock_reject);
-                                            let lk_on_side = mul_prob(pc, lk_hit)
-                                                + mul_prob(1.0 - pc, lk_miss_side);
-                                            best = best.min(
-                                                c_lock + lk_other.min(lk_miss_side).min(lk_on_side),
-                                            );
-                                        }
-                                        if open >= 2 {
-                                            let qc = 1.0 - pc;
-                                            let v_hit2 = same_state(
-                                                m.saturating_sub(2),
-                                                open - 2,
-                                                c_st,
-                                                desec,
-                                            );
-                                            let c_cge = c_cat + p_prices.omen_greater_exalt;
-                                            let q_cge = c_cge
-                                                + mul_prob(qc * qc, h[idx])
-                                                + mul_prob(2.0 * pc * qc, v_hit)
-                                                + mul_prob(pc * pc, v_hit2);
-                                            best = best.min(q_cge);
-                                            if lock_enabled && pc > 0.0 && v_lock_reject.is_finite()
-                                            {
-                                                let q_cge_lock = c_lock
-                                                    + mul_prob(
-                                                        qc * qc,
-                                                        (c_cge + h[idx]).min(v_lock_reject),
-                                                    )
-                                                    + mul_prob(
-                                                        2.0 * pc * qc,
-                                                        (c_cge + v_hit).min(v_lock_reject),
-                                                    )
-                                                    + mul_prob(
-                                                        pc * pc,
-                                                        (c_cge + v_hit2).min(v_lock_reject),
-                                                    );
-                                                best = best.min(q_cge_lock);
-                                            }
-                                        }
-                                    }
-                                }
 
-                                // 4. Phase 1 Bone (when `!desec`, `pm_slot == 0`) & Omen of Putrefaction
-                                if pm_slot == 0 && !desec {
-                                    for (bm_idx, &(c_bone_lich, _, _)) in
-                                        pending_info.iter().enumerate()
-                                    {
-                                        let v_next = if open >= 1 {
-                                            let base_v =
-                                                h[Self::idx_pend(bm_idx, m, open - 1, c_st)];
-                                            if has_active_abyss_mark && c_a1 != c_st {
-                                                base_v.min(h[Self::idx_pend(bm_idx, m, open, c_a1)])
-                                            } else {
-                                                base_v
-                                            }
-                                        } else {
-                                            // 6-mod replace (or Mark consume): removes 1 mod (could clear 1 crafted)
-                                            h[Self::idx_pend(bm_idx, m, 0, c_a1)]
-                                        };
-                                        best = best.min(c_bone_lich + v_next);
-                                    }
-                                    if putr_enabled {
-                                        best = best.min(c_putr + corrupt_putr[3][usize::from(m)]);
-                                    }
+                                    next_h[idx] = best;
                                 }
-
-                                // 5. Chaos family (Plain / Whittling / Erasure — all bounded by `c_orb`)
-                                for &(c_orb, (p, ok)) in &chaos_tiers {
-                                    if !ok {
-                                        continue;
-                                    }
-                                    let v_hit = same_state(m - 1, open, c_a1, desec)
-                                        .min(h[Self::idx_rare(m - 1, open, c_st, false)]);
-                                    let v_miss = same_state(m, o_plus1, c_a1, desec)
-                                        .min(h[Self::idx_rare(m, o_plus1, c_st, false)]);
-                                    best = best.min(c_orb + p * v_hit + (1.0 - p) * v_miss);
-                                    if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
-                                        best = best.min(
-                                            c_lock
-                                                + p * (c_orb + v_hit).min(v_lock_reject)
-                                                + (1.0 - p) * (c_orb + v_miss).min(v_lock_reject),
-                                        );
-                                    }
-                                }
-
-                                // 6. Vaal Orb & Omen of Corruption (terminal gamble: rerolls `k in {1,2,3}`
-                                //    non-fractured mods, so can hit GOAL whenever `1 <= m <= 3`).
-                                if (1..=3).contains(&m) && vaal_enabled && p_chaos_std > 0.0 {
-                                    let q_c = 1.0 - p_chaos_std;
-                                    let p_reroll_ub = match m {
-                                        1 => {
-                                            let p1 = p_chaos_std;
-                                            let p2 = 1.0 - q_c * q_c;
-                                            let p3 = 1.0 - q_c * q_c * q_c;
-                                            (p1 + p2 + p3) / 3.0
-                                        }
-                                        2 => {
-                                            let p2 = p_chaos_std * p_chaos_std;
-                                            let p3 = p2 * (3.0 - 2.0 * p_chaos_std);
-                                            (p2 + p3) / 3.0
-                                        }
-                                        3 => (p_chaos_std * p_chaos_std * p_chaos_std) / 3.0,
-                                        _ => 0.0,
-                                    };
-                                    let p_vaal = (0.25 * p_reroll_ub).clamp(0.0, 1.0);
-                                    best = best.min(c_vaal + mul_prob(1.0 - p_vaal, hub_v));
-                                    if lock_enabled && p_vaal > 0.0 && v_lock_reject.is_finite() {
-                                        best = best.min(
-                                            c_lock
-                                                + mul_prob(p_vaal, c_vaal.min(v_lock_reject))
-                                                + mul_prob(
-                                                    1.0 - p_vaal,
-                                                    (c_vaal + hub_v).min(v_lock_reject),
-                                                ),
-                                        );
-                                    }
-                                    if corr_vaal_enabled {
-                                        let p_corr_vaal =
-                                            ((1.0 / 3.0) * p_reroll_ub).clamp(0.0, 1.0);
-                                        best = best
-                                            .min(c_corr_vaal + mul_prob(1.0 - p_corr_vaal, hub_v));
-                                        if lock_enabled
-                                            && p_corr_vaal > 0.0
-                                            && v_lock_reject.is_finite()
-                                        {
-                                            best = best.min(
-                                                c_lock
-                                                    + mul_prob(
-                                                        p_corr_vaal,
-                                                        c_corr_vaal.min(v_lock_reject),
-                                                    )
-                                                    + mul_prob(
-                                                        1.0 - p_corr_vaal,
-                                                        (c_corr_vaal + hub_v).min(v_lock_reject),
-                                                    ),
-                                            );
-                                        }
-                                    }
-                                }
-
-                                next_h[idx] = best;
                             }
                         }
                     }
@@ -9853,12 +10344,35 @@ fn solve_optimistic_and_trace(
         }
 
         // Deferred Pass2 / Lock optimistic placeholders so LAO* expands them ONLY when `π_opt` wants them!
+        let trunc_slice = if include_truncated {
+            opt_truncated_placeholders
+                .get(local_idx)
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &[][..]
+        };
+        let has_any_placeholder = !is_synthetic
+            && (state_pending_extra[sid_usize]
+                || state_pending_broad[sid_usize]
+                || (state_pending_lock[sid_usize] && lock_cid.is_some())
+                || !trunc_slice.is_empty());
+        let h_key_for_placeholders = if has_any_placeholder && heuristic.bounds_valid {
+            heuristic.eval_h(goal, states[sid_usize], affix_defs)
+        } else {
+            0.0
+        };
         if !is_synthetic {
             let key = states[sid_usize];
             let m_now = AdmissibleHeuristic::missing_new_mods_lb(goal, key, affix_defs);
             if state_pending_extra[sid_usize] {
+                let h_side_floor = if h_key_for_placeholders.is_finite() {
+                    (h_key_for_placeholders - heuristic.c_extra_min).max(0.0)
+                } else {
+                    0.0
+                };
                 let h_ext = heuristic.h_table[2][usize::from(m_now.saturating_sub(1))]
-                    .max(heuristic.eval_single_side_preserved_h(goal, key, affix_defs));
+                    .max(heuristic.eval_single_side_preserved_h(goal, key, affix_defs))
+                    .max(h_side_floor);
                 let s_idx = heuristic.sink_for_value(h_ext);
                 if !allow_prune_state
                     || !u_s.is_finite()
@@ -9892,9 +10406,8 @@ fn solve_optimistic_and_trace(
                 // Lifting the placeholder sink by `(eval_h(key) - c_broad).max(0.0)` keeps
                 // `c_broad + sink >= eval_h(key)` and stops LAO* from dumping state budget into
                 // high-fanout `ExpandBroad` whenever `SideRelaxation` rises above `c_broad`.
-                let h_key = heuristic.eval_h(goal, key, affix_defs);
-                let h_side_floor = if h_key.is_finite() {
-                    (h_key - c_broad).max(0.0)
+                let h_side_floor = if h_key_for_placeholders.is_finite() {
+                    (h_key_for_placeholders - c_broad).max(0.0)
                 } else {
                     0.0
                 };
@@ -9929,10 +10442,28 @@ fn solve_optimistic_and_trace(
                     .get(lcid.as_usize())
                     .copied()
                     .unwrap_or(0.0);
-                if !allow_prune_state || !u_s.is_finite() || c_lk <= u_s + 1e-5 * u_s.max(1.0) {
+                // `SideRelaxation` models `Hinekora's Lock` explicitly, so
+                // `eval_h(key) <= V*(key) <= Q*(key, lock)` — lift lock placeholder sink from
+                // `0.0` (`GOAL_STATE`) to `(eval_h(key) - c_lk).max(0.0)`!
+                let h_lock_floor = if h_key_for_placeholders.is_finite() {
+                    (h_key_for_placeholders - c_lk).max(0.0)
+                } else {
+                    0.0
+                };
+                let s_idx = heuristic.sink_for_value(h_lock_floor);
+                let target_lock = if s_idx == 0 {
+                    GOAL_STATE
+                } else {
+                    sink_sid(usize::from(s_idx))
+                };
+                if !allow_prune_state
+                    || !u_s.is_finite()
+                    || c_lk + heuristic.sink_value(usize::from(s_idx)).min(h_hub_lower)
+                        <= u_s + 1e-5 * u_s.max(1.0)
+                {
                     let os = ws.opt_graph.outcomes.len() as u32;
                     ws.opt_graph.outcomes.push(Outcome {
-                        next_state: GOAL_STATE,
+                        next_state: target_lock,
                         family_id: 0,
                         weight: 1.0,
                     });
@@ -9947,14 +10478,40 @@ fn solve_optimistic_and_trace(
                 }
             }
         }
-        if include_truncated && let Some(trunc_list) = opt_truncated_placeholders.get(local_idx) {
-            for &(cost_val, target_raw) in trunc_list {
+        if !trunc_slice.is_empty() {
+            for &(cost_val, target_raw) in trunc_slice {
                 let c_clean = if cost_val.is_finite() && cost_val >= 0.0 {
                     cost_val
                 } else {
                     0.0
                 };
-                let target = decode_target(target_raw);
+                // Every truncated action from a real state `key` is included in `SideRelaxation`,
+                // so `eval_h(key) <= V*(key) <= Q*(key, a)`. Lifting truncated `OPT_SINK_TAG`
+                // placeholders (e.g. skipped 4-mod Alchemy `0.4 Ex -> 0.0`) prevents `L` from
+                // collapsing below `eval_h(key)`!
+                let target = if !is_synthetic
+                    && heuristic.bounds_valid
+                    && h_key_for_placeholders.is_finite()
+                    && let Some(si) = decode_opt_sink(target_raw)
+                {
+                    let lifted_h = heuristic
+                        .sink_value(si)
+                        .max((h_key_for_placeholders - c_clean).max(0.0));
+                    let lifted_si = heuristic.sink_for_value(lifted_h);
+                    if allow_prune_state
+                        && u_s.is_finite()
+                        && c_clean
+                            + heuristic
+                                .sink_value(usize::from(lifted_si))
+                                .min(h_hub_lower)
+                            > u_s + 1e-5 * u_s.max(1.0)
+                    {
+                        continue;
+                    }
+                    sink_sid(usize::from(lifted_si))
+                } else {
+                    decode_target(target_raw)
+                };
                 let tcid = *ws
                     .trunc_cost_cids
                     .entry(canon_f64_bits(c_clean))
@@ -10098,13 +10655,17 @@ fn solve_optimistic_and_trace(
     }
 
     // Snapshot optimistic `L(s)` and exact policy visit counts `v_opt(s)` (0 allocs via
-    // transposed SCC solver) whenever an open fringe exists so LAO* prioritizes states by
-    // Value-of-Information `v_opt(s) * (U(s) - L(s))`.
+    // transposed SCC solver) whenever ANY expansion candidates exist (`fringe`, `extra`, `broad`,
+    // or `lock`) so LAO* prioritizes all candidate kinds by `VOI / estimated_work`.
     ws.opt_v.clear();
     ws.opt_v
         .extend_from_slice(&ws.scratch.values(n_total)[..n_real]);
     ws.opt_visits.clear();
-    if !ws.fringe_states.is_empty()
+    let has_open_work = !ws.fringe_states.is_empty()
+        || !ws.extra_states.is_empty()
+        || !ws.broad_states.is_empty()
+        || !ws.lock_states.is_empty();
+    if has_open_work
         && crate::breakdown::compute_policy_visit_counts_from_scratch(
             &ws.opt_graph,
             &mut ws.scratch,
@@ -13559,6 +14120,25 @@ fn build_wand_craft_graph_internal(
     enable_symmetry_merging: bool,
     progress: Option<&SolveProgressShared>,
 ) -> Result<BuiltWandGraph, SolverError> {
+    if config.max_states >= 2_048 && rayon::current_thread_index().is_none() {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 8);
+        if threads >= 2
+            && let Ok(lao_pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+        {
+            return lao_pool.install(|| {
+                build_wand_craft_graph_core(
+                    pool,
+                    config,
+                    desecration_eval_choices,
+                    enable_symmetry_merging,
+                    progress,
+                    None,
+                )
+            });
+        }
+    }
     build_wand_craft_graph_core(
         pool,
         config,
@@ -14221,9 +14801,13 @@ fn build_wand_craft_graph_core(
     let mut preview_dedup: HashMap<(u32, CurrencyId, u32), u32> = HashMap::new();
     let mut joint_preview_dedup: HashMap<(u32, CurrencyId, u32, CurrencyId, u32), u32> =
         HashMap::new();
-    let max_alchemy_intermediate = config.max_states.max(256);
     let has_hub = !hub_actions.is_empty();
     has_hub_cell.set(has_hub);
+    let max_alchemy_intermediate = if has_hub && config.max_states >= 4_096 {
+        32_768
+    } else {
+        config.max_states.max(256)
+    };
     // Admission plan for one stochastic action row with `known_len` known/GOAL entries and
     // `unseen` new outcome keys (at most `slot_cap` of which may become states). Returns
     // `(overflowed, row_overflowed, row_base)`: `row_overflowed` means the row must be refused
@@ -14350,8 +14934,180 @@ fn build_wand_craft_graph_core(
     let mut seed_done = !lao_mode;
     let mut seed_expanded = 0usize;
     let mut lao_round = 0u32;
+    let mut post_cap_rounds = 0u32;
     let mut certified_optimal = false;
     let mut lower_bound_cost: Option<f64> = None;
+
+    // Meet-in-the-Middle Backward Goal-Cone Seeding (works across all 19 item classes):
+    // Pre-register ONLY the tight `K-1` pre-goal ring (<= 24 states: pure Rare `K-1`, legal Magic
+    // `K-1`, and `K-1 + PendingDesecrate` on the missing side) so forward LAO* immediately merges
+    // into an already-solved 1-step-from-GOAL endgame cone without ever starving forward seed
+    // expansion from START/entry bases!
+    if training_capture.is_none() && has_hub && !pool.keep_base && config.max_states >= 2_048 {
+        const MAX_BACKWARD_SEEDS: usize = 24;
+        let max_crafted = pool.rule_profile.max_crafted_mods();
+        let mut target_reqs: Vec<poe2_core::ModRequirement> = pool.goal.required.clone();
+        for grp in &pool.goal.groups {
+            let mut added = 0usize;
+            for req in &grp.requirements {
+                if added >= usize::from(grp.required_count) {
+                    break;
+                }
+                if !target_reqs.iter().any(|r| r.mod_group == req.mod_group) {
+                    target_reqs.push(*req);
+                    added += 1;
+                }
+            }
+        }
+        if (2..=6).contains(&target_reqs.len()) {
+            let mut target_aids: Vec<(AffixSlot, AffixId)> = Vec::with_capacity(target_reqs.len());
+            for req in &target_reqs {
+                let mut best_norm: Option<(u8, AffixId)> = None;
+                let mut best_any: Option<(u8, AffixId)> = None;
+                for def in &cat.affix_defs {
+                    if def.id.is_empty() || !req.matches(def) {
+                        continue;
+                    }
+                    if def.provenance == Provenance::Normal && !def.is_crafted {
+                        if best_norm.is_none_or(|(t, _)| def.tier < t) {
+                            best_norm = Some((def.tier, def.id));
+                        }
+                    } else if (!def.is_crafted || max_crafted > 0)
+                        && def.provenance != Provenance::Fractured
+                        && best_any.is_none_or(|(t, _)| def.tier < t)
+                    {
+                        best_any = Some((def.tier, def.id));
+                    }
+                }
+                if let Some((_, aid)) = best_norm.or(best_any) {
+                    target_aids.push((cat.affix_defs[aid.as_usize()].slot, aid));
+                }
+            }
+            let k_len = target_aids.len();
+            if k_len >= 2 {
+                let pend_p = if pool.allow_desecration {
+                    cat.intern_pending_desecrate(
+                        AffixSlot::Prefix,
+                        BoneTier::Preserved,
+                        LichTarget::None,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                let pend_s = if pool.allow_desecration {
+                    cat.intern_pending_desecrate(
+                        AffixSlot::Suffix,
+                        BoneTier::Preserved,
+                        LichTarget::None,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+
+                let mut bw_candidates: Vec<ItemKey> = Vec::with_capacity(MAX_BACKWARD_SEEDS);
+                let try_push_key =
+                    |aids: &[(AffixSlot, AffixId)], rarity: Rarity, out: &mut Vec<ItemKey>| {
+                        if out.len() >= MAX_BACKWARD_SEEDS {
+                            return;
+                        }
+                        let mut p = [AffixId::EMPTY; 3];
+                        let mut s = [AffixId::EMPTY; 3];
+                        let mut pi = 0usize;
+                        let mut si = 0usize;
+                        let mut crafted_cnt = 0usize;
+                        for &(sl, aid) in aids {
+                            if let Some(d) = cat.affix_defs.get(aid.as_usize())
+                                && d.counts_as_crafted()
+                            {
+                                crafted_cnt += 1;
+                            }
+                            match sl {
+                                AffixSlot::Prefix => {
+                                    if pi >= 3 {
+                                        return;
+                                    }
+                                    p[pi] = aid;
+                                    pi += 1;
+                                }
+                                AffixSlot::Suffix => {
+                                    if si >= 3 {
+                                        return;
+                                    }
+                                    s[si] = aid;
+                                    si += 1;
+                                }
+                            }
+                        }
+                        if rarity == Rarity::Magic && (pi > 1 || si > 1 || crafted_cnt > 0) {
+                            return;
+                        }
+                        if crafted_cnt > max_crafted {
+                            return;
+                        }
+                        let raw = ItemKey::new(p, s, ItemFlags::with_rarity(rarity));
+                        let k = cat.sync_item_flags(raw);
+                        if !pool.goal.is_satisfied(k, &cat.affix_defs)
+                            && !heuristic.is_locked_exclusion_dead(&pool.goal, k, &cat.affix_defs)
+                            && !out.contains(&k)
+                        {
+                            out.push(k);
+                        }
+                    };
+
+                // Ring K-1 only: 1 step from GOAL (Rare, legal Magic, +PendingDesecrate).
+                let mut buf: Vec<(AffixSlot, AffixId)> = Vec::with_capacity(6);
+                for skip in 0..k_len {
+                    buf.clear();
+                    for (i, &(sl, aid)) in target_aids.iter().enumerate() {
+                        if i != skip {
+                            buf.push((sl, aid));
+                        }
+                    }
+                    try_push_key(&buf, Rarity::Rare, &mut bw_candidates);
+                    if buf.len() <= 2 {
+                        try_push_key(&buf, Rarity::Magic, &mut bw_candidates);
+                    }
+                    let miss_slot = target_aids[skip].0;
+                    if let Some(pid) = match miss_slot {
+                        AffixSlot::Prefix => pend_p,
+                        AffixSlot::Suffix => pend_s,
+                    } {
+                        buf.push((miss_slot, pid));
+                        try_push_key(&buf, Rarity::Rare, &mut bw_candidates);
+                        buf.pop();
+                    }
+                }
+
+                // Register K-1 backward cone states into `heaps[0]` (NOT forced ahead of root
+                // entry bases in `pass1_queue`!), so starting bases open first and K-1 states
+                // naturally sit at top priority `(missing=1, junk=0)` right behind them.
+                for bk in bw_candidates {
+                    let _ = register_item_state(
+                        bk,
+                        0,
+                        &mut states,
+                        &mut key_to_state,
+                        &mut heaps,
+                        &mut truncated,
+                        &cat.affix_defs,
+                        None,
+                        seed_state_limit,
+                    );
+                }
+                if state_expanded.len() < states.len() {
+                    state_expanded.resize(states.len(), false);
+                    state_is_synthetic.resize(states.len(), false);
+                    state_root_idx.resize(states.len(), 0);
+                    state_pending_extra.resize(states.len(), false);
+                    state_pending_broad.resize(states.len(), false);
+                    state_pending_lock.resize(states.len(), false);
+                    state_emitted_family_mask.resize(states.len(), 0);
+                }
+            }
+        }
+    }
 
     let time_ok = |started: Instant, max_ms: u64| -> bool {
         max_ms == 0 || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) < max_ms
@@ -14600,6 +15356,11 @@ fn build_wand_craft_graph_core(
 
                     let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
                     let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+                    let allow_bnb_prune = has_hub
+                        && heuristic.bounds_valid
+                        && config.budget <= 0.0
+                        && config.trade_time_penalty == 0.0
+                        && u_hub_upper.is_finite();
                     for (_, (nk, w)) in merged {
                         if pool.goal.is_satisfied(nk, affix_defs) {
                             // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
@@ -14610,6 +15371,23 @@ fn build_wand_craft_graph_core(
                             }
                         } else if let Some(&existing_sid) = key_to_state.get(&nk) {
                             known_or_goal.push((existing_sid, w));
+                        } else if has_hub
+                            && heuristic.bounds_valid
+                            && (heuristic.is_locked_exclusion_dead(&pool.goal, nk, affix_defs)
+                                || (allow_bnb_prune
+                                    && heuristic.eval_h(&pool.goal, nk, affix_defs)
+                                        > u_hub_upper * (1.0 + 1e-4) + 1e-3))
+                        {
+                            // Provably dead locked-exclusion brick or Branch-and-Bound dominated
+                            // (`eval_h(nk) > U_hub >= V*(HUB)`): restart is provably optimal, so
+                            // route directly to HUB without registering a dead state or truncating!
+                            if let Some(h) =
+                                known_or_goal.iter_mut().find(|e| e.0 == HUB_MARKET_STATE)
+                            {
+                                h.1 += w;
+                            } else {
+                                known_or_goal.push((HUB_MARKET_STATE, w));
+                            }
                         } else {
                             let prio = goal_progress_priority(&pool.goal, nk, affix_defs);
                             unseen.push((nk, w, prio));
@@ -18744,15 +19522,19 @@ fn build_wand_craft_graph_core(
                     }
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
-                // Prevent a single broad multi-mod action (e.g. 4-mod Alchemy) from consuming
-                // > 50% of remaining state budget with 4-junk outcomes on tight caps while
-                // keeping 100% lossless expansion whenever the pool comfortably fits.
-                let broad_slot_cap =
-                    if has_hub && unseen.len() > rem_slots / 2 && unseen.len() > 256 {
-                        (rem_slots / 3).max(64).min(rem_slots)
-                    } else {
-                        rem_slots
-                    };
+                // Budget-invariant per-broad-action cap (when `has_hub` and fanout > 256):
+                // `plan_unseen_row` sorts unseen outcomes goal-first (`(missing, junk, -weight)`),
+                // so capping unseen registrations at 256 retains ALL goal-hitting combinations
+                // (1-4 target mods) while routing thousands of 0-goal junk combinations cleanly
+                // to HUB. Keeping this cap independent of `config.max_states` ensures structural
+                // monotonicity (`8k <= 32k <= 64k`) and frees >80% of state budget for deep
+                // multi-step crafting combos! Small exact pools (`unseen.len() <= 256`) stay
+                // 100% lossless.
+                let broad_slot_cap = if has_hub && unseen.len() > 256 {
+                    256.min(rem_slots)
+                } else {
+                    rem_slots
+                };
                 let cur_outcomes = total_outcomes_cell.get();
                 let (overflowed, row_overflowed, row_base) = plan_unseen_row(
                     &mut unseen,
@@ -19602,7 +20384,11 @@ fn build_wand_craft_graph_core(
         // Use fast tolerance on intermediate rounds; always re-verify with full `config.ssp_config`
         // before certifying global optimality or emitting the final `lower_bound_cost`.
         let base_costs = cur.costs_with_penalty();
+        if states.len() >= config.max_states {
+            post_cap_rounds = post_cap_rounds.saturating_add(1);
+        }
         let is_final_budget = lao_round >= max_lao_rounds
+            || post_cap_rounds >= 10
             || outcomes_exhausted(total_outcomes, states.len())
             || !time_ok(build_started, config.max_build_ms);
         let round_ssp_cfg = if is_final_budget {
@@ -19924,52 +20710,26 @@ fn build_wand_craft_graph_core(
                         round_ssp_cfg,
                     );
                 }
-                for &sid in &lao_ws.extra_states {
-                    extra_batch_next.push((state_root_idx[sid as usize], sid));
-                }
-                for &sid in &lao_ws.broad_states {
-                    broad_batch_next.push((state_root_idx[sid as usize], sid));
-                }
-                lock_batch_next.extend_from_slice(&lao_ws.lock_states);
-                let mut fringe = core::mem::take(&mut lao_ws.fringe_states);
-                if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut()) {
-                    nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
-                    rerank_fringe_zero_alloc(
-                        &mut fringe,
-                        &states,
-                        &pool.goal,
-                        &cat.affix_defs,
-                        net,
-                        nctx,
-                        has_hub,
-                        |_, key| heuristic.eval_h(&pool.goal, key, &cat.affix_defs),
-                        &mut neural_feats_buf,
-                        &mut neural_fringe_buf,
-                        &mut neural_stats,
-                    );
-                } else {
-                    // Two-phase frontier ordering:
-                    //   1. Before ANY feasible path to GOAL exists (`!has_finite_upper`), expand
-                    //      goal-closest states first `(m, j, -v_opt, sid)` so tight state budgets
-                    //      reach GOAL immediately instead of spending budget on high-visit 1-mod
-                    //      misses.
-                    //   2. Once a finite feasible upper bound exists (`has_finite_upper`), switch
-                    //      to exact Value-of-Information `v_opt(s) * (U(s) - L(s))` (exact Bellman
-                    //      gradient of `V(START)`), keeping reachable `U(s) = +inf` states (e.g.
-                    //      `keep_base` dead-ends) in Tier 0 without `0 * inf`.
-                    let has_feasible_v = lao_ws.feasible_n_real == states.len();
-                    let has_finite_upper = u_hub_upper.is_finite()
-                        || (has_feasible_v
-                            && lao_ws
-                                .feasible_v
-                                .get(START_STATE as usize)
-                                .is_some_and(|v| v.is_finite()));
+                // Unified `VOI / estimated_work` ranking + per-round budget caps for deferred
+                // Extra/Broad/Lock actions and open fringe so a single LAO* round never dumps
+                // hundreds of high-fanout Broad/Lock expansions before re-solving SSP.
+                let has_feasible_v = lao_ws.feasible_n_real == states.len();
+                let has_finite_upper = u_hub_upper.is_finite()
+                    || (has_feasible_v
+                        && lao_ws
+                            .feasible_v
+                            .get(START_STATE as usize)
+                            .is_some_and(|v| v.is_finite()));
+                let rank_by_voi = |list: &mut [u32]| {
+                    if list.len() <= 1 {
+                        return;
+                    }
                     if has_finite_upper {
                         let voi_key = |sid: u32| -> (u8, f64, (u8, u8), u32) {
                             let s = sid as usize;
                             let vis = lao_ws.opt_visits.get(s).copied().unwrap_or(0.0);
                             let l_s = lao_ws.opt_v.get(s).copied().unwrap_or(0.0);
-                            let u_s = if has_feasible_v {
+                            let u_s = if has_feasible_v && s < lao_ws.feasible_n_real {
                                 lao_ws.feasible_v.get(s).copied().unwrap_or(u_hub_upper)
                             } else {
                                 u_hub_upper
@@ -19988,7 +20748,7 @@ fn build_wand_craft_graph_core(
                                 (2, 0.0, mj, sid)
                             }
                         };
-                        fringe.sort_unstable_by(|&a, &b| {
+                        list.sort_unstable_by(|&a, &b| {
                             let (ca, sa, mja, _) = voi_key(a);
                             let (cb, sb, mjb, _) = voi_key(b);
                             ca.cmp(&cb)
@@ -19997,7 +20757,7 @@ fn build_wand_craft_graph_core(
                                 .then_with(|| a.cmp(&b))
                         });
                     } else {
-                        fringe.sort_unstable_by(|&a, &b| {
+                        list.sort_unstable_by(|&a, &b| {
                             let mja = goal_progress_priority(
                                 &pool.goal,
                                 states[a as usize],
@@ -20015,6 +20775,61 @@ fn build_wand_craft_graph_core(
                                 .then_with(|| a.cmp(&b))
                         });
                     }
+                };
+
+                // Keep `round_expand_batch` constant across 8k/32k/256k for structural
+                // monotonicity; expand ALL `extra_states` on `π_opt` (Essence / Fracture /
+                // Ancient Bone — cheap and critical for quality!) while pacing only the widest
+                // `broad_states` / `lock_states` by exact VOI.
+                let (broad_cap, lock_cap) = if config.max_states >= 4_096 {
+                    (
+                        (round_expand_batch / 32).clamp(8, 32),
+                        (round_expand_batch / 16).clamp(8, 64),
+                    )
+                } else {
+                    (usize::MAX, usize::MAX)
+                };
+
+                let mut extra_cand = core::mem::take(&mut lao_ws.extra_states);
+                rank_by_voi(&mut extra_cand);
+                for &sid in &extra_cand {
+                    extra_batch_next.push((state_root_idx[sid as usize], sid));
+                }
+                extra_cand.clear();
+                lao_ws.extra_states = extra_cand;
+
+                let mut broad_cand = core::mem::take(&mut lao_ws.broad_states);
+                rank_by_voi(&mut broad_cand);
+                for &sid in broad_cand.iter().take(broad_cap) {
+                    broad_batch_next.push((state_root_idx[sid as usize], sid));
+                }
+                broad_cand.clear();
+                lao_ws.broad_states = broad_cand;
+
+                let mut lock_cand = core::mem::take(&mut lao_ws.lock_states);
+                rank_by_voi(&mut lock_cand);
+                lock_batch_next.extend(lock_cand.iter().take(lock_cap).copied());
+                lock_cand.clear();
+                lao_ws.lock_states = lock_cand;
+
+                let mut fringe = core::mem::take(&mut lao_ws.fringe_states);
+                if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut()) {
+                    nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
+                    rerank_fringe_zero_alloc(
+                        &mut fringe,
+                        &states,
+                        &pool.goal,
+                        &cat.affix_defs,
+                        net,
+                        nctx,
+                        has_hub,
+                        |_, key| heuristic.eval_h(&pool.goal, key, &cat.affix_defs),
+                        &mut neural_feats_buf,
+                        &mut neural_fringe_buf,
+                        &mut neural_stats,
+                    );
+                } else {
+                    rank_by_voi(&mut fringe);
                 }
                 // Reserve up to `FEASIBLE_FRINGE_INJECT_MAX` slots inside `round_expand_batch` for
                 // unique unexpanded states on `π_feasible`'s support by stamping the guaranteed
@@ -23318,6 +24133,129 @@ fn build_cached_strategy_policy(
     }
 }
 
+/// Formats the missing goal mod(s) that a `GOAL_STATE` branch completes from `prev_sid`, so the
+/// user immediately sees WHAT affix/tier needs to land on the winning step (e.g.
+/// `+ Больше урона от чар [T1–T6] → Цель!`) instead of an opaque `Цель достигнута`.
+fn describe_goal_completion_diff(
+    pool: &CraftPool,
+    built: &BuiltWandGraph,
+    prev_sid: u32,
+) -> Option<(String, String)> {
+    if prev_sid < FIRST_ITEM_STATE {
+        return None;
+    }
+    let prev_key = *built.graph.states.get(prev_sid as usize)?;
+    if prev_key == ItemKey::default() {
+        return None;
+    }
+    let p = prev_key.prefixes();
+    let s = prev_key.suffixes();
+    let present = [p[0], p[1], p[2], s[0], s[1], s[2]];
+    let is_req_met = |req: &poe2_core::ModRequirement| -> bool {
+        present.iter().any(|id| {
+            !id.is_empty()
+                && built
+                    .affix_defs
+                    .get(id.as_usize())
+                    .is_some_and(|d| req.matches(d))
+        })
+    };
+    let fmt_req = |req: &poe2_core::ModRequirement| -> (String, String) {
+        let fam = pool.families.iter().find(|f| f.mod_group == req.mod_group);
+        let name_en = fam.map_or("Target mod", |f| f.name_en.as_str());
+        let name_ru = fam.map_or("Целевой мод", |f| f.name_ru.as_str());
+        let tier_tag = if req.min_tier == req.max_tier {
+            format!("T{}", req.min_tier)
+        } else {
+            format!("T{}\u{2013}T{}", req.min_tier, req.max_tier)
+        };
+        (
+            format!("{name_en} [{tier_tag}]"),
+            format!("{name_ru} [{tier_tag}]"),
+        )
+    };
+
+    let mut en_parts: Vec<String> = Vec::new();
+    let mut ru_parts: Vec<String> = Vec::new();
+    for req in &pool.goal.required {
+        if !is_req_met(req) {
+            let (e, r) = fmt_req(req);
+            en_parts.push(format!("+ {e}"));
+            ru_parts.push(format!("+ {r}"));
+        }
+    }
+    for grp in &pool.goal.groups {
+        let met_count = grp
+            .requirements
+            .iter()
+            .filter(|req| is_req_met(req))
+            .count();
+        let need = usize::from(grp.required_count).saturating_sub(met_count);
+        if need == 0 {
+            continue;
+        }
+        let mut cands_en: Vec<String> = Vec::new();
+        let mut cands_ru: Vec<String> = Vec::new();
+        for req in &grp.requirements {
+            if !is_req_met(req) {
+                let (e, r) = fmt_req(req);
+                cands_en.push(e);
+                cands_ru.push(r);
+            }
+        }
+        if !cands_en.is_empty() {
+            let suffix = if cands_en.len() > 3 {
+                " / \u{2026}"
+            } else {
+                ""
+            };
+            let joined_en = cands_en
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let joined_ru = cands_ru
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if need == 1 {
+                en_parts.push(format!("+ [{joined_en}{suffix}]"));
+                ru_parts.push(format!("+ [{joined_ru}{suffix}]"));
+            } else {
+                en_parts.push(format!("+ {need} of [{joined_en}{suffix}]"));
+                ru_parts.push(format!("+ {need} из [{joined_ru}{suffix}]"));
+            }
+        }
+    }
+
+    if en_parts.is_empty() {
+        return Some((
+            "Target roll \u{2192} Goal!".to_owned(),
+            "Нужный ролл \u{2192} Цель!".to_owned(),
+        ));
+    }
+    Some((
+        format!("{} \u{2192} Goal!", en_parts.join(" ")),
+        format!("{} \u{2192} Цель!", ru_parts.join(" ")),
+    ))
+}
+
+fn enrich_goal_branch_diffs(pool: &CraftPool, built: &BuiltWandGraph, steps: &mut [PlanStep]) {
+    for step in steps {
+        for br in &mut step.branches {
+            if br.is_goal
+                && let Some((en, ru)) = describe_goal_completion_diff(pool, built, step.state_id)
+            {
+                br.diff_en = en;
+                br.diff_ru = ru;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_strategy_report_from_solved(
     built: &mut BuiltWandGraph,
@@ -23408,9 +24346,10 @@ fn build_strategy_report_from_solved(
         *dst = spec.monetary_cost + spec.trade_penalty;
     }
 
-    let plan_steps = extract_plan_steps(
+    let mut plan_steps = extract_plan_steps(
         built, policy_buf, values_buf, dist_buf, visits_buf, risk_theta, scratch, 24,
     );
+    enrich_goal_branch_diffs(pool, built, &mut plan_steps);
 
     let cached_policy = if capture_policy {
         Some(build_cached_strategy_policy(
@@ -23484,7 +24423,8 @@ fn evaluate_strategy(
     {
         *dst = spec.monetary_cost + spec.trade_penalty;
     }
-    let _sol = solve_ssp(&built.graph, lambda_time, config.ssp_config, scratch)?;
+    let _sol =
+        rayon_pool.install(|| solve_ssp(&built.graph, lambda_time, config.ssp_config, scratch))?;
     build_strategy_report_from_solved(
         built,
         pool,
@@ -24701,17 +25641,21 @@ fn solve_wand_craft_internal(
         .build()
         .map_err(|_| SolverError::InvalidInput("failed to initialize rayon thread pool"))?;
 
-    // 1. Pareto frontier sweep (0 heap allocations during solve_pareto!).
+    // 1. Pareto frontier sweep (0 heap allocations during solve_pareto, run inside `rayon_pool`
+    //    so parallel Howard PI uses worker-local queues without crossbeam external-queue allocs).
     let lambdas = [0.0, 0.25, 1.5, 8.0, 40.0, 200.0];
     let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
-    solve_pareto(
-        &built.graph,
-        &lambdas,
-        config.ssp_config,
-        &mut scratch,
-        &mut frontier,
-    )
-    .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
+    rayon_pool
+        .install(|| {
+            solve_pareto(
+                &built.graph,
+                &lambdas,
+                config.ssp_config,
+                &mut scratch,
+                &mut frontier,
+            )
+        })
+        .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
     if frontier.is_empty() {
         return Err(map_unreachable_on_truncated(
             SolverError::GoalUnreachable,
@@ -24902,7 +25846,8 @@ fn solve_wand_craft_internal(
     }
 
     // Capture base top action, exact lambda=0 values/policy/visits, and LAO* optimality certificate.
-    let base_ssp = solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch)
+    let base_ssp = rayon_pool
+        .install(|| solve_ssp(&built.graph, 0.0, config.ssp_config, &mut scratch))
         .map_err(|e| map_unreachable_on_truncated(e, built.truncated))?;
     let base_top = top_action_id(&built, &scratch);
     let _ = compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals_buf)?;

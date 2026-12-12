@@ -5,10 +5,11 @@ pub mod error;
 pub mod trade2;
 
 pub use economy::{
-    CurrencyPriceEntry, EconomyClient, MarketPrices, PriceSource, PrimaryCurrencyUnit,
-    default_fallback_prices, fallback_price_ex_for_currency, merge_poe_ninja_categories,
-    offline_fallback_price_div, parse_poe_ninja_exchange_overview,
-    parse_poe2scout_currency_response,
+    CurrencyPriceEntry, EconomyClient, LeagueOption, MarketPrices, PriceSource,
+    PrimaryCurrencyUnit, default_fallback_leagues, default_fallback_prices,
+    fallback_price_ex_for_currency, merge_poe_ninja_categories, offline_fallback_price_div,
+    parse_poe_ninja_exchange_overview, parse_poe_ninja_leagues, parse_poe2scout_currency_response,
+    parse_trade2_leagues,
 };
 pub use error::{MarketError, Result};
 pub use trade2::{

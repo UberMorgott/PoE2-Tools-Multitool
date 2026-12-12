@@ -1855,3 +1855,165 @@ fn family_first_grouped_desecration_zero_alloc_across_all_kernels() {
         verify_rayon_monte_carlo_zero_alloc(&graph, &policy, &values, None, ssp_cost);
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parallel_howard_pi_zero_alloc_and_scratch_reuse_safety() {
+    // Build a 2,100-state strongly connected graph with >105,000 outcomes (including Desecration
+    // actions) so `solve_scc` engages the parallel Howard policy-improvement path.
+    const N: usize = 2_100;
+    const OUTS_PER_STATE: usize = 52;
+    let goal = N - 1;
+    let mut is_goal = vec![false; N];
+    is_goal[goal] = true;
+    let mut state_action_offsets = Vec::with_capacity(N + 1);
+    let mut actions = Vec::with_capacity(N * 2);
+    let mut outcomes = Vec::with_capacity(N * OUTS_PER_STATE);
+
+    for s in 0..N {
+        state_action_offsets.push(actions.len() as u32);
+        if s == goal {
+            continue;
+        }
+        // Action 0: wide Stochastic action (48 outcomes forming one big SCC + goal edge)
+        let os0 = outcomes.len() as u32;
+        let w = 1.0 / 48.0;
+        for k in 0..48usize {
+            let next = if k == 0 {
+                (s + 1).min(goal)
+            } else {
+                (s + k) % (N - 1)
+            };
+            outcomes.push(Outcome::new(next as u32, w));
+        }
+        let oe0 = outcomes.len() as u32;
+        actions.push(Action {
+            kind: ActionKind::Stochastic,
+            currency_id: CurrencyId(0),
+            currency_qty: 1.0,
+            outcome_start: os0,
+            outcome_end: oe0,
+        });
+
+        // Action 1: 4-outcome DesecrationChoose3 (exercises worker `DesecrationScratch`)
+        let os1 = outcomes.len() as u32;
+        outcomes.push(Outcome::new(((s + 1).min(goal)) as u32, 10.0));
+        outcomes.push(Outcome::new((s % (N - 1)) as u32, 30.0));
+        outcomes.push(Outcome::new(((s + 7) % (N - 1)) as u32, 30.0));
+        outcomes.push(Outcome::new(((s + 13) % (N - 1)) as u32, 30.0));
+        let oe1 = outcomes.len() as u32;
+        actions.push(Action {
+            kind: ActionKind::DesecrationChoose3,
+            currency_id: CurrencyId(1),
+            currency_qty: 1.0,
+            outcome_start: os1,
+            outcome_end: oe1,
+        });
+    }
+    state_action_offsets.push(actions.len() as u32);
+
+    let graph = CraftGraph {
+        states: vec![ItemKey::default(); N],
+        is_goal,
+        salvage_value: vec![NO_SALVAGE; N],
+        state_action_offsets,
+        actions,
+        outcomes,
+        currency_costs: vec![10.0, 4.0],
+        start_state: 0,
+        goal_state: goal as u32,
+    };
+    assert!(graph.outcomes.len() >= 100_000);
+
+    // 1. Verify `can_fit_graph` rejects an under-sized worker DesecrationScratch cleanly without panic.
+    let mut small_first_scratch = SolverScratch::new();
+    let mut no_desec_graph = graph.clone();
+    for a in &mut no_desec_graph.actions {
+        if a.kind.is_desecration() {
+            a.kind = ActionKind::Stochastic;
+            for o in &mut no_desec_graph.outcomes[a.outcome_start as usize..a.outcome_end as usize]
+            {
+                o.weight = 0.25;
+            }
+        }
+    }
+    small_first_scratch.prepare_for_graph(&no_desec_graph);
+    assert!(
+        !small_first_scratch.can_fit_graph(&graph),
+        "can_fit_graph must reject scratch whose worker DesecrationScratch capacity < max_desec"
+    );
+
+    // 2. Verify pre-allocated `SolverScratch::for_graph` runs parallel Howard PI cleanly and
+    //    deterministically across repeated solves inside a pre-warmed rayon pool with 0 allocs.
+    let mut scratch = SolverScratch::for_graph(&graph, 0);
+    let ssp_cfg = SspConfig::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+
+    // Warmup pool & solve once outside counting.
+    let warm_cost = pool.install(|| {
+        solve_ssp(&graph, 0.0, ssp_cfg, &mut scratch)
+            .unwrap()
+            .expected_cost
+    });
+    assert!(warm_cost.is_finite() && warm_cost > 0.0);
+
+    let guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pool.broadcast(|_| set_thread_counting(true));
+    ALLOC_EVENTS.store(0, Ordering::SeqCst);
+    let mut repeat_costs = [0.0f64; 3];
+    pool.install(|| {
+        for slot in &mut repeat_costs {
+            *slot = solve_ssp(&graph, 0.0, ssp_cfg, &mut scratch)
+                .unwrap()
+                .expected_cost;
+        }
+    });
+    let allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
+    pool.broadcast(|_| set_thread_counting(false));
+    drop(guard);
+
+    assert_eq!(
+        allocs, 0,
+        "parallel Howard PI inside pre-warmed rayon pool performed {allocs} heap allocations"
+    );
+    for (i, &c) in repeat_costs.iter().enumerate() {
+        assert_eq!(
+            c.to_bits(),
+            warm_cost.to_bits(),
+            "parallel Howard PI run {i} must be bit-identical ({c} vs {warm_cost})"
+        );
+    }
+
+    // 3. Reusing the large parallel scratch on a smaller graph with WIDER Desecration outcomes
+    //    must grow worker Desecration scratches in `prepare_for_graph` and pass `can_fit_graph`.
+    let wide_small = CraftGraph {
+        states: vec![ItemKey::default(); 2],
+        is_goal: vec![false, true],
+        salvage_value: vec![NO_SALVAGE; 2],
+        state_action_offsets: vec![0, 1, 1],
+        actions: vec![Action {
+            kind: ActionKind::DesecrationChoose3,
+            currency_id: CurrencyId(0),
+            currency_qty: 1.0,
+            outcome_start: 0,
+            outcome_end: 8,
+        }],
+        outcomes: (0..8)
+            .map(|i| Outcome::new(u32::from(i == 0), 10.0))
+            .collect(),
+        currency_costs: vec![5.0],
+        start_state: 0,
+        goal_state: 1,
+    };
+    scratch.prepare_for_graph(&wide_small);
+    assert!(
+        scratch.can_fit_graph(&wide_small),
+        "reused parallel scratch must fit a smaller graph with wider Desecration outcomes"
+    );
+    assert!(solve_ssp(&wide_small, 0.0, ssp_cfg, &mut scratch).is_ok());
+}

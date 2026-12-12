@@ -1,6 +1,12 @@
 use crate::desecration::DesecrationScratch;
 use crate::graph::{ACTION_NONE, CraftGraph};
 
+/// Minimum SCC state count and total graph outcomes to engage parallel zero-alloc Howard
+/// policy-improvement sweeps (keeps small/medium graphs on the zero-overhead single-thread path).
+pub(crate) const PAR_IMPROVE_MIN_SCC: usize = 2_048;
+pub(crate) const PAR_IMPROVE_MIN_OUTCOMES: usize = 100_000;
+const MAX_PAR_IMPROVE_WORKERS: usize = 16;
+
 /// Explicit DFS frame for iterative Tarjan SCC (zero recursion, zero heap allocations).
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct TarjanFrame {
@@ -64,6 +70,12 @@ pub struct SolverScratch {
     // Desecration O(M^2) scratch.
     pub(crate) desecration: DesecrationScratch,
 
+    // Pre-allocated parallel Howard policy-improvement buffers (allocated lazily for large graphs).
+    pub(crate) par_best_q: Vec<f64>,
+    pub(crate) par_best_act: Vec<u32>,
+    pub(crate) par_desec_changed: Vec<bool>,
+    pub(crate) par_desec_scratches: Vec<DesecrationScratch>,
+
     num_states: usize,
     max_budget_buckets: usize,
 }
@@ -110,6 +122,10 @@ impl SolverScratch {
             currency_totals: Vec::new(),
             budget_dp: Vec::new(),
             desecration: DesecrationScratch::default(),
+            par_best_q: Vec::new(),
+            par_best_act: Vec::new(),
+            par_desec_changed: Vec::new(),
+            par_desec_scratches: Vec::new(),
             num_states: 0,
             max_budget_buckets: 0,
         }
@@ -186,6 +202,25 @@ impl SolverScratch {
             self.currency_totals.resize(num_cur, 0.0);
         }
         self.desecration.ensure_capacity(max_desec);
+        if n >= PAR_IMPROVE_MIN_SCC && graph.outcomes.len() >= PAR_IMPROVE_MIN_OUTCOMES {
+            if self.par_best_q.len() < n {
+                self.par_best_q.resize(n, 0.0);
+                self.par_best_act.resize(n, ACTION_NONE);
+                self.par_desec_changed.resize(n, false);
+            }
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, MAX_PAR_IMPROVE_WORKERS);
+            if workers >= 2 && self.par_desec_scratches.len() < workers {
+                self.par_desec_scratches
+                    .resize_with(workers, || DesecrationScratch::with_capacity(max_desec));
+            }
+        }
+        // Always keep any previously allocated worker Desecration scratches sized to `max_desec`
+        // so alternating large and smaller-but-wider-Desecration graphs never fails `can_fit_graph`.
+        for ds in &mut self.par_desec_scratches {
+            ds.ensure_capacity(max_desec);
+        }
     }
 
     /// Lazily ensures `budget_dp` has capacity for `(buckets + 1) * num_states` entries.
@@ -214,8 +249,19 @@ impl SolverScratch {
 
     #[must_use]
     pub fn can_fit_graph(&self, graph: &CraftGraph) -> bool {
-        self.num_states >= graph.num_states()
-            && self.desecration.capacity() >= graph.max_desecration_outcomes()
+        let n = graph.num_states();
+        let max_desec = graph.max_desecration_outcomes();
+        let needs_par = n >= PAR_IMPROVE_MIN_SCC
+            && graph.outcomes.len() >= PAR_IMPROVE_MIN_OUTCOMES
+            && !self.par_desec_scratches.is_empty();
+        self.num_states >= n
+            && self.desecration.capacity() >= max_desec
+            && (!needs_par
+                || (self.par_best_q.len() >= n
+                    && self
+                        .par_desec_scratches
+                        .iter()
+                        .all(|ds| ds.capacity() >= max_desec)))
     }
 
     #[must_use]

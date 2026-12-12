@@ -812,7 +812,7 @@ async fn ui_assets_route_status_allowlist_and_market_startup_sync_policy() {
     //    stale (>30min) or empty-items Poe2Scout needs sync.
     assert_eq!(
         server.state.market_needs_startup_sync().as_deref(),
-        Some("Standard")
+        Some("Conquerors of Wraeclast")
     );
 
     let now_u64 = std::time::SystemTime::now()

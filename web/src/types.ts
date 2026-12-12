@@ -6,6 +6,19 @@ export type RuleProfile = 'Patch05' | 'Patch10';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
 export type TradeStatusOption = 'available' | 'securable' | 'online' | 'any';
 
+export interface LeagueOption {
+  id: string;
+  name: string;
+  hardcore: boolean;
+  indexed: boolean;
+}
+
+export interface MarketLeaguesResponse {
+  leagues: LeagueOption[];
+  default_league: string;
+  current_league: string;
+}
+
 export interface SolveProgressDto {
   solve_id?: string | null;
   active: boolean;

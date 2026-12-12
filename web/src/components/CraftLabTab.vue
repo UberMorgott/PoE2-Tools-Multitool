@@ -212,7 +212,8 @@ const allowVaal = ref(false);
 const keepBase = ref(false);
 const useNeuralGuide = ref(false);
 const ruleProfile = ref<RuleProfile>('Patch10');
-const maxStatesDepth = ref<number>(4000);
+const AUTO_SEARCH_STATES = 32000;
+const maxStatesDepth = ref<number>(AUTO_SEARCH_STATES);
 
 const ASTRID_SOCKETABLE_CLASSES = new Set([
   'Wand',
@@ -1815,10 +1816,7 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   useNeuralGuide.value =
     typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : false;
   ruleProfile.value = draft.rule_profile === 'Patch05' ? 'Patch05' : 'Patch10';
-  maxStatesDepth.value =
-    Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
-      ? draft.max_states_depth
-      : 4000;
+  maxStatesDepth.value = AUTO_SEARCH_STATES;
   const validSubTabs: readonly ResultsSubTab[] = ['wizard', 'plan', 'graph', 'simulator'];
   resultsTab.value = validSubTabs.includes(draft.results_tab) ? draft.results_tab : 'wizard';
   selectedStrategyKind.value = draft.selected_strategy_kind ?? 'Cheapest';
@@ -3625,8 +3623,6 @@ const cheapestUpperCostEx = computed(() => {
 
 const nextDeepenDepth = computed<number | null>(() => {
   const solvedDepth = lastSolvedRequest.value?.max_states ?? maxStatesDepth.value;
-  if (solvedDepth < 16000) return 16000;
-  if (solvedDepth < 48000) return 48000;
   if (solvedDepth < 96000) return 96000;
   if (solvedDepth < 256000) return 256000;
   return null;
@@ -4482,14 +4478,41 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </label>
               <span
                 class="ilvl-hint-pill mono"
-                :class="{ 'ilvl-hint-pill--bad': minGoalIlvl === null }"
+                :class="{
+                  'ilvl-hint-pill--bad':
+                    minGoalIlvl === null ||
+                    (craftMode === 'scratch' && !autoIlvl && minGoalIlvl > 0 && ilvl < minGoalIlvl),
+                }"
+                :style="
+                  craftMode === 'scratch' &&
+                  !autoIlvl &&
+                  minGoalIlvl !== null &&
+                  minGoalIlvl > 0 &&
+                  ilvl < minGoalIlvl
+                    ? 'cursor: pointer'
+                    : undefined
+                "
                 title="Оценка минимального ilvl для естественного выпадения тиров с положительным весом (эссенции и Бездна могут обходить естественный ilvl; точный оптимум считает решатель)"
+                @click="
+                  if (
+                    craftMode === 'scratch' &&
+                    !autoIlvl &&
+                    minGoalIlvl !== null &&
+                    minGoalIlvl > 0 &&
+                    ilvl < minGoalIlvl
+                  ) {
+                    ilvl = minGoalIlvl;
+                  }
+                "
               >
                 <template v-if="minGoalIlvl === null">
                   Порог ролла невозможен!
                 </template>
                 <template v-else-if="minGoalIlvl === 0">
                   Источник: <strong>Эссенция / Бездна</strong>
+                </template>
+                <template v-else-if="craftMode === 'scratch' && !autoIlvl && ilvl < minGoalIlvl">
+                  Нужен ilvl ≥ <strong>{{ minGoalIlvl }}</strong> (нажмите, чтобы поставить)
                 </template>
                 <template v-else>
                   Ест. дроп ilvl ≥ <strong>{{ minGoalIlvl }}</strong>
@@ -4606,7 +4629,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <span class="muted mono" style="font-size: 0.72rem">
                 {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} ·
                 {{ effectiveBudget !== null ? `${effectiveBudget}${budgetUnit === 'div' ? ' Div' : ' Ex'}` : 'Безлимит' }} ·
-                LAO* {{ maxStatesDepth / 1000 }}k
+                Авто-поиск
                 <template v-if="keepBase"> · Не сбрасывать базу</template>
                 <template v-if="allowLegacy"> · Legacy</template>
               </span>
@@ -4627,23 +4650,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <select id="rule-profile-select" v-model="ruleProfile" class="select" style="padding: 4px 6px">
                     <option value="Patch10">PoE 2 1.0 (текущий)</option>
                     <option value="Patch05">PoE 2 0.5 (legacy)</option>
-                  </select>
-                </div>
-
-                <div class="param-cell">
-                  <label
-                    class="field-label"
-                    for="lao-depth-select"
-                    title="Глубина bounded LAO* поиска (больше состояний = плотнее интервал [V_lower, V_upper])"
-                  >
-                    Глубина LAO*
-                  </label>
-                  <select id="lao-depth-select" v-model.number="maxStatesDepth" class="select mono" style="padding: 4px 6px">
-                    <option :value="4000">4k (Быстро)</option>
-                    <option :value="16000">16k (Стандарт)</option>
-                    <option :value="48000">48k (Глубоко)</option>
-                    <option :value="96000">96k (Максимум)</option>
-                    <option :value="256000">256k (Экстрим)</option>
                   </select>
                 </div>
 

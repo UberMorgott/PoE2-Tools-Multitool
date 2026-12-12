@@ -11,6 +11,7 @@ import type {
   HistoryMutationResponse,
   HotkeySettingsResponse,
   ItemClassSummaryDto,
+  MarketLeaguesResponse,
   ModLangMode,
   PatchHistoryProgressRequest,
   PutSessionRequest,
@@ -201,6 +202,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
+  getMarketLeagues: () => apiFetch<MarketLeaguesResponse>('/api/market/leagues'),
   syncMarket: (league: string) =>
     apiFetch<{ league: string; divine_to_exalted: number; source: string; fetched_unix_secs: number }>(
       '/api/market/sync',

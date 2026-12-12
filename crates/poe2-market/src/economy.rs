@@ -44,6 +44,153 @@ pub struct CurrencyPriceEntry {
     pub primary_unit: Option<PrimaryCurrencyUnit>,
 }
 
+/// Active `PoE` 2 league option returned by `poe.ninja` / Trade2 public league APIs.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct LeagueOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub hardcore: bool,
+    #[serde(default)]
+    pub indexed: bool,
+}
+
+/// Offline fallback list of `PoE` 2 leagues with the latest challenge league first.
+#[must_use]
+pub fn default_fallback_leagues() -> Vec<LeagueOption> {
+    vec![
+        LeagueOption {
+            id: "Conquerors of Wraeclast".to_owned(),
+            name: "Conquerors of Wraeclast".to_owned(),
+            hardcore: false,
+            indexed: true,
+        },
+        LeagueOption {
+            id: "HC Conquerors of Wraeclast".to_owned(),
+            name: "HC Conquerors of Wraeclast".to_owned(),
+            hardcore: true,
+            indexed: false,
+        },
+        LeagueOption {
+            id: "Standard".to_owned(),
+            name: "Standard".to_owned(),
+            hardcore: false,
+            indexed: false,
+        },
+        LeagueOption {
+            id: "Hardcore".to_owned(),
+            name: "Hardcore".to_owned(),
+            hardcore: true,
+            indexed: false,
+        },
+    ]
+}
+
+/// Parses `https://poe.ninja/poe2/api/data/index-state` JSON into ordered active leagues.
+///
+/// # Errors
+/// Returns [`MarketError::Json`] or [`MarketError::Parse`] if no public leagues are present.
+pub fn parse_poe_ninja_leagues(body: &str) -> Result<Vec<LeagueOption>> {
+    let root: Value = serde_json::from_str(body).map_err(|e| MarketError::Json(e.to_string()))?;
+    let arr = root
+        .get("economyLeagues")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            MarketError::Parse("poe.ninja index-state missing economyLeagues".to_owned())
+        })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for row in arr {
+        if row
+            .get("isPrivate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(name) = row.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty()
+            || out
+                .iter()
+                .any(|l: &LeagueOption| l.id.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let display = row
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name);
+        out.push(LeagueOption {
+            id: name.to_owned(),
+            name: display.to_owned(),
+            hardcore: row
+                .get("hardcore")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            indexed: row.get("indexed").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    if out.is_empty() {
+        return Err(MarketError::Parse(
+            "poe.ninja index-state contained no active leagues".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Parses `https://www.pathofexile.com/api/trade2/data/leagues` JSON into active `PoE` 2 leagues.
+///
+/// # Errors
+/// Returns [`MarketError::Json`] or [`MarketError::Parse`] if no `poe2` leagues are present.
+pub fn parse_trade2_leagues(body: &str) -> Result<Vec<LeagueOption>> {
+    let root: Value = serde_json::from_str(body).map_err(|e| MarketError::Json(e.to_string()))?;
+    let arr = root
+        .get("result")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::Parse("trade2 leagues missing result array".to_owned()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for row in arr {
+        if let Some(realm) = row.get("realm").and_then(Value::as_str)
+            && !realm.eq_ignore_ascii_case("poe2")
+        {
+            continue;
+        }
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty()
+            || out
+                .iter()
+                .any(|l: &LeagueOption| l.id.eq_ignore_ascii_case(id))
+        {
+            continue;
+        }
+        let text = row
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let lower = id.to_ascii_lowercase();
+        let hardcore = lower.starts_with("hc ") || lower.contains("hardcore");
+        out.push(LeagueOption {
+            id: id.to_owned(),
+            name: text.to_owned(),
+            hardcore,
+            indexed: out.is_empty(),
+        });
+    }
+    if out.is_empty() {
+        return Err(MarketError::Parse(
+            "trade2 leagues contained no poe2 leagues".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Normalized league-wide currency/omen/essence market price snapshot.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct MarketPrices {
@@ -1180,6 +1327,34 @@ impl EconomyClient {
         self.fetch_league_prices(league)
             .await
             .unwrap_or_else(|_| default_fallback_prices(league))
+    }
+
+    /// Fetches active `PoE` 2 leagues (latest challenge league first) from `poe.ninja`
+    /// `index-state`.
+    ///
+    /// # Errors
+    /// Returns [`MarketError`] if `poe.ninja` is unreachable, rate-limited, or returns invalid JSON.
+    pub async fn fetch_poe_ninja_leagues(&self) -> Result<Vec<LeagueOption>> {
+        let resp = self
+            .http
+            .get("https://poe.ninja/poe2/api/data/index-state")
+            .send()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(MarketError::RateLimited {
+                retry_after_secs: 60,
+            });
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(MarketError::Status { status, body });
+        }
+        parse_poe_ninja_leagues(&body)
     }
 
     async fn fetch_poe_ninja(&self, league: &str) -> Result<MarketPrices> {

@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::economy::{percent_encode_component, validate_path_segment};
+use crate::economy::{
+    LeagueOption, parse_trade2_leagues, percent_encode_component, validate_path_segment,
+};
 use crate::error::{MarketError, Result};
 
 const USER_AGENT: &str = "poe2-craft/0.1.0 (+https://github.com/UberMorgott/poe2-craft)";
@@ -1885,6 +1887,46 @@ impl Trade2Client {
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
         self.api_base = api_base.into();
         self
+    }
+
+    /// Fetches active `PoE` 2 leagues via `GET /api/trade2/data/leagues` strictly gated by
+    /// this client's [`RateLimiter`] and `X-Rate-Limit-*` / `429` handling.
+    ///
+    /// # Errors
+    /// Returns [`MarketError`] on rate limiting, network, HTTP status, or JSON parse failure.
+    pub async fn fetch_active_leagues(&self) -> Result<Vec<LeagueOption>> {
+        self.limiter.acquire(false).await?;
+        let url = format!("{}/data/leagues", self.api_base);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+
+        let now = Instant::now();
+        let headers = resp.headers().clone();
+        self.limiter.update_from_headers(&headers, now, false).await;
+
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = parse_retry_after(&headers).unwrap_or(60);
+            self.limiter.record_rate_limit_block(now, retry_after).await;
+            return Err(MarketError::RateLimited {
+                retry_after_secs: retry_after,
+            });
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+        if !status.is_success() {
+            return Err(MarketError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        parse_trade2_leagues(&body)
     }
 
     /// Executes a rate-limited read-only anonymous search and fetches up to `max_lots` (`1..=10`)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import {
   api,
   formatBreakEvenCeiling,
@@ -11,6 +11,7 @@ import type {
   EntryBreakEven,
   ExpectedTradeAffixDto,
   ItemClassSummaryDto,
+  LeagueOption,
   ModLangMode,
   PendingTradeSearch,
   Rarity,
@@ -49,7 +50,70 @@ const VALID_STATUS_OPTIONS: readonly TradeStatusOption[] = [
   'any',
 ];
 
-const leagueInput = ref(props.league || 'Standard');
+const CUSTOM_LEAGUE_SENTINEL = '__custom__';
+
+const availableLeagues = ref<LeagueOption[]>([]);
+const leaguesLoading = ref(false);
+const leagueInput = ref(props.league || '');
+const customLeagueMode = ref(false);
+const leagueOptionsForSelect = computed<LeagueOption[]>(() => {
+  if (availableLeagues.value.length > 0) {
+    return availableLeagues.value;
+  }
+  const cur = leagueInput.value.trim();
+  if (cur) {
+    return [{ id: cur, name: cur, hardcore: false, indexed: true }];
+  }
+  return [];
+});
+const selectedLeagueOption = computed<string>({
+  get() {
+    if (customLeagueMode.value) return CUSTOM_LEAGUE_SENTINEL;
+    const cur = leagueInput.value.trim().toLowerCase();
+    const match = leagueOptionsForSelect.value.find((l) => l.id.toLowerCase() === cur);
+    return match ? match.id : CUSTOM_LEAGUE_SENTINEL;
+  },
+  set(val: string) {
+    if (val === CUSTOM_LEAGUE_SENTINEL) {
+      customLeagueMode.value = true;
+      return;
+    }
+    customLeagueMode.value = false;
+    leagueInput.value = val;
+    tradePreviewSeq += 1;
+    searching.value = false;
+    preview.value = null;
+    tradeError.value = '';
+    void syncMarket();
+  },
+});
+
+async function loadAvailableLeagues(): Promise<void> {
+  leaguesLoading.value = true;
+  try {
+    const res = await api.getMarketLeagues();
+    if (res.leagues.length > 0) {
+      availableLeagues.value = res.leagues;
+      if (!leagueInput.value.trim()) {
+        leagueInput.value = res.current_league || res.default_league || res.leagues[0]!.id;
+      }
+      const inList = res.leagues.some(
+        (l) => l.id.toLowerCase() === leagueInput.value.trim().toLowerCase(),
+      );
+      if (inList) {
+        customLeagueMode.value = false;
+      }
+    }
+  } catch {
+    // Keep current league visible if offline.
+  } finally {
+    leaguesLoading.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadAvailableLeagues();
+});
 const baseName = ref('');
 const rarityFilter = ref('');
 const fracturedModHint = ref('');
@@ -280,6 +344,13 @@ watch(
   },
 );
 
+watch(leagueInput, () => {
+  tradePreviewSeq += 1;
+  searching.value = false;
+  preview.value = null;
+  tradeError.value = '';
+});
+
 watch(
   () => props.pendingSearch,
   (req) => {
@@ -343,8 +414,18 @@ function runManualTradePreview(): void {
 async function syncMarket(): Promise<void> {
   syncing.value = true;
   syncMsg.value = '';
+  tradePreviewSeq += 1;
+  searching.value = false;
+  preview.value = null;
+  tradeError.value = '';
   try {
-    const res = await api.syncMarket(leagueInput.value.trim() || 'Standard');
+    const fallbackLeague = availableLeagues.value[0]?.id ?? props.league;
+    const targetLeague = leagueInput.value.trim() || fallbackLeague;
+    if (!targetLeague) {
+      syncMsg.value = 'Укажите лигу для синхронизации';
+      return;
+    }
+    const res = await api.syncMarket(targetLeague);
     syncMsg.value = `Цены обновлены (${res.source}): 1 Divine = ${res.divine_to_exalted.toFixed(1)} Exalted`;
     emit('league-synced');
   } catch (err) {
@@ -357,11 +438,17 @@ async function syncMarket(): Promise<void> {
 async function runTradePreview(): Promise<void> {
   const seq = ++tradePreviewSeq;
   const reqClass = props.selectedClassId || 'Wand';
+  const targetLeague =
+    leagueInput.value.trim() || availableLeagues.value[0]?.id || props.league || '';
+  if (!targetLeague) {
+    tradeError.value = 'Укажите лигу для поиска заготовок';
+    return;
+  }
   searching.value = true;
   tradeError.value = '';
   try {
     const res = await api.tradePreview({
-      league: leagueInput.value.trim() || 'Standard',
+      league: targetLeague,
       item_class: reqClass,
       trade_category: overrideTradeCategory.value || currentClassTradeCategory.value,
       base_name: baseName.value || undefined,
@@ -616,8 +703,34 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         <span class="badge badge-ok">Без POESESSID · Без авто-шепотов</span>
       </div>
       <div class="row-wrap">
-        <label class="muted">Лига:</label>
-        <input v-model="leagueInput" class="input" style="width: 190px" placeholder="Standard / Dawn of the Hunt..." />
+        <label class="muted" for="trade-league-select">Лига:</label>
+        <select
+          id="trade-league-select"
+          v-model="selectedLeagueOption"
+          class="select"
+          style="min-width: 230px"
+          :disabled="syncing"
+        >
+          <option
+            v-for="(lg, idx) in leagueOptionsForSelect"
+            :key="lg.id"
+            :value="lg.id"
+          >
+            {{ lg.name }}{{ idx === 0 && availableLeagues.length > 0 ? ' (текущая)' : '' }}
+          </option>
+          <option v-if="leaguesLoading && leagueOptionsForSelect.length === 0" disabled value="">
+            Загрузка лиг…
+          </option>
+          <option :value="CUSTOM_LEAGUE_SENTINEL">Другая лига…</option>
+        </select>
+        <input
+          v-if="customLeagueMode || selectedLeagueOption === CUSTOM_LEAGUE_SENTINEL"
+          v-model="leagueInput"
+          class="input"
+          style="width: 200px"
+          placeholder="Название приватной лиги..."
+          @keyup.enter="syncMarket"
+        />
         <button class="btn" :disabled="syncing" @click="syncMarket">
           {{ syncing ? 'Загружаем poe.ninja...' : 'Синхронизировать цены (poe.ninja)' }}
         </button>

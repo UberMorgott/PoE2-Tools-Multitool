@@ -6093,6 +6093,31 @@ pub fn select_optimal_base_and_ilvl_with_progress(
         {
             return Err(err);
         }
+        // If manual ilvl was locked too low (`!effective_auto_ilvl`), check whether the goal IS
+        // feasible on at least one archetype at a higher ilvl and report the exact required ilvl!
+        if !effective_auto_ilvl {
+            let mut best_needed: Option<(u8, &str)> = None;
+            for arch in &archetypes {
+                if let Ok((min_lv, _)) = compute_candidate_ilvl_breakpoints(
+                    req,
+                    arch.rep,
+                    dto,
+                    &arch.solver_families,
+                    &arch.essences,
+                    &mod_by_id,
+                    weights,
+                ) && min_lv > locked_ilvl
+                    && best_needed.is_none_or(|(prev_lv, _)| min_lv < prev_lv)
+                {
+                    best_needed = Some((min_lv, arch.rep.name_ru.as_str()));
+                }
+            }
+            if let Some((need_lv, base_ru)) = best_needed {
+                return Err(AppError::Unreachable(format!(
+                    "При ilvl {locked_ilvl} выбранная комбинация модов недостижима: минимальный требуемый ilvl (например, для базы «{base_ru}») — {need_lv}. Поднимите ilvl до {need_lv}+ или включите «Авто-оптимальный ilvl»."
+                )));
+            }
+        }
         return Err(AppError::Unreachable(format!(
             "Ни одна из {considered_bases_count} баз класса «{}» не допускает выбранную комбинацию модов одновременно (проверьте взаимоисключающие теги стихий/хаоса/физ. модов или требуемый ilvl).",
             class_spec.name_ru
@@ -11051,13 +11076,6 @@ mod tests {
         let Some(ww) = live_dto.bases.iter().find(|b| b.name_en == "Withered Wand") else {
             panic!("Withered Wand missing in live Steam DB");
         };
-        let Some(chaos_dmg) = live_dto
-            .families
-            .iter()
-            .find(|f| f.primary_stat_id == "chaos_damage_+%")
-        else {
-            panic!("Chaos Damage Prefix missing in live Steam DB");
-        };
         let Some(spell_mana_hybrid) = live_dto.families.iter().find(|f| {
             f.slot == AffixSlot::Prefix
                 && f.tiers
@@ -11066,11 +11084,11 @@ mod tests {
         }) else {
             panic!("+1 Spell Skills & Max Mana Prefix missing in live Steam DB");
         };
-        let Some(spell_dmg) = live_dto
-            .families
-            .iter()
-            .find(|f| f.primary_stat_id == "spell_damage_+%")
-        else {
+        let Some(spell_dmg) = live_dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Prefix
+                && (f.primary_stat_id == "spell_damage_+%"
+                    || f.primary_stat_id == "wand_mod_all_spell_damage_+%_final")
+        }) else {
             panic!("Spell Damage Prefix missing in live Steam DB");
         };
         let Some(chaos_gem) = live_dto
@@ -11078,7 +11096,7 @@ mod tests {
             .iter()
             .find(|f| f.primary_stat_id == "chaos_spell_skill_gem_level_+")
         else {
-            panic!("+5 Chaos Spell Skills Suffix missing in live Steam DB");
+            panic!("+Chaos Spell Skills mod missing in live Steam DB");
         };
         let Some(cast_speed) = live_dto
             .families
@@ -11094,6 +11112,31 @@ mod tests {
                     .any(|t| t.mod_id == "EssenceManaCostReduction")
         }) else {
             panic!("Mana Cost Efficiency Suffix missing in live Steam DB");
+        };
+
+        // Support BOTH 0.5 live DB (`chaos_gem` in Suffix + `chaos_damage_+%` in Prefix) AND
+        // 1.0.0.1 live DB (`chaos_gem` moved to Prefix + 3rd Suffix picked from Spell Crit/Int).
+        let (third_prefix, second_suffix) = if chaos_gem.slot == AffixSlot::Prefix {
+            let Some(suf2) = live_dto.families.iter().find(|f| {
+                f.slot == AffixSlot::Suffix
+                    && f.mod_group != cast_speed.mod_group
+                    && f.mod_group != mana_eff.mod_group
+                    && (f.primary_stat_id.contains("critical")
+                        || f.primary_stat_id == "additional_intelligence")
+                    && f.tiers.iter().any(|t| t.tier == 1 && t.weight > 0.0)
+            }) else {
+                panic!("2nd Suffix missing in live 1.0 Steam DB");
+            };
+            (chaos_gem, suf2)
+        } else {
+            let Some(chaos_dmg) = live_dto
+                .families
+                .iter()
+                .find(|f| f.primary_stat_id == "chaos_damage_+%")
+            else {
+                panic!("Chaos Damage Prefix missing in live 0.5 Steam DB");
+            };
+            (chaos_dmg, chaos_gem)
         };
 
         let Some(eff_tier_dto) = mana_eff
@@ -11124,7 +11167,7 @@ mod tests {
             ilvl: 81,
             required: vec![
                 SolveModReqInput {
-                    mod_group: chaos_dmg.mod_group,
+                    mod_group: third_prefix.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
@@ -11142,7 +11185,7 @@ mod tests {
                     min_roll_value: None,
                 },
                 SolveModReqInput {
-                    mod_group: chaos_gem.mod_group,
+                    mod_group: second_suffix.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
@@ -11194,12 +11237,17 @@ mod tests {
             },
         };
 
-        let Some(crit_chance) = live_dto
-            .families
-            .iter()
-            .find(|f| f.primary_stat_id == "spell_critical_strike_chance_+%")
-        else {
-            panic!("Spell Critical Hit Chance Suffix missing in live Steam DB");
+        let Some(crit_chance) = live_dto.families.iter().find(|f| {
+            f.slot == AffixSlot::Suffix
+                && f.mod_group != cast_speed.mod_group
+                && f.mod_group != second_suffix.mod_group
+                && f.mod_group != mana_eff.mod_group
+                && (f.primary_stat_id == "spell_critical_strike_chance_+%"
+                    || f.primary_stat_id == "additional_intelligence"
+                    || f.primary_stat_id.contains("critical"))
+                && f.tiers.iter().any(|t| t.tier == 1 && t.weight > 0.0)
+        }) else {
+            panic!("Replacement 3rd Suffix missing in live Steam DB");
         };
 
         // 1. Verify Patch 0.5's Single Crafted Modifier Cap REJECTS illegal 2-crafted-mod stacking

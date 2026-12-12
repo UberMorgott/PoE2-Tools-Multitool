@@ -709,9 +709,10 @@ const layout = computed<GraphLayout>(() => {
       let displayShort = shortTarget;
       let displayFull = fullTarget;
       if (rawTarget === GOAL_NODE_ID) {
-        displayShort = 'Цель достигнута';
-        displayFull =
-          diffTxt && diffTxt !== summary ? `Цель достигнута · ${diffTxt}` : 'Цель достигнута';
+        const isGenericGoal =
+          !diffTxt || /^(цель достигнута!?|goal achieved!?|готово!?)$/i.test(diffTxt.trim());
+        displayShort = isGenericGoal ? 'Цель достигнута' : diffTxt;
+        displayFull = isGenericGoal ? 'Цель достигнута' : diffTxt;
       } else if (res.isRestart) {
         if (rawTarget === entryId) {
           displayShort = 'Сброс → Шаг 1';

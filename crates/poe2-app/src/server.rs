@@ -23,11 +23,11 @@ use poe2_data::{
     steam_import_is_up_to_date, verified_ui_assets_for_fingerprint,
 };
 use poe2_market::{
-    EconomyClient, MarketPrices, PriceSource, RateLimiter, Trade2Client, TradeListingPreview,
-    TradeLotShapeFilter, TradeStatCountGroup, TradeStatFilter, WandTradeFilter, build_browser_url,
-    build_item_trade_query, default_fallback_prices, filter_listings_by_shape,
-    map_explicit_mod_stats_to_trade_filters, map_explicit_mod_to_trade_stat,
-    map_fractured_mod_to_trade_stat,
+    EconomyClient, LeagueOption, MarketPrices, PriceSource, RateLimiter, Trade2Client,
+    TradeListingPreview, TradeLotShapeFilter, TradeStatCountGroup, TradeStatFilter,
+    WandTradeFilter, build_browser_url, build_item_trade_query, default_fallback_leagues,
+    default_fallback_prices, filter_listings_by_shape, map_explicit_mod_stats_to_trade_filters,
+    map_explicit_mod_to_trade_stat, map_fractured_mod_to_trade_stat,
 };
 use poe2_solver::{
     BuiltWandGraph, CachedStrategyPolicy, CraftNet, CraftPool, CraftReport, CraftSolveConfig,
@@ -69,7 +69,8 @@ use crate::simulator::{
     list_simulator_actions, run_strategy_simulation_cached, run_strategy_simulation_resolved,
 };
 
-const DEFAULT_LEAGUE: &str = "Standard";
+const DEFAULT_LEAGUE: &str = "Conquerors of Wraeclast";
+const LEAGUES_CACHE_TTL_SECS: i64 = 3_600;
 const TRADE_CACHE_TTL_SECS: i64 = 300;
 const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -219,6 +220,7 @@ pub struct AppState {
     dump_lock: Mutex<()>,
     weights_lock: Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
+    leagues_fetch_lock: tokio::sync::Mutex<()>,
     solve_semaphore: Arc<tokio::sync::Semaphore>,
     pub simulator_offers: Arc<Mutex<SimulatorOfferStore>>,
     pub solved_cache: Mutex<Option<Arc<CachedSolvedBundle>>>,
@@ -318,8 +320,16 @@ impl AppState {
         let (meta, catalog) = ensure_catalog_or_fallback(&data_dir)?;
         let store = CatalogStore::open(&data_dir)?;
 
-        let saved_league =
-            load_setting_string(&store, "league").unwrap_or_else(|| DEFAULT_LEAGUE.to_owned());
+        let league_manual = load_setting_string(&store, "league_manual").is_some();
+        let saved_league = match load_setting_string(&store, "league") {
+            Some(l)
+                if !l.trim().is_empty()
+                    && (league_manual || !l.eq_ignore_ascii_case("Standard")) =>
+            {
+                l
+            }
+            _ => DEFAULT_LEAGUE.to_owned(),
+        };
         let saved_hotkey = load_setting_string(&store, HOTKEY_SETTING_KEY)
             .and_then(|raw| HotkeySpec::parse(&raw).ok())
             .unwrap_or_default();
@@ -368,6 +378,7 @@ impl AppState {
             dump_lock: Mutex::new(()),
             weights_lock: Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
+            leagues_fetch_lock: tokio::sync::Mutex::new(()),
             solve_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             simulator_offers: Arc::new(Mutex::new(SimulatorOfferStore::new())),
             solved_cache: Mutex::new(None),
@@ -1024,11 +1035,60 @@ impl AppState {
         }
     }
 
+    /// Fetches active `PoE` 2 leagues dynamically (cached in SQLite for 1 hour) from
+    /// `poe.ninja` `index-state` -> public Trade2 leagues API -> offline fallback.
+    /// Serialized by `leagues_fetch_lock` so concurrent cache misses never duplicate HTTP requests.
+    pub async fn get_active_leagues(&self) -> Vec<LeagueOption> {
+        let load_cached = || -> Option<Vec<LeagueOption>> {
+            let now = unix_now_u64();
+            CatalogStore::open(&self.data_dir)
+                .ok()
+                .and_then(|store| {
+                    store
+                        .get_market_cache("_global", "active_leagues")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|c| {
+                    now.saturating_sub(c.fetched_at.max(0) as u64) <= LEAGUES_CACHE_TTL_SECS as u64
+                })
+                .and_then(|c| serde_json::from_str::<Vec<LeagueOption>>(&c.payload_json).ok())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(list) = load_cached() {
+            return list;
+        }
+        let _guard = self.leagues_fetch_lock.lock().await;
+        if let Some(list) = load_cached() {
+            return list;
+        }
+        let fetched = match self.economy_client.fetch_poe_ninja_leagues().await {
+            Ok(v) if !v.is_empty() => v,
+            _ => self
+                .trade2_client
+                .fetch_active_leagues()
+                .await
+                .unwrap_or_default(),
+        };
+        let list = if fetched.is_empty() {
+            default_fallback_leagues()
+        } else {
+            fetched
+        };
+        if let Ok(mut store) = CatalogStore::open(&self.data_dir)
+            && let Ok(json) = serde_json::to_string(&list)
+        {
+            let _ = store.put_market_cache("_global", "active_leagues", &json);
+        }
+        list
+    }
+
     /// Synchronizes live `poe.ninja` / `poe2scout` prices for `requested_league`, persists
     /// them to SQLite, updates in-memory prices, and broadcasts `SseMessage::MarketUpdated`.
     ///
-    /// When `startup_auto` is `true`, re-checks the currently active league and cache TTL
-    /// under `market_sync_lock` so a queued background sync never reverts a manual league switch.
+    /// When `startup_auto` is `true`, dynamically resolves the latest live challenge league when
+    /// the user has not manually pinned a league, and re-checks cache TTL under `market_sync_lock`
+    /// so a queued background sync never reverts a manual league switch.
     /// Never overwrites a previously cached live snapshot with fallback or empty results.
     ///
     /// # Errors
@@ -1042,10 +1102,24 @@ impl AppState {
 
         let league = if startup_auto {
             let current = (*self.current_data_snapshot()?.prices).clone();
-            if !market_snapshot_needs_sync(&current, unix_now_u64()) {
+            let league_manual = CatalogStore::open(&self.data_dir)
+                .ok()
+                .and_then(|s| load_setting_string(&s, "league_manual"))
+                .is_some();
+            let target_league = if league_manual {
+                current.league.clone()
+            } else {
+                let leagues = self.get_active_leagues().await;
+                leagues
+                    .first()
+                    .map_or_else(|| current.league.clone(), |l| l.id.clone())
+            };
+            if target_league == current.league
+                && !market_snapshot_needs_sync(&current, unix_now_u64())
+            {
                 return Ok(current);
             }
-            current.league
+            target_league
         } else {
             requested_league.trim().to_owned()
         };
@@ -1061,6 +1135,9 @@ impl AppState {
             .await;
 
         let mut store = CatalogStore::open(&self.data_dir)?;
+        if !startup_auto {
+            let _ = store.set_app_setting("league_manual", "\"true\"");
+        }
         let applied = if is_live_non_empty_prices(&fetched) {
             store.set_app_setting("league", &serde_json::to_string(&league)?)?;
             store.put_market_cache(&league, "economy_prices", &serde_json::to_string(&fetched)?)?;
@@ -1254,6 +1331,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handle_scan_screenshot).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_BYTES)),
         )
         .route("/clipboard/parse", post(handle_clipboard_parse))
+        .route("/market/leagues", get(handle_market_leagues))
         .route("/market/sync", post(handle_market_sync))
         .route("/trade/preview", post(handle_trade_preview))
         .route("/solve", post(handle_solve))
@@ -2010,6 +2088,28 @@ async fn handle_clipboard_parse(
 ) -> Result<Json<ClipboardMatchResponse>, AppError> {
     let parsed = state.parse_clipboard_text(&req.text)?;
     Ok(Json(parsed))
+}
+
+#[derive(Serialize)]
+struct MarketLeaguesResponse {
+    leagues: Vec<LeagueOption>,
+    default_league: String,
+    current_league: String,
+}
+
+async fn handle_market_leagues(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<MarketLeaguesResponse>, AppError> {
+    let leagues = state.get_active_leagues().await;
+    let default_league = leagues
+        .first()
+        .map_or_else(|| DEFAULT_LEAGUE.to_owned(), |l| l.id.clone());
+    let current_league = state.current_data_snapshot()?.prices.league.clone();
+    Ok(Json(MarketLeaguesResponse {
+        leagues,
+        default_league,
+        current_league,
+    }))
 }
 
 #[derive(Deserialize)]
