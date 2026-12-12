@@ -840,11 +840,12 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         family_ids.push(fam_tbl.read_string(r, 0)?);
     }
 
-    // ItemVisualIdentity: schema v7 had 968 B; live PoE 2 build is 992 B (Id@+0, DDSFile@+8).
+    // ItemVisualIdentity: schema v7 had 968 B, later builds 992 B, current client 1033 B; only the
+    // leading Id@+0 / DDSFile@+8 columns are read, and upstream dat-schema keeps them first.
     let ivi_tbl = Dat64Table::parse(
         "ItemVisualIdentity",
         get_req("data/balance/itemvisualidentity.datc64")?,
-        &[992, 968],
+        &[1033, 992, 968],
     )?;
     let mut ivi_dds = Vec::with_capacity(ivi_tbl.row_count());
     for r in 0..ivi_tbl.row_count() {
@@ -852,18 +853,18 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         ivi_dds.push(if dds.is_empty() { None } else { Some(dds) });
     }
 
-    // BaseItemTypes (360 B).
+    // BaseItemTypes (360 B; PoE 2 1.0.0.1 appended i32 + bool -> 365 B).
     let bit_tbl = Dat64Table::parse(
         "BaseItemTypes",
         get_req("data/balance/baseitemtypes.datc64")?,
-        &[360],
+        &[365, 360],
     )?;
     let bit_ru = parse_ru_id_name_map(
         blobs
             .get("data/balance/russian/baseitemtypes.datc64")
             .map(Vec::as_slice),
         "russian/BaseItemTypes",
-        &[360],
+        &[365, 360],
         0,
         32,
     )?;
@@ -1109,15 +1110,15 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         }
     }
 
-    // CurrencyItems (209 B).
+    // CurrencyItems (209 B; PoE 2 1.0.0.1 appended a QuestFlags key -> 225 B).
     let cur_tbl = Dat64Table::parse(
         "CurrencyItems",
         get_req("data/balance/currencyitems.datc64")?,
-        &[209],
+        &[225, 209],
     )?;
     let cur_ru_tbl = blobs
         .get("data/balance/russian/currencyitems.datc64")
-        .map(|b| Dat64Table::parse("russian/CurrencyItems", b, &[209]))
+        .map(|b| Dat64Table::parse("russian/CurrencyItems", b, &[225, 209]))
         .transpose()?;
     let mut cur_ru_by_base: HashMap<usize, (String, String)> = HashMap::new();
     if let Some(ref ru) = cur_ru_tbl {
@@ -1194,7 +1195,7 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         });
     }
 
-    // Essences (161 B) + EssenceTargetItemCategories (32 B) + EssenceMods (104 B).
+    // Essences (161 B) + EssenceTargetItemCategories (32 B) + EssenceMods (104 B; 1.0.0.1: 105 B).
     let ess_tbl = Dat64Table::parse("Essences", get_req("data/balance/essences.datc64")?, &[161])?;
     let mut essences = Vec::with_capacity(ess_tbl.row_count());
     let mut essence_base_by_row: Vec<Option<String>> = Vec::with_capacity(ess_tbl.row_count());
@@ -1237,13 +1238,13 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
     let em_tbl = Dat64Table::parse(
         "EssenceMods",
         get_req("data/balance/essencemods.datc64")?,
-        &[104],
+        &[105, 104],
     )?;
     // Build RU EssenceMods map keyed by `(essence_idx, target_cat_idx, mod_idx, display_mod_idx)`,
     // marking duplicate keys as ambiguous (`None`) so mismatched row ordering never assigns wrong text.
     let mut em_ru_by_key: HashMap<EssenceModKey, Option<String>> = HashMap::new();
     if let Some(ru_bytes) = blobs.get("data/balance/russian/essencemods.datc64") {
-        let ru_tbl = Dat64Table::parse("russian/EssenceMods", ru_bytes, &[104])?;
+        let ru_tbl = Dat64Table::parse("russian/EssenceMods", ru_bytes, &[105, 104])?;
         for r in 0..ru_tbl.row_count() {
             let Some(ess_idx) = ru_tbl.read_foreign_row(r, 0, essence_base_by_row.len())? else {
                 continue;

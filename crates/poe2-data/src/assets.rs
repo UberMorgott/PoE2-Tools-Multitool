@@ -18,7 +18,7 @@ use crate::error::{DataError, Result};
 const MAX_ICON_DIMENSION: u32 = 4096;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// All 16 supported craftable `PoE` 2 item class IDs verified against live `ItemClasses.datc64`.
+/// All 19 supported craftable `PoE` 2 item class IDs verified against live `ItemClasses.datc64`.
 pub const CRAFTABLE_ITEM_CLASSES: &[&str] = &[
     "Wand",
     "Staff",
@@ -35,15 +35,21 @@ pub const CRAFTABLE_ITEM_CLASSES: &[&str] = &[
     "Gloves",
     "Boots",
     "Quiver",
-    "Shield",
+    // PoE 2 1.0.0.1 split the former `Shield` class into these four.
+    "TowerShield",
+    "CrestShield",
+    "Targe",
+    "Buckler",
 ];
 
-/// Returns `true` iff `item_class_id` is one of the 16 supported craftable `PoE` 2 item classes.
+/// Returns `true` iff `item_class_id` is one of the 19 supported craftable `PoE` 2 item classes
+/// (or the pre-1.0.0.1 legacy `"Shield"` synonym retained for existing SQLite snapshots).
 #[must_use]
 pub fn is_craftable_item_class(item_class_id: &str) -> bool {
     CRAFTABLE_ITEM_CLASSES
         .iter()
         .any(|&c| c.eq_ignore_ascii_case(item_class_id))
+        || item_class_id.eq_ignore_ascii_case("Shield")
 }
 
 /// Returns `true` iff `base` is a real craftable (non-unique, non-quest) `PoE` 2 base item

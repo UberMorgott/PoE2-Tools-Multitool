@@ -259,6 +259,35 @@ async function bootApp(): Promise<void> {
         : String(statusResult.reason);
   }
 
+  function resolveClassIdWithShieldMigration(
+    rawClassId: string | undefined,
+    baseKeys: readonly string[] | undefined,
+    classes: readonly ItemClassSummaryDto[],
+  ): string | undefined {
+    if (!rawClassId || !classes.length) return undefined;
+    if (classes.some((c) => c.id === rawClassId)) return rawClassId;
+    if (rawClassId === 'Shield') {
+      for (const key of baseKeys ?? []) {
+        const low = key.toLowerCase();
+        if (low.includes('shieldstrdex') || low.includes('targe')) {
+          const c = classes.find((x) => x.id === 'Targe');
+          if (c) return c.id;
+        } else if (low.includes('shieldstrint') || low.includes('crest')) {
+          const c = classes.find((x) => x.id === 'CrestShield');
+          if (c) return c.id;
+        } else if (low.includes('shielddex') || low.includes('buckler')) {
+          const c = classes.find((x) => x.id === 'Buckler');
+          if (c) return c.id;
+        } else if (low.includes('shieldstr') || low.includes('tower')) {
+          const c = classes.find((x) => x.id === 'TowerShield');
+          if (c) return c.id;
+        }
+      }
+      return classes.find((x) => x.id === 'TowerShield')?.id;
+    }
+    return undefined;
+  }
+
   if (sessionResult.status === 'fulfilled') {
     const session = sessionResult.value;
     syncCtrl.hydrateFromServer(session, !replay.failedTransient);
@@ -293,11 +322,13 @@ async function bootApp(): Promise<void> {
       if (VALID_LANGS.includes(s.mod_lang)) {
         modLang.value = s.mod_lang;
       }
-      if (
-        s.selected_class_id &&
-        itemClasses.value.some((c) => c.id === s.selected_class_id)
-      ) {
-        selectedClassId.value = s.selected_class_id;
+      const resolvedSavedClass = resolveClassIdWithShieldMigration(
+        s.selected_class_id,
+        s.craft?.selected_base_keys,
+        itemClasses.value,
+      );
+      if (resolvedSavedClass) {
+        selectedClassId.value = resolvedSavedClass;
       }
       if (Array.isArray(s.custom_entry_offers)) {
         customEntryOffers.value = s.custom_entry_offers;
@@ -335,7 +366,12 @@ async function bootApp(): Promise<void> {
     itemClasses.value.length &&
     !itemClasses.value.some((c) => c.id === selectedClassId.value)
   ) {
-    selectedClassId.value = itemClasses.value[0].id;
+    const migratedShield = resolveClassIdWithShieldMigration(
+      selectedClassId.value,
+      initialCraftState.value?.draft?.selected_base_keys ?? latestCraftDraft.value?.selected_base_keys,
+      itemClasses.value,
+    );
+    selectedClassId.value = migratedShield ?? itemClasses.value[0].id;
   }
 
   const seq = ++catalogSeq;
@@ -370,7 +406,21 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
     if (seq !== catalogSeq) return;
     itemClasses.value = classes;
     if (classes.length && !classes.some((c) => c.id === selectedClassId.value)) {
-      selectedClassId.value = classes[0].id;
+      const migratedShield =
+        selectedClassId.value === 'Shield'
+          ? (classes.find((c) => {
+              const keys = latestCraftDraft.value?.selected_base_keys ?? [];
+              return keys.some((k) => {
+                const low = k.toLowerCase();
+                return (
+                  (c.id === 'Targe' && (low.includes('shieldstrdex') || low.includes('targe'))) ||
+                  (c.id === 'CrestShield' && (low.includes('shieldstrint') || low.includes('crest'))) ||
+                  (c.id === 'Buckler' && (low.includes('shielddex') || low.includes('buckler')))
+                );
+              });
+            }) ?? classes.find((c) => c.id === 'TowerShield'))
+          : undefined;
+      selectedClassId.value = migratedShield?.id ?? classes[0].id;
     }
     const cat = await api.getItemCatalog(selectedClassId.value);
     if (seq !== catalogSeq) return;
@@ -670,10 +720,33 @@ async function handleConflictReloadFromServer(): Promise<void> {
       if (VALID_LANGS.includes(s.mod_lang)) {
         modLang.value = s.mod_lang;
       }
-      const nextClass =
-        s.selected_class_id && itemClasses.value.some((c) => c.id === s.selected_class_id)
-          ? s.selected_class_id
-          : selectedClassId.value;
+      const resolveRestoredShield = (): string | undefined => {
+        if (!s.selected_class_id) return undefined;
+        if (itemClasses.value.some((c) => c.id === s.selected_class_id)) {
+          return s.selected_class_id;
+        }
+        if (s.selected_class_id === 'Shield') {
+          for (const key of s.craft?.selected_base_keys ?? []) {
+            const low = key.toLowerCase();
+            if (low.includes('shieldstrdex') || low.includes('targe')) {
+              const c = itemClasses.value.find((x) => x.id === 'Targe');
+              if (c) return c.id;
+            } else if (low.includes('shieldstrint') || low.includes('crest')) {
+              const c = itemClasses.value.find((x) => x.id === 'CrestShield');
+              if (c) return c.id;
+            } else if (low.includes('shielddex') || low.includes('buckler')) {
+              const c = itemClasses.value.find((x) => x.id === 'Buckler');
+              if (c) return c.id;
+            } else if (low.includes('shieldstr') || low.includes('tower')) {
+              const c = itemClasses.value.find((x) => x.id === 'TowerShield');
+              if (c) return c.id;
+            }
+          }
+          return itemClasses.value.find((x) => x.id === 'TowerShield')?.id;
+        }
+        return undefined;
+      };
+      const nextClass = resolveRestoredShield() ?? selectedClassId.value;
       customEntryOffers.value = Array.isArray(s.custom_entry_offers) ? s.custom_entry_offers : [];
       liveClipboard.value = s.live_clipboard ?? null;
       latestCraftDraft.value = s.craft ?? null;

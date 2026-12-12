@@ -745,6 +745,18 @@ pub struct EssenceSpec {
     pub price: f64,
 }
 
+impl EssenceSpec {
+    /// Returns `true` iff this essence guarantees a Fractured + Crafted modifier under `profile`
+    /// (`Essence of the Breach` in `PoE` 2 `1.0` / `RuleProfile::Patch10`; ordinary `Essence` in
+    /// legacy `RuleProfile::Patch05`).
+    #[must_use]
+    pub fn adds_fractured_crafted_for(&self, profile: RuleProfile) -> bool {
+        profile == RuleProfile::Patch10
+            && (self.id.eq_ignore_ascii_case("essence-of-the-breach")
+                || self.name_en.eq_ignore_ascii_case("Essence of the Breach"))
+    }
+}
+
 /// Initial affix specification for an entry base offer.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct StartingAffixSpec {
@@ -1044,9 +1056,10 @@ pub struct CraftSolveConfig {
     /// Relative optimality gap for LAO* early stopping when `U - L <= max(1e-4, convergence_rel_gap * U)`.
     #[serde(default = "default_convergence_rel_gap")]
     pub convergence_rel_gap: f64,
-    /// Enables zero-hallucination [`CraftNet`] LAO* frontier & deferred-action ordering.
+    /// Enables opt-in [`CraftNet`] LAO* frontier & deferred-action ordering (default `false`:
+    /// held-out evaluation showed no gain and up to +32% worse truncated results).
     /// Never modifies admissible `h(s)`, lower bound `L`, or optimality certification.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub use_neural_guide: bool,
     /// Inner Bellman SSP tolerances.
     #[serde(skip)]
@@ -1086,7 +1099,7 @@ impl Default for CraftSolveConfig {
             max_build_ms: default_max_build_ms(),
             max_memory_bytes: default_max_memory_bytes(),
             convergence_rel_gap: default_convergence_rel_gap(),
-            use_neural_guide: true,
+            use_neural_guide: false,
             ssp_config: SspConfig::default(),
         }
     }
@@ -2466,7 +2479,7 @@ struct PoolEntry {
 
 type DesecTierVariantList = Vec<(AffixId, f64)>;
 type DesecTierEntry = (u8, u8, f64, LichTarget, DesecTierVariantList);
-type PureEssJunkKey = (u8, u8, u8, u64, bool);
+type PureEssJunkKey = (u8, u8, u8, u64, bool, bool);
 type ChaosSlotDist = (AffixSlot, usize, Vec<(ItemKey, f64)>);
 
 #[derive(Clone, Debug)]
@@ -2706,19 +2719,28 @@ impl CanonicalCatalog {
                 if side_goal_groups.is_empty() {
                     continue;
                 }
+                // Junk = every tier that matches no goal tier range of its `mod_group` (all tiers of
+                // non-goal families, plus e.g. Chaos Damage T3-T8 when the goal is T1-T2).
+                let is_goal_tier = |mg: u16, tier: u8| -> bool {
+                    goal_tier_ranges
+                        .get(&mg)
+                        .is_some_and(|rs| rs.iter().any(|&(lo, hi)| tier >= lo && tier <= hi))
+                };
                 let total_non_goal_std_w: f64 = pool
                     .families
                     .iter()
-                    .filter(|f| f.slot == side && !goal_groups_set.contains(&f.mod_group))
-                    .flat_map(|f| f.tiers.iter())
-                    .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
-                    .map(|t| t.weight)
+                    .filter(|f| f.slot == side)
+                    .flat_map(|f| f.tiers.iter().map(move |t| (f.mod_group, t)))
+                    .filter(|&(mg, t)| {
+                        t.ilvl_req <= pool.item_ilvl && t.weight > 0.0 && !is_goal_tier(mg, t.tier)
+                    })
+                    .map(|(_, t)| t.weight)
                     .sum();
                 if total_non_goal_std_w <= 0.0 {
                     continue;
                 }
 
-                let mut scored: Vec<(f64, f64, u16)> = Vec::new();
+                let mut scored: Vec<(f64, f64, u16, Vec<u16>)> = Vec::new();
                 for cand in &pool.families {
                     if cand.slot != side || tracked_groups.contains_key(&cand.mod_group) {
                         continue;
@@ -2734,31 +2756,46 @@ impl CanonicalCatalog {
                     // even if their `exclusion_groups` overlap some goal mod on this side, as long
                     // as at least ONE other non-conflicting goal mod exists on the same side.
                     let cand_excl = fam_excl_slice(cand);
-                    let has_non_conflicting_side_goal = side_goal_groups
-                        .iter()
-                        .any(|&gmg| !conflicts_group_id(cand_excl, gmg));
+                    // The blocker only pays off while chasing a non-conflicting goal that can
+                    // actually roll from the standard pool at this item level.
+                    let has_non_conflicting_side_goal = side_goal_groups.iter().any(|&gmg| {
+                        !conflicts_group_id(cand_excl, gmg)
+                            && pool.families.iter().any(|f| {
+                                f.mod_group == gmg
+                                    && f.tiers.iter().any(|t| {
+                                        t.ilvl_req <= pool.item_ilvl
+                                            && t.weight > 0.0
+                                            && is_goal_tier(gmg, t.tier)
+                                    })
+                            })
+                    });
                     if !has_non_conflicting_side_goal {
                         continue;
                     }
 
+                    // Net benefit while chasing another goal on this side: junk tiers the blocker
+                    // keeps out minus goal tiers it also keeps out (a real cost).
                     let mut blocked_w = 0.0f64;
-                    let mut blocks_other_family = false;
+                    let mut blocked_set: Vec<u16> = Vec::new();
                     for other in &pool.families {
-                        if other.slot != side || goal_groups_set.contains(&other.mod_group) {
+                        if other.slot != side {
                             continue;
                         }
                         if excl_overlap(cand_excl, fam_excl_slice(other)) {
-                            let ow: f64 = other
-                                .tiers
-                                .iter()
-                                .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
-                                .map(|t| t.weight)
-                                .sum();
-                            if ow > 0.0 {
-                                blocked_w += ow;
-                                if other.mod_group != cand.mod_group {
-                                    blocks_other_family = true;
+                            let (mut junk_w, mut goal_w) = (0.0f64, 0.0f64);
+                            for t in &other.tiers {
+                                if t.ilvl_req > pool.item_ilvl || t.weight <= 0.0 {
+                                    continue;
                                 }
+                                if is_goal_tier(other.mod_group, t.tier) {
+                                    goal_w += t.weight;
+                                } else {
+                                    junk_w += t.weight;
+                                }
+                            }
+                            blocked_w += junk_w - goal_w;
+                            if junk_w > 0.0 && other.mod_group != cand.mod_group {
+                                blocked_set.push(other.mod_group);
                             }
                         }
                     }
@@ -2768,25 +2805,36 @@ impl CanonicalCatalog {
                                 && t.desecration_weight > 0.0
                                 && t.lich_target != LichTarget::None
                         });
-                    if !(blocks_other_family || has_lich) || blocked_w < 0.10 * total_non_goal_std_w
+                    if (blocked_set.is_empty() && !has_lich)
+                        || blocked_w < 0.10 * total_non_goal_std_w
                     {
                         continue;
                     }
                     let boost = if has_lich { 2.0 } else { 1.0 };
                     let score = (blocked_w / total_non_goal_std_w) * boost;
-                    scored.push((score, blocked_w, cand.mod_group));
+                    blocked_set.sort_unstable();
+                    scored.push((score, blocked_w, cand.mod_group, blocked_set));
                 }
                 scored.sort_unstable_by(|a, b| {
                     b.0.total_cmp(&a.0)
                         .then_with(|| b.1.total_cmp(&a.1))
                         .then_with(|| a.2.cmp(&b.2))
                 });
-                let mut picked = 0usize;
-                for (_, _, mg) in scored {
+                // Skip candidates that block nothing beyond an already picked blocker (e.g. two
+                // Spell-group blockers) so the `K = 2` slots cover distinct junk.
+                let mut picked_sets: Vec<Vec<u16>> = Vec::with_capacity(2);
+                for (_, _, mg, set) in scored {
+                    if !set.is_empty()
+                        && picked_sets
+                            .iter()
+                            .any(|p| set.iter().all(|g| p.binary_search(g).is_ok()))
+                    {
+                        continue;
+                    }
                     if desec_blocker_groups.insert(mg) {
                         tracked_groups.entry(mg).or_insert(false);
-                        picked += 1;
-                        if picked >= 2 {
+                        picked_sets.push(set);
+                        if picked_sets.len() >= 2 {
                             break;
                         }
                     }
@@ -2855,7 +2903,7 @@ impl CanonicalCatalog {
 
         let mut active_essences = vec![true; pool.essences.len()];
         {
-            let mut best_non_goal: HashMap<(u16, u8, u8), (usize, f64)> = HashMap::new();
+            let mut best_non_goal: HashMap<(u16, u8, u8, bool), (usize, f64)> = HashMap::new();
             let mut best_pure_ess_junk: HashMap<PureEssJunkKey, (usize, f64)> = HashMap::new();
             for (idx, ess) in pool.essences.iter().enumerate() {
                 if ess.is_abyss_mark {
@@ -2883,7 +2931,8 @@ impl CanonicalCatalog {
                     EssenceMode::UpgradeMagicToRare => 0u8,
                     EssenceMode::ReplaceOnRare => 1u8,
                 };
-                let key = (ess.target_mod_group, mcode, eff_ilvl);
+                let adds_frac = ess.adds_fractured_crafted_for(pool.rule_profile);
+                let key = (ess.target_mod_group, mcode, eff_ilvl, adds_frac);
                 match best_non_goal.get(&key) {
                     Some(&(prev_idx, prev_price)) => {
                         if ess.price < prev_price {
@@ -2922,7 +2971,14 @@ impl CanonicalCatalog {
                     };
                     let is_salv_hi =
                         salvage_enabled && ess.target_tier >= 1 && ess.target_tier <= 2;
-                    let junk_key = (slot_code(fam.slot), mcode, eff_ilvl, eff_tags, is_salv_hi);
+                    let junk_key = (
+                        slot_code(fam.slot),
+                        mcode,
+                        eff_ilvl,
+                        eff_tags,
+                        is_salv_hi,
+                        adds_frac,
+                    );
                     match best_pure_ess_junk.get(&junk_key) {
                         Some(&(prev_idx, prev_price)) => {
                             if ess.price < prev_price {
@@ -5342,6 +5398,11 @@ impl CanonicalCatalog {
             .iter()
             .find(|t| t.tier == target_tier)
             .map_or(pool.item_ilvl, |t| t.ilvl_req);
+        let prov = if ess.adds_fractured_crafted_for(pool.rule_profile) {
+            Provenance::Fractured
+        } else {
+            Provenance::Essence
+        };
 
         if !self.tracked_groups.contains_key(&fam.mod_group) {
             return self
@@ -5350,7 +5411,7 @@ impl CanonicalCatalog {
                     fam.slot,
                     ilvl,
                     fam.tag_mask,
-                    Provenance::Essence,
+                    prov,
                     true,
                     true,
                 )
@@ -5359,7 +5420,7 @@ impl CanonicalCatalog {
 
         if let Some(fixed_rc) = ess.target_roll_class {
             return self
-                .intern_tracked(fam, target_tier, fixed_rc, ilvl, Provenance::Essence, true)
+                .intern_tracked(fam, target_tier, fixed_rc, ilvl, prov, true)
                 .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)]);
         }
 
@@ -5373,14 +5434,8 @@ impl CanonicalCatalog {
                 let mut out = Vec::with_capacity(weights.len());
                 for (rc_idx, &w) in weights.iter().enumerate() {
                     if w > 0.0
-                        && let Ok(id) = self.intern_tracked(
-                            fam,
-                            target_tier,
-                            rc_idx as u8,
-                            ilvl,
-                            Provenance::Essence,
-                            true,
-                        )
+                        && let Ok(id) =
+                            self.intern_tracked(fam, target_tier, rc_idx as u8, ilvl, prov, true)
                     {
                         out.push((id, w / total));
                     }
@@ -5391,7 +5446,7 @@ impl CanonicalCatalog {
             }
         }
 
-        self.intern_tracked(fam, target_tier, 0, ilvl, Provenance::Essence, true)
+        self.intern_tracked(fam, target_tier, 0, ilvl, prov, true)
             .map_or_else(|_| Vec::new(), |id| vec![(id, 1.0)])
     }
 
@@ -6510,6 +6565,95 @@ const fn rarity_bucket(r: Rarity) -> u8 {
     }
 }
 
+/// Upper bound on non-goal weight blocked by at most `k` present mods.
+///
+/// `cands` holds `(blocked_family_set, blocked_weight)` per present-mod candidate; `None` marks a
+/// symmetry-class member that blocks only itself. Candidates blocking the IDENTICAL family set
+/// (e.g. the 5 mutually exclusive Wand `WeaponDamageTypePrefix` families) remove that weight
+/// once, never once per member. Distinct sets are summed (>= their union), so the bound stays
+/// admissible even for imported items carrying conflicting affixes. Build-time only.
+fn top_k_distinct_block_weight(cands: &mut Vec<(Option<Vec<u16>>, f64)>, k: usize) -> f64 {
+    cands.sort_by(|a, b| a.0.cmp(&b.0));
+    cands.dedup_by(|a, b| a.0.is_some() && a.0 == b.0);
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    cands.iter().take(k).map(|c| c.1).sum()
+}
+
+/// Per-family Desecration weights on `side`: `mod_group -> (weight, any_goal_tier, lich, mult)`.
+type DesecFamWeights = HashMap<u16, (f64, bool, LichTarget, usize)>;
+/// Lich-guaranteed sub-pool weights: `(mod_group, lich) -> (weight, any_goal_tier, mult)`.
+type DesecLichWeights = HashMap<(u16, LichTarget), (f64, bool, usize)>;
+
+/// Builds the Desecration relaxation weights exactly like `desecration_options_for_reveal`:
+/// each `desec_pool` entry is ONE option whose whole weight carries its first tier Lich.
+/// Families are aggregated across entries (tracked tiers are separate entries; overwriting kept
+/// only the last one and could drop the goal tier).
+fn desec_side_weights(
+    cat: &CanonicalCatalog,
+    side: AffixSlot,
+    min_lvl: u8,
+    matches_side_goal: &dyn Fn(u16, u8) -> bool,
+) -> (DesecFamWeights, DesecLichWeights) {
+    let s_code = slot_code(side);
+    let mut dfam: DesecFamWeights = HashMap::new();
+    let mut dlich: DesecLichWeights = HashMap::new();
+    for entry in &cat.desec_pool {
+        if entry.slot != side {
+            continue;
+        }
+        let max_fam = cat
+            .max_desec_ilvl
+            .get(&(entry.mod_group, s_code))
+            .copied()
+            .unwrap_or(0);
+        let mult = cat
+            .symmetry_classes
+            .get(&entry.mod_group)
+            .map_or(1, |sc| sc.members.len());
+        let mut fam_w = 0.0f64;
+        let mut fam_is_goal = false;
+        let mut fam_lich = LichTarget::None;
+        for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
+            if *t_w <= 0.0 {
+                continue;
+            }
+            if min_lvl > 0 && *t_ilvl < min_lvl && (max_fam >= min_lvl || *t_ilvl != max_fam) {
+                continue;
+            }
+            fam_w += *t_w;
+            if *t_lich != LichTarget::None && fam_lich == LichTarget::None {
+                fam_lich = *t_lich;
+            }
+            fam_is_goal |= rvars.iter().any(|&(aid, rprob)| {
+                rprob > 0.0 && {
+                    let d = cat.affix_defs[aid.as_usize()];
+                    matches_side_goal(d.mod_group, d.tier)
+                }
+            });
+        }
+        if fam_w <= 0.0 {
+            continue;
+        }
+        if fam_lich != LichTarget::None {
+            let rec = dlich
+                .entry((entry.mod_group, fam_lich))
+                .or_insert((0.0, false, mult));
+            rec.0 += fam_w;
+            rec.1 |= fam_is_goal;
+        }
+        dfam.entry(entry.mod_group)
+            .and_modify(|rec| {
+                rec.0 += fam_w;
+                rec.1 |= fam_is_goal;
+                if rec.2 == LichTarget::None {
+                    rec.2 = fam_lich;
+                }
+            })
+            .or_insert((fam_w, fam_is_goal, fam_lich, mult));
+    }
+    (dfam, dlich)
+}
+
 /// One-side (`Prefix` or `Suffix`) goal projection metadata + precomputed abstract Bellman table.
 struct SideRelaxation {
     side: AffixSlot,
@@ -6989,19 +7133,46 @@ impl SideRelaxation {
             false
         };
 
-        // Collect all candidate mod_groups present anywhere in `cat.std_pool` / `pool.families`
-        // for provable exclusion-group blocking bounds.
+        // Collect all candidate canonical mod_groups across `pool.families` and interned
+        // `cat.affix_defs` (including imported current_item / entry-base affixes) for provable
+        // exclusion-group blocking bounds, and check whether any opposite-side affix can conflict
+        // with a family on `side`.
         let mut all_groups: Vec<u16> = Vec::new();
-        for f in &pool.families {
-            let cg = cat
-                .symmetry_class_of
-                .get(&f.mod_group)
-                .copied()
-                .unwrap_or(f.mod_group);
+        let mut side_groups_all: Vec<u16> = Vec::new();
+        let mut other_side_groups_all: Vec<u16> = Vec::new();
+        let mut push_group = |mg: u16, slot: AffixSlot| {
+            let cg = cat.symmetry_class_of.get(&mg).copied().unwrap_or(mg);
             if !all_groups.contains(&cg) {
                 all_groups.push(cg);
             }
+            let target = if slot == side {
+                &mut side_groups_all
+            } else {
+                &mut other_side_groups_all
+            };
+            if !target.contains(&cg) {
+                target.push(cg);
+            }
+        };
+        for f in &pool.families {
+            push_group(f.mod_group, f.slot);
         }
+        for def in &cat.affix_defs {
+            if def.mod_group != 0 {
+                push_group(def.mod_group, def.slot);
+            }
+        }
+        let has_cross_side_conflict = other_side_groups_all.iter().any(|&og| {
+            side_groups_all
+                .iter()
+                .any(|&sg| !cat.symmetry_classes.contains_key(&sg) && cat.groups_conflict(og, sg))
+        });
+        // When no opposite-side affix can block a family on `side`, adding a mod to `side` (Exalt,
+        // Catalysing, Chaos after removal, Alchemy sequential draws, Desecration/Putrefaction
+        // reveal) requires at least 1 open slot on `side`, so at most 2 mods on `side` are present
+        // at roll time. Regal stays at 2 because `convert_item_key` admits imported 2-prefix Magic.
+        let max_rare_present: usize = if has_cross_side_conflict { 5 } else { 2 };
+        let max_alch_present: usize = if has_cross_side_conflict { 3 } else { 2 };
 
         // Compute provable single-draw upper bound `p_hit_upper(min_ilvl, max_present)` on `side`.
         let std_hit_upper = |min_ilvl: u8, max_present: usize, cat_mult: f64| -> (f64, bool) {
@@ -7041,36 +7212,52 @@ impl SideRelaxation {
                 w_non_goal_total += wng * (mult as f64);
             }
             if w_goal_total <= 0.0 {
-                return (0.0, false);
+                // Even when no standard-pool mod on `side` hits a goal (e.g. Alloy/Desecration-only
+                // goals), Transmute / Regal / Chaos remain physically legal rarity or crafted-cap
+                // transitions with `p_hit = 0.0` whenever ANY standard mod can roll at `min_ilvl`.
+                let any_std = cat.std_pool.iter().any(|entry| {
+                    if entry.weight <= 0.0 {
+                        return false;
+                    }
+                    if min_ilvl == 0 || entry.ilvl_req >= min_ilvl {
+                        return true;
+                    }
+                    let max_fam = cat.max_std_ilvl.get(&entry.mod_group).copied().unwrap_or(0);
+                    max_fam < min_ilvl && entry.ilvl_req == max_fam
+                });
+                return (0.0, any_std);
             }
             let w_goal_eff = w_goal_total * cat_mult;
-            let mut block_weights: Vec<f64> = Vec::with_capacity(all_groups.len());
+            let mut block_weights: Vec<(Option<Vec<u16>>, f64)> =
+                Vec::with_capacity(all_groups.len());
             for &m in &all_groups {
                 if let Some(sc) = cat.symmetry_classes.get(&m) {
                     if let Some(&(_, wng, _)) = fam_weights.get(&m)
                         && wng > 0.0
                     {
                         for _ in 0..sc.members.len().min(max_present) {
-                            block_weights.push(wng);
+                            block_weights.push((None, wng));
                         }
                     }
                 } else {
                     let mut bw = 0.0f64;
+                    let mut set: Vec<u16> = Vec::new();
                     for (&f_mg, &(_, wng, mult)) in &fam_weights {
                         if wng > 0.0
                             && !cat.symmetry_classes.contains_key(&f_mg)
                             && cat.groups_conflict(m, f_mg)
                         {
                             bw += wng * (mult as f64);
+                            set.push(f_mg);
                         }
                     }
                     if bw > 0.0 {
-                        block_weights.push(bw);
+                        set.sort_unstable();
+                        block_weights.push((Some(set), bw));
                     }
                 }
             }
-            block_weights.sort_unstable_by(|a, b| b.total_cmp(a));
-            let max_blocked: f64 = block_weights.iter().take(max_present).sum();
+            let max_blocked = top_k_distinct_block_weight(&mut block_weights, max_present);
             let w_non_goal_min = (w_non_goal_total - max_blocked).max(0.0);
             let denom = w_goal_eff + w_non_goal_min;
             let p = if denom > 0.0 {
@@ -7109,57 +7296,11 @@ impl SideRelaxation {
                 }
             }
 
-            let s_code = slot_code(side);
             for &(bone, bone_cost) in &bones {
                 let min_lvl = bone.min_mod_level();
                 // Per-family desecration weights (whole family weight counts as goal if ANY tier matches goal!).
-                let mut dfam: HashMap<u16, (f64, bool, LichTarget, usize)> = HashMap::new();
-                for entry in &cat.desec_pool {
-                    if entry.slot != side {
-                        continue;
-                    }
-                    let max_fam = cat
-                        .max_desec_ilvl
-                        .get(&(entry.mod_group, s_code))
-                        .copied()
-                        .unwrap_or(0);
-                    let mut fam_w = 0.0f64;
-                    let mut fam_is_goal = false;
-                    let mut fam_lich = LichTarget::None;
-                    for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
-                        if *t_w <= 0.0 {
-                            continue;
-                        }
-                        if min_lvl > 0
-                            && *t_ilvl < min_lvl
-                            && (max_fam >= min_lvl || *t_ilvl != max_fam)
-                        {
-                            continue;
-                        }
-                        fam_w += *t_w;
-                        if *t_lich != LichTarget::None && fam_lich == LichTarget::None {
-                            fam_lich = *t_lich;
-                        }
-                        if !fam_is_goal {
-                            for &(aid, rprob) in rvars {
-                                if rprob > 0.0 {
-                                    let d = cat.affix_defs[aid.as_usize()];
-                                    if matches_side_goal(d.mod_group, d.tier) {
-                                        fam_is_goal = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if fam_w > 0.0 {
-                        let mult = cat
-                            .symmetry_classes
-                            .get(&entry.mod_group)
-                            .map_or(1, |sc| sc.members.len());
-                        dfam.insert(entry.mod_group, (fam_w, fam_is_goal, fam_lich, mult));
-                    }
-                }
+                let (dfam, dlich) =
+                    desec_side_weights(cat, side, min_lvl, &|mg, t| matches_side_goal(mg, t));
                 if dfam.is_empty() {
                     continue;
                 }
@@ -7184,20 +7325,22 @@ impl SideRelaxation {
                 let d1 = indiv_ng_w.first().copied().unwrap_or(0.0);
                 let d2 = indiv_ng_w.get(1).copied().unwrap_or(0.0);
 
-                // Top-5 blockable non-goal desecration weight.
-                let mut d_blocks: Vec<f64> = Vec::with_capacity(all_groups.len());
+                // Top-`max_rare_present` blockable non-goal desecration weight.
+                let mut d_blocks: Vec<(Option<Vec<u16>>, f64)> =
+                    Vec::with_capacity(all_groups.len());
                 for &m in &all_groups {
                     if let Some(sc) = cat.symmetry_classes.get(&m) {
                         if let Some(&(fw, is_g, _, _)) = dfam.get(&m)
                             && !is_g
                             && fw > 0.0
                         {
-                            for _ in 0..sc.members.len().min(5) {
-                                d_blocks.push(fw);
+                            for _ in 0..sc.members.len().min(max_rare_present) {
+                                d_blocks.push((None, fw));
                             }
                         }
                     } else {
                         let mut bw = 0.0f64;
+                        let mut set: Vec<u16> = Vec::new();
                         for (&f_mg, &(fw, is_g, _, mult)) in &dfam {
                             if !is_g
                                 && fw > 0.0
@@ -7205,15 +7348,17 @@ impl SideRelaxation {
                                 && cat.groups_conflict(m, f_mg)
                             {
                                 bw += fw * (mult as f64);
+                                set.push(f_mg);
                             }
                         }
                         if bw > 0.0 {
-                            d_blocks.push(bw);
+                            set.sort_unstable();
+                            d_blocks.push((Some(set), bw));
                         }
                     }
                 }
-                d_blocks.sort_unstable_by(|a, b| b.total_cmp(a));
-                let w_ng_min = (w_ng_all - d_blocks.iter().take(5).sum::<f64>()).max(0.0);
+                let d_blocked = top_k_distinct_block_weight(&mut d_blocks, max_rare_present);
+                let w_ng_min = (w_ng_all - d_blocked).max(0.0);
 
                 let p1_base = if w_goal_all <= 0.0 {
                     0.0
@@ -7238,7 +7383,7 @@ impl SideRelaxation {
                         let mut lich_goal_w = 0.0f64;
                         let mut lich_miss_w = 0.0f64;
                         let mut any_l = false;
-                        for &(fw, is_g, fl, mult) in dfam.values() {
+                        for (&(_, fl), &(fw, is_g, mult)) in &dlich {
                             if fl == lich {
                                 any_l = true;
                                 if is_g {
@@ -7251,22 +7396,22 @@ impl SideRelaxation {
                         if !any_l {
                             continue;
                         }
-                        // Top-5 blockable non-goal weight within this Lich sub-pool.
-                        let mut l_blocks: Vec<f64> = Vec::new();
+                        // Top-`max_rare_present` blockable non-goal weight within this Lich sub-pool.
+                        let mut l_blocks: Vec<(Option<Vec<u16>>, f64)> = Vec::new();
                         for &m in &all_groups {
                             if let Some(sc) = cat.symmetry_classes.get(&m) {
-                                if let Some(&(fw, is_g, fl, _)) = dfam.get(&m)
-                                    && fl == lich
+                                if let Some(&(fw, is_g, _)) = dlich.get(&(m, lich))
                                     && !is_g
                                     && fw > 0.0
                                 {
-                                    for _ in 0..sc.members.len().min(5) {
-                                        l_blocks.push(fw);
+                                    for _ in 0..sc.members.len().min(max_rare_present) {
+                                        l_blocks.push((None, fw));
                                     }
                                 }
                             } else {
                                 let mut bw = 0.0f64;
-                                for (&f_mg, &(fw, is_g, fl, mult)) in &dfam {
+                                let mut set: Vec<u16> = Vec::new();
+                                for (&(f_mg, fl), &(fw, is_g, mult)) in &dlich {
                                     if fl == lich
                                         && !is_g
                                         && fw > 0.0
@@ -7274,16 +7419,18 @@ impl SideRelaxation {
                                         && cat.groups_conflict(m, f_mg)
                                     {
                                         bw += fw * (mult as f64);
+                                        set.push(f_mg);
                                     }
                                 }
                                 if bw > 0.0 {
-                                    l_blocks.push(bw);
+                                    set.sort_unstable();
+                                    l_blocks.push((Some(set), bw));
                                 }
                             }
                         }
-                        l_blocks.sort_unstable_by(|a, b| b.total_cmp(a));
-                        let lich_miss_min =
-                            (lich_miss_w - l_blocks.iter().take(5).sum::<f64>()).max(0.0);
+                        let l_blocked =
+                            top_k_distinct_block_weight(&mut l_blocks, max_rare_present);
+                        let lich_miss_min = (lich_miss_w - l_blocked).max(0.0);
                         let p1_l = if lich_goal_w <= 0.0 {
                             0.0
                         } else {
@@ -7378,28 +7525,28 @@ impl SideRelaxation {
             ),
         ];
         let exalt_tiers = [
-            (p_prices.exalted, std_hit_upper(0, 5, 1.0)),
+            (p_prices.exalted, std_hit_upper(0, max_rare_present, 1.0)),
             (
                 p_prices.greater_exalted,
-                std_hit_upper(pool.greater_exalt_min_ilvl, 5, 1.0),
+                std_hit_upper(pool.greater_exalt_min_ilvl, max_rare_present, 1.0),
             ),
             (
                 p_prices.perfect_exalted,
-                std_hit_upper(pool.perfect_exalt_min_ilvl, 5, 1.0),
+                std_hit_upper(pool.perfect_exalt_min_ilvl, max_rare_present, 1.0),
             ),
         ];
         let chaos_tiers = [
-            (p_prices.chaos, std_hit_upper(0, 5, 1.0)),
+            (p_prices.chaos, std_hit_upper(0, max_rare_present, 1.0)),
             (
                 p_prices.greater_chaos,
-                std_hit_upper(pool.greater_exalt_min_ilvl, 5, 1.0),
+                std_hit_upper(pool.greater_exalt_min_ilvl, max_rare_present, 1.0),
             ),
             (
                 p_prices.perfect_chaos,
-                std_hit_upper(pool.perfect_exalt_min_ilvl, 5, 1.0),
+                std_hit_upper(pool.perfect_exalt_min_ilvl, max_rare_present, 1.0),
             ),
         ];
-        let (p_alch, _) = std_hit_upper(0, 3, 1.0);
+        let (p_alch, _) = std_hit_upper(0, max_alch_present, 1.0);
         let mut c_alch = p_prices.alchemy;
         if pool.allow_legacy_omens {
             c_alch = c_alch
@@ -7423,8 +7570,8 @@ impl SideRelaxation {
             ]
             .into_iter()
             .filter_map(|(orb_c, min_ilvl)| {
-                let (pc, ok) = std_hit_upper(min_ilvl, 5, pool.catalyst_weight_mult);
-                ok.then_some((overhead + orb_c, pc))
+                let (pc, ok) = std_hit_upper(min_ilvl, max_rare_present, pool.catalyst_weight_mult);
+                (ok && pc > 0.0).then_some((overhead + orb_c, pc))
             })
             .collect()
         } else {
@@ -7520,19 +7667,20 @@ impl SideRelaxation {
             indiv_ng_w.sort_unstable_by(|a, b| b.total_cmp(a));
             let d1 = indiv_ng_w.first().copied().unwrap_or(0.0);
             let d2 = indiv_ng_w.get(1).copied().unwrap_or(0.0);
-            let mut p_blocks: Vec<f64> = Vec::with_capacity(all_groups.len());
+            let mut p_blocks: Vec<(Option<Vec<u16>>, f64)> = Vec::with_capacity(all_groups.len());
             for &m in &all_groups {
                 if let Some(sc) = cat.symmetry_classes.get(&m) {
                     if let Some(&(fw, is_g, _)) = pfam.get(&m)
                         && !is_g
                         && fw > 0.0
                     {
-                        for _ in 0..sc.members.len().min(5) {
-                            p_blocks.push(fw);
+                        for _ in 0..sc.members.len().min(max_rare_present) {
+                            p_blocks.push((None, fw));
                         }
                     }
                 } else {
                     let mut bw = 0.0f64;
+                    let mut set: Vec<u16> = Vec::new();
                     for (&f_mg, &(fw, is_g, mult)) in &pfam {
                         if !is_g
                             && fw > 0.0
@@ -7540,15 +7688,17 @@ impl SideRelaxation {
                             && cat.groups_conflict(m, f_mg)
                         {
                             bw += fw * (mult as f64);
+                            set.push(f_mg);
                         }
                     }
                     if bw > 0.0 {
-                        p_blocks.push(bw);
+                        set.sort_unstable();
+                        p_blocks.push((Some(set), bw));
                     }
                 }
             }
-            p_blocks.sort_unstable_by(|a, b| b.total_cmp(a));
-            let w_ng_min = (w_ng_all - p_blocks.iter().take(5).sum::<f64>()).max(0.0);
+            let p_blocked = top_k_distinct_block_weight(&mut p_blocks, max_rare_present);
+            let w_ng_min = (w_ng_all - p_blocked).max(0.0);
             let p1 = if w_goal_all <= 0.0 {
                 0.0
             } else {
@@ -8212,6 +8362,35 @@ struct AdmissibleHeuristic {
     exclusion_map: HashMap<u16, Vec<u16>>,
     /// `true` iff `goal` strictly requires `Omen of Sanctification` (`sanctify_divine`).
     needs_sanctification: bool,
+    /// Alloy/essence-only `goal.required` mods `(mod_group, min_tier, max_tier, min_price)`: no goal
+    /// tier has standard or Desecration weight, so each missing one costs at least one essence.
+    alloy_reqs: Vec<(u16, u8, u8, f64)>,
+    /// Lower bound of `restart` w.r.t. `alloy_reqs` (`min(offer + alloy cost)`, `INF` without hub).
+    h_hub_alloy: f64,
+}
+
+/// Sum of mandatory essence/alloy prices of `alloy_reqs` not yet present on `key` (zero-alloc).
+fn missing_alloy_cost(
+    alloy_reqs: &[(u16, u8, u8, f64)],
+    key: ItemKey,
+    affixes: &[AffixDef],
+) -> f64 {
+    let p = key.prefixes();
+    let s = key.suffixes();
+    let ids = [p[0], p[1], p[2], s[0], s[1], s[2]];
+    let mut cost = 0.0f64;
+    for &(mg, lo, hi, c) in alloy_reqs {
+        let present = ids.iter().any(|id| {
+            !id.is_empty()
+                && affixes
+                    .get(id.as_usize())
+                    .is_some_and(|d| d.mod_group == mg && d.tier >= lo && d.tier <= hi)
+        });
+        if !present {
+            cost += c;
+        }
+    }
+    cost
 }
 
 impl AdmissibleHeuristic {
@@ -8310,6 +8489,8 @@ impl AdmissibleHeuristic {
                 c_extra_min: 0.0,
                 exclusion_map: cat.exclusion_map.clone(),
                 needs_sanctification: false,
+                alloy_reqs: Vec::new(),
+                h_hub_alloy: f64::INFINITY,
             };
         }
 
@@ -8413,6 +8594,57 @@ impl AdmissibleHeuristic {
             let v_alch = c_alch + h_table[2][m.saturating_sub(4)];
             let v = v_tr.min(v_alch);
             h_table[0][m] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+
+        // Alloy/essence-only required mods: every source that is not an essence (Exalt / Chaos /
+        // Vaal / Putrefaction / Desecration) draws from `weight > 0` or `desecration_weight > 0`
+        // tiers, and one essence application adds exactly one mod.
+        let mut alloy_reqs: Vec<(u16, u8, u8, f64)> = Vec::new();
+        for req in &pool.goal.required {
+            if pool
+                .goal
+                .required
+                .iter()
+                .filter(|r| r.mod_group == req.mod_group)
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let in_range = |t: u8| t >= req.min_tier && t <= req.max_tier;
+            let rollable = pool
+                .families
+                .iter()
+                .filter(|f| f.mod_group == req.mod_group)
+                .flat_map(|f| f.tiers.iter())
+                .any(|t| in_range(t.tier) && (t.weight > 0.0 || t.desecration_weight > 0.0));
+            if rollable {
+                continue;
+            }
+            let c = pool
+                .essences
+                .iter()
+                .filter(|e| {
+                    !e.is_abyss_mark
+                        && std::iter::once(&(e.target_mod_group, e.target_tier))
+                            .chain(e.alt_targets.iter())
+                            .any(|&(mg, t)| mg == req.mod_group && in_range(t))
+                })
+                .map(|e| e.price)
+                .fold(f64::INFINITY, f64::min);
+            if c.is_finite() && c > 0.0 {
+                alloy_reqs.push((req.mod_group, req.min_tier, req.max_tier, c));
+            }
+        }
+        let mut h_hub_alloy = f64::INFINITY;
+        for &(offer_c, key_opt) in hub_entries {
+            let hv = match key_opt {
+                Some(k) if !pool.goal.is_satisfied(k, &cat.affix_defs) => {
+                    missing_alloy_cost(&alloy_reqs, k, &cat.affix_defs)
+                }
+                _ => 0.0,
+            };
+            h_hub_alloy = h_hub_alloy.min(offer_c + hv);
         }
 
         let mut h_base_hub = f64::INFINITY;
@@ -8548,6 +8780,22 @@ impl AdmissibleHeuristic {
             c_extra_min,
             exclusion_map: cat.exclusion_map.clone(),
             needs_sanctification,
+            alloy_reqs,
+            h_hub_alloy,
+        }
+    }
+
+    /// Admissible mandatory alloy/essence cost of `key` (including `restart` when `has_hub`).
+    #[inline]
+    fn eval_alloy(&self, key: ItemKey, affixes: &[AffixDef]) -> f64 {
+        if self.alloy_reqs.is_empty() {
+            return 0.0;
+        }
+        let c = missing_alloy_cost(&self.alloy_reqs, key, affixes);
+        if self.has_hub {
+            c.min(self.h_hub_alloy)
+        } else {
+            c
         }
     }
 
@@ -8977,12 +9225,9 @@ enum OptActionTag {
     Truncated,
 }
 
+#[derive(Copy, Clone)]
 struct LaoRoundOutcome {
     lower_bound: f64,
-    fringe_states: Vec<u32>,
-    extra_states: Vec<u32>,
-    broad_states: Vec<u32>,
-    lock_states: Vec<u32>,
     hit_overflow: bool,
 }
 
@@ -8997,6 +9242,10 @@ struct LaoWorkspace {
     trunc_cost_cids: HashMap<u64, CurrencyId>,
     visited: Vec<bool>,
     queue: Vec<u32>,
+    fringe_states: Vec<u32>,
+    extra_states: Vec<u32>,
+    broad_states: Vec<u32>,
+    lock_states: Vec<u32>,
     state_h_cache: Vec<f64>,
     feasible_fringe: Vec<(u8, u8, u32)>,
     feasible_policy: Vec<u32>,
@@ -9027,6 +9276,10 @@ impl LaoWorkspace {
             trunc_cost_cids: HashMap::new(),
             visited: Vec::new(),
             queue: Vec::new(),
+            fringe_states: Vec::new(),
+            extra_states: Vec::new(),
+            broad_states: Vec::new(),
+            lock_states: Vec::new(),
             state_h_cache: Vec::new(),
             feasible_fringe: Vec::with_capacity(FEASIBLE_FRINGE_INJECT_MAX),
             feasible_policy: Vec::new(),
@@ -9493,9 +9746,20 @@ fn solve_optimistic_and_trace(
                     Rarity::Normal | Rarity::Magic => (alch_cid, heuristic.c_alch_min, 4u8),
                     Rarity::Rare | Rarity::Unique => (rare2_cid, heuristic.c_rare_2_min, 2u8),
                 };
-                let s_idx = heuristic.sink_for_value(
-                    heuristic.h_table[2][usize::from(m_now.saturating_sub(drop_k))],
-                );
+                // `SideRelaxation` already includes Alchemy / GreaterExalt / Catalysing /
+                // Homogenising, so `eval_h(key) <= V*(key) <= min_{a in broad} Q*(key, a)`.
+                // Lifting the placeholder sink by `(eval_h(key) - c_broad).max(0.0)` keeps
+                // `c_broad + sink >= eval_h(key)` and stops LAO* from dumping state budget into
+                // high-fanout `ExpandBroad` whenever `SideRelaxation` rises above `c_broad`.
+                let h_key = heuristic.eval_h(goal, key, affix_defs);
+                let h_side_floor = if h_key.is_finite() {
+                    (h_key - c_broad).max(0.0)
+                } else {
+                    0.0
+                };
+                let h_broad = heuristic.h_table[2][usize::from(m_now.saturating_sub(drop_k))]
+                    .max(h_side_floor);
+                let s_idx = heuristic.sink_for_value(h_broad);
                 if !allow_prune_state
                     || !u_s.is_finite()
                     || c_broad + heuristic.sink_value(usize::from(s_idx)).min(h_hub_lower)
@@ -9547,6 +9811,7 @@ fn solve_optimistic_and_trace(
                 } else {
                     0.0
                 };
+                let target = decode_target(target_raw);
                 let tcid = *ws
                     .trunc_cost_cids
                     .entry(canon_f64_bits(c_clean))
@@ -9557,7 +9822,7 @@ fn solve_optimistic_and_trace(
                     });
                 let os = ws.opt_graph.outcomes.len() as u32;
                 ws.opt_graph.outcomes.push(Outcome {
-                    next_state: decode_target(target_raw),
+                    next_state: target,
                     weight: 1.0,
                 });
                 ws.opt_graph.actions.push(Action {
@@ -9630,10 +9895,10 @@ fn solve_optimistic_and_trace(
         }
     }
 
-    let mut fringe_states = Vec::new();
-    let mut extra_states = Vec::new();
-    let mut broad_states = Vec::new();
-    let mut lock_states = Vec::new();
+    ws.fringe_states.clear();
+    ws.extra_states.clear();
+    ws.broad_states.clear();
+    ws.lock_states.clear();
     let mut hit_overflow = false;
     let mut head = 0usize;
 
@@ -9648,7 +9913,7 @@ fn solve_optimistic_and_trace(
             continue;
         }
         if u >= FIRST_ITEM_STATE as usize && !state_expanded[u] {
-            fringe_states.push(u as u32);
+            ws.fringe_states.push(u as u32);
             continue;
         }
         let act = policy[u];
@@ -9657,15 +9922,15 @@ fn solve_optimistic_and_trace(
         }
         match ws.action_tags[act as usize] {
             OptActionTag::ExpandExtra(sid) => {
-                extra_states.push(sid);
+                ws.extra_states.push(sid);
                 continue;
             }
             OptActionTag::ExpandBroad(sid) => {
-                broad_states.push(sid);
+                ws.broad_states.push(sid);
                 continue;
             }
             OptActionTag::ExpandLock(sid) => {
-                lock_states.push(sid);
+                ws.lock_states.push(sid);
                 continue;
             }
             OptActionTag::Truncated => {
@@ -9688,10 +9953,6 @@ fn solve_optimistic_and_trace(
 
     Ok(LaoRoundOutcome {
         lower_bound: sol.expected_cost,
-        fringe_states,
-        extra_states,
-        broad_states,
-        lock_states,
         hit_overflow,
     })
 }
@@ -10543,6 +10804,20 @@ const fn estimated_graph_memory_bytes(num_states: usize, num_outcomes: usize) ->
 const fn mem_ok(num_states: usize, num_outcomes: usize, max_memory_bytes: usize) -> bool {
     max_memory_bytes == 0
         || estimated_graph_memory_bytes(num_states, num_outcomes) <= max_memory_bytes
+}
+
+impl CraftSolveConfig {
+    /// Largest outcome count the `max_memory_bytes` guard can admit with `max_states` states
+    /// (`usize::MAX` when unlimited), so callers never configure an unreachable `max_outcomes`.
+    #[must_use]
+    pub const fn memory_outcome_capacity(&self) -> usize {
+        if self.max_memory_bytes == 0 {
+            return usize::MAX;
+        }
+        self.max_memory_bytes
+            .saturating_sub(estimated_graph_memory_bytes(self.max_states, 0))
+            / estimated_graph_memory_bytes(0, 1)
+    }
 }
 
 #[derive(Copy, Clone, Default, Debug)]
@@ -11689,7 +11964,8 @@ impl NeuralFeatureContext {
             }
         }
 
-        // Precompute non-goal Desecration blocker blocked-weight fractions once per pool.
+        // Precompute non-goal Desecration blocker blocked-weight fractions once per pool using
+        // the exact same tier-level junk definition (`!is_goal_tier`) as `CanonicalCatalog::build`.
         let mut blocker_frac_by_group: Vec<(u16, f32, f32)> =
             Vec::with_capacity(cat.desec_blocker_groups.len());
         if !cat.desec_blocker_groups.is_empty() {
@@ -11700,23 +11976,21 @@ impl NeuralFeatureContext {
                     &f.exclusion_groups
                 }
             }
-            let mut goal_groups_set: HashSet<u16> = HashSet::new();
-            for req in &pool.goal.required {
-                goal_groups_set.insert(req.mod_group);
-            }
-            for grp in &pool.goal.groups {
-                for req in &grp.requirements {
-                    goal_groups_set.insert(req.mod_group);
-                }
-            }
+            let is_goal_tier = |mg: u16, tier: u8| -> bool {
+                cat.goal_tier_ranges
+                    .get(&mg)
+                    .is_some_and(|rs| rs.iter().any(|&(lo, hi)| tier >= lo && tier <= hi))
+            };
             for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
                 let total_non_goal_std_w: f64 = pool
                     .families
                     .iter()
-                    .filter(|f| f.slot == side && !goal_groups_set.contains(&f.mod_group))
-                    .flat_map(|f| f.tiers.iter())
-                    .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
-                    .map(|t| t.weight)
+                    .filter(|f| f.slot == side)
+                    .flat_map(|f| f.tiers.iter().map(move |t| (f.mod_group, t)))
+                    .filter(|&(mg, t)| {
+                        t.ilvl_req <= pool.item_ilvl && t.weight > 0.0 && !is_goal_tier(mg, t.tier)
+                    })
+                    .map(|(_, t)| t.weight)
                     .sum();
                 if total_non_goal_std_w <= 0.0 {
                     continue;
@@ -11732,17 +12006,23 @@ impl NeuralFeatureContext {
                     let cand_excl = fam_excl_slice(cand);
                     let mut blocked_w = 0.0f64;
                     for other in &pool.families {
-                        if other.slot != side || goal_groups_set.contains(&other.mod_group) {
+                        if other.slot != side {
                             continue;
                         }
                         let other_excl = fam_excl_slice(other);
                         if cand_excl.iter().any(|x| other_excl.contains(x)) {
-                            blocked_w += other
-                                .tiers
-                                .iter()
-                                .filter(|t| t.ilvl_req <= pool.item_ilvl && t.weight > 0.0)
-                                .map(|t| t.weight)
-                                .sum::<f64>();
+                            let (mut junk_w, mut goal_w) = (0.0f64, 0.0f64);
+                            for t in &other.tiers {
+                                if t.ilvl_req > pool.item_ilvl || t.weight <= 0.0 {
+                                    continue;
+                                }
+                                if is_goal_tier(other.mod_group, t.tier) {
+                                    goal_w += t.weight;
+                                } else {
+                                    junk_w += t.weight;
+                                }
+                            }
+                            blocked_w += junk_w - goal_w;
                         }
                     }
                     let frac = (blocked_w / total_non_goal_std_w).clamp(0.0, 1.0) as f32;
@@ -15734,6 +16014,11 @@ fn build_wand_craft_graph_core(
                                     }
                                     continue;
                                 }
+                                if ess.adds_fractured_crafted_for(pool.rule_profile)
+                                    && flags.has_fractured()
+                                {
+                                    continue;
+                                }
                                 let mut eligible_targets: Vec<(u16, u8)> =
                                     Vec::with_capacity(1 + ess.alt_targets.len());
                                 for &(mg, tier) in
@@ -15795,9 +16080,19 @@ fn build_wand_craft_graph_core(
                                             if let Some(after_rm) = key.with_removed_slot(slot, idx)
                                             {
                                                 for &(eid, pv) in &variants {
-                                                    if let Some(nk) =
+                                                    if let Some(mut nk) =
                                                         after_rm.with_added_affix(fam.slot, eid)
                                                     {
+                                                        if ess.adds_fractured_crafted_for(
+                                                            pool.rule_profile,
+                                                        ) {
+                                                            nk = nk.with_flags(
+                                                                nk.flags().with_flag(
+                                                                    ItemFlags::HAS_FRACTURED,
+                                                                    true,
+                                                                ),
+                                                            );
+                                                        }
                                                         *acc.entry(nk).or_insert(0.0) += pr * pv;
                                                     }
                                                 }
@@ -19282,10 +19577,10 @@ fn build_wand_craft_graph_core(
             round_ssp_cfg,
         ) {
             Ok(mut round) => {
-                let mut closed = round.fringe_states.is_empty()
-                    && round.extra_states.is_empty()
-                    && round.broad_states.is_empty()
-                    && round.lock_states.is_empty()
+                let mut closed = lao_ws.fringe_states.is_empty()
+                    && lao_ws.extra_states.is_empty()
+                    && lao_ws.broad_states.is_empty()
+                    && lao_ws.lock_states.is_empty()
                     && !round.hit_overflow;
                 // Re-verify exact tolerance before certifying optimality if intermediate tolerance was looser.
                 if closed && round_ssp_cfg != config.ssp_config {
@@ -19314,10 +19609,10 @@ fn build_wand_craft_graph_core(
                         config.ssp_config,
                     ) {
                         round = exact_round;
-                        closed = round.fringe_states.is_empty()
-                            && round.extra_states.is_empty()
-                            && round.broad_states.is_empty()
-                            && round.lock_states.is_empty()
+                        closed = lao_ws.fringe_states.is_empty()
+                            && lao_ws.extra_states.is_empty()
+                            && lao_ws.broad_states.is_empty()
+                            && lao_ws.lock_states.is_empty()
                             && !round.hit_overflow;
                     } else {
                         closed = false;
@@ -19537,13 +19832,13 @@ fn build_wand_craft_graph_core(
                 // skipped 4-mod Alchemy on tight `max_states`), re-trace WITHOUT truncated
                 // placeholders to guide expansion along the best real expandable path!
                 // Note: `lower_bound_cost` ALWAYS comes from the `include_truncated = true` solve.
-                let mut guide_round = round;
-                if guide_round.hit_overflow
-                    && guide_round.fringe_states.is_empty()
-                    && guide_round.extra_states.is_empty()
-                    && guide_round.broad_states.is_empty()
-                    && guide_round.lock_states.is_empty()
-                    && let Ok(guided) = solve_optimistic_and_trace(
+                if round.hit_overflow
+                    && lao_ws.fringe_states.is_empty()
+                    && lao_ws.extra_states.is_empty()
+                    && lao_ws.broad_states.is_empty()
+                    && lao_ws.lock_states.is_empty()
+                {
+                    let _ = solve_optimistic_and_trace(
                         &mut lao_ws,
                         &states,
                         &state_is_synthetic,
@@ -19566,18 +19861,16 @@ fn build_wand_craft_graph_core(
                         &extra_roots,
                         false,
                         round_ssp_cfg,
-                    )
-                {
-                    guide_round = guided;
+                    );
                 }
-                for sid in guide_round.extra_states {
+                for &sid in &lao_ws.extra_states {
                     extra_batch_next.push((state_root_idx[sid as usize], sid));
                 }
-                for sid in guide_round.broad_states {
+                for &sid in &lao_ws.broad_states {
                     broad_batch_next.push((state_root_idx[sid as usize], sid));
                 }
-                lock_batch_next.extend(guide_round.lock_states);
-                let mut fringe = guide_round.fringe_states;
+                lock_batch_next.extend_from_slice(&lao_ws.lock_states);
+                let mut fringe = core::mem::take(&mut lao_ws.fringe_states);
                 if let (Some(net), Some(nctx)) = (neural_net, neural_ctx.as_mut()) {
                     nctx.sync_affix_defs(&cat.affix_defs, &pool.goal);
                     rerank_fringe_zero_alloc(
@@ -19641,9 +19934,11 @@ fn build_wand_craft_graph_core(
                 for &sid in injected[..injected_len].iter().rev() {
                     pass1_queue.push((state_root_idx[sid as usize], sid));
                 }
-                for sid in fringe.into_iter().rev() {
+                for &sid in fringe.iter().rev() {
                     pass1_queue.push((state_root_idx[sid as usize], sid));
                 }
+                fringe.clear();
+                lao_ws.fringe_states = fringe;
                 // Fallback: if LAO* guidance had no fringe left yet unexpanded registered states
                 // remain in `heaps`, expand a goal-closest batch so recovery edges (like Omen of
                 // Light + Annul) connect already-registered states and tighten `V_upper`.
@@ -20168,6 +20463,42 @@ fn build_wand_craft_graph_core(
         fully_expanded
     };
     let final_truncated = !final_certified;
+
+    // Mandatory alloy/essence floor on `V*(START)`: each START action pays its cost plus at least
+    // the (admissible) alloy cost of its cheapest successor. Applied to the reported bound only:
+    // folding this flat floor into LAO* guidance erased the side-relaxation gradient (p1@32k
+    // degraded 147 -> 565 div in the independent evaluation).
+    let lower_bound_cost = lower_bound_cost.map(|l| {
+        let s0 = START_STATE as usize;
+        let mut floor = f64::INFINITY;
+        for act in &graph.actions
+            [graph.state_action_offsets[s0] as usize..graph.state_action_offsets[s0 + 1] as usize]
+        {
+            let cost = graph.currency_costs[act.currency_id.as_usize()] * act.currency_qty;
+            let mut best = f64::INFINITY;
+            for o in graph.action_outcomes(act) {
+                let ns = o.next_state as usize;
+                let h = if o.next_state == HUB_MARKET_STATE && heuristic.h_hub_alloy.is_finite() {
+                    // HUB only buys the `hub_entry_offers` that `h_hub_alloy` minimises over.
+                    heuristic.h_hub_alloy
+                } else if o.next_state == GOAL_STATE
+                    || ns < FIRST_ITEM_STATE as usize
+                    || state_is_synthetic.get(ns).copied().unwrap_or(true)
+                {
+                    0.0
+                } else {
+                    heuristic.eval_alloy(graph.states[ns], &cat.affix_defs)
+                };
+                best = best.min(h);
+            }
+            floor = floor.min(cost + best);
+        }
+        if floor.is_finite() {
+            l.max((floor - 1e-6 * floor.max(1.0)).max(0.0))
+        } else {
+            l
+        }
+    });
 
     if let Some(cap_slot) = training_capture
         && let Some(mut nctx) = neural_ctx
@@ -34488,6 +34819,8 @@ mod tests {
             c_extra_min: 100.0,
             exclusion_map: HashMap::new(),
             needs_sanctification: false,
+            alloy_reqs: Vec::new(),
+            h_hub_alloy: f64::INFINITY,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.5 (buy_base), 3=1.0 (lock / good accept),
@@ -34713,6 +35046,8 @@ mod tests {
             c_extra_min: 100.0,
             exclusion_map: HashMap::new(),
             needs_sanctification: false,
+            alloy_reqs: Vec::new(),
+            h_hub_alloy: f64::INFINITY,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.8 (buy_base), 3=1.0 (craft_step).
@@ -45954,5 +46289,835 @@ mod tests {
                 "one_of={one_of}: expected finite cost, got {u_cost}"
             );
         }
+    }
+
+    #[test]
+    fn amanamu_blocker_selected_when_goal_family_is_only_positive_exclusion_member() {
+        // Withered Wand: Chaos Damage is the ONLY positive-weight `WeaponDamageTypePrefix` family.
+        // With a Chaos T1-T2 goal, Amanamu `Increased Elemental Damage` still blocks its junk
+        // T3-T4 tiers (weight 1015 > goal 695) while Spell Damage is chased.
+        let tier = |t: u8, w: f64| ModTierSpec {
+            tier: t,
+            ilvl_req: 1,
+            weight: w,
+            desecration_weight: w,
+            roll_class_weights: vec![],
+            lich_target: LichTarget::None,
+        };
+        let mut chaos = r1_family(
+            114,
+            "Chaos",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        chaos.exclusion_groups = vec![20];
+        chaos.tiers = vec![
+            tier(1, 300.0),
+            tier(2, 395.0),
+            tier(3, 470.0),
+            tier(4, 545.0),
+        ];
+        let mut ele = r1_family(
+            116,
+            "Ele",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            350.0,
+            LichTarget::Amanamu,
+        );
+        ele.exclusion_groups = vec![20];
+        let families = vec![
+            r1_family(
+                112,
+                "Spell",
+                AffixSlot::Prefix,
+                0,
+                1,
+                300.0,
+                300.0,
+                LichTarget::None,
+            ),
+            chaos,
+            ele,
+            r1_family(
+                150,
+                "JunkP",
+                AffixSlot::Prefix,
+                0,
+                1,
+                2_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                201,
+                "Cast",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                210,
+                "JunkS",
+                AffixSlot::Suffix,
+                0,
+                1,
+                2_000.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let req = |mg: u16, hi: u8| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: hi,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let mk_pool = |chaos_max_tier: u8| {
+            let mut pool = r1_base_pool(
+                families.clone(),
+                GoalSpec {
+                    required: vec![req(112, 1), req(114, chaos_max_tier), req(201, 1)],
+                    groups: vec![],
+                    allowed_bases: vec![1],
+                },
+            );
+            pool.allow_desecration = true;
+            pool.allow_lich_omens = true;
+            pool.prices.omen_light = 5.0;
+            pool.prices.annul = 12.0;
+            pool
+        };
+        let Ok(cat) = CanonicalCatalog::build(&mk_pool(2)) else {
+            panic!("catalog build failed");
+        };
+        assert!(
+            cat.desec_blocker_groups.contains(&116),
+            "Amanamu must block Chaos junk tiers T3-T4: {:?}",
+            cat.desec_blocker_groups
+        );
+        // Every Chaos tier is a goal tier: blocking it is pure cost, so no blocker is picked.
+        let Ok(cat_all) = CanonicalCatalog::build(&mk_pool(4)) else {
+            panic!("catalog build failed");
+        };
+        assert!(
+            !cat_all.desec_blocker_groups.contains(&116),
+            "blocking only goal tiers must not select a blocker: {:?}",
+            cat_all.desec_blocker_groups
+        );
+    }
+
+    #[test]
+    fn neural_guide_is_opt_in_by_default() {
+        // Held-out eval: CraftNet never helped and made truncated results up to +32% worse.
+        assert!(!CraftSolveConfig::default().use_neural_guide);
+    }
+
+    #[test]
+    fn desecration_relaxation_keys_lich_subpools_by_tier_lich() {
+        // One family mixing Lich targets across tiers: junk T1 is Amanamu, goal T2 is Kurgal.
+        // The Kurgal-guaranteed relaxation must see the goal T2 weight (it used to keep only the
+        // family's first Lich, dropping the Kurgal mode entirely -> optimistic action missing).
+        let tier = |t: u8, d: f64, lich: LichTarget| ModTierSpec {
+            tier: t,
+            ilvl_req: 1,
+            weight: 0.0,
+            desecration_weight: d,
+            roll_class_weights: vec![],
+            lich_target: lich,
+        };
+        let mut mixed = r1_family(
+            10,
+            "Mixed",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        mixed.tiers = vec![
+            tier(1, 100.0, LichTarget::Amanamu),
+            tier(2, 1.0, LichTarget::Kurgal),
+        ];
+        let req = ModRequirement {
+            mod_group: 10,
+            min_tier: 2,
+            max_tier: 2,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let mut pool = r1_base_pool(
+            vec![
+                mixed,
+                r1_family(
+                    11,
+                    "JunkP",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    500.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "JunkS",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    500.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![req],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = true;
+        let cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
+        let strict: HashMap<u16, Option<AffixSlot>> = [
+            (10, Some(AffixSlot::Prefix)),
+            (11, Some(AffixSlot::Prefix)),
+            (20, Some(AffixSlot::Suffix)),
+        ]
+        .into_iter()
+        .collect();
+        let rel = SideRelaxation::build(
+            AffixSlot::Prefix,
+            &pool,
+            &cat,
+            &[],
+            &strict,
+            false,
+            f64::INFINITY,
+        );
+        assert!(
+            rel.pending_modes
+                .iter()
+                .any(|&(_, lich)| lich == LichTarget::Kurgal),
+            "Kurgal-guaranteed Desecration must stay in the relaxation: {:?}",
+            rel.pending_modes
+        );
+
+        // Untracked junk family with mixed-Lich tiers is ONE reveal option whose whole weight
+        // carries its first Lich (Amanamu): it must not leak into the Kurgal sub-pool.
+        let mut junk_mixed = r1_family(
+            12,
+            "JunkMixed",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        junk_mixed.tiers = vec![
+            tier(1, 1.0, LichTarget::Amanamu),
+            tier(2, 100.0, LichTarget::Kurgal),
+        ];
+        pool.families.push(junk_mixed);
+        let cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
+        let (_, dlich) =
+            desec_side_weights(&cat, AffixSlot::Prefix, 0, &|mg, t| mg == 10 && t == 2);
+        assert!(
+            !dlich.contains_key(&(12, LichTarget::Kurgal)),
+            "merged junk option must not count toward Kurgal: {dlich:?}"
+        );
+        assert!(
+            dlich
+                .get(&(12, LichTarget::Amanamu))
+                .is_some_and(|r| (r.0 - 101.0).abs() < 1e-9),
+            "merged junk option carries its full weight under Amanamu: {dlich:?}"
+        );
+        assert!(
+            dlich.get(&(10, LichTarget::Kurgal)).is_some_and(|r| r.1),
+            "goal tier T2 must be a Kurgal goal option: {dlich:?}"
+        );
+    }
+
+    #[test]
+    fn side_relaxation_counts_mutually_exclusive_block_group_once() {
+        // 5 pairwise-exclusive families sharing one exclusion group (e.g. the 5 Wand
+        // `WeaponDamageTypePrefix` families) each block the IDENTICAL family set, so that set's
+        // weight is removed once, not `max_present` times.
+        let shared: Vec<u16> = (0..5).collect();
+        let mut cands: Vec<(Option<Vec<u16>>, f64)> = (0..5)
+            .map(|_| (Some(shared.clone()), 5_000.0))
+            .chain([(Some(vec![7]), 300.0), (Some(vec![8]), 300.0)])
+            .collect();
+        let blocked = top_k_distinct_block_weight(&mut cands, 5);
+        assert!(
+            (blocked - 5_600.0).abs() < 1e-9,
+            "expected 5000 + 300 + 300, got {blocked}"
+        );
+        // Symmetry-class members block only themselves and are never merged.
+        let mut sym: Vec<(Option<Vec<u16>>, f64)> = vec![(None, 10.0); 4];
+        assert!((top_k_distinct_block_weight(&mut sym, 3) - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mandatory_alloy_only_goal_lifts_admissible_heuristic() {
+        let req = |mg: u16| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let mut fams = vec![
+            r1_family(
+                10,
+                "Spell",
+                AffixSlot::Prefix,
+                0,
+                60,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Cast",
+                AffixSlot::Suffix,
+                0,
+                60,
+                250.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                30,
+                "Celestial Alloy",
+                AffixSlot::Suffix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "JunkS",
+                AffixSlot::Suffix,
+                0,
+                60,
+                900.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                15,
+                "JunkP",
+                AffixSlot::Prefix,
+                0,
+                60,
+                600.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        for mg in 11..=13u16 {
+            let mut f = r1_family(
+                mg,
+                "ExclP",
+                AffixSlot::Prefix,
+                0,
+                60,
+                1_000.0,
+                0.0,
+                LichTarget::None,
+            );
+            f.exclusion_groups = vec![900];
+            fams.push(f);
+        }
+        let mut pool = r1_base_pool(
+            fams,
+            GoalSpec {
+                required: vec![req(10), req(20), req(30)],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.prices.annul = 3.0;
+        pool.essences = vec![EssenceSpec {
+            id: "celestial-alloy".to_owned(),
+            name_en: "Celestial Alloy".to_owned(),
+            name_ru: "Celestial Alloy".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 30,
+            target_tier: 1,
+            target_roll_class: None,
+            alt_targets: vec![],
+            is_abyss_mark: false,
+            price: 500.0,
+        }];
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "white".to_owned(),
+            name_en: "White".to_owned(),
+            name_ru: "Белая".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+        let cfg = CraftSolveConfig {
+            max_states: 16_000,
+            max_outcomes: 4_000_000,
+            mc_rollouts: 32,
+            sensitivity_pct: 0.0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        assert!(
+            !built.truncated && built.certified_optimal,
+            "test MDP must be complete, states={}",
+            built.explored_states
+        );
+        let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+        let sol = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch).unwrap();
+        assert!(
+            sol.expected_cost >= 500.0,
+            "V*(START)={}",
+            sol.expected_cost
+        );
+        let v_star = scratch.values(built.graph.num_states());
+
+        let cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
+        let white = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Normal),
+        );
+        let heur = AdmissibleHeuristic::build(&pool, &cfg, &cat, &[(5.0, Some(white))]);
+        assert_eq!(
+            heur.alloy_reqs.len(),
+            1,
+            "Celestial Alloy must be alloy-only"
+        );
+        let mut missing_alloy_states = 0usize;
+        for sid in (FIRST_ITEM_STATE as usize)..built.graph.num_states() {
+            let key = built.graph.states[sid];
+            if key == ItemKey::default() || !v_star[sid].is_finite() {
+                continue;
+            }
+            let h = heur.eval_h(&pool.goal, key, &built.affix_defs);
+            let h_alloy = heur.eval_alloy(key, &built.affix_defs);
+            assert!(
+                h <= v_star[sid] + 1e-7 && h_alloy <= v_star[sid] + 1e-7,
+                "ADMISSIBILITY VIOLATION at {sid} ({key:?}): h={h} alloy={h_alloy} > V*={}",
+                v_star[sid]
+            );
+            let has_alloy = key
+                .prefixes()
+                .into_iter()
+                .chain(key.suffixes())
+                .any(|id| !id.is_empty() && built.affix_defs[id.as_usize()].mod_group == 30);
+            if !has_alloy && !key.flags().is_corrupted() {
+                missing_alloy_states += 1;
+                assert!(
+                    h_alloy >= 500.0,
+                    "state {sid} misses the mandatory 500 Ex alloy but h_alloy={h_alloy}"
+                );
+            }
+        }
+        assert!(missing_alloy_states >= 5, "got {missing_alloy_states}");
+
+        // Reported truncated LAO* lower bound keeps the START alloy floor and stays admissible:
+        // alloy price <= L <= V*.
+        for max_states in [24usize, 64, 160] {
+            let small = CraftSolveConfig {
+                max_states,
+                ..cfg.clone()
+            };
+            let tb = build_wand_craft_graph(&pool, &small).unwrap();
+            assert!(max_states > 24 || tb.truncated, "24 states must truncate");
+            let Some(l) = tb.lower_bound_cost else {
+                panic!("max_states={max_states}: expected a finite LAO* lower bound");
+            };
+            assert!(
+                l >= 500.0 * (1.0 - 1e-5) && l <= sol.expected_cost + 1e-6,
+                "max_states={max_states}: L={l} must lie in [500, V*={}]",
+                sol.expected_cost
+            );
+        }
+    }
+
+    #[test]
+    fn side_relaxation_p_hit_zero_regal_to_alloy_stays_admissible() {
+        // P0 counterexample: Magic start with 1 suffix, goal is a single Alloy-only prefix
+        // (`std_weight == 0`). Regal (1 Ex) -> ReplaceOnRare Alloy (1 Ex) reaches GOAL for 2 Ex,
+        // while Alchemy / Annul cost 100 Ex and a one-shot FinishedItem costs 50 Ex.
+        // Previously `std_hit_upper` returned `(0.0, false)`, skipping Regal in `SideRelaxation`,
+        // inflating `h_magic` to 101 Ex and falsely certifying buying FinishedItem for 50 Ex at
+        // tight `max_states = 4`!
+        let req = ModRequirement {
+            mod_group: 10,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let fams = vec![
+            r1_family(
+                10,
+                "AlloyOnlyPrefix",
+                AffixSlot::Prefix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "StartSuffix",
+                AffixSlot::Suffix,
+                0,
+                60,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "OtherSuffix",
+                AffixSlot::Suffix,
+                0,
+                60,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let mut pool = r1_base_pool(
+            fams,
+            GoalSpec {
+                required: vec![req],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.prices.regal = 1.0;
+        pool.prices.greater_regal = 100.0;
+        pool.prices.perfect_regal = 100.0;
+        pool.prices.alchemy = 100.0;
+        pool.prices.annul = 100.0;
+        pool.prices.exalted = 100.0;
+        pool.prices.greater_exalted = 100.0;
+        pool.prices.perfect_exalted = 100.0;
+        pool.prices.chaos = 100.0;
+        pool.prices.greater_chaos = 100.0;
+        pool.prices.perfect_chaos = 100.0;
+        pool.allow_desecration = false;
+        pool.allow_fracturing = false;
+        pool.allow_whittling = false;
+        pool.allow_homogenising = false;
+        pool.allow_catalysing = false;
+        pool.allow_astrids_creativity = false;
+        pool.allow_hinekora_lock = false;
+        pool.allow_putrefaction = false;
+        pool.allow_sanctification = false;
+        pool.allow_vaal = false;
+        pool.essences = vec![EssenceSpec {
+            id: "test-alloy".to_owned(),
+            name_en: "Test Alloy".to_owned(),
+            name_ru: "Test Alloy".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 10,
+            target_tier: 1,
+            target_roll_class: None,
+            alt_targets: vec![],
+            is_abyss_mark: false,
+            price: 1.0,
+        }];
+        pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "magic_start".to_owned(),
+                name_en: "Magic Start".to_owned(),
+                name_ru: "Magic Start".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Magic,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 20,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                }],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+            EntryBaseOffer {
+                id: "buy_finished".to_owned(),
+                name_en: "Finished 50 Ex".to_owned(),
+                name_ru: "Finished 50 Ex".to_owned(),
+                kind: EntryBaseKind::FinishedItem,
+                rarity: Rarity::Rare,
+                affixes: vec![],
+                price: 50.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+        ];
+
+        // 1. Exact full graph optimum must be 2.0 Ex (Regal 1 + Alloy 1).
+        let full_cfg = CraftSolveConfig {
+            max_states: 256,
+            max_outcomes: 100_000,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let full = build_wand_craft_graph(&pool, &full_cfg).unwrap();
+        let mut scratch = SolverScratch::for_graph(&full.graph, 0);
+        let sol = solve_ssp(&full.graph, 0.0, full_cfg.ssp_config, &mut scratch).unwrap();
+        assert!(
+            (sol.expected_cost - 2.0).abs() < 1e-6,
+            "expected V_exact == 2.0 Ex (Regal + Alloy), got {}",
+            sol.expected_cost
+        );
+
+        // 2. Tight truncated graph (`max_states = 4`) must NEVER violate `L <= V_exact` or falsely
+        //    certify buying the 50 Ex finished item!
+        let tight_cfg = CraftSolveConfig {
+            max_states: 4,
+            ..full_cfg
+        };
+        let tight = build_wand_craft_graph(&pool, &tight_cfg).unwrap();
+        if let Some(l) = tight.lower_bound_cost {
+            assert!(
+                l <= sol.expected_cost + 1e-5,
+                "P0 ADMISSIBILITY VIOLATION: L={l} > V_exact={}",
+                sol.expected_cost
+            );
+        }
+        let mut tight_scratch = SolverScratch::for_graph(&tight.graph, 0);
+        let tight_sol =
+            solve_ssp(&tight.graph, 0.0, tight_cfg.ssp_config, &mut tight_scratch).unwrap();
+        assert!(
+            !(tight.certified_optimal && tight_sol.expected_cost > sol.expected_cost + 1e-4),
+            "P0 FALSE CERTIFICATION: certified U={} while V_exact={}",
+            tight_sol.expected_cost,
+            sol.expected_cost
+        );
+    }
+
+    #[test]
+    fn breach_fractured_essence_never_prunes_non_fractured_alloy() {
+        // P0 counterexample: Rare start with 3 suffixes (1 Fractured + 2 removable). Goal is a
+        // new Suffix (only natural mod). Cheaper Patch10 `Essence of the Breach` (1 Ex, adds
+        // Fractured prefix -> ILLEGAL on an already-fractured item!) must NOT dominance-prune a
+        // non-fractured Alloy (2 Ex, frees a suffix slot -> Exalt 1 Ex -> GOAL for 3 Ex!).
+        let req = ModRequirement {
+            mod_group: 23,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let fams = vec![
+            r1_family(
+                10,
+                "BreachPrefix",
+                AffixSlot::Prefix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "AlloyPrefix",
+                AffixSlot::Prefix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "FracSuffix",
+                AffixSlot::Suffix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "RemSuffixA",
+                AffixSlot::Suffix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "RemSuffixB",
+                AffixSlot::Suffix,
+                0,
+                60,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                23,
+                "GoalSuffix",
+                AffixSlot::Suffix,
+                0,
+                60,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let mut pool = r1_base_pool(
+            fams,
+            GoalSpec {
+                required: vec![req],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.rule_profile = RuleProfile::Patch10;
+        pool.prices.exalted = 1.0;
+        pool.prices.greater_exalted = 100.0;
+        pool.prices.perfect_exalted = 100.0;
+        pool.prices.annul = 100.0;
+        pool.prices.chaos = 100.0;
+        pool.prices.greater_chaos = 100.0;
+        pool.prices.perfect_chaos = 100.0;
+        pool.allow_desecration = false;
+        pool.allow_fracturing = false;
+        pool.allow_whittling = false;
+        pool.allow_homogenising = false;
+        pool.allow_catalysing = false;
+        pool.allow_astrids_creativity = false;
+        pool.allow_hinekora_lock = false;
+        pool.allow_putrefaction = false;
+        pool.allow_sanctification = false;
+        pool.allow_vaal = false;
+        pool.essences = vec![
+            EssenceSpec {
+                id: "essence-of-the-breach".to_owned(),
+                name_en: "Essence of the Breach".to_owned(),
+                name_ru: "Сущность Разлома".to_owned(),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 10,
+                target_tier: 1,
+                target_roll_class: None,
+                alt_targets: vec![],
+                is_abyss_mark: false,
+                price: 1.0,
+            },
+            EssenceSpec {
+                id: "regular-alloy".to_owned(),
+                name_en: "Regular Alloy".to_owned(),
+                name_ru: "Regular Alloy".to_owned(),
+                mode: EssenceMode::ReplaceOnRare,
+                target_mod_group: 11,
+                target_tier: 1,
+                target_roll_class: None,
+                alt_targets: vec![],
+                is_abyss_mark: false,
+                price: 2.0,
+            },
+        ];
+        pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "frac_3s_start".to_owned(),
+                name_en: "Fractured 3-Suffix Rare".to_owned(),
+                name_ru: "Fractured 3-Suffix Rare".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 20,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Fractured,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 21,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 22,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+            EntryBaseOffer {
+                id: "buy_finished".to_owned(),
+                name_en: "Finished 50 Ex".to_owned(),
+                name_ru: "Finished 50 Ex".to_owned(),
+                kind: EntryBaseKind::FinishedItem,
+                rarity: Rarity::Rare,
+                affixes: vec![],
+                price: 50.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+        ];
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            max_outcomes: 100_000,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+        let sol = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch).unwrap();
+        assert!(
+            (sol.expected_cost - 3.0).abs() < 1e-6,
+            "expected Alloy (2) -> Exalt (1) = 3.0 Ex, got {} (breach must not prune regular alloy!)",
+            sol.expected_cost
+        );
     }
 }

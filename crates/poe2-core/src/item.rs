@@ -265,15 +265,15 @@ impl ItemFlags {
     }
 }
 
-/// Crafting ruleset profile (`Patch05` = `PoE` 2 `0.5` live Steam rules, `Patch10` = `PoE` 2 `1.0` notes).
+/// Crafting ruleset profile (`Patch10` = `PoE` 2 `1.0` live Steam rules, `Patch05` = legacy `0.5`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug, Serialize, Deserialize)]
 pub enum RuleProfile {
-    /// `PoE` 2 `0.5`: Single Crafted Modifier cap (1), unrevealed Desecrated counts toward
+    /// `PoE` 2 `0.5` (legacy): Single Crafted Modifier cap (1), unrevealed Desecrated counts toward
     /// Fracturing Orb's 4-mod minimum while excluded from targets (`3 + Pending = 1/3`).
-    #[default]
     Patch05,
-    /// `PoE` 2 `1.0`: Single Crafted Modifier cap (1), Fracturing Orb requires `>= 4`
+    /// `PoE` 2 `1.0` (current): Single Crafted Modifier cap (1), Fracturing Orb requires `>= 4`
     /// fracturable (non-desecrated) modifiers.
+    #[default]
     Patch10,
 }
 

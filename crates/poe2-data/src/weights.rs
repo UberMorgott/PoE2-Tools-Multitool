@@ -187,20 +187,9 @@ pub fn resolve_effective_weight(
         }
     }
 
-    // 1. Explicit user manual override wins across matching tags in item tag order.
-    for tag in base_tags {
-        if let Some(entry) = manual_by_tag.get(tag.as_str()) {
-            return ResolvedWeight::Known {
-                weight: entry.weight,
-                source: entry.source.clone(),
-                patch: entry.patch.clone(),
-                confidence: WeightConfidence::ManualOverride,
-                manual_override: true,
-            };
-        }
-    }
-
-    // 2. Evaluate client spawn_weights in rule order to honor base-specific bans (`weight == 0`).
+    // 1. Evaluate client spawn_weights in rule order first so base-specific bans (`weight == 0`,
+    // including mods removed from a class pool in a newer game patch like PoE 2 1.0) are never
+    // resurrected by stale manual overrides.
     let base_tag_set: HashSet<&str> = base_tags.iter().map(String::as_str).collect();
     let matched_client_rule = mod_rec
         .spawn_weights
@@ -213,6 +202,19 @@ pub fn resolve_effective_weight(
         return ResolvedWeight::Forbidden {
             matched_tag: rule.tag_id.clone(),
         };
+    }
+
+    // 2. Explicit user manual override wins across matching tags in item tag order for eligible mods.
+    for tag in base_tags {
+        if let Some(entry) = manual_by_tag.get(tag.as_str()) {
+            return ResolvedWeight::Known {
+                weight: entry.weight,
+                source: entry.source.clone(),
+                patch: entry.patch.clone(),
+                confidence: WeightConfidence::ManualOverride,
+                manual_override: true,
+            };
+        }
     }
 
     // 3. Community overlay (only after confirming client rules do not forbid this mod on this base).

@@ -210,8 +210,8 @@ const allowPutrefaction = ref(false);
 const allowSanctification = ref(false);
 const allowVaal = ref(false);
 const keepBase = ref(false);
-const useNeuralGuide = ref(true);
-const ruleProfile = ref<RuleProfile>('Patch05');
+const useNeuralGuide = ref(false);
+const ruleProfile = ref<RuleProfile>('Patch10');
 const maxStatesDepth = ref<number>(4000);
 
 const ASTRID_SOCKETABLE_CLASSES = new Set([
@@ -228,6 +228,10 @@ const ASTRID_SOCKETABLE_CLASSES = new Set([
   'BodyArmour',
   'Gloves',
   'Boots',
+  'TowerShield',
+  'CrestShield',
+  'Targe',
+  'Buckler',
   'Shield',
   'OneHandSword',
   'TwoHandSword',
@@ -1188,21 +1192,48 @@ const manualSelectedFamilyTiers = computed(() => {
   return compat.length ? compat : fam.tiers;
 });
 
+function defaultProvForManualTier(
+  fam: WandModFamilyDto | undefined,
+  tierObj: WandModFamilyDto['tiers'][number] | undefined,
+): Provenance {
+  if (
+    ruleProfile.value === 'Patch10' &&
+    tierObj &&
+    (tierObj.mod_id === 'EssenceBreach' ||
+      tierObj.essence_name_en?.toLowerCase() === 'essence of the breach')
+  ) {
+    return 'Fractured';
+  }
+  if (tierObj?.is_desecrated || (!tierObj && fam?.is_desecrated)) {
+    return 'Desecrated';
+  }
+  if (
+    tierObj?.is_essence_only ||
+    (!tierObj && fam && fam.tiers.length > 0 && fam.tiers.every((t) => t.is_essence_only))
+  ) {
+    return 'Essence';
+  }
+  return 'Normal';
+}
+
 function onManualAffixFamilyChange(): void {
   const tiers = manualSelectedFamilyTiers.value;
   manualAffixTier.value = tiers[0]?.tier ?? 1;
   manualAffixRollText.value = '';
   manualAffixError.value = '';
   const fam = familyByGroup(manualAffixModGroup.value);
-  if (fam?.is_desecrated && manualAffixProv.value === 'Normal') {
-    manualAffixProv.value = 'Desecrated';
-  } else if (
-    fam &&
-    fam.tiers.length > 0 &&
-    fam.tiers.every((t) => t.is_essence_only) &&
-    manualAffixProv.value === 'Normal'
-  ) {
-    manualAffixProv.value = 'Essence';
+  const firstTier = tiers[0] ?? fam?.tiers[0];
+  manualAffixProv.value = defaultProvForManualTier(fam, firstTier);
+}
+
+function onManualAffixTierChange(): void {
+  manualAffixRollText.value = '';
+  manualAffixError.value = '';
+  const fam = familyByGroup(manualAffixModGroup.value);
+  const tiers = manualSelectedFamilyTiers.value;
+  const tierObj = tiers.find((t) => t.tier === manualAffixTier.value) ?? tiers[0] ?? fam?.tiers[0];
+  if (manualAffixProv.value !== 'Fractured') {
+    manualAffixProv.value = defaultProvForManualTier(fam, tierObj);
   }
 }
 
@@ -1231,9 +1262,20 @@ function addManualStartAffix(): void {
     rolledValue = parsed;
   }
 
+  const isPatch10Breach =
+    ruleProfile.value === 'Patch10' &&
+    (tierObj.mod_id === 'EssenceBreach' ||
+      tierObj.essence_name_en?.toLowerCase() === 'essence of the breach');
+  const effectiveProv: Provenance = isPatch10Breach
+    ? 'Fractured'
+    : manualAffixProv.value === 'Normal' && tierObj.is_desecrated
+      ? 'Desecrated'
+      : manualAffixProv.value === 'Normal' && tierObj.is_essence_only
+        ? 'Essence'
+        : manualAffixProv.value;
   const nextRarity: Rarity =
     item.rarity === 'Normal'
-      ? manualAffixProv.value === 'Fractured' || manualAffixProv.value === 'Desecrated'
+      ? effectiveProv === 'Fractured' || effectiveProv === 'Desecrated'
         ? 'Rare'
         : 'Magic'
       : item.rarity;
@@ -1242,9 +1284,9 @@ function addManualStartAffix(): void {
     mod_group: fam.mod_group,
     tier: tierObj.tier,
     roll_class: 0,
-    provenance: manualAffixProv.value,
+    provenance: effectiveProv,
     rolled_value: rolledValue,
-    is_crafted: manualAffixProv.value === 'Essence' || Boolean(tierObj.is_essence_only),
+    is_crafted: effectiveProv === 'Essence' || Boolean(tierObj.is_essence_only) || isPatch10Breach,
     special: 'None',
     slot: fam.slot,
     family_key: fam.family_key,
@@ -1255,6 +1297,7 @@ function addManualStartAffix(): void {
   item.affixes.push(nextAffix);
   manualAffixModGroup.value = 0;
   manualAffixTier.value = 1;
+  manualAffixProv.value = 'Normal';
   manualAffixRollText.value = '';
   manualAffixError.value = '';
 }
@@ -1313,7 +1356,9 @@ function toggleManualAffixFractured(idx: number): void {
   if (!target || isPendingDesecrateSpecial(target.special)) return;
   const fallbackProv = (a: CurrentAffixInput): Provenance => {
     if (a.special === 'MarkOfAbyssalLord') return 'Essence';
-    if (familyByGroup(a.mod_group)?.is_desecrated) return 'Desecrated';
+    const f = familyByGroup(a.mod_group);
+    const t = f?.tiers.find((x) => x.tier === a.tier);
+    if (t?.is_desecrated || f?.is_desecrated) return 'Desecrated';
     return a.is_crafted ? 'Essence' : 'Normal';
   };
   if (target.provenance === 'Fractured') {
@@ -1418,23 +1463,24 @@ function applySorceressEndgamePreset(autoSolve = true): void {
   ilvl.value = 82;
 
   const lightningLvl = findFamilyByStat('lightning_spell_skill_gem_level_+');
-  const spellDmg = findFamilyByStat('spell_damage_+%');
+  const spellDmg =
+    findFamilyByStat('wand_mod_all_spell_damage_+%_final') ?? findFamilyByStat('spell_damage_+%');
   const castSpeed = findFamilyByStat('base_cast_speed_+%');
   const spellCrit = findFamilyByStat('spell_critical_strike_chance_+%');
   const manaRegen = findFamilyByStat('mana_regeneration_rate_+%');
 
   const reqs: SolveModReqInput[] = [];
   if (lightningLvl) {
-    const plus5Tier =
+    const topTier =
+      lightningLvl.tiers.find((t) => t.mod_id === 'GlobalLightningSpellGemsLevelWeaponPrefix4') ??
       lightningLvl.tiers.find((t) => t.mod_id === 'GlobalLightningSpellGemsLevelWeapon5') ??
-      lightningLvl.tiers.find((t) => (t.stats[0]?.min ?? 0) >= 5) ??
       lightningLvl.tiers[0];
-    const tNum = plus5Tier?.tier ?? 1;
+    const tNum = topTier?.tier ?? 1;
     reqs.push({
       mod_group: lightningLvl.mod_group,
       min_tier: tNum,
       max_tier: tNum,
-      min_roll_value: 5,
+      min_roll_value: null,
     });
   }
   if (spellDmg) {
@@ -1492,7 +1538,8 @@ function applyStarterPreset(autoSolve = true): void {
   const spellLvl =
     findFamilyByStat('spell_skill_gem_level_+') ??
     findFamilyByStat('lightning_spell_skill_gem_level_+');
-  const spellDmg = findFamilyByStat('spell_damage_+%');
+  const spellDmg =
+    findFamilyByStat('wand_mod_all_spell_damage_+%_final') ?? findFamilyByStat('spell_damage_+%');
   const reqs: SolveModReqInput[] = [];
   if (spellLvl) {
     reqs.push({
@@ -1542,6 +1589,8 @@ function applyClassPreset(endgame: boolean, autoSolve = true): void {
           'spell_skill_gem_level_+',
           'lightning_spell_skill_gem_level_+',
           'minion_skill_gem_level_+',
+          'staff_mod_all_spell_damage_+%_final',
+          'foci_mod_all_spell_damage_+%_final',
           'spell_damage_+%',
           'base_cast_speed_+%',
           'base_maximum_energy_shield',
@@ -1764,8 +1813,8 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   allowVaal.value = Boolean(draft.allow_vaal);
   keepBase.value = Boolean(draft.keep_base);
   useNeuralGuide.value =
-    typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : true;
-  ruleProfile.value = draft.rule_profile === 'Patch10' ? 'Patch10' : 'Patch05';
+    typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : false;
+  ruleProfile.value = draft.rule_profile === 'Patch05' ? 'Patch05' : 'Patch10';
   maxStatesDepth.value =
     Number.isFinite(draft.max_states_depth) && draft.max_states_depth >= 1000
       ? draft.max_states_depth
@@ -1777,10 +1826,21 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   return { ...remapped, manualStartWarning };
 }
 
+function isDraftClassCompatible(draftClass: string | undefined, loadedClass: string): boolean {
+  if (!draftClass || draftClass === loadedClass) return true;
+  return (
+    draftClass === 'Shield' &&
+    (loadedClass === 'TowerShield' ||
+      loadedClass === 'CrestShield' ||
+      loadedClass === 'Targe' ||
+      loadedClass === 'Buckler')
+  );
+}
+
 function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatalogDto): void {
   const loadedClass = cat.item_class_id ?? 'Wand';
   const draft = state.draft ?? state.activeHistory?.plan?.goal_draft ?? null;
-  if (!draft || (draft.item_class && draft.item_class !== loadedClass)) {
+  if (!draft || !isDraftClassCompatible(draft.item_class, loadedClass)) {
     applyClassPreset(false, true);
     return;
   }
@@ -1853,7 +1913,7 @@ function applyServerSession(state: InitialCraftRestoreState): void {
   if (!cat) return;
   const loadedClass = cat.item_class_id ?? 'Wand';
   const draft = state.draft ?? state.activeHistory?.plan?.goal_draft ?? null;
-  if (!draft || (draft.item_class && draft.item_class !== loadedClass)) {
+  if (!draft || !isDraftClassCompatible(draft.item_class, loadedClass)) {
     resetSolveState(false);
     applyClassPreset(false, false);
     return;
@@ -4240,7 +4300,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   v-if="manualAffixModGroup > 0"
                   v-model.number="manualAffixTier"
                   class="select mb-tier-select"
-                  @change="manualAffixRollText = ''"
+                  @change="onManualAffixTierChange"
                 >
                   <option
                     v-for="t in manualSelectedFamilyTiers"
@@ -4565,8 +4625,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <div class="param-cell">
                   <label class="field-label" for="rule-profile-select">Профиль правил</label>
                   <select id="rule-profile-select" v-model="ruleProfile" class="select" style="padding: 4px 6px">
-                    <option value="Patch05">PoE 2 0.5 (текущий)</option>
-                    <option value="Patch10">PoE 2 1.0</option>
+                    <option value="Patch10">PoE 2 1.0 (текущий)</option>
+                    <option value="Patch05">PoE 2 0.5 (legacy)</option>
                   </select>
                 </div>
 

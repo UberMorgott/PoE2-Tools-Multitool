@@ -161,8 +161,12 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         .collect();
     assert_eq!(
         craftable_wands.len(),
-        13,
-        "expected all 13 craftable PoE 2 Wand bases"
+        14,
+        "expected all 14 craftable PoE 2 Wand bases (1.0.0.1 added FourWand9b), got {:?}",
+        craftable_wands
+            .iter()
+            .map(|w| (&w.id, &w.name_en, w.drop_level))
+            .collect::<Vec<_>>()
     );
     for wand in &craftable_wands {
         let dds = wand
@@ -178,7 +182,7 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         );
     }
 
-    // Milestone C: verify all 16 craftable PoE 2 item classes have live craftable bases
+    // Milestone C: verify all 19 craftable PoE 2 item classes have live craftable bases
     // AND extracted PNG icons on disk!
     let mut multi_class_total_bases = 0usize;
     let mut multi_class_icons_verified = 0usize;
@@ -301,19 +305,40 @@ fn live_steam_client_full_extraction_and_asset_pipeline() {
         ResolvedWeight::EligibleUnknownWeight { .. }
     ));
 
-    let lightning_t1 = loaded
+    let cast_t3 = loaded
         .mods
         .iter()
-        .find(|m| m.id == "LightningDamagePrefixOnWeapon8")
+        .find(|m| m.id == "IncreasedCastSpeed5")
+        .unwrap();
+    let attuned_cast = resolve_effective_weight(cast_t3, &attuned_wand.tags, &weights);
+    assert!(
+        matches!(
+            attuned_cast,
+            ResolvedWeight::Known { weight, .. } if (weight - 350.0).abs() < 1e-9
+        ),
+        "IncreasedCastSpeed5 on Attuned Wand: got {attuned_cast:?}; tags={:?} spawn={:?}",
+        attuned_wand.tags,
+        cast_t3.spawn_weights
+    );
+
+    // PoE 2 1.0.0.1 moved elemental +gem-level wand mods to `*WeaponPrefix*`; verify Bone Wand's
+    // `no_lightning_spell_mods` tag still forbids lightning spell mods while Attuned Wand allows them.
+    let lightning_gem = loaded
+        .mods
+        .iter()
+        .find(|m| m.id == "GlobalLightningSpellGemsLevelWeaponPrefix4")
         .unwrap();
     assert!(matches!(
-        resolve_effective_weight(lightning_t1, &bone_wand.tags, &weights),
-        ResolvedWeight::Forbidden { .. }
+        resolve_effective_weight(lightning_gem, &bone_wand.tags, &weights),
+        ResolvedWeight::Forbidden { ref matched_tag } if matched_tag == "no_lightning_spell_mods"
     ));
-    assert!(matches!(
-        resolve_effective_weight(lightning_t1, &attuned_wand.tags, &weights),
-        ResolvedWeight::Known { weight, .. } if (weight - 300.0).abs() < 1e-9
-    ));
+    let attuned_lightning = resolve_effective_weight(lightning_gem, &attuned_wand.tags, &weights);
+    assert!(
+        attuned_lightning.is_eligible(),
+        "GlobalLightningSpellGemsLevelWeaponPrefix4 on Attuned Wand must be eligible, got {attuned_lightning:?}; tags={:?} spawn={:?}",
+        attuned_wand.tags,
+        lightning_gem.spawn_weights
+    );
 
     // Fast-path check + third import with assets already extracted must reuse both snapshot and assets.
     assert!(steam_import_is_up_to_date(&game_root, &tmp.0, true).unwrap());

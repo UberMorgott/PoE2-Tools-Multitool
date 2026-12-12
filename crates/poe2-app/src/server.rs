@@ -47,12 +47,11 @@ use crate::catalog_bridge::{
     build_break_even_trade_filters, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
     build_wand_catalog_dto, collect_fallback_price_currencies, craft_currency_slug_for_class,
     decode_base64_png, evaluate_copilot_step, evaluate_copilot_step_cached, find_item_class_spec,
-    find_item_class_spec_by_trade_category, list_craftable_classes,
-    listing_matches_expected_affixes, normalize_currency_key, parse_and_match_clipboard,
-    parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
-    resolve_action_icons_for_class, resolve_copilot_live_base_and_ilvl,
-    select_optimal_base_and_ilvl_with_progress, validate_global_required_structure,
-    wand_bases_sorted,
+    find_item_class_spec_for_trade_query, list_craftable_classes, listing_matches_expected_affixes,
+    normalize_currency_key, parse_and_match_clipboard, parse_trade_listing_to_offer,
+    rarest_mappable_fractured_candidates, resolve_action_icons_for_class,
+    resolve_copilot_live_base_and_ilvl, select_optimal_base_and_ilvl_with_progress,
+    validate_global_required_structure, wand_bases_sorted,
 };
 use crate::error::AppError;
 use crate::hotkey::{
@@ -2321,30 +2320,30 @@ async fn handle_trade_preview(
     let catalog_dto = if req.expected_affixes.is_empty() {
         None
     } else {
-        let class_spec = req
-            .item_class
-            .as_deref()
-            .and_then(find_item_class_spec)
-            .or_else(|| find_item_class_spec_by_trade_category(&resolved_category));
-        if let Some(spec) = class_spec {
-            let snap = state.current_data_snapshot()?;
-            Some(build_item_catalog_dto(
+        let snap = state.current_data_snapshot()?;
+        let class_spec = find_item_class_spec_for_trade_query(
+            req.item_class.as_deref(),
+            &resolved_category,
+            req.base_name.as_deref(),
+            &snap.catalog,
+        );
+        class_spec.map(|spec| {
+            build_item_catalog_dto(
                 spec.id,
                 &snap.catalog,
                 &snap.weights,
                 &snap.prices,
                 &state.data_dir,
-            ))
-        } else {
-            None
-        }
+            )
+        })
     };
 
     let max_lots = req.max_lots.clamp(1, 10);
     let query = build_item_trade_query(&resolved_category, &filter);
     let expected_key = serde_json::to_string(&req.expected_affixes).unwrap_or_default();
     let cache_key = format!(
-        "trade2v8:{resolved_category}:{max_lots}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "trade2v9:{}:{resolved_category}:{max_lots}:{}:{}:{}:{}:{}:{}:{}:{}",
+        req.item_class.as_deref().unwrap_or(""),
         req.fractured_mod.as_deref().unwrap_or(""),
         shape.require_uncorrupted,
         shape.require_fractured,

@@ -1059,6 +1059,10 @@ pub fn map_fractured_mod_to_trade_stat(
     let low = trimmed.to_ascii_lowercase();
     if (low.contains("spell damage") && low.contains("mana"))
         || (low.contains("spell") && low.contains("minion"))
+        || low.contains("_final")
+        || low.contains("more spell damage")
+        || low.contains("more damage with")
+        || trimmed.contains("больше урона")
     {
         return None;
     }

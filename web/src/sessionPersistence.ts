@@ -505,6 +505,7 @@ export function remapPersistedGoal(
 
   let droppedMods = 0;
   let adjustedTiers = 0;
+  let weakenedGroups = 0;
 
   const remapOne = (ref: PersistedModRef): SolveModReqInput | null => {
     let fam =
@@ -584,16 +585,22 @@ export function remapPersistedGoal(
       if (mapped) mappedReqs.push(mapped);
     }
     if (mappedReqs.length > 0 && g.required_count > 0) {
+      if (mappedReqs.length < g.required_count) {
+        weakenedGroups += 1;
+      }
       groups.push({
         required_count: Math.min(g.required_count, mappedReqs.length),
         requirements: mappedReqs,
       });
+    } else if (g.required_count > 0) {
+      weakenedGroups += 1;
     }
   }
 
   const details: string[] = [];
   if (droppedMods > 0) details.push(`снято отсутствующих модов: ${droppedMods}`);
   if (adjustedTiers > 0) details.push(`скорректировано тиров: ${adjustedTiers}`);
+  if (weakenedGroups > 0) details.push(`ослаблено групп K-из-N: ${weakenedGroups}`);
   const detailSuffix = details.length ? ` (${details.join(', ')})` : '';
   const notice =
     `Каталог игры или весов изменился со времени сохранения сессии${detailSuffix}. ` +

@@ -430,6 +430,10 @@ const ONE_SOCKET_CLASSES = new Set([
   'gloves',
   'boots',
   'shield',
+  'towershield',
+  'crestshield',
+  'targe',
+  'buckler',
   'onehandsword',
   'onehandaxe',
   'onehandmace',
@@ -479,11 +483,40 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
     tradeError.value = 'Осквернённый или зеркальный лот нельзя использовать как крафтовую заготовку.';
     return;
   }
+  const TRADE2_CURRENCY_SLUGS: Record<string, readonly string[]> = {
+    chaos: ['chaos-orb', 'chaos'],
+    alch: ['orb-of-alchemy', 'alch'],
+    annul: ['orb-of-annulment', 'annul'],
+    vaal: ['vaal-orb', 'vaal'],
+    regal: ['regal-orb', 'regal'],
+    aug: ['orb-of-augmentation', 'aug'],
+    transmute: ['orb-of-transmutation', 'transmute'],
+    chance: ['orb-of-chance', 'chance'],
+    mirror: ['mirror-of-kalandra', 'mirror'],
+  };
   const divRate = props.catalog?.divine_to_exalted ?? 120;
-  let priceEx = 100;
-  if (lot.price) {
-    const cur = lot.price.currency.toLowerCase();
-    priceEx = cur.includes('div') ? lot.price.amount * divRate : lot.price.amount;
+  let priceEx: number | null = null;
+  if (lot.price && Number.isFinite(lot.price.amount) && lot.price.amount > 0) {
+    const cur = lot.price.currency.trim().toLowerCase();
+    if (cur === 'exalted' || cur === 'exalt' || cur === 'ex' || cur === 'exalted-orb') {
+      priceEx = lot.price.amount;
+    } else if (cur === 'divine' || cur === 'div' || cur === 'divine-orb') {
+      priceEx = lot.price.amount * divRate;
+    } else {
+      const candidateSlugs = TRADE2_CURRENCY_SLUGS[cur] ?? [cur];
+      const matchedCur = props.catalog?.currencies.find((c) => {
+        const cid = c.id.toLowerCase();
+        const cname = c.name_en.toLowerCase();
+        return candidateSlugs.includes(cid) || cname === cur;
+      });
+      if (matchedCur && Number.isFinite(matchedCur.price_ex) && matchedCur.price_ex > 0) {
+        priceEx = lot.price.amount * matchedCur.price_ex;
+      }
+    }
+  }
+  if (priceEx === null || !Number.isFinite(priceEx) || priceEx <= 0) {
+    tradeError.value = `Не удалось определить цену лота в Exalted (${lot.price ? `${lot.price.amount} ${lot.price.currency}` : 'нет цены'}) — проверьте курс валюты.`;
+    return;
   }
 
   const normalizedRarity = (): Rarity | null => {

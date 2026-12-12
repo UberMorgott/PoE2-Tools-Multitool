@@ -101,7 +101,7 @@ const COLLARBONE_KEYS: &[&str] = &[
     "ancient-collarbone",
 ];
 
-/// All 16 supported craftable `PoE` 2 item classes mapped to live `ItemClasses.datc64` IDs,
+/// All 19 supported craftable `PoE` 2 item classes mapped to live `ItemClasses.datc64` IDs,
 /// Trade2 categories, Abyssal Bone types, and EN/RU localization.
 pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
     ItemClassSpec {
@@ -251,14 +251,54 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Quiver", "Quivers", "Колчан", "Колчаны"],
     },
+    // PoE 2 1.0.0.1 split the former `Shield` class; names mirror live `ItemClasses.datc64`.
+    // Legacy `Item Class: Shields` clipboard text resolves via base-type lookup first, then falls
+    // back to `TowerShield` for pre-1.0.0.1 snapshots.
     ItemClassSpec {
-        id: "Shield",
-        name_en: "Shields",
-        name_ru: "Щиты",
+        id: "TowerShield",
+        name_en: "Tower Shields",
+        name_ru: "Ростовые щиты",
         trade_category: "armour.shield",
         primary_base_tag: "shield",
         abyssal_bone_keys: RIB_KEYS,
-        clipboard_aliases: &["Shield", "Shields", "Щит", "Щиты"],
+        clipboard_aliases: &[
+            "Tower Shield",
+            "Tower Shields",
+            "Ростовой щит",
+            "Ростовые щиты",
+        ],
+    },
+    ItemClassSpec {
+        id: "CrestShield",
+        name_en: "Crest Shields",
+        name_ru: "Гербовые щиты",
+        trade_category: "armour.shield",
+        primary_base_tag: "shield",
+        abyssal_bone_keys: RIB_KEYS,
+        clipboard_aliases: &[
+            "Crest Shield",
+            "Crest Shields",
+            "Гербовый щит",
+            "Гербовые щиты",
+        ],
+    },
+    ItemClassSpec {
+        id: "Targe",
+        name_en: "Targes",
+        name_ru: "Тарджеты",
+        trade_category: "armour.shield",
+        primary_base_tag: "shield",
+        abyssal_bone_keys: RIB_KEYS,
+        clipboard_aliases: &["Targe", "Targes", "Тарджет", "Тарджеты"],
+    },
+    ItemClassSpec {
+        id: "Buckler",
+        name_en: "Bucklers",
+        name_ru: "Баклеры",
+        trade_category: "armour.buckler",
+        primary_base_tag: "shield",
+        abyssal_bone_keys: RIB_KEYS,
+        clipboard_aliases: &["Buckler", "Bucklers", "Баклер", "Баклеры"],
     },
 ];
 
@@ -291,6 +331,10 @@ pub fn item_class_max_augment_sockets(class_id: &str) -> u8 {
         "Helmet",
         "Gloves",
         "Boots",
+        "TowerShield",
+        "CrestShield",
+        "Targe",
+        "Buckler",
         "Shield",
         "OneHandSword",
         "OneHandAxe",
@@ -350,6 +394,16 @@ pub fn item_class_supports_lich_omens(class_id: &str) -> bool {
     )
 }
 
+/// Returns `true` iff `raw` is a pre-1.0.0.1 generic Shield class label (`Shield` / `Shields` /
+/// `Щит` / `Щиты`), kept as a legacy compatibility synonym after the 4-way shield class split.
+#[must_use]
+fn is_legacy_shield_class_label(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_lowercase().as_str(),
+        "shield" | "shields" | "щит" | "щиты"
+    )
+}
+
 /// Looks up a craftable item class specification by canonical ID, English/Russian name, or alias.
 #[must_use]
 pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
@@ -357,14 +411,21 @@ pub fn find_item_class_spec(raw: &str) -> Option<&'static ItemClassSpec> {
     if trimmed.is_empty() {
         return None;
     }
-    ITEM_CLASS_SPECS.iter().find(|s| {
-        s.id.eq_ignore_ascii_case(trimmed)
-            || s.name_en.eq_ignore_ascii_case(trimmed)
-            || s.name_ru.eq_ignore_ascii_case(trimmed)
-            || s.clipboard_aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(trimmed))
-    })
+    ITEM_CLASS_SPECS
+        .iter()
+        .find(|s| {
+            s.id.eq_ignore_ascii_case(trimmed)
+                || s.name_en.eq_ignore_ascii_case(trimmed)
+                || s.name_ru.eq_ignore_ascii_case(trimmed)
+                || s.clipboard_aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(trimmed))
+        })
+        .or_else(|| {
+            is_legacy_shield_class_label(trimmed)
+                .then(|| ITEM_CLASS_SPECS.iter().find(|s| s.id == "TowerShield"))
+                .flatten()
+        })
 }
 
 /// Looks up a craftable item class specification by its Trade2 category string (e.g. `weapon.wand`).
@@ -377,6 +438,43 @@ pub fn find_item_class_spec_by_trade_category(raw: &str) -> Option<&'static Item
     ITEM_CLASS_SPECS
         .iter()
         .find(|s| s.trade_category.eq_ignore_ascii_case(trimmed))
+}
+
+/// Resolves the craftable item class for a Trade2 preview query: prefers explicit `item_class`,
+/// then disambiguates shared Trade2 categories (such as `armour.shield` shared by `TowerShield`,
+/// `CrestShield`, and `Targe`) via `base_name` against `catalog`, and finally falls back to
+/// `find_item_class_spec_by_trade_category`.
+#[must_use]
+pub fn find_item_class_spec_for_trade_query(
+    item_class: Option<&str>,
+    trade_category: &str,
+    base_name: Option<&str>,
+    catalog: &CatalogData,
+) -> Option<&'static ItemClassSpec> {
+    let legacy_shield = item_class.is_some_and(is_legacy_shield_class_label);
+    if !legacy_shield && let Some(spec) = item_class.and_then(find_item_class_spec) {
+        return Some(spec);
+    }
+    if let Some(bn) = base_name.map(str::trim).filter(|s| !s.is_empty()) {
+        for spec in ITEM_CLASS_SPECS {
+            if !spec.trade_category.eq_ignore_ascii_case(trade_category) {
+                continue;
+            }
+            if bases_sorted_for_class(catalog, spec.id).iter().any(|b| {
+                b.name_en.eq_ignore_ascii_case(bn)
+                    || b.name_ru
+                        .as_deref()
+                        .map(clean_ggg_ru_text)
+                        .is_some_and(|ru| ru.eq_ignore_ascii_case(bn))
+            }) {
+                return Some(spec);
+            }
+        }
+    }
+    if legacy_shield {
+        return item_class.and_then(find_item_class_spec);
+    }
+    find_item_class_spec_by_trade_category(trade_category)
 }
 
 /// Summary of an available craftable item class returned by `GET /api/catalog/classes`.
@@ -743,8 +841,8 @@ pub struct SolveRequest {
     pub auto_base: bool,
     #[serde(default)]
     pub check_trade_bases: bool,
-    /// Enables zero-hallucination `CraftNet` LAO* frontier & deferred-action ordering.
-    #[serde(default = "default_true")]
+    /// Enables opt-in `CraftNet` LAO* frontier & deferred-action ordering (default `false`).
+    #[serde(default)]
     pub use_neural_guide: bool,
     #[serde(default = "default_mc_rollouts")]
     pub mc_rollouts: usize,
@@ -989,13 +1087,19 @@ pub fn infer_stat_tag_mask(fam: &WandModFamilyDto) -> u64 {
     let mut mask = tags_to_mask(&fam.tags);
     let mut scan_str = |raw: &str| {
         let s = raw.to_ascii_lowercase();
-        if s.contains("spell_") || s.contains("cast_speed") {
+        if s.contains("spell_") || s.contains("cast_speed") || s.contains("curse_effect") {
             mask |= 1 << 0; // caster
         }
-        if s.contains("_damage") || s.contains("damage_") {
+        if s.contains("_damage")
+            || s.contains("damage_")
+            || s.contains("decay_inflicted")
+            || s.contains("withered_magnitude")
+            || s.contains("ailment_effect")
+            || s.contains("impale_magnitude")
+        {
             mask |= 1 << 1; // damage
         }
-        if s.contains("all_elements") || s.contains("elemental_") {
+        if s.contains("all_elements") || s.contains("elemental_") || s.contains("exposure_effect") {
             mask |= (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5); // elemental + fire/cold/lightning
         }
         if s.contains("lightning") {
@@ -1004,10 +1108,16 @@ pub fn infer_stat_tag_mask(fam: &WandModFamilyDto) -> u64 {
         if s.contains("cold") {
             mask |= (1 << 2) | (1 << 4); // elemental + cold
         }
-        if s.contains("fire") {
+        // Avoid false-positive Fire tag on projectile verb phrases like
+        // `spell_skills_fire_2_additional_projectiles_final_chance_%` or `to_fire_1_additional`.
+        let is_projectile_fire_verb = s.contains("to_fire_")
+            || s.contains("_fire_1_additional")
+            || s.contains("_fire_2_additional")
+            || s.contains("_fire_additional");
+        if s.contains("fire") && !is_projectile_fire_verb {
             mask |= (1 << 2) | (1 << 5); // elemental + fire
         }
-        if s.contains("chaos") {
+        if s.contains("chaos") || s.contains("withered") || s.contains("decay_inflicted") {
             mask |= 1 << 6; // chaos
         }
         if s.contains("_speed")
@@ -1156,6 +1266,31 @@ pub fn stat_series_labels(
 ) -> (String, String) {
     let ids: Vec<&str> = stats.iter().map(|s| s.stat_id.as_str()).collect();
     if ids.len() >= 2 {
+        if (ids.contains(&"wand_mod_all_spell_damage_+%_final")
+            || ids.contains(&"staff_mod_all_spell_damage_+%_final"))
+            && ids.contains(&"base_maximum_mana")
+        {
+            return (
+                "More Spell Damage & Maximum Mana".to_owned(),
+                "Больше урона от чар и Максимум маны".to_owned(),
+            );
+        }
+        if ids.contains(&"minion_damage_+%") && ids.contains(&"wand_mod_all_spell_damage_+%_final")
+        {
+            return (
+                "More Spell & Minion Damage".to_owned(),
+                "Больше урона от чар и урон приспешников".to_owned(),
+            );
+        }
+        if ids.contains(&"accuracy_rating")
+            && (ids.contains(&"local_critical_strike_chance_+%")
+                || ids.contains(&"local_critical_strike_chance"))
+        {
+            return (
+                "Accuracy Rating & Critical Hit Chance".to_owned(),
+                "Меткость и шанс критического удара".to_owned(),
+            );
+        }
         if ids.contains(&"spell_damage_+%") && ids.contains(&"base_maximum_mana") {
             return (
                 "Increased Spell Damage & Maximum Mana".to_owned(),
@@ -1191,6 +1326,84 @@ pub fn stat_series_labels(
     }
     if let Some(&first) = ids.first() {
         let known: Option<(&str, &str)> = match first {
+            "wand_mod_all_spell_damage_+%_final"
+            | "staff_mod_all_spell_damage_+%_final"
+            | "foci_mod_all_spell_damage_+%_final" => {
+                Some(("More Spell Damage", "Больше урона от чар"))
+            }
+            "abyss_mod_spell_damage_+%_final_with_spells_that_cost_life" => Some((
+                "More Damage with Life-Cost Spells",
+                "Больше урона чар, расходующих здоровье",
+            )),
+            "abyss_mod_damage_+%_final_with_invocated_spells" => Some((
+                "More Triggered Spell Damage",
+                "Больше урона от чар при срабатывании",
+            )),
+            "abyss_mod_spell_damage_+%_final_while_wielding_melee_weapon" => Some((
+                "More Spell Damage while Wielding Melee Weapon",
+                "Больше урона от чар с оружием ближнего боя",
+            )),
+            "curse_effect_+%" => Some(("Increased Curse Magnitude", "Усиление эффекта проклятий")),
+            "withered_magnitude_+%_legacy" | "withered_magnitude_+%" => {
+                Some(("Increased Withered Magnitude", "Усиление эффекта Увядания"))
+            }
+            "decay_inflicted_+%" => Some(("Increased Decay Damage", "Увеличение урона Распада")),
+            "damage_over_time_+%" => Some((
+                "Increased Damage over Time",
+                "Увеличение постепенного урона",
+            )),
+            "base_damaging_ailment_effect_+%" => Some((
+                "Increased Damaging Ailment Magnitude",
+                "Усиление эффекта наносящих урон состояний",
+            )),
+            "spell_skills_fire_2_additional_projectiles_final_chance_%" => Some((
+                "Chance for Spells to Fire 2 Additional Projectiles",
+                "Шанс чар выпустить 2 доп. снаряда",
+            )),
+            "chance_to_gain_1_more_power_charge_%" => Some((
+                "Chance to Gain an Additional Power Charge",
+                "Шанс получить доп. заряд энергии",
+            )),
+            "chance_to_gain_1_more_frenzy_charge_%" => Some((
+                "Chance to Gain an Additional Frenzy Charge",
+                "Шанс получить доп. заряд ярости",
+            )),
+            "chance_to_gain_1_more_endurance_charge_%" => Some((
+                "Chance to Gain an Additional Endurance Charge",
+                "Шанс получить доп. заряд выносливости",
+            )),
+            "maximum_darkness" => Some(("Maximum Darkness", "Максимум Тьмы")),
+            "shapeshift_form_stats_effect_+%" => Some((
+                "Increased Shapeshift Form Effect",
+                "Усиление эффектов смены облика",
+            )),
+            "impale_magnitude_+%" => {
+                Some(("Increased Impale Magnitude", "Усиление эффекта Прокола"))
+            }
+            "additional_spell_casting_totems_allowed" => {
+                Some(("+Maximum Spell Totems", "+Максимум тотемов чар"))
+            }
+            "additional_melee_attacking_totems_allowed" => {
+                Some(("+Maximum Melee Totems", "+Максимум тотемов ближнего боя"))
+            }
+            "add_%_maximum_energy_shield_to_stun_threshold" => Some((
+                "Energy Shield Added to Stun Threshold",
+                "Энергетический щит к порогу оглушения",
+            )),
+            "add_%_maximum_energy_shield_to_ailment_threshold" => Some((
+                "Energy Shield Added to Ailment Threshold",
+                "Энергетический щит к порогу состояний",
+            )),
+            "base_culling_strike_threshold_+%" => Some((
+                "Increased Culling Strike Threshold",
+                "Увеличение порога добивания",
+            )),
+            "hit_damage_pin_multiplier_+%" => {
+                Some(("Increased Pin Buildup", "Накопление пригвождения"))
+            }
+            "gain_X_glory_when_an_enemy_is_killed" => {
+                Some(("Glory Gained on Kill", "Слава при убийстве врага"))
+            }
             "spell_damage_+%" => Some(("Increased Spell Damage", "Увеличение урона от чар")),
             "spell_damage_+%_with_spells_that_cost_life" => Some((
                 "Increased Damage with Life-Cost Spells",
@@ -1514,13 +1727,27 @@ pub fn bases_sorted_for_class<'a>(
             b.item_class_id.eq_ignore_ascii_case(item_class_id) && is_craftable_base_item(b)
         })
         .collect();
+    // Pre-1.0.0.1 snapshots store all shields under legacy `item_class_id = "Shield"`: surface
+    // them under `TowerShield` when no 1.0.0.1 `TowerShield` rows exist so legacy snapshots stay usable.
+    if bases.is_empty() && item_class_id.eq_ignore_ascii_case("TowerShield") {
+        bases = catalog
+            .base_items
+            .iter()
+            .filter(|b| b.item_class_id.eq_ignore_ascii_case("Shield") && is_craftable_base_item(b))
+            .collect();
+    }
     bases.sort_by(|a, b| {
         a.drop_level
             .cmp(&b.drop_level)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let mut seen_names = HashSet::with_capacity(bases.len());
-    bases.retain(|b| seen_names.insert(b.name_en.trim().to_ascii_lowercase()));
+    let mut seen_keys = HashSet::with_capacity(bases.len());
+    bases.retain(|b| {
+        seen_keys.insert((
+            b.name_en.trim().to_ascii_lowercase(),
+            b.implicit_mods_en.clone(),
+        ))
+    });
     bases
 }
 
@@ -1631,9 +1858,25 @@ fn wand_tag_restriction_labels(tags: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 fn essence_targets_item_class(em: &poe2_data::EssenceModRecord, item_class_id: &str) -> bool {
-    em.target_item_classes
+    if em
+        .target_item_classes
         .iter()
         .any(|c| c.eq_ignore_ascii_case(item_class_id))
+    {
+        return true;
+    }
+    // Pre-1.0.0.1 snapshots target legacy `"Shield"`; surface those essences on `"TowerShield"`
+    // when the essence row has no 1.0.0.1 split shield classes.
+    item_class_id.eq_ignore_ascii_case("TowerShield")
+        && em
+            .target_item_classes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("Shield"))
+        && !em.target_item_classes.iter().any(|c| {
+            c.eq_ignore_ascii_case("TowerShield")
+                || c.eq_ignore_ascii_case("CrestShield")
+                || c.eq_ignore_ascii_case("Targe")
+        })
 }
 
 fn is_class_essence_mod(
@@ -1671,9 +1914,11 @@ fn resolve_item_mod_weight(
 }
 
 /// Returns `true` iff `m` can roll on a craftable base carrying `base_tags`, honoring exact
-/// `.datc64` `SpawnWeight` eligibility and class Essence rules (excluding base-specific tag bans).
+/// `.datc64` `SpawnWeight` eligibility and class Essence rules (distinguishing direct guaranteed
+/// class essence targets from multi-outcome pool essences).
 fn is_mod_allowed_on_base(
-    class_essence_mod_ids: &HashSet<&str>,
+    direct_essence_mod_ids: &HashSet<&str>,
+    multi_essence_mod_ids: &HashSet<&str>,
     m: &ModRecord,
     base_tags: &[String],
     weights: &[WeightEntry],
@@ -1681,7 +1926,13 @@ fn is_mod_allowed_on_base(
     if !m.is_essence_only && resolve_item_mod_weight(m, base_tags, weights).is_eligible() {
         return true;
     }
-    class_essence_mod_ids.contains(m.id.as_str()) && !is_essence_mod_banned_on_base(m, base_tags)
+    if direct_essence_mod_ids.contains(m.id.as_str())
+        && !is_essence_mod_banned_on_base(m, base_tags, false)
+    {
+        return true;
+    }
+    multi_essence_mod_ids.contains(m.id.as_str())
+        && !is_essence_mod_banned_on_base(m, base_tags, true)
 }
 
 fn primary_family_of(m: &ModRecord) -> String {
@@ -1792,17 +2043,27 @@ pub fn build_item_catalog_dto(
         }
     }
 
-    // Index all Essence-granted mod IDs targeting this item class once.
-    let mut class_essence_mod_ids: HashSet<&str> = HashSet::new();
+    // Index all Essence-granted mod IDs targeting this item class once, separating direct
+    // guaranteed single-target essences (e.g. `Essence of Hysteria -> Gloves -> CriticalMultiplier4`,
+    // `Lesser Essence of the Body -> Focus -> IncreasedLife3`) from multi-outcome pools
+    // (e.g. `Lesser Essence of Enhancement` picking from armour/evasion/ES by base defence tag).
+    let mut direct_essence_mod_ids: HashSet<&str> = HashSet::new();
+    let mut multi_essence_mod_ids: HashSet<&str> = HashSet::new();
     for em in &catalog.essence_mods {
         if !essence_targets_item_class(em, spec.id) {
             continue;
         }
-        if let Some(ref mid) = em.mod_id {
-            class_essence_mod_ids.insert(mid.as_str());
-        }
-        for mid in &em.outcome_mod_ids {
-            class_essence_mod_ids.insert(mid.as_str());
+        if em.outcome_mod_ids.len() > 1 {
+            for mid in &em.outcome_mod_ids {
+                multi_essence_mod_ids.insert(mid.as_str());
+            }
+        } else {
+            if let Some(ref mid) = em.mod_id {
+                direct_essence_mod_ids.insert(mid.as_str());
+            }
+            for mid in &em.outcome_mod_ids {
+                direct_essence_mod_ids.insert(mid.as_str());
+            }
         }
     }
 
@@ -1817,11 +2078,23 @@ pub fn build_item_catalog_dto(
         }
 
         let eligible_any_base = if unique_tag_groups.is_empty() {
-            is_mod_allowed_on_base(&class_essence_mod_ids, m, &generic_class_tags, weights)
+            is_mod_allowed_on_base(
+                &direct_essence_mod_ids,
+                &multi_essence_mod_ids,
+                m,
+                &generic_class_tags,
+                weights,
+            )
         } else {
-            unique_tag_groups
-                .iter()
-                .any(|(tags, _)| is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights))
+            unique_tag_groups.iter().any(|(tags, _)| {
+                is_mod_allowed_on_base(
+                    &direct_essence_mod_ids,
+                    &multi_essence_mod_ids,
+                    m,
+                    tags,
+                    weights,
+                )
+            })
         };
         if !eligible_any_base {
             continue;
@@ -1906,7 +2179,13 @@ pub fn build_item_catalog_dto(
                 if !m.is_essence_only && resolve_item_mod_weight(m, tags, weights).is_eligible() {
                     has_non_essence_spawn_on_any_base = true;
                 }
-                if is_mod_allowed_on_base(&class_essence_mod_ids, m, tags, weights) {
+                if is_mod_allowed_on_base(
+                    &direct_essence_mod_ids,
+                    &multi_essence_mod_ids,
+                    m,
+                    tags,
+                    weights,
+                ) {
                     tier_compatible_base_ids.extend_from_slice(base_ids);
                 }
             }
@@ -1920,7 +2199,8 @@ pub fn build_item_catalog_dto(
             let effective_essence_only = m.is_essence_only
                 || (m.domain != DOMAIN_UNVEILED
                     && !has_non_essence_spawn_on_any_base
-                    && class_essence_mod_ids.contains(m.id.as_str()));
+                    && (direct_essence_mod_ids.contains(m.id.as_str())
+                        || multi_essence_mod_ids.contains(m.id.as_str())));
             tier_compatible_base_ids.sort_unstable();
             compatible_base_ids.extend_from_slice(&tier_compatible_base_ids);
 
@@ -3416,13 +3696,14 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             continue;
         }
 
+        let is_multi_outcome = candidate_mod_ids.len() > 1;
         let mut valid_targets: Vec<(u16, u8)> = Vec::new();
         for mid in candidate_mod_ids {
             let Some(&(target_group, target_tier)) = mod_id_to_group_tier.get(mid) else {
                 continue;
             };
             if let Some(&raw_mod) = mod_by_id.get(mid)
-                && is_essence_mod_banned_on_base(raw_mod, selected_base_tags)
+                && is_essence_mod_banned_on_base(raw_mod, selected_base_tags, is_multi_outcome)
             {
                 continue;
             }
@@ -3654,6 +3935,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             Some(dto),
             &solver_families,
             &roll_thresholds,
+            req.rule_profile,
         )?
     } else {
         (None, Vec::new())
@@ -3856,7 +4138,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     } else {
         32_000_000
     };
-    let config = CraftSolveConfig {
+    let mut config = CraftSolveConfig {
         budget: budget_ex,
         budget_buckets: 80,
         trade_time_penalty: req.trade_time_penalty.max(0.0),
@@ -3870,6 +4152,8 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         use_neural_guide: req.use_neural_guide,
         ..CraftSolveConfig::default()
     };
+    // The default memory guard binds first at the 256k tier (~20.6M outcomes): report it honestly.
+    config.max_outcomes = config.max_outcomes.min(config.memory_outcome_capacity());
 
     Ok((pool, config))
 }
@@ -6904,6 +7188,7 @@ pub fn evaluate_copilot_step_cached(
         Some(dto),
         &pool.families,
         &roll_thresholds,
+        pool.rule_profile,
     )?;
     let Some(curr_raw) = curr_key_opt else {
         return Ok(None);
@@ -7931,6 +8216,7 @@ fn encode_current_item(
     dto: Option<&WandCatalogDto>,
     families: &[ModFamilySpec],
     roll_thresholds: &HashMap<u16, Vec<i32>>,
+    rule_profile: RuleProfile,
 ) -> Result<(Option<ItemKey>, Vec<AffixDef>), AppError> {
     if let Some(catalog_dto) = dto {
         validate_current_item_roll_bounds(cur, catalog_dto)?;
@@ -8053,7 +8339,25 @@ fn encode_current_item(
             .ok()
             .and_then(AffixId::new)
             .ok_or_else(|| AppError::Internal("affix id overflow".to_owned()))?;
-        if a.provenance == Provenance::Fractured {
+        let dto_tier = dto.and_then(|d| {
+            d.families
+                .iter()
+                .find(|f| f.mod_group == a.mod_group)
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+        });
+        let is_patch10_breach = rule_profile == RuleProfile::Patch10
+            && dto_tier.is_some_and(|t| {
+                t.mod_id == "EssenceBreach"
+                    || t.essence_name_en
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
+            });
+        let eff_provenance = if is_patch10_breach {
+            Provenance::Fractured
+        } else {
+            a.provenance
+        };
+        if eff_provenance == Provenance::Fractured {
             has_fractured = true;
         }
         defs.push(AffixDef {
@@ -8064,9 +8368,9 @@ fn encode_current_item(
             roll_class,
             ilvl,
             tag_mask: fam.tag_mask,
-            provenance: a.provenance,
-            locked: a.provenance == Provenance::Fractured,
-            is_crafted: a.is_crafted || a.provenance == Provenance::Essence,
+            provenance: eff_provenance,
+            locked: eff_provenance == Provenance::Fractured,
+            is_crafted: a.is_crafted || a.provenance == Provenance::Essence || is_patch10_breach,
             special: AffixSpecial::None,
         });
         match fam.slot {
@@ -8125,12 +8429,15 @@ fn detect_clipboard_item_class(
     catalog: &CatalogData,
 ) -> Option<&'static ItemClassSpec> {
     let raw_class = parsed.item_class.trim();
+    let legacy_shield = is_legacy_shield_class_label(raw_class);
     if !raw_class.is_empty()
+        && !legacy_shield
         && let Some(spec) = find_item_class_spec(raw_class)
     {
         return Some(spec);
     }
-    // Fallback: match against base item names across all 16 craftable classes.
+    // Fallback (and primary disambiguator for legacy `Item Class: Shields`): match against base
+    // item names across all 19 craftable classes so CrestShield / Targe / Buckler resolve accurately.
     for spec in ITEM_CLASS_SPECS {
         let bases = bases_sorted_for_class(catalog, spec.id);
         if bases.is_empty() {
@@ -8150,12 +8457,44 @@ fn detect_clipboard_item_class(
             return Some(spec);
         }
     }
+    if legacy_shield {
+        return find_item_class_spec(raw_class);
+    }
     // Last-resort substring check for Russian/English base types when catalog is minimal fallback.
     let bt_low = parsed.base_type.to_ascii_lowercase();
     if bt_low.contains("wand") || parsed.base_type.contains("жезл") {
         return find_item_class_spec("Wand");
     }
     None
+}
+
+fn disambiguate_bases<'a>(
+    candidates: &[&'a WandBaseDto],
+    implicit_lines: &[String],
+) -> Option<&'a WandBaseDto> {
+    if candidates.len() <= 1 {
+        return candidates.first().copied();
+    }
+    if !implicit_lines.is_empty() {
+        let best = candidates.iter().copied().find(|b| {
+            b.implicit_mods_en
+                .iter()
+                .chain(b.implicit_mods_ru.iter())
+                .any(|imp| {
+                    let imp_low = imp.to_ascii_lowercase();
+                    let skill_tail = imp_low
+                        .split(':')
+                        .nth(1)
+                        .map_or(imp_low.as_str(), str::trim);
+                    !skill_tail.is_empty()
+                        && implicit_lines.iter().any(|line| line.contains(skill_tail))
+                })
+        });
+        if best.is_some() {
+            return best;
+        }
+    }
+    candidates.first().copied()
 }
 
 /// Parses `PoE` 2 `Ctrl+C` clipboard text and maps recognized mods to catalog `mod_group` + tier
@@ -8182,14 +8521,28 @@ pub fn parse_and_match_clipboard(
 
     let en_names: Vec<&str> = dto.bases.iter().map(|b| b.name_en.as_str()).collect();
     let ru_names: Vec<&str> = dto.bases.iter().map(|b| b.name_ru.as_str()).collect();
+    // Scan raw clipboard lines (not just `parsed.mods`) because `parse_clipboard_item` strips
+    // `Grants Skill:` / `Дарует умение:` header lines before explicit/implicit mod classification,
+    // yet those exact lines disambiguate identical-name bases like the 3 Shrine Sceptres!
+    let implicit_lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
     let matched_base = if is_craftable_class {
         parsed
             .resolve_base_type(&en_names)
-            .and_then(|n| dto.bases.iter().find(|b| b.name_en == n))
+            .and_then(|n| {
+                let cands: Vec<&WandBaseDto> =
+                    dto.bases.iter().filter(|b| b.name_en == n).collect();
+                disambiguate_bases(&cands, &implicit_lines)
+            })
             .or_else(|| {
-                parsed
-                    .resolve_base_type(&ru_names)
-                    .and_then(|n| dto.bases.iter().find(|b| b.name_ru == n))
+                parsed.resolve_base_type(&ru_names).and_then(|n| {
+                    let cands: Vec<&WandBaseDto> =
+                        dto.bases.iter().filter(|b| b.name_ru == n).collect();
+                    disambiguate_bases(&cands, &implicit_lines)
+                })
             })
     } else {
         None
@@ -8240,6 +8593,82 @@ pub fn parse_and_match_clipboard(
                     candidate_labels,
                 });
             }
+        }
+    }
+
+    // Detect Spell Damage + Maximum Mana hybrid ambiguity (e.g. PoE 2 1.0 `25% more Spell Damage`
+    // + `+42 to maximum Mana` can be EITHER 1 hybrid `MoreSpellDamageAndManaOnWeapon7` prefix OR
+    // 2 separate prefixes `MoreSpellDamageOnWeapon2` + `IncreasedMana4`). Block auto-start when a
+    // single hybrid tier in the catalog explains both matched lines so we never miscount slots!
+    let mut hybrid_candidates_check: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in matched_affixes.iter().enumerate() {
+        if a.slot != AffixSlot::Prefix || a.provenance != Provenance::Normal {
+            continue;
+        }
+        let Some(fa) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
+            continue;
+        };
+        let is_spell_dmg = matches!(
+            fa.primary_stat_id.as_str(),
+            "wand_mod_all_spell_damage_+%_final"
+                | "staff_mod_all_spell_damage_+%_final"
+                | "spell_damage_+%"
+        );
+        if !is_spell_dmg {
+            continue;
+        }
+        for (j, b) in matched_affixes.iter().enumerate() {
+            if i == j || b.slot != AffixSlot::Prefix || b.provenance != Provenance::Normal {
+                continue;
+            }
+            let Some(fb) = dto.families.iter().find(|f| f.mod_group == b.mod_group) else {
+                continue;
+            };
+            if fb.primary_stat_id == "base_maximum_mana" {
+                hybrid_candidates_check.push((i, j));
+            }
+        }
+    }
+    for (i, j) in hybrid_candidates_check {
+        let a = &matched_affixes[i];
+        let b = &matched_affixes[j];
+        let (Some(&v_spell), Some(&v_mana)) = (a.rolled_values.first(), b.rolled_values.first())
+        else {
+            continue;
+        };
+        let Some(fa) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
+            continue;
+        };
+        let spell_stat = fa.primary_stat_id.as_str();
+        let matching_hybrid = dto.families.iter().find(|hf| {
+            hf.slot == AffixSlot::Prefix
+                && matched_base.is_none_or(|b| {
+                    hf.compatible_base_ids.is_empty() || hf.compatible_base_ids.contains(&b.base_id)
+                })
+                && hf.tiers.iter().any(|ht| {
+                    parsed.item_level.is_none_or(|lv| ht.ilvl_req <= lv)
+                        && matched_base.is_none_or(|b| {
+                            ht.compatible_base_ids.is_empty()
+                                || ht.compatible_base_ids.contains(&b.base_id)
+                        })
+                        && ht.stats.len() >= 2
+                        && ht.stats.iter().any(|s| {
+                            s.stat_id == spell_stat && v_spell >= s.min && v_spell <= s.max
+                        })
+                        && ht.stats.iter().any(|s| {
+                            s.stat_id == "base_maximum_mana" && v_mana >= s.min && v_mana <= s.max
+                        })
+                })
+        });
+        if let Some(hf) = matching_hybrid {
+            ambiguous_mods.push(AmbiguousClipboardMod {
+                raw_text: format!("{} + {}", a.raw_text, b.raw_text),
+                kind: a.kind,
+                candidate_labels: vec![
+                    format!("1 гибридный префикс: {} ({})", hf.label_ru, hf.label_en),
+                    format!("2 отдельных префикса: {} + {}", a.label_ru, b.label_ru),
+                ],
+            });
         }
     }
 
@@ -8354,13 +8783,26 @@ fn extract_integers(s: &str) -> Vec<i32> {
     out
 }
 
-/// Returns `true` iff `m` is explicitly banned on `base_tags` by a non-`default` zero-weight
-/// spawn rule (e.g. `no_lightning_spell_mods = 0` on `Bone Wand`), while allowing Essence-only
-/// mods whose fallback `default` rule is `0` by design (e.g. `EssenceGlobalDefences1`).
-fn is_essence_mod_banned_on_base(m: &ModRecord, base_tags: &[String]) -> bool {
+/// Returns `true` iff `m` is banned on `base_tags`:
+/// - Always checks explicit non-`default` zero-weight spawn rules (e.g.
+///   `no_lightning_spell_mods = 0` on `Bone Wand`).
+/// - When `require_positive_rule_match` is `true` (multi-outcome pool essences such as
+///   `Lesser Essence of Enhancement` choosing across armour/evasion/ES defence mods), also
+///   rejects normal pool mods (`>= 1` positive spawn rule) whose positive rules did not match
+///   `base_tags` before `default = 0`. Direct single-target guaranteed essences (e.g.
+///   `Essence of Hysteria -> Gloves`, `Lesser Essence of the Body -> Focus`) pass `false`.
+fn is_essence_mod_banned_on_base(
+    m: &ModRecord,
+    base_tags: &[String],
+    require_positive_rule_match: bool,
+) -> bool {
+    let mut has_any_positive_rule = false;
     for rule in &m.spawn_weights {
         if rule.tag_id == "default" {
-            break;
+            return require_positive_rule_match && has_any_positive_rule && rule.weight <= 0;
+        }
+        if rule.weight > 0 {
+            has_any_positive_rule = true;
         }
         if base_tags.iter().any(|t| t == &rule.tag_id) {
             return rule.weight <= 0;
@@ -8442,11 +8884,45 @@ fn infer_stat_ids_from_mod_line(line: &str) -> &'static [&'static str] {
     if low.contains("to maximum mana") || line.contains("к максимуму маны") {
         return &["base_maximum_mana"];
     }
+    if low.contains("more spell damage")
+        || line.contains("больше урона от чар")
+        || line.contains("больше урона чарами")
+    {
+        return &[
+            "wand_mod_all_spell_damage_+%_final",
+            "staff_mod_all_spell_damage_+%_final",
+            "foci_mod_all_spell_damage_+%_final",
+        ];
+    }
     if low.contains("increased spell damage")
         || line.contains("увеличение урона от чар")
         || line.contains("повышение урона от чар")
     {
         return &["spell_damage_+%"];
+    }
+    if low.contains("withered") && (low.contains("magnitude") || low.contains("effect"))
+        || line.contains("увядания")
+    {
+        return &["withered_magnitude_+%"];
+    }
+    if low.contains("decay") || line.contains("распада") {
+        return &["decay_inflicted_+%"];
+    }
+    if (low.contains("curse") && (low.contains("magnitude") || low.contains("effect")))
+        || line.contains("эффекта проклятий")
+    {
+        return &["curse_effect_+%"];
+    }
+    if low.contains("exposure effect") || line.contains("восприимчивости") {
+        return &["exposure_effect_+%"];
+    }
+    if low.contains("damage over time") || line.contains("постепенного урона") {
+        return &["damage_over_time_+%"];
+    }
+    if (low.contains("2 additional projectiles") && low.contains("spell"))
+        || line.contains("2 дополнительных снаряда")
+    {
+        return &["spell_skills_fire_2_additional_projectiles_final_chance_%"];
     }
     if low.contains("increased lightning damage") || line.contains("увеличение урона от молнии")
     {
@@ -11159,6 +11635,7 @@ mod tests {
             None,
             &pool.families,
             &HashMap::new(),
+            RuleProfile::Patch10,
         )
         .unwrap();
         let enc_key = enc_key.unwrap();
@@ -11550,9 +12027,16 @@ mod tests {
             can_add_augment_socket: false,
             lock_seed: None,
         };
-        let ring_err =
-            encode_current_item(&cur_astrid, "Ring", "Кольца", None, &[], &HashMap::new())
-                .unwrap_err();
+        let ring_err = encode_current_item(
+            &cur_astrid,
+            "Ring",
+            "Кольца",
+            None,
+            &[],
+            &HashMap::new(),
+            RuleProfile::Patch10,
+        )
+        .unwrap_err();
         assert!(
             matches!(ring_err, AppError::BadRequest(ref msg) if msg.contains("Изобретательность Астрид")),
             "expected BadRequest Astrid error for Ring, got: {ring_err:?}"
@@ -11564,6 +12048,7 @@ mod tests {
             None,
             &[],
             &HashMap::new(),
+            RuleProfile::Patch10,
         )
         .unwrap();
         assert!(sceptre_key.unwrap().is_astrid_socketed());
@@ -11655,8 +12140,16 @@ Socket-bound: +15% increased Spell Damage (rune)
                 && !start_bound.can_add_augment_socket,
             "socket-bound 1-socket wand must disable both usable socket and adding socket"
         );
-        let (bound_key, _) =
-            encode_current_item(start_bound, "Wand", "Жезлы", None, &[], &HashMap::new()).unwrap();
+        let (bound_key, _) = encode_current_item(
+            start_bound,
+            "Wand",
+            "Жезлы",
+            None,
+            &[],
+            &HashMap::new(),
+            RuleProfile::Patch10,
+        )
+        .unwrap();
         assert_eq!(
             bound_key.unwrap().augment_socket_state(),
             AugmentSocketState::CannotSocket
@@ -15032,5 +15525,344 @@ Socket-bound: +15% increased Spell Damage (rune)
 
         eval_case(true, 18.0 / 45.0);
         eval_case(false, 8.0 / 45.0);
+    }
+
+    #[test]
+    fn poe2_1_0_shield_split_aliases_and_legacy_shield_compat() {
+        for (raw, expected_id) in [
+            ("TowerShield", "TowerShield"),
+            ("Tower Shields", "TowerShield"),
+            ("Ростовой щит", "TowerShield"),
+            ("Ростовые щиты", "TowerShield"),
+            ("CrestShield", "CrestShield"),
+            ("Crest Shields", "CrestShield"),
+            ("Гербовые щиты", "CrestShield"),
+            ("Targe", "Targe"),
+            ("Targes", "Targe"),
+            ("Тарджеты", "Targe"),
+            ("Buckler", "Buckler"),
+            ("Bucklers", "Buckler"),
+            ("Баклеры", "Buckler"),
+            // Legacy pre-1.0.0.1 Shield aliases still resolve safely.
+            ("Shield", "TowerShield"),
+            ("Shields", "TowerShield"),
+            ("Щит", "TowerShield"),
+            ("Щиты", "TowerShield"),
+        ] {
+            let spec =
+                find_item_class_spec(raw).unwrap_or_else(|| panic!("expected spec for {raw:?}"));
+            assert_eq!(spec.id, expected_id, "mismatch for {raw:?}");
+            assert_eq!(item_class_max_augment_sockets(spec.id), 1);
+            assert!(item_class_supports_astrid(spec.id));
+        }
+        assert_eq!(item_class_max_augment_sockets("Shield"), 1);
+
+        // Legacy `Item Class: Shields` clipboard text disambiguates to the exact split class via
+        // base-type lookup when the 1.0.0.1 catalog is loaded.
+        let mut catalog = poe2_data::build_fallback_wand_catalog();
+        catalog.base_items.push(poe2_data::BaseItemRecord {
+            id: "Metadata/Items/Armours/Shields/FourShieldDex1".to_owned(),
+            item_class_id: "Buckler".to_owned(),
+            name_en: "Leather Buckler".to_owned(),
+            name_ru: Some("Кожаный баклер".to_owned()),
+            inherits_from: "Metadata/Items/Armours/Shields/AbstractBuckler".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec![
+                "shield".to_owned(),
+                "buckler".to_owned(),
+                "default".to_owned(),
+            ],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        let legacy_clip =
+            "Item Class: Shields\nRarity: Normal\nLeather Buckler\n--------\nItem Level: 80";
+        let parsed = poe2_core::parse_clipboard_item(legacy_clip).unwrap();
+        let detected = detect_clipboard_item_class(&parsed, &catalog).unwrap();
+        assert_eq!(detected.id, "Buckler");
+
+        // Pre-1.0.0.1 snapshot containing legacy `item_class_id = "Shield"` bases still surfaces
+        // under `TowerShield` fallback.
+        let mut old_catalog = poe2_data::build_fallback_wand_catalog();
+        old_catalog.base_items.push(poe2_data::BaseItemRecord {
+            id: "Metadata/Items/Armours/Shields/FourShieldStr1".to_owned(),
+            item_class_id: "Shield".to_owned(),
+            name_en: "Splintered Tower Shield".to_owned(),
+            name_ru: None,
+            inherits_from: "Metadata/Items/Armours/Shields/AbstractShield".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["shield".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        assert_eq!(bases_sorted_for_class(&old_catalog, "TowerShield").len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn poe2_1_0_tags_essences_sceptres_and_more_spell_clipboard() {
+        // 1. Projectile "fire 2 additional projectiles" must NOT receive Fire or Elemental tags.
+        let proj_fam = WandModFamilyDto {
+            mod_group: 1,
+            exclusion_groups: vec![1],
+            family_key: "SpellsFire2AdditionalProjectileChance:spell_skills_fire_2_additional_projectiles_final_chance_%".to_owned(),
+            label_en: "Chance for Spells to Fire 2 Additional Projectiles".to_owned(),
+            label_ru: "Шанс чар выпустить 2 доп. снаряда".to_owned(),
+            slot: AffixSlot::Suffix,
+            tags: Vec::new(),
+            is_desecrated: false,
+            can_desecrate: false,
+            primary_stat_id: "spell_skills_fire_2_additional_projectiles_final_chance_%".to_owned(),
+            compatible_base_ids: Vec::new(),
+            tiers: Vec::new(),
+        };
+        let proj_mask = infer_stat_tag_mask(&proj_fam);
+        assert_ne!(proj_mask & (1 << 0), 0, "should still have caster tag");
+        assert_eq!(
+            proj_mask & ((1 << 2) | (1 << 5)),
+            0,
+            "projectile verb `fire` must not set Elemental or Fire tags (mask={proj_mask:#x})"
+        );
+
+        // 2. Multi-outcome Essence mod filter rejects pure dex_armour evasion on str_int_armour
+        //    Crest Shield, while still allowing pure essence-only (`default = 0` only) mods.
+        let dex_only_mod = poe2_data::ModRecord {
+            id: "LocalIncreasedEvasionRatingPercent1".to_owned(),
+            name_en: "Shade's".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 1,
+            families: vec!["DefencesPercent".to_owned()],
+            tags: Vec::new(),
+            stats: Vec::new(),
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "dex_armour".to_owned(),
+                    weight: 1,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        };
+        let pure_essence_mod = poe2_data::ModRecord {
+            id: "EssenceGlobalDefences1".to_owned(),
+            spawn_weights: vec![poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            }],
+            is_essence_only: true,
+            ..dex_only_mod.clone()
+        };
+        let str_int_tags = vec![
+            "str_int_armour".to_owned(),
+            "shield".to_owned(),
+            "default".to_owned(),
+        ];
+        assert!(is_essence_mod_banned_on_base(
+            &dex_only_mod,
+            &str_int_tags,
+            true
+        ));
+        assert!(!is_essence_mod_banned_on_base(
+            &dex_only_mod,
+            &str_int_tags,
+            false
+        ));
+        assert!(!is_essence_mod_banned_on_base(
+            &pure_essence_mod,
+            &str_int_tags,
+            true
+        ));
+
+        // 3. Bases sharing name_en with distinct implicit mods (e.g. 3 Shrine Sceptres) are all kept.
+        let mut cat = poe2_data::build_fallback_wand_catalog();
+        for (suffix, aura) in [
+            ("6a", "Grants Skill: Purity of Fire"),
+            ("6b", "Grants Skill: Purity of Ice"),
+            ("6c", "Grants Skill: Purity of Lightning"),
+        ] {
+            cat.base_items.push(poe2_data::BaseItemRecord {
+                id: format!("Metadata/Items/Weapons/OneHandWeapons/Sceptres/FourSceptre{suffix}"),
+                item_class_id: "Sceptre".to_owned(),
+                name_en: "Shrine Sceptre".to_owned(),
+                name_ru: Some("Скипетр святилища".to_owned()),
+                inherits_from: String::new(),
+                drop_level: 45,
+                mod_domain: 1,
+                tags: vec!["sceptre".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec![aura.to_owned()],
+                implicit_mods_ru: Vec::new(),
+            });
+        }
+        assert_eq!(bases_sorted_for_class(&cat, "Sceptre").len(), 3);
+
+        // 4. PoE 2 1.0 `more Spell Damage` clipboard matching stays separate from `increased`.
+        assert_eq!(
+            infer_stat_ids_from_mod_line("55% more Spell Damage"),
+            &[
+                "wand_mod_all_spell_damage_+%_final",
+                "staff_mod_all_spell_damage_+%_final",
+                "foci_mod_all_spell_damage_+%_final",
+            ]
+        );
+        assert_eq!(
+            infer_stat_ids_from_mod_line("55% больше урона от чар"),
+            &[
+                "wand_mod_all_spell_damage_+%_final",
+                "staff_mod_all_spell_damage_+%_final",
+                "foci_mod_all_spell_damage_+%_final",
+            ]
+        );
+        assert_eq!(
+            infer_stat_ids_from_mod_line("95% increased Spell Damage"),
+            &["spell_damage_+%"]
+        );
+
+        // 5. End-to-end `parse_and_match_clipboard` disambiguates Shrine Sceptres by `Grants Skill:`.
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let clip_ice = "Item Class: Sceptres\nRarity: Normal\nShrine Sceptre\n--------\nItem Level: 75\n--------\nGrants Skill: Level 18 Purity of Ice\n";
+        let res_ice =
+            parse_and_match_clipboard(clip_ice, &cat, &[], &prices, std::path::Path::new("."))
+                .unwrap();
+        let clip_light = "Item Class: Sceptres\nRarity: Normal\nShrine Sceptre\n--------\nItem Level: 75\n--------\nGrants Skill: Level 18 Purity of Lightning\n";
+        let res_light =
+            parse_and_match_clipboard(clip_light, &cat, &[], &prices, std::path::Path::new("."))
+                .unwrap();
+        assert_ne!(
+            res_ice.matched_base_id, res_light.matched_base_id,
+            "Purity of Ice vs Purity of Lightning Shrine Sceptres must resolve to distinct base_ids"
+        );
+        assert_eq!(res_ice.matched_base_id, Some(2));
+        assert_eq!(res_light.matched_base_id, Some(3));
+
+        // 6. Hybrid `(more Spell Damage, +maximum Mana)` ambiguity respects `ilvl`:
+        //    at ilvl 30 (`MoreSpellDamageAndManaOnWeapon7` needs ilvl 80), 2 separate prefixes are
+        //    unambiguous; at ilvl 80, the same pair is flagged ambiguous.
+        let mut wand_cat = poe2_data::build_fallback_wand_catalog();
+        wand_cat.mods.push(poe2_data::ModRecord {
+            id: "MoreSpellDamageOnWeapon2".to_owned(),
+            name_en: "Adept's".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 8,
+            families: vec!["WeaponCasterDamagePrefix".to_owned()],
+            tags: Vec::new(),
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "wand_mod_all_spell_damage_+%_final".to_owned(),
+                min: 24,
+                max: 26,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        wand_cat.mods.push(poe2_data::ModRecord {
+            id: "IncreasedMana4".to_owned(),
+            name_en: "Sapphire".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 25,
+            families: vec!["IncreasedMana".to_owned()],
+            tags: Vec::new(),
+            stats: vec![poe2_data::ModStatBound {
+                stat_id: "base_maximum_mana".to_owned(),
+                min: 35,
+                max: 54,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        wand_cat.mods.push(poe2_data::ModRecord {
+            id: "MoreSpellDamageAndManaOnWeapon7".to_owned(),
+            name_en: "Lich's".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 80,
+            families: vec!["SpellDamageAndMana".to_owned()],
+            tags: Vec::new(),
+            stats: vec![
+                poe2_data::ModStatBound {
+                    stat_id: "wand_mod_all_spell_damage_+%_final".to_owned(),
+                    min: 25,
+                    max: 28,
+                },
+                poe2_data::ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 42,
+                    max: 45,
+                },
+            ],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        let clip_lv30 = "Item Class: Wands\nRarity: Rare\nTest Wand\nAttuned Wand\n--------\nItem Level: 30\n--------\n25% more Spell Damage\n+42 to maximum Mana\n";
+        let res_lv30 = parse_and_match_clipboard(
+            clip_lv30,
+            &wand_cat,
+            &[],
+            &prices,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        assert!(
+            res_lv30.ambiguous_mods.is_empty(),
+            "ilvl 30 wand cannot roll ilvl 80 hybrid -> must not be ambiguous, got {:?}",
+            res_lv30.ambiguous_mods
+        );
+        let clip_lv80 = "Item Class: Wands\nRarity: Rare\nTest Wand\nAttuned Wand\n--------\nItem Level: 80\n--------\n25% more Spell Damage\n+42 to maximum Mana\n";
+        let res_lv80 = parse_and_match_clipboard(
+            clip_lv80,
+            &wand_cat,
+            &[],
+            &prices,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        assert!(
+            !res_lv80.ambiguous_mods.is_empty(),
+            "ilvl 80 wand matches both 1 hybrid and 2 separate prefixes -> must be ambiguous"
+        );
     }
 }

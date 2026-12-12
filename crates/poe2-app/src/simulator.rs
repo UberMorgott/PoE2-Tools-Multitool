@@ -975,12 +975,21 @@ fn build_sim_context(
                     fam.tiers.len()
                 )));
             }
+            let dto_tier = dto
+                .families
+                .iter()
+                .find(|f| f.mod_group == a.mod_group)
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier));
+            let is_patch10_breach = flags.rule_profile == RuleProfile::Patch10
+                && dto_tier.is_some_and(|t| {
+                    t.mod_id == "EssenceBreach"
+                        || t.essence_name_en
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
+                });
+            let eff_fractured = a.provenance == Provenance::Fractured || is_patch10_breach;
             if let Some(rolled) = a.rolled_value {
-                let bounds = dto
-                    .families
-                    .iter()
-                    .find(|f| f.mod_group == a.mod_group)
-                    .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+                let bounds = dto_tier
                     .and_then(|t| t.stats.first())
                     .map(|st| (st.min.min(st.max), st.min.max(st.max)));
                 let Some((raw_lo, raw_hi)) = bounds else {
@@ -989,7 +998,7 @@ fn build_sim_context(
                         a.mod_group, a.tier
                     )));
                 };
-                let (lo, hi) = if current_item.corrupted && a.provenance != Provenance::Fractured {
+                let (lo, hi) = if current_item.corrupted && !eff_fractured {
                     (
                         raw_lo.min(sanctify_min_roll(raw_lo)),
                         raw_hi.max(sanctify_max_roll(raw_hi)),
@@ -1051,13 +1060,26 @@ fn build_sim_context(
             }
             a.slot.unwrap_or(AffixSlot::Prefix)
         };
-        if a.provenance == Provenance::Fractured {
+        let is_patch10_breach = a.special == AffixSpecial::None
+            && flags.rule_profile == RuleProfile::Patch10
+            && dto
+                .families
+                .iter()
+                .find(|f| f.mod_group == a.mod_group)
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+                .is_some_and(|t| {
+                    t.mod_id == "EssenceBreach"
+                        || t.essence_name_en
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
+                });
+        if a.provenance == Provenance::Fractured || is_patch10_breach {
             fractured_cnt += 1;
         }
         if SimContext::is_affix_desecrated(a) {
             desecrated_cnt += 1;
         }
-        if SimContext::is_affix_crafted(a) {
+        if SimContext::is_affix_crafted(a) || is_patch10_breach {
             crafted_cnt += 1;
         }
         match slot {
@@ -1265,6 +1287,32 @@ impl SimContext {
                 .solver_family(a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
                 .map_or(1, |t| t.ilvl_req.max(1)),
+        }
+    }
+
+    fn normalize_current_item(&self, item: &mut CurrentItemInput) {
+        if self.flags.rule_profile != RuleProfile::Patch10 {
+            return;
+        }
+        for a in &mut item.affixes {
+            if a.special != AffixSpecial::None {
+                continue;
+            }
+            let is_breach = self
+                .dto_family_by_group
+                .get(&a.mod_group)
+                .and_then(|&fi| self.dto.families.get(fi))
+                .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+                .is_some_and(|t| {
+                    t.mod_id == "EssenceBreach"
+                        || t.essence_name_en
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
+                });
+            if is_breach {
+                a.provenance = Provenance::Fractured;
+                a.is_crafted = true;
+            }
         }
     }
 
@@ -3603,6 +3651,16 @@ fn evaluate_action_legality(
                         }
                         return Ok(());
                     }
+                    if ess.adds_fractured_crafted_for(ctx.flags.rule_profile)
+                        && item
+                            .affixes
+                            .iter()
+                            .any(|a| a.provenance == Provenance::Fractured)
+                    {
+                        return Err(
+                            "На предмете уже есть расколотый (Fractured) модификатор.".to_owned()
+                        );
+                    }
                     let excl = ctx.present_exclusion_set(item);
                     let any_valid = std::iter::once((ess.target_mod_group, ess.target_tier))
                         .chain(ess.alt_targets.iter().copied())
@@ -3840,11 +3898,14 @@ pub fn list_simulator_actions(
         data_dir,
     )?;
 
-    let all_actions = build_all_sim_actions(&ctx, req.current_item.lock_seed.is_some());
+    let mut current_item = req.current_item.clone();
+    ctx.normalize_current_item(&mut current_item);
+
+    let all_actions = build_all_sim_actions(&ctx, current_item.lock_seed.is_some());
     let mut actions = Vec::with_capacity(all_actions.len());
     for (action_id, category_ru, parsed) in all_actions {
         let (name_en, name_ru, cost_ex) = action_display_meta(&parsed, ctx.white_base_price_ex);
-        let legality = evaluate_action_legality(&ctx, &req.current_item, &parsed);
+        let legality = evaluate_action_legality(&ctx, &current_item, &parsed);
         let icon_files = ctx.icons_for(&action_id);
         actions.push(SimActionDto {
             action_id,
@@ -3858,8 +3919,8 @@ pub fn list_simulator_actions(
         });
     }
 
-    let affix_lines = ctx.render_affix_lines(&req.current_item);
-    let goal_achieved = ctx.evaluate_goal_achieved(&req.current_item);
+    let affix_lines = ctx.render_affix_lines(&current_item);
+    let goal_achieved = ctx.evaluate_goal_achieved(&current_item);
 
     Ok(SimActionsResponse {
         item_class_id: ctx.item_class_id.to_owned(),
@@ -4280,8 +4341,11 @@ pub fn execute_simulator_step(
     let seed_used = resolve_seed(req.seed)?;
     let mut rng = SplitMix64::from_seed(seed_used);
 
+    let mut normalized_current = req.current_item.clone();
+    ctx.normalize_current_item(&mut normalized_current);
+
     let Some((action_id, parsed_action)) =
-        resolve_sim_action(&ctx, &req.action_id, req.current_item.lock_seed.is_some())
+        resolve_sim_action(&ctx, &req.action_id, normalized_current.lock_seed.is_some())
     else {
         return Err(AppError::BadRequest(format!(
             "Неизвестное действие симулятора `{}`.",
@@ -4289,11 +4353,11 @@ pub fn execute_simulator_step(
         )));
     };
 
-    if let Err(reason) = evaluate_action_legality(&ctx, &req.current_item, &parsed_action) {
+    if let Err(reason) = evaluate_action_legality(&ctx, &normalized_current, &parsed_action) {
         return Err(AppError::BadRequest(reason));
     }
 
-    let mut next_item = req.current_item.clone();
+    let mut next_item = normalized_current;
     for a in &mut next_item.affixes {
         a.roll_class = if matches!(a.special, AffixSpecial::None) {
             ctx.compute_roll_class(a.mod_group, a.rolled_value)
@@ -5014,7 +5078,11 @@ fn apply_direct_sim_action(
                             mod_group: mg,
                             tier,
                             roll_class,
-                            provenance: Provenance::Essence,
+                            provenance: if ess.adds_fractured_crafted_for(ctx.flags.rule_profile) {
+                                Provenance::Fractured
+                            } else {
+                                Provenance::Essence
+                            },
                             rolled_value,
                             is_crafted: true,
                             special: AffixSpecial::None,
@@ -6159,6 +6227,11 @@ fn collect_rare_essence_goal_winners(
         for rem_idx in eligible_rem {
             let mut after_rm = prev.to_vec();
             after_rm.remove(rem_idx);
+            let ess_prov = if ess.adds_fractured_crafted_for(ctx.flags.rule_profile) {
+                Provenance::Fractured
+            } else {
+                Provenance::Essence
+            };
             if let Some((min_rc, frac)) = winning_min_roll_class_for_ctx(
                 ctx,
                 &after_rm,
@@ -6166,7 +6239,7 @@ fn collect_rare_essence_goal_winners(
                 mg,
                 slot,
                 tier,
-                Provenance::Essence,
+                ess_prov,
                 true,
             ) {
                 let prob = p_target * p_rem * frac;
@@ -8609,7 +8682,12 @@ fn run_strategy_simulation_with_policy(
         data_dir,
     )?;
 
-    let initial_current_item = solve_req.current_item.as_ref();
+    let normalized_initial_current_item = solve_req.current_item.as_ref().map(|item| {
+        let mut norm = item.clone();
+        sim_ctx.normalize_current_item(&mut norm);
+        norm
+    });
+    let initial_current_item = normalized_initial_current_item.as_ref();
     let (single_trace, batch) = match req.mode {
         SimStrategyMode::SingleTrace => {
             let res = simulate_policy_rollout(
