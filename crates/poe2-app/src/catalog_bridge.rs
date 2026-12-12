@@ -477,6 +477,102 @@ pub fn find_item_class_spec_for_trade_query(
     find_item_class_spec_by_trade_category(trade_category)
 }
 
+/// Summary of spawn-weight data quality for the exact base and item level solved, kept strictly
+/// separate from LAO\* model optimality certification (`certified_optimal` / `optimality_gap_pct`).
+#[derive(Copy, Clone, Eq, PartialEq, Default, Debug, Serialize, Deserialize)]
+pub struct WeightQualityDto {
+    /// Eligible tiers whose spawn weights rely on calibrated estimates (`CalibratedEstimate` or
+    /// `EligibleUnknownWeight` fallback curves).
+    pub estimated_tiers: u32,
+    /// Eligible tiers backed by community-measured weights (`CommunityMeasured`).
+    pub community_tiers: u32,
+    /// Eligible tiers overridden manually by the user (`ManualOverride`).
+    pub manual_tiers: u32,
+    /// Eligible tiers with exact numerical weights from `.datc64` (`Exact`).
+    pub exact_tiers: u32,
+    /// `true` iff Desecration was enabled and standard pool mods used the modeled `0.25x`
+    /// Desecration weight assumption alongside Unveiled mods.
+    pub modeled_desecration: bool,
+}
+
+/// Computes exact base- & ilvl-scoped spawn-weight data quality for UI disclosure (counting every
+/// eligible tier including junk mods, because junk weights affect denominator probabilities).
+#[must_use]
+pub fn compute_weight_quality_for_base(
+    dto: &WandCatalogDto,
+    selected_base_id: u16,
+    effective_ilvl: u8,
+    allow_desecration: bool,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+) -> WeightQualityDto {
+    let Some(base_dto) = dto.bases.iter().find(|b| b.base_id == selected_base_id) else {
+        return WeightQualityDto::default();
+    };
+    let Some(base_rec) = catalog.base_items.iter().find(|b| b.id == base_dto.id) else {
+        return WeightQualityDto::default();
+    };
+    let mod_by_id: HashMap<&str, &ModRecord> =
+        catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut seen_mods: HashSet<&str> = HashSet::new();
+    let mut out = WeightQualityDto::default();
+
+    for fam in &dto.families {
+        for t in &fam.tiers {
+            if t.ilvl_req > effective_ilvl || !seen_mods.insert(t.mod_id.as_str()) {
+                continue;
+            }
+            let Some(&raw_mod) = mod_by_id.get(t.mod_id.as_str()) else {
+                continue;
+            };
+            if raw_mod.is_essence_only {
+                continue;
+            }
+            if raw_mod.domain == DOMAIN_UNVEILED && !allow_desecration {
+                continue;
+            }
+            match resolve_item_mod_weight(raw_mod, &base_rec.tags, weights) {
+                ResolvedWeight::Known {
+                    weight,
+                    confidence,
+                    manual_override,
+                    ..
+                } if weight > 0.0 => {
+                    if manual_override || confidence == WeightConfidence::ManualOverride {
+                        out.manual_tiers = out.manual_tiers.saturating_add(1);
+                    } else {
+                        match confidence {
+                            WeightConfidence::Exact => {
+                                out.exact_tiers = out.exact_tiers.saturating_add(1);
+                            }
+                            WeightConfidence::CommunityMeasured => {
+                                out.community_tiers = out.community_tiers.saturating_add(1);
+                            }
+                            WeightConfidence::CalibratedEstimate
+                            | WeightConfidence::ManualOverride => {
+                                out.estimated_tiers = out.estimated_tiers.saturating_add(1);
+                            }
+                        }
+                    }
+                    if allow_desecration && raw_mod.domain != DOMAIN_UNVEILED {
+                        out.modeled_desecration = true;
+                    }
+                }
+                ResolvedWeight::EligibleUnknownWeight { .. } => {
+                    out.estimated_tiers = out.estimated_tiers.saturating_add(1);
+                    if allow_desecration && raw_mod.domain != DOMAIN_UNVEILED {
+                        out.modeled_desecration = true;
+                    }
+                }
+                ResolvedWeight::Known { .. }
+                | ResolvedWeight::Forbidden { .. }
+                | ResolvedWeight::Missing => {}
+            }
+        }
+    }
+    out
+}
+
 /// Summary of an available craftable item class returned by `GET /api/catalog/classes`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemClassSummaryDto {
@@ -2391,6 +2487,11 @@ fn build_currency_dtos(
             "Abyss"
         } else if c
             .base_item_id
+            .starts_with("Metadata/Items/Currency/ConquerorsReforge")
+        {
+            "Forgemark"
+        } else if c
+            .base_item_id
             .starts_with("Metadata/Items/Currency/CurrencyJewelleryQuality")
             || c.name_en.ends_with("Catalyst")
         {
@@ -2539,6 +2640,8 @@ pub fn is_relevant_crafting_currency(name_en: &str, base_item_id: &str) -> bool 
 
     if base_item_id.starts_with("Metadata/Items/Currency/AbyssalBenchTicket")
         || base_item_id.starts_with("Metadata/Items/Currency/CurrencyJewelleryQuality")
+        || (base_item_id.starts_with("Metadata/Items/Currency/ConquerorsReforge")
+            && !base_item_id.ends_with("Quest"))
     {
         return true;
     }
@@ -8584,7 +8687,9 @@ pub fn parse_and_match_clipboard(
                 tier: tier.tier,
                 provenance,
                 rolled_values: nums,
-                is_crafted: provenance == Provenance::Essence || tier.is_essence_only,
+                is_crafted: line.is_crafted
+                    || provenance == Provenance::Essence
+                    || tier.is_essence_only,
             }),
             LineMatch::Ambiguous(candidate_labels) => {
                 ambiguous_mods.push(AmbiguousClipboardMod {
@@ -15864,5 +15969,45 @@ Socket-bound: +15% increased Spell Damage (rune)
             !res_lv80.ambiguous_mods.is_empty(),
             "ilvl 80 wand matches both 1 hybrid and 2 separate prefixes -> must be ambiguous"
         );
+    }
+
+    #[test]
+    fn poe2_1_0_forgemark_wallet_weight_quality_and_crafted_compat() {
+        // 1. Legacy ParsedModLine JSON without `is_crafted` deserializes cleanly.
+        let legacy: poe2_core::ParsedModLine =
+            serde_json::from_str(r#"{"text":"+50 to maximum Mana","kind":"Explicit"}"#).unwrap();
+        assert!(!legacy.is_crafted);
+
+        // 2. Tradeable 1.0 Forgemark / Bloodmark currencies are included; Quest copy excluded.
+        assert!(is_relevant_crafting_currency(
+            "Sovereign Iron",
+            "Metadata/Items/Currency/ConquerorsReforgeWeaponHigh"
+        ));
+        assert!(is_relevant_crafting_currency(
+            "Crimson Copper",
+            "Metadata/Items/Currency/ConquerorsReforgeWeaponModTier"
+        ));
+        assert!(!is_relevant_crafting_currency(
+            "Crimson Copper",
+            "Metadata/Items/Currency/ConquerorsReforgeWeaponLowQuest"
+        ));
+
+        // 3. `compute_weight_quality_for_base` counts eligible estimated tiers & modeled Desecration.
+        let cat = poe2_data::build_fallback_wand_catalog();
+        let weights = poe2_data::default_wand_weight_overlay().entries;
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto =
+            build_item_catalog_dto("Wand", &cat, &weights, &prices, std::path::Path::new("."));
+        let wq = compute_weight_quality_for_base(&dto, 1, 82, true, &cat, &weights);
+        assert!(
+            wq.estimated_tiers > 0,
+            "fallback wand overlay uses calibrated estimates"
+        );
+        assert!(
+            wq.modeled_desecration,
+            "desecration enabled -> modeled_desecration=true"
+        );
+        let wq_no_desec = compute_weight_quality_for_base(&dto, 1, 82, false, &cat, &weights);
+        assert!(!wq_no_desec.modeled_desecration);
     }
 }

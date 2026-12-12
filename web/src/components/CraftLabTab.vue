@@ -4901,18 +4901,18 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <strong class="dk-val mono">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</strong>
               </div>
               <div class="docked-kpi-cell">
-                <span class="dk-label">Оптимальность</span>
+                <span class="dk-label">В модели</span>
                 <span
                   v-if="solveResult.report.certified_optimal"
                   class="badge badge-ok dk-badge"
-                  title="Доказанный глобальный оптимум LAO*: V_lower == V_upper"
+                  title="Доказанный оптимум внутри заданной модели вероятностей и цен (LAO*: V_lower == V_upper). Не учитывает погрешность самих оценочных весов."
                 >
-                  ✓ Оптимум
+                  ✓ Оптимум в модели
                 </span>
                 <span
                   v-else-if="solveResult.report.lower_bound_cost != null"
                   class="badge badge-warn dk-badge"
-                  :title="`Интервал LAO*: ${formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor')}..${formatOutwardBound(cheapestUpperCostEx, divRate, 'ceil')}`"
+                  :title="`Зазор характеризует точность решения при заданных вероятностях и не учитывает погрешность самих весов. Интервал LAO*: ${formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor')}..${formatOutwardBound(cheapestUpperCostEx, divRate, 'ceil')}`"
                 >
                   Зазор {{ (solveResult.report.optimality_gap_pct ?? 0).toFixed(1) }}%
                 </span>
@@ -5146,16 +5146,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <span
               v-if="solveResult.report.certified_optimal"
               class="badge badge-ok badge-lao-cert"
-              title="Доказанный глобальный оптимум (Cheapest, λ=0) для выбранной базы, ilvl, профиля правил и входных офферов: V_lower == V_upper."
+              title="Доказанный глобальный оптимум внутри заданной модели вероятностей и цен (Cheapest, λ=0: V_lower == V_upper). Не учитывает погрешность самих оценочных весов."
             >
-              ✓ Доказанный оптимум (LAO*)
+              ✓ Оптимум в модели (LAO*)
             </span>
             <template v-else-if="solveResult.report.lower_bound_cost != null">
               <span
                 class="badge badge-warn badge-lao-bound"
-                title="Интервал LAO* [V_lower, V_upper] (округлён наружу, включая штраф за время трейда) для выбранной базы и ilvl при λ=0."
+                title="Зазор характеризует точность решения при заданных вероятностях (LAO* [V_lower, V_upper] при λ=0) и не учитывает погрешность самих весов."
               >
-                <span>Интервал LAO*:</span>
+                <span>Интервал в модели:</span>
                 <strong class="mono">{{ formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor') }}</strong>
                 <span>..</span>
                 <strong class="mono">{{ formatOutwardBound(cheapestUpperCostEx, divRate, 'ceil') }}</strong>
@@ -5183,6 +5183,23 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 Углубить до {{ nextDeepenDepth / 1000 }}k
               </button>
             </template>
+            <span
+              v-if="
+                solveResult.weight_quality &&
+                (solveResult.weight_quality.estimated_tiers > 0 ||
+                  solveResult.weight_quality.modeled_desecration)
+              "
+              class="badge badge-warn"
+              :title="`Качество исходных весов для этой базы/ilvl: оценочных тиров ${solveResult.weight_quality.estimated_tiers}, из сообщества ${solveResult.weight_quality.community_tiers}, ручных ${solveResult.weight_quality.manual_tiers}, точных ${solveResult.weight_quality.exact_tiers}${solveResult.weight_quality.modeled_desecration ? '; обычные моды в Desecration смоделированы с коэффициентом 0.25x' : ''}. Фактическая стоимость крафта может отличаться.`"
+            >
+              ⚠
+              <template v-if="solveResult.weight_quality.estimated_tiers > 0">
+                Веса {{ solveResult.weight_quality.estimated_tiers }} тиров оценочные
+              </template>
+              <template v-else>
+                Моделируемая Desecration (0.25x)
+              </template>
+            </span>
             <span
               v-if="activeNeuralStats?.enabled"
               class="badge badge-neural"

@@ -8113,14 +8113,24 @@ impl SideRelaxation {
                                             continue;
                                         }
                                         let v_hit = same_state(m - 1, open - 1, c_st, desec);
+                                        let v_miss_side = same_state(m, open - 1, c_st, desec);
                                         let v_miss = h[idx];
-                                        best = best.min(c_orb + p * v_hit + (1.0 - p) * v_miss);
+                                        // Provably admissible slot-consuming single Exalt:
+                                        // exact min over `q = P(draw on side) in [0, 1]` and
+                                        // `p_real in [0, p]` (linear in both -> minimum at endpoints).
+                                        let on_side =
+                                            mul_prob(p, v_hit) + mul_prob(1.0 - p, v_miss_side);
+                                        best =
+                                            best.min(c_orb + v_miss.min(v_miss_side).min(on_side));
                                         if lock_enabled && p > 0.0 && v_lock_reject.is_finite() {
+                                            let lk_hit = (c_orb + v_hit).min(v_lock_reject);
+                                            let lk_miss_side =
+                                                (c_orb + v_miss_side).min(v_lock_reject);
+                                            let lk_other = (c_orb + v_miss).min(v_lock_reject);
+                                            let lk_on_side = mul_prob(p, lk_hit)
+                                                + mul_prob(1.0 - p, lk_miss_side);
                                             best = best.min(
-                                                c_lock
-                                                    + p * (c_orb + v_hit).min(v_lock_reject)
-                                                    + (1.0 - p)
-                                                        * (c_orb + v_miss).min(v_lock_reject),
+                                                c_lock + lk_other.min(lk_miss_side).min(lk_on_side),
                                             );
                                         }
                                         if pool.allow_homogenising && p > 0.0 {
@@ -8139,19 +8149,25 @@ impl SideRelaxation {
                                                 desec,
                                             );
                                             let q_ge = c_ge
-                                                + q1 * q1 * v_miss
-                                                + 2.0 * p * q1 * v_hit
-                                                + p * p * v_hit2;
+                                                + mul_prob(q1 * q1, v_miss)
+                                                + mul_prob(2.0 * p * q1, v_hit)
+                                                + mul_prob(p * p, v_hit2);
                                             best = best.min(q_ge);
                                             if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
                                             {
                                                 let q_ge_lock = c_lock
-                                                    + q1 * q1 * (c_ge + v_miss).min(v_lock_reject)
-                                                    + 2.0
-                                                        * p
-                                                        * q1
-                                                        * (c_ge + v_hit).min(v_lock_reject)
-                                                    + p * p * (c_ge + v_hit2).min(v_lock_reject);
+                                                    + mul_prob(
+                                                        q1 * q1,
+                                                        (c_ge + v_miss).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        2.0 * p * q1,
+                                                        (c_ge + v_hit).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        p * p,
+                                                        (c_ge + v_hit2).min(v_lock_reject),
+                                                    );
                                                 best = best.min(q_ge_lock);
                                             }
                                             if pool.allow_homogenising && p > 0.0 {
@@ -8162,27 +8178,42 @@ impl SideRelaxation {
                                                 );
                                             }
                                         } else {
-                                            best = best.min(c_ge + p * v_hit + (1.0 - p) * v_miss);
+                                            best = best.min(
+                                                c_ge + mul_prob(p, v_hit)
+                                                    + mul_prob(1.0 - p, v_miss),
+                                            );
                                             if lock_enabled && p > 0.0 && v_lock_reject.is_finite()
                                             {
                                                 best = best.min(
                                                     c_lock
-                                                        + p * (c_ge + v_hit).min(v_lock_reject)
-                                                        + (1.0 - p)
-                                                            * (c_ge + v_miss).min(v_lock_reject),
+                                                        + mul_prob(
+                                                            p,
+                                                            (c_ge + v_hit).min(v_lock_reject),
+                                                        )
+                                                        + mul_prob(
+                                                            1.0 - p,
+                                                            (c_ge + v_miss).min(v_lock_reject),
+                                                        ),
                                                 );
                                             }
                                         }
                                     }
                                     for &(c_cat, pc) in &cat_exalt_tiers {
                                         let v_hit = same_state(m - 1, open - 1, c_st, desec);
-                                        best = best.min(c_cat + pc * v_hit + (1.0 - pc) * h[idx]);
+                                        let v_miss_side = same_state(m, open - 1, c_st, desec);
+                                        let on_side =
+                                            mul_prob(pc, v_hit) + mul_prob(1.0 - pc, v_miss_side);
+                                        best =
+                                            best.min(c_cat + h[idx].min(v_miss_side).min(on_side));
                                         if lock_enabled && pc > 0.0 && v_lock_reject.is_finite() {
+                                            let lk_hit = (c_cat + v_hit).min(v_lock_reject);
+                                            let lk_miss_side =
+                                                (c_cat + v_miss_side).min(v_lock_reject);
+                                            let lk_other = (c_cat + h[idx]).min(v_lock_reject);
+                                            let lk_on_side = mul_prob(pc, lk_hit)
+                                                + mul_prob(1.0 - pc, lk_miss_side);
                                             best = best.min(
-                                                c_lock
-                                                    + pc * (c_cat + v_hit).min(v_lock_reject)
-                                                    + (1.0 - pc)
-                                                        * (c_cat + h[idx]).min(v_lock_reject),
+                                                c_lock + lk_other.min(lk_miss_side).min(lk_on_side),
                                             );
                                         }
                                         if open >= 2 {
@@ -8195,19 +8226,25 @@ impl SideRelaxation {
                                             );
                                             let c_cge = c_cat + p_prices.omen_greater_exalt;
                                             let q_cge = c_cge
-                                                + qc * qc * h[idx]
-                                                + 2.0 * pc * qc * v_hit
-                                                + pc * pc * v_hit2;
+                                                + mul_prob(qc * qc, h[idx])
+                                                + mul_prob(2.0 * pc * qc, v_hit)
+                                                + mul_prob(pc * pc, v_hit2);
                                             best = best.min(q_cge);
                                             if lock_enabled && pc > 0.0 && v_lock_reject.is_finite()
                                             {
                                                 let q_cge_lock = c_lock
-                                                    + qc * qc * (c_cge + h[idx]).min(v_lock_reject)
-                                                    + 2.0
-                                                        * pc
-                                                        * qc
-                                                        * (c_cge + v_hit).min(v_lock_reject)
-                                                    + pc * pc * (c_cge + v_hit2).min(v_lock_reject);
+                                                    + mul_prob(
+                                                        qc * qc,
+                                                        (c_cge + h[idx]).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        2.0 * pc * qc,
+                                                        (c_cge + v_hit).min(v_lock_reject),
+                                                    )
+                                                    + mul_prob(
+                                                        pc * pc,
+                                                        (c_cge + v_hit2).min(v_lock_reject),
+                                                    );
                                                 best = best.min(q_cge_lock);
                                             }
                                         }

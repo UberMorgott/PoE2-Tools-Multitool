@@ -16,11 +16,15 @@ pub enum ModLineKind {
     Crafted,
 }
 
-/// Single modifier line extracted from clipboard text (with trailing tag stripped).
+/// Single modifier line extracted from clipboard text (with trailing tags stripped).
 #[derive(Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct ParsedModLine {
     pub text: String,
     pub kind: ModLineKind,
+    /// Independent Crafted flag (orthogonal to `kind`, e.g. `Fractured + Crafted` from
+    /// `Essence of the Breach` in `PoE` 2 `1.0`).
+    #[serde(default)]
+    pub is_crafted: bool,
 }
 
 /// Parsed representation of a `PoE` 2 item copied via `Ctrl+C`.
@@ -457,7 +461,7 @@ fn is_non_mod_line(line: &str) -> bool {
 }
 
 fn classify_mod_line(line: &str) -> ParsedModLine {
-    let suffixes = [
+    const SUFFIXES: &[(&str, ModLineKind)] = &[
         (" (fractured)", ModLineKind::Fractured),
         (" (расколотый)", ModLineKind::Fractured),
         (" (desecrated)", ModLineKind::Desecrated),
@@ -475,18 +479,51 @@ fn classify_mod_line(line: &str) -> ParsedModLine {
         (" (руна)", ModLineKind::Rune),
     ];
 
-    for (tag, kind) in suffixes {
-        if let Some(clean) = line.strip_suffix(tag) {
-            return ParsedModLine {
-                text: clean.trim().to_owned(),
-                kind,
-            };
+    let mut clean = line.trim();
+    let mut non_explicit_kind: Option<ModLineKind> = None;
+    let mut is_fractured = false;
+    let mut is_desecrated = false;
+    let mut is_crafted = false;
+
+    loop {
+        let mut matched = false;
+        for &(tag, kind) in SUFFIXES {
+            if let Some(rest) = clean.strip_suffix(tag) {
+                clean = rest.trim_end();
+                match kind {
+                    ModLineKind::Rune | ModLineKind::Implicit | ModLineKind::Enchant => {
+                        non_explicit_kind.get_or_insert(kind);
+                    }
+                    ModLineKind::Fractured => is_fractured = true,
+                    ModLineKind::Desecrated => is_desecrated = true,
+                    ModLineKind::Crafted => is_crafted = true,
+                    ModLineKind::Explicit => {}
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
         }
     }
 
+    let kind = if let Some(nk) = non_explicit_kind {
+        nk
+    } else if is_fractured {
+        ModLineKind::Fractured
+    } else if is_desecrated {
+        ModLineKind::Desecrated
+    } else if is_crafted {
+        ModLineKind::Crafted
+    } else {
+        ModLineKind::Explicit
+    };
+
     ParsedModLine {
-        text: line.to_owned(),
-        kind: ModLineKind::Explicit,
+        text: clean.to_owned(),
+        kind,
+        is_crafted: non_explicit_kind.is_none() && is_crafted,
     }
 }
 
@@ -538,18 +575,22 @@ Corrupted\r\n";
                 ParsedModLine {
                     text: "+4 to Level of all Lightning Spell Skills".to_owned(),
                     kind: ModLineKind::Fractured,
+                    is_crafted: false,
                 },
                 ParsedModLine {
                     text: "84% increased Spell Damage".to_owned(),
                     kind: ModLineKind::Explicit,
+                    is_crafted: false,
                 },
                 ParsedModLine {
                     text: "29% increased Cast Speed".to_owned(),
                     kind: ModLineKind::Desecrated,
+                    is_crafted: false,
                 },
                 ParsedModLine {
                     text: "+112 to maximum Mana".to_owned(),
                     kind: ModLineKind::Explicit,
+                    is_crafted: false,
                 },
             ]
         );
@@ -616,6 +657,7 @@ Item Level: 75
             vec![ParsedModLine {
                 text: "+18 to Intelligence".to_owned(),
                 kind: ModLineKind::Explicit,
+                is_crafted: false,
             }]
         );
 
@@ -642,6 +684,7 @@ Item Level: 80
             vec![ParsedModLine {
                 text: "+32% to Fire Resistance".to_owned(),
                 kind: ModLineKind::Explicit,
+                is_crafted: false,
             }]
         );
     }
@@ -753,5 +796,51 @@ Serle's Triumph: Cannot be retrieved or replaced (rune)
         assert!(is_socket_bound_line("Socket-bound"));
         assert!(is_socket_bound_line("Не может быть заменен"));
         assert!(is_socket_bound_line("Привязано к гнезду"));
+    }
+
+    #[test]
+    fn parses_combined_fractured_and_crafted_mod_tags_en_and_ru() {
+        let ring_en = "\
+Item Class: Rings
+Rarity: Rare
+Breach Coil
+Gold Ring
+--------
+Item Level: 82
+--------
++20% to Maximum Quality (fractured) (crafted)
++1 to Level of all Spell Skills (crafted) (fractured)
++50 to maximum Mana (crafted)
++30% to Chaos Resistance (fractured)
+";
+        let parsed = parse_clipboard_item(ring_en).unwrap();
+        assert_eq!(parsed.mods.len(), 4);
+        assert_eq!(parsed.mods[0].text, "+20% to Maximum Quality");
+        assert_eq!(parsed.mods[0].kind, ModLineKind::Fractured);
+        assert!(parsed.mods[0].is_crafted);
+        assert_eq!(parsed.mods[1].text, "+1 to Level of all Spell Skills");
+        assert_eq!(parsed.mods[1].kind, ModLineKind::Fractured);
+        assert!(parsed.mods[1].is_crafted);
+        assert_eq!(parsed.mods[2].kind, ModLineKind::Crafted);
+        assert!(parsed.mods[2].is_crafted);
+        assert_eq!(parsed.mods[3].kind, ModLineKind::Fractured);
+        assert!(!parsed.mods[3].is_crafted);
+
+        let ring_ru = "\
+Класс предмета: Кольца
+Редкость: Редкий
+Кольцо Разлома
+Золотое кольцо
+--------
+Уровень предмета: 82
+--------
++20% к максимуму качества (расколотый) (создано)
++1 к уровню всех умений чар (ремесленный) (расколотый)
+";
+        let parsed_ru = parse_clipboard_item(ring_ru).unwrap();
+        assert_eq!(parsed_ru.mods[0].kind, ModLineKind::Fractured);
+        assert!(parsed_ru.mods[0].is_crafted);
+        assert_eq!(parsed_ru.mods[1].kind, ModLineKind::Fractured);
+        assert!(parsed_ru.mods[1].is_crafted);
     }
 }

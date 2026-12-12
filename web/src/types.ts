@@ -498,6 +498,14 @@ export interface OfferTradePreviewDto {
   kind?: TradeCandidateKind | null;
 }
 
+export interface WeightQualityDto {
+  estimated_tiers: number;
+  community_tiers: number;
+  manual_tiers: number;
+  exact_tiers: number;
+  modeled_desecration: boolean;
+}
+
 export interface SolveResponse {
   solve_id?: string | null;
   report: CraftReport;
@@ -519,6 +527,7 @@ export interface SolveResponse {
   step1_offer_previews?: Record<string, OfferTradePreviewDto>;
   divine_to_exalted: number;
   unknown_weight_tiers: number;
+  weight_quality?: WeightQualityDto | null;
   currency_icons: Record<string, string>;
   currency_slugs: Record<string, string>;
   action_icons: Record<string, string>;

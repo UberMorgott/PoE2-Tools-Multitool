@@ -395,8 +395,10 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
             <option value="All">Все категории</option>
             <option value="Currency">Сферы (Currency)</option>
             <option value="Omens">Предзнаменования (Omens)</option>
-            <option value="Essences">Сущности (Essences)</option>
+            <option value="Essences">Сущности и Сплавы (Essences)</option>
             <option value="Abyss">Кости Бездны (Abyss)</option>
+            <option value="Forgemark">Клейма кузни 1.0 (Forgemark)</option>
+            <option value="Breach">Катализаторы (Breach)</option>
           </select>
           <button class="btn btn-primary" :disabled="saving || !walletLoaded" @click="saveWallet">
             {{ saving ? 'Сохранение...' : 'Сохранить кошелёк' }}

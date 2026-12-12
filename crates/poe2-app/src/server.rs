@@ -44,9 +44,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::catalog_bridge::{
     AutoSelectionResult, BreakEvenTradeFilterDto, ClipboardMatchResponse, CopilotStepRequest,
     CopilotStepResponse, ExpectedTradeAffixDto, ItemClassSummaryDto, SolveRequest, WandCatalogDto,
-    build_break_even_trade_filters, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
-    build_wand_catalog_dto, collect_fallback_price_currencies, craft_currency_slug_for_class,
-    decode_base64_png, evaluate_copilot_step, evaluate_copilot_step_cached, find_item_class_spec,
+    WeightQualityDto, build_break_even_trade_filters, build_item_catalog_dto,
+    build_solve_inputs_for_base_at_ilvl, build_wand_catalog_dto, collect_fallback_price_currencies,
+    compute_weight_quality_for_base, craft_currency_slug_for_class, decode_base64_png,
+    evaluate_copilot_step, evaluate_copilot_step_cached, find_item_class_spec,
     find_item_class_spec_for_trade_query, list_craftable_classes, listing_matches_expected_affixes,
     normalize_currency_key, parse_and_match_clipboard, parse_trade_listing_to_offer,
     rarest_mappable_fractured_candidates, resolve_action_icons_for_class,
@@ -2470,6 +2471,8 @@ struct SolveResponse {
     #[serde(default)]
     fallback_price_currencies: Vec<String>,
     unknown_weight_tiers: usize,
+    #[serde(default)]
+    weight_quality: Option<WeightQualityDto>,
     currency_icons: HashMap<String, String>,
     currency_slugs: HashMap<String, String>,
     action_icons: HashMap<String, String>,
@@ -3632,6 +3635,14 @@ async fn handle_solve(
     let neural_stats = report.neural_stats;
     let fallback_price_currencies =
         collect_fallback_price_currencies(&report, &data_snap.prices, item_class_id);
+    let weight_quality = Some(compute_weight_quality_for_base(
+        &dto,
+        best_base_id,
+        effective_ilvl,
+        pool.allow_desecration,
+        &data_snap.catalog,
+        &data_snap.weights,
+    ));
 
     // Publish single-slot `SolvedGraphCache` with a fresh CSPRNG `solve_id` for `<1ms`
     // `/api/copilot/step` and instant `/api/simulator/test-strategy` without rebuilding.
@@ -3692,6 +3703,7 @@ async fn handle_solve(
         divine_to_exalted: final_div_rate,
         fallback_price_currencies,
         unknown_weight_tiers,
+        weight_quality,
         currency_icons,
         currency_slugs,
         action_icons,
