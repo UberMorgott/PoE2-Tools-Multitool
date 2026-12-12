@@ -526,6 +526,7 @@ fn sample_desecration_choose3(
 
     let mut total = 0.0f64;
     let mut pos_count = 0usize;
+    let mut any_grouped = false;
     let mut best_all_idx = usize::MAX;
     let mut best_all_val = f64::INFINITY;
     let mut best_all_rank = u32::MAX;
@@ -534,6 +535,9 @@ fn sample_desecration_choose3(
         if o.weight > 0.0 {
             total += o.weight;
             pos_count += 1;
+            if o.family_id != 0 {
+                any_grouped = true;
+            }
             let next = o.next_state as usize;
             let v = values[next];
             let rank = rank_of(next, tie_ranks, is_goal);
@@ -547,21 +551,23 @@ fn sample_desecration_choose3(
         }
     }
 
-    if pos_count <= 3 {
+    if !any_grouped && pos_count <= 3 {
         return outcomes[best_all_idx].next_state as usize;
     }
 
-    let i1 = sample_excluding(outcomes, total, usize::MAX, usize::MAX, rng);
-    let rem1 = sum_weights_excluding(outcomes, i1, usize::MAX);
-    let i2 = sample_excluding(outcomes, rem1, i1, usize::MAX, rng);
-    let rem2 = sum_weights_excluding(outcomes, i1, i2);
-    let i3 = sample_excluding(outcomes, rem2, i1, i2, rng);
-
+    let i1 = sample_excluding(outcomes, total, usize::MAX, 0, usize::MAX, 0, rng);
+    let f1 = outcomes[i1].family_id;
     let mut best_idx = i1;
     let s1 = outcomes[i1].next_state as usize;
     let mut best_val = values[s1];
     let mut best_rank = rank_of(s1, tie_ranks, is_goal);
 
+    let rem1 = sum_weights_excluding(outcomes, i1, f1, usize::MAX, 0);
+    if rem1 <= 0.0 {
+        return outcomes[best_idx].next_state as usize;
+    }
+    let i2 = sample_excluding(outcomes, rem1, i1, f1, usize::MAX, 0, rng);
+    let f2 = outcomes[i2].family_id;
     let s2 = outcomes[i2].next_state as usize;
     let v2 = values[s2];
     let r2 = rank_of(s2, tie_ranks, is_goal);
@@ -571,18 +577,23 @@ fn sample_desecration_choose3(
         best_rank = r2;
     }
 
-    let s3 = outcomes[i3].next_state as usize;
-    let v3 = values[s3];
-    let r3 = rank_of(s3, tie_ranks, is_goal);
-    if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
-        best_idx = i3;
+    let rem2 = sum_weights_excluding(outcomes, i1, f1, i2, f2);
+    if rem2 > 0.0 {
+        let i3 = sample_excluding(outcomes, rem2, i1, f1, i2, f2, rng);
+        let s3 = outcomes[i3].next_state as usize;
+        let v3 = values[s3];
+        let r3 = rank_of(s3, tie_ranks, is_goal);
+        if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
+            best_idx = i3;
+        }
     }
 
     outcomes[best_idx].next_state as usize
 }
 
-/// True Lich-guaranteed sequential draw of 3 distinct outcomes without replacement using **0 scratch bytes**:
-/// draw 1 from `outcomes[..lich_count]`, then draws 2 & 3 without replacement from `Pool \ {draw 1}`.
+/// True Lich-guaranteed sequential draw of 3 distinct physical families without replacement using
+/// **0 scratch bytes**: draw 1 from `outcomes[..lich_count]`, then draws 2 & 3 without
+/// replacement from `Pool \ family(draw 1)`.
 #[inline]
 fn sample_desecration_choose3_lich(
     outcomes: &[Outcome],
@@ -600,18 +611,23 @@ fn sample_desecration_choose3_lich(
         }
     }
 
+    let lc = lich_count.min(outcomes.len());
     let mut lich_total = 0.0f64;
     let mut pos_count = 0usize;
+    let mut any_grouped = false;
     let mut best_all_idx = usize::MAX;
     let mut best_all_val = f64::INFINITY;
     let mut best_all_rank = u32::MAX;
 
     for (idx, o) in outcomes.iter().enumerate() {
         if o.weight > 0.0 {
-            if idx < lich_count {
+            if idx < lc {
                 lich_total += o.weight;
             }
             pos_count += 1;
+            if o.family_id != 0 {
+                any_grouped = true;
+            }
             let next = o.next_state as usize;
             let v = values[next];
             let rank = rank_of(next, tie_ranks, is_goal);
@@ -625,28 +641,32 @@ fn sample_desecration_choose3_lich(
         }
     }
 
-    if pos_count <= 3 {
+    if !any_grouped && pos_count <= 3 {
         return outcomes[best_all_idx].next_state as usize;
     }
 
-    // Draw 1 strictly from Lich sub-pool `0..lich_count`.
+    // Draw 1 strictly from Lich sub-pool `0..lc`.
     let i1 = sample_excluding(
-        &outcomes[..lich_count],
+        &outcomes[..lc],
         lich_total,
         usize::MAX,
+        0,
         usize::MAX,
+        0,
         rng,
     );
-    let rem1 = sum_weights_excluding(outcomes, i1, usize::MAX);
-    let i2 = sample_excluding(outcomes, rem1, i1, usize::MAX, rng);
-    let rem2 = sum_weights_excluding(outcomes, i1, i2);
-    let i3 = sample_excluding(outcomes, rem2, i1, i2, rng);
-
+    let f1 = outcomes[i1].family_id;
     let mut best_idx = i1;
     let s1 = outcomes[i1].next_state as usize;
     let mut best_val = values[s1];
     let mut best_rank = rank_of(s1, tie_ranks, is_goal);
 
+    let rem1 = sum_weights_excluding(outcomes, i1, f1, usize::MAX, 0);
+    if rem1 <= 0.0 {
+        return outcomes[best_idx].next_state as usize;
+    }
+    let i2 = sample_excluding(outcomes, rem1, i1, f1, usize::MAX, 0, rng);
+    let f2 = outcomes[i2].family_id;
     let s2 = outcomes[i2].next_state as usize;
     let v2 = values[s2];
     let r2 = rank_of(s2, tie_ranks, is_goal);
@@ -656,21 +676,46 @@ fn sample_desecration_choose3_lich(
         best_rank = r2;
     }
 
-    let s3 = outcomes[i3].next_state as usize;
-    let v3 = values[s3];
-    let r3 = rank_of(s3, tie_ranks, is_goal);
-    if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
-        best_idx = i3;
+    let rem2 = sum_weights_excluding(outcomes, i1, f1, i2, f2);
+    if rem2 > 0.0 {
+        let i3 = sample_excluding(outcomes, rem2, i1, f1, i2, f2, rng);
+        let s3 = outcomes[i3].next_state as usize;
+        let v3 = values[s3];
+        let r3 = rank_of(s3, tie_ranks, is_goal);
+        if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
+            best_idx = i3;
+        }
     }
 
     outcomes[best_idx].next_state as usize
 }
 
 #[inline]
-fn sum_weights_excluding(outcomes: &[Outcome], skip1: usize, skip2: usize) -> f64 {
+const fn is_excluded_outcome(
+    idx: usize,
+    o: Outcome,
+    skip1: usize,
+    fid1: u32,
+    skip2: usize,
+    fid2: u32,
+) -> bool {
+    idx == skip1
+        || idx == skip2
+        || (fid1 != 0 && o.family_id == fid1)
+        || (fid2 != 0 && o.family_id == fid2)
+}
+
+#[inline]
+fn sum_weights_excluding(
+    outcomes: &[Outcome],
+    skip1: usize,
+    fid1: u32,
+    skip2: usize,
+    fid2: u32,
+) -> f64 {
     let mut total = 0.0f64;
-    for (idx, o) in outcomes.iter().enumerate() {
-        if idx != skip1 && idx != skip2 && o.weight > 0.0 {
+    for (idx, &o) in outcomes.iter().enumerate() {
+        if !is_excluded_outcome(idx, o, skip1, fid1, skip2, fid2) && o.weight > 0.0 {
             total += o.weight;
         }
     }
@@ -682,14 +727,16 @@ fn sample_excluding(
     outcomes: &[Outcome],
     total: f64,
     skip1: usize,
+    fid1: u32,
     skip2: usize,
+    fid2: u32,
     rng: &mut SplitMix64,
 ) -> usize {
     let threshold = rng.next_f64() * total;
     let mut acc = 0.0f64;
     let mut last_idx = 0usize;
-    for (idx, o) in outcomes.iter().enumerate() {
-        if idx == skip1 || idx == skip2 || o.weight <= 0.0 {
+    for (idx, &o) in outcomes.iter().enumerate() {
+        if is_excluded_outcome(idx, o, skip1, fid1, skip2, fid2) || o.weight <= 0.0 {
             continue;
         }
         last_idx = idx;

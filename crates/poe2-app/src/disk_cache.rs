@@ -26,8 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-// v4: Zero-new-state fringe recovery closure (`light_annul`/annul) & `π_feasible` LAO* injection.
-const P2SC_VERSION: u32 = 4;
+// v5: Family-first `DesecrationChoose3*` with `Outcome::family_id` persisted in CSR outcomes.
+const P2SC_VERSION: u32 = 5;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -576,6 +576,7 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
             w.write_u32(num_outcomes)?;
             for o in &g.outcomes {
                 w.write_u32(o.next_state)?;
+                w.write_u32(o.family_id)?;
                 w.write_u64(o.weight.to_bits())?;
             }
 
@@ -799,8 +800,13 @@ fn read_bundle_from_file(
     let mut outcomes = Vec::with_capacity(num_outcomes);
     for _ in 0..num_outcomes {
         let next_state = r.read_u32()?;
+        let family_id = r.read_u32()?;
         let weight = f64::from_bits(r.read_u64()?);
-        outcomes.push(Outcome { next_state, weight });
+        outcomes.push(Outcome {
+            next_state,
+            family_id,
+            weight,
+        });
     }
 
     let num_affix_defs = r.read_u32()? as usize;

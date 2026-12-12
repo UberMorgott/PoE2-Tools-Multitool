@@ -88,6 +88,7 @@ fn measure_zero_alloc<T>(label: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_graph() -> CraftGraph {
     CraftGraph {
         states: vec![ItemKey::default(); 4],
@@ -134,54 +135,67 @@ fn build_graph() -> CraftGraph {
         outcomes: vec![
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 0.45,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 0.55,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 0.5,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 0.5,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 10.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 30.0,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 10.0,
             },
         ],
@@ -200,22 +214,27 @@ fn hot_solver_kernels_perform_zero_heap_allocations() {
     let desec_outcomes = [
         Outcome {
             next_state: 0,
+            family_id: 0,
             weight: 10.0,
         },
         Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 20.0,
         },
         Outcome {
             next_state: 2,
+            family_id: 0,
             weight: 30.0,
         },
         Outcome {
             next_state: 3,
+            family_id: 0,
             weight: 40.0,
         },
         Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 5.0,
         },
     ];
@@ -863,43 +882,53 @@ fn forced_lich_echo_and_lock_preview_perform_zero_heap_allocations() {
         outcomes: vec![
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 0.4,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 0.6,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1.0,
             },
             // Lich outcome (idx 0 -> Goal) + 3 non-Lich outcomes (-> State 0)
             Outcome {
                 next_state: 4,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 10.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 10.0,
             },
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 10.0,
             },
         ],
@@ -970,25 +999,30 @@ fn monte_carlo_echo_zero_alloc_on_first_call_with_wide_stochastic_action() {
     for i in 0..256u32 {
         outcomes.push(Outcome {
             next_state: if i == 0 { 2 } else { 0 },
+            family_id: 0,
             weight: 1.0 / 256.0,
         });
     }
     // Action 1 at state 0: deterministic step to state 1 (cost 1.0)
     outcomes.push(Outcome {
         next_state: 1,
+        family_id: 0,
         weight: 1.0,
     });
     // Action 2 at state 1: 3-outcome DesecrationChoose3Echo (cost 2.0)
     outcomes.push(Outcome {
         next_state: 0,
+        family_id: 0,
         weight: 30.0,
     });
     outcomes.push(Outcome {
         next_state: 1,
+        family_id: 0,
         weight: 30.0,
     });
     outcomes.push(Outcome {
         next_state: 2,
+        family_id: 0,
         weight: 40.0,
     });
 
@@ -1567,6 +1601,7 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
         state_action_offsets.push(actions.len() as u32);
         outcomes.push(Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 1.0,
         });
         actions.push(Action {
@@ -1582,6 +1617,7 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
         let os = outcomes.len() as u32;
         outcomes.push(Outcome {
             next_state: 3,
+            family_id: 0,
             weight: 1.0,
         });
         actions.push(Action {
@@ -1603,6 +1639,7 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
         for opt_idx in 0..num_opts {
             outcomes.push(Outcome {
                 next_state: (4 + opt_idx) as u32,
+                family_id: 0,
                 weight: 100.0,
             });
         }
@@ -1619,12 +1656,14 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
         let os = outcomes.len() as u32;
         outcomes.push(Outcome {
             next_state: 2,
+            family_id: 0,
             weight: 0.5,
         });
         let w_each = 0.5 / (N_FRINGE as f64);
         for i in 0..N_FRINGE {
             outcomes.push(Outcome {
                 next_state: (FIRST_FRINGE + i) as u32,
+                family_id: 0,
                 weight: w_each,
             });
         }
@@ -1642,6 +1681,7 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
             let os = outcomes.len() as u32;
             outcomes.push(Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1.0,
             });
             actions.push(Action {
@@ -1730,5 +1770,88 @@ fn collect_feasible_fringe_bounded_zero_alloc_and_choose3_exact_selection() {
             out_fringe, expected_rest16,
             "failed stamped-prefix exclusion before top-K selection for {desec_kind:?}"
         );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn family_first_grouped_desecration_zero_alloc_across_all_kernels() {
+    // 5 physical families where Family 1 (Lich) has 3 observable variants (T1->GOAL, T2->state 1,
+    // T3->state 0), Family 2 (Lich) has 2 variants, and Families 3..5 have 1-2 variants each.
+    // Exercises ALL hot kernels (`solve_ssp`, `breakdown`, `budget_risk`, `risk_sensitive`, `MC`)
+    // across `Choose3`, `Choose3Echo`, `Choose3Lich`, and `Choose3LichEcho` with 0 heap allocs.
+    let kinds = [
+        ActionKind::DesecrationChoose3,
+        ActionKind::DesecrationChoose3Echo,
+        ActionKind::DesecrationChoose3Lich { lich_count: 5 },
+        ActionKind::DesecrationChoose3LichEcho { lich_count: 5 },
+    ];
+    let ssp_cfg = SspConfig::default();
+
+    for kind in kinds {
+        let graph = CraftGraph {
+            states: vec![ItemKey::default(); 3],
+            is_goal: vec![false, false, true],
+            salvage_value: vec![NO_SALVAGE; 3],
+            state_action_offsets: vec![0, 1, 2, 2],
+            actions: vec![
+                // State 0: Family-first grouped Desecration reveal (cost 10 Ex)
+                Action {
+                    kind,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: 0,
+                    outcome_end: 9,
+                },
+                // State 1: deterministic recovery back to state 0 (cost 15 Ex)
+                Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(1),
+                    currency_qty: 1.0,
+                    outcome_start: 9,
+                    outcome_end: 10,
+                },
+            ],
+            outcomes: vec![
+                // Family 1 (Lich, 3 variants):
+                Outcome::with_family(2, 1, 50.0),  // GOAL
+                Outcome::with_family(1, 1, 100.0), // state 1
+                Outcome::with_family(0, 1, 150.0), // state 0
+                // Family 2 (Lich, 2 variants):
+                Outcome::with_family(1, 2, 120.0),
+                Outcome::with_family(0, 2, 180.0),
+                // Family 3 (2 variants):
+                Outcome::with_family(1, 3, 200.0),
+                Outcome::with_family(0, 3, 200.0),
+                // Family 4 (singleton):
+                Outcome::with_family(0, 4, 300.0),
+                // Family 5 (singleton):
+                Outcome::with_family(1, 5, 300.0),
+                // State 1 recovery outcome:
+                Outcome::new(0, 1.0),
+            ],
+            currency_costs: vec![10.0, 15.0],
+            start_state: 0,
+            goal_state: 2,
+        };
+
+        let mut scratch = SolverScratch::for_graph(&graph, 20);
+        let mut totals = [0.0f64; 2];
+        let mut ssp_cost = 0.0f64;
+
+        measure_zero_alloc("family_first_grouped_ssp_breakdown_budget_risk", || {
+            let sol = solve_ssp(&graph, 0.0, ssp_cfg, &mut scratch).unwrap();
+            ssp_cost = sol.expected_cost;
+            let _ =
+                compute_currency_breakdown_from_scratch(&graph, &mut scratch, &mut totals).unwrap();
+            let _ = solve_budget_risk(&graph, 120.0, 20, &mut scratch).unwrap();
+            let _ = solve_risk_sensitive_ssp(&graph, 0.005, 0.0, ssp_cfg, &mut scratch).unwrap();
+            let _ = solve_ssp(&graph, 0.0, ssp_cfg, &mut scratch).unwrap();
+        });
+
+        let n = graph.num_states();
+        let policy = scratch.policy(n).to_vec();
+        let values = scratch.values(n).to_vec();
+        verify_rayon_monte_carlo_zero_alloc(&graph, &policy, &values, None, ssp_cost);
     }
 }

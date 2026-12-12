@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 
 use crate::graph::{ActionKind, Outcome};
 
-/// Pre-allocated zero-allocation workspace for exact `O(M^2)` Plackett-Luce & Lich Desecration evaluation.
+/// Pre-allocated zero-allocation workspace for exact `O(M^2)` Plackett-Luce, Lich & Family-First
+/// Desecration evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct DesecrationScratch {
     indices: Vec<usize>,
@@ -11,6 +12,15 @@ pub struct DesecrationScratch {
     suffix_sum: Vec<f64>,
     tmp_suffix: Vec<f64>,
     probs: Vec<f64>,
+    // Family-first grouped reveal scratch buffers (pre-allocated to `max_outcomes`).
+    family_ids: Vec<u32>,
+    fam_total_w: Vec<f64>,
+    fam_mass: Vec<f64>,
+    fam_u: Vec<f64>,
+    fam_q: Vec<f64>,
+    fam_is_lich: Vec<bool>,
+    pos_fam_idx: Vec<usize>,
+    pos_rel_prob: Vec<f64>,
 }
 
 impl DesecrationScratch {
@@ -24,6 +34,14 @@ impl DesecrationScratch {
             suffix_sum: vec![0.0; max_outcomes],
             tmp_suffix: vec![0.0; max_outcomes],
             probs: vec![0.0; max_outcomes],
+            family_ids: vec![0; max_outcomes],
+            fam_total_w: vec![0.0; max_outcomes],
+            fam_mass: vec![0.0; max_outcomes],
+            fam_u: vec![0.0; max_outcomes],
+            fam_q: vec![0.0; max_outcomes],
+            fam_is_lich: vec![false; max_outcomes],
+            pos_fam_idx: vec![0; max_outcomes],
+            pos_rel_prob: vec![0.0; max_outcomes],
         }
     }
 
@@ -41,6 +59,14 @@ impl DesecrationScratch {
             self.suffix_sum.resize(max_outcomes, 0.0);
             self.tmp_suffix.resize(max_outcomes, 0.0);
             self.probs.resize(max_outcomes, 0.0);
+            self.family_ids.resize(max_outcomes, 0);
+            self.fam_total_w.resize(max_outcomes, 0.0);
+            self.fam_mass.resize(max_outcomes, 0.0);
+            self.fam_u.resize(max_outcomes, 0.0);
+            self.fam_q.resize(max_outcomes, 0.0);
+            self.fam_is_lich.resize(max_outcomes, false);
+            self.pos_fam_idx.resize(max_outcomes, 0);
+            self.pos_rel_prob.resize(max_outcomes, 0.0);
         }
     }
 
@@ -49,12 +75,6 @@ impl DesecrationScratch {
     #[must_use]
     pub fn probs(&self, len: usize) -> &[f64] {
         &self.probs[..len]
-    }
-
-    /// Positive-weight outcome indices sorted worst-to-best from the most recent evaluation.
-    #[must_use]
-    pub(crate) fn sorted_indices(&self, positive_count: usize) -> &[usize] {
-        &self.indices[..positive_count]
     }
 }
 
@@ -163,6 +183,13 @@ pub fn desecration_winner_probs_ranked(
         }
     });
 
+    // If any two positive outcomes share a non-zero physical `family_id`, run the exact
+    // `O(M log M + F * M)` zero-alloc family-first kernel (family drawn without replacement,
+    // intra-family `(tier, roll_class)` realized BEFORE the player chooses).
+    if let Some(exp) = try_grouped_family_winner_probs(outcomes, values, k, None, false, scratch) {
+        return (exp, k);
+    }
+
     if k <= 3 {
         let best_orig = scratch.indices[k - 1];
         scratch.probs[best_orig] = 1.0;
@@ -170,12 +197,28 @@ pub fn desecration_winner_probs_ranked(
     }
 
     // Divide directly by `max_w` (never `1.0 / max_w`, which overflows for subnormal `max_w`).
+    // Delegate to the multi-scale grouped kernel whenever:
+    // - any positive outcome underflows to subnormal (`< f64::MIN_POSITIVE`, losing mantissa
+    //   precision on e.g. `[1e14, 1e14, 3e-310, 7e-310]`), OR
+    // - any outcome has a non-finite value (`±inf` / `NaN`), so structural family reachability
+    //   prevents `1e-200^3` underflow from masking a reachable `±inf`.
     let mut running = 0.0f64;
+    let mut needs_grouped = false;
     for pos in 0..k {
-        let w = outcomes[scratch.indices[pos]].weight / max_w;
+        let orig = scratch.indices[pos];
+        let w = outcomes[orig].weight / max_w;
+        if w < f64::MIN_POSITIVE || !values[outcomes[orig].next_state as usize].is_finite() {
+            needs_grouped = true;
+            break;
+        }
         scratch.weights[pos] = w;
         scratch.prefix_sum[pos] = running;
         running += w;
+    }
+    if needs_grouped
+        && let Some(exp) = try_grouped_family_winner_probs(outcomes, values, k, None, true, scratch)
+    {
+        return (exp, k);
     }
     let total_w = running;
 
@@ -189,6 +232,388 @@ pub fn desecration_winner_probs_ranked(
         plackett_luce_sweep(outcomes, values, k, total_w, scratch),
         k,
     )
+}
+
+/// Exact `O(M log M + F * M)` zero-allocation family-first Desecration winner probability kernel.
+///
+/// Returns `None` when every positive outcome belongs to a distinct physical family (allowing the
+/// caller to use the singleton fast-path untouched). When `>= 2` positive outcomes share a
+/// non-zero `family_id`, computes the exact probability of each observable `(family, tier, roll)`
+/// variant winning when:
+/// 1. Up to 3 distinct physical families are drawn sequentially without replacement by total
+///    family weight (`w_f = sum_{a in f} o[a].weight`; slot 1 restricted to Lich families when
+///    `lich_count` is `Some`),
+/// 2. Each offered family reveals one concrete variant `a` with conditional probability
+///    `r_a = o[a].weight / w_f` BEFORE the player picks,
+/// 3. The player deterministically selects the best revealed variant according to the sorted order
+///    already present in `scratch.indices[0..k]` (worst-to-best).
+///
+/// Re-normalizes remaining family weights per conditioned first family `i` and isolates the
+/// dominant remaining family `dom_j`, preventing catastrophic cancellation or underflow across
+/// extreme weight ratios (`1e-310..1e16`). Performs **0 heap allocations**.
+#[allow(clippy::too_many_lines)]
+fn try_grouped_family_winner_probs(
+    outcomes: &[Outcome],
+    values: &[f64],
+    k: usize,
+    lich_count: Option<usize>,
+    force_grouped: bool,
+    scratch: &mut DesecrationScratch,
+) -> Option<f64> {
+    if !force_grouped {
+        let mut any_nonzero_fid = false;
+        for pos in 0..k {
+            if outcomes[scratch.indices[pos]].family_id != 0 {
+                any_nonzero_fid = true;
+                break;
+            }
+        }
+        if !any_nonzero_fid {
+            return None;
+        }
+    }
+
+    let mut num_fams = 0usize;
+    for pos in 0..k {
+        let orig = scratch.indices[pos];
+        let fid = outcomes[orig].family_id;
+        let raw_w = outcomes[orig].weight;
+        let is_lich_var = lich_count.is_some_and(|lc| orig < lc);
+        let fam_idx = if fid == 0 {
+            let f = num_fams;
+            scratch.family_ids[f] = 0;
+            scratch.fam_total_w[f] = raw_w;
+            scratch.fam_is_lich[f] = is_lich_var;
+            num_fams += 1;
+            f
+        } else if let Some(existing) = scratch.family_ids[..num_fams]
+            .iter()
+            .position(|&x| x == fid)
+        {
+            scratch.fam_total_w[existing] += raw_w;
+            scratch.fam_is_lich[existing] |= is_lich_var;
+            existing
+        } else {
+            let f = num_fams;
+            scratch.family_ids[f] = fid;
+            scratch.fam_total_w[f] = raw_w;
+            scratch.fam_is_lich[f] = is_lich_var;
+            num_fams += 1;
+            f
+        };
+        scratch.pos_fam_idx[pos] = fam_idx;
+    }
+
+    if !force_grouped && num_fams == k {
+        return None;
+    }
+
+    for pos in 0..k {
+        let orig = scratch.indices[pos];
+        let f = scratch.pos_fam_idx[pos];
+        let fw = scratch.fam_total_w[f];
+        scratch.pos_rel_prob[pos] = if fw > 0.0 {
+            (outcomes[orig].weight / fw).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    match num_fams {
+        0 => return Some(f64::NAN),
+        1 => {
+            for pos in 0..k {
+                let orig = scratch.indices[pos];
+                scratch.probs[orig] = scratch.pos_rel_prob[pos];
+            }
+        }
+        2 => {
+            scratch.fam_mass[0] = 0.0;
+            scratch.fam_mass[1] = 0.0;
+            for pos in 0..k {
+                let orig = scratch.indices[pos];
+                let f = scratch.pos_fam_idx[pos];
+                let r = scratch.pos_rel_prob[pos];
+                scratch.probs[orig] = r * scratch.fam_mass[1 - f];
+                scratch.fam_mass[f] += r;
+            }
+        }
+        3 => {
+            scratch.fam_mass[0] = 0.0;
+            scratch.fam_mass[1] = 0.0;
+            scratch.fam_mass[2] = 0.0;
+            for pos in 0..k {
+                let orig = scratch.indices[pos];
+                let f = scratch.pos_fam_idx[pos];
+                let r = scratch.pos_rel_prob[pos];
+                let o1 = usize::from(f == 0);
+                let o2 = if f == 2 { 1 } else { 2 };
+                scratch.probs[orig] = r * scratch.fam_mass[o1] * scratch.fam_mass[o2];
+                scratch.fam_mass[f] += r;
+            }
+        }
+        _ => {
+            let mut max_first_w = 0.0f64;
+            for f in 0..num_fams {
+                let eligible = lich_count.is_none() || scratch.fam_is_lich[f];
+                if eligible && scratch.fam_total_w[f] > max_first_w {
+                    max_first_w = scratch.fam_total_w[f];
+                }
+            }
+            if max_first_w <= 0.0 {
+                return Some(f64::INFINITY);
+            }
+            let mut sum_first_w = 0.0f64;
+            for f in 0..num_fams {
+                if lich_count.is_none() || scratch.fam_is_lich[f] {
+                    sum_first_w += scratch.fam_total_w[f] / max_first_w;
+                }
+            }
+
+            for i in 0..num_fams {
+                if lich_count.is_some() && !scratch.fam_is_lich[i] {
+                    continue;
+                }
+                let pi_i = (scratch.fam_total_w[i] / max_first_w) / sum_first_w;
+                if pi_i <= 0.0 {
+                    continue;
+                }
+
+                let mut max_other_w = 0.0f64;
+                let mut dom_j = usize::MAX;
+                for (f, &fw) in scratch.fam_total_w.iter().enumerate().take(num_fams) {
+                    if f != i && fw > max_other_w {
+                        max_other_w = fw;
+                        dom_j = f;
+                    }
+                }
+                if max_other_w <= 0.0 || dom_j == usize::MAX {
+                    continue;
+                }
+
+                // Multi-scale normalization for slot-2 (`u[f] = w[f] / max_other_w`) and slot-3
+                // conditional on `dom_j` (`q[f] = w[f] / sum_{k != i, dom_j} w[k]`), computed
+                // through `max_non_dom_w` so every intermediate ratio lies strictly in `[0, 1]`
+                // with full 53-bit precision across `5e-324..1e308` (no overflow, no subnormal div).
+                let mut max_non_dom_w = 0.0f64;
+                for (f, &fw) in scratch.fam_total_w.iter().enumerate().take(num_fams) {
+                    if f != i && f != dom_j && fw > max_non_dom_w {
+                        max_non_dom_w = fw;
+                    }
+                }
+                if max_non_dom_w <= 0.0 {
+                    continue;
+                }
+
+                let mut sum_non_dom = 0.0f64;
+                let mut sum_q_scaled = 0.0f64;
+                for f in 0..num_fams {
+                    if f == i {
+                        scratch.fam_u[f] = 0.0;
+                        scratch.fam_q[f] = 0.0;
+                    } else {
+                        let u = scratch.fam_total_w[f] / max_other_w;
+                        scratch.fam_u[f] = u;
+                        if f == dom_j {
+                            scratch.fam_q[f] = 0.0;
+                        } else {
+                            sum_non_dom += u;
+                            let qs = scratch.fam_total_w[f] / max_non_dom_w;
+                            scratch.fam_q[f] = qs;
+                            sum_q_scaled += qs;
+                        }
+                    }
+                }
+                if sum_q_scaled <= 0.0 {
+                    continue;
+                }
+                for (f, q) in scratch.fam_q.iter_mut().enumerate().take(num_fams) {
+                    if f != i && f != dom_j {
+                        *q /= sum_q_scaled;
+                    }
+                }
+
+                let u_dom = scratch.fam_u[dom_j]; // == 1.0
+                let d_total = u_dom + sum_non_dom;
+                let dom_share = u_dom / d_total;
+                scratch.fam_mass[..num_fams].fill(0.0);
+
+                // Strict `O(1)`-per-variant cancellation-free accumulators:
+                // Isolate the single largest seen non-dom family (`top_fam`) from the sum of all
+                // other seen non-dom families (`a_rest_excl_top`, `b_rest_excl_top`).
+                // - When `j == top_fam`: `a_ex_j = a_rest_excl_top`, `b_ex_j = b_rest_excl_top`
+                //   with ZERO subtraction (full 53-bit precision even for `1e-20` / `1e-310`).
+                // - When `j != top_fam`: `top_a >= u_j * x_j` dominates so `top_a + (a_rest - ...)`
+                //   never suffers catastrophic cancellation. Total complexity stays strictly `O(F*M)`.
+                let mut q_non_dom_done = 0.0f64;
+                let mut top_fam = usize::MAX;
+                let mut a_rest_excl_top = 0.0f64;
+                let mut b_rest_excl_top = 0.0f64;
+                let mut c_done = 0.0f64;
+                let mut seen_non_i_fams = 0usize;
+                let mut seen_non_dom_fams = 0usize;
+
+                for pos in 0..k {
+                    let orig = scratch.indices[pos];
+                    let j = scratch.pos_fam_idx[pos];
+                    let r = scratch.pos_rel_prob[pos];
+
+                    if j == i {
+                        if seen_non_i_fams >= 2 && c_done > 0.0 {
+                            scratch.probs[orig] += pi_i * r * c_done;
+                        }
+                        scratch.fam_mass[i] += r;
+                    } else if j == dom_j {
+                        let was_unseen = scratch.fam_mass[dom_j] == 0.0;
+                        if seen_non_dom_fams >= 1 {
+                            let top_b = if top_fam == usize::MAX {
+                                0.0
+                            } else {
+                                let ut = scratch.fam_u[top_fam];
+                                let dt = u_dom + (sum_non_dom - ut).max(0.0);
+                                (ut / dt) * scratch.fam_mass[top_fam]
+                            };
+                            let b_non_dom = top_b + b_rest_excl_top;
+                            let delta = r * dom_share * (q_non_dom_done + b_non_dom);
+                            if delta > 0.0 {
+                                if scratch.fam_mass[i] > 0.0 {
+                                    scratch.probs[orig] += pi_i * delta * scratch.fam_mass[i];
+                                }
+                                c_done += delta;
+                            }
+                        }
+                        scratch.fam_mass[dom_j] += r;
+                        if was_unseen {
+                            seen_non_i_fams += 1;
+                        }
+                    } else {
+                        let uj = scratch.fam_u[j];
+                        let qj = scratch.fam_q[j];
+                        let x_j = scratch.fam_mass[j];
+                        let was_unseen = x_j == 0.0;
+                        let x_dom = scratch.fam_mass[dom_j];
+                        let d_minus_j = u_dom + (sum_non_dom - uj).max(0.0);
+                        let term_dom = if x_dom > 0.0 {
+                            dom_share * x_dom * ((uj / d_minus_j) + qj)
+                        } else {
+                            0.0
+                        };
+                        let other_non_dom = seen_non_dom_fams - usize::from(!was_unseen);
+                        let term_non_dom = if other_non_dom >= 1 && uj > 0.0 {
+                            let (a_ex_j, b_ex_j) = if j == top_fam {
+                                (a_rest_excl_top, b_rest_excl_top)
+                            } else if top_fam != usize::MAX {
+                                let ut = scratch.fam_u[top_fam];
+                                let xt = scratch.fam_mass[top_fam];
+                                let dt = u_dom + (sum_non_dom - ut).max(0.0);
+                                let top_a = ut * xt;
+                                let top_b = (ut / dt) * xt;
+                                let b_j_prev = (uj / d_minus_j) * x_j;
+                                (
+                                    top_a + (a_rest_excl_top - uj * x_j).max(0.0),
+                                    top_b + (b_rest_excl_top - b_j_prev).max(0.0),
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            (uj / d_total) * (a_ex_j / d_minus_j + b_ex_j)
+                        } else {
+                            0.0
+                        };
+                        let delta = r * (term_dom + term_non_dom);
+                        if delta > 0.0 {
+                            if scratch.fam_mass[i] > 0.0 {
+                                scratch.probs[orig] += pi_i * delta * scratch.fam_mass[i];
+                            }
+                            c_done += delta;
+                        }
+                        q_non_dom_done += qj * r;
+                        let x_j_new = x_j + r;
+                        scratch.fam_mass[j] = x_j_new;
+                        if top_fam == usize::MAX {
+                            top_fam = j;
+                        } else if j != top_fam {
+                            let ut = scratch.fam_u[top_fam];
+                            let xt = scratch.fam_mass[top_fam];
+                            let top_a = ut * xt;
+                            if uj * x_j_new > top_a {
+                                let dt = u_dom + (sum_non_dom - ut).max(0.0);
+                                let top_b = (ut / dt) * xt;
+                                let b_j_prev = (uj / d_minus_j) * x_j;
+                                a_rest_excl_top = (a_rest_excl_top - uj * x_j).max(0.0) + top_a;
+                                b_rest_excl_top = (b_rest_excl_top - b_j_prev).max(0.0) + top_b;
+                                top_fam = j;
+                            } else {
+                                a_rest_excl_top += uj * r;
+                                b_rest_excl_top += (uj / d_minus_j) * r;
+                            }
+                        }
+                        if was_unseen {
+                            seen_non_i_fams += 1;
+                            seen_non_dom_fams += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Track structural family reachability (independent of `f64` underflow on e.g. `1e-310 / 1e16`)
+    // so an actually reachable `±inf` variant can never be masked by intra-family underflow.
+    let mut expected = 0.0f64;
+    let mut saw_pos_inf = false;
+    let mut saw_neg_inf = false;
+    let mut seen_any_fams = 0usize;
+    let mut seen_lich_fams = 0usize;
+    scratch.fam_mass[..num_fams].fill(0.0);
+    for pos in 0..k {
+        let orig = scratch.indices[pos];
+        let f = scratch.pos_fam_idx[pos];
+        let already_seen = scratch.fam_mass[f] > 0.0;
+        let earlier_other_fams = seen_any_fams - usize::from(already_seen);
+        let earlier_other_lich =
+            seen_lich_fams - usize::from(already_seen && scratch.fam_is_lich[f]);
+        let structurally_reachable = match num_fams {
+            0 => false,
+            1 => lich_count.is_none() || scratch.fam_is_lich[f],
+            2 => {
+                earlier_other_fams >= 1
+                    && (lich_count.is_none() || scratch.fam_is_lich[f] || earlier_other_lich >= 1)
+            }
+            _ => {
+                earlier_other_fams >= 2
+                    && (lich_count.is_none() || scratch.fam_is_lich[f] || earlier_other_lich >= 1)
+            }
+        };
+        let p = scratch.probs[orig];
+        let v = values[outcomes[orig].next_state as usize];
+        if p > 0.0 || (structurally_reachable && !v.is_finite()) {
+            if v.is_nan() {
+                return Some(f64::NAN);
+            }
+            if v == f64::INFINITY {
+                saw_pos_inf = true;
+            } else if v == f64::NEG_INFINITY {
+                saw_neg_inf = true;
+            } else if p > 0.0 {
+                expected += p * v;
+            }
+        }
+        if !already_seen {
+            scratch.fam_mass[f] = 1.0;
+            seen_any_fams += 1;
+            if scratch.fam_is_lich[f] {
+                seen_lich_fams += 1;
+            }
+        }
+    }
+
+    Some(match (saw_pos_inf, saw_neg_inf) {
+        (true, true) => f64::NAN,
+        (true, false) => f64::INFINITY,
+        (false, true) => f64::NEG_INFINITY,
+        (false, false) => expected,
+    })
 }
 
 /// Computes exact Plackett-Luce winner probabilities in `O(M^2)` time and **0 heap allocations**.
@@ -365,6 +790,14 @@ pub fn desecration_lich_winner_probs_ranked(
         }
     });
 
+    // Exact `O(M log M + |L| * M)` zero-alloc family-first Lich kernel whenever >=2 positive
+    // outcomes share a physical `family_id > 0`.
+    if let Some(exp) =
+        try_grouped_family_winner_probs(outcomes, values, k, Some(lich_count), false, scratch)
+    {
+        return (exp, k);
+    }
+
     if k <= 3 {
         let best_orig = scratch.indices[k - 1];
         scratch.probs[best_orig] = 1.0;
@@ -373,16 +806,27 @@ pub fn desecration_lich_winner_probs_ranked(
 
     let mut running = 0.0f64;
     let mut total_lich_w = 0.0f64;
+    let mut needs_grouped = false;
     for pos in 0..k {
         let orig = scratch.indices[pos];
         let raw_w = outcomes[orig].weight;
         let w = raw_w / max_w;
+        if w < f64::MIN_POSITIVE || !values[outcomes[orig].next_state as usize].is_finite() {
+            needs_grouped = true;
+            break;
+        }
         scratch.weights[pos] = w;
         scratch.prefix_sum[pos] = running;
         running += w;
         if orig < lich_count {
             total_lich_w += raw_w / max_lich_w;
         }
+    }
+    if needs_grouped
+        && let Some(exp) =
+            try_grouped_family_winner_probs(outcomes, values, k, Some(lich_count), true, scratch)
+    {
+        return (exp, k);
     }
     if total_lich_w <= 0.0 {
         return (if maximize { 0.0 } else { f64::INFINITY }, 0);
@@ -906,6 +1350,7 @@ mod tests {
                 };
                 outcomes.push(Outcome {
                     next_state: i as u32,
+                    family_id: 0,
                     weight: w,
                 });
                 values.push(v);
@@ -928,6 +1373,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn extreme_weight_ratios_1e16_and_subnormal_1e_310_never_overflow() {
         let mut scratch = DesecrationScratch::with_capacity(4);
 
@@ -935,18 +1381,22 @@ mod tests {
         let outcomes = [
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1e16,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1.0,
             },
         ];
@@ -961,18 +1411,22 @@ mod tests {
         let sub_a = [
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1e-310,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1e-310,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1.0,
             },
         ];
@@ -986,18 +1440,22 @@ mod tests {
         let sub_b = [
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 1e-310,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1e-310,
             },
         ];
@@ -1011,18 +1469,22 @@ mod tests {
         let all_sub = [
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1e-310,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 2e-310,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 3e-310,
             },
             Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 4e-310,
             },
         ];
@@ -1038,14 +1500,17 @@ mod tests {
         let outcomes = [
             Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 0.0,
             },
             Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 5.0,
             },
             Outcome {
                 next_state: 2,
+                family_id: 0,
                 weight: 10.0,
             },
         ];
@@ -1075,6 +1540,7 @@ mod tests {
             for i in 0..m {
                 outcomes.push(Outcome {
                     next_state: i as u32,
+                    family_id: 0,
                     weight: 1.0 + (rng.next_f64() * 500.0).floor(),
                 });
                 values.push(rng.next_f64() * 200.0 + 1.0);
@@ -1263,6 +1729,7 @@ mod tests {
                 };
                 outcomes.push(Outcome {
                     next_state: i as u32,
+                    family_id: 0,
                     weight: w,
                 });
                 values.push((next_u64() % 60) as f64);
@@ -1355,6 +1822,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &w)| Outcome {
                     next_state: i as u32,
+                    family_id: 0,
                     weight: w,
                 })
                 .collect();
@@ -1374,6 +1842,385 @@ mod tests {
             let sum: f64 = probs.iter().sum();
             assert!((sum - 1.0).abs() < 1e-11, "sum={sum}");
             assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn family_first_grouped_matches_brute_force_plain_lich_echo_and_extremes() {
+        // 1. Canonical counterexample: Family A has A1(v=0) and A2(v=100) with equal weights
+        //    (50/50); Family B has B(v=10); Family C has C(v=20).
+        //    Exact P(A1)=0.5, P(B)=0.5, E=5.0!
+        {
+            let outcomes = vec![
+                Outcome::with_family(0, 1, 100.0),
+                Outcome::with_family(1, 1, 100.0),
+                Outcome::with_family(2, 2, 200.0),
+                Outcome::with_family(3, 3, 200.0),
+            ];
+            let values = [0.0, 100.0, 10.0, 20.0];
+            let mut scratch = DesecrationScratch::with_capacity(8);
+            let (exp, k) =
+                desecration_winner_probs_ranked(&outcomes, &values, None, false, &mut scratch);
+            assert_eq!(k, 4);
+            assert!((exp - 5.0).abs() < 1e-12, "expected 5.0, got {exp}");
+            let probs = scratch.probs(4);
+            assert!((probs[0] - 0.5).abs() < 1e-12, "P(A1)={}", probs[0]);
+            assert!(probs[1].abs() < 1e-12, "P(A2)={}", probs[1]);
+            assert!((probs[2] - 0.5).abs() < 1e-12, "P(B)={}", probs[2]);
+            assert!(probs[3].abs() < 1e-12, "P(C)={}", probs[3]);
+        }
+
+        // 2. Exhaustive brute-force verification across 120 random multi-variant family pools
+        //    (F in 1..=6, 1..=3 variants per family, both plain & Lich, both minimize & maximize).
+        let mut seed = 0xD35E_C001_CAFE_BEEFu64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for trial in 0..120usize {
+            let num_fams = 1 + (next_u64() as usize % 6);
+            let lich_fams = if trial % 2 == 1 {
+                Some(1 + (next_u64() as usize % num_fams))
+            } else {
+                None
+            };
+            let maximize = trial % 3 == 0;
+
+            let mut outcomes = Vec::new();
+            let mut values = Vec::new();
+            let mut fam_ranges: Vec<(usize, usize, f64)> = Vec::new();
+            let mut lich_outcome_count = 0usize;
+
+            for f in 0..num_fams {
+                let n_vars = 1 + (next_u64() as usize % 3);
+                let start = outcomes.len();
+                let mut fw = 0.0f64;
+                for _ in 0..n_vars {
+                    let w = 1.0 + ((next_u64() % 500) as f64);
+                    let v = ((next_u64() % 1000) as f64) * 0.5;
+                    let s = outcomes.len() as u32;
+                    outcomes.push(Outcome::with_family(s, (f + 1) as u32, w));
+                    values.push(v);
+                    fw += w;
+                }
+                let end = outcomes.len();
+                fam_ranges.push((start, end, fw));
+                if lich_fams.is_some_and(|lf| f < lf) {
+                    lich_outcome_count = end;
+                }
+            }
+
+            let mut bf_probs = vec![0.0f64; outcomes.len()];
+            let total_w: f64 = fam_ranges.iter().map(|x| x.2).sum();
+            let first_pool: Vec<usize> = match lich_fams {
+                Some(lf) => (0..lf).collect(),
+                None => (0..num_fams).collect(),
+            };
+            let first_w: f64 = first_pool.iter().map(|&f| fam_ranges[f].2).sum();
+            let better = |a: usize, b: usize| -> bool {
+                if maximize {
+                    is_better_max(values[a], a, values[b], b)
+                } else {
+                    is_better_min(values[a], a, values[b], b)
+                }
+            };
+
+            if num_fams == 1 {
+                let (s, e, fw) = fam_ranges[0];
+                for a in s..e {
+                    bf_probs[a] += outcomes[a].weight / fw;
+                }
+            } else if num_fams == 2 {
+                let (s0, e0, w0) = fam_ranges[0];
+                let (s1, e1, w1) = fam_ranges[1];
+                for a in s0..e0 {
+                    for b in s1..e1 {
+                        let p = (outcomes[a].weight / w0) * (outcomes[b].weight / w1);
+                        let win = if better(a, b) { a } else { b };
+                        bf_probs[win] += p;
+                    }
+                }
+            } else {
+                for &f1 in &first_pool {
+                    let (s1, e1, w1) = fam_ranges[f1];
+                    let p1 = w1 / first_w;
+                    let rem1 = total_w - w1;
+                    for f2 in 0..num_fams {
+                        if f2 == f1 {
+                            continue;
+                        }
+                        let (s2, e2, w2) = fam_ranges[f2];
+                        let p2 = w2 / rem1;
+                        let rem2 = rem1 - w2;
+                        for (f3, &(s3, e3, w3)) in fam_ranges.iter().enumerate().take(num_fams) {
+                            if f3 == f1 || f3 == f2 {
+                                continue;
+                            }
+                            let p3 = w3 / rem2;
+                            let p_fams = p1 * p2 * p3;
+                            for a in s1..e1 {
+                                let pa = outcomes[a].weight / w1;
+                                for b in s2..e2 {
+                                    let pb = outcomes[b].weight / w2;
+                                    let ab = if better(a, b) { a } else { b };
+                                    for (c, oc) in outcomes.iter().enumerate().take(e3).skip(s3) {
+                                        let pc = oc.weight / w3;
+                                        let win = if better(ab, c) { ab } else { c };
+                                        bf_probs[win] += p_fams * pa * pb * pc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let bf_exp: f64 = bf_probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| p * values[i])
+                .sum();
+
+            let mut scratch = DesecrationScratch::with_capacity(outcomes.len());
+            let (got_exp, _) = match lich_fams {
+                Some(_) => desecration_lich_winner_probs_ranked(
+                    &outcomes,
+                    lich_outcome_count,
+                    &values,
+                    None,
+                    maximize,
+                    &mut scratch,
+                ),
+                None => desecration_winner_probs_ranked(
+                    &outcomes,
+                    &values,
+                    None,
+                    maximize,
+                    &mut scratch,
+                ),
+            };
+            assert!(
+                (got_exp - bf_exp).abs() < 1e-10 * bf_exp.abs().max(1.0),
+                "trial {trial} (F={num_fams}, lich={lich_fams:?}, max={maximize}): got={got_exp}, bf={bf_exp}"
+            );
+            let got_probs = scratch.probs(outcomes.len());
+            for (i, (&gp, &bp)) in got_probs.iter().zip(bf_probs.iter()).enumerate() {
+                assert!(
+                    (gp - bp).abs() < 1e-11,
+                    "trial {trial} idx {i}: got_p={gp} vs bf_p={bp}"
+                );
+            }
+        }
+
+        // 3. Extreme weight ratios (`1e16` vs `1e-310`) with multi-variant families must stay
+        //    finite, normalized (`sum == 1.0`), and non-negative.
+        let extreme = vec![
+            Outcome::with_family(0, 1, 5e15),
+            Outcome::with_family(1, 1, 5e15),
+            Outcome::with_family(2, 2, 1e16),
+            Outcome::with_family(3, 3, 5e-311),
+            Outcome::with_family(4, 3, 5e-311),
+            Outcome::with_family(5, 4, 1e-310),
+        ];
+        let ext_vals = [1.0, 50.0, 10.0, 2.0, 80.0, 30.0];
+        let mut scratch = DesecrationScratch::with_capacity(8);
+        let (v_plain, _) =
+            desecration_winner_probs_ranked(&extreme, &ext_vals, None, false, &mut scratch);
+        assert!(v_plain.is_finite(), "extreme grouped plain gave {v_plain}");
+        let sum_p: f64 = scratch.probs(extreme.len()).iter().sum();
+        assert!((sum_p - 1.0).abs() < 1e-11, "extreme grouped sum={sum_p}");
+        assert!(
+            scratch
+                .probs(extreme.len())
+                .iter()
+                .all(|p| p.is_finite() && *p >= 0.0)
+        );
+
+        // Regression 1 (P1 #2): subnormal `sum_non_dom` must never overflow `u_dom / d_minus_dom`.
+        for ws in [
+            [0.5, 0.5, 1.0, 1e-310, 1e-310],
+            [0.5, 0.5, 1e16, 1e-310, 5e-308],
+        ] {
+            let outs = [
+                Outcome::with_family(0, 1, ws[0]),
+                Outcome::with_family(1, 1, ws[1]),
+                Outcome::with_family(2, 2, ws[2]),
+                Outcome::with_family(3, 0, ws[3]),
+                Outcome::with_family(4, 0, ws[4]),
+            ];
+            let vals = [5.0, 4.0, 3.0, 2.0, 1.0];
+            let (exp, _) = desecration_winner_probs_ranked(&outs, &vals, None, false, &mut scratch);
+            assert!(
+                exp.is_finite(),
+                "subnormal grouped plain gave {exp} for {ws:?}"
+            );
+            let ps = scratch.probs(outs.len());
+            let s: f64 = ps.iter().sum();
+            assert!(
+                ps.iter().all(|p| p.is_finite() && *p >= 0.0) && (s - 1.0).abs() < 1e-11,
+                "subnormal grouped probs invalid for {ws:?}: {ps:?} (sum={s})"
+            );
+        }
+
+        // Regression 2 (P1 #3): structural family counters must prevent cancellation phantom probs
+        // on impossible `inf` outcomes when only 2 physical families contain `inf`.
+        let inf_outs = [
+            Outcome::with_family(0, 0, 1.0),
+            Outcome::with_family(1, 1, 1.0),
+            Outcome::with_family(2, 1, 4.0),
+            Outcome::with_family(3, 1, 1.0),
+            Outcome::with_family(4, 0, 50.0),
+            Outcome::with_family(5, 0, 1.0),
+        ];
+        let inf_vals = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+            1.0,
+            2.0,
+        ];
+        let (exp_plain, _) =
+            desecration_winner_probs_ranked(&inf_outs, &inf_vals, None, false, &mut scratch);
+        assert!(
+            exp_plain.is_finite(),
+            "impossible inf outcomes must have strictly 0.0 prob (plain got {exp_plain})"
+        );
+        assert!(
+            scratch.probs(inf_outs.len())[..4].iter().all(|&p| p == 0.0),
+            "phantom prob on impossible inf outcomes (plain): {:?}",
+            scratch.probs(inf_outs.len())
+        );
+        let (exp_lich, _) = desecration_lich_winner_probs_ranked(
+            &inf_outs,
+            1,
+            &inf_vals,
+            None,
+            false,
+            &mut scratch,
+        );
+        assert!(
+            exp_lich.is_finite(),
+            "impossible inf outcomes must have strictly 0.0 prob (lich got {exp_lich})"
+        );
+        assert!(
+            scratch.probs(inf_outs.len())[..4].iter().all(|&p| p == 0.0),
+            "phantom prob on impossible inf outcomes (lich): {:?}",
+            scratch.probs(inf_outs.len())
+        );
+
+        // Regression 3 (P2 #3 + R2 P1 #1): singleton fast-path extreme ratios including partial
+        // subnormal underflow (`[1e14, 1e14, 3e-310, 7e-310]` -> exact 30/70, `E = 2.30`) must
+        // delegate to multi-scale kernel and sum strictly to `1.0`.
+        let ext_single = [
+            Outcome::new(0, 1e16),
+            Outcome::new(1, 1e16),
+            Outcome::new(2, 1e-310),
+            Outcome::new(3, 1e-310),
+        ];
+        let ext_s_vals = [100.0, 50.0, 10.0, 1.0];
+        let (exp_s, _) =
+            desecration_winner_probs_ranked(&ext_single, &ext_s_vals, None, false, &mut scratch);
+        let ps_s = scratch.probs(ext_single.len());
+        let sum_s: f64 = ps_s.iter().sum();
+        assert!(
+            exp_s.is_finite() && (sum_s - 1.0).abs() < 1e-11 && (exp_s - 5.5).abs() < 1e-9,
+            "singleton extreme ratio failed: exp={exp_s}, probs={ps_s:?}, sum={sum_s}"
+        );
+
+        let sub_single = [
+            Outcome::new(0, 1e14),
+            Outcome::new(1, 1e14),
+            Outcome::new(2, 3e-310),
+            Outcome::new(3, 7e-310),
+        ];
+        let sub_vals = [5.0, 4.0, 3.0, 2.0];
+        let (exp_sub_plain, _) =
+            desecration_winner_probs_ranked(&sub_single, &sub_vals, None, false, &mut scratch);
+        assert!(
+            (exp_sub_plain - 2.30).abs() < 1e-12,
+            "partial subnormal singleton plain expected 2.30, got {exp_sub_plain}"
+        );
+        let (exp_sub_lich, _) = desecration_lich_winner_probs_ranked(
+            &sub_single,
+            1,
+            &sub_vals,
+            None,
+            false,
+            &mut scratch,
+        );
+        assert!(
+            (exp_sub_lich - 2.30).abs() < 1e-12,
+            "partial subnormal singleton lich expected 2.30, got {exp_sub_lich}"
+        );
+
+        // Regression 4 (R2 P2 #4): tiny non-dom family (`1e-18`) next to unit non-dom family must
+        // never cancel to `0.0` in `a_non_dom - uj * x_j` / `b_non_dom - b_j_prev`.
+        let cancel_outs = [
+            Outcome::with_family(0, 0, 1.0),
+            Outcome::with_family(1, 0, 1e-18),
+            Outcome::with_family(2, 1, 1.0),
+            Outcome::with_family(3, 1, 1.0),
+            Outcome::with_family(4, 0, 3.0),
+        ];
+        let cancel_vals = [5.0, 4.0, 3.0, 2.0, 1.0];
+        let _ = desecration_lich_winner_probs_ranked(
+            &cancel_outs,
+            1,
+            &cancel_vals,
+            None,
+            false,
+            &mut scratch,
+        );
+        let ps_c = scratch.probs(cancel_outs.len());
+        assert!(
+            ps_c[2] > 0.0 && ps_c[3] > 0.0 && (ps_c[2] - ps_c[3]).abs() <= 1e-12 * ps_c[2],
+            "tiny non-dom family cancellation wiped equal variant prob: {ps_c:?}"
+        );
+
+        // Regression 5 (R2 P2 #5 + R3 P2.1): intra-family AND singleton product underflow
+        // (`1e-310 / 1e16 == 0.0` and `1e-200^3 == 0.0`) must NOT mask a structurally reachable
+        // `+inf` outcome in Plain, Lich, Echo, or LichEcho.
+        let inf_fam = [
+            Outcome::with_family(0, 1, 1e16),
+            Outcome::with_family(1, 1, 1e-310),
+        ];
+        let inf_fam_vals = [1.0, f64::INFINITY];
+        let (exp_inf_fam, _) =
+            desecration_winner_probs_ranked(&inf_fam, &inf_fam_vals, None, false, &mut scratch);
+        assert!(
+            exp_inf_fam.is_infinite() && exp_inf_fam.is_sign_positive(),
+            "reachable intra-family subnormal +inf must return +inf, got {exp_inf_fam}"
+        );
+
+        let inf_single = [
+            Outcome::new(0, 1e-200),
+            Outcome::new(1, 1e-200),
+            Outcome::new(2, 1e-200),
+            Outcome::new(3, 1.0),
+        ];
+        let inf_single_vals = [f64::INFINITY, f64::INFINITY, f64::INFINITY, 1.0];
+        for kind in [
+            ActionKind::DesecrationChoose3,
+            ActionKind::DesecrationChoose3Echo,
+            ActionKind::DesecrationChoose3Lich { lich_count: 1 },
+            ActionKind::DesecrationChoose3LichEcho { lich_count: 1 },
+        ] {
+            let (exp_inf_s, _) = desecration_action_probs_ranked(
+                kind,
+                &inf_single,
+                &inf_single_vals,
+                None,
+                false,
+                &mut scratch,
+            );
+            assert!(
+                exp_inf_s.is_infinite() && exp_inf_s.is_sign_positive(),
+                "reachable singleton product-underflow +inf must return +inf for {kind:?}, got {exp_inf_s}"
+            );
         }
     }
 }

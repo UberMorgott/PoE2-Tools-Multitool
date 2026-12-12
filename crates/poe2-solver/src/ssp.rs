@@ -2846,45 +2846,83 @@ pub(crate) fn action_is_safe(graph: &CraftGraph, action: &Action, safe: &[bool])
             true
         }
         ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
-            let mut pos_safe = 0usize;
-            let mut pos_unsafe = 0usize;
+            // Family-first Choose-3 safety (0 heap allocs):
+            // An unsafe draw (all `min(3, F)` shown offers unsafe) exists iff at least `min(3, F)`
+            // distinct physical families each have >= 1 positive-weight unsafe variant.
+            // Singleton outcomes (`family_id == 0`) each form their own distinct family.
+            let mut total_fams = 0usize;
+            let mut seen_total = [0u32; 4];
+            let mut seen_total_len = 0usize;
+            let mut unsafe_fams = 0usize;
+            let mut seen_unsafe = [0u32; 3];
+            let mut seen_unsafe_len = 0usize;
             for o in outcomes {
-                if o.weight > 0.0 {
-                    if safe[o.next_state as usize] {
-                        pos_safe += 1;
-                    } else {
-                        pos_unsafe += 1;
+                if o.weight <= 0.0 {
+                    continue;
+                }
+                if total_fams < 4 {
+                    if o.family_id == 0 {
+                        total_fams += 1;
+                    } else if !seen_total[..seen_total_len].contains(&o.family_id) {
+                        seen_total[seen_total_len] = o.family_id;
+                        seen_total_len += 1;
+                        total_fams += 1;
+                    }
+                }
+                if !safe[o.next_state as usize] && unsafe_fams < 3 {
+                    if o.family_id == 0 {
+                        unsafe_fams += 1;
+                    } else if !seen_unsafe[..seen_unsafe_len].contains(&o.family_id) {
+                        seen_unsafe[seen_unsafe_len] = o.family_id;
+                        seen_unsafe_len += 1;
+                        unsafe_fams += 1;
                     }
                 }
             }
-            pos_safe > 0 && pos_unsafe < 3
+            total_fams > 0 && unsafe_fams < total_fams.min(3)
         }
         ActionKind::DesecrationChoose3Lich { lich_count }
         | ActionKind::DesecrationChoose3LichEcho { lich_count } => {
             let lc = usize::from(lich_count).min(outcomes.len());
-            let mut lich_pos_safe = 0usize;
-            let mut lich_pos_unsafe = 0usize;
-            let mut pos_safe = 0usize;
-            let mut pos_unsafe = 0usize;
+            let mut has_lich_pos = false;
+            let mut lich_has_unsafe = false;
+            let mut total_fams = 0usize;
+            let mut seen_total = [0u32; 4];
+            let mut seen_total_len = 0usize;
+            let mut unsafe_fams = 0usize;
+            let mut seen_unsafe = [0u32; 3];
+            let mut seen_unsafe_len = 0usize;
             for (idx, o) in outcomes.iter().enumerate() {
-                if o.weight > 0.0 {
-                    let is_safe = safe[o.next_state as usize];
-                    if is_safe {
-                        pos_safe += 1;
-                        if idx < lc {
-                            lich_pos_safe += 1;
-                        }
-                    } else {
-                        pos_unsafe += 1;
-                        if idx < lc {
-                            lich_pos_unsafe += 1;
-                        }
+                if o.weight <= 0.0 {
+                    continue;
+                }
+                let is_safe = safe[o.next_state as usize];
+                if idx < lc {
+                    has_lich_pos = true;
+                    if !is_safe {
+                        lich_has_unsafe = true;
+                    }
+                }
+                if total_fams < 4 {
+                    if o.family_id == 0 {
+                        total_fams += 1;
+                    } else if !seen_total[..seen_total_len].contains(&o.family_id) {
+                        seen_total[seen_total_len] = o.family_id;
+                        seen_total_len += 1;
+                        total_fams += 1;
+                    }
+                }
+                if !is_safe && unsafe_fams < 3 {
+                    if o.family_id == 0 {
+                        unsafe_fams += 1;
+                    } else if !seen_unsafe[..seen_unsafe_len].contains(&o.family_id) {
+                        seen_unsafe[seen_unsafe_len] = o.family_id;
+                        seen_unsafe_len += 1;
+                        unsafe_fams += 1;
                     }
                 }
             }
-            (lich_pos_safe + lich_pos_unsafe > 0)
-                && pos_safe > 0
-                && (lich_pos_unsafe == 0 || pos_unsafe < 3)
+            has_lich_pos && total_fams > 0 && (!lich_has_unsafe || unsafe_fams < total_fams.min(3))
         }
     }
 }
@@ -3468,28 +3506,9 @@ pub(crate) fn for_each_policy_successor<F: FnMut(usize)>(
                 }
             }
         }
-        ActionKind::DesecrationChoose3 | ActionKind::DesecrationChoose3Echo => {
-            let (_, k) = desecration_action_probs_ranked(
-                action.kind,
-                outcomes,
-                values,
-                tie_ranks,
-                false,
-                desecration,
-            );
-            if k == 0 {
-                return;
-            }
-            let sorted = desecration.sorted_indices(k);
-            if k <= 3 {
-                f(outcomes[sorted[k - 1]].next_state as usize);
-            } else {
-                for &orig_idx in &sorted[2..k] {
-                    f(outcomes[orig_idx].next_state as usize);
-                }
-            }
-        }
-        ActionKind::DesecrationChoose3Lich { .. }
+        ActionKind::DesecrationChoose3
+        | ActionKind::DesecrationChoose3Echo
+        | ActionKind::DesecrationChoose3Lich { .. }
         | ActionKind::DesecrationChoose3LichEcho { .. } => {
             let (_, k) = desecration_action_probs_ranked(
                 action.kind,
@@ -3502,8 +3521,8 @@ pub(crate) fn for_each_policy_successor<F: FnMut(usize)>(
             if k == 0 {
                 return;
             }
-            // Lich guarantees slot 1 from `0..lich_count`, so even `sorted[0]` or `sorted[1]`
-            // can win with probability 1.0 when it is the sole positive Lich candidate!
+            // Exact positive-probability support for both singleton and family-first grouped
+            // Desecration actions (including Lich slot-1 guarantee and <=3-family cases).
             let probs = desecration.probs(outcomes.len());
             for (idx, o) in outcomes.iter().enumerate() {
                 if probs[idx] > 0.0 {

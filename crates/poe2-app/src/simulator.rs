@@ -7788,10 +7788,34 @@ fn sim_sample_stochastic(outcomes: &[Outcome], rng: &mut SplitMix64) -> usize {
 }
 
 #[inline]
-fn sim_sum_weights_excluding(outcomes: &[Outcome], skip1: usize, skip2: usize) -> f64 {
+fn sim_is_excluded_outcome(
+    outcomes: &[Outcome],
+    idx: usize,
+    skip1: usize,
+    skip_fam1: u32,
+    skip2: usize,
+    skip_fam2: u32,
+) -> bool {
+    if idx == skip1 || idx == skip2 {
+        return true;
+    }
+    let fid = outcomes[idx].family_id;
+    fid != 0 && (fid == skip_fam1 || fid == skip_fam2)
+}
+
+#[inline]
+fn sim_sum_weights_excluding(
+    outcomes: &[Outcome],
+    skip1: usize,
+    skip_fam1: u32,
+    skip2: usize,
+    skip_fam2: u32,
+) -> f64 {
     let mut total = 0.0f64;
     for (idx, o) in outcomes.iter().enumerate() {
-        if idx != skip1 && idx != skip2 && o.weight > 0.0 {
+        if o.weight > 0.0
+            && !sim_is_excluded_outcome(outcomes, idx, skip1, skip_fam1, skip2, skip_fam2)
+        {
             total += o.weight;
         }
     }
@@ -7803,14 +7827,18 @@ fn sim_sample_excluding(
     outcomes: &[Outcome],
     total: f64,
     skip1: usize,
+    skip_fam1: u32,
     skip2: usize,
+    skip_fam2: u32,
     rng: &mut SplitMix64,
 ) -> usize {
     let threshold = rng.next_f64() * total;
     let mut acc = 0.0f64;
     let mut last_idx = 0usize;
     for (idx, o) in outcomes.iter().enumerate() {
-        if idx == skip1 || idx == skip2 || o.weight <= 0.0 {
+        if o.weight <= 0.0
+            || sim_is_excluded_outcome(outcomes, idx, skip1, skip_fam1, skip2, skip_fam2)
+        {
             continue;
         }
         last_idx = idx;
@@ -7833,16 +7861,20 @@ fn sim_sample_desecration(
     let mut total = 0.0f64;
     let mut lich_total = 0.0f64;
     let mut pos_count = 0usize;
+    let mut any_grouped = false;
     let mut best_all_idx = usize::MAX;
     let mut best_all_val = f64::INFINITY;
     let mut best_all_rank = u32::MAX;
 
-    let lc = lich_count.unwrap_or(0);
+    let lc = lich_count.unwrap_or(0).min(outcomes.len());
     for (idx, o) in outcomes.iter().enumerate() {
         if o.weight > 0.0 {
             total += o.weight;
             if idx < lc {
                 lich_total += o.weight;
+            }
+            if o.family_id != 0 {
+                any_grouped = true;
             }
             pos_count += 1;
             let next = o.next_state as usize;
@@ -7860,34 +7892,53 @@ fn sim_sample_desecration(
     if pos_count == 0 || best_all_idx == usize::MAX {
         return (0, None);
     }
-    if pos_count <= 3 {
+    if !any_grouped && pos_count <= 3 {
         return (
             outcomes[best_all_idx].next_state as usize,
             Some(best_all_idx),
         );
     }
     let i1 = if lc > 0 && lich_total > 0.0 {
-        sim_sample_excluding(&outcomes[..lc], lich_total, usize::MAX, usize::MAX, rng)
+        sim_sample_excluding(
+            &outcomes[..lc],
+            lich_total,
+            usize::MAX,
+            0,
+            usize::MAX,
+            0,
+            rng,
+        )
     } else {
-        sim_sample_excluding(outcomes, total, usize::MAX, usize::MAX, rng)
+        sim_sample_excluding(outcomes, total, usize::MAX, 0, usize::MAX, 0, rng)
     };
-    let rem1 = sim_sum_weights_excluding(outcomes, i1, usize::MAX);
-    let i2 = sim_sample_excluding(outcomes, rem1, i1, usize::MAX, rng);
-    let rem2 = sim_sum_weights_excluding(outcomes, i1, i2);
-    let i3 = sim_sample_excluding(outcomes, rem2, i1, i2, rng);
-
+    let f1 = outcomes[i1].family_id;
     let mut best_idx = i1;
     let s1 = outcomes[i1].next_state as usize;
     let mut best_val = values[s1];
     let mut best_rank = tie_ranks[s1];
-    for idx in [i2, i3] {
-        let s = outcomes[idx].next_state as usize;
-        let v = values[s];
-        let r = tie_ranks[s];
-        if is_better_min_ranked(v, r, idx, best_val, best_rank, best_idx) {
-            best_idx = idx;
-            best_val = v;
-            best_rank = r;
+
+    let rem1 = sim_sum_weights_excluding(outcomes, i1, f1, usize::MAX, 0);
+    if rem1 > 0.0 {
+        let i2 = sim_sample_excluding(outcomes, rem1, i1, f1, usize::MAX, 0, rng);
+        let f2 = outcomes[i2].family_id;
+        let s2 = outcomes[i2].next_state as usize;
+        let v2 = values[s2];
+        let r2 = tie_ranks[s2];
+        if is_better_min_ranked(v2, r2, i2, best_val, best_rank, best_idx) {
+            best_idx = i2;
+            best_val = v2;
+            best_rank = r2;
+        }
+
+        let rem2 = sim_sum_weights_excluding(outcomes, i1, f1, i2, f2);
+        if rem2 > 0.0 {
+            let i3 = sim_sample_excluding(outcomes, rem2, i1, f1, i2, f2, rng);
+            let s3 = outcomes[i3].next_state as usize;
+            let v3 = values[s3];
+            let r3 = tie_ranks[s3];
+            if is_better_min_ranked(v3, r3, i3, best_val, best_rank, best_idx) {
+                best_idx = i3;
+            }
         }
     }
     (outcomes[best_idx].next_state as usize, Some(best_idx))

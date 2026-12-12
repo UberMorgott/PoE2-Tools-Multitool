@@ -156,6 +156,57 @@ pub fn compute_currency_breakdown_from_scratch_with_theta(
     res
 }
 
+/// Computes exact expected visit counts `v = (I - P_π^T)^{-1} e_start` into `scratch.visits[..n]`
+/// using the policy, values, and tie ranks currently stored in `scratch`, with **0 heap allocations**.
+pub(crate) fn compute_policy_visit_counts_from_scratch(
+    graph: &CraftGraph,
+    scratch: &mut SolverScratch,
+) -> Result<(), SolverError> {
+    if !scratch.can_fit_graph(graph) {
+        return Err(SolverError::ScratchTooSmall);
+    }
+    let policy_buf = core::mem::take(&mut scratch.policy);
+    let values_buf = core::mem::take(&mut scratch.values);
+    let dist_buf = core::mem::take(&mut scratch.dist);
+    let res = (|| -> Result<(), SolverError> {
+        let n = graph.num_states();
+        if !check_policy_proper(graph, &policy_buf, &values_buf, Some(&dist_buf), scratch) {
+            return Err(SolverError::ImproperPolicy);
+        }
+        let mut active_len = 0usize;
+        for s in 0..n {
+            if scratch.reachable[s] && !graph.is_goal[s] {
+                scratch.bfs_queue[active_len] = s as u32;
+                active_len += 1;
+            }
+        }
+        cache_policy_desec_probs_with_theta(
+            graph,
+            &scratch.bfs_queue[..active_len],
+            &policy_buf,
+            &values_buf,
+            Some(&dist_buf),
+            None,
+            &mut scratch.policy_desec_offsets,
+            &mut scratch.policy_desec_probs,
+            &mut scratch.desecration,
+        );
+        let _ = compute_visits_policy_sccs(
+            graph,
+            active_len,
+            &policy_buf,
+            &values_buf,
+            Some(&dist_buf),
+            scratch,
+        )?;
+        Ok(())
+    })();
+    scratch.policy = policy_buf;
+    scratch.values = values_buf;
+    scratch.dist = dist_buf;
+    res
+}
+
 #[allow(clippy::too_many_lines)]
 fn compute_breakdown_core(
     graph: &CraftGraph,

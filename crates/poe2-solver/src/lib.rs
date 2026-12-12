@@ -123,41 +123,50 @@ mod tests {
                 // Action 0
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.4,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.6,
                 },
                 // Action 1
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 // Action 2
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 // Action 3 (Desecration pool of 4)
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 10.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 20.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 30.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 40.0,
                 },
             ],
@@ -201,18 +210,22 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.4,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.6,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
             ],
@@ -328,10 +341,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.4,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.6,
                 },
             ],
@@ -428,10 +443,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -461,10 +478,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.99,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.01,
                 },
             ],
@@ -508,10 +527,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -539,6 +560,7 @@ mod tests {
             }],
             outcomes: vec![Outcome {
                 next_state: 0,
+                family_id: 0,
                 weight: 1.0,
             }],
             currency_costs: vec![1.0],
@@ -579,14 +601,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.999,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.001,
                 },
             ],
@@ -619,10 +644,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0 - 1e-9,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-9,
                 },
             ],
@@ -657,10 +684,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -690,6 +719,7 @@ mod tests {
             }],
             outcomes: vec![Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: 1.0,
             }],
             currency_costs: vec![-2e15],
@@ -732,14 +762,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -781,14 +814,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0 - 1e-14,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-14,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -834,10 +870,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0 - 1e-12,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-12,
                 },
             ],
@@ -880,10 +918,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -960,14 +1000,17 @@ mod tests {
                 outcomes: vec![
                     Outcome {
                         next_state: 1,
+                        family_id: 0,
                         weight: 1.0,
                     },
                     Outcome {
                         next_state: 0,
+                        family_id: 0,
                         weight: 1.0,
                     },
                     Outcome {
                         next_state: 2,
+                        family_id: 0,
                         weight: p,
                     },
                 ],
@@ -1087,42 +1130,52 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: 1e-12,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: 2e-12,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -1190,22 +1243,27 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-15,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1e-18,
                 },
             ],
@@ -1285,42 +1343,52 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-15,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: q,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: q,
                 },
             ],
@@ -1410,43 +1478,53 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 5,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1e-15,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 // Return to START (state 0) instead of GOAL -> merges into ONE SCC with START!
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1e-18,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1e-18,
                 },
             ],
@@ -1488,7 +1566,11 @@ mod tests {
                         edges: &[(u32, f64)]| {
             let start_o = outs.len() as u32;
             for &(next_state, weight) in edges {
-                outs.push(Outcome { next_state, weight });
+                outs.push(Outcome {
+                    next_state,
+                    family_id: 0,
+                    weight,
+                });
             }
             acts.push(Action {
                 kind: ActionKind::Stochastic,
@@ -1610,14 +1692,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.10,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.90,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -1707,10 +1792,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -1775,18 +1862,22 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -1844,22 +1935,27 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.5,
                 },
             ],
@@ -1918,26 +2014,32 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.9,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.1,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.5,
                 },
             ],
@@ -1977,14 +2079,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
             ],
@@ -2038,18 +2143,22 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2087,10 +2196,12 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2142,18 +2253,22 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2225,34 +2340,42 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.9,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.1,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.2,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 0.8,
                 },
             ],
@@ -2307,14 +2430,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1e-18,
                 },
             ],
@@ -2374,34 +2500,42 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 0.90,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.10,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 5.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 5.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 5.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2464,14 +2598,17 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2545,18 +2682,22 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2604,22 +2745,27 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0 - p_switch,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: p_switch,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0 - p_switch,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: p_switch,
                 },
             ],
@@ -2641,29 +2787,35 @@ mod tests {
         let mut many_outcomes = Vec::with_capacity(n_tiny + 5);
         many_outcomes.push(Outcome {
             next_state: 2,
+            family_id: 0,
             weight: 1.0,
         });
         many_outcomes.push(Outcome {
             next_state: 0,
+            family_id: 0,
             weight: 0.5,
         });
         many_outcomes.push(Outcome {
             next_state: 1,
+            family_id: 0,
             weight: rem_w,
         });
         for _ in 0..n_tiny {
             many_outcomes.push(Outcome {
                 next_state: 1,
+                family_id: 0,
                 weight: tiny_w,
             });
         }
         let act1_end = many_outcomes.len() as u32;
         many_outcomes.push(Outcome {
             next_state: 0,
+            family_id: 0,
             weight: 0.5,
         });
         many_outcomes.push(Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 0.5,
         });
         let act2_end = many_outcomes.len() as u32;
@@ -2757,30 +2909,37 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -2865,30 +3024,37 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0 - p_bridge,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: p_bridge,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0 - p_bridge,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: p_bridge,
                 },
             ],
@@ -2952,22 +3118,27 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -3038,46 +3209,57 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 25.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 25.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 40.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 10.0,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 30.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 35.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 20.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 15.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],

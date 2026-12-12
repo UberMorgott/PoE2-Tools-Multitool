@@ -68,10 +68,43 @@ impl ActionKind {
 }
 
 /// Single weighted transition outcome in flat CSR storage.
+///
+/// `family_id` occupies the existing 4-byte alignment padding before `weight: f64`, keeping
+/// `size_of::<Outcome>() == 16` (zero extra memory across 32M+ outcomes).
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub struct Outcome {
     pub next_state: u32,
+    /// Physical family group ID for family-first `DesecrationChoose3*` actions (`0` = singleton
+    /// unique family; `> 0` = intra-family `(tier, roll_class)` variants sharing one physical
+    /// family drawn without replacement before the player chooses).
+    pub family_id: u32,
     pub weight: f64,
+}
+
+const _: () = assert!(core::mem::size_of::<Outcome>() == 16);
+
+impl Outcome {
+    /// Constructs a singleton outcome (`family_id = 0`).
+    #[inline]
+    #[must_use]
+    pub const fn new(next_state: u32, weight: f64) -> Self {
+        Self {
+            next_state,
+            family_id: 0,
+            weight,
+        }
+    }
+
+    /// Constructs an outcome tagged with physical Desecration `family_id`.
+    #[inline]
+    #[must_use]
+    pub const fn with_family(next_state: u32, family_id: u32, weight: f64) -> Self {
+        Self {
+            next_state,
+            family_id,
+            weight,
+        }
+    }
 }
 
 /// Single crafting action available at a state in flat CSR storage.
@@ -336,6 +369,17 @@ impl CraftGraph {
                     return Err(SolverError::InvalidGraph(
                         "lich desecration sub-pool must have positive weight",
                     ));
+                }
+                for lo in &outcomes[..lich_count] {
+                    if lo.family_id != 0
+                        && outcomes[lich_count..]
+                            .iter()
+                            .any(|ro| ro.family_id == lo.family_id)
+                    {
+                        return Err(SolverError::InvalidGraph(
+                            "lich desecration family_id cannot straddle lich_count boundary",
+                        ));
+                    }
                 }
             }
         }

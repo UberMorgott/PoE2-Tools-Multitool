@@ -2437,8 +2437,10 @@ struct CanonicalCatalog {
     /// Putrefaction unveil pool (normal standard-pool mods ONLY: `t.weight > 0.0`, no Lich mods,
     /// no Desecration-exclusive mods, no Ancient level floor).
     putrefaction_pool: Vec<DesecPoolEntry>,
-    /// Which Lich pools (`Ulaman` / `Amanamu` / `Kurgal`) have `>= 1` positive-weight mod on this base.
+    /// Which Lich pools (`Ulaman` / `Amanamu` / `Kurgal`) have `>= 1` positive-weight family on this base.
     has_lich_mods: [bool; 4],
+    /// Which Lich Omen targets are active (`>= 1` tracked/goal family can belong to that Lich).
+    active_lich_targets: [bool; 4],
     /// Tracked mod groups (goal families + non-symbolic entry-base affixes + auto Desecration blockers).
     tracked_groups: HashMap<u16, bool>,
     /// Automatically selected temporary non-goal Desecration `exclusion_group` blocker families (`<= 2` per side).
@@ -2593,7 +2595,8 @@ type WeightSig = Vec<(u8, u64)>;
 type DesecWeightSig = Vec<(u8, u8, u64)>;
 type SymmetryClassSig = (u8, u64, Vec<WeightSig>, Vec<DesecWeightSig>);
 type DesecGoalOutcome = (u32, u16, u8);
-type DesecrationOption = (Vec<(ItemKey, f64)>, f64, usize, LichTarget, u16, u8);
+/// `(observable_variants (key, cond_prob, exact_tier), total_family_weight, multiplicity, lich, canonical_mod_group)`
+type DesecrationOption = (Vec<(ItemKey, f64, u8)>, f64, usize, LichTarget, u16);
 type DeferredReveal = (PendingAction, bool, Vec<DesecGoalOutcome>);
 type RiskAverseOutcome = (
     Option<(
@@ -3185,6 +3188,8 @@ impl CanonicalCatalog {
         // Active Lich targets: a Lich Omen (`Sovereign` / `Liege` / `Blackblooded`) forces slot 1
         // into that Lich's sub-pool; if NO tracked/goal Desecration mod belongs to that Lich, paying
         // for the Omen is strictly dominated by Plain Bone (higher cost & lower hit probability).
+        // Also always activate any Lich ALREADY present on `pool.current_item`'s `PendingDesecrate`
+        // so its already-paid free Well reveal is never dropped (even under `keep_base = true`).
         let mut active_lich_targets = [false; 4];
         if pool.allow_desecration && pool.allow_lich_omens {
             for fam in &pool.families {
@@ -3198,6 +3203,19 @@ impl CanonicalCatalog {
                     {
                         active_lich_targets[t.lich_target as usize] = true;
                     }
+                }
+            }
+        }
+        if let Some(cur_key) = pool.current_item {
+            let p = cur_key.prefixes();
+            let s = cur_key.suffixes();
+            for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+                if !id.is_empty()
+                    && let Some(def) = pool.current_item_affixes.get(id.as_usize())
+                    && let AffixSpecial::PendingDesecrate { lich, .. } = def.special
+                    && lich != LichTarget::None
+                {
+                    active_lich_targets[lich as usize] = true;
                 }
             }
         }
@@ -3303,14 +3321,37 @@ impl CanonicalCatalog {
                         .map(|t| t.ilvl_req)
                         .max()
                         .unwrap_or(0);
-                    let desec_floors: &[u8] = if pool.item_ilvl >= BoneTier::Ancient.min_mod_level()
-                    {
-                        &[0, BoneTier::Ancient.min_mod_level()]
-                    } else {
-                        &[0]
-                    };
+                    // Always include BOTH Preserved (`0`) and Ancient (`40`) floors even when
+                    // `item_ilvl < 40`, because GGG's family-max exception keeps Ancient active
+                    // on sub-40 families and can filter different tier subsets (changing Lich).
+                    let desec_floors: &[u8] = &[0, BoneTier::Ancient.min_mod_level()];
                     let mut out_d = Vec::with_capacity(desec_floors.len());
                     for &d_min in desec_floors {
+                        // Family-level Lich parity with Simulator: the first raw non-None Lich
+                        // among eligible tiers determines the family's Lich BEFORE filtering by
+                        // `active_lich_targets`, so `[Amanamu, Kurgal]` and `[Kurgal, Amanamu]`
+                        // never merge into one Symmetry Class!
+                        let mut fam_raw_lich = LichTarget::None;
+                        for t in &fam.tiers {
+                            if t.ilvl_req > pool.item_ilvl || t.desecration_weight <= 0.0 {
+                                continue;
+                            }
+                            if d_min > 0
+                                && t.ilvl_req < d_min
+                                && (max_d_ilvl >= d_min || t.ilvl_req != max_d_ilvl)
+                            {
+                                continue;
+                            }
+                            if t.lich_target != LichTarget::None && fam_raw_lich == LichTarget::None
+                            {
+                                fam_raw_lich = t.lich_target;
+                            }
+                        }
+                        let fam_lich_key = if active_lich_targets[fam_raw_lich as usize] {
+                            fam_raw_lich as u8
+                        } else {
+                            0
+                        };
                         let mut by_key: BTreeMap<(u8, u8), f64> = BTreeMap::new();
                         for t in &fam.tiers {
                             if t.ilvl_req > pool.item_ilvl || t.desecration_weight <= 0.0 {
@@ -3323,12 +3364,7 @@ impl CanonicalCatalog {
                                 continue;
                             }
                             let lv_key = if pool.allow_whittling { t.ilvl_req } else { 0 };
-                            let lich_key = if active_lich_targets[t.lich_target as usize] {
-                                t.lich_target as u8
-                            } else {
-                                0
-                            };
-                            *by_key.entry((lich_key, lv_key)).or_insert(0.0) +=
+                            *by_key.entry((fam_lich_key, lv_key)).or_insert(0.0) +=
                                 t.desecration_weight;
                             any_weight = true;
                         }
@@ -3384,6 +3420,7 @@ impl CanonicalCatalog {
             desec_pool: Vec::new(),
             putrefaction_pool: Vec::new(),
             has_lich_mods: [false; 4],
+            active_lich_targets,
             tracked_groups,
             desec_blocker_groups,
             goal_tier_ranges,
@@ -3585,26 +3622,23 @@ impl CanonicalCatalog {
                     }
                 }
 
-                // Desecration:
-                // - Tracked families keep 1 distinct option per `(mod_group, tier)` so target tiers
-                //   remain visible before selection and invariant across `allow_whittling`.
-                // - Non-goal (junk) families coalesce into 1 option per `(mod_group, slot, lich_target)`
-                //   keeping per-tier `(ilvl_req, raw_weight)` so `Preserved` (`min_lvl = 0`) and
-                //   `Ancient` (`min_lvl = 40` with family-exception rule) resolve exact odds!
+                // Desecration (unified family-first contract matching Simulator & PoE 2):
+                // - Every family (both tracked and junk) coalesces into ONE `DesecPoolEntry` per
+                //   `(mod_group, slot)`, retaining per-tier `(tier, ilvl_req, raw_weight, lich,
+                //   roll_variants)` so `Preserved` (`min_lvl = 0`) and `Ancient` (`min_lvl = 40`
+                //   with family-max exception) draw up to 3 distinct physical families without
+                //   replacement, while each offered family's concrete `(tier, roll_class)` is
+                //   observed BEFORE the player chooses (`Outcome::family_id`).
                 if t.desecration_weight > 0.0 {
                     let s_code = slot_code(fam.slot);
                     cat.max_desec_ilvl
                         .entry((fam.mod_group, s_code))
                         .and_modify(|m| *m = (*m).max(t.ilvl_req))
                         .or_insert(t.ilvl_req);
-                    let eff_lich = if active_lich_targets[t.lich_target as usize] {
-                        t.lich_target
-                    } else {
-                        LichTarget::None
-                    };
-                    if eff_lich != LichTarget::None {
-                        cat.has_lich_mods[eff_lich as usize] = true;
-                    }
+                    // Retain RAW `t.lich_target` per tier so family-level Lich is always resolved
+                    // from the first raw non-None Lich of eligible tiers (100% parity with
+                    // `simulator.rs`) BEFORE filtering by `cat.active_lich_targets`.
+                    let raw_lich = t.lich_target;
                     if is_tracked && !cat.desec_blocker_groups.contains(&fam.mod_group) {
                         let mut roll_variants = Vec::with_capacity(rc_weights.len());
                         for (rc_idx, &rc_w) in rc_weights.iter().enumerate() {
@@ -3623,17 +3657,26 @@ impl CanonicalCatalog {
                             roll_variants.push((aid, rc_w / rc_total));
                         }
                         if !roll_variants.is_empty() {
-                            cat.desec_pool.push(DesecPoolEntry {
-                                mod_group: fam.mod_group,
-                                slot: fam.slot,
-                                tiers: vec![(
-                                    t.tier,
-                                    t.ilvl_req,
-                                    t.desecration_weight,
-                                    eff_lich,
-                                    roll_variants,
-                                )],
-                            });
+                            let tier_entry = (
+                                t.tier,
+                                t.ilvl_req,
+                                t.desecration_weight,
+                                raw_lich,
+                                roll_variants,
+                            );
+                            if let Some(existing) = cat
+                                .desec_pool
+                                .iter_mut()
+                                .find(|e| e.mod_group == fam.mod_group && e.slot == fam.slot)
+                            {
+                                existing.tiers.push(tier_entry);
+                            } else {
+                                cat.desec_pool.push(DesecPoolEntry {
+                                    mod_group: fam.mod_group,
+                                    slot: fam.slot,
+                                    tiers: vec![tier_entry],
+                                });
+                            }
                         }
                     } else {
                         let aid = if cat.desec_blocker_groups.contains(&fam.mod_group) {
@@ -3665,7 +3708,7 @@ impl CanonicalCatalog {
                                 t.tier,
                                 t.ilvl_req,
                                 t.desecration_weight,
-                                eff_lich,
+                                raw_lich,
                                 vec![(aid, 1.0)],
                             ));
                         } else {
@@ -3676,12 +3719,43 @@ impl CanonicalCatalog {
                                     t.tier,
                                     t.ilvl_req,
                                     t.desecration_weight,
-                                    eff_lich,
+                                    raw_lich,
                                     vec![(aid, 1.0)],
                                 )],
                             });
                         }
                     }
+                }
+            }
+        }
+
+        // Compute `has_lich_mods` strictly from family-level Lich after active-Lich filtering
+        // (evaluating both Preserved `min_lvl = 0` and Ancient `min_lvl = 40` floors).
+        for entry in &cat.desec_pool {
+            let s_code = slot_code(entry.slot);
+            let max_fam = cat
+                .max_desec_ilvl
+                .get(&(entry.mod_group, s_code))
+                .copied()
+                .unwrap_or(0);
+            for min_lvl in [0u8, BoneTier::Ancient.min_mod_level()] {
+                let mut raw_fam_lich = LichTarget::None;
+                for &(_, t_ilvl, t_w, t_lich, _) in &entry.tiers {
+                    if t_w <= 0.0 {
+                        continue;
+                    }
+                    if min_lvl > 0 && t_ilvl < min_lvl && (max_fam >= min_lvl || t_ilvl != max_fam)
+                    {
+                        continue;
+                    }
+                    if t_lich != LichTarget::None && raw_fam_lich == LichTarget::None {
+                        raw_fam_lich = t_lich;
+                    }
+                }
+                if raw_fam_lich != LichTarget::None
+                    && cat.active_lich_targets[raw_fam_lich as usize]
+                {
+                    cat.has_lich_mods[raw_fam_lich as usize] = true;
                 }
             }
         }
@@ -5243,7 +5317,7 @@ impl CanonicalCatalog {
                 .copied()
                 .unwrap_or(0);
             let mut has_tier = false;
-            let mut has_target_lich = false;
+            let mut fam_lich = LichTarget::None;
             for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
                 if *t_w > 0.0
                     && !rvars.is_empty()
@@ -5252,13 +5326,18 @@ impl CanonicalCatalog {
                         || (max_fam_ilvl < min_lvl && *t_ilvl == max_fam_ilvl))
                 {
                     has_tier = true;
-                    if *t_lich == lich {
-                        has_target_lich = true;
+                    if *t_lich != LichTarget::None && fam_lich == LichTarget::None {
+                        fam_lich = *t_lich;
                     }
                 }
             }
             if has_tier {
-                if has_target_lich {
+                let eff_lich = if self.active_lich_targets[fam_lich as usize] {
+                    fam_lich
+                } else {
+                    LichTarget::None
+                };
+                if eff_lich == lich {
                     any_lich = true;
                 }
                 if any_lich {
@@ -5269,15 +5348,16 @@ impl CanonicalCatalog {
         false
     }
 
-    /// Raw un-coalesced Well of Souls reveal options for `base_after_strip` (already stripped of
+    /// Family-first Well of Souls reveal options for `base_after_strip` (already stripped of
     /// `PendingDesecrate`) on `side`, honoring `bone.min_mod_level()` (`40` for `Ancient` with GGG's
-    /// family-exception rule) and tagging each option with its `LichTarget`.
+    /// family-exception rule) and tagging each option with its family-level `LichTarget`.
     #[allow(clippy::too_many_lines)]
     fn desecration_options_for_reveal(
         &self,
         base_after_strip: ItemKey,
         side: AffixSlot,
         bone: BoneTier,
+        goal: &GoalSpec,
     ) -> Vec<DesecrationOption> {
         let side_open = match side {
             AffixSlot::Prefix => base_after_strip.prefix_count() < 3,
@@ -5313,8 +5393,7 @@ impl CanonicalCatalog {
 
             let mut total_w = 0.0f64;
             let mut opt_lich = LichTarget::None;
-            let mut opt_tier: Option<u8> = None;
-            let mut merged_vars: Vec<(ItemKey, f64)> = Vec::new();
+            let mut merged_vars: Vec<(ItemKey, f64, u8)> = Vec::new();
             for (t_tier, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
                 if *t_w <= 0.0 {
                     continue;
@@ -5329,33 +5408,34 @@ impl CanonicalCatalog {
                 if *t_lich != LichTarget::None && opt_lich == LichTarget::None {
                     opt_lich = *t_lich;
                 }
-                let mut tier_added = false;
                 for &(aid, rprob) in rvars {
                     if rprob > 0.0
                         && let Some(nk) = base_after_strip.with_added_affix(entry.slot, aid)
                     {
                         let nk = self.sync_item_flags(nk);
                         let contrib = *t_w * rprob;
-                        merged_vars.push((nk, contrib));
-                        tier_added = true;
+                        // Preserve exact tier ONLY for GOAL-satisfying transitions (so Well replay
+                        // knows T1 vs T2 even when both tiers share one canonical ItemKey), while
+                        // coalescing all non-goal tiers that map to the same canonical ItemKey.
+                        let goal_tier = if goal.is_satisfied(nk, &self.affix_defs) {
+                            *t_tier
+                        } else {
+                            0
+                        };
+                        merged_vars.push((nk, contrib, goal_tier));
                     }
-                }
-                if tier_added {
-                    opt_tier = match opt_tier {
-                        None => Some(*t_tier),
-                        Some(prev) if prev == *t_tier => Some(prev),
-                        Some(_) => Some(0),
-                    };
                 }
             }
             if total_w <= 0.0 || merged_vars.is_empty() {
                 continue;
             }
             if merged_vars.len() > 1 {
-                merged_vars.sort_unstable_by_key(|(k, _)| k.raw());
+                merged_vars.sort_unstable_by_key(|(k, _, tier)| (k.raw(), *tier));
                 let mut write = 0usize;
                 for read in 1..merged_vars.len() {
-                    if merged_vars[read].0 == merged_vars[write].0 {
+                    if merged_vars[read].0 == merged_vars[write].0
+                        && merged_vars[read].2 == merged_vars[write].2
+                    {
                         merged_vars[write].1 += merged_vars[read].1;
                     } else {
                         write += 1;
@@ -5364,22 +5444,18 @@ impl CanonicalCatalog {
                 }
                 merged_vars.truncate(write + 1);
             }
-            let v_sum: f64 = merged_vars.iter().map(|(_, w)| *w).sum();
+            let v_sum: f64 = merged_vars.iter().map(|(_, w, _)| *w).sum();
             if v_sum <= 0.0 {
                 continue;
             }
-            for (_, w) in &mut merged_vars {
-                *w /= v_sum;
-            }
-            let exact_tier = opt_tier.unwrap_or(0);
-            opts.push((
-                merged_vars,
-                total_w,
-                mult,
-                opt_lich,
-                entry.mod_group,
-                exact_tier,
-            ));
+            // Keep raw unnormalized variant masses directly (never `(w / v_sum) * total_w`,
+            // which underflows subnormal rare weights like `1e-310` next to `1e16` to `0.0`).
+            let eff_lich = if self.active_lich_targets[opt_lich as usize] {
+                opt_lich
+            } else {
+                LichTarget::None
+            };
+            opts.push((merged_vars, v_sum, mult, eff_lich, entry.mod_group));
         }
         opts
     }
@@ -6453,6 +6529,7 @@ impl OutcomeRowBuilder {
                 self.goal_idx = Some(self.outcomes.len());
                 self.outcomes.push(Outcome {
                     next_state: GOAL_STATE,
+                    family_id: 0,
                     weight: w,
                 });
             }
@@ -6463,12 +6540,14 @@ impl OutcomeRowBuilder {
                 self.hub_idx = Some(self.outcomes.len());
                 self.outcomes.push(Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: w,
                 });
             }
         } else {
             self.outcomes.push(Outcome {
                 next_state: next_sid,
+                family_id: 0,
                 weight: w,
             });
         }
@@ -6509,6 +6588,7 @@ impl OptOutcomeRowBuilder {
                 self.goal_idx = Some(self.outcomes.len());
                 self.outcomes.push(Outcome {
                     next_state: GOAL_STATE,
+                    family_id: 0,
                     weight: w,
                 });
             }
@@ -6519,6 +6599,7 @@ impl OptOutcomeRowBuilder {
                 self.hub_idx = Some(self.outcomes.len());
                 self.outcomes.push(Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: w,
                 });
             }
@@ -6529,6 +6610,7 @@ impl OptOutcomeRowBuilder {
                     self.sink_idx[s_i] = self.outcomes.len() as u32;
                     self.outcomes.push(Outcome {
                         next_state: next_sid,
+                        family_id: 0,
                         weight: w,
                     });
                 } else {
@@ -6539,12 +6621,14 @@ impl OptOutcomeRowBuilder {
             } else {
                 self.outcomes.push(Outcome {
                     next_state: next_sid,
+                    family_id: 0,
                     weight: w,
                 });
             }
         } else {
             self.outcomes.push(Outcome {
                 next_state: next_sid,
+                family_id: 0,
                 weight: w,
             });
         }
@@ -6634,9 +6718,14 @@ fn desec_side_weights(
         if fam_w <= 0.0 {
             continue;
         }
-        if fam_lich != LichTarget::None {
+        let eff_fam_lich = if cat.active_lich_targets[fam_lich as usize] {
+            fam_lich
+        } else {
+            LichTarget::None
+        };
+        if eff_fam_lich != LichTarget::None {
             let rec = dlich
-                .entry((entry.mod_group, fam_lich))
+                .entry((entry.mod_group, eff_fam_lich))
                 .or_insert((0.0, false, mult));
             rec.0 += fam_w;
             rec.1 |= fam_is_goal;
@@ -6646,10 +6735,10 @@ fn desec_side_weights(
                 rec.0 += fam_w;
                 rec.1 |= fam_is_goal;
                 if rec.2 == LichTarget::None {
-                    rec.2 = fam_lich;
+                    rec.2 = eff_fam_lich;
                 }
             })
-            .or_insert((fam_w, fam_is_goal, fam_lich, mult));
+            .or_insert((fam_w, fam_is_goal, eff_fam_lich, mult));
     }
     (dfam, dlich)
 }
@@ -9283,6 +9372,8 @@ struct LaoWorkspace {
     extra_states: Vec<u32>,
     broad_states: Vec<u32>,
     lock_states: Vec<u32>,
+    opt_v: Vec<f64>,
+    opt_visits: Vec<f64>,
     state_h_cache: Vec<f64>,
     feasible_fringe: Vec<(u8, u8, u32)>,
     feasible_policy: Vec<u32>,
@@ -9295,7 +9386,13 @@ struct LaoWorkspace {
 }
 
 impl LaoWorkspace {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    fn with_capacity(state_cap: usize, sink_cap: usize) -> Self {
+        let total_cap = state_cap.saturating_add(sink_cap);
         Self {
             opt_graph: CraftGraph {
                 states: Vec::new(),
@@ -9311,20 +9408,22 @@ impl LaoWorkspace {
             scratch: SolverScratch::new(),
             action_tags: Vec::new(),
             trunc_cost_cids: HashMap::new(),
-            visited: Vec::new(),
-            queue: Vec::new(),
+            visited: Vec::with_capacity(total_cap),
+            queue: Vec::with_capacity(total_cap),
             fringe_states: Vec::new(),
             extra_states: Vec::new(),
             broad_states: Vec::new(),
             lock_states: Vec::new(),
-            state_h_cache: Vec::new(),
+            opt_v: Vec::with_capacity(state_cap),
+            opt_visits: Vec::with_capacity(state_cap),
+            state_h_cache: Vec::with_capacity(state_cap),
             feasible_fringe: Vec::with_capacity(FEASIBLE_FRINGE_INJECT_MAX),
-            feasible_policy: Vec::new(),
-            feasible_v: Vec::new(),
-            feasible_dist: Vec::new(),
+            feasible_policy: Vec::with_capacity(state_cap),
+            feasible_v: Vec::with_capacity(state_cap),
+            feasible_dist: Vec::with_capacity(state_cap),
             feasible_n_real: 0,
             feasible_graph_current: false,
-            opt_guaranteed_stamp: Vec::new(),
+            opt_guaranteed_stamp: Vec::with_capacity(state_cap),
             opt_stamp: 0,
         }
     }
@@ -9534,6 +9633,7 @@ fn solve_optimistic_and_trace(
                 for o in src {
                     outcomes.push(Outcome {
                         next_state: decode_target(o.next_state),
+                        family_id: o.family_id,
                         weight: o.weight,
                     });
                 }
@@ -9582,6 +9682,7 @@ fn solve_optimistic_and_trace(
                 let os = ws.opt_graph.outcomes.len() as u32;
                 ws.opt_graph.outcomes.push(Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 });
                 ws.opt_graph.actions.push(Action {
@@ -9597,6 +9698,7 @@ fn solve_optimistic_and_trace(
                 let os = ws.opt_graph.outcomes.len() as u32;
                 ws.opt_graph.outcomes.push(Outcome {
                     next_state: sink_sid(usize::from(s_idx)),
+                    family_id: 0,
                     weight: 1.0,
                 });
                 ws.opt_graph.actions.push(Action {
@@ -9730,6 +9832,7 @@ fn solve_optimistic_and_trace(
                     for o in src {
                         ws.opt_graph.outcomes.push(Outcome {
                             next_state: decode_target(o.next_state),
+                            family_id: o.family_id,
                             weight: o.weight,
                         });
                     }
@@ -9766,6 +9869,7 @@ fn solve_optimistic_and_trace(
                     let os = ws.opt_graph.outcomes.len() as u32;
                     ws.opt_graph.outcomes.push(Outcome {
                         next_state: sink_sid(usize::from(s_idx)),
+                        family_id: 0,
                         weight: 1.0,
                     });
                     ws.opt_graph.actions.push(Action {
@@ -9805,6 +9909,7 @@ fn solve_optimistic_and_trace(
                     let os = ws.opt_graph.outcomes.len() as u32;
                     ws.opt_graph.outcomes.push(Outcome {
                         next_state: sink_sid(usize::from(s_idx)),
+                        family_id: 0,
                         weight: 1.0,
                     });
                     ws.opt_graph.actions.push(Action {
@@ -9828,6 +9933,7 @@ fn solve_optimistic_and_trace(
                     let os = ws.opt_graph.outcomes.len() as u32;
                     ws.opt_graph.outcomes.push(Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     });
                     ws.opt_graph.actions.push(Action {
@@ -9860,6 +9966,7 @@ fn solve_optimistic_and_trace(
                 let os = ws.opt_graph.outcomes.len() as u32;
                 ws.opt_graph.outcomes.push(Outcome {
                     next_state: target,
+                    family_id: 0,
                     weight: 1.0,
                 });
                 ws.opt_graph.actions.push(Action {
@@ -9883,6 +9990,7 @@ fn solve_optimistic_and_trace(
             let os = ws.opt_graph.outcomes.len() as u32;
             ws.opt_graph.outcomes.push(Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             });
             ws.opt_graph.actions.push(Action {
@@ -9897,6 +10005,7 @@ fn solve_optimistic_and_trace(
         let os = ws.opt_graph.outcomes.len() as u32;
         ws.opt_graph.outcomes.push(Outcome {
             next_state: GOAL_STATE,
+            family_id: 0,
             weight: 1.0,
         });
         ws.opt_graph.actions.push(Action {
@@ -9986,6 +10095,26 @@ fn solve_optimistic_and_trace(
                 }
             }
         }
+    }
+
+    // Snapshot optimistic `L(s)` and exact policy visit counts `v_opt(s)` (0 allocs via
+    // transposed SCC solver) whenever an open fringe exists so LAO* prioritizes states by
+    // Value-of-Information `v_opt(s) * (U(s) - L(s))`.
+    ws.opt_v.clear();
+    ws.opt_v
+        .extend_from_slice(&ws.scratch.values(n_total)[..n_real]);
+    ws.opt_visits.clear();
+    if !ws.fringe_states.is_empty()
+        && crate::breakdown::compute_policy_visit_counts_from_scratch(
+            &ws.opt_graph,
+            &mut ws.scratch,
+        )
+        .is_ok()
+    {
+        ws.opt_visits
+            .extend_from_slice(&ws.scratch.visits(n_total)[..n_real]);
+    } else {
+        ws.opt_visits.resize(n_real, 0.0);
     }
 
     Ok(LaoRoundOutcome {
@@ -10364,6 +10493,7 @@ fn populate_feasible_graph(
                 let os = ws.opt_graph.outcomes.len() as u32;
                 ws.opt_graph.outcomes.push(Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 });
                 ws.opt_graph.actions.push(Action {
@@ -10564,11 +10694,13 @@ fn try_zero_new_state_annul_outcomes(
     merged[..n_merged].sort_unstable_by_key(|&(sid, _)| sid);
     let mut out = [Outcome {
         next_state: 0,
+        family_id: 0,
         weight: 0.0,
     }; 6];
     for (dst, &(next_state, w)) in out[..n_merged].iter_mut().zip(&merged[..n_merged]) {
         *dst = Outcome {
             next_state,
+            family_id: 0,
             weight: w / sum_w,
         };
     }
@@ -11829,7 +11961,7 @@ fn build_ancient_desec_avail(
             .copied()
             .unwrap_or(0);
         let mut has_tier = false;
-        let mut lich_bits = 0u8;
+        let mut fam_lich = LichTarget::None;
         for (_, t_ilvl, t_w, t_lich, rvars) in &entry.tiers {
             if *t_w > 0.0
                 && !rvars.is_empty()
@@ -11838,17 +11970,15 @@ fn build_ancient_desec_avail(
                     || (max_fam_ilvl < min_lvl && *t_ilvl == max_fam_ilvl))
             {
                 has_tier = true;
-                if *t_lich != LichTarget::None {
-                    lich_bits |= 1u8 << (*t_lich as u8);
+                if *t_lich != LichTarget::None && fam_lich == LichTarget::None {
+                    fam_lich = *t_lich;
                 }
             }
         }
         if has_tier {
             bucket_groups[side_idx * 4].push(entry.mod_group);
-            for lt in [LichTarget::Ulaman, LichTarget::Amanamu, LichTarget::Kurgal] {
-                if (lich_bits & (1u8 << (lt as u8))) != 0 {
-                    bucket_groups[side_idx * 4 + (lt as usize)].push(entry.mod_group);
-                }
+            if fam_lich != LichTarget::None && cat.active_lich_targets[fam_lich as usize] {
+                bucket_groups[side_idx * 4 + (fam_lich as usize)].push(entry.mod_group);
             }
         }
     }
@@ -13543,6 +13673,7 @@ fn build_wand_craft_graph_core(
         with_res >= config.max_outcomes || !mem_ok_graph(cur_states, with_res)
     };
 
+    let seed_limit_hit = std::cell::Cell::new(false);
     let register_item_state = |key: ItemKey,
                                root_idx: usize,
                                states: &mut Vec<ItemKey>,
@@ -13560,14 +13691,20 @@ fn build_wand_craft_graph_core(
             return Some(sid);
         }
         let added_light = fringe_light_annul_slots(key, affix_defs, light_price_ok);
-        if states.len() >= state_limit
-            || !budget_ok_graph(
-                states.len().saturating_add(1),
-                total_outcomes_cell.get(),
-                1,
-                added_light,
-            )
-        {
+        if states.len() >= state_limit {
+            if state_limit < config.max_states {
+                seed_limit_hit.set(true);
+            } else {
+                *truncated = true;
+            }
+            return None;
+        }
+        if !budget_ok_graph(
+            states.len().saturating_add(1),
+            total_outcomes_cell.get(),
+            1,
+            added_light,
+        ) {
             *truncated = true;
             return None;
         }
@@ -13638,6 +13775,7 @@ fn build_wand_craft_graph_core(
                 currency_id: zero_cid,
                 outcomes: vec![Outcome {
                     next_state: sid,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -13946,6 +14084,7 @@ fn build_wand_craft_graph_core(
             currency_id: cid,
             outcomes: vec![Outcome {
                 next_state: sid,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -13982,6 +14121,7 @@ fn build_wand_craft_graph_core(
             currency_id: zero_cid,
             outcomes: vec![Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -13998,7 +14138,17 @@ fn build_wand_craft_graph_core(
     // Build provably admissible heuristic (global + 1-side Prefix/Suffix Bellman relaxations)
     // AFTER entry-base affixes are interned in `cat.affix_defs`.
     let heuristic = AdmissibleHeuristic::build(pool, config, &cat, &hub_entry_offers);
-    let mut lao_ws = LaoWorkspace::new();
+    let lao_mem_cap = if config.max_memory_bytes > 0 {
+        config.max_memory_bytes / estimated_graph_memory_bytes(1, 0).max(1)
+    } else {
+        262_144
+    };
+    let lao_state_cap = config
+        .max_states
+        .min(lao_mem_cap)
+        .min(262_144)
+        .max(FIRST_ITEM_STATE as usize);
+    let mut lao_ws = LaoWorkspace::with_capacity(lao_state_cap, heuristic.sink_values.len());
 
     // Optional zero-hallucination CraftNet guide (NEVER alters h_admissible, L, or certification).
     let neural_net = if config.use_neural_guide {
@@ -14156,12 +14306,16 @@ fn build_wand_craft_graph_core(
         emit_ancient_bone && pool.prices.ancient_bone >= pool.prices.abyssal_bone;
 
     let lao_mode = training_capture.is_none() && heuristic.guidance_valid && !root_truncated;
-    let seed_expand_limit = (config.max_states / 4).clamp(16, 2_048);
+    // Keep the seed phase and per-round LAO* expansion batch budget-invariant once `max_states`
+    // passes the small-graph threshold so larger budgets (`32k`, `256k`) never burn memory on a
+    // giant blind Round-0 BFS before LAO* Value-of-Information guidance kicks in.
+    let seed_expand_limit = (config.max_states / 4).clamp(16, 512);
     let seed_state_limit = (config.max_states / 2)
         .max(FIRST_ITEM_STATE as usize + 1)
-        .min(config.max_states);
-    let round_expand_batch = (config.max_states / 6).clamp(64, 4_096);
-    let max_lao_rounds: u32 = 64;
+        .min(config.max_states)
+        .min(4_096);
+    let round_expand_batch = (config.max_states / 6).clamp(64, 1_024);
+    let max_lao_rounds: u32 = 256;
     let extra_roots: Vec<u32> = extra_eval_states
         .iter()
         .flat_map(|v| v.iter().map(|&(sid, _)| sid))
@@ -14310,7 +14464,7 @@ fn build_wand_craft_graph_core(
             let seed_snap_pending_extra = state_pending_extra[sid as usize];
             let seed_snap_pending_broad = state_pending_broad[sid as usize];
             let seed_snap_pending_lock = state_pending_lock[sid as usize];
-            let seed_limit_hit = std::cell::Cell::new(false);
+            seed_limit_hit.set(false);
             if !seed_done {
                 seed_expanded += 1;
             }
@@ -14324,8 +14478,6 @@ fn build_wand_craft_graph_core(
             let mut local_opt_trunc: Vec<(f64, u32)> = Vec::new();
             let mut reveal_opt_trunc: Vec<(f64, u32)> = Vec::new();
             let mut chaos_opt_trunc: Vec<(f64, u32)> = Vec::new();
-            let mut newly_synthetic: Vec<u32> = Vec::new();
-            let mut resolve_outcomes_added = 0usize;
             let mut reveal_row_reserved = 0usize;
 
             // Explicit Restart -> HUB_MARKET (never back to START!).
@@ -14335,6 +14487,7 @@ fn build_wand_craft_graph_core(
                     currency_id: zero_cid,
                     outcomes: vec![Outcome {
                         next_state: HUB_MARKET_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -15094,17 +15247,22 @@ fn build_wand_craft_graph_core(
                                 base_after_strip,
                                 p_side,
                                 bone_tier,
+                                &pool.goal,
                             );
                             if !opts.is_empty() {
-                                let total_instances: usize =
-                                    opts.iter().map(|(_, _, mult, _, _, _)| *mult).sum();
+                                let total_reveal_outcomes: usize = opts
+                                    .iter()
+                                    .map(|(variants, _, mult, _, _)| variants.len() * *mult)
+                                    .sum();
                                 // In hub mode (`has_hub == true`), check/reserve ONLY the reveal
-                                // action row itself upfront; each miss state or synthetic roll
-                                // helper is then budget-checked individually during registration,
-                                // routing any overflow cleanly to `HUB_MARKET_STATE`.
+                                // action row itself upfront; each miss state is then budget-checked
+                                // individually during registration, routing any overflow cleanly to
+                                // `HUB_MARKET_STATE`.
                                 let can_emit_reveal = if !budget_ok_graph(
                                     states.len(),
-                                    total_outcomes_cell.get().saturating_add(total_instances),
+                                    total_outcomes_cell
+                                        .get()
+                                        .saturating_add(total_reveal_outcomes),
                                     0,
                                     0,
                                 ) {
@@ -15126,14 +15284,8 @@ fn build_wand_craft_graph_core(
                                 } else {
                                     let mut unseen_keys: std::collections::HashSet<ItemKey> =
                                         std::collections::HashSet::new();
-                                    let mut resolve_states_needed = 0usize;
-                                    let mut resolve_outcomes_needed = 0usize;
-                                    for (variants, _, _, _, _, _) in &opts {
-                                        if variants.len() > 1 {
-                                            resolve_states_needed += 1;
-                                            resolve_outcomes_needed += variants.len();
-                                        }
-                                        for &(nk, _) in variants {
+                                    for (variants, _, _, _, _) in &opts {
+                                        for &(nk, _, _) in variants {
                                             if !pool.goal.is_satisfied(nk, &cat.affix_defs)
                                                 && !key_to_state.contains_key(&nk)
                                             {
@@ -15151,14 +15303,11 @@ fn build_wand_craft_graph_core(
                                             )
                                         })
                                         .sum();
-                                    let proj_states = states
-                                        .len()
-                                        .saturating_add(unseen_keys.len())
-                                        .saturating_add(resolve_states_needed);
+                                    let proj_states =
+                                        states.len().saturating_add(unseen_keys.len());
                                     let proj_outcomes = total_outcomes_cell
                                         .get()
-                                        .saturating_add(total_instances)
-                                        .saturating_add(resolve_outcomes_needed);
+                                        .saturating_add(total_reveal_outcomes);
                                     if seed_limit_hit.get() {
                                         false
                                     } else if in_seed_phase && proj_states > active_state_limit {
@@ -15191,24 +15340,23 @@ fn build_wand_craft_graph_core(
                                 };
 
                                 if can_emit_reveal {
-                                    // Reserve the reveal action's own outcome row BEFORE registering any
-                                    // child states or synthetic `resolve_desecration_roll` helpers.
-                                    reveal_row_reserved += total_instances;
+                                    // Reserve the reveal action's own outcome row BEFORE registering
+                                    // child states so child registrations see exact remaining budget.
+                                    reveal_row_reserved += total_reveal_outcomes;
                                     total_outcomes_cell.set(
                                         total_outcomes
-                                            + resolve_outcomes_added
                                             + state_outcomes_cell.get()
                                             + reveal_row_reserved,
                                     );
                                     let mut indexed_opts: Vec<(usize, bool, (u8, u8), f64)> = opts
                                         .iter()
                                         .enumerate()
-                                        .map(|(i, (variants, w, _, opt_lich, _, _))| {
+                                        .map(|(i, (variants, w, _, opt_lich, _))| {
                                             let is_target_lich = lich_target != LichTarget::None
                                                 && *opt_lich == lich_target;
                                             let best_prio = variants
                                                 .iter()
-                                                .map(|(nk, _)| {
+                                                .map(|(nk, _, _)| {
                                                     goal_progress_priority(
                                                         &pool.goal,
                                                         *nk,
@@ -15220,7 +15368,7 @@ fn build_wand_craft_graph_core(
                                             (i, is_target_lich, best_prio, *w)
                                         })
                                         .collect();
-                                    // Guarantee ALL matching Lich options appear strictly FIRST (`0..lich_count`)!
+                                    // Guarantee ALL matching Lich families appear strictly FIRST (`0..lich_count`)!
                                     indexed_opts.sort_unstable_by(|a, b| {
                                         b.1.cmp(&a.1)
                                             .then_with(|| a.2.cmp(&b.2))
@@ -15228,87 +15376,30 @@ fn build_wand_craft_graph_core(
                                             .then_with(|| a.0.cmp(&b.0))
                                     });
 
-                                    let mut outcomes = Vec::with_capacity(total_instances);
+                                    let mut outcomes = Vec::with_capacity(total_reveal_outcomes);
                                     let mut opt_reveal_outcomes = if heuristic.guidance_valid {
-                                        Vec::with_capacity(total_instances)
+                                        Vec::with_capacity(total_reveal_outcomes)
                                     } else {
                                         Vec::new()
                                     };
                                     let mut reveal_overflowed = false;
                                     let mut lich_outcome_count = 0usize;
                                     let mut desec_goal_outcomes: Vec<DesecGoalOutcome> = Vec::new();
+                                    let mut next_family_id = 1u32;
+
                                     for (opt_idx, is_target_lich, _, _) in indexed_opts {
-                                        let (ref variants, w, mult, _, opt_mod_group, opt_tier) =
+                                        let (ref variants, _, mult, _, opt_mod_group) =
                                             opts[opt_idx];
-                                        let (target_sid, opt_target_sid, reaches_goal) = if variants
-                                            .len()
-                                            == 1
-                                        {
-                                            let nk = variants[0].0;
-                                            if pool.goal.is_satisfied(nk, &cat.affix_defs) {
-                                                (GOAL_STATE, GOAL_STATE, true)
-                                            } else if let Some(&ex_sid) = key_to_state.get(&nk) {
-                                                (ex_sid, ex_sid, false)
-                                            } else if let Some(ns) = register_item_state(
-                                                nk,
-                                                root_idx,
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
-                                                pass1_neural,
-                                                active_state_limit,
-                                            ) {
-                                                (ns, ns, false)
-                                            } else {
-                                                reveal_overflowed = true;
-                                                let opt_ns = heuristic
-                                                    .eval_sink(&pool.goal, nk, &cat.affix_defs)
-                                                    .map_or(HUB_MARKET_STATE, encode_opt_sink);
-                                                (HUB_MARKET_STATE, opt_ns, false)
-                                            }
-                                        } else if states.len() < active_state_limit
-                                            && budget_ok_graph(
-                                                states.len().saturating_add(1),
-                                                total_outcomes_cell
-                                                    .get()
-                                                    .saturating_add(variants.len()),
-                                                0,
-                                                0,
-                                            )
-                                        {
-                                            // Reserve BOTH the synthetic helper state AND its full outcome
-                                            // row in `total_outcomes_cell` BEFORE registering child targets
-                                            // so child registrations see the true remaining memory budget!
-                                            let resolve_sid = states.len() as u32;
-                                            states.push(ItemKey::default());
-                                            newly_synthetic.push(resolve_sid);
-                                            let pre_reserve_outcomes = total_outcomes_cell.get();
-                                            total_outcomes_cell.set(
-                                                pre_reserve_outcomes.saturating_add(variants.len()),
-                                            );
-                                            let mut var_builder =
-                                                OutcomeRowBuilder::with_capacity(variants.len());
-                                            let mut var_opt_builder =
-                                                heuristic.guidance_valid.then(|| {
-                                                    OptOutcomeRowBuilder::with_capacity(
-                                                        variants.len(),
-                                                    )
-                                                });
-                                            let mut var_overflowed = false;
-                                            let mut var_reaches_goal = false;
-                                            let mut sum_p = 0.0f64;
-                                            for &(nk, p) in variants {
-                                                let (ns, opt_ns) = if pool
-                                                    .goal
-                                                    .is_satisfied(nk, &cat.affix_defs)
+                                        let mut resolved_vars: Vec<(u32, u32, bool, f64, u8)> =
+                                            Vec::with_capacity(variants.len());
+                                        for &(nk, var_mass, var_tier) in variants {
+                                            let (target_sid, opt_target_sid, reaches_goal) =
+                                                if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                                                    (GOAL_STATE, GOAL_STATE, true)
+                                                } else if let Some(&ex_sid) = key_to_state.get(&nk)
                                                 {
-                                                    if p > 0.0 {
-                                                        var_reaches_goal = true;
-                                                    }
-                                                    (GOAL_STATE, GOAL_STATE)
-                                                } else if let Some(s) = register_item_state(
+                                                    (ex_sid, ex_sid, false)
+                                                } else if let Some(ns) = register_item_state(
                                                     nk,
                                                     root_idx,
                                                     &mut states,
@@ -15319,117 +15410,59 @@ fn build_wand_craft_graph_core(
                                                     pass1_neural,
                                                     active_state_limit,
                                                 ) {
-                                                    (s, s)
+                                                    (ns, ns, false)
                                                 } else {
-                                                    var_overflowed = true;
-                                                    let ons = heuristic
+                                                    reveal_overflowed = true;
+                                                    let opt_ns = heuristic
                                                         .eval_sink(&pool.goal, nk, &cat.affix_defs)
                                                         .map_or(HUB_MARKET_STATE, encode_opt_sink);
-                                                    (HUB_MARKET_STATE, ons)
+                                                    (HUB_MARKET_STATE, opt_ns, false)
                                                 };
-                                                var_builder.push(ns, p);
-                                                if let Some(ref mut vob) = var_opt_builder {
-                                                    vob.push(opt_ns, p);
-                                                }
-                                                sum_p += p;
-                                            }
-                                            let mut var_outcomes = var_builder.into_vec();
-                                            let mut var_opt_outcomes =
-                                                var_opt_builder.map(OptOutcomeRowBuilder::into_vec);
-                                            if sum_p > 0.0 && !var_outcomes.is_empty() {
-                                                for o in &mut var_outcomes {
-                                                    o.weight /= sum_p;
-                                                }
-                                                if var_overflowed
-                                                    && let Some(ref mut vov) = var_opt_outcomes
-                                                {
-                                                    for o in vov {
-                                                        o.weight /= sum_p;
-                                                    }
-                                                }
-                                                let r_local =
-                                                    (resolve_sid - FIRST_ITEM_STATE) as usize;
-                                                if item_actions.len() <= r_local {
-                                                    item_actions.resize_with(r_local + 1, Vec::new);
-                                                }
-                                                resolve_outcomes_added += var_outcomes.len();
-                                                total_outcomes_cell.set(
-                                                    total_outcomes
-                                                        + resolve_outcomes_added
-                                                        + state_outcomes_cell.get()
-                                                        + reveal_row_reserved,
-                                                );
-                                                item_actions[r_local] = vec![PendingAction {
-                                                    kind: ActionKind::Stochastic,
-                                                    currency_id: zero_cid,
-                                                    outcomes: var_outcomes,
-                                                    opt_outcomes: var_overflowed
-                                                        .then_some(var_opt_outcomes)
-                                                        .flatten(),
-                                                    share_prev_outcomes: false,
-                                                    meta: ActionMeta {
-                                                        id: "resolve_desecration_roll".to_owned(),
-                                                        name_en: "Resolve Desecration mod roll"
-                                                            .to_owned(),
-                                                        name_ru:
-                                                            "Определение ролла осквернённого мода"
-                                                                .to_owned(),
-                                                        entry_offer_id: None,
-                                                    },
-                                                }];
-                                                (resolve_sid, resolve_sid, var_reaches_goal)
-                                            } else {
-                                                total_outcomes_cell.set(
-                                                    total_outcomes
-                                                        + resolve_outcomes_added
-                                                        + state_outcomes_cell.get()
-                                                        + reveal_row_reserved,
-                                                );
-                                                (HUB_MARKET_STATE, HUB_MARKET_STATE, false)
-                                            }
-                                        } else {
-                                            truncated = true;
-                                            reveal_overflowed = true;
-                                            let mut best_sink = HUB_MARKET_STATE;
-                                            let mut best_h = f64::INFINITY;
-                                            if heuristic.guidance_valid {
-                                                for &(nk, _) in variants {
-                                                    if let Some(si) = heuristic.eval_sink(
-                                                        &pool.goal,
-                                                        nk,
-                                                        &cat.affix_defs,
-                                                    ) {
-                                                        let hv =
-                                                            heuristic.sink_value(usize::from(si));
-                                                        if hv < best_h {
-                                                            best_h = hv;
-                                                            best_sink = encode_opt_sink(si);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            (HUB_MARKET_STATE, best_sink, false)
-                                        };
+                                            resolved_vars.push((
+                                                target_sid,
+                                                opt_target_sid,
+                                                reaches_goal,
+                                                var_mass,
+                                                var_tier,
+                                            ));
+                                        }
+                                        let needs_family_id = resolved_vars.len() > 1;
                                         for _ in 0..mult {
-                                            if reaches_goal {
-                                                desec_goal_outcomes.push((
-                                                    outcomes.len() as u32,
-                                                    opt_mod_group,
-                                                    opt_tier,
+                                            let fid = if needs_family_id {
+                                                let id = next_family_id;
+                                                next_family_id = next_family_id.saturating_add(1);
+                                                id
+                                            } else {
+                                                0
+                                            };
+                                            for &(
+                                                target_sid,
+                                                opt_target_sid,
+                                                reaches_goal,
+                                                vw,
+                                                var_tier,
+                                            ) in &resolved_vars
+                                            {
+                                                if reaches_goal {
+                                                    desec_goal_outcomes.push((
+                                                        outcomes.len() as u32,
+                                                        opt_mod_group,
+                                                        var_tier,
+                                                    ));
+                                                }
+                                                outcomes.push(Outcome::with_family(
+                                                    target_sid, fid, vw,
                                                 ));
-                                            }
-                                            outcomes.push(Outcome {
-                                                next_state: target_sid,
-                                                weight: w,
-                                            });
-                                            if heuristic.guidance_valid {
-                                                opt_reveal_outcomes.push(Outcome {
-                                                    next_state: opt_target_sid,
-                                                    weight: w,
-                                                });
-                                            }
-                                            if is_target_lich {
-                                                lich_outcome_count += 1;
+                                                if heuristic.guidance_valid {
+                                                    opt_reveal_outcomes.push(Outcome::with_family(
+                                                        opt_target_sid,
+                                                        fid,
+                                                        vw,
+                                                    ));
+                                                }
+                                                if is_target_lich {
+                                                    lich_outcome_count += 1;
+                                                }
                                             }
                                         }
                                     }
@@ -15555,11 +15588,10 @@ fn build_wand_craft_graph_core(
                                         }
                                     }
                                     if !emitted_reveal {
-                                        reveal_row_reserved =
-                                            reveal_row_reserved.saturating_sub(total_instances);
+                                        reveal_row_reserved = reveal_row_reserved
+                                            .saturating_sub(total_reveal_outcomes);
                                         total_outcomes_cell.set(
                                             total_outcomes
-                                                + resolve_outcomes_added
                                                 + state_outcomes_cell.get()
                                                 + reveal_row_reserved,
                                         );
@@ -17280,7 +17312,6 @@ fn build_wand_craft_graph_core(
                                     }
                                     let rem_out = config.max_outcomes.saturating_sub(
                                         total_outcomes
-                                            + resolve_outcomes_added
                                             + state_outcomes_cell.get()
                                             + reveal_row_reserved
                                             + current_reserve(),
@@ -17598,6 +17629,7 @@ fn build_wand_craft_graph_core(
                                 let mut opt_outcomes_vec: Option<Vec<Outcome>> = None;
                                 outcomes.push(Outcome {
                                     next_state: GOAL_STATE,
+                                    family_id: 0,
                                     weight: p_goal,
                                 });
                                 if p_brick > 1e-12 {
@@ -17628,6 +17660,7 @@ fn build_wand_craft_graph_core(
                                         Some(bsid) => {
                                             outcomes.push(Outcome {
                                                 next_state: bsid,
+                                                family_id: 0,
                                                 weight: p_brick,
                                             });
                                         }
@@ -17635,6 +17668,7 @@ fn build_wand_craft_graph_core(
                                             // Corrupted brick can only restart to HUB_MARKET_STATE anyway!
                                             outcomes.push(Outcome {
                                                 next_state: HUB_MARKET_STATE,
+                                                family_id: 0,
                                                 weight: p_brick,
                                             });
                                             if heuristic.guidance_valid {
@@ -17818,8 +17852,7 @@ fn build_wand_craft_graph_core(
                     acts.push(pa);
                 }
             }
-            total_outcomes +=
-                resolve_outcomes_added + acts.iter().map(|a| a.outcomes.len()).sum::<usize>();
+            total_outcomes += acts.iter().map(|a| a.outcomes.len()).sum::<usize>();
             total_outcomes_cell.set(total_outcomes);
             state_emitted_family_mask[sid as usize] |= emitted_family_mask_for_actions(&acts);
             item_actions[local_idx] = acts;
@@ -17838,15 +17871,6 @@ fn build_wand_craft_graph_core(
                 state_pending_broad.resize(states.len(), false);
                 state_pending_lock.resize(states.len(), false);
                 state_emitted_family_mask.resize(states.len(), 0);
-            }
-            for syn_sid in newly_synthetic {
-                state_expanded[syn_sid as usize] = true;
-                state_is_synthetic[syn_sid as usize] = true;
-                let syn_local = (syn_sid - FIRST_ITEM_STATE) as usize;
-                if let Some(syn_acts) = item_actions.get(syn_local) {
-                    state_emitted_family_mask[syn_sid as usize] |=
-                        emitted_family_mask_for_actions(syn_acts);
-                }
             }
             if lock_enabled
                 && rarity == Rarity::Rare
@@ -19924,14 +19948,73 @@ fn build_wand_craft_graph_core(
                         &mut neural_stats,
                     );
                 } else {
-                    fringe.sort_unstable_by_key(|&sid| {
-                        let (m, j) = goal_progress_priority(
-                            &pool.goal,
-                            states[sid as usize],
-                            &cat.affix_defs,
-                        );
-                        (m, j, sid)
-                    });
+                    // Two-phase frontier ordering:
+                    //   1. Before ANY feasible path to GOAL exists (`!has_finite_upper`), expand
+                    //      goal-closest states first `(m, j, -v_opt, sid)` so tight state budgets
+                    //      reach GOAL immediately instead of spending budget on high-visit 1-mod
+                    //      misses.
+                    //   2. Once a finite feasible upper bound exists (`has_finite_upper`), switch
+                    //      to exact Value-of-Information `v_opt(s) * (U(s) - L(s))` (exact Bellman
+                    //      gradient of `V(START)`), keeping reachable `U(s) = +inf` states (e.g.
+                    //      `keep_base` dead-ends) in Tier 0 without `0 * inf`.
+                    let has_feasible_v = lao_ws.feasible_n_real == states.len();
+                    let has_finite_upper = u_hub_upper.is_finite()
+                        || (has_feasible_v
+                            && lao_ws
+                                .feasible_v
+                                .get(START_STATE as usize)
+                                .is_some_and(|v| v.is_finite()));
+                    if has_finite_upper {
+                        let voi_key = |sid: u32| -> (u8, f64, (u8, u8), u32) {
+                            let s = sid as usize;
+                            let vis = lao_ws.opt_visits.get(s).copied().unwrap_or(0.0);
+                            let l_s = lao_ws.opt_v.get(s).copied().unwrap_or(0.0);
+                            let u_s = if has_feasible_v {
+                                lao_ws.feasible_v.get(s).copied().unwrap_or(u_hub_upper)
+                            } else {
+                                u_hub_upper
+                            };
+                            let mj = goal_progress_priority(&pool.goal, states[s], &cat.affix_defs);
+                            if vis > 0.0 && !u_s.is_finite() {
+                                (0, vis, mj, sid)
+                            } else if vis > 0.0 && l_s.is_finite() && u_s.is_finite() {
+                                let voi = vis * (u_s - l_s).max(0.0);
+                                if voi > 0.0 {
+                                    (1, voi, mj, sid)
+                                } else {
+                                    (2, vis, mj, sid)
+                                }
+                            } else {
+                                (2, 0.0, mj, sid)
+                            }
+                        };
+                        fringe.sort_unstable_by(|&a, &b| {
+                            let (ca, sa, mja, _) = voi_key(a);
+                            let (cb, sb, mjb, _) = voi_key(b);
+                            ca.cmp(&cb)
+                                .then_with(|| sb.total_cmp(&sa))
+                                .then_with(|| mja.cmp(&mjb))
+                                .then_with(|| a.cmp(&b))
+                        });
+                    } else {
+                        fringe.sort_unstable_by(|&a, &b| {
+                            let mja = goal_progress_priority(
+                                &pool.goal,
+                                states[a as usize],
+                                &cat.affix_defs,
+                            );
+                            let mjb = goal_progress_priority(
+                                &pool.goal,
+                                states[b as usize],
+                                &cat.affix_defs,
+                            );
+                            let va = lao_ws.opt_visits.get(a as usize).copied().unwrap_or(0.0);
+                            let vb = lao_ws.opt_visits.get(b as usize).copied().unwrap_or(0.0);
+                            mja.cmp(&mjb)
+                                .then_with(|| vb.total_cmp(&va))
+                                .then_with(|| a.cmp(&b))
+                        });
+                    }
                 }
                 // Reserve up to `FEASIBLE_FRINGE_INJECT_MAX` slots inside `round_expand_batch` for
                 // unique unexpanded states on `π_feasible`'s support by stamping the guaranteed
@@ -20335,6 +20418,7 @@ fn build_wand_craft_graph_core(
                     currency_id: zero_cid,
                     outcomes: vec![Outcome {
                         next_state: HUB_MARKET_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -20388,6 +20472,7 @@ fn build_wand_craft_graph_core(
                 currency_id: cid,
                 outcomes: vec![Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -20797,6 +20882,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             currency_id: blessed_cid,
             outcomes: vec![Outcome {
                 next_state: sid,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -20820,6 +20906,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             currency_id: divine_cid,
             outcomes: vec![Outcome {
                 next_state: sid,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -20934,6 +21021,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     currency_id: *act_cid,
                     outcomes: vec![Outcome {
                         next_state: o.next_state,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -20962,6 +21050,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             };
             lock_outcomes.push(Outcome {
                 next_state: preview_sid,
+                family_id: 0,
                 weight: o.weight,
             });
         }
@@ -21100,6 +21189,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                         currency_id: cid_a,
                         outcomes: vec![Outcome {
                             next_state: na,
+                            family_id: 0,
                             weight: 1.0,
                         }],
                         opt_outcomes: None,
@@ -21116,6 +21206,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                         currency_id: cid_b,
                         outcomes: vec![Outcome {
                             next_state: nb,
+                            family_id: 0,
                             weight: 1.0,
                         }],
                         opt_outcomes: None,
@@ -21149,6 +21240,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 };
                 joint_outcomes.push(Outcome {
                     next_state: preview_sid,
+                    family_id: 0,
                     weight: p,
                 });
             }
@@ -30994,26 +31086,32 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 0.5,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 0,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -32738,24 +32836,29 @@ mod tests {
         for i in 0..200usize {
             outcomes.push(Outcome {
                 next_state: if i == 0 { 2 } else { 1 },
+                family_id: 0,
                 weight: 1.0 / 200.0,
             });
         }
         // 4 outcomes for DesecrationChoose3 at state 1
         outcomes.push(Outcome {
             next_state: 0,
+            family_id: 0,
             weight: 10.0,
         });
         outcomes.push(Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 20.0,
         });
         outcomes.push(Outcome {
             next_state: 2,
+            family_id: 0,
             weight: 30.0,
         });
         outcomes.push(Outcome {
             next_state: 1,
+            family_id: 0,
             weight: 40.0,
         });
 
@@ -34896,6 +34999,7 @@ mod tests {
             currency_id: zero_cid,
             outcomes: vec![Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -34908,6 +35012,7 @@ mod tests {
                 currency_id: CurrencyId(1), // 10 Ex -> GOAL
                 outcomes: vec![Outcome {
                     next_state: GOAL_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -34919,6 +35024,7 @@ mod tests {
                 currency_id: CurrencyId(2), // 0.5 Ex -> S0
                 outcomes: vec![Outcome {
                     next_state: s0_sid,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -34934,6 +35040,7 @@ mod tests {
                     currency_id: zero_cid,
                     outcomes: vec![Outcome {
                         next_state: HUB_MARKET_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -34946,10 +35053,12 @@ mod tests {
                     outcomes: vec![
                         Outcome {
                             next_state: p_good_sid,
+                            family_id: 0,
                             weight: 0.5,
                         },
                         Outcome {
                             next_state: p_bad_sid,
+                            family_id: 0,
                             weight: 0.5,
                         },
                     ],
@@ -34965,6 +35074,7 @@ mod tests {
                     currency_id: CurrencyId(3),
                     outcomes: vec![Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -34976,6 +35086,7 @@ mod tests {
                     currency_id: CurrencyId(5),
                     outcomes: vec![Outcome {
                         next_state: s0_sid,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -34991,6 +35102,7 @@ mod tests {
                     currency_id: CurrencyId(4),
                     outcomes: vec![Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -35002,6 +35114,7 @@ mod tests {
                     currency_id: CurrencyId(5),
                     outcomes: vec![Outcome {
                         next_state: s0_sid,
+                        family_id: 0,
                         weight: 1.0,
                     }],
                     opt_outcomes: None,
@@ -35117,6 +35230,7 @@ mod tests {
             currency_id: zero_cid,
             outcomes: vec![Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             }],
             opt_outcomes: None,
@@ -35129,6 +35243,7 @@ mod tests {
                 currency_id: CurrencyId(1), // 10 Ex -> GOAL
                 outcomes: vec![Outcome {
                     next_state: GOAL_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -35140,6 +35255,7 @@ mod tests {
                 currency_id: CurrencyId(2), // 0.8 Ex -> S0
                 outcomes: vec![Outcome {
                     next_state: s0_sid,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -35153,6 +35269,7 @@ mod tests {
                 currency_id: zero_cid,
                 outcomes: vec![Outcome {
                     next_state: HUB_MARKET_STATE,
+                    family_id: 0,
                     weight: 1.0,
                 }],
                 opt_outcomes: None,
@@ -35165,20 +35282,24 @@ mod tests {
                 outcomes: vec![
                     Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 0.9,
                     },
                     Outcome {
                         next_state: HUB_MARKET_STATE,
+                        family_id: 0,
                         weight: 0.1,
                     },
                 ],
                 opt_outcomes: Some(vec![
                     Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 0.9,
                     },
                     Outcome {
                         next_state: encode_opt_sink(1), // raw sink_value = 200 Ex!
+                        family_id: 0,
                         weight: 0.1,
                     },
                 ]),
@@ -35587,26 +35708,32 @@ mod tests {
             outcomes: vec![
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 4,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 1,
+                    family_id: 0,
                     weight: 1.0,
                 },
                 Outcome {
                     next_state: 3,
+                    family_id: 0,
                     weight: 1.0 - 1e-12,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1e-12,
                 },
                 Outcome {
                     next_state: 2,
+                    family_id: 0,
                     weight: 1.0,
                 },
             ],
@@ -39121,15 +39248,18 @@ mod tests {
         for &sj in &s_junks {
             built.graph.outcomes.push(Outcome {
                 next_state: sj,
+                family_id: 0,
                 weight: 0.04,
             });
         }
         built.graph.outcomes.push(Outcome {
             next_state: s_hit,
+            family_id: 0,
             weight: 0.03,
         });
         built.graph.outcomes.push(Outcome {
             next_state: GOAL_STATE,
+            family_id: 0,
             weight: 0.01,
         });
         let out_end = built.graph.outcomes.len() as u32;
@@ -39293,6 +39423,7 @@ mod tests {
                 for &(ns, w) in outs {
                     b.graph.outcomes.push(Outcome {
                         next_state: ns,
+                        family_id: 0,
                         weight: w,
                     });
                 }
@@ -39535,6 +39666,7 @@ mod tests {
                 for &(ns, w) in outs {
                     b.graph.outcomes.push(Outcome {
                         next_state: ns,
+                        family_id: 0,
                         weight: w,
                     });
                 }
@@ -44217,11 +44349,27 @@ mod tests {
             panic!("expected reveal_well_prefix action");
         };
         let rev_outs = built.graph.action_outcomes(&built.graph.actions[rev_idx]);
+        // Family-first: T1 and T2 are directly observable variants sharing one `family_id > 0`
+        // alongside the 2 other singleton families (`family_id == 0`) -> 4 observable outcomes
+        // representing exactly 3 distinct physical families!
+        let mut grouped_fids: Vec<u32> = rev_outs
+            .iter()
+            .filter_map(|o| (o.family_id != 0).then_some(o.family_id))
+            .collect();
+        grouped_fids.sort_unstable();
+        grouped_fids.dedup();
+        let singleton_fams = rev_outs.iter().filter(|o| o.family_id == 0).count();
+        let physical_fams = grouped_fids.len() + singleton_fams;
         assert_eq!(
-            rev_outs.len(),
+            physical_fams,
             3,
-            "Putrefaction Well must offer 3 distinct mod_group families (T1 & T2 grouped), got {}",
+            "Putrefaction Well must offer 3 distinct physical families (T1 & T2 grouped), got {physical_fams} from {} outcomes",
             rev_outs.len()
+        );
+        assert_eq!(
+            grouped_fids.len(),
+            1,
+            "T1 and T2 of the target family must share one non-zero family_id"
         );
         // Expected cost = 100.0 / 0.50 = 200.0 Ex (under old tier-split bug it was 100 / 0.75 = 133.33 Ex!).
         let Ok(sol) = solve_wand_craft_min_cost_info(&pool, &cfg) else {
@@ -45500,6 +45648,7 @@ mod tests {
             0,
             vec![Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             }],
             "enter_market",
@@ -45508,6 +45657,7 @@ mod tests {
             1,
             vec![Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1.0,
             }],
             "buy_base",
@@ -45518,14 +45668,17 @@ mod tests {
                 vec![
                     Outcome {
                         next_state: GOAL_STATE,
+                        family_id: 0,
                         weight: 0.2,
                     },
                     Outcome {
                         next_state: 4,
+                        family_id: 0,
                         weight: 0.4,
                     },
                     Outcome {
                         next_state: 5,
+                        family_id: 0,
                         weight: 0.4,
                     },
                 ],
@@ -45681,6 +45834,7 @@ mod tests {
             0,
             vec![Outcome {
                 next_state: HUB_MARKET_STATE,
+                family_id: 0,
                 weight: 1.0,
             }],
             "enter_market",
@@ -45689,6 +45843,7 @@ mod tests {
             1,
             vec![Outcome {
                 next_state: 3,
+                family_id: 0,
                 weight: 1.0,
             }],
             "buy_base",
@@ -45699,17 +45854,20 @@ mod tests {
         let mut root_outcomes = Vec::with_capacity(1 + FEASIBLE_FRINGE_INJECT_MAX + 1);
         root_outcomes.push(Outcome {
             next_state: GOAL_STATE,
+            family_id: 0,
             weight: 0.5,
         });
         let w_each = 0.5 / ((FEASIBLE_FRINGE_INJECT_MAX + 1) as f64);
         for sid in 4u32..(4u32 + FEASIBLE_FRINGE_INJECT_MAX as u32) {
             root_outcomes.push(Outcome {
                 next_state: sid,
+                family_id: 0,
                 weight: w_each,
             });
         }
         root_outcomes.push(Outcome {
             next_state: UNIQUE_FEASIBLE_SID,
+            family_id: 0,
             weight: w_each,
         });
         let mut item_actions = vec![Vec::new(); N_STATES - FIRST_ITEM_STATE as usize];
@@ -46461,10 +46619,10 @@ mod tests {
     }
 
     #[test]
-    fn desecration_relaxation_keys_lich_subpools_by_tier_lich() {
-        // One family mixing Lich targets across tiers: junk T1 is Amanamu, goal T2 is Kurgal.
-        // The Kurgal-guaranteed relaxation must see the goal T2 weight (it used to keep only the
-        // family's first Lich, dropping the Kurgal mode entirely -> optimistic action missing).
+    fn desecration_relaxation_keys_lich_subpools_by_family_lich() {
+        // Unified family-first contract (matching Simulator): every family (tracked OR junk) is
+        // ONE reveal option whose whole weight carries its first non-None Lich (`Amanamu`), while
+        // a separate `Kurgal` family retains `Kurgal` in `SideRelaxation::pending_modes`.
         let tier = |t: u8, d: f64, lich: LichTarget| ModTierSpec {
             tier: t,
             ilvl_req: 1,
@@ -46487,6 +46645,17 @@ mod tests {
             tier(1, 100.0, LichTarget::Amanamu),
             tier(2, 1.0, LichTarget::Kurgal),
         ];
+        let mut kurgal_fam = r1_family(
+            13,
+            "KurgalGoal",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        kurgal_fam.tiers = vec![tier(1, 50.0, LichTarget::Kurgal)];
         let req = ModRequirement {
             mod_group: 10,
             min_tier: 2,
@@ -46497,6 +46666,7 @@ mod tests {
         let mut pool = r1_base_pool(
             vec![
                 mixed,
+                kurgal_fam,
                 r1_family(
                     11,
                     "JunkP",
@@ -46529,6 +46699,7 @@ mod tests {
         let cat = CanonicalCatalog::build_internal(&pool, false, true).unwrap();
         let strict: HashMap<u16, Option<AffixSlot>> = [
             (10, Some(AffixSlot::Prefix)),
+            (13, Some(AffixSlot::Prefix)),
             (11, Some(AffixSlot::Prefix)),
             (20, Some(AffixSlot::Suffix)),
         ]
@@ -46546,13 +46717,13 @@ mod tests {
         assert!(
             rel.pending_modes
                 .iter()
-                .any(|&(_, lich)| lich == LichTarget::Kurgal),
-            "Kurgal-guaranteed Desecration must stay in the relaxation: {:?}",
+                .any(|&(_, lich)| lich == LichTarget::Amanamu),
+            "Amanamu family must appear in relaxation: {:?}",
             rel.pending_modes
         );
 
-        // Untracked junk family with mixed-Lich tiers is ONE reveal option whose whole weight
-        // carries its first Lich (Amanamu): it must not leak into the Kurgal sub-pool.
+        // Both tracked and untracked mixed-Lich families carry their full weight under their first
+        // Lich (`Amanamu`) and never leak into `Kurgal`.
         let mut junk_mixed = r1_family(
             12,
             "JunkMixed",
@@ -46582,8 +46753,20 @@ mod tests {
             "merged junk option carries its full weight under Amanamu: {dlich:?}"
         );
         assert!(
-            dlich.get(&(10, LichTarget::Kurgal)).is_some_and(|r| r.1),
-            "goal tier T2 must be a Kurgal goal option: {dlich:?}"
+            !dlich.contains_key(&(10, LichTarget::Kurgal)),
+            "tracked family with first Lich Amanamu must not leak into Kurgal: {dlich:?}"
+        );
+        assert!(
+            dlich
+                .get(&(10, LichTarget::Amanamu))
+                .is_some_and(|r| r.1 && (r.0 - 101.0).abs() < 1e-9),
+            "tracked family carries its full weight & goal flag under Amanamu: {dlich:?}"
+        );
+        assert!(
+            dlich
+                .get(&(13, LichTarget::Kurgal))
+                .is_some_and(|r| (r.0 - 50.0).abs() < 1e-9),
+            "distinct Kurgal family must stay in Kurgal sub-pool: {dlich:?}"
         );
     }
 
@@ -47156,5 +47339,769 @@ mod tests {
             "expected Alloy (2) -> Exalt (1) = 3.0 Ex, got {} (breach must not prune regular alloy!)",
             sol.expected_cost
         );
+    }
+
+    #[test]
+    fn normal_desecration_family_first_parity_50pct_not_75pct_and_mc_agreement() {
+        // Exact analytical proof of unified family-first Desecration (Solver == MC == Simulator):
+        // 3 prefix families in the Desecration pool:
+        //   - Family 10 (target): T1 (goal, w=100) + T2 (non-goal, w=100) -> total family w=200
+        //   - Family 11 (junk):   T1 (w=100)
+        //   - Family 12 (junk):   T1 (w=100)
+        // Because PoE 2 draws 3 distinct families without replacement and rolls ONE tier per shown
+        // family, all 3 families always appear and Family 10 rolls T1 with EXACT probability 0.50
+        // (under the old tier-split bug, T1 and T2 competed as 2 of 4 independent options -> 75%!).
+        // With repeatable starter + Preserved Bone costing 100.0 Ex (no Echo, no Light), the exact
+        // expected cost is 100.0 / 0.50 = 200.0 Ex (NOT 133.33 Ex!).
+        let tier = |t: u8, d: f64| ModTierSpec {
+            tier: t,
+            ilvl_req: 1,
+            weight: 0.0,
+            desecration_weight: d,
+            roll_class_weights: vec![],
+            lich_target: LichTarget::None,
+        };
+        let mut target_fam = r1_family(
+            10,
+            "TargetP",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        target_fam.tiers = vec![tier(1, 100.0), tier(2, 100.0)];
+
+        let mut pool = r1_base_pool(
+            vec![
+                target_fam,
+                r1_family(
+                    11,
+                    "JunkP1",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    12,
+                    "JunkP2",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "FixedS1",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "FixedS2",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    22,
+                    "FixedS3",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = false;
+        pool.allow_whittling = false;
+        pool.allow_fracturing = false;
+        pool.allow_homogenising = false;
+        pool.allow_catalysing = false;
+        pool.allow_hinekora_lock = false;
+        pool.allow_putrefaction = false;
+        pool.allow_sanctification = false;
+        pool.allow_vaal = false;
+        pool.prices.abyssal_bone = 100.0;
+        pool.prices.ancient_bone = 1_000_000.0;
+        pool.prices.gnawed_bone = 1_000_000.0;
+        pool.prices.omen_abyssal_echoes = 1_000_000.0;
+        pool.prices.omen_light = 1_000_000.0;
+        pool.prices.omen_sinistral_necromancy = 1_000_000.0;
+        pool.prices.omen_dextral_necromancy = 1_000_000.0;
+        pool.prices.exalted = 1_000_000.0;
+        pool.prices.greater_exalted = 1_000_000.0;
+        pool.prices.perfect_exalted = 1_000_000.0;
+        pool.prices.chaos = 1_000_000.0;
+        pool.prices.greater_chaos = 1_000_000.0;
+        pool.prices.perfect_chaos = 1_000_000.0;
+        pool.prices.annul = 1_000_000.0;
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "rare_3s_starter".to_owned(),
+            name_en: "Rare 3-Suffix".to_owned(),
+            name_ru: "Rare 3-Suffix".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![20, 21, 22]
+                .into_iter()
+                .map(|mg| StartingAffixSpec {
+                    mod_group: mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                })
+                .collect(),
+            price: 0.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        }];
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            convergence_rel_gap: 0.0,
+            mc_rollouts: 16_000,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let rev_idx = built
+            .action_meta
+            .iter()
+            .position(|m| m.id == "reveal_well_prefix")
+            .expect("expected reveal_well_prefix action");
+        let rev_outs = built.graph.action_outcomes(&built.graph.actions[rev_idx]);
+        assert_eq!(
+            rev_outs.len(),
+            4,
+            "expected 4 observable outcomes (T1+T2 sharing family_id, plus 2 junk singletons)"
+        );
+        let grouped_count = rev_outs.iter().filter(|o| o.family_id != 0).count();
+        assert_eq!(
+            grouped_count, 2,
+            "T1 and T2 must share a non-zero family_id"
+        );
+
+        let report = solve_wand_craft(&pool, &cfg).unwrap();
+        let strategy = &report.strategies[0];
+        assert!(
+            (strategy.expected_cost - 200.0).abs() < 1e-3,
+            "expected exact family-first cost 200.0 Ex (50% hit, not 75%=133.33), got {:.4}",
+            strategy.expected_cost
+        );
+        // P1 #1 regression: LAO* optimistic graph MUST preserve `family_id` so lower_bound == 200.0
+        // (never 133.33!) and `report.certified_optimal == true`.
+        assert!(
+            report.certified_optimal,
+            "family-first Desecration graph must certify optimal (lb={:?}, u={:.4})",
+            report.lower_bound_cost, strategy.expected_cost
+        );
+        assert!(
+            report
+                .lower_bound_cost
+                .is_some_and(|lb| (lb - 200.0).abs() < 1e-3),
+            "LAO* lower bound must equal exact family-first 200.0 Ex, got {:?}",
+            report.lower_bound_cost
+        );
+        let mc_mean = strategy.monte_carlo.mean;
+        assert!(
+            (mc_mean - 200.0).abs() < 8.0,
+            "family-first MC mean ({mc_mean:.2}) must agree with exact SSP 200.0 Ex"
+        );
+    }
+
+    #[test]
+    fn mixed_lich_inactive_first_tier_and_subnormal_csr_weight_regressions() {
+        // P1 #4 regression: Family A is Kurgal goal; Family B is junk `[Amanamu, Kurgal]`;
+        // C & D are plain junk. Only Kurgal is active (`active_lich_targets[Kurgal] == true`,
+        // `Amanamu == false`). Under unified Simulator parity, B's family Lich is its first raw
+        // non-None Lich (`Amanamu` -> inactive -> `None`), so Kurgal Omen MUST yield `lich_count == 1`
+        // (100% hit on A, cost = bone + omen_liege = 15.0 Ex, NOT 5/6 = 18.0 Ex!).
+        let tier = |t: u8, d: f64, lich: LichTarget| ModTierSpec {
+            tier: t,
+            ilvl_req: 1,
+            weight: 0.0,
+            desecration_weight: d,
+            roll_class_weights: vec![],
+            lich_target: lich,
+        };
+        let mut fam_a = r1_family(
+            10,
+            "KurgalGoal",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_a.tiers = vec![tier(1, 100.0, LichTarget::Kurgal)];
+
+        let mut fam_b = r1_family(
+            11,
+            "MixedJunk",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_b.tiers = vec![
+            tier(1, 100.0, LichTarget::Amanamu),
+            tier(2, 100.0, LichTarget::Kurgal),
+        ];
+
+        // P1 #5 regression: Family C mixes `1e16` and `1e-310` variants across distinct tracked
+        // tiers/keys; raw CSR mass must NEVER underflow `1e-310` to `0.0`.
+        let mut fam_c = r1_family(
+            12,
+            "SubnormalFam",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        fam_c.tiers = vec![
+            tier(1, 1e16, LichTarget::None),
+            tier(2, 1e-310, LichTarget::None),
+        ];
+
+        let mut pool = r1_base_pool(
+            vec![
+                fam_a,
+                fam_b,
+                fam_c,
+                r1_family(
+                    13,
+                    "JunkD",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "S1",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "S2",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    22,
+                    "S3",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![],
+                groups: vec![poe2_core::AffixGroupReq {
+                    required_count: 1,
+                    requirements: vec![
+                        ModRequirement {
+                            mod_group: 10,
+                            min_tier: 1,
+                            max_tier: 1,
+                            min_roll_class: 0,
+                            max_roll_class: u8::MAX,
+                        },
+                        ModRequirement {
+                            mod_group: 12,
+                            min_tier: 2,
+                            max_tier: 2,
+                            min_roll_class: 0,
+                            max_roll_class: u8::MAX,
+                        },
+                    ],
+                }],
+                allowed_bases: vec![1],
+            },
+        );
+        pool.allow_desecration = true;
+        pool.allow_lich_omens = true;
+        pool.allow_whittling = false;
+        pool.allow_fracturing = false;
+        pool.allow_homogenising = false;
+        pool.allow_catalysing = false;
+        pool.allow_hinekora_lock = false;
+        pool.allow_putrefaction = false;
+        pool.allow_sanctification = false;
+        pool.allow_vaal = false;
+        pool.prices.abyssal_bone = 10.0;
+        pool.prices.omen_blackblooded = 5.0;
+        pool.prices.omen_sovereign = 1_000_000.0;
+        pool.prices.omen_liege = 1_000_000.0;
+        pool.prices.ancient_bone = 1_000_000.0;
+        pool.prices.gnawed_bone = 1_000_000.0;
+        pool.prices.omen_abyssal_echoes = 1_000_000.0;
+        pool.prices.omen_light = 1_000_000.0;
+        pool.prices.exalted = 1_000_000.0;
+        pool.prices.greater_exalted = 1_000_000.0;
+        pool.prices.perfect_exalted = 1_000_000.0;
+        pool.prices.chaos = 1_000_000.0;
+        pool.prices.greater_chaos = 1_000_000.0;
+        pool.prices.perfect_chaos = 1_000_000.0;
+        pool.prices.annul = 1_000_000.0;
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "rare_3s".to_owned(),
+            name_en: "Rare 3S".to_owned(),
+            name_ru: "Rare 3S".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![20, 21, 22]
+                .into_iter()
+                .map(|mg| StartingAffixSpec {
+                    mod_group: mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                })
+                .collect(),
+            price: 0.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        }];
+
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            convergence_rel_gap: 0.0,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let kurgal_act = built
+            .graph
+            .actions
+            .iter()
+            .find(|a| matches!(a.kind, ActionKind::DesecrationChoose3Lich { .. }))
+            .expect("expected Kurgal DesecrationChoose3Lich action");
+        assert_eq!(
+            kurgal_act.kind.desecration_lich_count(),
+            Some(1),
+            "Family B [Amanamu, Kurgal] must NOT enter Kurgal sub-pool when Amanamu is inactive"
+        );
+        let outs = built.graph.action_outcomes(kurgal_act);
+        assert!(
+            outs.iter()
+                .any(|o| o.next_state == GOAL_STATE && o.weight > 0.0 && o.weight < 1e-300),
+            "subnormal variant mass 1e-310 must survive intact in CSR without underflowing to 0.0: {outs:?}"
+        );
+        let rep = solve_wand_craft(&pool, &cfg).unwrap();
+        assert!(
+            (rep.strategies[0].expected_cost - 15.0).abs() < 1e-6,
+            "Kurgal Omen must guarantee A in 1 try (10 + 5 = 15.0 Ex), got {:.4}",
+            rep.strategies[0].expected_cost
+        );
+
+        // R2 P1 #2 regression: at `item_ilvl = 30 < 40`, Ancient Bone is STILL active via GGG's
+        // family-max exception, so `[Amanamu@1, Kurgal@20]` and `[Amanamu@1, Amanamu@20]` MUST NOT
+        // be merged into one Symmetry Class!
+        let mut mixed_low = r1_family(
+            11,
+            "LowB",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        mixed_low.tiers = vec![
+            ModTierSpec {
+                tier: 2,
+                ilvl_req: 1,
+                weight: 0.0,
+                desecration_weight: 100.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::Amanamu,
+            },
+            ModTierSpec {
+                tier: 1,
+                ilvl_req: 20,
+                weight: 0.0,
+                desecration_weight: 100.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::Kurgal,
+            },
+        ];
+        let mut uniform_low = r1_family(
+            12,
+            "LowC",
+            AffixSlot::Prefix,
+            0,
+            1,
+            0.0,
+            0.0,
+            LichTarget::None,
+        );
+        uniform_low.tiers = vec![
+            ModTierSpec {
+                tier: 2,
+                ilvl_req: 1,
+                weight: 0.0,
+                desecration_weight: 100.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::Amanamu,
+            },
+            ModTierSpec {
+                tier: 1,
+                ilvl_req: 20,
+                weight: 0.0,
+                desecration_weight: 100.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::Amanamu,
+            },
+        ];
+        let mut pool_low = pool;
+        pool_low.item_ilvl = 30;
+        pool_low.families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "KurgalGoal".to_owned(),
+                name_ru: "KurgalGoal".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 20,
+                    weight: 0.0,
+                    desecration_weight: 100.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::Kurgal,
+                }],
+            },
+            mixed_low,
+            uniform_low,
+            r1_family(
+                13,
+                "JunkD",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                100.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "S1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "S3",
+                AffixSlot::Suffix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        pool_low.goal = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let cat_low = CanonicalCatalog::build_internal(&pool_low, true, true).unwrap();
+        let c11 = cat_low.symmetry_class_of.get(&11);
+        let c12 = cat_low.symmetry_class_of.get(&12);
+        assert!(
+            c11.is_none() || c11 != c12,
+            "at item_ilvl=30 (<40), Ancient family-max exception separates [Amanamu@1,Kurgal@20] from [Amanamu@1,Amanamu@20]: {c11:?} vs {c12:?}"
+        );
+
+        // R2 P1 #3 regression: already-paid `PendingDesecrate { Preserved, Ulaman }` on
+        // `current_item` under `keep_base = true` must activate Ulaman so its free reveal (cost 0)
+        // is emitted even when no goal mod belongs to Ulaman!
+        let mut pool_ul = r1_base_pool(
+            vec![
+                r1_family(
+                    10,
+                    "PlainGoal",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    11,
+                    "UlamanJunk",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::Ulaman,
+                ),
+                r1_family(
+                    12,
+                    "PlainJunk",
+                    AffixSlot::Prefix,
+                    0,
+                    1,
+                    0.0,
+                    100.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    20,
+                    "S1",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    21,
+                    "S2",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+                r1_family(
+                    22,
+                    "S3",
+                    AffixSlot::Suffix,
+                    0,
+                    1,
+                    0.0,
+                    0.0,
+                    LichTarget::None,
+                ),
+            ],
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        pool_ul.allow_desecration = true;
+        pool_ul.allow_lich_omens = true;
+        pool_ul.keep_base = true;
+        pool_ul.entry_bases.clear();
+        let mk_aff = |id: u32,
+                      mod_group: u16,
+                      tier: u8,
+                      slot: AffixSlot,
+                      ilvl: u8,
+                      provenance: Provenance,
+                      special: AffixSpecial| AffixDef {
+            id: AffixId::new(id).unwrap(),
+            mod_group,
+            tier,
+            roll_class: 0,
+            slot,
+            ilvl,
+            tag_mask: 0,
+            locked: false,
+            provenance,
+            is_crafted: false,
+            special,
+        };
+        let pend_affixes = vec![
+            AffixDef {
+                id: AffixId::EMPTY,
+                mod_group: 0,
+                tier: 0,
+                roll_class: 0,
+                slot: AffixSlot::Prefix,
+                ilvl: 0,
+                tag_mask: 0,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            mk_aff(
+                1,
+                0,
+                0,
+                AffixSlot::Prefix,
+                0,
+                Provenance::Desecrated,
+                AffixSpecial::PendingDesecrate {
+                    bone: BoneTier::Preserved,
+                    lich: LichTarget::Ulaman,
+                },
+            ),
+            mk_aff(
+                2,
+                20,
+                1,
+                AffixSlot::Suffix,
+                1,
+                Provenance::Normal,
+                AffixSpecial::None,
+            ),
+            mk_aff(
+                3,
+                21,
+                1,
+                AffixSlot::Suffix,
+                1,
+                Provenance::Normal,
+                AffixSpecial::None,
+            ),
+            mk_aff(
+                4,
+                22,
+                1,
+                AffixSlot::Suffix,
+                1,
+                Provenance::Normal,
+                AffixSpecial::None,
+            ),
+        ];
+        let cur_k = ItemKey::new(
+            [AffixId::new(1).unwrap(), AffixId::EMPTY, AffixId::EMPTY],
+            [
+                AffixId::new(2).unwrap(),
+                AffixId::new(3).unwrap(),
+                AffixId::new(4).unwrap(),
+            ],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_flag(ItemFlags::HAS_UNREVEALED_DESECRATED, true),
+        );
+        pool_ul.current_item = Some(cur_k);
+        pool_ul.current_item_affixes = pend_affixes;
+        let rep_ul = solve_wand_craft(&pool_ul, &cfg).unwrap();
+        assert!(
+            rep_ul.strategies[0].expected_cost.abs() < 1e-6,
+            "already-paid PendingDesecrate(Ulaman) with 3 prefix families must reveal GOAL for 0.0 Ex, got {:.4}",
+            rep_ul.strategies[0].expected_cost
+        );
+    }
+
+    #[test]
+    fn lao_voi_fringe_and_budget_monotonicity_across_state_caps() {
+        // Verify that the stage-invariant LAO* seed/batch schedule + Value-of-Information frontier
+        // ordering (`v_opt(s) * (U(s) - L(s))`) produces monotonically non-increasing upper bounds
+        // `U(cap)` and valid admissible lower bounds `L(cap) <= U(cap)` across increasing caps.
+        let mut pool = sorceress_wand_pool();
+        pool.entry_bases
+            .retain(|b| b.kind == EntryBaseKind::WhiteBase);
+        pool.allow_homogenising = false;
+        pool.allow_whittling = false;
+        let caps = [128usize, 512, 2_048, 8_192];
+        let mut prev_u = f64::INFINITY;
+        for cap in caps {
+            let cfg = CraftSolveConfig {
+                max_states: cap,
+                convergence_rel_gap: 0.0,
+                mc_rollouts: 0,
+                use_neural_guide: false,
+                ..CraftSolveConfig::default()
+            };
+            let rep = solve_wand_craft(&pool, &cfg).unwrap();
+            let u = rep.strategies[0].expected_cost;
+            assert!(
+                u.is_finite() && u > 0.0,
+                "cap={cap}: expected finite positive cost, got {u}"
+            );
+            if let Some(lb) = rep.lower_bound_cost {
+                let tol = 1e-4 * u.max(1.0) + 1e-6;
+                assert!(
+                    lb <= u + tol,
+                    "cap={cap}: lower bound {lb:.4} exceeded upper bound {u:.4}"
+                );
+            }
+            let mono_tol = 1e-3 * prev_u.min(u).max(1.0) + 1e-4;
+            assert!(
+                u <= prev_u + mono_tol,
+                "cap={cap}: LAO* upper bound regressed from {prev_u:.4} to {u:.4}"
+            );
+            prev_u = u;
+        }
     }
 }
