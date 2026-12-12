@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,8 +13,8 @@ use poe2_app::catalog_bridge::{
     item_class_supports_catalysing,
 };
 use poe2_core::{
-    AffixSlot, AffixSpecial, AugmentSocketState, GoalSpec, LichTarget, ModRequirement, Provenance,
-    Rarity, RuleProfile,
+    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, GoalSpec, ItemFlags, ItemKey,
+    LichTarget, ModRequirement, Provenance, Rarity, RuleProfile,
 };
 use poe2_data::{CatalogData, CatalogStore, WeightEntry};
 use poe2_market::{MarketPrices, default_fallback_prices};
@@ -22,7 +23,7 @@ use poe2_solver::{
     CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EntryBaseOffer, EssenceMode,
     EssenceSpec, ModFamilySpec, ModTierSpec, NeuralActionFamily, SanctifyTargetSpec, SolverScratch,
     StartingAffixSpec, TrainConfig, TrainingSample, build_wand_craft_graph, evaluate_samples,
-    extract_training_samples, solve_ssp, train_adamw_with_progress,
+    extract_training_samples, solve_ssp, solve_wand_craft, train_adamw_with_progress,
 };
 use rayon::prelude::*;
 
@@ -36,6 +37,12 @@ struct CliArgs {
     max_samples_per_problem: usize,
     bench_states: usize,
     quick: bool,
+    /// Weights file installed as the runtime override for `--bench-only` (default: embedded asset).
+    weights_path: Option<PathBuf>,
+    /// Skip extraction/training and only run the A/B benchmark + diagnostics.
+    bench_only: bool,
+    /// Per-problem A/B benchmark rows (CSV) for offline before/after comparison.
+    bench_csv: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -50,6 +57,9 @@ impl Default for CliArgs {
             max_samples_per_problem: 500,
             bench_states: 4_000,
             quick: false,
+            weights_path: None,
+            bench_only: false,
+            bench_csv: None,
         }
     }
 }
@@ -106,9 +116,20 @@ fn parse_args() -> Result<CliArgs, String> {
             "--quick" => {
                 cfg.quick = true;
             }
+            "--weights" => {
+                let val = args.next().ok_or("--weights requires a path")?;
+                cfg.weights_path = Some(PathBuf::from(val));
+            }
+            "--bench-only" => {
+                cfg.bench_only = true;
+            }
+            "--bench-csv" => {
+                let val = args.next().ok_or("--bench-csv requires a path")?;
+                cfg.bench_csv = Some(PathBuf::from(val));
+            }
             "--help" | "-h" => {
                 return Err(
-                    "Usage: train_craft_net [--db <path>] [--out <path>] [--threads 12] [--epochs 80] [--batch-size 256] [--max-states 4000] [--max-samples-per-problem 500] [--bench-states 4000] [--quick]"
+                    "Usage: train_craft_net [--db <path>] [--out <path>] [--threads 12] [--epochs 80] [--batch-size 256] [--max-states 4000] [--max-samples-per-problem 500] [--bench-states 4000] [--quick] [--bench-only [--weights <path>]] [--bench-csv <path>]"
                         .to_owned(),
                 );
             }
@@ -122,7 +143,25 @@ fn parse_args() -> Result<CliArgs, String> {
         cfg.bench_states = cfg.bench_states.min(2_000);
     }
     cfg.threads = cfg.threads.clamp(1, 64);
+    if let Some(ref csv) = cfg.bench_csv
+        && std::iter::once(&cfg.db_path)
+            .chain(cfg.weights_path.iter())
+            .chain(cfg.out_path.iter())
+            .any(|p| same_path(csv, p))
+    {
+        return Err("--bench-csv must not overwrite --db, --weights or --out".to_owned());
+    }
     Ok(cfg)
+}
+
+/// Case-insensitive (Windows) identity check; canonicalizes existing files, else absolutizes.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .map(|p| p.to_string_lossy().to_lowercase())
+    };
+    matches!((norm(a), norm(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -487,6 +526,258 @@ fn empty_fixture_pool(prices: CurrencyPriceTable) -> CraftPool {
         sanctify_targets: Vec::new(),
         keep_base: false,
     }
+}
+
+/// Chaos Withered Wand Amanamu-overlap variants (temporary Desecration blocker sharing an
+/// `exclusion_group` with a still-missing goal prefix, removed later by Omen of Light + Annul).
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum OverlapVariant {
+    /// Verbatim port of the solver test
+    /// `temporary_amanamu_blocker_allowed_with_overlapping_chaos_goal_and_lowers_cost`
+    /// (5-mod goal: Spell + Chaos Damage prefixes, `+5 Chaos` / Cast Speed / Celestial suffixes).
+    Reference,
+    /// Structurally different training pool (3 elemental junk, 1 mana, 4 desec junk) where the
+    /// Amanamu trick is profitable.
+    Profit,
+    /// Same as [`Self::Profit`] but Liege / Light omens are priced out (trick must NOT be used).
+    Unprofit,
+    /// [`Self::Profit`] with a Fractured Cast Speed suffix on the starting item.
+    FracSuffix,
+}
+
+#[allow(clippy::too_many_lines)]
+fn chaos_wand_overlap_pool(variant: OverlapVariant, omen_scale: f64) -> CraftPool {
+    let pre = |mg: u16, excl: Vec<u16>, name: &str, std_w: f64, desec_w: f64, lich: LichTarget| {
+        mk_family(
+            mg,
+            excl,
+            name,
+            AffixSlot::Prefix,
+            0,
+            vec![mk_tier(1, 70, std_w, desec_w, lich)],
+        )
+    };
+    let suf = |mg: u16, name: &str, ilvl: u8, w: f64| {
+        mk_family(
+            mg,
+            Vec::new(),
+            name,
+            AffixSlot::Suffix,
+            0,
+            vec![mk_tier(1, ilvl, w, 0.0, LichTarget::None)],
+        )
+    };
+    let reference = variant == OverlapVariant::Reference;
+    let ele_w = if reference { 5_000.0 } else { 4_000.0 };
+    let mut families = vec![
+        pre(
+            112,
+            vec![1001],
+            "Increased Spell Damage",
+            100.0,
+            0.0,
+            LichTarget::None,
+        ),
+        pre(
+            114,
+            vec![1002],
+            "Increased Chaos Damage",
+            100.0,
+            200.0,
+            LichTarget::None,
+        ),
+        pre(
+            120,
+            vec![1002],
+            "Increased Elemental Damage (Amanamu)",
+            0.0,
+            200.0,
+            LichTarget::Amanamu,
+        ),
+        pre(
+            130,
+            vec![1002],
+            "Increased Fire Damage",
+            ele_w,
+            0.0,
+            LichTarget::None,
+        ),
+        pre(
+            131,
+            vec![1002],
+            "Increased Cold Damage",
+            ele_w,
+            0.0,
+            LichTarget::None,
+        ),
+        pre(
+            132,
+            vec![1002],
+            "Increased Lightning Damage",
+            ele_w,
+            0.0,
+            LichTarget::None,
+        ),
+    ];
+    if reference {
+        families.push(pre(
+            133,
+            vec![1002],
+            "Increased Physical Damage",
+            5_000.0,
+            0.0,
+            LichTarget::None,
+        ));
+        families.push(pre(
+            135,
+            vec![1003],
+            "Maximum Mana",
+            500.0,
+            0.0,
+            LichTarget::None,
+        ));
+        families.push(pre(
+            136,
+            vec![1004],
+            "Hybrid Spell/Mana",
+            500.0,
+            0.0,
+            LichTarget::None,
+        ));
+    } else {
+        families.push(pre(
+            135,
+            vec![1003],
+            "Maximum Mana",
+            700.0,
+            0.0,
+            LichTarget::None,
+        ));
+    }
+    for (mg, name) in (140u16..).zip(
+        [
+            "Desec Junk A",
+            "Desec Junk B",
+            "Desec Junk C",
+            "Desec Junk D",
+            "Desec Junk E",
+            "Desec Junk F",
+        ]
+        .into_iter()
+        .take(if reference { 6 } else { 4 }),
+    ) {
+        families.push(pre(mg, Vec::new(), name, 0.0, 3_000.0, LichTarget::None));
+    }
+    families.push(suf(201, "+5 Chaos Skills", 70, 50.0));
+    families.push(suf(202, "Cast Speed", 70, 50.0));
+    families.push(suf(203, "Celestial Alloy", 70, 50.0));
+    families.push(suf(210, "Junk Suffix", 50, 10_000.0));
+
+    let mut prices = CurrencyPriceTable {
+        chaos: 10_000.0,
+        greater_chaos: 10_000.0,
+        perfect_chaos: 10_000.0,
+        annul: 10_000.0,
+        omen_sinistral_annul: 10_000.0,
+        omen_dextral_annul: 10_000.0,
+        omen_sinistral_exalt: 10_000.0,
+        omen_dextral_exalt: 10_000.0,
+        omen_greater_exalt: 10_000.0,
+        omen_abyssal_echoes: 10_000.0,
+        omen_sinistral_necromancy: 10_000.0,
+        omen_dextral_necromancy: 10_000.0,
+        omen_light: 10_000.0,
+        ..CurrencyPriceTable::default()
+    };
+    prices.abyssal_bone = 4.0;
+    prices.ancient_bone = 500.0;
+    prices.omen_liege = 2.0;
+    prices.omen_sovereign = 500.0;
+    prices.omen_sinistral_necromancy = 2.0;
+    prices.omen_dextral_necromancy = 500.0;
+    prices.omen_abyssal_echoes = 500.0;
+    prices.exalted = 5.0;
+    prices.greater_exalted = 500.0;
+    prices.perfect_exalted = 500.0;
+    prices.omen_sinistral_exalt = 4.0;
+    prices.omen_dextral_exalt = 500.0;
+    prices.omen_light = 5.0;
+    prices.annul = 12.0;
+    prices.omen_sinistral_annul = 55.0;
+    prices.omen_dextral_annul = 500.0;
+    prices.chaos = 500.0;
+    if !reference {
+        for p in [
+            &mut prices.omen_liege,
+            &mut prices.omen_light,
+            &mut prices.omen_sinistral_exalt,
+            &mut prices.omen_sinistral_necromancy,
+            &mut prices.omen_sinistral_annul,
+        ] {
+            *p = (*p * omen_scale).max(1.0);
+        }
+    }
+    if variant == OverlapVariant::Unprofit {
+        prices.omen_liege = 2_000.0;
+        prices.omen_light = 2_000.0;
+    }
+
+    let mut p = empty_fixture_pool(prices);
+    p.families = families;
+    p.goal.required = [112, 114, 201, 202, 203]
+        .into_iter()
+        .map(|mg| mk_req(mg, 1, 1))
+        .collect();
+    p.allow_desecration = true;
+    p.allow_lich_omens = true;
+    p.allow_fracturing = false;
+    p.allow_whittling = false;
+    p.keep_base = true;
+
+    let frac_cast = variant == OverlapVariant::FracSuffix;
+    let mk_suf = |raw: u32, mg: u16, fractured: bool| -> Option<AffixDef> {
+        Some(AffixDef {
+            id: AffixId::new(raw)?,
+            slot: AffixSlot::Suffix,
+            mod_group: mg,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 70,
+            tag_mask: 0,
+            provenance: if fractured {
+                Provenance::Fractured
+            } else {
+                Provenance::Normal
+            },
+            locked: fractured,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        })
+    };
+    if let (Some(s1), Some(s2), Some(s3)) = (
+        mk_suf(1, 201, false),
+        mk_suf(2, 202, frac_cast),
+        mk_suf(3, 203, false),
+    ) {
+        p.current_item_affixes = vec![AffixDef::EMPTY, s1, s2, s3];
+        p.current_item = Some(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [s1.id, s2.id, s3.id],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::HAS_FRACTURED, frac_cast),
+        ));
+    }
+    p
+}
+
+/// Dedicated focused A/B benchmark fixtures, NEVER part of the Train/Val/Test split.
+fn build_focused_bench_fixtures(max_states: usize) -> Vec<CraftProblem> {
+    vec![CraftProblem {
+        name: "Bench/chaos_withered_wand_amanamu_overlap".to_owned(),
+        item_class: "Wand".to_owned(),
+        pool: chaos_wand_overlap_pool(OverlapVariant::Reference, 1.0),
+        config: fixture_cfg(max_states),
+        is_focused_fixture: true,
+    }]
 }
 
 /// Generates focused, guaranteed-exact 0.5.5 meta-craft fixtures covering ALL Phase 1 & Phase 2
@@ -1172,6 +1463,22 @@ fn build_focused_meta_fixtures(regimes: &[EconomyRegime], max_states: usize) -> 
                 name: format!("Meta/arch10_amanamu_blocker_light/{rl}"),
                 item_class: "Wand".to_owned(),
                 pool: p,
+                config: cfg.clone(),
+                is_focused_fixture: true,
+            });
+        }
+
+        // Archetype 10b (Focused): Amanamu temporary blocker sharing an `exclusion_group` with a
+        // still-missing goal prefix (Chaos Damage), started from a bought 3-suffix Rare.
+        for (tag, variant) in [
+            ("profit", OverlapVariant::Profit),
+            ("unprofit", OverlapVariant::Unprofit),
+            ("frac", OverlapVariant::FracSuffix),
+        ] {
+            out.push(CraftProblem {
+                name: format!("Meta/arch10b_overlap_{tag}/{rl}"),
+                item_class: "Wand".to_owned(),
+                pool: chaos_wand_overlap_pool(variant, regime.scales().1),
                 config: cfg.clone(),
                 is_focused_fixture: true,
             });
@@ -3099,7 +3406,8 @@ fn eval_one_ab(
     let mut cfg = prob.config.clone();
     cfg.max_states = bench_states;
     cfg.max_outcomes = 6_000_000;
-    cfg.max_build_ms = 15_000;
+    // Unlimited wall clock so ON/OFF compare purely at the same state budget.
+    cfg.max_build_ms = 0;
     cfg.use_neural_guide = use_neural;
 
     let t0 = Instant::now();
@@ -3122,6 +3430,56 @@ fn eval_one_ab(
         scored: built.neural_stats.states_scored,
         reranks: built.neural_stats.fringe_reranks,
     })
+}
+
+/// Feature-collision diagnostic: groups bit-identical feature vectors across all splits and counts
+/// groups whose exact `V*` targets disagree by `|dV_log| > 0.1` (unlearnable from 96 inputs),
+/// overall and restricted to states holding a Desecrated affix (`features[21]`).
+fn print_feature_collisions(
+    train: &[TrainingSample],
+    val: &[TrainingSample],
+    test: &[TrainingSample],
+) {
+    let mut groups: std::collections::HashMap<[u32; CRAFT_NET_INPUT_DIM], (f32, f32, usize)> =
+        std::collections::HashMap::new();
+    for s in train.iter().chain(val).chain(test) {
+        let mut key = [0u32; CRAFT_NET_INPUT_DIM];
+        for (dst, &v) in key.iter_mut().zip(s.features.iter()) {
+            *dst = v.to_bits();
+        }
+        let e = groups
+            .entry(key)
+            .or_insert((s.target_v_log, s.target_v_log, 0));
+        e.0 = e.0.min(s.target_v_log);
+        e.1 = e.1.max(s.target_v_log);
+        e.2 += 1;
+    }
+    let (mut all_s, mut all_c, mut des_s, mut des_c) = (0usize, 0usize, 0usize, 0usize);
+    for (key, &(lo, hi, n)) in &groups {
+        let collide = hi - lo > 0.1;
+        all_s += n;
+        if collide {
+            all_c += n;
+        }
+        if f32::from_bits(key[21]) > 0.5 {
+            des_s += n;
+            if collide {
+                des_c += n;
+            }
+        }
+    }
+    let pct = |c: usize, n: usize| {
+        if n == 0 {
+            0.0
+        } else {
+            100.0 * c as f64 / n as f64
+        }
+    };
+    println!(
+        "[diag] feature collisions |dV_log|>0.1 (rows in conflicting groups): all={all_c}/{all_s} ({:.2}%) any_desecrated={des_c}/{des_s} ({:.2}%)",
+        pct(all_c, all_s),
+        pct(des_c, des_s)
+    );
 }
 
 fn benchmark_single_inference_ns(net: &CraftNet, samples: &[TrainingSample]) -> f64 {
@@ -3351,6 +3709,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Meta/arch9_whittling".to_owned()
         } else if prefix.starts_with("Meta/arch14_putrefaction") {
             "Meta/arch14_putrefaction".to_owned()
+        } else if prefix.starts_with("Meta/arch10b_overlap") {
+            "Meta/arch10b_overlap".to_owned()
         } else {
             prefix.to_owned()
         };
@@ -3431,6 +3791,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build()?;
+
+    let bench_fixtures = build_focused_bench_fixtures(args.max_states);
+    if args.bench_only {
+        if let Some(ref w) = args.weights_path {
+            let net = CraftNet::from_bytes(&std::fs::read(w)?)?;
+            let _ = CraftNet::set_runtime_override(net);
+            println!("[train_craft_net] Bench weights: {}", w.display());
+        } else {
+            println!("[train_craft_net] Bench weights: embedded asset");
+        }
+        let bench = bench_problem_list(&test_problems, &bench_fixtures, args.quick);
+        run_ab_bench(&bench, args.bench_states, args.bench_csv.as_deref())?;
+        let diag_probs = overlap_diag_problems([
+            &train_problems,
+            &val_problems,
+            &test_problems,
+            &bench_fixtures,
+        ]);
+        pool.install(|| overlap_diag(&diag_probs, args.max_samples_per_problem, args.bench_states));
+        return Ok(());
+    }
 
     // Build a weight-matched focused-pool approximation for offline Steam training/validation so
     // every training MDP expands 100% completely (`fully_expanded == true`, exact Bellman `V*(s)`
@@ -3704,6 +4085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if train_samples.is_empty() {
         return Err("Zero exact non-truncated training samples extracted".into());
     }
+    print_feature_collisions(&train_samples, &val_samples, &test_samples);
 
     let train_cfg = TrainConfig {
         epochs: args.epochs,
@@ -3783,17 +4165,126 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install freshly trained weights in-process for immediate A/B unseen Held-Out Steam benchmark.
     let _ = CraftNet::set_runtime_override(trained_net);
 
-    let steam_test: Vec<&CraftProblem> = test_problems
+    let bench = bench_problem_list(&test_problems, &bench_fixtures, args.quick);
+    run_ab_bench(&bench, args.bench_states, args.bench_csv.as_deref())?;
+    let diag_probs = overlap_diag_problems([
+        &train_problems,
+        &val_problems,
+        &test_problems,
+        &bench_fixtures,
+    ]);
+    pool.install(|| overlap_diag(&diag_probs, args.max_samples_per_problem, args.bench_states));
+    Ok(())
+}
+
+/// Fixed A/B benchmark set: first `6`/`12` held-out Steam problems (deterministic goal-signature
+/// split), every held-out focused fixture, and the dedicated out-of-split bench fixtures.
+fn bench_problem_list<'a>(
+    test_problems: &'a [CraftProblem],
+    bench_fixtures: &'a [CraftProblem],
+    quick: bool,
+) -> Vec<&'a CraftProblem> {
+    let bench_limit = if quick { 6 } else { 12 };
+    let mut out: Vec<&CraftProblem> = test_problems
         .iter()
         .filter(|p| !p.is_focused_fixture)
+        .take(bench_limit)
         .collect();
-    let bench_limit = if args.quick { 6 } else { 12 };
-    let bench_slice = &steam_test[..steam_test.len().min(bench_limit)];
+    out.extend(test_problems.iter().filter(|p| p.is_focused_fixture));
+    out.extend(bench_fixtures.iter());
+    out
+}
+
+fn overlap_diag_problems(lists: [&[CraftProblem]; 4]) -> Vec<&CraftProblem> {
+    lists
+        .into_iter()
+        .flatten()
+        .filter(|p| p.name.contains("arch10b") || p.name.starts_with("Bench/"))
+        .collect()
+}
+
+/// Exact label yield + active-net value MAE split by Desecrated-affix presence (pre/post blocker
+/// strip) for Amanamu-overlap problems, plus the neural-guided policy chain on `Bench/` fixtures.
+fn overlap_diag(probs: &[&CraftProblem], max_samples: usize, bench_states: usize) {
+    let Some(net) = CraftNet::active() else {
+        println!("[diag] no active CraftNet");
+        return;
+    };
+    let lines: Vec<String> = probs
+        .par_iter()
+        .map(|p| {
+            let samples = extract_training_samples(&p.pool, &p.config, max_samples).unwrap_or_default();
+            let (mut n_pre, mut err_pre, mut n_post, mut err_post) = (0usize, 0.0f64, 0usize, 0.0f64);
+            for s in &samples {
+                let err = f64::from((net.infer_v_log(&s.features) - s.target_v_log).abs());
+                if s.features[21] > 0.5 {
+                    n_pre += 1;
+                    err_pre += err;
+                } else {
+                    n_post += 1;
+                    err_post += err;
+                }
+            }
+            let mae = |e: f64, n: usize| if n == 0 { f64::NAN } else { e / n as f64 };
+            let mut line = format!(
+                "[diag] {:<48} samples={:>4} any_desecrated={n_pre:>4} (mae={:.4}) no_desecrated={n_post:>4} (mae={:.4})",
+                p.name,
+                samples.len(),
+                mae(err_pre, n_pre),
+                mae(err_post, n_post)
+            );
+            if p.name.starts_with("Bench/") {
+                let mut cfg = p.config.clone();
+                cfg.max_states = bench_states;
+                cfg.max_build_ms = 0;
+                cfg.use_neural_guide = true;
+                match solve_wand_craft(&p.pool, &cfg) {
+                    Ok(rep) => {
+                        if let Some(st) = rep.strategies.first() {
+                            // Golden path only: Amanamu blocker must precede the Light strip.
+                            let ids: Vec<&str> = st
+                                .plan_steps
+                                .iter()
+                                .filter(|s| !s.is_recovery)
+                                .map(|s| s.action_id.as_str())
+                                .collect();
+                            let ama_at = ids.iter().position(|id| id.contains("amanamu"));
+                            let light_at = ids.iter().rposition(|id| *id == "light_annul");
+                            let ama = ama_at.is_some();
+                            let light = light_at.is_some();
+                            let chain = matches!((ama_at, light_at), (Some(a), Some(l)) if a < l);
+                            let _ = write!(
+                                line,
+                                " | guided@{bench_states}: cost={:.2} amanamu={ama} light_annul={light} chain={chain}",
+                                st.expected_cost
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = write!(line, " | guided solve error: {e}");
+                    }
+                }
+            }
+            line
+        })
+        .collect();
+    for l in lines {
+        println!("{l}");
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_ab_bench(
+    bench_slice: &[&CraftProblem],
+    bench_states: usize,
+    csv_path: Option<&Path>,
+) -> std::io::Result<()> {
     println!(
-        "\n[train_craft_net] Full Steam A/B Unseen Held-Out Benchmark ({}/{} Steam test problems, max_states={}):",
-        bench_slice.len(),
-        steam_test.len(),
-        args.bench_states
+        "\n[train_craft_net] A/B Held-Out Benchmark ({} problems, max_states={bench_states}, max_build_ms=0):",
+        bench_slice.len()
+    );
+    let mut csv = String::from(
+        "name,budget,off_status,off_states,off_ms,off_u,off_gap,off_trunc,on_status,on_states,on_ms,on_u,on_gap,on_trunc\n",
     );
     println!(
         "{:<40} | {:>13} | {:>11} | {:>15} | {:>15} | {:>17} | {:>5} | {:>7}/{:<4}",
@@ -3825,8 +4316,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for &prob in bench_slice {
         let short_name: String = prob.name.chars().take(40).collect();
-        let res_off = eval_one_ab(prob, args.bench_states, false);
-        let res_on = eval_one_ab(prob, args.bench_states, true);
+        let res_off = eval_one_ab(prob, bench_states, false);
+        let res_on = eval_one_ab(prob, bench_states, true);
+        // One row per problem, even for failed sides, so one-sided losses stay visible.
+        let side = |r: &Result<AbEvalOutcome, String>| match r {
+            Ok(v) => format!(
+                "ok,{},{},{},{},{}",
+                v.states,
+                v.ms,
+                v.u_val,
+                v.gap.unwrap_or(f64::NAN),
+                v.truncated
+            ),
+            Err(_) => "err,0,0,inf,NaN,true".to_owned(),
+        };
+        let _ = writeln!(
+            csv,
+            "{},{bench_states},{},{}",
+            prob.name.replace(',', ";"),
+            side(&res_off),
+            side(&res_on)
+        );
         match (res_off, res_on) {
             (Ok(off), Ok(on)) => {
                 solved_pairs += 1;
@@ -3908,6 +4418,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sum_u_on,
         tr_tot_str
     );
-
+    if let Some(path) = csv_path {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(csv.as_bytes())?;
+        println!("[train_craft_net] Wrote A/B rows to {}", path.display());
+    }
     Ok(())
 }
