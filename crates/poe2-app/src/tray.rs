@@ -7,12 +7,15 @@ mod win_tray {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
+    use poe2_core::{OverlayAnnotation, ScreenRect};
+    use poe2_vision::{SingleShotCapture as _, WindowsSingleShotCapture, foreground_poe2_window};
     use windows_sys::Win32::Foundation::{
-        ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        CloseHandle, ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -24,8 +27,13 @@ mod win_tray {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetDoubleClickTime, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        GetAsyncKeyState, GetDoubleClickTime, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        VK_CONTROL, VK_ESCAPE, VK_F12, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+        VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -33,43 +41,80 @@ mod win_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-        GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, PeekMessageW,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLIPBOARDUPDATE,
-        WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HICON,
+        ICONINFO, IsIconic, IsWindow, KillTimer, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
+        PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
+        WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
-    use crate::hotkey::{HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeySpec, PrepareOutcome};
+    use crate::hotkey::{
+        HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeySlot, HotkeySpec, PrepareOutcome,
+    };
+    use crate::overlay::OverlayWindow;
     use crate::portable::detect_steam_poe2_dir;
-    use crate::server::{AppState, SseMessage};
+    use crate::server::{AppState, OverlayActionDto, SseMessage};
     use crate::win_hooks::open_url_in_browser;
 
     const CF_UNICODETEXT: u32 = 13;
-    const HOTKEY_SCAN_ID_A: i32 = 0x2042;
-    const HOTKEY_SCAN_ID_B: i32 = 0x2043;
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_APP_HOTKEY_CMD: u32 = WM_APP + 2;
+    const WM_APP_OVERLAY_UPDATE: u32 = WM_APP + 3;
+    const WM_APP_OVERLAY_HIDE: u32 = WM_APP + 4;
+    const TIMER_FOCUS_WATCH: usize = 1;
+    const TIMER_CAPTURE_RESUME: usize = 2;
+    const TIMER_CAPTURE_POLL: usize = 3;
+    const FOCUS_WATCH_INTERVAL_MS: u32 = 50;
+    const CAPTURE_PAUSE_TIMEOUT_MS: u32 = 15_000;
+    const CAPTURE_POLL_INTERVAL_MS: u32 = 25;
+    const DISMISS_VKS: [u16; 6] = [
+        VK_ESCAPE,
+        VK_LBUTTON,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+    ];
     const TRAY_UID: u32 = 1;
     const CMD_OPEN: usize = 1001;
     const CMD_DUMP: usize = 1002;
     const CMD_EXIT: usize = 1003;
+    const CMD_HIDE_OVERLAY: usize = 1004;
+    const CMD_REFRESH_OVERLAY_PRICES: usize = 1005;
     // Strictly exceeds SQLite's 5s busy_timeout so an in-flight Commit/Abort can finish cleanly.
     const SHUTDOWN_STAGE_WAIT: Duration = Duration::from_secs(7);
 
     // Minimum fallback debounce floor when querying Windows' `GetDoubleClickTime()`.
     const MIN_OPEN_DEBOUNCE_MS: u64 = 500;
 
+    struct OverlayUpdatePayload {
+        scan_gen: u64,
+        target_hwnd: isize,
+        client_rect_screen: ScreenRect,
+        annotations: Vec<OverlayAnnotation>,
+    }
+
     #[allow(clippy::struct_excessive_bools)]
     struct TrayWndState {
         cmd_rx: mpsc::Receiver<HotkeyCommand>,
-        active_hotkey: Option<(i32, HotkeySpec)>,
-        staged_id: Option<i32>,
+        active_hotkeys: [Option<(i32, HotkeySpec)>; 3],
+        staged_ids: [Option<i32>; 3],
+        capture_paused: bool,
+        capture_prev_keys: [bool; 256],
         shutting_down: bool,
         state: Arc<AppState>,
         launch_url: String,
         scan_in_progress: Arc<AtomicBool>,
+        overlay: Option<OverlayWindow>,
+        overlay_tx: mpsc::Sender<OverlayUpdatePayload>,
+        overlay_rx: mpsc::Receiver<OverlayUpdatePayload>,
+        overlay_scan_in_progress: Arc<AtomicBool>,
+        overlay_scan_gen: Arc<AtomicU64>,
+        last_overlay_rect: Option<ScreenRect>,
+        last_overlay_hwnd: Option<isize>,
+        dismiss_key_down: [bool; 6],
         menu_open: bool,
         last_open_at: Option<Instant>,
         suppress_next_lbutton_up: bool,
@@ -107,6 +152,112 @@ mod win_tray {
         }
     }
 
+    struct ProcessHandleGuard(HANDLE);
+
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Closes the Win32 process handle acquired from `OpenProcess`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_tracked_window_open_and_visible(raw_hwnd: isize) -> bool {
+        if raw_hwnd == 0 {
+            return false;
+        }
+        let target = raw_hwnd as HWND;
+        // SAFETY: Read-only Win32 queries checking that the tracked PoE 2 window still exists
+        // and is not minimized; safe for any HWND value.
+        unsafe { IsWindow(target) != 0 && IsIconic(target) == 0 }
+    }
+
+    fn is_foreground_snipping_tool() -> bool {
+        // SAFETY: Read-only query returning the current foreground window handle.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+
+        let mut pid: u32 = 0;
+        // SAFETY: Read-only query writing the owning PID of `fg` into our stack `u32`.
+        unsafe {
+            let _ = GetWindowThreadProcessId(fg, &raw mut pid);
+        }
+        if pid != 0 {
+            // SAFETY: Requests minimal read-only query permission; `ProcessHandleGuard` guarantees
+            // `CloseHandle` on every exit path.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !handle.is_null() {
+                let _guard = ProcessHandleGuard(handle);
+                let mut buf = [0u16; 512];
+                let mut len = u32::try_from(buf.len()).unwrap_or(512);
+                // SAFETY: `buf` is a valid writable UTF-16 buffer of length `len` for `handle`.
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len) != 0
+                };
+                if ok && len > 0 {
+                    let used = usize::try_from(len).unwrap_or(buf.len()).min(buf.len());
+                    let path = String::from_utf16_lossy(&buf[..used]);
+                    // Trust the resolved executable path unconditionally; never fall through to
+                    // window title matching for browsers or editors.
+                    return super::is_snipping_tool_foreground(Some(&path), None);
+                }
+            }
+        }
+
+        let mut title_buf = [0u16; 256];
+        // SAFETY: `title_buf` is a valid writable UTF-16 buffer of capacity 256 code units.
+        let written = unsafe { GetWindowTextW(fg, title_buf.as_mut_ptr(), 256) };
+        if written > 0 {
+            let used = usize::try_from(written).unwrap_or(0).min(title_buf.len());
+            let title = String::from_utf16_lossy(&title_buf[..used]);
+            return super::is_snipping_tool_foreground(None, Some(&title));
+        }
+
+        false
+    }
+
+    fn handle_focus_watch_timer(hwnd: HWND, st: &mut TrayWndState) {
+        if let Some(tracked_hwnd) = st.last_overlay_hwnd
+            && !is_tracked_window_open_and_visible(tracked_hwnd)
+        {
+            hide_overlay_on_thread(hwnd, st);
+            return;
+        }
+        match foreground_poe2_window() {
+            None => {
+                if is_foreground_snipping_tool() {
+                    st.dismiss_key_down = snapshot_dismiss_keys();
+                } else if st.state.current_settings().overlay.hide_on_focus_loss {
+                    hide_overlay_on_thread(hwnd, st);
+                } else {
+                    st.dismiss_key_down = snapshot_dismiss_keys();
+                }
+            }
+            Some(win) => {
+                let moved_or_resized = st.last_overlay_hwnd != Some(win.hwnd_isize)
+                    || st.last_overlay_rect != Some(win.client_rect_screen);
+                if moved_or_resized && st.state.current_settings().overlay.hide_on_focus_loss {
+                    hide_overlay_on_thread(hwnd, st);
+                } else {
+                    let now_down = snapshot_dismiss_keys();
+                    let rising = now_down
+                        .iter()
+                        .zip(st.dismiss_key_down.iter())
+                        .any(|(&cur, &prev)| cur && !prev);
+                    st.dismiss_key_down = now_down;
+                    if rising {
+                        hide_overlay_on_thread(hwnd, st);
+                    }
+                }
+            }
+        }
+    }
+
     /// Wakes the tray window's `WndProc` to process queued hotkey commands immediately, even while
     /// a modal Win32 popup menu (`TrackPopupMenu`) is open.
     pub fn notify_hotkey_command(raw_hwnd: isize) {
@@ -133,6 +284,18 @@ mod win_tray {
         }
     }
 
+    /// Posts `WM_APP_OVERLAY_HIDE` to hide any visible overlay window on the owning Win32 thread.
+    pub fn notify_overlay_hide(raw_hwnd: isize) {
+        if raw_hwnd == 0 {
+            return;
+        }
+        let hwnd = raw_hwnd as HWND;
+        // SAFETY: `PostMessageW` is thread-safe and harmless if `hwnd` is concurrently destroyed.
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_OVERLAY_HIDE, 0, 0);
+        }
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
@@ -155,29 +318,274 @@ mod win_tray {
         }
     }
 
+    fn is_vk_down(vk: u16) -> bool {
+        // SAFETY: Passive read of current key/button state; never injects input or installs hooks.
+        let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+        (state as u16 & 0x8000) != 0
+    }
+
+    fn snapshot_dismiss_keys() -> [bool; 6] {
+        let mut down = [false; 6];
+        for (slot, &vk) in down.iter_mut().zip(DISMISS_VKS.iter()) {
+            *slot = is_vk_down(vk);
+        }
+        down
+    }
+
+    fn snapshot_capture_keys() -> [bool; 256] {
+        let mut down = [false; 256];
+        down[usize::from(VK_ESCAPE)] = is_vk_down(VK_ESCAPE);
+        down[usize::from(VK_F12)] = is_vk_down(VK_F12);
+        for &vk in super::CAPTURE_PRIMARY_VKS {
+            down[usize::from(vk)] = is_vk_down(vk);
+        }
+        down
+    }
+
+    fn next_free_win32_id(slot: HotkeySlot, st: &TrayWndState) -> i32 {
+        let in_use = |id: i32| {
+            st.active_hotkeys
+                .iter()
+                .flatten()
+                .any(|(cur_id, _)| *cur_id == id)
+                || st.staged_ids.iter().flatten().any(|cur_id| *cur_id == id)
+        };
+        let (id_a, id_b) = slot.win32_id_pair();
+        for cand in [id_a, id_b] {
+            if !in_use(cand) {
+                return cand;
+            }
+        }
+        for cand in HotkeySlot::ALL_WIN32_IDS {
+            if !in_use(cand) {
+                return cand;
+            }
+        }
+        id_a
+    }
+
+    fn pause_hotkeys_for_capture(hwnd: HWND, st: &mut TrayWndState) {
+        if st.shutting_down || hwnd.is_null() {
+            return;
+        }
+        if !st.capture_paused {
+            st.capture_paused = true;
+            for (active_id, _) in st.active_hotkeys.iter().flatten() {
+                // SAFETY: Temporarily unregisters our own hotkey ID while browser captures a new chord.
+                let _ = unsafe { UnregisterHotKey(hwnd, *active_id) };
+            }
+        }
+        st.capture_prev_keys = snapshot_capture_keys();
+        // SAFETY: Arms/refreshes 15s failsafe auto-resume timer and 25ms passive capture poll timer
+        // owned by `hwnd` (active ONLY while browser capture mode is open).
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_CAPTURE_RESUME, CAPTURE_PAUSE_TIMEOUT_MS, None);
+            let _ = SetTimer(hwnd, TIMER_CAPTURE_POLL, CAPTURE_POLL_INTERVAL_MS, None);
+        }
+    }
+
+    fn resume_hotkeys_from_capture_pause(hwnd: HWND, st: &mut TrayWndState) {
+        if !st.capture_paused {
+            return;
+        }
+        st.capture_paused = false;
+        st.capture_prev_keys = [false; 256];
+        if !hwnd.is_null() {
+            // SAFETY: Stops the capture-pause auto-resume and passive capture poll timers owned by `hwnd`.
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_CAPTURE_RESUME);
+                let _ = KillTimer(hwnd, TIMER_CAPTURE_POLL);
+            }
+        }
+        if st.shutting_down || hwnd.is_null() {
+            return;
+        }
+        for slot in HotkeySlot::ALL {
+            let idx = slot.index();
+            if let Some((id, spec)) = st.active_hotkeys[idx].clone() {
+                match try_register_hotkey(hwnd, id, &spec) {
+                    Ok(()) => {
+                        st.state.update_hotkey_slot_status(slot, true, None);
+                    }
+                    Err(HotkeyBindError::AlreadyTaken) => {
+                        st.active_hotkeys[idx] = None;
+                        let msg = format!(
+                            "Комбинация {} уже занята другим приложением Windows. Выберите другую горячую клавишу.",
+                            spec.canonical()
+                        );
+                        st.state.update_hotkey_slot_status(slot, false, Some(msg));
+                    }
+                    Err(HotkeyBindError::OsError(code)) => {
+                        st.active_hotkeys[idx] = None;
+                        let msg = format!(
+                            "Не удалось зарегистрировать хоткей {} (код Windows {code}).",
+                            spec.canonical()
+                        );
+                        st.state.update_hotkey_slot_status(slot, false, Some(msg));
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_capture_poll_timer(hwnd: HWND, st: &mut TrayWndState) {
+        if !st.capture_paused || st.shutting_down {
+            return;
+        }
+
+        let esc_down = is_vk_down(VK_ESCAPE);
+        let esc_rising = esc_down && !st.capture_prev_keys[usize::from(VK_ESCAPE)];
+        st.capture_prev_keys[usize::from(VK_ESCAPE)] = esc_down;
+        if esc_rising {
+            resume_hotkeys_from_capture_pause(hwnd, st);
+            st.state.emit_hotkey_captured(None, true, None);
+            return;
+        }
+
+        let f12_down = is_vk_down(VK_F12);
+        let f12_rising = f12_down && !st.capture_prev_keys[usize::from(VK_F12)];
+        st.capture_prev_keys[usize::from(VK_F12)] = f12_down;
+        if f12_rising {
+            resume_hotkeys_from_capture_pause(hwnd, st);
+            st.state.emit_hotkey_captured(
+                None,
+                false,
+                Some(
+                    "Клавиша F12 зарезервирована Windows для отладчика и не может использоваться."
+                        .to_owned(),
+                ),
+            );
+            return;
+        }
+
+        let ctrl = is_vk_down(VK_CONTROL);
+        let alt = is_vk_down(VK_MENU);
+        let shift = is_vk_down(VK_SHIFT);
+        let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
+
+        let mut captured_vk: Option<u16> = None;
+        for &vk in super::CAPTURE_PRIMARY_VKS {
+            let idx = usize::from(vk);
+            let cur = is_vk_down(vk);
+            let rising = cur && !st.capture_prev_keys[idx];
+            st.capture_prev_keys[idx] = cur;
+            if rising && captured_vk.is_none() {
+                captured_vk = Some(vk);
+            }
+        }
+
+        if let Some(vk) = captured_vk {
+            resume_hotkeys_from_capture_pause(hwnd, st);
+            match super::build_captured_combo(vk, ctrl, alt, shift, win) {
+                Ok(combo) => st.state.emit_hotkey_captured(Some(combo), false, None),
+                Err(err) => st.state.emit_hotkey_captured(None, false, Some(err)),
+            }
+        }
+    }
+
+    fn handle_commit_batch(
+        hwnd: HWND,
+        updates: Vec<(HotkeySlot, Option<i32>, HotkeySpec)>,
+        st: &mut TrayWndState,
+    ) -> Result<(), HotkeyBindError> {
+        resume_hotkeys_from_capture_pause(hwnd, st);
+        let mut old_active = std::mem::take(&mut st.active_hotkeys);
+        let mut new_active: [Option<(i32, HotkeySpec)>; 3] = [None, None, None];
+        let mut updated_mask = [false; 3];
+        for &(slot, _, _) in &updates {
+            updated_mask[slot.index()] = true;
+        }
+        for idx in 0..3 {
+            if !updated_mask[idx] {
+                new_active[idx] = old_active[idx].take();
+            }
+        }
+        let mut first_err: Option<HotkeyBindError> = None;
+        for (slot, new_id, spec) in updates {
+            let idx = slot.index();
+            if let Some(id) = new_id {
+                new_active[idx] = Some((id, spec));
+                if st.staged_ids[idx] == Some(id) {
+                    st.staged_ids[idx] = None;
+                }
+            } else if let Some((existing_id, _)) = old_active.iter_mut().find_map(|entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|(_, cur)| cur == &spec)
+                    .then(|| entry.take())
+                    .flatten()
+            }) {
+                // Atomic zero-unregister transfer of our existing Win32 registration ID!
+                new_active[idx] = Some((existing_id, spec));
+            } else {
+                // Fallback if slot was previously inactive.
+                let used = |id: i32| {
+                    new_active.iter().flatten().any(|(c, _)| *c == id)
+                        || old_active.iter().flatten().any(|(c, _)| *c == id)
+                        || st.staged_ids.iter().flatten().any(|c| *c == id)
+                };
+                let cand = HotkeySlot::ALL_WIN32_IDS
+                    .into_iter()
+                    .find(|&id| !used(id))
+                    .unwrap_or_else(|| slot.win32_id_pair().0);
+                match try_register_hotkey(hwnd, cand, &spec) {
+                    Ok(()) => new_active[idx] = Some((cand, spec)),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        for (superseded_id, _) in old_active.into_iter().flatten() {
+            // SAFETY: Unregisters superseded hotkey IDs no longer assigned to any slot.
+            let _ = unsafe { UnregisterHotKey(hwnd, superseded_id) };
+        }
+        st.active_hotkeys = new_active;
+        first_err.map_or(Ok(()), Err)
+    }
+
     fn handle_hotkey_command(hwnd: HWND, cmd: HotkeyCommand, st: &mut TrayWndState) {
         match cmd {
-            HotkeyCommand::Prepare { spec, reply } => {
+            HotkeyCommand::SetCapturePause { active, reply } => {
+                if active {
+                    pause_hotkeys_for_capture(hwnd, st);
+                } else {
+                    resume_hotkeys_from_capture_pause(hwnd, st);
+                }
+                let _ = reply.send(());
+            }
+            HotkeyCommand::Prepare { slot, spec, reply } => {
                 if st.shutting_down {
                     // Reject new Prepare requests during teardown by dropping `reply`.
                     drop(reply);
                     return;
                 }
-                if st
-                    .active_hotkey
+                resume_hotkeys_from_capture_pause(hwnd, st);
+                let idx = slot.index();
+                if st.active_hotkeys[idx]
                     .as_ref()
                     .is_some_and(|(_, cur)| cur == &spec)
                 {
                     let _ = reply.send(Ok(PrepareOutcome::AlreadyActive));
                     return;
                 }
-                let next_id = match st.active_hotkey {
-                    Some((HOTKEY_SCAN_ID_A, _)) => HOTKEY_SCAN_ID_B,
-                    _ => HOTKEY_SCAN_ID_A,
-                };
+                let owned_by_other =
+                    st.active_hotkeys
+                        .iter()
+                        .enumerate()
+                        .any(|(other_idx, entry)| {
+                            other_idx != idx && entry.as_ref().is_some_and(|(_, cur)| cur == &spec)
+                        });
+                if owned_by_other {
+                    let _ = reply.send(Ok(PrepareOutcome::OwnedByOtherSlot));
+                    return;
+                }
+                let next_id = next_free_win32_id(slot, st);
                 match try_register_hotkey(hwnd, next_id, &spec) {
                     Ok(()) => {
-                        st.staged_id = Some(next_id);
+                        st.staged_ids[idx] = Some(next_id);
                         let _ = reply.send(Ok(PrepareOutcome::Registered(next_id)));
                     }
                     Err(err) => {
@@ -186,26 +594,28 @@ mod win_tray {
                 }
             }
             HotkeyCommand::Commit {
+                slot,
                 new_id,
                 spec,
                 reply,
             } => {
-                if let Some((old_id, _)) = st.active_hotkey.replace((new_id, spec))
-                    && old_id != new_id
-                {
-                    // SAFETY: Unregisters the superseded hotkey ID owned by `hwnd`.
-                    let _ = unsafe { UnregisterHotKey(hwnd, old_id) };
-                }
-                if st.staged_id == Some(new_id) {
-                    st.staged_id = None;
-                }
-                let _ = reply.send(());
+                let res = handle_commit_batch(hwnd, vec![(slot, new_id, spec)], st);
+                let _ = reply.send(res);
             }
-            HotkeyCommand::Abort { new_id, reply } => {
+            HotkeyCommand::CommitBatch { updates, reply } => {
+                let res = handle_commit_batch(hwnd, updates, st);
+                let _ = reply.send(res);
+            }
+            HotkeyCommand::Abort {
+                slot,
+                new_id,
+                reply,
+            } => {
                 // SAFETY: Rolls back the staged hotkey ID owned by `hwnd` without touching active.
                 let _ = unsafe { UnregisterHotKey(hwnd, new_id) };
-                if st.staged_id == Some(new_id) {
-                    st.staged_id = None;
+                let idx = slot.index();
+                if st.staged_ids[idx] == Some(new_id) {
+                    st.staged_ids[idx] = None;
                 }
                 let _ = reply.send(());
             }
@@ -342,9 +752,19 @@ mod win_tray {
                 return 0;
             }
             let open_lbl = to_wide_null("Открыть крафтер");
+            let hide_overlay_lbl = to_wide_null("Скрыть оверлей");
+            let refresh_overlay_lbl = to_wide_null("Обновить цены оверлея");
             let dump_lbl = to_wide_null("Обновить дамп PoE 2");
             let exit_lbl = to_wide_null("Выход");
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, open_lbl.as_ptr());
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_OVERLAY, hide_overlay_lbl.as_ptr());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_REFRESH_OVERLAY_PRICES,
+                refresh_overlay_lbl.as_ptr(),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_DUMP, dump_lbl.as_ptr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_lbl.as_ptr());
@@ -379,6 +799,138 @@ mod win_tray {
                     .send(SseMessage::ClipboardItem(Box::new(parsed)));
             }
         }
+    }
+
+    fn hide_overlay_on_thread(hwnd: HWND, st: &mut TrayWndState) {
+        st.overlay_scan_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(overlay) = st.overlay.as_mut() {
+            overlay.hide();
+        }
+        st.last_overlay_rect = None;
+        st.last_overlay_hwnd = None;
+        st.dismiss_key_down = [false; 6];
+        if !hwnd.is_null() {
+            // SAFETY: Stops the optional focus-watch timer owned by `hwnd`.
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_FOCUS_WATCH);
+            }
+        }
+    }
+
+    fn drain_overlay_updates(hwnd: HWND, st: &mut TrayWndState) {
+        let mut latest: Option<OverlayUpdatePayload> = None;
+        while let Ok(payload) = st.overlay_rx.try_recv() {
+            latest = Some(payload);
+        }
+        let Some(payload) = latest else {
+            return;
+        };
+        if payload.scan_gen != st.overlay_scan_gen.load(Ordering::Acquire) {
+            return;
+        }
+        if payload.annotations.is_empty() {
+            hide_overlay_on_thread(hwnd, st);
+            return;
+        }
+        let updated_visible = match st.overlay.as_mut() {
+            Some(ov) => match ov.update(payload.client_rect_screen, &payload.annotations) {
+                Ok(()) => ov.is_visible(),
+                Err(err) => {
+                    eprintln!("[poe2-craft] overlay update failed: {err}");
+                    false
+                }
+            },
+            None => false,
+        };
+        if updated_visible {
+            let timer_armed = if hwnd.is_null() {
+                false
+            } else {
+                // SAFETY: Arms 50ms passive dismiss/focus-watch timer ONLY while overlay is visible.
+                unsafe { SetTimer(hwnd, TIMER_FOCUS_WATCH, FOCUS_WATCH_INTERVAL_MS, None) != 0 }
+            };
+            if timer_armed {
+                st.last_overlay_rect = Some(payload.client_rect_screen);
+                st.last_overlay_hwnd = Some(payload.target_hwnd);
+                st.dismiss_key_down = snapshot_dismiss_keys();
+            } else {
+                eprintln!(
+                    "[poe2-craft] failed to arm TIMER_FOCUS_WATCH; hiding overlay to avoid orphaned topmost window"
+                );
+                hide_overlay_on_thread(hwnd, st);
+            }
+        } else {
+            hide_overlay_on_thread(hwnd, st);
+        }
+    }
+
+    fn spawn_overlay_scan_with_guard(
+        raw_hwnd: isize,
+        state: &Arc<AppState>,
+        guard: ScanInFlightGuard,
+        my_gen: u64,
+        scan_gen: &Arc<AtomicU64>,
+        overlay_tx: &mpsc::Sender<OverlayUpdatePayload>,
+    ) {
+        let state = Arc::clone(state);
+        let gen_ref = Arc::clone(scan_gen);
+        let tx = overlay_tx.clone();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let Some(win) = foreground_poe2_window() else {
+                return;
+            };
+            let settings = state.current_settings();
+            if !settings.modules.expedition
+                && !settings.modules.ritual
+                && !settings.modules.essence_vaal
+            {
+                return;
+            }
+            if state.overlay_runtime.needs_refresh() {
+                state.trigger_overlay_market_refresh(settings.league.clone(), true, true);
+            }
+            let frame = match WindowsSingleShotCapture::new().capture_once() {
+                Ok(frame) => frame,
+                Err(err) => {
+                    eprintln!("[poe2-craft] overlay capture_once failed: {err}");
+                    return;
+                }
+            };
+            let Some(scan) = state.overlay_runtime.analyze_frame(&frame, &settings) else {
+                return;
+            };
+            if gen_ref.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let Some(current_win) = foreground_poe2_window() else {
+                return;
+            };
+            if current_win.hwnd_isize != win.hwnd_isize
+                || (
+                    current_win.client_rect_screen.width,
+                    current_win.client_rect_screen.height,
+                ) != (frame.width, frame.height)
+            {
+                return;
+            }
+            if tx
+                .send(OverlayUpdatePayload {
+                    scan_gen: my_gen,
+                    target_hwnd: current_win.hwnd_isize,
+                    client_rect_screen: current_win.client_rect_screen,
+                    annotations: scan.annotations,
+                })
+                .is_ok()
+                && raw_hwnd != 0
+            {
+                let hwnd = raw_hwnd as HWND;
+                // SAFETY: `PostMessageW` wakes the Win32 thread to render the ready overlay frame.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_OVERLAY_UPDATE, 0, 0);
+                }
+            }
+        });
     }
 
     fn trigger_hotkey_scan(state: &Arc<AppState>, scan_in_progress: &Arc<AtomicBool>) {
@@ -449,6 +1001,15 @@ mod win_tray {
             }
             match cmd {
                 CMD_OPEN => open_url_in_browser(&url),
+                CMD_HIDE_OVERLAY => {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        hide_overlay_on_thread(hwnd, &mut st);
+                    }
+                }
+                CMD_REFRESH_OVERLAY_PRICES => {
+                    let league = state.current_settings().league;
+                    state.trigger_overlay_market_refresh(league, true, false);
+                }
                 CMD_DUMP => {
                     std::thread::spawn(move || {
                         let path = state
@@ -462,9 +1023,74 @@ mod win_tray {
                     });
                 }
                 CMD_EXIT => {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        hide_overlay_on_thread(hwnd, &mut st);
+                    }
                     state.request_shutdown();
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn handle_wm_hotkey(hwnd: HWND, cell: &RefCell<TrayWndState>, wparam: WPARAM, lparam: LPARAM) {
+        let matched = cell.try_borrow().ok().and_then(|st| {
+            HotkeySlot::ALL.into_iter().find_map(|slot| {
+                let (active_id, spec) = st.active_hotkeys[slot.index()].as_ref()?;
+                (wparam == *active_id as usize && spec.matches_lparam(lparam)).then(|| {
+                    (
+                        slot,
+                        Arc::clone(&st.state),
+                        Arc::clone(&st.scan_in_progress),
+                        Arc::clone(&st.overlay_scan_in_progress),
+                        Arc::clone(&st.overlay_scan_gen),
+                        st.overlay_tx.clone(),
+                    )
+                })
+            })
+        });
+        let Some((slot, state, flag, ov_flag, ov_gen, ov_tx)) = matched else {
+            return;
+        };
+        match slot {
+            HotkeySlot::WalletScan => trigger_hotkey_scan(&state, &flag),
+            HotkeySlot::OverlayScan => {
+                // Acquire scan_in_progress FIRST so a rapid 2nd F7 press never aborts the 1st
+                // in-flight scan by hiding the overlay and bumping overlay_scan_gen.
+                if ov_flag
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let guard = ScanInFlightGuard(Arc::clone(&ov_flag));
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    hide_overlay_on_thread(hwnd, &mut st);
+                }
+                let my_gen = ov_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = state
+                    .events_tx
+                    .send(SseMessage::OverlayAction(OverlayActionDto {
+                        action: "scan".to_owned(),
+                    }));
+                spawn_overlay_scan_with_guard(
+                    hwnd as isize,
+                    &state,
+                    guard,
+                    my_gen,
+                    &ov_gen,
+                    &ov_tx,
+                );
+            }
+            HotkeySlot::OverlayHide => {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    hide_overlay_on_thread(hwnd, &mut st);
+                }
+                let _ = state
+                    .events_tx
+                    .send(SseMessage::OverlayAction(OverlayActionDto {
+                        action: "hide".to_owned(),
+                    }));
             }
         }
     }
@@ -489,6 +1115,40 @@ mod win_tray {
                     }
                     return 0;
                 }
+                WM_APP_OVERLAY_UPDATE => {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        drain_overlay_updates(hwnd, &mut st);
+                    }
+                    return 0;
+                }
+                WM_APP_OVERLAY_HIDE => {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        hide_overlay_on_thread(hwnd, &mut st);
+                    }
+                    return 0;
+                }
+                WM_TIMER => {
+                    if wparam == TIMER_CAPTURE_RESUME
+                        && let Ok(mut st) = cell.try_borrow_mut()
+                    {
+                        resume_hotkeys_from_capture_pause(hwnd, &mut st);
+                        return 0;
+                    }
+                    if wparam == TIMER_CAPTURE_POLL
+                        && let Ok(mut st) = cell.try_borrow_mut()
+                        && st.capture_paused
+                    {
+                        handle_capture_poll_timer(hwnd, &mut st);
+                        return 0;
+                    }
+                    if wparam == TIMER_FOCUS_WATCH
+                        && let Ok(mut st) = cell.try_borrow_mut()
+                        && st.overlay.as_ref().is_some_and(OverlayWindow::is_visible)
+                    {
+                        handle_focus_watch_timer(hwnd, &mut st);
+                    }
+                    return 0;
+                }
                 WM_TRAYICON => {
                     handle_tray_icon_event(hwnd, cell, lparam);
                     return 0;
@@ -501,17 +1161,7 @@ mod win_tray {
                     return 0;
                 }
                 WM_HOTKEY => {
-                    let scan_ctx = cell.try_borrow().ok().and_then(|st| {
-                        let matches_active =
-                            st.active_hotkey.as_ref().is_some_and(|(active_id, spec)| {
-                                wparam == *active_id as usize && spec.matches_lparam(lparam)
-                            });
-                        matches_active
-                            .then(|| (Arc::clone(&st.state), Arc::clone(&st.scan_in_progress)))
-                    });
-                    if let Some((state, flag)) = scan_ctx {
-                        trigger_hotkey_scan(&state, &flag);
-                    }
+                    handle_wm_hotkey(hwnd, cell, wparam, lparam);
                     return 0;
                 }
                 _ => {
@@ -590,14 +1240,26 @@ mod win_tray {
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyCommand>();
+        let (overlay_tx, overlay_rx) = mpsc::channel::<OverlayUpdatePayload>();
+        let overlay = OverlayWindow::new().ok();
         let wnd_state = RefCell::new(TrayWndState {
             cmd_rx,
-            active_hotkey: None,
-            staged_id: None,
+            active_hotkeys: [None, None, None],
+            staged_ids: [None; 3],
+            capture_paused: false,
+            capture_prev_keys: [false; 256],
             shutting_down: false,
             state: Arc::clone(state),
             launch_url: launch_url.to_owned(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
+            overlay,
+            overlay_tx,
+            overlay_rx,
+            overlay_scan_in_progress: Arc::new(AtomicBool::new(false)),
+            overlay_scan_gen: Arc::new(AtomicU64::new(0)),
+            last_overlay_rect: None,
+            last_overlay_hwnd: None,
+            dismiss_key_down: [false; 6],
             menu_open: false,
             last_open_at: None,
             suppress_next_lbutton_up: false,
@@ -620,27 +1282,35 @@ mod win_tray {
                 );
             }
             let bridge = HotkeyBridge::new(cmd_tx, Some(hwnd as isize));
-            let initial_spec = state.current_hotkey_spec();
-            match try_register_hotkey(hwnd, HOTKEY_SCAN_ID_A, &initial_spec) {
-                Ok(()) => {
-                    wnd_state.borrow_mut().active_hotkey = Some((HOTKEY_SCAN_ID_A, initial_spec));
-                    state.attach_tray_hotkey_bridge(bridge, true, None);
-                }
-                Err(HotkeyBindError::AlreadyTaken) => {
-                    let msg = format!(
-                        "Комбинация {} уже занята другим приложением Windows. Выберите другую горячую клавишу.",
-                        initial_spec.canonical()
-                    );
-                    state.attach_tray_hotkey_bridge(bridge, false, Some(msg));
-                }
-                Err(HotkeyBindError::OsError(code)) => {
-                    let msg = format!(
-                        "Не удалось зарегистрировать хоткей {} (код Windows {code}).",
-                        initial_spec.canonical()
-                    );
-                    state.attach_tray_hotkey_bridge(bridge, false, Some(msg));
+            let initial_specs = state.current_hotkey_specs();
+            let mut slot_results: [(bool, Option<String>); 3] =
+                [(false, None), (false, None), (false, None)];
+            for slot in HotkeySlot::ALL {
+                let idx = slot.index();
+                let spec = initial_specs[idx].clone();
+                let id_a = slot.win32_id_pair().0;
+                match try_register_hotkey(hwnd, id_a, &spec) {
+                    Ok(()) => {
+                        wnd_state.borrow_mut().active_hotkeys[idx] = Some((id_a, spec));
+                        slot_results[idx] = (true, None);
+                    }
+                    Err(HotkeyBindError::AlreadyTaken) => {
+                        let msg = format!(
+                            "Комбинация {} уже занята другим приложением Windows. Выберите другую горячую клавишу.",
+                            spec.canonical()
+                        );
+                        slot_results[idx] = (false, Some(msg));
+                    }
+                    Err(HotkeyBindError::OsError(code)) => {
+                        let msg = format!(
+                            "Не удалось зарегистрировать хоткей {} (код Windows {code}).",
+                            spec.canonical()
+                        );
+                        slot_results[idx] = (false, Some(msg));
+                    }
                 }
             }
+            state.attach_tray_hotkey_bridge_slots(bridge, slot_results);
         }
         let bridge_guard = TrayBridgeGuard(state);
 
@@ -651,7 +1321,9 @@ mod win_tray {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
             if !hwnd.is_null() {
-                drain_hotkey_commands(hwnd, &mut wnd_state.borrow_mut());
+                let mut st = wnd_state.borrow_mut();
+                drain_hotkey_commands(hwnd, &mut st);
+                drain_overlay_updates(hwnd, &mut st);
             }
             if *state.shutdown_tx.borrow() {
                 break;
@@ -679,13 +1351,17 @@ mod win_tray {
 
         // Stop accepting new Prepare requests, detach AppState's Sender, and let any already-staged
         // Commit/Abort complete cleanly (up to SHUTDOWN_STAGE_WAIT > SQLite busy_timeout).
-        wnd_state.borrow_mut().shutting_down = true;
+        {
+            let mut st = wnd_state.borrow_mut();
+            st.shutting_down = true;
+            hide_overlay_on_thread(hwnd, &mut st);
+        }
         drop(bridge_guard);
         if !hwnd.is_null() {
             let mut st = wnd_state.borrow_mut();
             drain_hotkey_commands(hwnd, &mut st);
             let deadline = Instant::now() + SHUTDOWN_STAGE_WAIT;
-            while st.staged_id.is_some() {
+            while st.staged_ids.iter().any(Option::is_some) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -698,11 +1374,11 @@ mod win_tray {
         }
         drop(user_data_guard);
 
-        let (final_active, final_staged, final_added, mut final_nid) = {
+        let (final_actives, final_staged, final_added, mut final_nid) = {
             let mut st = wnd_state.borrow_mut();
             (
-                st.active_hotkey.take(),
-                st.staged_id.take(),
+                std::mem::take(&mut st.active_hotkeys),
+                std::mem::take(&mut st.staged_ids),
                 st.icon_added,
                 st.nid,
             )
@@ -717,10 +1393,12 @@ mod win_tray {
                 let _ = DestroyIcon(hicon);
             }
             if !hwnd.is_null() {
-                if let Some((active_id, _)) = final_active {
+                let _ = KillTimer(hwnd, TIMER_CAPTURE_RESUME);
+                let _ = KillTimer(hwnd, TIMER_CAPTURE_POLL);
+                for (active_id, _) in final_actives.into_iter().flatten() {
                     let _ = UnregisterHotKey(hwnd, active_id);
                 }
-                if let Some(sid) = final_staged {
+                for sid in final_staged.into_iter().flatten() {
                     let _ = UnregisterHotKey(hwnd, sid);
                 }
                 let _ = RemoveClipboardFormatListener(hwnd);
@@ -731,7 +1409,9 @@ mod win_tray {
 }
 
 #[cfg(windows)]
-pub use win_tray::{notify_cancel_mode, notify_hotkey_command, run_tray_and_hooks};
+pub use win_tray::{
+    notify_cancel_mode, notify_hotkey_command, notify_overlay_hide, run_tray_and_hooks,
+};
 
 #[cfg(not(windows))]
 pub fn notify_cancel_mode(_raw_hwnd: isize) {}
@@ -740,4 +1420,274 @@ pub fn notify_cancel_mode(_raw_hwnd: isize) {}
 pub fn notify_hotkey_command(_raw_hwnd: isize) {}
 
 #[cfg(not(windows))]
+pub fn notify_overlay_hide(_raw_hwnd: isize) {}
+
+#[cfg(not(windows))]
 pub fn run_tray_and_hooks(_state: &std::sync::Arc<crate::server::AppState>, _launch_url: &str) {}
+
+/// All supported physical Win32 virtual-key codes monitored during active hotkey capture mode.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CAPTURE_PRIMARY_VKS: &[u16] = &[
+    // Navigation
+    0x21, 0x22, 0x23, 0x24, 0x2D, // Digits 0..=9
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, // Letters A..=Z
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50,
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, // Numpad 0..=9
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, // Function keys F1..=F11
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, // OEM punctuation
+    0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDD, 0xDE,
+];
+
+/// Maps a physical Windows virtual-key code (`VK_*`) to its canonical hotkey token name,
+/// independent of the active keyboard layout (RU/EN/etc.).
+#[must_use]
+pub(crate) const fn vk_to_hotkey_name(vk: u16) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const NUMPADS: [&str; 10] = [
+        "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7",
+        "Numpad8", "Numpad9",
+    ];
+    const F_KEYS: [&str; 11] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+    ];
+
+    match vk {
+        0x41..=0x5A => Some(LETTERS[(vk - 0x41) as usize]),
+        0x30..=0x39 => Some(DIGITS[(vk - 0x30) as usize]),
+        0x60..=0x69 => Some(NUMPADS[(vk - 0x60) as usize]),
+        0x70..=0x7A => Some(F_KEYS[(vk - 0x70) as usize]),
+        0x2D => Some("Insert"),
+        0x24 => Some("Home"),
+        0x23 => Some("End"),
+        0x21 => Some("PageUp"),
+        0x22 => Some("PageDown"),
+        0xC0 => Some("Backquote"),
+        0xBD => Some("Minus"),
+        0xBB => Some("Equal"),
+        0xDB => Some("BracketLeft"),
+        0xDD => Some("BracketRight"),
+        0xBA => Some("Semicolon"),
+        0xDE => Some("Quote"),
+        0xBC => Some("Comma"),
+        0xBE => Some("Period"),
+        0xBF => Some("Slash"),
+        _ => None,
+    }
+}
+
+/// Builds and validates a canonical hotkey chord string from a physical Win32 VK code and
+/// modifier state via [`crate::hotkey::HotkeySpec::parse`].
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn build_captured_combo(
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> Result<String, String> {
+    let Some(key_name) = vk_to_hotkey_name(vk) else {
+        return Err(
+            "Поддерживаются клавиши A–Z, 0–9, F1–F11, Numpad0–9, Insert/Home/End/PageUp/PageDown и знаки (` - = [ ] ; ' , . /) с модификаторами Ctrl/Alt/Shift."
+                .to_owned(),
+        );
+    };
+    let mut raw = String::with_capacity(32);
+    if win {
+        raw.push_str("Win+");
+    }
+    if ctrl {
+        raw.push_str("Ctrl+");
+    }
+    if alt {
+        raw.push_str("Alt+");
+    }
+    if shift {
+        raw.push_str("Shift+");
+    }
+    raw.push_str(key_name);
+    crate::hotkey::HotkeySpec::parse(&raw).map(|spec| spec.canonical().to_owned())
+}
+
+/// Returns `true` when `path_or_exe` refers to Windows Snipping Tool (`ScreenClippingHost.exe`
+/// or `SnippingTool.exe`), so `Win+Shift+S` captures the visible overlay instead of hiding it.
+#[must_use]
+pub(crate) fn is_snipping_tool_exe_name(path_or_exe: &str) -> bool {
+    let base = path_or_exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path_or_exe)
+        .trim();
+    base.eq_ignore_ascii_case("ScreenClippingHost.exe")
+        || base.eq_ignore_ascii_case("SnippingTool.exe")
+}
+
+/// Returns `true` when a foreground window title exactly matches Windows Snipping Tool (EN or RU).
+#[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_snipping_tool_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "screen snipping" | "snipping tool" | "ножницы" | "набросок на фрагменте экрана"
+    )
+}
+
+/// Decides whether the foreground window belongs to Windows Snipping Tool.
+///
+/// When `exe_path` is available (`Some`), ONLY the executable name is checked — browsers or
+/// editors whose tab/window titles contain `"Snipping"` or `"Фрагмент"` always return `false`
+/// so `Alt+Tab` hides the overlay. Falls back to exact [`is_snipping_tool_title`] matching ONLY
+/// when `exe_path` is unavailable (`None`).
+#[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_snipping_tool_foreground(
+    exe_path: Option<&str>,
+    window_title: Option<&str>,
+) -> bool {
+    if let Some(path) = exe_path {
+        return is_snipping_tool_exe_name(path);
+    }
+    window_title.is_some_and(is_snipping_tool_title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CAPTURE_PRIMARY_VKS, build_captured_combo, is_snipping_tool_exe_name,
+        is_snipping_tool_foreground, is_snipping_tool_title, vk_to_hotkey_name,
+    };
+
+    #[test]
+    fn snipping_tool_exe_and_title_helpers_match_only_snipping_tool() {
+        assert!(is_snipping_tool_exe_name("ScreenClippingHost.exe"));
+        assert!(is_snipping_tool_exe_name(
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\ScreenClippingHost.exe"
+        ));
+        assert!(is_snipping_tool_exe_name("snippingtool.exe"));
+        assert!(is_snipping_tool_exe_name(
+            r"C:\Program Files\WindowsApps\SnippingTool\SnippingTool.exe"
+        ));
+        assert!(!is_snipping_tool_exe_name("chrome.exe"));
+        assert!(!is_snipping_tool_exe_name("msedge.exe"));
+        assert!(!is_snipping_tool_exe_name("yandex.exe"));
+        assert!(!is_snipping_tool_exe_name("firefox.exe"));
+        assert!(!is_snipping_tool_exe_name(r"C:\Windows\explorer.exe"));
+        assert!(!is_snipping_tool_exe_name("Discord.exe"));
+        assert!(!is_snipping_tool_exe_name(""));
+
+        // Exact title matching only (fallback when process image query fails).
+        assert!(is_snipping_tool_title("Screen Snipping"));
+        assert!(is_snipping_tool_title("Snipping Tool"));
+        assert!(is_snipping_tool_title("Ножницы"));
+        assert!(is_snipping_tool_title("Набросок на фрагменте экрана"));
+        assert!(!is_snipping_tool_title("Фрагмент экрана"));
+        assert!(!is_snipping_tool_title("Snipping Tool - Google Chrome"));
+        assert!(!is_snipping_tool_title("Фрагмент - Google Chrome"));
+        assert!(!is_snipping_tool_title("Path of Exile 2"));
+        assert!(!is_snipping_tool_title("Google Chrome"));
+
+        // Known browser exe MUST NEVER fall through to title check (Alt+Tab hides overlay).
+        assert!(!is_snipping_tool_foreground(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("Snipping Tool"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("Screen Snipping - Google Chrome"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("Фрагмент экрана - Google Chrome"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("Набросок на фрагменте экрана"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some("msedge.exe"),
+            Some("Screen Snipping"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some("yandex.exe"),
+            Some("Ножницы"),
+        ));
+        assert!(!is_snipping_tool_foreground(
+            Some("firefox.exe"),
+            Some("Snipping Tool"),
+        ));
+
+        // Actual Snipping Tool exe returns true; unknown exe falls back to exact title only.
+        assert!(is_snipping_tool_foreground(
+            Some(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\ScreenClippingHost.exe"),
+            None,
+        ));
+        assert!(is_snipping_tool_foreground(
+            Some("SnippingTool.exe"),
+            Some("any"),
+        ));
+        assert!(is_snipping_tool_foreground(None, Some("Screen Snipping")));
+        assert!(is_snipping_tool_foreground(
+            None,
+            Some("Набросок на фрагменте экрана")
+        ));
+        assert!(!is_snipping_tool_foreground(
+            None,
+            Some("Snipping Tool - Google Chrome")
+        ));
+    }
+
+    #[test]
+    fn capture_primary_vks_matches_vk_to_hotkey_name_exhaustively() {
+        for vk in 0u16..256 {
+            let in_list = CAPTURE_PRIMARY_VKS.contains(&vk);
+            let has_name = vk_to_hotkey_name(vk).is_some();
+            assert_eq!(
+                in_list, has_name,
+                "VK 0x{vk:02X} mismatch between CAPTURE_PRIMARY_VKS and vk_to_hotkey_name"
+            );
+        }
+    }
+
+    #[test]
+    fn build_captured_combo_validates_chords_and_rejects_forbidden_keys() {
+        assert_eq!(
+            build_captured_combo(0x43, false, true, false, false),
+            Ok("Alt+C".to_owned())
+        );
+        assert_eq!(
+            build_captured_combo(0x76, false, false, false, false),
+            Ok("F7".to_owned())
+        );
+        assert_eq!(
+            build_captured_combo(0x60, false, false, false, false),
+            Ok("Numpad0".to_owned())
+        );
+        assert_eq!(
+            build_captured_combo(0x78, true, false, true, false),
+            Ok("Ctrl+Shift+F9".to_owned())
+        );
+        assert_eq!(
+            build_captured_combo(0xC0, false, true, false, false),
+            Ok("Alt+Backquote".to_owned())
+        );
+        assert_eq!(
+            build_captured_combo(0x2D, false, false, false, false),
+            Ok("Insert".to_owned())
+        );
+
+        // Bare printable key rejected.
+        assert!(build_captured_combo(0x43, false, false, false, false).is_err());
+        // Win modifier rejected.
+        assert!(build_captured_combo(0x43, false, true, false, true).is_err());
+        // Clipboard shortcut Ctrl+C rejected.
+        assert!(build_captured_combo(0x43, true, false, false, false).is_err());
+        // Alt+F4 rejected.
+        assert!(build_captured_combo(0x73, false, true, false, false).is_err());
+        // Unsupported VK (e.g. VK_F12 = 0x7B) rejected.
+        assert!(build_captured_combo(0x7B, false, false, false, false).is_err());
+    }
+}

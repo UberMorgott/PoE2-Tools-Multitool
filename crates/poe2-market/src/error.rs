@@ -15,6 +15,12 @@ pub enum MarketError {
     InvalidInput(String),
     #[error("response schema error: {0}")]
     Parse(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rejected icon URL: {0}")]
+    InvalidImageUrl(String),
+    #[error("invalid image payload: {0}")]
+    InvalidImage(String),
 }
 
 pub type Result<T> = std::result::Result<T, MarketError>;

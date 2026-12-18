@@ -1009,6 +1009,25 @@ impl CatalogStore {
         upsert_setting(&self.conn, key, value_json)
     }
 
+    /// Atomically applies a batch of `app_settings` upserts (`Some(json)`) and deletes (`None`)
+    /// inside a single SQLite transaction.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on transaction or write failure.
+    pub fn set_app_settings_batch(&mut self, ops: &[(&str, Option<&str>)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for &(key, val) in ops {
+            match val {
+                Some(json) => upsert_setting(&tx, key, json)?,
+                None => {
+                    tx.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Fetches an application setting JSON value by key.
     ///
     /// # Errors

@@ -1,0 +1,1248 @@
+//! Essence Monolith + Vaal Orb Advisor single-shot overlay module.
+
+use std::sync::Mutex;
+
+use poe2_core::{
+    DisplayCurrency, FrameSnapshot, GameLanguage, OverlayAnnotation, PriceBook, PriceConfidence,
+    PriceQuote, Rect,
+};
+use poe2_vision::essence::{
+    CORRUPTED_ESSENCES, EssenceMonolithDetection, EssenceTier, ParsedEssenceLine,
+    detect_essence_monolith, next_tier_name,
+};
+use poe2_vision::game_view::normalize_to_1440;
+use poe2_vision::win_ocr::OcrEngineHandle;
+
+use crate::overlay_modules::{
+    OverlayModule, OverlayScanConfig, build_legend_annotation, decorate_suspect_or_price_badge,
+    format_price_badge,
+};
+
+/// Action recommendation for applying a Vaal Orb to an Essence Monolith.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaalAdvice {
+    /// Expected upside strongly favors corrupting the monolith with a Vaal Orb (fresh Solid data).
+    Vaal,
+    /// Do not Vaal (special/corrupted essence, expensive essence at risk, or weak upgrade payoff).
+    Skip,
+    /// Mixed/borderline value or low-volume/stale prices — user discretion.
+    Risk,
+    /// Missing or Suspect (`Unknown`/`Suspect`) prices for Vaal Orb, source essences, or targets.
+    Unknown,
+}
+
+/// Full Vaal Orb advisory evaluation for a detected Essence Monolith.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaalDecision {
+    pub advice: VaalAdvice,
+    pub total_ex: f64,
+    pub vaal_orb_ex: f64,
+    pub reason_ru: String,
+    pub reason_en: String,
+    pub targets: Vec<(String, f64)>,
+}
+
+/// Single-shot Essence Monolith OCR detector, live essence pricer, and Vaal Orb advisor.
+#[derive(Debug)]
+pub struct EssenceModule {
+    default_config: OverlayScanConfig,
+    ocr_engine: Mutex<Option<(GameLanguage, OcrEngineHandle)>>,
+}
+
+impl Default for EssenceModule {
+    fn default() -> Self {
+        Self::with_config(OverlayScanConfig::default())
+    }
+}
+
+impl EssenceModule {
+    /// Creates an [`EssenceModule`] configured for `language` and display filters.
+    #[must_use]
+    pub const fn new(
+        language: GameLanguage,
+        show_unknown_badges: bool,
+        min_display_ex: f64,
+    ) -> Self {
+        Self::with_config(OverlayScanConfig {
+            language,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges,
+            show_legend: true,
+            min_display_ex,
+        })
+    }
+
+    /// Creates an [`EssenceModule`] with full [`OverlayScanConfig`] defaults.
+    #[must_use]
+    pub const fn with_config(default_config: OverlayScanConfig) -> Self {
+        Self {
+            default_config,
+            ocr_engine: Mutex::new(None),
+        }
+    }
+
+    /// Lazily resolves and caches the `WinRT` OCR engine handle for `language` (falling back to
+    /// `Auto` if the requested pack is absent).
+    fn get_or_init_ocr(&self, language: GameLanguage) -> Option<OcrEngineHandle> {
+        let mut guard = self
+            .ocr_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_lang, handle)) = guard.as_ref()
+            && *cached_lang == language
+        {
+            return Some(handle.clone());
+        }
+        let handle = OcrEngineHandle::new(language)
+            .or_else(|_| OcrEngineHandle::new(GameLanguage::Auto))
+            .ok()?;
+        *guard = Some((language, handle.clone()));
+        Some(handle)
+    }
+
+    /// Runs `WinRT` OCR on the playable viewport of a 1440p-normalized frame and detects an
+    /// Essence Monolith tooltip if present.
+    #[must_use]
+    pub fn detect_on_frame(
+        &self,
+        frame: &FrameSnapshot,
+        language: GameLanguage,
+    ) -> Option<EssenceMonolithDetection> {
+        if !frame.is_valid() || frame.width < 320 || frame.height < 240 {
+            return None;
+        }
+        let (_, norm) = normalize_to_1440(frame);
+        let engine = self.get_or_init_ocr(language)?;
+        let scan_rect = monolith_scan_rect(norm.width, norm.height);
+        let lines = engine.recognize_lines(&norm, scan_rect).ok()?;
+        detect_essence_monolith(&lines, norm.width, norm.height)
+    }
+
+    /// Runs single-shot Essence Monolith analysis using a per-scan [`OverlayScanConfig`].
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn analyze_with_config(
+        &self,
+        frame: &FrameSnapshot,
+        prices: &dyn PriceBook,
+        cfg: OverlayScanConfig,
+    ) -> Vec<OverlayAnnotation> {
+        if !frame.is_valid() || frame.width < 320 || frame.height < 240 {
+            return Vec::new();
+        }
+
+        let (view, norm) = normalize_to_1440(frame);
+        let Some(engine) = self.get_or_init_ocr(cfg.language) else {
+            return Vec::new();
+        };
+        let scan_rect = monolith_scan_rect(norm.width, norm.height);
+        let Ok(lines) = engine.recognize_lines(&norm, scan_rect) else {
+            return Vec::new();
+        };
+
+        let Some(detection) = detect_essence_monolith(&lines, norm.width, norm.height) else {
+            return Vec::new();
+        };
+
+        let div_rate = prices.divine_rate_ex();
+        let chaos_rate = prices.chaos_rate_ex();
+        let mut annotations = Vec::with_capacity(detection.essences.len() + 2);
+
+        let anchor_right = detection
+            .anchor_rect
+            .x
+            .saturating_add(detection.anchor_rect.width);
+        let max_row_right = detection
+            .essences
+            .iter()
+            .map(|e| e.bbox.x.saturating_add(e.bbox.width))
+            .max()
+            .unwrap_or(anchor_right);
+        let tooltip_right_x = anchor_right.max(max_row_right);
+        let tooltip_left_x = detection
+            .essences
+            .iter()
+            .map(|e| e.bbox.x)
+            .min()
+            .unwrap_or(detection.anchor_rect.x)
+            .min(detection.anchor_rect.x);
+
+        for essence in &detection.essences {
+            let badge_1440 = essence_row_badge_rect(
+                essence.bbox,
+                tooltip_left_x,
+                tooltip_right_x,
+                norm.width,
+                norm.height,
+            );
+            let client_rect = view.to_client_rect(badge_1440);
+
+            if let Some((canonical_id, quote)) = lookup_essence_quote(prices, essence) {
+                let price_ex = quote.chaos_or_exalt_value;
+                if price_ex < cfg.min_display_ex {
+                    continue;
+                }
+                let raw_price = format_price_badge(
+                    price_ex,
+                    price_ex,
+                    1,
+                    cfg.display_currency,
+                    div_rate,
+                    chaos_rate,
+                    false,
+                );
+                let badge_text = decorate_suspect_or_price_badge(
+                    &raw_price,
+                    quote.confidence,
+                    quote.note.as_deref(),
+                    1,
+                    cfg,
+                    div_rate,
+                    chaos_rate,
+                );
+                let mut tooltip_lines = vec![
+                    format!("{} ({canonical_id})", essence.canonical_name),
+                    format!("Price: {price_ex:.1} Ex"),
+                ];
+                if let Some(note) = quote.note {
+                    tooltip_lines.push(note);
+                }
+                annotations.push(OverlayAnnotation {
+                    rect: client_rect,
+                    badge_text,
+                    highlight_rank: None,
+                    confidence: quote.confidence,
+                    tooltip_lines,
+                });
+            } else if cfg.show_unknown_badges {
+                annotations.push(OverlayAnnotation {
+                    rect: client_rect,
+                    badge_text: "?".to_owned(),
+                    highlight_rank: None,
+                    confidence: PriceConfidence::Unknown,
+                    tooltip_lines: vec![format!("{} (unpriced)", essence.canonical_name)],
+                });
+            }
+        }
+
+        let decision = evaluate_vaal_advice(&detection.essences, prices);
+        let summary_text = format_vaal_summary(&decision, cfg, div_rate, chaos_rate);
+        let last_bottom = detection
+            .anchor_rect
+            .y
+            .saturating_add(detection.anchor_rect.height);
+        let summary_rect_1440 = summary_pill_rect(
+            detection.anchor_rect.x,
+            last_bottom,
+            detection.anchor_rect.width,
+            &summary_text,
+            norm.width,
+            norm.height,
+        );
+        let (summary_conf, summary_rank) = match decision.advice {
+            VaalAdvice::Vaal => (PriceConfidence::Solid, Some(1)),
+            VaalAdvice::Risk => (PriceConfidence::LowVol, None),
+            VaalAdvice::Skip => (PriceConfidence::Suspect, None),
+            VaalAdvice::Unknown => (PriceConfidence::Unknown, None),
+        };
+        let summary_tooltip = vec![
+            if decision.vaal_orb_ex > 0.0 {
+                format!(
+                    "Monolith total: {:.1} Ex · Vaal Orb: {:.1} Ex",
+                    decision.total_ex, decision.vaal_orb_ex
+                )
+            } else {
+                "Monolith total: ? · Vaal Orb: ?".to_owned()
+            },
+            if cfg.language == GameLanguage::Ru {
+                decision.reason_ru
+            } else {
+                decision.reason_en
+            },
+        ];
+        annotations.push(OverlayAnnotation {
+            rect: view.to_client_rect(summary_rect_1440),
+            badge_text: summary_text,
+            highlight_rank: summary_rank,
+            confidence: summary_conf,
+            tooltip_lines: summary_tooltip,
+        });
+
+        if cfg.show_legend {
+            let legend_anchor_y = summary_rect_1440.y.saturating_add(summary_rect_1440.height);
+            annotations.push(build_legend_annotation(
+                summary_rect_1440.x,
+                legend_anchor_y,
+                summary_rect_1440.width,
+                norm.width,
+                norm.height,
+                cfg.language,
+                &view,
+            ));
+        }
+
+        annotations
+    }
+}
+
+impl OverlayModule for EssenceModule {
+    fn id(&self) -> &'static str {
+        "essence"
+    }
+
+    fn analyze(&self, frame: &FrameSnapshot, prices: &dyn PriceBook) -> Vec<OverlayAnnotation> {
+        self.analyze_with_config(frame, prices, self.default_config)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourcePricing {
+    AllSolid,
+    LowConfidence,
+    Unreliable,
+}
+
+struct MonolithSummary {
+    total_ex: f64,
+    max_single_ex: f64,
+    has_special_or_corrupted: bool,
+    has_perfect: bool,
+    has_upgradeable: bool,
+    source_pricing: SourcePricing,
+    best_upgrade: Option<(String, f64, PriceConfidence)>,
+}
+
+fn summarize_monolith(essences: &[ParsedEssenceLine], prices: &dyn PriceBook) -> MonolithSummary {
+    let mut out = MonolithSummary {
+        total_ex: 0.0,
+        max_single_ex: 0.0,
+        has_special_or_corrupted: false,
+        has_perfect: false,
+        has_upgradeable: false,
+        source_pricing: if essences.is_empty() {
+            SourcePricing::Unreliable
+        } else {
+            SourcePricing::AllSolid
+        },
+        best_upgrade: None,
+    };
+
+    for essence in essences {
+        match essence.tier {
+            EssenceTier::Special | EssenceTier::Corrupted => out.has_special_or_corrupted = true,
+            EssenceTier::Perfect => out.has_perfect = true,
+            EssenceTier::Lesser | EssenceTier::Normal | EssenceTier::Greater => {
+                out.has_upgradeable = true;
+            }
+        }
+        if let Some((_, quote)) = lookup_essence_quote(prices, essence) {
+            if matches!(
+                quote.confidence,
+                PriceConfidence::Unknown | PriceConfidence::Suspect
+            ) {
+                out.source_pricing = SourcePricing::Unreliable;
+            } else {
+                if quote.confidence != PriceConfidence::Solid
+                    && out.source_pricing == SourcePricing::AllSolid
+                {
+                    out.source_pricing = SourcePricing::LowConfidence;
+                }
+                let val = quote.chaos_or_exalt_value;
+                out.total_ex += val;
+                if val > out.max_single_ex {
+                    out.max_single_ex = val;
+                }
+            }
+        } else {
+            out.source_pricing = SourcePricing::Unreliable;
+        }
+        if let Some(next_name) = next_tier_name(essence)
+            && let Some((next_ex, next_conf)) = lookup_named_quote(prices, &next_name)
+            && !matches!(
+                next_conf,
+                PriceConfidence::Unknown | PriceConfidence::Suspect
+            )
+            && out
+                .best_upgrade
+                .as_ref()
+                .is_none_or(|(_, cur_best, _)| next_ex > *cur_best)
+        {
+            out.best_upgrade = Some((next_name, next_ex, next_conf));
+        }
+    }
+    out
+}
+
+fn decide_vaal_with_targets(
+    total_ex: f64,
+    vaal_orb_ex: f64,
+    fresh_solid_inputs: bool,
+    raw_targets: Vec<(String, f64, PriceConfidence)>,
+    reason_ru: &str,
+    reason_en: &str,
+) -> VaalDecision {
+    if raw_targets.is_empty() {
+        return VaalDecision {
+            advice: VaalAdvice::Unknown,
+            total_ex,
+            vaal_orb_ex,
+            reason_ru: "нет цен целей".to_owned(),
+            reason_en: "no target prices".to_owned(),
+            targets: Vec::new(),
+        };
+    }
+    let has_solid_target = raw_targets
+        .iter()
+        .any(|(_, _, conf)| *conf == PriceConfidence::Solid);
+    let targets: Vec<(String, f64)> = raw_targets.into_iter().map(|(n, p, _)| (n, p)).collect();
+    if fresh_solid_inputs && has_solid_target {
+        VaalDecision {
+            advice: VaalAdvice::Vaal,
+            total_ex,
+            vaal_orb_ex,
+            reason_ru: reason_ru.to_owned(),
+            reason_en: reason_en.to_owned(),
+            targets,
+        }
+    } else {
+        VaalDecision {
+            advice: VaalAdvice::Risk,
+            total_ex,
+            vaal_orb_ex,
+            reason_ru: "неполная уверенность цен".to_owned(),
+            reason_en: "low-confidence prices".to_owned(),
+            targets,
+        }
+    }
+}
+
+fn top_corrupted_targets(prices: &dyn PriceBook) -> Vec<(String, f64, PriceConfidence)> {
+    let mut targets: Vec<(String, f64, PriceConfidence)> = CORRUPTED_ESSENCES
+        .iter()
+        .filter_map(|&name| {
+            let (price, conf) = lookup_named_quote(prices, name)?;
+            if matches!(conf, PriceConfidence::Unknown | PriceConfidence::Suspect) {
+                return None;
+            }
+            let short = name.strip_prefix("Essence of ").unwrap_or(name).to_owned();
+            Some((short, price, conf))
+        })
+        .collect();
+    targets.sort_by(|a, b| b.1.total_cmp(&a.1));
+    targets.truncate(2);
+    targets
+}
+
+impl VaalDecision {
+    fn new(
+        advice: VaalAdvice,
+        total_ex: f64,
+        vaal_orb_ex: f64,
+        reason_ru: &str,
+        reason_en: &str,
+        targets: Vec<(String, f64)>,
+    ) -> Self {
+        Self {
+            advice,
+            total_ex,
+            vaal_orb_ex,
+            reason_ru: reason_ru.to_owned(),
+            reason_en: reason_en.to_owned(),
+            targets,
+        }
+    }
+}
+
+fn strip_target_conf(
+    targets: impl IntoIterator<Item = (String, f64, PriceConfidence)>,
+    shorten: bool,
+) -> Vec<(String, f64)> {
+    targets
+        .into_iter()
+        .map(|(n, p, _)| {
+            (
+                if shorten {
+                    shorten_essence_label(&n)
+                } else {
+                    n
+                },
+                p,
+            )
+        })
+        .collect()
+}
+
+/// Evaluates whether the player should Vaal an Essence Monolith given its detected Essences and
+/// the live [`PriceBook`].
+///
+/// Requires fresh `Solid` prices for Vaal Orb, all source essences, and at least one `Solid`
+/// upgrade/corrupted target before returning [`VaalAdvice::Vaal`]. Never invents a default Vaal
+/// Orb price when market data is missing or `Suspect`.
+#[must_use]
+pub fn evaluate_vaal_advice(
+    essences: &[ParsedEssenceLine],
+    prices: &dyn PriceBook,
+) -> VaalDecision {
+    let summary = summarize_monolith(essences, prices);
+    let vaal_quote = lookup_named_quote(prices, "Vaal Orb")
+        .or_else(|| lookup_named_quote(prices, "vaal"))
+        .or_else(|| lookup_named_quote(prices, "vaal-orb"));
+
+    if summary.has_special_or_corrupted {
+        return VaalDecision::new(
+            VaalAdvice::Skip,
+            summary.total_ex,
+            vaal_quote.map_or(0.0, |(v, _)| v),
+            "особая/осквернённая",
+            "special/corrupted",
+            Vec::new(),
+        );
+    }
+
+    let Some((vaal_orb_ex, vaal_conf)) = vaal_quote
+        .filter(|(_, conf)| !matches!(conf, PriceConfidence::Unknown | PriceConfidence::Suspect))
+    else {
+        return VaalDecision::new(
+            VaalAdvice::Unknown,
+            summary.total_ex,
+            0.0,
+            "нет цены Vaal Orb",
+            "no Vaal Orb price",
+            Vec::new(),
+        );
+    };
+
+    let mk = |advice, ru, en, targets| {
+        VaalDecision::new(advice, summary.total_ex, vaal_orb_ex, ru, en, targets)
+    };
+    if summary.source_pricing == SourcePricing::Unreliable {
+        return mk(
+            VaalAdvice::Unknown,
+            "нет надёжных цен",
+            "incomplete prices",
+            Vec::new(),
+        );
+    }
+
+    let corrupted_targets = top_corrupted_targets(prices);
+    let best_upgrade_ex = summary.best_upgrade.as_ref().map_or(0.0, |(_, p, _)| *p);
+    let fresh_solid_inputs = !prices.is_stale()
+        && vaal_conf == PriceConfidence::Solid
+        && summary.source_pricing == SourcePricing::AllSolid;
+
+    if summary.max_single_ex >= (vaal_orb_ex * 6.0).max(30.0) {
+        return mk(VaalAdvice::Skip, "риск потери", "too valuable", Vec::new());
+    }
+    if !summary.has_perfect && best_upgrade_ex < (vaal_orb_ex * 2.5).max(8.0) {
+        return mk(
+            VaalAdvice::Skip,
+            "слабый апгрейд",
+            "low upgrade value",
+            strip_target_conf(summary.best_upgrade, false),
+        );
+    }
+    if summary.has_perfect && summary.total_ex < (vaal_orb_ex * 5.0).max(25.0) {
+        let raw_targets = if corrupted_targets.is_empty() {
+            summary.best_upgrade.into_iter().collect()
+        } else {
+            corrupted_targets
+        };
+        return decide_vaal_with_targets(
+            summary.total_ex,
+            vaal_orb_ex,
+            fresh_solid_inputs,
+            raw_targets,
+            "дешёвая Perfect → Corrupted",
+            "cheap Perfect → Corrupted",
+        );
+    }
+    if summary.has_upgradeable
+        && best_upgrade_ex >= (vaal_orb_ex * 5.0).max(20.0)
+        && summary.total_ex < (vaal_orb_ex * 4.0).max(20.0)
+    {
+        let raw_targets = summary
+            .best_upgrade
+            .into_iter()
+            .map(|(n, p, c)| (shorten_essence_label(&n), p, c))
+            .collect();
+        return decide_vaal_with_targets(
+            summary.total_ex,
+            vaal_orb_ex,
+            fresh_solid_inputs,
+            raw_targets,
+            "выгодный апгрейд тира",
+            "high tier upgrade",
+        );
+    }
+
+    let risk_targets = if summary.has_perfect && !corrupted_targets.is_empty() {
+        strip_target_conf(corrupted_targets, false)
+    } else {
+        strip_target_conf(summary.best_upgrade, true)
+    };
+    mk(
+        VaalAdvice::Risk,
+        "пограничный риск",
+        "borderline risk",
+        risk_targets,
+    )
+}
+
+fn shorten_essence_label(name: &str) -> String {
+    name.replace("Essence of ", "")
+}
+
+fn monolith_scan_rect(frame_w: u32, frame_h: u32) -> Rect {
+    // Scan the upper 88% of the screen (full playable viewport above the bottom HUD globes/bar).
+    let height = ((u64::from(frame_h) * 88) / 100) as u32;
+    Rect {
+        x: 0,
+        y: 0,
+        width: frame_w,
+        height: height.max(1).min(frame_h),
+    }
+}
+
+fn lookup_essence_quote(
+    prices: &dyn PriceBook,
+    essence: &ParsedEssenceLine,
+) -> Option<(String, PriceQuote)> {
+    let valid = |(id, q): (String, PriceQuote)| -> Option<(String, PriceQuote)> {
+        (q.confidence != PriceConfidence::Unknown
+            && q.chaos_or_exalt_value.is_finite()
+            && q.chaos_or_exalt_value > 0.0)
+            .then_some((id, q))
+    };
+
+    prices
+        .lookup_fuzzy(&essence.canonical_name)
+        .and_then(valid)
+        .or_else(|| prices.lookup_fuzzy(&essence.raw_name).and_then(valid))
+}
+
+fn lookup_named_quote(prices: &dyn PriceBook, name: &str) -> Option<(f64, PriceConfidence)> {
+    let (_, q) = prices.lookup_fuzzy(name)?;
+    (q.confidence != PriceConfidence::Unknown
+        && q.chaos_or_exalt_value.is_finite()
+        && q.chaos_or_exalt_value > 0.0)
+        .then_some((q.chaos_or_exalt_value, q.confidence))
+}
+
+fn essence_row_badge_rect(
+    row_bbox: Rect,
+    tooltip_left_x: u32,
+    tooltip_right_x: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Rect {
+    let badge_w = 112u32.min(frame_w.max(1));
+    let badge_h = row_bbox.height.clamp(24, 32).min(frame_h.max(1));
+    let preferred_x = tooltip_right_x.saturating_add(16);
+    let x = if preferred_x.saturating_add(badge_w) <= frame_w {
+        preferred_x
+    } else {
+        tooltip_left_x
+            .saturating_sub(badge_w + 12)
+            .min(frame_w.saturating_sub(badge_w))
+    };
+    let center_y = row_bbox.y.saturating_add(row_bbox.height / 2);
+    let y = center_y
+        .saturating_sub(badge_h / 2)
+        .min(frame_h.saturating_sub(badge_h));
+    Rect {
+        x,
+        y,
+        width: badge_w,
+        height: badge_h,
+    }
+}
+
+fn summary_pill_rect(
+    anchor_x: u32,
+    anchor_bottom_y: u32,
+    anchor_w: u32,
+    text: &str,
+    frame_w: u32,
+    frame_h: u32,
+) -> Rect {
+    let pill_h = 32u32.min(frame_h.max(1));
+    let est_w = u32::try_from(text.chars().count())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(10)
+        .saturating_add(28);
+    let max_w = frame_w.saturating_sub(8).max(1);
+    let width = anchor_w.max(est_w).min(max_w).max(1);
+    let x = anchor_x.min(frame_w.saturating_sub(width));
+    let y = anchor_bottom_y
+        .saturating_add(10)
+        .min(frame_h.saturating_sub(pill_h));
+    Rect {
+        x,
+        y,
+        width,
+        height: pill_h,
+    }
+}
+
+fn format_vaal_summary(
+    decision: &VaalDecision,
+    cfg: OverlayScanConfig,
+    div_rate: Option<f64>,
+    chaos_rate: Option<f64>,
+) -> String {
+    let total_str = if decision.total_ex > 0.0 {
+        format_price_badge(
+            decision.total_ex,
+            decision.total_ex,
+            1,
+            cfg.display_currency,
+            div_rate,
+            chaos_rate,
+            false,
+        )
+    } else {
+        "?".to_owned()
+    };
+
+    let targets_str = format_targets(
+        &decision.targets,
+        cfg.display_currency,
+        div_rate,
+        chaos_rate,
+    );
+    let is_ru = cfg.language == GameLanguage::Ru;
+
+    match decision.advice {
+        VaalAdvice::Vaal => {
+            let verdict = if is_ru {
+                "ВААЛИТЬ ✓"
+            } else {
+                "VAAL ✓"
+            };
+            if targets_str.is_empty() {
+                format!("Σ {total_str} · {verdict}")
+            } else {
+                format!("Σ {total_str} · {verdict} → {targets_str}")
+            }
+        }
+        VaalAdvice::Skip => {
+            let verdict = if is_ru {
+                "НЕ ВААЛИТЬ ✗"
+            } else {
+                "SKIP VAAL ✗"
+            };
+            let reason = if is_ru {
+                &decision.reason_ru
+            } else {
+                &decision.reason_en
+            };
+            format!("Σ {total_str} · {verdict} ({reason})")
+        }
+        VaalAdvice::Risk => {
+            let verdict = if is_ru {
+                "РИСК ВААЛ ⚠"
+            } else {
+                "VAAL RISK ⚠"
+            };
+            if targets_str.is_empty() {
+                format!("Σ {total_str} · {verdict}")
+            } else {
+                format!("Σ {total_str} · {verdict} → {targets_str}")
+            }
+        }
+        VaalAdvice::Unknown => {
+            let verdict = if is_ru { "ВААЛ ?" } else { "VAAL ?" };
+            let reason = if is_ru {
+                &decision.reason_ru
+            } else {
+                &decision.reason_en
+            };
+            format!("Σ {total_str} · {verdict} ({reason})")
+        }
+    }
+}
+
+fn format_targets(
+    targets: &[(String, f64)],
+    currency: DisplayCurrency,
+    div_rate: Option<f64>,
+    chaos_rate: Option<f64>,
+) -> String {
+    if targets.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = targets
+        .iter()
+        .map(|(name, price_ex)| {
+            let p = format_price_badge(
+                *price_ex, *price_ex, 1, currency, div_rate, chaos_rate, false,
+            );
+            format!("{name} {p}")
+        })
+        .collect();
+    parts.join(" / ")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use poe2_core::{
+        DisplayCurrency, FrameSnapshot, GameLanguage, PriceConfidence, PriceQuote, Rect,
+    };
+    use poe2_market::LivePriceBook;
+    use poe2_vision::essence::{EssenceTier, ParsedEssenceLine};
+    use poe2_vision::win_ocr::available_ocr_languages;
+
+    use super::{EssenceModule, VaalAdvice, evaluate_vaal_advice};
+    use crate::overlay_modules::{LEGEND_TEXT_EN, OverlayModule, OverlayScanConfig};
+
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1_700_000_000, |d| d.as_secs())
+    }
+
+    fn mock_quote(price_ex: f64, div_rate: f64) -> PriceQuote {
+        PriceQuote {
+            chaos_or_exalt_value: price_ex,
+            divine_value: Some(price_ex / div_rate),
+            confidence: PriceConfidence::Solid,
+            sources: vec!["mock".to_owned()],
+            note: None,
+        }
+    }
+
+    fn build_essence_book(entries: &[(&str, &str, f64)]) -> LivePriceBook {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for &(id, name, price) in entries {
+            quotes.insert(id.to_owned(), mock_quote(price, 150.0));
+            names.insert(id.to_owned(), name.to_owned());
+        }
+        LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            quotes,
+            names,
+            Vec::new(),
+        )
+        .with_scout_available(true)
+    }
+
+    fn mk_parsed(name: &str, tier: EssenceTier, family: &str) -> ParsedEssenceLine {
+        ParsedEssenceLine {
+            raw_name: name.to_owned(),
+            canonical_name: name.to_owned(),
+            tier,
+            family: family.to_owned(),
+            bbox: Rect {
+                x: 400,
+                y: 350,
+                width: 300,
+                height: 24,
+            },
+        }
+    }
+
+    fn fixture_path(rel: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join(rel)
+    }
+
+    fn load_image_snapshot(path: &Path) -> FrameSnapshot {
+        let img = image::open(path).expect("open fixture image");
+        let rgba = img.to_rgba8();
+        FrameSnapshot {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        }
+    }
+
+    fn has_en_ocr() -> bool {
+        available_ocr_languages()
+            .iter()
+            .any(|t| t.to_ascii_lowercase().starts_with("en"))
+    }
+
+    #[test]
+    fn vaal_advisor_covers_all_five_decision_cases_and_risk() {
+        let book = build_essence_book(&[
+            ("vaal", "Vaal Orb", 2.0),
+            (
+                "perfect-essence-of-sorcery",
+                "Perfect Essence of Sorcery",
+                2.2,
+            ),
+            (
+                "greater-essence-of-sorcery",
+                "Greater Essence of Sorcery",
+                0.8,
+            ),
+            (
+                "perfect-essence-of-battle",
+                "Perfect Essence of Battle",
+                85.0,
+            ),
+            (
+                "greater-essence-of-battle",
+                "Greater Essence of Battle",
+                3.0,
+            ),
+            ("essence-of-the-abyss", "Essence of the Abyss", 5.0),
+            ("essence-of-hysteria", "Essence of Hysteria", 400.0),
+            ("essence-of-horror", "Essence of Horror", 105.0),
+            ("essence-of-insanity", "Essence of Insanity", 40.0),
+            ("essence-of-delirium", "Essence of Delirium", 55.0),
+            (
+                "perfect-essence-of-body",
+                "Perfect Essence of the Body",
+                14.0,
+            ),
+            (
+                "perfect-essence-of-flames",
+                "Perfect Essence of Flames",
+                14.0,
+            ),
+        ]);
+
+        // 1. Cheap Perfect Sorcery -> Vaal (aiming at Hysteria / Horror)
+        let d1 = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Perfect Essence of Sorcery",
+                EssenceTier::Perfect,
+                "Sorcery",
+            )],
+            &book,
+        );
+        assert_eq!(d1.advice, VaalAdvice::Vaal);
+        assert_eq!(d1.targets.len(), 2);
+        assert_eq!(d1.targets[0].0, "Hysteria");
+        assert_eq!(d1.targets[1].0, "Horror");
+
+        // 2. Expensive Perfect Battle (85 Ex) -> Skip
+        let d2 = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Perfect Essence of Battle",
+                EssenceTier::Perfect,
+                "Battle",
+            )],
+            &book,
+        );
+        assert_eq!(d2.advice, VaalAdvice::Skip);
+
+        // 3. Cheap Greater Battle (3 Ex) -> Perfect Battle (85 Ex) -> Vaal
+        let d3 = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Greater Essence of Battle",
+                EssenceTier::Greater,
+                "Battle",
+            )],
+            &book,
+        );
+        assert_eq!(d3.advice, VaalAdvice::Vaal);
+        assert_eq!(d3.targets[0].0, "Perfect Battle");
+        assert!((d3.targets[0].1 - 85.0).abs() < 1e-6);
+
+        // 4. Cheap Greater Sorcery -> Perfect Sorcery (2.2 Ex < threshold) -> Skip
+        let d4 = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Greater Essence of Sorcery",
+                EssenceTier::Greater,
+                "Sorcery",
+            )],
+            &book,
+        );
+        assert_eq!(d4.advice, VaalAdvice::Skip);
+
+        // 5. Special Essence of the Abyss -> Skip
+        let d5 = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Essence of the Abyss",
+                EssenceTier::Special,
+                "the Abyss",
+            )],
+            &book,
+        );
+        assert_eq!(d5.advice, VaalAdvice::Skip);
+
+        // 6. Borderline total (28 Ex >= 25 Ex cap, each < 30 Ex) -> Risk
+        let d6 = evaluate_vaal_advice(
+            &[
+                mk_parsed(
+                    "Perfect Essence of the Body",
+                    EssenceTier::Perfect,
+                    "the Body",
+                ),
+                mk_parsed("Perfect Essence of Flames", EssenceTier::Perfect, "Flames"),
+            ],
+            &book,
+        );
+        assert_eq!(d6.advice, VaalAdvice::Risk);
+    }
+
+    fn build_essence_book_conf(
+        entries: &[(&str, &str, f64, PriceConfidence)],
+        fetched_unix_secs: u64,
+    ) -> LivePriceBook {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for &(id, name, price, confidence) in entries {
+            quotes.insert(
+                id.to_owned(),
+                PriceQuote {
+                    confidence,
+                    ..mock_quote(price, 150.0)
+                },
+            );
+            names.insert(id.to_owned(), name.to_owned());
+        }
+        LivePriceBook::new(
+            "TestLeague",
+            fetched_unix_secs,
+            150.0,
+            quotes,
+            names,
+            Vec::new(),
+        )
+        .with_scout_available(true)
+    }
+
+    #[test]
+    fn vaal_advisor_returns_unknown_on_empty_book_or_missing_suspect_prices() {
+        let now = now_unix_secs();
+        let empty_book = build_essence_book_conf(&[], now);
+        let perfect_sorcery = vec![mk_parsed(
+            "Perfect Essence of Sorcery",
+            EssenceTier::Perfect,
+            "Sorcery",
+        )];
+
+        // Empty price book + 1 Perfect Essence MUST return Unknown (NEVER Vaal / ВААЛИТЬ ✓!).
+        let empty_dec = evaluate_vaal_advice(&perfect_sorcery, &empty_book);
+        assert_eq!(empty_dec.advice, VaalAdvice::Unknown);
+        assert!((empty_dec.vaal_orb_ex - 0.0).abs() < f64::EPSILON);
+        let ru_summary = super::format_vaal_summary(
+            &empty_dec,
+            OverlayScanConfig {
+                language: GameLanguage::Ru,
+                ..OverlayScanConfig::default()
+            },
+            None,
+            None,
+        );
+        assert!(!ru_summary.contains("ВААЛИТЬ ✓"));
+        assert!(!ru_summary.contains('★'));
+
+        // Missing Vaal Orb price even with priced Perfect Essence + Hysteria -> Unknown.
+        let no_vaal_book = build_essence_book(&[
+            (
+                "perfect-essence-of-sorcery",
+                "Perfect Essence of Sorcery",
+                2.2,
+            ),
+            ("essence-of-hysteria", "Essence of Hysteria", 400.0),
+        ]);
+        assert_eq!(
+            evaluate_vaal_advice(&perfect_sorcery, &no_vaal_book).advice,
+            VaalAdvice::Unknown
+        );
+
+        // Suspect source essence -> Unknown (never Vaal).
+        let suspect_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 2.0, PriceConfidence::Solid),
+                (
+                    "perfect-essence-of-sorcery",
+                    "Perfect Essence of Sorcery",
+                    2.2,
+                    PriceConfidence::Suspect,
+                ),
+                (
+                    "essence-of-hysteria",
+                    "Essence of Hysteria",
+                    400.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            now,
+        );
+        assert_eq!(
+            evaluate_vaal_advice(&perfect_sorcery, &suspect_book).advice,
+            VaalAdvice::Unknown
+        );
+
+        // Fresh LowVol Vaal Orb -> downgrades Vaal to Risk (never Solid/rank 1 Vaal).
+        let lowvol_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 2.0, PriceConfidence::LowVol),
+                (
+                    "perfect-essence-of-sorcery",
+                    "Perfect Essence of Sorcery",
+                    2.2,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "essence-of-hysteria",
+                    "Essence of Hysteria",
+                    400.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            now,
+        );
+        assert_eq!(
+            evaluate_vaal_advice(&perfect_sorcery, &lowvol_book).advice,
+            VaalAdvice::Risk
+        );
+
+        // Stale book -> never returns Vaal (LivePriceBook downgrades stale quotes -> Unknown).
+        let stale_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 2.0, PriceConfidence::Solid),
+                (
+                    "perfect-essence-of-sorcery",
+                    "Perfect Essence of Sorcery",
+                    2.2,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "essence-of-hysteria",
+                    "Essence of Hysteria",
+                    400.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            1000,
+        );
+        assert_eq!(
+            evaluate_vaal_advice(&perfect_sorcery, &stale_book).advice,
+            VaalAdvice::Unknown
+        );
+    }
+
+    #[test]
+    fn real_fixture_single_essence_monolith_ocr_and_advice() {
+        if !has_en_ocr() {
+            return;
+        }
+        let frame = load_image_snapshot(&fixture_path("en/essence_monolith_sample.jpg"));
+        let book = build_essence_book(&[
+            ("vaal", "Vaal Orb", 2.0),
+            (
+                "perfect-essence-of-sorcery",
+                "Perfect Essence of Sorcery",
+                2.2,
+            ),
+            ("essence-of-hysteria", "Essence of Hysteria", 400.0),
+            ("essence-of-horror", "Essence of Horror", 105.0),
+        ]);
+
+        let module = EssenceModule::new(GameLanguage::En, true, 0.0);
+        let det = module
+            .detect_on_frame(&frame, GameLanguage::En)
+            .expect("must detect single Essence monolith on essence_monolith_sample.jpg");
+        let names: Vec<&str> = det
+            .essences
+            .iter()
+            .map(|e| e.canonical_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Perfect Essence of Sorcery"]);
+
+        let anns = module.analyze(&frame, &book);
+        assert_eq!(anns.len(), 3, "expected row + summary + legend: {anns:?}");
+        assert_eq!(anns[0].badge_text, "2.2 Ex");
+        assert!(
+            anns[1].badge_text.contains("VAAL ✓") && anns[1].badge_text.contains("Hysteria"),
+            "unexpected summary badge: {}",
+            anns[1].badge_text
+        );
+        assert_eq!(anns[1].highlight_rank, Some(1));
+        assert_eq!(anns[2].badge_text, LEGEND_TEXT_EN);
+
+        for ann in &anns {
+            assert!(ann.rect.width > 0 && ann.rect.height > 0);
+            assert!(ann.rect.x + ann.rect.width <= frame.width);
+            assert!(ann.rect.y + ann.rect.height <= frame.height);
+        }
+    }
+
+    #[test]
+    fn real_fixture_multi_essence_monolith_ocr_and_advice() {
+        if !has_en_ocr() {
+            return;
+        }
+        let frame = load_image_snapshot(&fixture_path("en/essence_monolith_multi_sample.jpg"));
+        let book = build_essence_book(&[
+            ("vaal", "Vaal Orb", 2.0),
+            (
+                "greater-essence-of-the-body",
+                "Greater Essence of the Body",
+                1.5,
+            ),
+            (
+                "greater-essence-of-insulation",
+                "Greater Essence of Insulation",
+                1.0,
+            ),
+            (
+                "greater-essence-of-flames",
+                "Greater Essence of Flames",
+                1.2,
+            ),
+            (
+                "perfect-essence-of-insulation",
+                "Perfect Essence of Insulation",
+                3.0,
+            ),
+            ("essence-of-hysteria", "Essence of Hysteria", 400.0),
+            ("essence-of-horror", "Essence of Horror", 105.0),
+        ]);
+
+        let module = EssenceModule::with_config(OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: true,
+            show_legend: false,
+            min_display_ex: 0.0,
+        });
+        let det = module
+            .detect_on_frame(&frame, GameLanguage::En)
+            .expect("must detect multi Essence monolith on essence_monolith_multi_sample.jpg");
+        let names: Vec<&str> = det
+            .essences
+            .iter()
+            .map(|e| e.canonical_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Greater Essence of the Body",
+                "Greater Essence of Insulation",
+                "Greater Essence of Flames",
+                "Perfect Essence of Insulation",
+            ]
+        );
+
+        let anns = module.analyze(&frame, &book);
+        assert_eq!(
+            anns.len(),
+            5,
+            "expected 4 essence pills + 1 Vaal summary pill: {anns:?}"
+        );
+        assert!(
+            anns[4].badge_text.contains("VAAL ✓"),
+            "expected VAAL recommendation for cheap 4-essence monolith with Perfect: {}",
+            anns[4].badge_text
+        );
+    }
+}

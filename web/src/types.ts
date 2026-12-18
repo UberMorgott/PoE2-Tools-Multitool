@@ -109,6 +109,91 @@ export interface HotkeySettingsResponse {
   supported_presets: string[];
 }
 
+export interface HotkeyCapturedEvent {
+  combo: string | null;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export type DisplayCurrency = 'Exalted' | 'Chaos' | 'Divine';
+export type AppLanguage = 'ru' | 'en';
+export type HotkeySlotKey = 'wallet_scan' | 'overlay_scan' | 'overlay_hide';
+
+export interface HotkeyBindings {
+  wallet_scan: string;
+  overlay_scan: string;
+  overlay_hide: string;
+}
+
+export interface OverlaySettings {
+  show_unknown_badges: boolean;
+  show_legend: boolean;
+  hide_on_focus_loss: boolean;
+  min_display_ex: number;
+}
+
+export interface ModuleSettings {
+  expedition: boolean;
+  ritual: boolean;
+  essence_vaal: boolean;
+}
+
+export interface UpdateSettings {
+  auto_check: boolean;
+  auto_install: boolean;
+  repo: string;
+}
+
+export interface MultitoolSettings {
+  version: number;
+  league: string;
+  display_currency: DisplayCurrency;
+  language: AppLanguage;
+  hotkeys: HotkeyBindings;
+  overlay: OverlaySettings;
+  modules: ModuleSettings;
+  updates: UpdateSettings;
+}
+
+export interface SettingsPatch {
+  league?: string;
+  display_currency?: DisplayCurrency;
+  language?: AppLanguage;
+  hotkeys?: Partial<HotkeyBindings>;
+  overlay?: Partial<OverlaySettings>;
+  modules?: Partial<ModuleSettings>;
+  updates?: Partial<UpdateSettings>;
+}
+
+export interface HotkeySlotStatus {
+  combo: string;
+  active: boolean;
+  error: string | null;
+}
+
+export interface HotkeyStatusMap {
+  wallet_scan: HotkeySlotStatus;
+  overlay_scan: HotkeySlotStatus;
+  overlay_hide: HotkeySlotStatus;
+}
+
+export interface SettingsResponse {
+  settings: MultitoolSettings;
+  hotkey_status: HotkeyStatusMap;
+  current_version: string;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  checked_repo?: string | null;
+  update_available: boolean;
+  checking: boolean;
+  installing: boolean;
+  release_url: string | null;
+  last_error: string | null;
+}
+
 export interface WandBaseDto {
   id: string;
   base_id: number;
@@ -765,7 +850,7 @@ export interface SavedGoal {
 
 export type ResultsSubTab = 'wizard' | 'plan' | 'graph' | 'simulator';
 
-export type TabId = 'craft' | 'history' | 'trade' | 'wallet' | 'data';
+export type TabId = 'craft' | 'history' | 'trade' | 'wallet' | 'data' | 'settings';
 export type CraftHistoryStatus = 'planned' | 'in_progress' | 'completed' | 'abandoned';
 export type WizardPhase = 'buy_base' | 'crafting' | 'done';
 

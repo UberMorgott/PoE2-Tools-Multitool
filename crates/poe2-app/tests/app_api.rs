@@ -885,7 +885,7 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
     let token = server.token.clone();
     let client = reqwest::Client::new();
 
-    // 1. Default GET /api/settings/hotkey returns Alt+C + safe presets.
+    // 1. Default GET /api/settings/hotkey returns Ctrl+Shift+F9 + safe presets.
     let initial: Value = client
         .get(format!("{base}/api/settings/hotkey"))
         .header("X-Session-Token", &token)
@@ -897,8 +897,9 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
         .json()
         .await
         .unwrap();
-    assert_eq!(initial["hotkey"], "Alt+C");
+    assert_eq!(initial["hotkey"], "Ctrl+Shift+F9");
     let presets = initial["supported_presets"].as_array().unwrap();
+    assert!(presets.iter().any(|p| p == "Ctrl+Shift+F9"));
     assert!(presets.iter().any(|p| p == "Alt+C"));
     assert!(presets.iter().any(|p| p == "Ctrl+Shift+C"));
     assert!(presets.iter().any(|p| p == "F8"));
@@ -997,7 +998,7 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
         let mut committed = Vec::new();
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                poe2_app::hotkey::HotkeyCommand::Prepare { spec, reply } => {
+                poe2_app::hotkey::HotkeyCommand::Prepare { spec, reply, .. } => {
                     if spec.canonical() == "Alt+S" {
                         let _ = reply.send(Err(poe2_app::hotkey::HotkeyBindError::AlreadyTaken));
                     } else {
@@ -1010,13 +1011,19 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
                     new_id,
                     spec,
                     reply,
+                    ..
                 } => {
-                    active_id = new_id;
-                    committed.push((new_id, spec.canonical().to_owned()));
+                    let id = new_id.unwrap_or(0x2042);
+                    active_id = id;
+                    committed.push((id, spec.canonical().to_owned()));
+                    let _ = reply.send(Ok(()));
+                }
+                poe2_app::hotkey::HotkeyCommand::Abort { reply, .. }
+                | poe2_app::hotkey::HotkeyCommand::SetCapturePause { reply, .. } => {
                     let _ = reply.send(());
                 }
-                poe2_app::hotkey::HotkeyCommand::Abort { reply, .. } => {
-                    let _ = reply.send(());
+                poe2_app::hotkey::HotkeyCommand::CommitBatch { reply, .. } => {
+                    let _ = reply.send(Ok(()));
                 }
             }
         }
@@ -1062,7 +1069,7 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
     let committed = tray_sim.join().unwrap();
     assert_eq!(committed, vec![(0x2043, "F9".to_owned())]);
 
-    // 5. Simulate tray stopping right after Prepare (before Commit): SQLite persists "F10",
+    // 5. Simulate tray stopping right after Prepare (before Commit): SQLite persists "F11",
     //    and PUT MUST NOT falsely claim `active: true`!
     let (tx_drop, rx_drop) = std::sync::mpsc::channel::<poe2_app::hotkey::HotkeyCommand>();
     reloaded.state.attach_tray_hotkey_bridge(
@@ -1079,7 +1086,7 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
     let unconfirmed: Value = client
         .put(format!("{base2}/api/settings/hotkey"))
         .header("X-Session-Token", &token2)
-        .json(&json!({ "hotkey": "F10" }))
+        .json(&json!({ "hotkey": "F11" }))
         .send()
         .await
         .unwrap()
@@ -1089,7 +1096,7 @@ async fn hotkey_settings_api_validates_persists_and_handles_two_phase_tray_rebin
         .await
         .unwrap();
     tray_dropper.join().unwrap();
-    assert_eq!(unconfirmed["hotkey"], "F10");
+    assert_eq!(unconfirmed["hotkey"], "F11");
     assert_eq!(unconfirmed["active"], false);
     assert!(
         unconfirmed["error"]

@@ -16,6 +16,8 @@ import type {
   PatchHistoryProgressRequest,
   PutSessionRequest,
   SavedGoal,
+  SettingsPatch,
+  SettingsResponse,
   SimActionsRequest,
   SimActionsResponse,
   SimStepRequest,
@@ -28,6 +30,7 @@ import type {
   TradePreviewResponse,
   TradeStatFilter,
   TradeStatusOption,
+  UpdateStatus,
   WalletScanResponse,
   WandCatalogDto,
   WeightPackDto,
@@ -164,11 +167,31 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   getStatus: () => apiFetch<StatusResponse>('/api/status'),
+  getSettings: () => apiFetch<SettingsResponse>('/api/settings'),
+  patchSettings: (patch: SettingsPatch) =>
+    apiFetch<SettingsResponse>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
   getHotkeySettings: () => apiFetch<HotkeySettingsResponse>('/api/settings/hotkey'),
   updateHotkey: (hotkey: string) =>
     apiFetch<HotkeySettingsResponse>('/api/settings/hotkey', {
       method: 'PUT',
       body: JSON.stringify({ hotkey }),
+    }),
+  setHotkeyCapture: (active: boolean) =>
+    apiFetch<{ active: boolean }>('/api/settings/hotkey-capture', {
+      method: 'POST',
+      body: JSON.stringify({ active }),
+    }),
+  getUpdateStatus: () => apiFetch<UpdateStatus>('/api/updates/status'),
+  checkUpdates: () =>
+    apiFetch<UpdateStatus>('/api/updates/check', {
+      method: 'POST',
+    }),
+  installUpdate: () =>
+    apiFetch<UpdateStatus>('/api/updates/install', {
+      method: 'POST',
     }),
   importDump: (gamePath: string, force = false) =>
     apiFetch<StatusResponse>('/api/dump/import', {

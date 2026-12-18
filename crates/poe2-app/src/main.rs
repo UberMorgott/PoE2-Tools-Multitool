@@ -6,7 +6,24 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use poe2_app::{InstanceLock, resolve_data_dir, start_server_with_tray, tray, win_hooks};
+use poe2_app::{
+    AppError, InstanceLock, resolve_data_dir, self_update, start_server_with_tray, tray, win_hooks,
+};
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn enable_per_monitor_dpi_v2() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: Process-wide DPI awareness setup called once before creating any Win32 window.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_per_monitor_dpi_v2() {}
 
 #[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
@@ -17,6 +34,8 @@ struct CliArgs {
     no_auto_dump: bool,
     no_auto_sync: bool,
     print_url: bool,
+    after_update: bool,
+    after_update_pid: Option<u32>,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
@@ -29,8 +48,18 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         no_auto_dump: false,
         no_auto_sync: false,
         print_url: false,
+        after_update: false,
+        after_update_pid: None,
     };
     while let Some(arg) = args.next() {
+        if let Some(pid_raw) = arg.strip_prefix(self_update::AFTER_UPDATE_PREFIX) {
+            let pid = pid_raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid parent pid in {arg}"))?;
+            out.after_update = true;
+            out.after_update_pid = Some(pid);
+            continue;
+        }
         match arg.as_str() {
             "--data-dir" => {
                 let val = args
@@ -49,9 +78,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--no-auto-dump" => out.no_auto_dump = true,
             "--no-auto-sync" => out.no_auto_sync = true,
             "--print-url" => out.print_url = true,
+            "--after-update" => out.after_update = true,
             "--help" | "-h" => {
                 println!(
-                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--no-auto-dump] [--no-auto-sync] [--print-url]"
+                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--no-auto-dump] [--no-auto-sync] [--print-url] [--after-update[=<pid>]]"
                 );
                 std::process::exit(0);
             }
@@ -61,7 +91,73 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     Ok(out)
 }
 
+fn acquire_instance_lock_with_update_wait(
+    data_dir: &std::path::Path,
+    after_update: bool,
+) -> Result<InstanceLock, AppError> {
+    let max_attempts = if after_update { 50 } else { 1 };
+    for attempt in 0..max_attempts {
+        match InstanceLock::acquire(data_dir) {
+            Ok(lock) => return Ok(lock),
+            Err(AppError::AlreadyRunning(_)) if attempt + 1 < max_attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    InstanceLock::acquire(data_dir)
+}
+
+fn spawn_background_sync_and_updates(
+    rt: &tokio::runtime::Runtime,
+    state: &Arc<poe2_app::AppState>,
+) {
+    state.overlay_runtime.enable_auto_refresh();
+    let state_for_sync = Arc::clone(state);
+    let mut sync_shutdown_rx = state.shutdown_tx.subscribe();
+    rt.spawn(async move {
+        loop {
+            let overlay_league = state_for_sync.current_settings().league;
+            state_for_sync.trigger_overlay_market_refresh(overlay_league, false, true);
+            if let Some(league) = state_for_sync.market_needs_startup_sync() {
+                let _ = state_for_sync.sync_market_prices(&league, true).await;
+            }
+            let _ = state_for_sync.sync_community_weights(false).await;
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(30 * 60)) => {}
+                changed = sync_shutdown_rx.changed() => {
+                    if changed.is_err() || *sync_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Background rate-limit-free GitHub Releases update check (+ optional auto-install).
+    if state.current_settings().updates.auto_check {
+        let state_for_update = Arc::clone(state);
+        rt.spawn(async move {
+            let status = state_for_update.check_for_updates().await;
+            if status.update_available && state_for_update.current_settings().updates.auto_install {
+                let _ = state_for_update.install_latest_update(true).await;
+            }
+        });
+    }
+}
+
+fn attempt_post_update_rollback(after_update: bool) {
+    if after_update
+        && let Ok(current_exe) = env::current_exe()
+        && let Err(rb_err) = self_update::rollback_after_failed_update(&current_exe)
+    {
+        eprintln!("failed to roll back update: {rb_err}");
+    }
+}
+
 fn main() -> ExitCode {
+    enable_per_monitor_dpi_v2();
+
     let cli = match parse_cli_args() {
         Ok(c) => c,
         Err(e) => {
@@ -69,6 +165,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Wait for the previous process to finish exiting BEFORE acquiring InstanceLock.
+    if let Some(parent_pid) = cli.after_update_pid {
+        let _ = win_hooks::wait_for_pid_exit(parent_pid, std::time::Duration::from_secs(10));
+    }
 
     let data_dir = match resolve_data_dir(cli.data_dir.as_deref()) {
         Ok(d) => d,
@@ -79,7 +180,7 @@ fn main() -> ExitCode {
     };
 
     // Acquire OS kernel single-instance lock BEFORE opening SQLite or binding the port.
-    let _lock = match InstanceLock::acquire(&data_dir) {
+    let _lock = match acquire_instance_lock_with_update_wait(&data_dir, cli.after_update) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("{e}");
@@ -94,6 +195,7 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("failed to start tokio runtime: {e}");
+            attempt_post_update_rollback(cli.after_update);
             return ExitCode::FAILURE;
         }
     };
@@ -102,9 +204,16 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("failed to start local server: {e}");
+            attempt_post_update_rollback(cli.after_update);
             return ExitCode::FAILURE;
         }
     };
+
+    // Clean up previous `.<exe>.old*` / `.<exe>.failed*` / `.<exe>.new` self-update artifacts
+    // ONLY AFTER the new binary has confirmed server & SQLite readiness.
+    if let Ok(current_exe) = env::current_exe() {
+        let _ = self_update::cleanup_old_binaries(&current_exe);
+    }
 
     let launch_url = running.launch_url();
     if cli.print_url {
@@ -124,27 +233,11 @@ fn main() -> ExitCode {
         });
     }
 
-    // Automatically synchronize live poe.ninja / poe2scout rates (30m TTL) and community mod
-    // spawn weights (24h TTL, Craft of Exile + PoE2DB) on startup and periodically while running.
+    // Automatically synchronize live poe.ninja / poe2scout rates (30m TTL), overlay live price
+    // book + CDN Ritual icons (<data_dir>/cache/), community mod spawn weights (24h TTL), and
+    // GitHub Releases update checks on startup and periodically while running.
     if !cli.no_auto_sync {
-        let state_for_sync = Arc::clone(&running.state);
-        let mut sync_shutdown_rx = running.state.shutdown_tx.subscribe();
-        rt.spawn(async move {
-            loop {
-                if let Some(league) = state_for_sync.market_needs_startup_sync() {
-                    let _ = state_for_sync.sync_market_prices(&league, true).await;
-                }
-                let _ = state_for_sync.sync_community_weights(false).await;
-                tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_secs(30 * 60)) => {}
-                    changed = sync_shutdown_rx.changed() => {
-                        if changed.is_err() || *sync_shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        spawn_background_sync_and_updates(&rt, &running.state);
     }
 
     // Wire Ctrl+C to graceful shutdown.

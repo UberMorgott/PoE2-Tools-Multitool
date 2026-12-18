@@ -25,8 +25,10 @@ pub struct CapturedWindow {
 
 /// Passively captures the `"Path of Exile 2"` window (exact title match) into PNG bytes.
 ///
-/// Strictly read-only screen capture: zero game memory access, zero input injection.
-/// Prefers Windows Graphics Capture (WGC) and automatically falls back to `PrintWindow`.
+/// Strictly read-only single-shot screen capture: zero game memory access, zero input injection,
+/// and at most ONE physical frame read per call (no multi-frame retry loops and no same-call
+/// fallback across capture backends; if the selected backend fails, the alternate backend is used
+/// only on the next call).
 ///
 /// # Errors
 /// Returns [`crate::VisionError`] if the window is missing, minimized, blank, or on non-Windows.
@@ -44,7 +46,8 @@ pub fn capture_poe2_window_png() -> Result<CapturedWindow> {
 /// Passively captures a visible top-level window matching `title_substring` into PNG bytes
 /// (exact title matches are prioritized over substring matches).
 ///
-/// Prefers Windows Graphics Capture (WGC) and automatically falls back to `PrintWindow`.
+/// Strictly single-shot: performs at most ONE physical frame read per call (switches between WGC
+/// and `PrintWindow` only on a subsequent call after failure).
 ///
 /// # Errors
 /// Returns [`crate::VisionError`] if the window is missing, minimized, blank, or on non-Windows.
@@ -65,6 +68,7 @@ pub fn capture_window_by_title_png(title_substring: &str) -> Result<CapturedWind
 mod win_impl {
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -113,11 +117,51 @@ mod win_impl {
     use super::{CaptureMethod, CapturedWindow};
     use crate::error::{Result, VisionError};
     use crate::image_buf::{MAX_IMAGE_DIM, RgbaImage};
+    use crate::win_ocr::ensure_winrt_mta_alive;
 
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     const WGC_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
-    const MAX_BLANK_WGC_RETRIES: u8 = 2;
     const HGDI_ERROR_PTR: *mut c_void = core::ptr::without_provenance_mut(usize::MAX);
+
+    /// Remembers whether the previous single-shot capture failed on WGC so the NEXT call switches
+    /// to `PrintWindow` without ever performing two captures on a single hotkey press.
+    static PREFER_PRINT_WINDOW_NEXT: AtomicBool = AtomicBool::new(false);
+
+    fn select_single_shot_method(
+        prefer_print_window: &AtomicBool,
+        wgc_supported: bool,
+    ) -> CaptureMethod {
+        if !wgc_supported || prefer_print_window.load(Ordering::Acquire) {
+            CaptureMethod::PrintWindow
+        } else {
+            CaptureMethod::Wgc
+        }
+    }
+
+    fn run_single_shot<F>(
+        prefer_print_window: &AtomicBool,
+        wgc_supported: bool,
+        mut capture_once: F,
+    ) -> Result<(RgbaImage, CaptureMethod)>
+    where
+        F: FnMut(CaptureMethod) -> Result<RgbaImage>,
+    {
+        let method = select_single_shot_method(prefer_print_window, wgc_supported);
+        match capture_once(method) {
+            Ok(img) => Ok((img, method)),
+            Err(err) => {
+                // Switch backend only for the NEXT call; never issue a second capture on this press.
+                match method {
+                    CaptureMethod::Wgc => prefer_print_window.store(true, Ordering::Release),
+                    CaptureMethod::PrintWindow if wgc_supported => {
+                        prefer_print_window.store(false, Ordering::Release);
+                    }
+                    CaptureMethod::PrintWindow => {}
+                }
+                Err(err)
+            }
+        }
+    }
 
     #[derive(Clone, Copy, Eq, PartialEq, Debug)]
     struct ClientCrop {
@@ -556,39 +600,23 @@ mod win_impl {
             .map_err(|e| VisionError::CaptureFailed(format!("StartCapture: {e}")))?;
 
         let deadline = Instant::now() + WGC_FRAME_TIMEOUT;
-        let mut blank_retries = 0u8;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(VisionError::CaptureFailed(
-                    "WGC frame arrival timed out".to_owned(),
-                ));
-            }
-            rx.recv_timeout(remaining).map_err(|_| {
-                VisionError::CaptureFailed("WGC frame arrival timed out".to_owned())
-            })?;
+        rx.recv_timeout(WGC_FRAME_TIMEOUT)
+            .map_err(|_| VisionError::CaptureFailed("WGC frame arrival timed out".to_owned()))?;
 
-            let Ok(frame) = pool_guard.pool.TryGetNextFrame() else {
-                continue;
-            };
-            let frame_guard = FrameGuard(frame);
-            match read_wgc_frame_rgba(
-                &frame_guard.0,
-                hwnd,
-                item_size,
-                crop_before,
-                &d3d_device,
-                &d3d_context,
-                deadline,
-            ) {
-                Ok(img) => return Ok(img),
-                Err(VisionError::EmptyFrame) if blank_retries < MAX_BLANK_WGC_RETRIES => {
-                    blank_retries += 1;
-                    drop(frame_guard);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let frame = pool_guard
+            .pool
+            .TryGetNextFrame()
+            .map_err(|e| VisionError::CaptureFailed(format!("TryGetNextFrame: {e}")))?;
+        let frame_guard = FrameGuard(frame);
+        read_wgc_frame_rgba(
+            &frame_guard.0,
+            hwnd,
+            item_size,
+            crop_before,
+            &d3d_device,
+            &d3d_context,
+            deadline,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -959,10 +987,13 @@ mod win_impl {
             return Err(VisionError::WindowMinimized);
         }
 
-        let (img, method) = match capture_wgc_rgba(hwnd) {
-            Ok(wgc_img) => (wgc_img, CaptureMethod::Wgc),
-            Err(_) => (capture_print_window_rgba(hwnd)?, CaptureMethod::PrintWindow),
-        };
+        ensure_winrt_mta_alive();
+        let wgc_supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        let (img, method) =
+            run_single_shot(&PREFER_PRINT_WINDOW_NEXT, wgc_supported, |m| match m {
+                CaptureMethod::Wgc => capture_wgc_rgba(hwnd),
+                CaptureMethod::PrintWindow => capture_print_window_rgba(hwnd),
+            })?;
 
         let width = img.width;
         let height = img.height;
@@ -1236,12 +1267,73 @@ mod win_impl {
         }
 
         #[test]
+        fn single_shot_capture_never_retries_same_call_and_switches_on_next_call() {
+            let prefer_pw = AtomicBool::new(false);
+            let ok_img = || RgbaImage::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap();
+
+            // Press 1: WGC fails -> MUST make strictly 1 attempt (no same-call PrintWindow fallback)
+            // and flip preference for the NEXT call.
+            let mut calls = 0usize;
+            let mut seen = Vec::new();
+            let err = run_single_shot(&prefer_pw, true, |m| {
+                calls += 1;
+                seen.push(m);
+                Err(VisionError::EmptyFrame)
+            });
+            assert!(matches!(err, Err(VisionError::EmptyFrame)));
+            assert_eq!(calls, 1);
+            assert_eq!(seen, vec![CaptureMethod::Wgc]);
+            assert!(prefer_pw.load(Ordering::Acquire));
+
+            // Press 2: switches to PrintWindow and succeeds in 1 attempt.
+            calls = 0;
+            seen.clear();
+            let (_, method) = run_single_shot(&prefer_pw, true, |m| {
+                calls += 1;
+                seen.push(m);
+                Ok(ok_img())
+            })
+            .expect("second press should succeed via PrintWindow");
+            assert_eq!(calls, 1);
+            assert_eq!(method, CaptureMethod::PrintWindow);
+            assert_eq!(seen, vec![CaptureMethod::PrintWindow]);
+
+            // Press 3: if PrintWindow later fails while WGC is supported, flips back for Press 4
+            // without retrying inside Press 3.
+            calls = 0;
+            let err2 = run_single_shot(&prefer_pw, true, |_| {
+                calls += 1;
+                Err(VisionError::EmptyFrame)
+            });
+            assert!(err2.is_err());
+            assert_eq!(calls, 1);
+            assert!(!prefer_pw.load(Ordering::Acquire));
+
+            // Press 4: tries WGC again in 1 attempt.
+            calls = 0;
+            let (_, method4) = run_single_shot(&prefer_pw, true, |m| {
+                calls += 1;
+                assert_eq!(m, CaptureMethod::Wgc);
+                Ok(ok_img())
+            })
+            .expect("fourth press should use WGC");
+            assert_eq!(calls, 1);
+            assert_eq!(method4, CaptureMethod::Wgc);
+        }
+
+        #[test]
         fn captures_painted_window_via_wgc_and_print_window_fallback() {
+            PREFER_PRINT_WINDOW_NEXT.store(false, Ordering::Release);
             let win = TestWindowHandle::spawn("wgc_and_fallback", 240, 160);
 
-            // 1. End-to-end capture (uses WGC on active interactive desktop, falls back cleanly on
-            //    isolated non-interactive desktops where DWM does not compose the window).
-            let captured = capture_window_by_title_png(&win.title).expect("window capture failed");
+            // 1. End-to-end single-shot capture (uses WGC on active interactive desktop; on an
+            //    isolated non-interactive desktop where WGC fails, switches to PrintWindow only
+            //    on the NEXT call).
+            let captured = match capture_window_by_title_png(&win.title) {
+                Ok(c) => c,
+                Err(_) => capture_window_by_title_png(&win.title)
+                    .expect("next-press PrintWindow capture failed"),
+            };
             assert_eq!(captured.width, 240);
             assert_eq!(captured.height, 160);
             assert_ne!(captured.png_bytes.len(), 0);

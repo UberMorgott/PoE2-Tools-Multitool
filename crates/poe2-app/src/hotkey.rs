@@ -1,18 +1,26 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-/// Default global passive screenshot hotkey.
-pub const DEFAULT_HOTKEY: &str = "Alt+C";
+/// Default global passive screenshot / wallet scan hotkey.
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+F9";
 
-/// SQLite `app_settings` key storing the canonical hotkey JSON string.
+/// Default global overlay scan hotkey.
+pub const DEFAULT_OVERLAY_SCAN_HOTKEY: &str = "F7";
+
+/// Default global overlay hide hotkey.
+pub const DEFAULT_OVERLAY_HIDE_HOTKEY: &str = "F10";
+
+/// Legacy SQLite `app_settings` key mirroring `hotkeys.wallet_scan` as a JSON string.
 pub const HOTKEY_SETTING_KEY: &str = "screenshot_hotkey";
 
 /// Curated safe presets surfaced in `GET /api/settings/hotkey` and the Vue UI.
 pub const SUPPORTED_PRESETS: &[&str] = &[
+    "Ctrl+Shift+F9",
     "Alt+C",
     "Ctrl+Shift+C",
     "Ctrl+Alt+S",
     "Alt+S",
+    "F7",
     "F8",
     "F9",
     "F10",
@@ -23,6 +31,68 @@ pub const SUPPORTED_PRESETS: &[&str] = &[
 const WIN_MOD_ALT: u32 = 0x0001;
 const WIN_MOD_CONTROL: u32 = 0x0002;
 const WIN_MOD_SHIFT: u32 = 0x0004;
+
+// Win32 virtual key codes for default function keys (VK_F7..=VK_F10).
+const VK_F7: u32 = 0x76;
+const VK_F9: u32 = 0x78;
+const VK_F10: u32 = 0x79;
+
+/// Logical global hotkey slot managed by the Win32 tray runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeySlot {
+    WalletScan,
+    OverlayScan,
+    OverlayHide,
+}
+
+impl HotkeySlot {
+    /// All supported hotkey slots in canonical index order.
+    pub const ALL: [Self; 3] = [Self::WalletScan, Self::OverlayScan, Self::OverlayHide];
+
+    /// Pool of all 6 Win32 `RegisterHotKey` IDs owned by this process (3 active + up to 3 staged).
+    pub const ALL_WIN32_IDS: [i32; 6] = [0x2042, 0x2043, 0x2044, 0x2045, 0x2046, 0x2047];
+
+    /// Dense array index (`0..3`) for this slot.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::WalletScan => 0,
+            Self::OverlayScan => 1,
+            Self::OverlayHide => 2,
+        }
+    }
+
+    /// Distinct A/B Win32 `RegisterHotKey` ID pair for two-phase atomic rebinding.
+    #[must_use]
+    pub const fn win32_id_pair(self) -> (i32, i32) {
+        match self {
+            Self::WalletScan => (0x2042, 0x2043),
+            Self::OverlayScan => (0x2044, 0x2045),
+            Self::OverlayHide => (0x2046, 0x2047),
+        }
+    }
+
+    /// Default canonical hotkey string for this slot.
+    #[must_use]
+    pub const fn default_combo(self) -> &'static str {
+        match self {
+            Self::WalletScan => DEFAULT_HOTKEY,
+            Self::OverlayScan => DEFAULT_OVERLAY_SCAN_HOTKEY,
+            Self::OverlayHide => DEFAULT_OVERLAY_HIDE_HOTKEY,
+        }
+    }
+
+    /// Localized Russian display label for validation and conflict messages.
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::WalletScan => "Сканер кошелька / крафт",
+            Self::OverlayScan => "Скан оверлея",
+            Self::OverlayHide => "Скрыть оверлей",
+        }
+    }
+}
 
 /// Validated, canonically formatted global hotkey specification.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -36,18 +106,40 @@ pub struct HotkeySpec {
 
 impl Default for HotkeySpec {
     fn default() -> Self {
-        Self {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            vk: u32::from(b'C'),
-            canonical: DEFAULT_HOTKEY.to_owned(),
-        }
+        Self::default_for_slot(HotkeySlot::WalletScan)
     }
 }
 
 impl HotkeySpec {
-    /// Parses and validates a hotkey string (e.g. `"Alt+C"`, `"Ctrl+Shift+C"`, `"F9"`).
+    /// Returns the built-in default `HotkeySpec` for a given slot without panicking.
+    #[must_use]
+    pub fn default_for_slot(slot: HotkeySlot) -> Self {
+        match slot {
+            HotkeySlot::WalletScan => Self {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                vk: VK_F9,
+                canonical: DEFAULT_HOTKEY.to_owned(),
+            },
+            HotkeySlot::OverlayScan => Self {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                vk: VK_F7,
+                canonical: DEFAULT_OVERLAY_SCAN_HOTKEY.to_owned(),
+            },
+            HotkeySlot::OverlayHide => Self {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                vk: VK_F10,
+                canonical: DEFAULT_OVERLAY_HIDE_HOTKEY.to_owned(),
+            },
+        }
+    }
+
+    /// Parses and validates a hotkey string (e.g. `"Ctrl+Shift+F9"`, `"Alt+C"`, `"F7"`).
     ///
     /// Rejects bare printable keys, Shift-only printable keys, Windows-reserved `F12`,
     /// `Alt+F4`, clipboard combos (`Ctrl+C/V/X/A/Z`), and system keys (`Delete`, `Esc`, `Win`).
@@ -114,7 +206,7 @@ impl HotkeySpec {
                 _ => {
                     if key.is_some() {
                         return Err(format!(
-                            "Указано несколько основных клавиш в «{trimmed}». Допускается только одна клавиша (A–Z, 0–9 или F1–F11)."
+                            "Указано несколько основных клавиш в «{trimmed}». Допускается только одна основная клавиша."
                         ));
                     }
                     key = Some(parse_primary_key(tok, &lower)?);
@@ -122,11 +214,11 @@ impl HotkeySpec {
             }
         }
 
-        let Some((vk, key_label, is_fn_key)) = key else {
-            return Err("Укажите основную клавишу (A–Z, 0–9 или F1–F11).".to_owned());
+        let Some((vk, key_label, allow_bare)) = key else {
+            return Err("Укажите основную клавишу (A–Z, 0–9, F1–F11, Numpad0–9, Insert/Home/End/PageUp/PageDown или символы).".to_owned());
         };
 
-        if !is_fn_key && !ctrl && !alt {
+        if !allow_bare && !ctrl && !alt {
             if shift {
                 return Err(
                     "Комбинация только с Shift мешает вводу текста; добавьте Ctrl или Alt (например, Alt+C или Ctrl+Shift+C)."
@@ -211,7 +303,52 @@ impl HotkeySpec {
     }
 }
 
+fn map_cyrillic_qwerty(ch: char) -> Option<&'static str> {
+    match ch {
+        'й' | 'Й' => Some("q"),
+        'ц' | 'Ц' => Some("w"),
+        'у' | 'У' => Some("e"),
+        'к' | 'К' => Some("r"),
+        'е' | 'Е' => Some("t"),
+        'н' | 'Н' => Some("y"),
+        'г' | 'Г' => Some("u"),
+        'ш' | 'Ш' => Some("i"),
+        'щ' | 'Щ' => Some("o"),
+        'з' | 'З' => Some("p"),
+        'х' | 'Х' => Some("bracketleft"),
+        'ъ' | 'Ъ' => Some("bracketright"),
+        'ф' | 'Ф' => Some("a"),
+        'ы' | 'Ы' => Some("s"),
+        'в' | 'В' => Some("d"),
+        'а' | 'А' => Some("f"),
+        'п' | 'П' => Some("g"),
+        'р' | 'Р' => Some("h"),
+        'о' | 'О' => Some("j"),
+        'л' | 'Л' => Some("k"),
+        'д' | 'Д' => Some("l"),
+        'ж' | 'Ж' => Some("semicolon"),
+        'э' | 'Э' => Some("quote"),
+        'я' | 'Я' => Some("z"),
+        'ч' | 'Ч' => Some("x"),
+        'с' | 'С' => Some("c"),
+        'м' | 'М' => Some("v"),
+        'и' | 'И' => Some("b"),
+        'т' | 'Т' => Some("n"),
+        'ь' | 'Ь' => Some("m"),
+        'б' | 'Б' => Some("comma"),
+        'ю' | 'Ю' => Some("period"),
+        'ё' | 'Ё' => Some("backquote"),
+        _ => None,
+    }
+}
+
 fn parse_primary_key(raw_tok: &str, lower: &str) -> Result<(u32, String, bool), String> {
+    let mut chars = lower.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next())
+        && let Some(mapped) = map_cyrillic_qwerty(ch)
+    {
+        return parse_primary_key(raw_tok, mapped);
+    }
     let bytes = lower.as_bytes();
     if bytes.len() == 1 {
         let b = bytes[0];
@@ -231,8 +368,35 @@ fn parse_primary_key(raw_tok: &str, lower: &str) -> Result<(u32, String, bool), 
     {
         return Ok((0x70 + (num - 1), format!("F{num}"), true));
     }
+    if let Some(rest) = lower
+        .strip_prefix("numpad")
+        .or_else(|| lower.strip_prefix("num"))
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        let digit = u32::from(rest.as_bytes()[0] - b'0');
+        return Ok((0x60 + digit, format!("Numpad{digit}"), true));
+    }
+    match lower {
+        "insert" | "ins" => return Ok((0x2D, "Insert".to_owned(), true)),
+        "home" => return Ok((0x24, "Home".to_owned(), true)),
+        "end" => return Ok((0x23, "End".to_owned(), true)),
+        "pageup" | "pgup" => return Ok((0x21, "PageUp".to_owned(), true)),
+        "pagedown" | "pgdn" => return Ok((0x22, "PageDown".to_owned(), true)),
+        "backquote" | "~" | "`" => return Ok((0xC0, "Backquote".to_owned(), false)),
+        "minus" | "-" => return Ok((0xBD, "Minus".to_owned(), false)),
+        "equal" | "=" => return Ok((0xBB, "Equal".to_owned(), false)),
+        "bracketleft" | "[" => return Ok((0xDB, "BracketLeft".to_owned(), false)),
+        "bracketright" | "]" => return Ok((0xDD, "BracketRight".to_owned(), false)),
+        "semicolon" | ";" => return Ok((0xBA, "Semicolon".to_owned(), false)),
+        "quote" | "'" => return Ok((0xDE, "Quote".to_owned(), false)),
+        "comma" | "," => return Ok((0xBC, "Comma".to_owned(), false)),
+        "period" | "." => return Ok((0xBE, "Period".to_owned(), false)),
+        "slash" | "/" => return Ok((0xBF, "Slash".to_owned(), false)),
+        _ => {}
+    }
     Err(format!(
-        "Неизвестная клавиша «{raw_tok}». Допустимы A–Z, 0–9 и F1–F11 с модификаторами Ctrl/Alt/Shift."
+        "Неизвестная клавиша «{raw_tok}». Допустимы A–Z, 0–9, F1–F11, Numpad0–9, Insert/Home/End/PageUp/PageDown и знаки (` - = [ ] ; ' , . /) с модификаторами Ctrl/Alt/Shift."
     ))
 }
 
@@ -257,25 +421,45 @@ pub enum HotkeyBindError {
 /// Result of phase 1 (`Prepare`) in two-phase atomic hotkey rebinding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrepareOutcome {
-    /// Requested chord is already the active OS registration.
+    /// Requested chord is already the active OS registration for this slot.
     AlreadyActive,
     /// Requested chord was newly registered under `new_id` while the old ID remains active.
     Registered(i32),
+    /// Requested chord is currently held by another slot of this same process and will be
+    /// transferred cleanly during `Commit` (supports atomic multi-slot swaps/chains).
+    OwnedByOtherSlot,
 }
 
 /// Two-phase command sent from `AppState` to the owning Win32 tray thread.
 pub enum HotkeyCommand {
     Prepare {
+        slot: HotkeySlot,
         spec: HotkeySpec,
         reply: oneshot::Sender<Result<PrepareOutcome, HotkeyBindError>>,
     },
     Commit {
-        new_id: i32,
+        slot: HotkeySlot,
+        /// `Some(id)` when already registered in `Prepare`; `None` when transferring a chord
+        /// from another slot (`PrepareOutcome::OwnedByOtherSlot`).
+        new_id: Option<i32>,
         spec: HotkeySpec,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), HotkeyBindError>>,
+    },
+    /// Atomically commits a multi-slot update (including 2-slot swaps and 3-slot rotations) by
+    /// reassigning existing Win32 registration IDs between slots without unregistering them.
+    CommitBatch {
+        updates: Vec<(HotkeySlot, Option<i32>, HotkeySpec)>,
+        reply: oneshot::Sender<Result<(), HotkeyBindError>>,
     },
     Abort {
+        slot: HotkeySlot,
         new_id: i32,
+        reply: oneshot::Sender<()>,
+    },
+    /// Temporarily pauses (`active: true`) or resumes (`active: false`) all global Win32 hotkeys
+    /// while the user records a new hotkey combination in the browser UI.
+    SetCapturePause {
+        active: bool,
         reply: oneshot::Sender<()>,
     },
 }
@@ -318,6 +502,13 @@ impl HotkeyBridge {
             crate::tray::notify_cancel_mode(hwnd);
         }
     }
+
+    /// Posts `WM_APP_OVERLAY_HIDE` to hide any visible overlay window on the owning Win32 thread.
+    pub fn hide_overlay(&self) {
+        if let Some(hwnd) = self.notify_hwnd {
+            crate::tray::notify_overlay_hide(hwnd);
+        }
+    }
 }
 
 /// Runtime attachment state of the OS hotkey thread.
@@ -332,21 +523,41 @@ pub enum HotkeyRuntimeMode {
     TrayStopped,
 }
 
-/// Shared hotkey configuration & live OS registration status held by `AppState`.
-pub struct HotkeyRuntime {
+/// Per-slot saved chord and live OS registration state.
+#[derive(Clone, Debug)]
+pub struct HotkeySlotState {
     pub saved: HotkeySpec,
     pub active: bool,
     pub error: Option<String>,
+}
+
+impl HotkeySlotState {
+    #[must_use]
+    pub const fn new(saved: HotkeySpec) -> Self {
+        Self {
+            saved,
+            active: false,
+            error: None,
+        }
+    }
+}
+
+/// Shared 3-slot hotkey configuration & live OS registration status held by `AppState`.
+pub struct HotkeyRuntime {
+    pub slots: [HotkeySlotState; 3],
     pub mode: HotkeyRuntimeMode,
 }
 
 impl HotkeyRuntime {
     #[must_use]
-    pub fn new(saved: HotkeySpec, tray_enabled: bool) -> Self {
+    pub fn new(specs: [HotkeySpec; 3], tray_enabled: bool) -> Self {
+        let [wallet, overlay_scan, overlay_hide] = specs;
         Self {
-            saved,
-            active: false,
-            error: None,
+            slots: [
+                HotkeySlotState::new(wallet),
+                HotkeySlotState::new(overlay_scan),
+                HotkeySlotState::new(overlay_hide),
+            ],
             mode: if tray_enabled {
                 HotkeyRuntimeMode::TrayPending
             } else {
@@ -356,11 +567,22 @@ impl HotkeyRuntime {
     }
 
     #[must_use]
+    pub const fn slot(&self, slot: HotkeySlot) -> &HotkeySlotState {
+        &self.slots[slot.index()]
+    }
+
+    pub const fn slot_mut(&mut self, slot: HotkeySlot) -> &mut HotkeySlotState {
+        &mut self.slots[slot.index()]
+    }
+
+    /// Legacy `/api/settings/hotkey` response mapped to the `WalletScan` slot.
+    #[must_use]
     pub fn to_response(&self) -> HotkeySettingsResponse {
+        let ws = self.slot(HotkeySlot::WalletScan);
         HotkeySettingsResponse {
-            hotkey: self.saved.canonical().to_owned(),
-            active: self.active,
-            error: self.error.clone(),
+            hotkey: ws.saved.canonical().to_owned(),
+            active: ws.active,
+            error: ws.error.clone(),
             supported_presets: SUPPORTED_PRESETS.iter().map(|&s| s.to_owned()).collect(),
         }
     }
@@ -403,6 +625,19 @@ mod tests {
     }
 
     #[test]
+    fn default_slot_specs_match_parsed_defaults_and_have_distinct_ids() {
+        let mut seen_ids = std::collections::HashSet::new();
+        for slot in HotkeySlot::ALL {
+            let def = HotkeySpec::default_for_slot(slot);
+            let parsed = HotkeySpec::parse(slot.default_combo()).unwrap();
+            assert_eq!(def, parsed);
+            let (id_a, id_b) = slot.win32_id_pair();
+            assert!(seen_ids.insert(id_a));
+            assert!(seen_ids.insert(id_b));
+        }
+    }
+
+    #[test]
     fn rejects_bare_printable_and_dangerous_shortcuts() {
         for bad in [
             "",
@@ -437,5 +672,82 @@ mod tests {
             let parsed = HotkeySpec::parse(preset).unwrap();
             assert_eq!(parsed.canonical(), preset);
         }
+    }
+
+    #[test]
+    fn parses_extended_numpad_nav_and_punctuation_keys() {
+        let cases = [
+            ("Numpad0", "Numpad0", 0x60),
+            ("numpad9", "Numpad9", 0x69),
+            ("Ctrl+Numpad5", "Ctrl+Numpad5", 0x65),
+            ("Insert", "Insert", 0x2D),
+            ("Home", "Home", 0x24),
+            ("End", "End", 0x23),
+            ("PageUp", "PageUp", 0x21),
+            ("PageDown", "PageDown", 0x22),
+            ("Alt+Backquote", "Alt+Backquote", 0xC0),
+            ("Ctrl+~", "Ctrl+Backquote", 0xC0),
+            ("Alt+Minus", "Alt+Minus", 0xBD),
+            ("Ctrl+Equal", "Ctrl+Equal", 0xBB),
+            ("Alt+BracketLeft", "Alt+BracketLeft", 0xDB),
+            ("Alt+BracketRight", "Alt+BracketRight", 0xDD),
+            ("Ctrl+Semicolon", "Ctrl+Semicolon", 0xBA),
+            ("Alt+Quote", "Alt+Quote", 0xDE),
+            ("Ctrl+Comma", "Ctrl+Comma", 0xBC),
+            ("Ctrl+Period", "Ctrl+Period", 0xBE),
+            ("Alt+Slash", "Alt+Slash", 0xBF),
+        ];
+        for (input, canonical, vk) in cases {
+            let spec = HotkeySpec::parse(input).unwrap();
+            assert_eq!(spec.canonical(), canonical);
+            assert_eq!(spec.vk(), vk);
+        }
+
+        // Bare punctuation keys still require Ctrl or Alt.
+        for bare_punct in [
+            "Backquote",
+            "Minus",
+            "Equal",
+            "BracketLeft",
+            "BracketRight",
+            "Semicolon",
+            "Quote",
+            "Comma",
+            "Period",
+            "Slash",
+            "Shift+Slash",
+        ] {
+            assert!(
+                HotkeySpec::parse(bare_punct).is_err(),
+                "expected `{bare_punct}` to require Ctrl/Alt"
+            );
+        }
+    }
+
+    #[test]
+    fn maps_russian_cyrillic_letters_to_qwerty_vk() {
+        assert_eq!(
+            HotkeySpec::parse("Alt+С").unwrap(),
+            HotkeySpec::parse("Alt+C").unwrap()
+        );
+        assert_eq!(
+            HotkeySpec::parse("Alt+с").unwrap(),
+            HotkeySpec::parse("Alt+C").unwrap()
+        );
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+Shift+К").unwrap(),
+            HotkeySpec::parse("Ctrl+Shift+R").unwrap()
+        );
+        assert_eq!(
+            HotkeySpec::parse("Alt+ё").unwrap(),
+            HotkeySpec::parse("Alt+Backquote").unwrap()
+        );
+        assert_eq!(
+            HotkeySpec::parse("Alt+Ё").unwrap(),
+            HotkeySpec::parse("Alt+Backquote").unwrap()
+        );
+        // Clipboard and bare-key guards still apply after layout normalization.
+        assert!(HotkeySpec::parse("Ctrl+С").is_err());
+        assert!(HotkeySpec::parse("С").is_err());
     }
 }

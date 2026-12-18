@@ -1,0 +1,701 @@
+//! Single-shot overlay analyzer modules (Expedition Runeshape, Ritual Favours) and shared badge
+//! formatting / legend helpers.
+
+#[forbid(unsafe_code)]
+pub mod essence;
+pub mod expedition;
+pub mod ritual;
+
+use poe2_core::{
+    DisplayCurrency, FrameSnapshot, GameLanguage, OverlayAnnotation, PriceBook, PriceConfidence,
+    Rect,
+};
+use poe2_vision::NormalizedView;
+
+use crate::settings::MultitoolSettings;
+
+/// Compact localized Russian legend explaining overlay badge symbols.
+pub const LEGEND_TEXT_RU: &str = "★ топ · ~ мало сделок · ⚠ разброс · ? нет цены";
+/// Compact localized English legend explaining overlay badge symbols.
+pub const LEGEND_TEXT_EN: &str = "★ best · ~ low vol · ⚠ spread · ? unknown";
+
+/// Common interface implemented by single-shot overlay analyzer modules (Expedition, Ritual,
+/// and Stage 5 Essence/Vaal).
+pub trait OverlayModule {
+    /// Stable module identifier (e.g. `"expedition"`, `"ritual"`).
+    fn id(&self) -> &'static str;
+
+    /// Analyzes a single captured frame against `prices` and emits screen-aligned annotations.
+    fn analyze(&self, frame: &FrameSnapshot, prices: &dyn PriceBook) -> Vec<OverlayAnnotation>;
+}
+
+/// Per-scan display & localization options derived from [`MultitoolSettings`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayScanConfig {
+    pub language: GameLanguage,
+    pub display_currency: DisplayCurrency,
+    pub show_unknown_badges: bool,
+    pub show_legend: bool,
+    pub min_display_ex: f64,
+}
+
+impl Default for OverlayScanConfig {
+    fn default() -> Self {
+        Self {
+            language: GameLanguage::Auto,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: true,
+            show_legend: true,
+            min_display_ex: 0.0,
+        }
+    }
+}
+
+impl OverlayScanConfig {
+    /// Projects runtime [`MultitoolSettings`] into a lightweight scan configuration.
+    #[must_use]
+    pub fn from_settings(settings: &MultitoolSettings) -> Self {
+        Self {
+            language: GameLanguage::from_code(&settings.language),
+            display_currency: settings.display_currency,
+            show_unknown_badges: settings.overlay.show_unknown_badges,
+            show_legend: settings.overlay.show_legend,
+            min_display_ex: settings.overlay.min_display_ex,
+        }
+    }
+}
+
+/// Returns the localized legend pill text for `language`.
+#[must_use]
+pub const fn legend_text(language: GameLanguage) -> &'static str {
+    match language {
+        GameLanguage::Ru => LEGEND_TEXT_RU,
+        _ => LEGEND_TEXT_EN,
+    }
+}
+
+/// Builds a compact neutral legend pill positioned below `anchor_bottom_y` in 1440p coordinates
+/// and mapped to client pixel space via `view`.
+#[must_use]
+pub fn build_legend_annotation(
+    anchor_x: u32,
+    anchor_bottom_y: u32,
+    min_width: u32,
+    frame_w: u32,
+    frame_h: u32,
+    language: GameLanguage,
+    view: &NormalizedView,
+) -> OverlayAnnotation {
+    let text = legend_text(language);
+    let legend_h = 26u32.min(frame_h.max(1));
+    let est_w = u32::try_from(text.chars().count())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(9)
+        .saturating_add(24);
+    let max_w = frame_w.saturating_sub(8).max(1);
+    let width = min_width.max(est_w).min(max_w).max(1);
+    let x = anchor_x.min(frame_w.saturating_sub(width));
+    let y = anchor_bottom_y
+        .saturating_add(6)
+        .min(frame_h.saturating_sub(legend_h));
+    OverlayAnnotation {
+        rect: view.to_client_rect(Rect {
+            x,
+            y,
+            width,
+            height: legend_h,
+        }),
+        badge_text: text.to_owned(),
+        highlight_rank: None,
+        confidence: PriceConfidence::Unknown,
+        tooltip_lines: vec!["Overlay legend".to_owned()],
+    }
+}
+
+/// Formats a compact numeric value with up to 1 decimal place (omitting trailing `.0`).
+fn format_compact_num(val: f64, one_decimal_below: f64) -> String {
+    if val >= one_decimal_below {
+        format!("{val:.0}")
+    } else {
+        let rounded = (val * 10.0).round() / 10.0;
+        if (rounded - rounded.round()).abs() < 1e-6 {
+            format!("{rounded:.0}")
+        } else {
+            format!("{rounded:.1}")
+        }
+    }
+}
+
+/// Formats a Divine amount: 2 trimmed decimals below `1.0` (e.g. `0.42`, `0.5`), 1 decimal for
+/// `[1.0, 100.0)` (e.g. `1.5`), and whole integers at `>= 100.0`.
+fn format_divine_num(val: f64) -> String {
+    if val >= 100.0 {
+        format!("{val:.0}")
+    } else if val >= 1.0 {
+        format_compact_num(val, 100.0)
+    } else {
+        let rounded = (val * 100.0).round() / 100.0;
+        if (rounded - rounded.round()).abs() < 1e-6 {
+            format!("{rounded:.0}")
+        } else {
+            let formatted = format!("{rounded:.2}");
+            formatted
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        }
+    }
+}
+
+fn format_unit_or_total(
+    total: f64,
+    unit: f64,
+    qty: u32,
+    show_stack_breakdown: bool,
+    suffix: &str,
+) -> String {
+    // Omit `qty×unit` breakdown when `unit` would round to `0` (`< 0.05`); show stack total instead.
+    if show_stack_breakdown && qty > 1 && unit >= 0.05 {
+        return format!("{qty}×{} {suffix}", format_compact_num(unit, 10.0));
+    }
+    if total > 0.0 && total < 0.05 {
+        return format!("<0.1 {suffix}");
+    }
+    format!("{} {suffix}", format_compact_num(total, 10.0))
+}
+
+fn format_exalted_fallback(
+    total_ex: f64,
+    unit_ex: f64,
+    qty: u32,
+    show_stack_breakdown: bool,
+) -> String {
+    format_unit_or_total(total_ex, unit_ex, qty, show_stack_breakdown, "Ex")
+}
+
+/// Formats a clean overlay price badge according to `display_currency`:
+/// - `DisplayCurrency::Exalted`: shows `Div` when `total_ex >= 0.95 * divine_rate_ex`, else `Ex`.
+/// - `DisplayCurrency::Chaos`: converts via `chaos_rate_ex` (`Ch`), falling back to `Ex` if unavailable.
+/// - `DisplayCurrency::Divine`: shows `Div` when `total_ex / divine_rate_ex >= 0.05` (e.g. `0.42 Div`
+///   / `1.5 Div`), falling back to `Ex` if `divine_rate_ex` is unavailable or below `0.05 Div`.
+#[must_use]
+pub fn format_price_badge(
+    total_ex: f64,
+    unit_ex: f64,
+    qty: u32,
+    display_currency: DisplayCurrency,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+    show_stack_breakdown: bool,
+) -> String {
+    match display_currency {
+        DisplayCurrency::Exalted => {
+            if let Some(rate) = divine_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+                && total_ex >= rate * 0.95
+            {
+                let div = total_ex / rate;
+                return format!("{} Div", format_compact_num(div, 100.0));
+            }
+            format_exalted_fallback(total_ex, unit_ex, qty, show_stack_breakdown)
+        }
+        DisplayCurrency::Chaos => {
+            if let Some(rate) = chaos_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+            {
+                let total_ch = total_ex / rate;
+                let unit_ch = unit_ex / rate;
+                return format_unit_or_total(total_ch, unit_ch, qty, show_stack_breakdown, "Ch");
+            }
+            format_exalted_fallback(total_ex, unit_ex, qty, show_stack_breakdown)
+        }
+        DisplayCurrency::Divine => {
+            if let Some(rate) = divine_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+            {
+                let div = total_ex / rate;
+                if div >= 0.05 {
+                    return format!("{} Div", format_divine_num(div));
+                }
+            }
+            format_exalted_fallback(total_ex, unit_ex, qty, show_stack_breakdown)
+        }
+    }
+}
+
+fn format_range_bound(val: f64, one_decimal_below: f64) -> String {
+    if val > 0.0 && val < 0.05 {
+        "<0.1".to_owned()
+    } else {
+        format_compact_num(val, one_decimal_below)
+    }
+}
+
+fn format_scaled_range(min_val: f64, max_val: f64, one_decimal_below: f64, unit: &str) -> String {
+    let min_s = format_range_bound(min_val, one_decimal_below);
+    let max_s = format_range_bound(max_val, one_decimal_below);
+    if min_s == max_s {
+        format!("{min_s} {unit}")
+    } else {
+        format!("{min_s}\u{2013}{max_s} {unit}")
+    }
+}
+
+fn format_divine_range(min_div: f64, max_div: f64) -> String {
+    let min_s = format_divine_num(min_div);
+    let max_s = format_divine_num(max_div);
+    if min_s == max_s {
+        format!("{min_s} Div")
+    } else {
+        format!("{min_s}\u{2013}{max_s} Div")
+    }
+}
+
+/// Parses `"diverging: <min>–<max> Ex"` (en-dash or ASCII hyphen) from a `PriceQuote::note`.
+fn parse_diverging_range_ex(note: &str) -> Option<(f64, f64)> {
+    let idx = note.find("diverging:")?;
+    let after = note[idx + "diverging:".len()..].trim_start();
+    let range_part = after.split(" Ex").next()?.trim();
+    let (min_raw, max_raw) = range_part
+        .split_once('\u{2013}')
+        .or_else(|| range_part.split_once('-'))?;
+    let min_ex = min_raw.trim().parse::<f64>().ok()?;
+    let max_ex = max_raw.trim().parse::<f64>().ok()?;
+    if min_ex.is_finite() && max_ex.is_finite() && min_ex > 0.0 && max_ex >= min_ex {
+        Some((min_ex, max_ex))
+    } else {
+        None
+    }
+}
+
+/// Formats a compact `<min>–<max> <unit>` range from a `PriceQuote::note` containing
+/// `"diverging: <min>–<max> Ex"`, multiplied by `qty` and converted to `display_currency`.
+#[must_use]
+pub fn format_suspect_range(
+    note: Option<&str>,
+    qty: u32,
+    display_currency: DisplayCurrency,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+) -> Option<String> {
+    if qty == 0 {
+        return None;
+    }
+    let (unit_min_ex, unit_max_ex) = parse_diverging_range_ex(note?)?;
+    let scale = f64::from(qty);
+    let min_ex = unit_min_ex * scale;
+    let max_ex = unit_max_ex * scale;
+    if !min_ex.is_finite() || !max_ex.is_finite() || min_ex <= 0.0 || max_ex < min_ex {
+        return None;
+    }
+
+    let formatted = match display_currency {
+        DisplayCurrency::Exalted => {
+            if let Some(rate) = divine_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+                && max_ex >= rate * 0.95
+                && min_ex / rate >= 0.1
+            {
+                format_scaled_range(min_ex / rate, max_ex / rate, 100.0, "Div")
+            } else {
+                format_scaled_range(min_ex, max_ex, 10.0, "Ex")
+            }
+        }
+        DisplayCurrency::Chaos => {
+            if let Some(rate) = chaos_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+            {
+                format_scaled_range(min_ex / rate, max_ex / rate, 10.0, "Ch")
+            } else {
+                format_scaled_range(min_ex, max_ex, 10.0, "Ex")
+            }
+        }
+        DisplayCurrency::Divine => {
+            if let Some(rate) = divine_rate_ex
+                && rate.is_finite()
+                && rate > 0.0
+                && min_ex / rate >= 0.05
+            {
+                format_divine_range(min_ex / rate, max_ex / rate)
+            } else {
+                format_scaled_range(min_ex, max_ex, 10.0, "Ex")
+            }
+        }
+    };
+    Some(formatted)
+}
+
+/// Prefixes a formatted price badge with status symbols so confidence/rank colors are
+/// self-explanatory. Enforces the Solid-only `★` guard and hides fabricated midpoints for
+/// `PriceConfidence::Suspect` (displaying `"⚠ разброс"` / `"⚠ spread"` when no explicit range
+/// is available).
+#[must_use]
+pub fn decorate_price_badge(
+    price: &str,
+    confidence: PriceConfidence,
+    highlight_rank: Option<u8>,
+    language: GameLanguage,
+) -> String {
+    if confidence == PriceConfidence::Unknown {
+        return "?".to_owned();
+    }
+    if confidence == PriceConfidence::Suspect {
+        return match language {
+            GameLanguage::Ru => "⚠ разброс".to_owned(),
+            _ => "⚠ spread".to_owned(),
+        };
+    }
+    if highlight_rank == Some(1) && confidence == PriceConfidence::Solid {
+        return format!("★ {price}");
+    }
+    match confidence {
+        PriceConfidence::LowVol => format!("~{price}"),
+        PriceConfidence::Solid => price.to_owned(),
+        PriceConfidence::Suspect | PriceConfidence::Unknown => unreachable!(),
+    }
+}
+
+/// Decorates a quote price badge, rendering `"⚠ <min>–<max> <unit>"` for
+/// `PriceConfidence::Suspect` when `note` contains a diverging price range (falling back to
+/// `"⚠ разброс"` / `"⚠ spread"` only when no range is present).
+#[must_use]
+pub fn decorate_suspect_or_price_badge(
+    price: &str,
+    confidence: PriceConfidence,
+    note: Option<&str>,
+    qty: u32,
+    cfg: OverlayScanConfig,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+) -> String {
+    if confidence == PriceConfidence::Suspect
+        && let Some(range) = format_suspect_range(
+            note,
+            qty,
+            cfg.display_currency,
+            divine_rate_ex,
+            chaos_rate_ex,
+        )
+    {
+        return format!("⚠ {range}");
+    }
+    decorate_price_badge(price, confidence, None, cfg.language)
+}
+
+#[cfg(test)]
+mod tests {
+    use poe2_core::{DisplayCurrency, GameLanguage, PriceConfidence};
+
+    use super::{
+        LEGEND_TEXT_EN, LEGEND_TEXT_RU, OverlayScanConfig, decorate_price_badge,
+        decorate_suspect_or_price_badge, format_price_badge, format_suspect_range, legend_text,
+    };
+
+    #[test]
+    fn badge_decoration_matches_confidence_and_best_rank() {
+        assert_eq!(
+            decorate_price_badge("50 Ex", PriceConfidence::Solid, Some(1), GameLanguage::En),
+            "★ 50 Ex"
+        );
+        assert_eq!(
+            decorate_price_badge("50 Ex", PriceConfidence::LowVol, Some(1), GameLanguage::En),
+            "~50 Ex"
+        );
+        assert_eq!(
+            decorate_price_badge("12 Ex", PriceConfidence::LowVol, None, GameLanguage::Ru),
+            "~12 Ex"
+        );
+        assert_eq!(
+            decorate_price_badge("501 Ex", PriceConfidence::Suspect, None, GameLanguage::En),
+            "⚠ spread"
+        );
+        assert_eq!(
+            decorate_price_badge(
+                "501 Ex",
+                PriceConfidence::Suspect,
+                Some(1),
+                GameLanguage::Ru
+            ),
+            "⚠ разброс"
+        );
+        assert_eq!(
+            decorate_price_badge("12 Ex", PriceConfidence::Solid, None, GameLanguage::En),
+            "12 Ex"
+        );
+        assert_eq!(
+            decorate_price_badge("12 Ex", PriceConfidence::Unknown, None, GameLanguage::En),
+            "?"
+        );
+    }
+
+    #[test]
+    fn format_price_badge_never_renders_zero_for_positive_tiny_prices() {
+        // Single tiny positive item -> `<0.1 Ex` / `<0.1 Ch`.
+        assert_eq!(
+            format_price_badge(
+                0.02,
+                0.02,
+                1,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                false
+            ),
+            "<0.1 Ex"
+        );
+        assert_eq!(
+            format_price_badge(
+                0.06,
+                0.06,
+                1,
+                DisplayCurrency::Chaos,
+                Some(150.0),
+                Some(3.0),
+                false
+            ),
+            "<0.1 Ch"
+        );
+        // Stack where unit rounds to 0 (`20 × 0.02 Ex = 0.4 Ex`) omits `20×0 Ex` and shows stack total.
+        assert_eq!(
+            format_price_badge(
+                0.4,
+                0.02,
+                20,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                true
+            ),
+            "0.4 Ex"
+        );
+        // Stack where both unit and total are `< 0.05` shows `<0.1 Ex`.
+        assert_eq!(
+            format_price_badge(
+                0.04,
+                0.002,
+                20,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                true
+            ),
+            "<0.1 Ex"
+        );
+        // Chaos stack where unit_ch < 0.05 omits `20×0 Ch` and shows stack total.
+        assert_eq!(
+            format_price_badge(
+                1.2,
+                0.06,
+                20,
+                DisplayCurrency::Chaos,
+                Some(150.0),
+                Some(3.0),
+                true
+            ),
+            "0.4 Ch"
+        );
+    }
+
+    #[test]
+    fn format_price_badge_supports_exalted_and_chaos_modes() {
+        let cases = [
+            (
+                145.0,
+                145.0,
+                1,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                false,
+                "1 Div",
+            ),
+            (
+                225.0,
+                225.0,
+                1,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                false,
+                "1.5 Div",
+            ),
+            (
+                45.0,
+                15.0,
+                3,
+                DisplayCurrency::Exalted,
+                Some(150.0),
+                Some(3.0),
+                true,
+                "3×15 Ex",
+            ),
+            (
+                30.0,
+                30.0,
+                1,
+                DisplayCurrency::Chaos,
+                Some(150.0),
+                Some(3.0),
+                false,
+                "10 Ch",
+            ),
+            (
+                45.0,
+                15.0,
+                3,
+                DisplayCurrency::Chaos,
+                Some(150.0),
+                Some(3.0),
+                true,
+                "3×5 Ch",
+            ),
+            (
+                30.0,
+                30.0,
+                1,
+                DisplayCurrency::Chaos,
+                Some(150.0),
+                None,
+                false,
+                "30 Ex",
+            ),
+        ];
+        for (total, unit, qty, cur, div, chaos, stack, expected) in cases {
+            assert_eq!(
+                format_price_badge(total, unit, qty, cur, div, chaos, stack),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn format_price_badge_supports_divine_mode_and_fallbacks() {
+        let cases = [
+            (63.0, Some(150.0), "0.42 Div"),
+            (225.0, Some(150.0), "1.5 Div"),
+            (6.0, Some(150.0), "6 Ex"),
+            (63.0, None, "63 Ex"),
+        ];
+        for (total, div, expected) in cases {
+            assert_eq!(
+                format_price_badge(
+                    total,
+                    total,
+                    1,
+                    DisplayCurrency::Divine,
+                    div,
+                    Some(3.0),
+                    false
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn legend_text_matches_ru_and_en() {
+        assert_eq!(legend_text(GameLanguage::Ru), LEGEND_TEXT_RU);
+        assert_eq!(legend_text(GameLanguage::En), LEGEND_TEXT_EN);
+        assert_eq!(legend_text(GameLanguage::Auto), LEGEND_TEXT_EN);
+    }
+
+    #[test]
+    fn suspect_range_parses_scales_converts_and_falls_back_cleanly() {
+        let note = "diverging: 0.90\u{2013}1.80 Ex (source divergence 2.00x; poe.ninja=0.90, poe2scout=1.80)";
+        let chaos_cfg = OverlayScanConfig {
+            language: GameLanguage::Ru,
+            display_currency: DisplayCurrency::Chaos,
+            ..OverlayScanConfig::default()
+        };
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "0.4 Ch",
+                PriceConfidence::Suspect,
+                Some(note),
+                1,
+                chaos_cfg,
+                Some(150.0),
+                Some(3.0),
+            ),
+            "⚠ 0.3\u{2013}0.6 Ch"
+        );
+
+        let ex_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            ..OverlayScanConfig::default()
+        };
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "6.5 Ex",
+                PriceConfidence::Suspect,
+                Some("diverging: 2.0\u{2013}4.5 Ex (source divergence 2.25x)"),
+                2,
+                ex_cfg,
+                Some(150.0),
+                Some(3.0),
+            ),
+            "⚠ 4\u{2013}9 Ex"
+        );
+
+        let div_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Divine,
+            ..OverlayScanConfig::default()
+        };
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "0.15 Div",
+                PriceConfidence::Suspect,
+                Some("diverging: 15.0\u{2013}30.0 Ex (source divergence 2.00x)"),
+                1,
+                div_cfg,
+                Some(150.0),
+                Some(3.0),
+            ),
+            "⚠ 0.1\u{2013}0.2 Div"
+        );
+        // Sub-0.05 Div range falls back to Ex.
+        assert_eq!(
+            format_suspect_range(
+                Some("diverging: 1.0\u{2013}4.0 Ex (source divergence 4.00x)"),
+                1,
+                DisplayCurrency::Divine,
+                Some(150.0),
+                Some(3.0),
+            ),
+            Some("1\u{2013}4 Ex".to_owned())
+        );
+
+        // Missing or unparsable note falls back to localized blank spread label.
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "50 Ex",
+                PriceConfidence::Suspect,
+                None,
+                1,
+                chaos_cfg,
+                Some(150.0),
+                Some(3.0),
+            ),
+            "⚠ разброс"
+        );
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "50 Ex",
+                PriceConfidence::Suspect,
+                Some("unstructured note"),
+                1,
+                ex_cfg,
+                Some(150.0),
+                Some(3.0),
+            ),
+            "⚠ spread"
+        );
+    }
+}

@@ -1,0 +1,1026 @@
+//! Async overlay market + Ritual icon runtime backed by `<data_dir>/cache/`
+//! (`poe2_market::live_feeds` + `poe2_market::icons::IconCache`), monotonic league/refresh epoch
+//! guarding, and clean single-shot module dispatch (`Expedition` -> `Ritual` -> Stage 5 `Essence`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use poe2_core::{CatalogIconEntry, FrameSnapshot, OverlayAnnotation, PriceBook as _, Rect};
+use poe2_market::{
+    ConsensusConfig, DEFAULT_CACHE_TTL, IconCache, LivePriceBook, fetch_active_leagues,
+    fetch_live_price_book_with_ttl, validate_cdn_image_url,
+};
+
+use crate::overlay_modules::OverlayScanConfig;
+use crate::overlay_modules::essence::EssenceModule;
+use crate::overlay_modules::expedition::ExpeditionModule;
+use crate::overlay_modules::ritual::{RitualIconBank, RitualModule, prepare_icons_from_paths};
+use crate::settings::MultitoolSettings;
+
+/// Default fallback league name if `fetch_active_leagues` fails while league is set to Auto.
+const FALLBACK_AUTO_LEAGUE: &str = "Conquerors of Wraeclast";
+
+/// Tier-0 categories synced first so every common currency (Chaos, Vaal, Alchemy, Regal,
+/// Exalted, Transmute, Augmentation) and Ritual Omen lands in the very first batch.
+const PRIMARY_CORE_CATEGORIES: &[&str] = &["Currency", "Ritual"];
+
+/// Tier-1 core exchange categories synced immediately after Currency/Ritual and before Uniques.
+const SECONDARY_EXCHANGE_CATEGORIES: &[&str] = &[
+    "Runes",
+    "Essences",
+    "Delirium",
+    "Breach",
+    "Expedition",
+    "SoulCores",
+    "Fragments",
+    "Waystones",
+    "Tablets",
+    "PrecursorTablets",
+    "Abyss",
+];
+
+/// Max number of priority icons to sync per bounded refresh pass (respecting HTTP 429).
+pub const MAX_SYNC_ICONS: usize = 1500;
+
+/// Progressive chunk size for staged icon downloads and `RitualIconBank` re-publishing.
+const ICON_SYNC_BATCH_SIZE: usize = 150;
+
+/// Output of a single-shot overlay frame analysis.
+#[derive(Debug, Clone)]
+pub struct OverlayScanResult {
+    pub module_id: &'static str,
+    pub annotations: Vec<OverlayAnnotation>,
+    pub ritual_grid_client: Option<Rect>,
+}
+
+struct TargetLeagueState {
+    desired_league: String,
+}
+
+/// Shared overlay price book, Ritual icon bank, monotonic refresh epoch, and analyzer modules.
+pub struct OverlayRuntime {
+    cache_dir: PathBuf,
+    price_book: Arc<RwLock<Option<LivePriceBook>>>,
+    ritual_icons: Arc<RwLock<RitualIconBank>>,
+    commit_state: Mutex<TargetLeagueState>,
+    refresh_epoch: Arc<AtomicU64>,
+    refresh_in_flight: Arc<AtomicBool>,
+    auto_refresh_enabled: AtomicBool,
+    expedition: ExpeditionModule,
+    ritual: RitualModule,
+    essence: EssenceModule,
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl OverlayRuntime {
+    /// Creates an [`OverlayRuntime`] storing live market snapshots and icons strictly under
+    /// `<data_dir>/cache/` with `""` (Auto) as the initial desired league.
+    #[must_use]
+    pub fn new(data_dir: &Path) -> Self {
+        Self::with_initial_league(data_dir, "")
+    }
+
+    /// Creates an [`OverlayRuntime`] initialized with `initial_league` (`""` = Auto).
+    #[must_use]
+    pub fn with_initial_league(data_dir: &Path, initial_league: &str) -> Self {
+        Self {
+            cache_dir: data_dir.join("cache"),
+            price_book: Arc::new(RwLock::new(None)),
+            ritual_icons: Arc::new(RwLock::new(RitualIconBank::default())),
+            commit_state: Mutex::new(TargetLeagueState {
+                desired_league: initial_league.trim().to_owned(),
+            }),
+            refresh_epoch: Arc::new(AtomicU64::new(0)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            auto_refresh_enabled: AtomicBool::new(false),
+            expedition: ExpeditionModule::default(),
+            ritual: RitualModule::default(),
+            essence: EssenceModule::default(),
+        }
+    }
+
+    /// Returns the portable cache directory (`<data_dir>/cache/`).
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Returns a handle to the shared live overlay [`LivePriceBook`].
+    #[must_use]
+    pub fn price_book_handle(&self) -> Arc<RwLock<Option<LivePriceBook>>> {
+        Arc::clone(&self.price_book)
+    }
+
+    /// Returns a handle to the shared [`RitualIconBank`].
+    #[must_use]
+    pub fn ritual_icons_handle(&self) -> Arc<RwLock<RitualIconBank>> {
+        Arc::clone(&self.ritual_icons)
+    }
+
+    /// Enables automatic background network refreshes on startup and `PATCH /api/settings` league
+    /// switches (disabled in headless unit tests so tests never perform live HTTP calls).
+    pub fn enable_auto_refresh(&self) {
+        self.auto_refresh_enabled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when automatic background network refreshes are enabled.
+    #[must_use]
+    pub fn is_auto_refresh_enabled(&self) -> bool {
+        self.auto_refresh_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the current monotonic league/refresh epoch.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.refresh_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if a live market snapshot is missing or has exceeded its freshness window.
+    #[must_use]
+    pub fn needs_refresh(&self) -> bool {
+        let guard = self
+            .price_book
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_none_or(LivePriceBook::is_stale)
+    }
+
+    /// Advances the monotonic refresh epoch, updates the desired target league, and invalidates
+    /// any in-flight refresh from an older epoch or league. Clears stale-league prices immediately
+    /// when switching leagues so old-league prices never render.
+    pub fn begin_league_change(&self, new_league: &str) -> u64 {
+        let mut commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let trimmed = new_league.trim();
+        trimmed.clone_into(&mut commit_guard.desired_league);
+        let next_epoch = self.refresh_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let should_clear = {
+            let book_guard = self
+                .price_book
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            book_guard
+                .as_ref()
+                .is_some_and(|b| trimmed.is_empty() || !b.league.eq_ignore_ascii_case(trimmed))
+        };
+        if should_clear {
+            let mut book_guard = self
+                .price_book
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *book_guard = None;
+            let mut icon_guard = self
+                .ritual_icons
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *icon_guard = RitualIconBank::default();
+        }
+        next_epoch
+    }
+
+    /// Advances the monotonic refresh epoch for a same-league refresh (without clearing valid
+    /// current-league prices while the network fetch runs).
+    pub fn begin_refresh_epoch(&self) -> u64 {
+        let _commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.refresh_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Allocates a new refresh epoch ONLY if `requested_league` still matches the current desired
+    /// target league under `commit_state`. Prevents a stale caller holding an older league name
+    /// from superseding a newer league selection.
+    #[must_use]
+    pub fn begin_refresh_epoch_for_league(&self, requested_league: &str) -> Option<u64> {
+        let commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !commit_guard
+            .desired_league
+            .eq_ignore_ascii_case(requested_league.trim())
+        {
+            return None;
+        }
+        Some(self.refresh_epoch.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Atomically publishes `(book, icons)` ONLY if `expected_epoch` is still the current
+    /// monotonic epoch AND `book.league` is compatible with the current desired target league.
+    /// Returns `false` and discards stale-league/stale-epoch results otherwise.
+    pub fn commit_if_current(
+        &self,
+        expected_epoch: u64,
+        book: LivePriceBook,
+        icons: RitualIconBank,
+    ) -> bool {
+        let commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        if !commit_guard.desired_league.is_empty()
+            && !book
+                .league
+                .eq_ignore_ascii_case(&commit_guard.desired_league)
+        {
+            return false;
+        }
+        {
+            let mut book_guard = self
+                .price_book
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *book_guard = Some(book);
+        }
+        {
+            let mut icon_guard = self
+                .ritual_icons
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *icon_guard = icons;
+        }
+        true
+    }
+
+    /// Like [`Self::commit_if_current`], also asserting that `requested_league` still matches the
+    /// active desired league selector (`""` for Auto or explicit league name).
+    pub fn commit_if_current_for_league(
+        &self,
+        expected_epoch: u64,
+        requested_league: &str,
+        book: LivePriceBook,
+        icons: RitualIconBank,
+    ) -> bool {
+        let commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        if !commit_guard
+            .desired_league
+            .eq_ignore_ascii_case(requested_league.trim())
+        {
+            return false;
+        }
+        if !commit_guard.desired_league.is_empty()
+            && !book
+                .league
+                .eq_ignore_ascii_case(&commit_guard.desired_league)
+        {
+            return false;
+        }
+        {
+            let mut book_guard = self
+                .price_book
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *book_guard = Some(book);
+        }
+        {
+            let mut icon_guard = self
+                .ritual_icons
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *icon_guard = icons;
+        }
+        true
+    }
+
+    /// Atomically updates ONLY [`RitualIconBank`] when `expected_epoch`, `requested_league`, and
+    /// `book_league` are still current (used for progressive staged icon batch publishes).
+    fn commit_icons_if_current_for_league(
+        &self,
+        expected_epoch: u64,
+        requested_league: &str,
+        book_league: &str,
+        icons: RitualIconBank,
+    ) -> bool {
+        let commit_guard = self
+            .commit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        if !commit_guard
+            .desired_league
+            .eq_ignore_ascii_case(requested_league.trim())
+        {
+            return false;
+        }
+        if !commit_guard.desired_league.is_empty()
+            && !book_league.eq_ignore_ascii_case(&commit_guard.desired_league)
+        {
+            return false;
+        }
+        let mut icon_guard = self
+            .ritual_icons
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *icon_guard = icons;
+        true
+    }
+
+    /// Runs an async refresh of `LivePriceBook` (`GGG CDN` + `poe.ninja` + `poe2scout`) and
+    /// `RitualIconBank` (`IconCache` under `<data_dir>/cache/icons/`) guarded by `expected_epoch`.
+    ///
+    /// Commits `LivePriceBook` plus existing disk-cached icons immediately, then syncs remaining
+    /// icons in staged batches while re-publishing `RitualIconBank` after each batch.
+    /// Never leaks `default_fallback_prices` into the overlay book on network errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn refresh_for_epoch(
+        &self,
+        expected_epoch: u64,
+        requested_league: String,
+        force_network: bool,
+    ) -> bool {
+        let _in_flight = InFlightGuard(Arc::clone(&self.refresh_in_flight));
+        self.refresh_in_flight.store(true, Ordering::Release);
+
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+
+        let league = if requested_league.trim().is_empty() {
+            fetch_active_leagues()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().next())
+                .unwrap_or_else(|| FALLBACK_AUTO_LEAGUE.to_owned())
+        } else {
+            requested_league.trim().to_owned()
+        };
+
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+
+        let ttl = if force_network {
+            Duration::ZERO
+        } else {
+            DEFAULT_CACHE_TTL
+        };
+
+        let Ok(new_book) = fetch_live_price_book_with_ttl(
+            &league,
+            &self.cache_dir,
+            &ConsensusConfig::default(),
+            ttl,
+        )
+        .await
+        else {
+            return false;
+        };
+
+        if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+
+        let priority_icons = select_priority_icons(&new_book);
+        let shared_icon_names = collect_shared_icon_names(&new_book);
+        let book_league = new_book.league.clone();
+
+        // Fast staged publish: immediately commit LivePriceBook + all already-cached disk icons
+        // so Expedition and cached Ritual items are ready in ~2s before CDN icon sync completes.
+        let offline_priority = priority_icons.clone();
+        let cache_for_offline = self.cache_dir.clone();
+        let (mut loaded_ids, mut templates) = tokio::task::spawn_blocking(move || {
+            let Ok(icon_cache) = IconCache::with_spacing(&cache_for_offline, Duration::ZERO) else {
+                return (HashSet::new(), Vec::new());
+            };
+            let cached_map = icon_cache.load_cached_icons_offline(&offline_priority);
+            let loaded_ids: HashSet<String> = cached_map.keys().cloned().collect();
+            let cached_paths: Vec<(String, PathBuf)> = cached_map.into_iter().collect();
+            let templates = prepare_icons_from_paths(&offline_priority, &cached_paths);
+            (loaded_ids, templates)
+        })
+        .await
+        .unwrap_or_default();
+
+        let initial_bank = RitualIconBank {
+            templates: templates.clone(),
+            shared_icon_names: shared_icon_names.clone(),
+        };
+        if !self.commit_if_current_for_league(
+            expected_epoch,
+            &requested_league,
+            new_book,
+            initial_bank,
+        ) {
+            return false;
+        }
+
+        let Ok(icon_cache) = IconCache::new(&self.cache_dir) else {
+            return true;
+        };
+
+        let sync_len = priority_icons.len().min(MAX_SYNC_ICONS);
+        for chunk in priority_icons[..sync_len].chunks(ICON_SYNC_BATCH_SIZE) {
+            if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+                return false;
+            }
+            let missing: Vec<CatalogIconEntry> = chunk
+                .iter()
+                .filter(|entry| !loaded_ids.contains(&entry.canonical_id))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+
+            let report = icon_cache.sync_top_icons(&missing, missing.len()).await;
+            if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
+                return false;
+            }
+
+            let newly_cached: Vec<(String, PathBuf)> = report
+                .cached
+                .into_iter()
+                .filter(|(id, _)| loaded_ids.insert(id.clone()))
+                .collect();
+            if !newly_cached.is_empty() {
+                let new_templates = tokio::task::spawn_blocking(move || {
+                    prepare_icons_from_paths(&missing, &newly_cached)
+                })
+                .await
+                .unwrap_or_default();
+                if !new_templates.is_empty() {
+                    templates.extend(new_templates);
+                    let updated_bank = RitualIconBank {
+                        templates: templates.clone(),
+                        shared_icon_names: shared_icon_names.clone(),
+                    };
+                    if !self.commit_icons_if_current_for_league(
+                        expected_epoch,
+                        &requested_league,
+                        &book_league,
+                        updated_bank,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+
+            if report.rate_limited_retry_after_secs.is_some() {
+                break;
+            }
+        }
+
+        true
+    }
+
+    /// Spawns a background async refresh on `handle` (optionally skipping if another refresh is
+    /// already in flight for a non-league-change trigger).
+    pub fn spawn_refresh(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        requested_league: String,
+        force_network: bool,
+        skip_if_busy: bool,
+    ) {
+        if skip_if_busy && self.refresh_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(epoch) = self.begin_refresh_epoch_for_league(&requested_league) else {
+            return;
+        };
+        let rt = Arc::clone(self);
+        handle.spawn(async move {
+            let _ = rt
+                .refresh_for_epoch(epoch, requested_league, force_network)
+                .await;
+        });
+    }
+
+    /// Handles a league change from `PATCH /api/settings`: immediately bumps the monotonic epoch,
+    /// clears stale-league prices, and spawns a fresh async fetch when auto-refresh is enabled.
+    pub fn handle_league_changed(
+        self: &Arc<Self>,
+        handle: Option<&tokio::runtime::Handle>,
+        new_league: &str,
+    ) -> u64 {
+        let epoch = self.begin_league_change(new_league);
+        if self.is_auto_refresh_enabled()
+            && let Some(rt_handle) = handle
+        {
+            let rt = Arc::clone(self);
+            let league = new_league.to_owned();
+            rt_handle.spawn(async move {
+                let _ = rt.refresh_for_epoch(epoch, league, false).await;
+            });
+        }
+        epoch
+    }
+
+    /// Runs the single-shot module dispatch chain on a captured RAM frame off the Win32 thread:
+    /// 1. `ExpeditionModule` (when `settings.modules.expedition`)
+    /// 2. `RitualModule` (when `settings.modules.ritual`)
+    /// 3. `EssenceModule` (when `settings.modules.essence_vaal`)
+    ///
+    /// Strictly never leaks `default_fallback_prices`: when no live price book is loaded yet,
+    /// uses an empty [`LivePriceBook`] so panels/grids still detect and render `?` / status pills.
+    #[must_use]
+    pub fn analyze_frame(
+        &self,
+        frame: &FrameSnapshot,
+        settings: &MultitoolSettings,
+    ) -> Option<OverlayScanResult> {
+        if !settings.modules.expedition
+            && !settings.modules.ritual
+            && !settings.modules.essence_vaal
+        {
+            return None;
+        }
+
+        let (book_opt, icon_bank) = {
+            let _commit_guard = self
+                .commit_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let book = self
+                .price_book
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let icons = self
+                .ritual_icons
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            (book, icons)
+        };
+
+        let empty_book;
+        let book_ref: &LivePriceBook = if let Some(b) = &book_opt {
+            b
+        } else {
+            empty_book =
+                LivePriceBook::new("", 0, 0.0, BTreeMap::new(), BTreeMap::new(), Vec::new());
+            &empty_book
+        };
+
+        let scan_cfg = OverlayScanConfig::from_settings(settings);
+
+        if settings.modules.expedition {
+            let anns = self
+                .expedition
+                .analyze_with_config(frame, book_ref, scan_cfg);
+            if !anns.is_empty() {
+                return Some(OverlayScanResult {
+                    module_id: "expedition",
+                    annotations: anns,
+                    ritual_grid_client: None,
+                });
+            }
+        }
+
+        if settings.modules.ritual {
+            let (anns, grid_client) = self
+                .ritual
+                .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg);
+            if !anns.is_empty() {
+                return Some(OverlayScanResult {
+                    module_id: "ritual",
+                    annotations: anns,
+                    ritual_grid_client: grid_client,
+                });
+            }
+        }
+
+        if settings.modules.essence_vaal {
+            let anns = self.essence.analyze_with_config(frame, book_ref, scan_cfg);
+            if !anns.is_empty() {
+                return Some(OverlayScanResult {
+                    module_id: "essence",
+                    annotations: anns,
+                    ritual_grid_client: None,
+                });
+            }
+        }
+
+        None
+    }
+}
+
+/// Priority tier for Ritual icon syncing (lower tier downloads first).
+fn icon_priority_tier(entry: &CatalogIconEntry) -> u8 {
+    if PRIMARY_CORE_CATEGORIES
+        .iter()
+        .any(|cat| entry.category.eq_ignore_ascii_case(cat))
+    {
+        0
+    } else if SECONDARY_EXCHANGE_CATEGORIES
+        .iter()
+        .any(|cat| entry.category.eq_ignore_ascii_case(cat))
+    {
+        1
+    } else if entry.is_unique || entry.category.starts_with("Unique") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Selects ALL catalog entries with valid CDN URLs ordered for progressive staged syncing:
+/// 1. `Currency` & `Ritual` first (so all common currencies + omens land in batch 1)
+/// 2. Core exchange categories (`Runes`, `Essences`, `Delirium`, `Breach`, `Expedition`,
+///    `SoulCores`, `Fragments`, `Waystones`, `Tablets`, `PrecursorTablets`, `Abyss`)
+/// 3. `Uniques`
+/// 4. Remaining catalog categories, each tier sorted by price descending.
+#[must_use]
+pub fn select_priority_icons(book: &LivePriceBook) -> Vec<CatalogIconEntry> {
+    let mut prioritized: Vec<(u8, f64, CatalogIconEntry)> = Vec::with_capacity(book.icons.len());
+
+    for entry in &book.icons {
+        if validate_cdn_image_url(&entry.image_url).is_err() {
+            continue;
+        }
+        let tier = icon_priority_tier(entry);
+        let value = book
+            .lookup(&entry.canonical_id)
+            .map_or(0.0, |q| q.chaos_or_exalt_value);
+        prioritized.push((tier, value, entry.clone()));
+    }
+
+    prioritized.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.canonical_id.cmp(&b.2.canonical_id))
+    });
+
+    prioritized.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Builds a `canonical_id -> sibling display names` lookup for all catalog items flagged as sharing
+/// icon art.
+#[must_use]
+pub fn collect_shared_icon_names(book: &LivePriceBook) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    for entry in &book.icons {
+        if entry.icon_ambiguous {
+            let names = book.shared_icon_names(&entry.image_url);
+            if names.len() >= 2 {
+                map.insert(entry.canonical_id.clone(), names);
+            }
+        }
+    }
+    map
+}
+
+/// Loads already-cached priority PNG and WebP icons from `<data_dir>/cache/icons/` without
+/// performing any network requests.
+#[must_use]
+pub fn load_cached_icons_offline(book: &LivePriceBook, cache_dir: &Path) -> RitualIconBank {
+    let shared_icon_names = collect_shared_icon_names(book);
+    let Ok(icon_cache) = IconCache::with_spacing(cache_dir, Duration::ZERO) else {
+        return RitualIconBank {
+            templates: Vec::new(),
+            shared_icon_names,
+        };
+    };
+    let priority = select_priority_icons(book);
+    let existing: Vec<(String, PathBuf)> = icon_cache
+        .load_cached_icons_offline(&priority)
+        .into_iter()
+        .collect();
+    RitualIconBank {
+        templates: prepare_icons_from_paths(&priority, &existing),
+        shared_icon_names,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use poe2_core::{CatalogIconEntry, FrameSnapshot, ItemSlotSize, PriceConfidence, PriceQuote};
+    use poe2_market::LivePriceBook;
+
+    use super::{MAX_SYNC_ICONS, OverlayRuntime, select_priority_icons};
+    use crate::overlay_modules::ritual::RitualIconBank;
+    use crate::settings::MultitoolSettings;
+
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1_700_000_000, |d| d.as_secs())
+    }
+
+    fn test_book(league: &str, price_ex: f64) -> LivePriceBook {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert(
+            "divine".to_owned(),
+            PriceQuote {
+                chaos_or_exalt_value: price_ex,
+                divine_value: Some(1.0),
+                confidence: PriceConfidence::Solid,
+                sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+                note: None,
+            },
+        );
+        names.insert("divine".to_owned(), "Divine Orb".to_owned());
+        LivePriceBook::new(league, now_unix_secs(), price_ex, quotes, names, Vec::new())
+            .with_scout_available(true)
+    }
+
+    #[test]
+    fn monotonic_epoch_rejects_stale_league_commit_and_clears_old_league() {
+        let rt = OverlayRuntime::new(PathBuf::from("data_test_unused").as_path());
+        assert_eq!(
+            rt.cache_dir(),
+            PathBuf::from("data_test_unused").join("cache")
+        );
+
+        let epoch1 = rt.begin_refresh_epoch();
+        assert!(rt.commit_if_current(
+            epoch1,
+            test_book("Conquerors of Wraeclast", 150.0),
+            RitualIconBank::default(),
+        ));
+        assert!(!rt.needs_refresh());
+
+        // User switches league in PATCH /api/settings -> epoch bumps and old league is cleared.
+        let epoch2 = rt.begin_league_change("Standard");
+        assert!(epoch2 > epoch1);
+        assert!(rt.needs_refresh());
+        assert!(rt.price_book_handle().read().unwrap().is_none());
+
+        // Late response from epoch1 must be rejected!
+        assert!(!rt.commit_if_current(
+            epoch1,
+            test_book("Conquerors of Wraeclast", 155.0),
+            RitualIconBank::default(),
+        ));
+        assert!(rt.price_book_handle().read().unwrap().is_none());
+
+        // Current epoch2 commits cleanly.
+        assert!(rt.commit_if_current(
+            epoch2,
+            test_book("Standard", 220.0),
+            RitualIconBank::default(),
+        ));
+        let committed = rt.price_book_handle().read().unwrap().clone().unwrap();
+        assert_eq!(committed.league, "Standard");
+        assert!((committed.exalted_per_divine - 220.0).abs() < 1e-9);
+
+        // Stale caller trying to allocate a refresh epoch for an outdated league is rejected.
+        assert_eq!(
+            rt.begin_refresh_epoch_for_league("Conquerors of Wraeclast"),
+            None
+        );
+        assert_eq!(rt.begin_refresh_epoch_for_league(""), None);
+        let epoch3 = rt
+            .begin_refresh_epoch_for_league("Standard")
+            .expect("current desired league allocates epoch");
+        // Even with the current epoch, a mismatched-league book is rejected at commit time.
+        assert!(!rt.commit_if_current(
+            epoch3,
+            test_book("Conquerors of Wraeclast", 155.0),
+            RitualIconBank::default(),
+        ));
+        let still_standard = rt.price_book_handle().read().unwrap().clone().unwrap();
+        assert_eq!(still_standard.league, "Standard");
+    }
+
+    #[test]
+    fn select_priority_icons_reserves_core_exchange_slots_before_uniques() {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut icons = Vec::new();
+        for i in 0..200 {
+            let id = format!("unique-{i}");
+            quotes.insert(
+                id.clone(),
+                PriceQuote {
+                    chaos_or_exalt_value: 5000.0 - f64::from(i),
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned()],
+                    note: None,
+                },
+            );
+            names.insert(id.clone(), format!("Unique {i}"));
+            icons.push(CatalogIconEntry {
+                canonical_id: id,
+                name: format!("Unique {i}"),
+                category: "UniqueArmours".to_owned(),
+                slot_size: ItemSlotSize { cols: 2, rows: 3 },
+                image_url: format!("https://web.poecdn.com/gen/image/u/{i}.png"),
+                is_unique: true,
+                icon_ambiguous: false,
+            });
+        }
+        for i in 0..20 {
+            let id = format!("omen-{i}");
+            quotes.insert(
+                id.clone(),
+                PriceQuote {
+                    chaos_or_exalt_value: 20.0 + f64::from(i),
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned()],
+                    note: None,
+                },
+            );
+            names.insert(id.clone(), format!("Omen {i}"));
+            icons.push(CatalogIconEntry {
+                canonical_id: id,
+                name: format!("Omen {i}"),
+                category: "Ritual".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image_url: format!("https://web.poecdn.com/gen/image/r/{i}.png"),
+                is_unique: false,
+                icon_ambiguous: false,
+            });
+        }
+        let book = LivePriceBook::new("TestLeague", now_unix_secs(), 150.0, quotes, names, icons);
+        let selected = select_priority_icons(&book);
+        let ritual_in_top = selected
+            .iter()
+            .take(MAX_SYNC_ICONS)
+            .filter(|e| e.category == "Ritual")
+            .count();
+        assert_eq!(ritual_in_top, 20);
+        // Core Ritual items must also land ahead of all 200 high-value Uniques in batch 1.
+        assert!(selected.iter().take(20).all(|e| e.category == "Ritual"));
+    }
+
+    #[test]
+    fn select_priority_icons_keeps_all_valid_categories_and_common_currencies_first() {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut icons = Vec::new();
+
+        // Populate 180 expensive Runes + 50 expensive Uniques + 1 misc category + 1 invalid URL.
+        for i in 0..180 {
+            let id = format!("rune-{i}");
+            quotes.insert(
+                id.clone(),
+                PriceQuote {
+                    chaos_or_exalt_value: 200.0 + f64::from(i),
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned()],
+                    note: None,
+                },
+            );
+            names.insert(id.clone(), format!("Rune {i}"));
+            icons.push(CatalogIconEntry {
+                canonical_id: id,
+                name: format!("Rune {i}"),
+                category: "Runes".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image_url: format!("https://web.poecdn.com/gen/image/rune/{i}.png"),
+                is_unique: false,
+                icon_ambiguous: false,
+            });
+        }
+
+        for (id, name, val) in [
+            ("chaos", "Chaos Orb", 3.0),
+            ("vaal", "Vaal Orb", 1.5),
+            ("alchemy", "Orb of Alchemy", 0.5),
+            ("regal", "Regal Orb", 0.2),
+            ("exalted", "Exalted Orb", 1.0),
+            ("transmute", "Orb of Transmutation", 0.01),
+            ("augmentation", "Orb of Augmentation", 0.01),
+        ] {
+            quotes.insert(
+                id.to_owned(),
+                PriceQuote {
+                    chaos_or_exalt_value: val,
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned()],
+                    note: None,
+                },
+            );
+            names.insert(id.to_owned(), name.to_owned());
+            icons.push(CatalogIconEntry {
+                canonical_id: id.to_owned(),
+                name: name.to_owned(),
+                category: "Currency".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image_url: format!("https://web.poecdn.com/gen/image/cur/{id}.png"),
+                is_unique: false,
+                icon_ambiguous: false,
+            });
+        }
+
+        icons.push(CatalogIconEntry {
+            canonical_id: "uncut-skill-20".to_owned(),
+            name: "Uncut Skill Gem 20".to_owned(),
+            category: "UncutGems".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image_url: "https://assets.poe.ninja/poe2/items/gem/uncut20.webp".to_owned(),
+            is_unique: false,
+            icon_ambiguous: false,
+        });
+        icons.push(CatalogIconEntry {
+            canonical_id: "bad-url-item".to_owned(),
+            name: "Bad URL Item".to_owned(),
+            category: "Currency".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image_url: "http://evil.example/item.png".to_owned(),
+            is_unique: false,
+            icon_ambiguous: false,
+        });
+
+        let book = LivePriceBook::new("TestLeague", now_unix_secs(), 150.0, quotes, names, icons);
+        let selected = select_priority_icons(&book);
+
+        // Invalid URL filtered out, UncutGems preserved (never silently dropped).
+        assert_eq!(selected.len(), 180 + 7 + 1);
+        assert!(selected.iter().any(|e| e.canonical_id == "uncut-skill-20"));
+        assert!(!selected.iter().any(|e| e.canonical_id == "bad-url-item"));
+
+        // ALL 7 common currencies must appear in the very first batch ahead of all 180 Runes.
+        let first_batch: Vec<&str> = selected
+            .iter()
+            .take(super::ICON_SYNC_BATCH_SIZE)
+            .map(|e| e.canonical_id.as_str())
+            .collect();
+        for cur in [
+            "chaos",
+            "vaal",
+            "alchemy",
+            "regal",
+            "exalted",
+            "transmute",
+            "augmentation",
+        ] {
+            assert!(
+                first_batch.contains(&cur),
+                "expected {cur} in first batch, got {first_batch:?}"
+            );
+        }
+        assert_eq!(MAX_SYNC_ICONS, 1500);
+    }
+
+    #[test]
+    fn analyze_frame_respects_module_toggles_and_never_leaks_fallback_prices() {
+        let rt = OverlayRuntime::new(PathBuf::from("data_test_unused").as_path());
+        let img = image::open(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("tests")
+                .join("fixtures")
+                .join("en")
+                .join("ritual_favours_sample.jpg"),
+        )
+        .expect("load ritual fixture")
+        .to_rgba8();
+        let frame = FrameSnapshot {
+            width: img.width(),
+            height: img.height(),
+            rgba: img.into_raw(),
+        };
+
+        // Disabled modules produce None.
+        let mut disabled = MultitoolSettings::default();
+        disabled.modules.expedition = false;
+        disabled.modules.ritual = false;
+        assert!(rt.analyze_frame(&frame, &disabled).is_none());
+
+        // Enabled Ritual with no LivePriceBook loaded detects grid and emits `?` badges, NEVER fallback prices.
+        let mut ritual_only = MultitoolSettings::default();
+        ritual_only.modules.expedition = false;
+        ritual_only.modules.ritual = true;
+        let res = rt
+            .analyze_frame(&frame, &ritual_only)
+            .expect("ritual detected without fallback prices");
+        assert_eq!(res.module_id, "ritual");
+        assert!(res.ritual_grid_client.is_some());
+        assert_eq!(
+            res.annotations
+                .iter()
+                .filter(|a| a.badge_text == "?")
+                .count(),
+            8
+        );
+        assert!(res.annotations.iter().all(|a| a.highlight_rank.is_none()));
+    }
+}

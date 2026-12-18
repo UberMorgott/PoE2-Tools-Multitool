@@ -11,6 +11,7 @@ import {
 import CraftLabTab from './components/CraftLabTab.vue';
 import DataWeightsTab from './components/DataWeightsTab.vue';
 import HistoryTab from './components/HistoryTab.vue';
+import SettingsTab from './components/SettingsTab.vue';
 import TradeTab from './components/TradeTab.vue';
 import WalletTab from './components/WalletTab.vue';
 import {
@@ -19,6 +20,7 @@ import {
   replayPendingSyncOpOnBoot,
   revalidatePersistedClipboard,
 } from './sessionPersistence';
+import { useSettings } from './useSettings';
 import type {
   BackgroundActivity,
   ClipboardMatchResponse,
@@ -29,12 +31,15 @@ import type {
   CraftHistorySummary,
   CreateHistoryRequest,
   CustomEntryOfferInput,
+  HotkeyCapturedEvent,
   HotkeySettingsResponse,
   InitialCraftRestoreState,
   ItemClassSummaryDto,
+  LeagueOption,
   ModLangMode,
   PendingTradeSearch,
   SavedGoal,
+  SettingsResponse,
   SolveProgressDto,
   SolveResponse,
   StatusResponse,
@@ -46,8 +51,11 @@ import type {
   WorkspaceStatePayload,
 } from './types';
 
-const VALID_TABS: readonly TabId[] = ['craft', 'history', 'trade', 'wallet', 'data'];
+const VALID_TABS: readonly TabId[] = ['craft', 'history', 'trade', 'wallet', 'data', 'settings'];
 const VALID_LANGS: readonly ModLangMode[] = ['ru', 'en', 'both'];
+
+const { loadSettings, applySseSettings, applySseHotkeyCaptured } = useSettings();
+const marketLeagues = ref<LeagueOption[]>([]);
 
 const activeTab = ref<TabId>('craft');
 const modLang = ref<ModLangMode>('ru');
@@ -230,6 +238,15 @@ async function loadHistory(): Promise<void> {
   }
 }
 
+async function loadMarketLeagues(): Promise<void> {
+  try {
+    const res = await api.getMarketLeagues();
+    marketLeagues.value = res.leagues;
+  } catch {
+    // Non-fatal: SettingsTab still supports "Auto" and saved league value.
+  }
+}
+
 async function reconcileRestoredClipboard(
   clip: ClipboardMatchResponse | null,
   cat: WandCatalogDto | null,
@@ -402,6 +419,8 @@ async function bootApp(): Promise<void> {
     loadWallet(),
     loadGoals(),
     loadHistory(),
+    loadSettings(),
+    loadMarketLeagues(),
   ]);
 
   if (seq === catalogSeq) {
@@ -554,9 +573,10 @@ function connectEvents(): void {
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   es.onopen = () => {
     sseConnected.value = true;
-    // Reconcile status/catalog on reconnects so no background event is missed while disconnected.
+    // Reconcile status/catalog/settings on reconnects so no background event is missed while disconnected.
     if (sseOpenedOnce) {
       void refreshCatalogOnly();
+      void loadSettings();
     }
     sseOpenedOnce = true;
   };
@@ -622,6 +642,36 @@ function connectEvents(): void {
   es.addEventListener('market_updated', () => {
     void refreshCatalogOnly();
   });
+  es.addEventListener('settings_changed', (ev) => {
+    try {
+      const msg = JSON.parse((ev as MessageEvent).data) as { payload?: SettingsResponse };
+      if (msg.payload?.settings) {
+        applySseSettings(msg.payload);
+        const ws = msg.payload.hotkey_status?.wallet_scan;
+        if (ws && status.value) {
+          hotkeySeq += 1;
+          status.value = {
+            ...status.value,
+            hotkey: ws.combo,
+            hotkey_active: ws.active,
+            hotkey_error: ws.error,
+          };
+        }
+      }
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
+  es.addEventListener('hotkey_captured', (ev) => {
+    try {
+      const msg = JSON.parse((ev as MessageEvent).data) as { payload?: HotkeyCapturedEvent };
+      if (msg.payload && typeof msg.payload.cancelled === 'boolean') {
+        applySseHotkeyCaptured(msg.payload);
+      }
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
   es.addEventListener('solve_progress', (ev) => {
     try {
       const raw = JSON.parse((ev as MessageEvent).data) as
@@ -647,6 +697,17 @@ function connectEvents(): void {
 
 async function handleLeagueSynced(): Promise<void> {
   await refreshCatalogOnly();
+}
+
+async function handleSettingsLeagueChanged(league: string): Promise<void> {
+  const trimmed = league.trim();
+  if (trimmed && trimmed === status.value?.league) return;
+  try {
+    await api.syncMarket(trimmed);
+    await refreshCatalogOnly();
+  } catch {
+    // Non-fatal: league preference is already persisted in SQLite.
+  }
 }
 
 function handleCheckTrade(payload: PendingTradeSearch): void {
@@ -988,6 +1049,14 @@ onUnmounted(() => {
         >
           База и Веса
         </button>
+        <button
+          type="button"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'settings' }"
+          @click="setActiveTab('settings')"
+        >
+          Настройки
+        </button>
       </nav>
 
       <div class="topbar-meta">
@@ -1186,7 +1255,7 @@ onUnmounted(() => {
         :wallet="wallet"
         :wallet-loaded="walletLoaded"
         :live-scan="liveScan"
-        :hotkey="status?.hotkey ?? 'Alt+C'"
+        :hotkey="status?.hotkey ?? 'Ctrl+Shift+F9'"
         :hotkey-active="status?.hotkey_active ?? false"
         :hotkey-error="status?.hotkey_error ?? null"
         :mod-lang="modLang"
@@ -1204,6 +1273,13 @@ onUnmounted(() => {
         @select-class="handleSelectClass"
         @dump-imported="refreshCatalogOnly"
         @weights-updated="refreshCatalogOnly"
+      />
+
+      <SettingsTab
+        v-show="activeTab === 'settings'"
+        :leagues="marketLeagues"
+        :active-league="status?.league ?? ''"
+        @league-changed="handleSettingsLeagueChanged"
       />
     </main>
 

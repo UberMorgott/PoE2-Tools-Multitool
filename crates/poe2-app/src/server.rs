@@ -57,12 +57,18 @@ use crate::catalog_bridge::{
 };
 use crate::error::AppError;
 use crate::hotkey::{
-    HOTKEY_SETTING_KEY, HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeyRuntime,
-    HotkeyRuntimeMode, HotkeySettingsResponse, HotkeySpec, PrepareOutcome,
+    HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeyRuntime, HotkeyRuntimeMode,
+    HotkeySettingsResponse, HotkeySlot, HotkeySpec, PrepareOutcome,
 };
+use crate::overlay_runtime::OverlayRuntime;
 use crate::portable::{
     constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, list_extracted_ui_assets,
     validate_asset_filename,
+};
+use crate::self_update::{self, UpdateStatus};
+use crate::settings::{
+    HotkeyBindingsPatch, MultitoolSettings, SettingsPatch, SettingsResponse,
+    load_multitool_settings, save_multitool_settings_with_league_reset,
 };
 use crate::simulator::{
     SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyMode,
@@ -113,6 +119,12 @@ pub struct SolveProgressDto {
     pub elapsed_ms: u64,
 }
 
+/// Overlay hotkey trigger emitted over SSE (`overlay_action`) for Stages 3–5 consumers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OverlayActionDto {
+    pub action: String,
+}
+
 /// Real-time Server-Sent Event broadcast to the SPA.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
@@ -129,6 +141,16 @@ pub enum SseMessage {
     BackgroundState(BackgroundActivity),
     #[serde(rename = "solve_progress")]
     SolveProgress(SolveProgressDto),
+    #[serde(rename = "settings_changed")]
+    SettingsChanged(Box<SettingsResponse>),
+    #[serde(rename = "overlay_action")]
+    OverlayAction(OverlayActionDto),
+    #[serde(rename = "hotkey_captured")]
+    HotkeyCaptured {
+        combo: Option<String>,
+        cancelled: bool,
+        error: Option<String>,
+    },
 }
 
 /// Immutable atomic snapshot of runtime catalog metadata, catalog data, weights, and market
@@ -223,6 +245,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<SseMessage>,
     pub shutdown_tx: watch::Sender<bool>,
     background_tx: watch::Sender<BackgroundActivity>,
+    settings: RwLock<MultitoolSettings>,
     hotkey_runtime: RwLock<HotkeyRuntime>,
     hotkey_lock: tokio::sync::Mutex<()>,
     dump_lock: Mutex<()>,
@@ -237,6 +260,10 @@ pub struct AppState {
     cache_gen: AtomicU64,
     solve_price_revisions: Mutex<VecDeque<(String, u64)>>,
     pub(crate) disk_cache: Arc<crate::disk_cache::DiskCacheManager>,
+    pub overlay_runtime: Arc<OverlayRuntime>,
+    update_status: RwLock<UpdateStatus>,
+    update_lock: tokio::sync::Mutex<()>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 struct ProgressTickerGuard {
@@ -330,19 +357,21 @@ impl AppState {
         let (meta, catalog) = ensure_catalog_or_fallback(&data_dir)?;
         let store = CatalogStore::open(&data_dir)?;
 
+        let (initial_settings, initial_hotkey_specs) = load_multitool_settings(&store);
         let league_manual = load_setting_string(&store, "league_manual").is_some();
-        let saved_league = match load_setting_string(&store, "league") {
-            Some(l)
-                if !l.trim().is_empty()
-                    && (league_manual || !l.eq_ignore_ascii_case("Standard")) =>
-            {
-                l
+        let saved_league = if initial_settings.league.is_empty() {
+            match load_setting_string(&store, "league") {
+                Some(l)
+                    if !l.trim().is_empty()
+                        && (league_manual || !l.eq_ignore_ascii_case("Standard")) =>
+                {
+                    l
+                }
+                _ => DEFAULT_LEAGUE.to_owned(),
             }
-            _ => DEFAULT_LEAGUE.to_owned(),
+        } else {
+            initial_settings.league.clone()
         };
-        let saved_hotkey = load_setting_string(&store, HOTKEY_SETTING_KEY)
-            .and_then(|raw| HotkeySpec::parse(&raw).ok())
-            .unwrap_or_default();
         let initial_prices = store
             .get_market_cache(&saved_league, "economy_prices")
             .ok()
@@ -370,6 +399,11 @@ impl AppState {
         let (events_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = watch::channel(false);
         let (background_tx, _) = watch::channel(BackgroundActivity::default());
+        let overlay_runtime = Arc::new(OverlayRuntime::with_initial_league(
+            &data_dir,
+            &initial_settings.league,
+        ));
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
 
         Ok(Arc::new(Self {
             data_dir,
@@ -383,7 +417,8 @@ impl AppState {
             events_tx,
             shutdown_tx,
             background_tx,
-            hotkey_runtime: RwLock::new(HotkeyRuntime::new(saved_hotkey, tray_enabled)),
+            settings: RwLock::new(initial_settings),
+            hotkey_runtime: RwLock::new(HotkeyRuntime::new(initial_hotkey_specs, tray_enabled)),
             hotkey_lock: tokio::sync::Mutex::new(()),
             dump_lock: Mutex::new(()),
             weights_lock: Mutex::new(()),
@@ -397,6 +432,10 @@ impl AppState {
             cache_gen: AtomicU64::new(0),
             solve_price_revisions: Mutex::new(VecDeque::new()),
             disk_cache: Arc::new(crate::disk_cache::DiskCacheManager::new()),
+            overlay_runtime,
+            update_status: RwLock::new(UpdateStatus::default()),
+            update_lock: tokio::sync::Mutex::new(()),
+            runtime_handle,
         }))
     }
 
@@ -639,39 +678,133 @@ impl AppState {
         self.try_hydrate_solved_cache(gen_before, &loaded)
     }
 
-    /// Returns the currently configured (persisted) screenshot hotkey specification.
+    /// Returns the currently configured (persisted) wallet scan hotkey specification.
     #[must_use]
     pub fn current_hotkey_spec(&self) -> HotkeySpec {
-        self.hotkey_runtime
-            .read()
-            .map_or_else(|_| HotkeySpec::default(), |rt| rt.saved.clone())
+        self.hotkey_runtime.read().map_or_else(
+            |_| HotkeySpec::default_for_slot(HotkeySlot::WalletScan),
+            |rt| rt.slot(HotkeySlot::WalletScan).saved.clone(),
+        )
     }
 
-    /// Attaches the live Win32 tray hotkey command bridge and records startup registration state.
+    /// Returns all 3 currently configured global hotkey specs (`[WalletScan, OverlayScan, OverlayHide]`).
+    #[must_use]
+    pub fn current_hotkey_specs(&self) -> [HotkeySpec; 3] {
+        self.hotkey_runtime.read().map_or_else(
+            |_| {
+                [
+                    HotkeySpec::default_for_slot(HotkeySlot::WalletScan),
+                    HotkeySpec::default_for_slot(HotkeySlot::OverlayScan),
+                    HotkeySpec::default_for_slot(HotkeySlot::OverlayHide),
+                ]
+            },
+            |rt| {
+                [
+                    rt.slot(HotkeySlot::WalletScan).saved.clone(),
+                    rt.slot(HotkeySlot::OverlayScan).saved.clone(),
+                    rt.slot(HotkeySlot::OverlayHide).saved.clone(),
+                ]
+            },
+        )
+    }
+
+    /// Attaches the live Win32 tray hotkey command bridge and records startup registration state
+    /// across all 3 global hotkey slots.
+    pub fn attach_tray_hotkey_bridge_slots(
+        &self,
+        bridge: HotkeyBridge,
+        slot_results: [(bool, Option<String>); 3],
+    ) {
+        if let Ok(mut rt) = self.hotkey_runtime.write() {
+            for (idx, (active, error)) in slot_results.into_iter().enumerate() {
+                rt.slots[idx].active = active;
+                rt.slots[idx].error = error;
+            }
+            rt.mode = HotkeyRuntimeMode::TrayActive(bridge);
+        }
+    }
+
+    /// Attaches the live Win32 tray hotkey command bridge, setting `WalletScan`'s initial state
+    /// and marking overlay slots active (convenience helper for single-slot tests).
     pub fn attach_tray_hotkey_bridge(
         &self,
         bridge: HotkeyBridge,
         active: bool,
         error: Option<String>,
     ) {
-        if let Ok(mut rt) = self.hotkey_runtime.write() {
-            rt.active = active;
-            rt.error = error;
-            rt.mode = HotkeyRuntimeMode::TrayActive(bridge);
-        }
+        self.attach_tray_hotkey_bridge_slots(bridge, [(active, error), (true, None), (true, None)]);
     }
 
     /// Detaches the Win32 tray hotkey bridge when the tray thread exits or fails to start.
     pub fn detach_tray_hotkey_bridge(&self) {
         if let Ok(mut rt) = self.hotkey_runtime.write() {
-            rt.active = false;
+            for slot in &mut rt.slots {
+                slot.active = false;
+            }
             if !matches!(rt.mode, HotkeyRuntimeMode::Disabled) {
                 rt.mode = HotkeyRuntimeMode::TrayStopped;
             }
         }
     }
 
-    /// Returns current screenshot hotkey settings and supported safe presets.
+    /// Updates live registration status for a single hotkey slot (e.g. after capture-pause resume).
+    pub fn update_hotkey_slot_status(&self, slot: HotkeySlot, active: bool, error: Option<String>) {
+        if let Ok(mut rt) = self.hotkey_runtime.write() {
+            let st = rt.slot_mut(slot);
+            st.active = active;
+            st.error = error;
+        }
+    }
+
+    /// Broadcasts a passive Win32 hotkey capture result over SSE (`hotkey_captured`).
+    pub fn emit_hotkey_captured(
+        &self,
+        combo: Option<String>,
+        cancelled: bool,
+        error: Option<String>,
+    ) {
+        let _ = self.events_tx.send(SseMessage::HotkeyCaptured {
+            combo,
+            cancelled,
+            error,
+        });
+    }
+
+    /// Temporarily pauses (`active: true`) or resumes (`active: false`) Win32 global hotkeys while
+    /// the user captures a new hotkey combination in the Settings UI.
+    ///
+    /// # Errors
+    /// Returns an error if the hotkey state lock is poisoned.
+    pub async fn set_hotkey_capture_pause(&self, active: bool) -> Result<(), AppError> {
+        let _guard = self.hotkey_lock.lock().await;
+        let bridge = {
+            let rt = self
+                .hotkey_runtime
+                .read()
+                .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+            match &rt.mode {
+                HotkeyRuntimeMode::TrayActive(tx) => Some(tx.clone()),
+                HotkeyRuntimeMode::Disabled
+                | HotkeyRuntimeMode::TrayPending
+                | HotkeyRuntimeMode::TrayStopped => None,
+            }
+        };
+        if let Some(tx) = bridge {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(HotkeyCommand::SetCapturePause {
+                    active,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                let _ = reply_rx.await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns current screenshot hotkey settings and supported safe presets (legacy endpoint).
     ///
     /// # Errors
     /// Returns an error if the hotkey state lock is poisoned.
@@ -683,149 +816,436 @@ impl AppState {
         Ok(rt.to_response())
     }
 
-    /// Validates, live-rebinds on the Win32 tray thread (two-phase atomic swap), and persists the
-    /// screenshot hotkey in SQLite. Runs inside a detached task so HTTP client disconnects cannot
-    /// abandon a half-registered hotkey ID.
+    /// Returns a cloned snapshot of the current unified [`MultitoolSettings`].
+    #[must_use]
+    pub fn current_settings(&self) -> MultitoolSettings {
+        self.settings
+            .read()
+            .map_or_else(|_| MultitoolSettings::default(), |g| g.clone())
+    }
+
+    /// Posts `WM_APP_OVERLAY_HIDE` to hide any visible overlay window on the Win32 tray thread.
+    pub fn notify_hide_overlay(&self) {
+        if let Ok(rt) = self.hotkey_runtime.read()
+            && let HotkeyRuntimeMode::TrayActive(ref bridge) = rt.mode
+        {
+            bridge.hide_overlay();
+        }
+    }
+
+    /// Triggers an asynchronous overlay `LivePriceBook` + `RitualIconBank` refresh on the Tokio
+    /// runtime using `<data_dir>/cache/`. Safe to invoke from the synchronous Win32 tray thread.
+    pub fn trigger_overlay_market_refresh(
+        &self,
+        requested_league: String,
+        force_network: bool,
+        skip_if_busy: bool,
+    ) {
+        if let Some(ref handle) = self.runtime_handle {
+            self.overlay_runtime.spawn_refresh(
+                handle,
+                requested_league,
+                force_network,
+                skip_if_busy,
+            );
+        }
+    }
+
+    fn after_settings_persisted(
+        self: &Arc<Self>,
+        prev_league: &str,
+        league_patched: bool,
+        prev_repo: &str,
+        resp: &SettingsResponse,
+    ) {
+        if prev_repo != resp.settings.updates.repo {
+            self.set_update_status(|st| {
+                st.latest_version = None;
+                st.checked_repo = None;
+                st.update_available = false;
+                st.release_url = None;
+                st.last_error = None;
+            });
+        }
+        if league_patched || !prev_league.eq_ignore_ascii_case(&resp.settings.league) {
+            self.notify_hide_overlay();
+            let _ = self
+                .overlay_runtime
+                .handle_league_changed(self.runtime_handle.as_ref(), &resp.settings.league);
+            if self.overlay_runtime.is_auto_refresh_enabled()
+                && let Some(ref handle) = self.runtime_handle
+            {
+                let state = Arc::clone(self);
+                let target = resp.settings.league.clone();
+                let is_auto = target.trim().is_empty();
+                handle.spawn(async move {
+                    let _ = state.sync_market_prices(&target, is_auto).await;
+                });
+            }
+        }
+        let _ = self
+            .events_tx
+            .send(SseMessage::SettingsChanged(Box::new(resp.clone())));
+    }
+
+    /// Returns the unified multitool settings snapshot plus live 3-slot Win32 hotkey status.
     ///
     /// # Errors
-    /// Returns `400` on invalid/forbidden syntax, `409` if taken by another app, `503` if tray
-    /// is initializing/stopped, or `500` on SQLite/OS failure.
-    pub async fn update_hotkey(
+    /// Returns an error if the settings or hotkey state lock is poisoned.
+    pub fn get_settings(&self) -> Result<SettingsResponse, AppError> {
+        let settings = self
+            .settings
+            .read()
+            .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?
+            .clone();
+        let rt = self
+            .hotkey_runtime
+            .read()
+            .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+        Ok(SettingsResponse::new(settings, &rt))
+    }
+
+    /// Validates, live-rebinds changed Win32 hotkey slots atomically, persists unified settings
+    /// (plus legacy `screenshot_hotkey` mirror) to SQLite, and broadcasts `SseMessage::SettingsChanged`.
+    /// Runs inside a detached task so HTTP client disconnects cannot abandon half-staged hotkeys.
+    ///
+    /// # Errors
+    /// Returns `400` on invalid values or duplicate hotkey slots, `409` if taken by another app,
+    /// `503` if tray is initializing/stopped during a hotkey rebind, or `500` on SQLite/OS failure.
+    pub async fn patch_settings(
         self: &Arc<Self>,
-        raw_hotkey: &str,
-    ) -> Result<HotkeySettingsResponse, AppError> {
-        let spec = HotkeySpec::parse(raw_hotkey).map_err(AppError::BadRequest)?;
+        patch: SettingsPatch,
+    ) -> Result<SettingsResponse, AppError> {
         let state = Arc::clone(self);
-        tokio::spawn(async move { state.update_hotkey_owned(spec).await })
+        tokio::spawn(async move { state.patch_settings_owned(patch).await })
             .await
-            .map_err(|e| AppError::Internal(format!("hotkey update task panicked: {e}")))?
+            .map_err(|e| AppError::Internal(format!("settings update task panicked: {e}")))?
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn update_hotkey_owned(
+    async fn patch_settings_owned(
         self: &Arc<Self>,
-        spec: HotkeySpec,
-    ) -> Result<HotkeySettingsResponse, AppError> {
+        patch: SettingsPatch,
+    ) -> Result<SettingsResponse, AppError> {
         let _guard = self.hotkey_lock.lock().await;
 
-        let tray_tx = {
+        let cur_settings = self
+            .settings
+            .read()
+            .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?
+            .clone();
+        let (mut next_settings, next_specs) = patch
+            .apply_to(&cur_settings)
+            .map_err(AppError::BadRequest)?;
+        let patched_slots = patch.patched_hotkey_slots();
+        let league_patched = patch.league.is_some();
+        let clear_league_manual = patch.league.as_deref().is_some_and(|l| l.trim().is_empty());
+
+        let (slots_to_rebind, tray_tx) = {
             let rt = self
                 .hotkey_runtime
                 .read()
                 .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
-            match &rt.mode {
-                HotkeyRuntimeMode::Disabled => None,
-                HotkeyRuntimeMode::TrayPending => {
-                    return Err(AppError::ServiceUnavailable(
-                        "Системный трей ещё инициализируется — повторите через секунду.".to_owned(),
-                    ));
+            let mut to_rebind = Vec::with_capacity(3);
+            for slot in HotkeySlot::ALL {
+                let idx = slot.index();
+                let cur_slot = rt.slot(slot);
+                let changed = cur_slot.saved != next_specs[idx];
+                let retry_inactive = patched_slots[idx] && !cur_slot.active;
+                if changed || retry_inactive {
+                    to_rebind.push(slot);
                 }
-                HotkeyRuntimeMode::TrayStopped => {
-                    return Err(AppError::ServiceUnavailable(
-                        "Системный трей остановлен; изменение горячей клавиши недоступно."
-                            .to_owned(),
-                    ));
+            }
+            let tx = if to_rebind.is_empty() {
+                None
+            } else {
+                match &rt.mode {
+                    HotkeyRuntimeMode::Disabled => None,
+                    HotkeyRuntimeMode::TrayPending => {
+                        return Err(AppError::ServiceUnavailable(
+                            "Системный трей ещё инициализируется — повторите через секунду."
+                                .to_owned(),
+                        ));
+                    }
+                    HotkeyRuntimeMode::TrayStopped => {
+                        return Err(AppError::ServiceUnavailable(
+                            "Системный трей остановлен; изменение горячей клавиши недоступно."
+                                .to_owned(),
+                        ));
+                    }
+                    HotkeyRuntimeMode::TrayActive(tx) => Some(tx.clone()),
                 }
-                HotkeyRuntimeMode::TrayActive(tx) => Some(tx.clone()),
+            };
+            (to_rebind, tx)
+        };
+
+        // Helper to abort any staged Win32 hotkey IDs on error so partial OS state never leaks.
+        let abort_staged = |tx: &HotkeyBridge, staged: Vec<(HotkeySlot, i32)>| {
+            let tx = tx.clone();
+            async move {
+                for (slot, new_id) in staged {
+                    let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+                    if tx
+                        .send(HotkeyCommand::Abort {
+                            slot,
+                            new_id,
+                            reply: abort_tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = abort_rx.await;
+                    }
+                }
             }
         };
 
-        let Some(tx) = tray_tx else {
-            persist_hotkey_sqlite(self.data_dir.clone(), spec.canonical().to_owned()).await?;
+        // Phase 1: Prepare every changed hotkey slot on the Win32 tray thread.
+        let mut prepared: Vec<(HotkeySlot, PrepareOutcome)> = Vec::with_capacity(3);
+        if let Some(ref tx) = tray_tx {
+            let mut staged_ids: Vec<(HotkeySlot, i32)> = Vec::with_capacity(3);
+            for &slot in &slots_to_rebind {
+                let spec = next_specs[slot.index()].clone();
+                let (prep_tx, prep_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(HotkeyCommand::Prepare {
+                        slot,
+                        spec: spec.clone(),
+                        reply: prep_tx,
+                    })
+                    .is_err()
+                {
+                    abort_staged(tx, staged_ids).await;
+                    return Err(AppError::ServiceUnavailable(
+                        "Поток системного трея недоступен для переназначения хоткея.".to_owned(),
+                    ));
+                }
+                let Ok(prep_res) = prep_rx.await else {
+                    abort_staged(tx, staged_ids).await;
+                    return Err(AppError::ServiceUnavailable(
+                        "Поток системного трея завершился во время переназначения хоткея."
+                            .to_owned(),
+                    ));
+                };
+                match prep_res {
+                    Ok(outcome) => {
+                        if let PrepareOutcome::Registered(id) = outcome {
+                            staged_ids.push((slot, id));
+                        }
+                        prepared.push((slot, outcome));
+                    }
+                    Err(HotkeyBindError::AlreadyTaken) => {
+                        abort_staged(tx, staged_ids).await;
+                        return Err(AppError::Conflict(format!(
+                            "Комбинация {} уже занята другим приложением Windows. Прежняя клавиша сохранена.",
+                            spec.canonical()
+                        )));
+                    }
+                    Err(HotkeyBindError::OsError(code)) => {
+                        abort_staged(tx, staged_ids).await;
+                        return Err(AppError::Internal(format!(
+                            "Windows не смогла зарегистрировать хоткей {} (код ошибки {code}).",
+                            spec.canonical()
+                        )));
+                    }
+                }
+            }
+
+            // Phase 2: Persist unified settings + legacy screenshot_hotkey mirror to SQLite.
+            next_settings.version = cur_settings.version.saturating_add(1);
+            if let Err(db_err) = persist_settings_sqlite(
+                self.data_dir.clone(),
+                next_settings.clone(),
+                clear_league_manual,
+            )
+            .await
+            {
+                abort_staged(tx, staged_ids).await;
+                return Err(db_err);
+            }
+
+            // Phase 3: Commit hotkey updates on the Win32 tray thread. Whenever a batch involves
+            // cross-slot transfers (`OwnedByOtherSlot`), send ONE atomic `CommitBatch` so existing
+            // Win32 registrations are reassigned between slots without unregistering them.
+            let mut commit_results: [Option<(bool, Option<String>)>; 3] = [None, None, None];
+            let has_cross_slot_swap = prepared
+                .iter()
+                .any(|(_, outcome)| matches!(outcome, PrepareOutcome::OwnedByOtherSlot));
+
+            if has_cross_slot_swap {
+                let mut batch_updates = Vec::with_capacity(prepared.len());
+                let mut batch_slots = Vec::with_capacity(prepared.len());
+                for (slot, outcome) in prepared {
+                    let spec = next_specs[slot.index()].clone();
+                    let new_id = match outcome {
+                        PrepareOutcome::Registered(id) => Some(id),
+                        PrepareOutcome::AlreadyActive | PrepareOutcome::OwnedByOtherSlot => None,
+                    };
+                    batch_slots.push((slot, spec.clone()));
+                    batch_updates.push((slot, new_id, spec));
+                }
+                let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+                let batch_res = if tx
+                    .send(HotkeyCommand::CommitBatch {
+                        updates: batch_updates,
+                        reply: commit_tx,
+                    })
+                    .is_ok()
+                {
+                    match commit_rx.await {
+                        Ok(Ok(())) => (true, None),
+                        Ok(Err(HotkeyBindError::AlreadyTaken)) => (
+                            false,
+                            Some(
+                                "Одна из комбинаций уже занята другим приложением Windows."
+                                    .to_owned(),
+                            ),
+                        ),
+                        Ok(Err(HotkeyBindError::OsError(code))) => (
+                            false,
+                            Some(format!(
+                                "Windows не смогла завершить обмен хоткеев (код ошибки {code})."
+                            )),
+                        ),
+                        Err(_) => (
+                            false,
+                            Some(
+                                "Горячая клавиша сохранена в SQLite, но системный трей остановился до её активации."
+                                    .to_owned(),
+                            ),
+                        ),
+                    }
+                } else {
+                    (
+                        false,
+                        Some(
+                            "Горячая клавиша сохранена в SQLite, но системный трей остановился до её активации."
+                                .to_owned(),
+                        ),
+                    )
+                };
+                for (slot, _) in batch_slots {
+                    commit_results[slot.index()] = Some(batch_res.clone());
+                }
+            } else {
+                for (slot, outcome) in prepared {
+                    match outcome {
+                        PrepareOutcome::AlreadyActive => {
+                            commit_results[slot.index()] = Some((true, None));
+                        }
+                        PrepareOutcome::Registered(new_id) => {
+                            let spec = next_specs[slot.index()].clone();
+                            let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+                            let confirmed = tx
+                                .send(HotkeyCommand::Commit {
+                                    slot,
+                                    new_id: Some(new_id),
+                                    spec,
+                                    reply: commit_tx,
+                                })
+                                .is_ok()
+                                && matches!(commit_rx.await, Ok(Ok(())));
+                            commit_results[slot.index()] = Some(if confirmed {
+                                (true, None)
+                            } else {
+                                (
+                                    false,
+                                    Some(
+                                        "Горячая клавиша сохранена в SQLite, но системный трей остановился до её активации."
+                                            .to_owned(),
+                                    ),
+                                )
+                            });
+                        }
+                        PrepareOutcome::OwnedByOtherSlot => {}
+                    }
+                }
+            }
+
+            let mut settings_guard = self
+                .settings
+                .write()
+                .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?;
             let mut rt = self
                 .hotkey_runtime
                 .write()
                 .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
-            rt.saved = spec;
-            rt.active = false;
-            rt.error = None;
-            return Ok(rt.to_response());
-        };
-
-        // Phase 1: Register the new chord under a fresh ID while keeping the old binding active.
-        let (prep_tx, prep_rx) = tokio::sync::oneshot::channel();
-        tx.send(HotkeyCommand::Prepare {
-            spec: spec.clone(),
-            reply: prep_tx,
-        })
-        .map_err(|_| {
-            AppError::ServiceUnavailable(
-                "Поток системного трея недоступен для переназначения хоткея.".to_owned(),
-            )
-        })?;
-        let prep = prep_rx.await.map_err(|_| {
-            AppError::ServiceUnavailable(
-                "Поток системного трея завершился во время переназначения хоткея.".to_owned(),
-            )
-        })?;
-
-        let staged_id = match prep {
-            Ok(PrepareOutcome::AlreadyActive) => None,
-            Ok(PrepareOutcome::Registered(id)) => Some(id),
-            Err(HotkeyBindError::AlreadyTaken) => {
-                return Err(AppError::Conflict(format!(
-                    "Комбинация {} уже занята другим приложением Windows. Прежняя клавиша сохранена.",
-                    spec.canonical()
-                )));
-            }
-            Err(HotkeyBindError::OsError(code)) => {
-                return Err(AppError::Internal(format!(
-                    "Windows не смогла зарегистрировать хоткей {} (код ошибки {code}).",
-                    spec.canonical()
-                )));
-            }
-        };
-
-        // Phase 2: Persist to SQLite off the tray thread; on failure, roll back ONLY the new ID.
-        if let Err(db_err) =
-            persist_hotkey_sqlite(self.data_dir.clone(), spec.canonical().to_owned()).await
-        {
-            if let Some(new_id) = staged_id {
-                let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
-                if tx
-                    .send(HotkeyCommand::Abort {
-                        new_id,
-                        reply: abort_tx,
-                    })
-                    .is_ok()
-                {
-                    let _ = abort_rx.await;
+            *settings_guard = next_settings.clone();
+            for slot in HotkeySlot::ALL {
+                let idx = slot.index();
+                rt.slots[idx].saved = next_specs[idx].clone();
+                if let Some((active, err)) = commit_results[idx].take() {
+                    rt.slots[idx].active = active;
+                    rt.slots[idx].error = err;
                 }
             }
-            return Err(db_err);
+            let resp = SettingsResponse::new(next_settings, &rt);
+            drop(rt);
+            drop(settings_guard);
+            self.after_settings_persisted(
+                &cur_settings.league,
+                league_patched,
+                &cur_settings.updates.repo,
+                &resp,
+            );
+            return Ok(resp);
         }
 
-        // Phase 3: Commit the new ID on the tray thread and unregister the superseded old ID.
-        // Only report `active: true` when the tray thread explicitly confirms `Commit`!
-        let commit_confirmed = if let Some(new_id) = staged_id {
-            let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
-            tx.send(HotkeyCommand::Commit {
-                new_id,
-                spec: spec.clone(),
-                reply: commit_tx,
-            })
-            .is_ok()
-                && commit_rx.await.is_ok()
-        } else {
-            true
-        };
+        // No Win32 tray rebind needed (either no hotkey changed or headless `--no-tray` mode).
+        next_settings.version = cur_settings.version.saturating_add(1);
+        persist_settings_sqlite(
+            self.data_dir.clone(),
+            next_settings.clone(),
+            clear_league_manual,
+        )
+        .await?;
 
+        let mut settings_guard = self
+            .settings
+            .write()
+            .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?;
         let mut rt = self
             .hotkey_runtime
             .write()
             .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
-        rt.saved = spec;
-        if commit_confirmed {
-            rt.active = true;
-            rt.error = None;
-        } else {
-            rt.active = false;
-            rt.error = Some(
-                "Горячая клавиша сохранена в SQLite, но системный трей остановился до её активации."
-                    .to_owned(),
-            );
+        *settings_guard = next_settings.clone();
+        for slot in &slots_to_rebind {
+            let idx = slot.index();
+            rt.slots[idx].saved = next_specs[idx].clone();
+            rt.slots[idx].active = false;
+            rt.slots[idx].error = None;
         }
-        Ok(rt.to_response())
+        let resp = SettingsResponse::new(next_settings, &rt);
+        drop(rt);
+        drop(settings_guard);
+        self.after_settings_persisted(
+            &cur_settings.league,
+            league_patched,
+            &cur_settings.updates.repo,
+            &resp,
+        );
+        Ok(resp)
+    }
+
+    /// Validates, live-rebinds on the Win32 tray thread (two-phase atomic swap), and persists the
+    /// screenshot hotkey in SQLite (legacy endpoint synced with `MultitoolSettings.hotkeys.wallet_scan`).
+    ///
+    /// # Errors
+    /// Returns `400` on invalid/forbidden syntax or conflict with another slot, `409` if taken
+    /// by another app, `503` if tray is initializing/stopped, or `500` on SQLite/OS failure.
+    pub async fn update_hotkey(
+        self: &Arc<Self>,
+        raw_hotkey: &str,
+    ) -> Result<HotkeySettingsResponse, AppError> {
+        let patch = SettingsPatch {
+            hotkeys: Some(HotkeyBindingsPatch {
+                wallet_scan: Some(raw_hotkey.to_owned()),
+                overlay_scan: None,
+                overlay_hide: None,
+            }),
+            ..Default::default()
+        };
+        let _ = self.patch_settings(patch).await?;
+        self.hotkey_settings()
     }
 
     fn update_background(&self, mutate: impl FnOnce(&mut BackgroundActivity)) {
@@ -1438,6 +1858,166 @@ impl AppState {
         )
     }
 
+    /// Returns a snapshot of the current GitHub self-update status.
+    #[must_use]
+    pub fn update_status(&self) -> UpdateStatus {
+        self.update_status
+            .read()
+            .map_or_else(|_| UpdateStatus::default(), |g| g.clone())
+    }
+
+    fn set_update_status(&self, mutate: impl FnOnce(&mut UpdateStatus)) -> UpdateStatus {
+        let mut guard = self
+            .update_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mutate(&mut guard);
+        guard.clone()
+    }
+
+    /// Checks `https://github.com/{repo}/releases/latest` via HTTP redirect (zero GitHub REST
+    /// API calls) and updates cached [`UpdateStatus`].
+    pub async fn check_for_updates(&self) -> UpdateStatus {
+        let _guard = self.update_lock.lock().await;
+        self.check_for_updates_locked().await
+    }
+
+    async fn check_for_updates_locked(&self) -> UpdateStatus {
+        let repo = self.current_settings().updates.repo;
+        self.set_update_status(|st| {
+            st.checking = true;
+            st.last_error = None;
+        });
+
+        let result = match self_update::build_check_client() {
+            Ok(client) => self_update::check_latest_tag(&client, &repo).await,
+            Err(err) => Err(err),
+        };
+
+        match result {
+            Ok(tag) => {
+                let release_url =
+                    format!("{}/{repo}/releases/tag/{tag}", self_update::GITHUB_ORIGIN);
+                self.set_update_status(|st| {
+                    st.checking = false;
+                    st.checked_repo = Some(repo);
+                    st.update_available = self_update::is_newer_version(&st.current_version, &tag);
+                    st.latest_version = Some(tag);
+                    st.release_url = Some(release_url);
+                    st.last_error = None;
+                })
+            }
+            Err(err) => self.set_update_status(|st| {
+                st.checking = false;
+                st.latest_version = None;
+                st.checked_repo = None;
+                st.update_available = false;
+                st.release_url = None;
+                st.last_error = Some(err);
+            }),
+        }
+    }
+
+    /// Downloads, SHA-256 verifies, and atomically installs the latest GitHub release binary.
+    /// When `respawn` is `true`, launches the new binary with `--after-update=<pid>` and initiates
+    /// graceful shutdown of the current process after a short flush delay.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Conflict`] if no newer version is available or `updates.repo` changed
+    /// since the last check, or [`AppError::Internal`] if download, checksum verification, atomic
+    /// swap, or respawn fails.
+    pub async fn install_latest_update(
+        self: &Arc<Self>,
+        respawn: bool,
+    ) -> Result<UpdateStatus, AppError> {
+        let _guard = self.update_lock.lock().await;
+
+        let expected_repo = self.current_settings().updates.repo;
+        let mut st = self.update_status();
+        if let Some(ref checked) = st.checked_repo
+            && checked != &expected_repo
+        {
+            return Err(AppError::Conflict(
+                "Репозиторий обновлений изменился — выполните проверку обновлений повторно."
+                    .to_owned(),
+            ));
+        }
+        if !st.update_available || st.latest_version.is_none() || st.checked_repo.is_none() {
+            st = self.check_for_updates_locked().await;
+        }
+        let repo = self.current_settings().updates.repo;
+        if st.checked_repo.as_deref() != Some(repo.as_str()) {
+            return Err(AppError::Conflict(
+                "Репозиторий обновлений изменился — выполните проверку обновлений повторно."
+                    .to_owned(),
+            ));
+        }
+        let Some(tag) = st.latest_version.clone().filter(|_| st.update_available) else {
+            return Err(AppError::Conflict(
+                "Обновление не требуется: установлена актуальная версия.".to_owned(),
+            ));
+        };
+
+        self.set_update_status(|s| {
+            s.installing = true;
+            s.last_error = None;
+        });
+
+        let current_exe = std::env::current_exe().map_err(|e| {
+            let msg = format!("не удалось определить путь текущего бинарника: {e}");
+            self.set_update_status(|s| {
+                s.installing = false;
+                s.last_error = Some(msg.clone());
+            });
+            AppError::Internal(msg)
+        })?;
+
+        let client = match self_update::build_download_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.set_update_status(|s| {
+                    s.installing = false;
+                    s.last_error = Some(err.clone());
+                });
+                return Err(AppError::Internal(err));
+            }
+        };
+
+        let installed =
+            match self_update::download_and_install(&client, &repo, &tag, &current_exe).await {
+                Ok(ok) => ok,
+                Err(err) => {
+                    self.set_update_status(|s| {
+                        s.installing = false;
+                        s.last_error = Some(err.clone());
+                    });
+                    return Err(AppError::Internal(err));
+                }
+            };
+
+        if respawn {
+            if let Err(err) = self_update::spawn_updated_process(&installed.exe_path) {
+                self.set_update_status(|s| {
+                    s.installing = false;
+                    s.last_error = Some(err.clone());
+                });
+                return Err(AppError::Internal(err));
+            }
+            let state_for_shutdown = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                state_for_shutdown.request_shutdown();
+            });
+        }
+
+        let final_status = self.set_update_status(|s| {
+            s.installing = respawn;
+            s.update_available = false;
+            s.last_error = None;
+        });
+        Ok(final_status)
+    }
+
     /// Scans a stash PNG screenshot against `<data_dir>/assets/icons/` and resolves catalog names/icons.
     ///
     /// # Errors
@@ -1569,9 +2149,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/status", get(handle_status))
         .route(
+            "/settings",
+            get(handle_get_settings).patch(handle_patch_settings),
+        )
+        .route(
             "/settings/hotkey",
             get(handle_get_hotkey).put(handle_put_hotkey),
         )
+        .route("/settings/hotkey-capture", post(handle_hotkey_capture))
+        .route("/updates/status", get(handle_updates_status))
+        .route("/updates/check", post(handle_updates_check))
+        .route("/updates/install", post(handle_updates_install))
         .route("/dump/import", post(handle_dump_import))
         .route("/catalog/classes", get(handle_catalog_classes))
         .route("/catalog/items", get(handle_catalog_items))
@@ -1999,6 +2587,19 @@ async fn handle_status(
     Ok(Json(state.build_status()?))
 }
 
+async fn handle_get_settings(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<SettingsResponse>, AppError> {
+    Ok(Json(state.get_settings()?))
+}
+
+async fn handle_patch_settings(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<SettingsPatch>,
+) -> Result<Json<SettingsResponse>, AppError> {
+    Ok(Json(state.patch_settings(patch).await?))
+}
+
 #[derive(Deserialize)]
 struct UpdateHotkeyRequest {
     hotkey: String,
@@ -2015,6 +2616,33 @@ async fn handle_put_hotkey(
     Json(req): Json<UpdateHotkeyRequest>,
 ) -> Result<Json<HotkeySettingsResponse>, AppError> {
     Ok(Json(state.update_hotkey(&req.hotkey).await?))
+}
+
+#[derive(Deserialize, Serialize)]
+struct HotkeyCaptureRequest {
+    active: bool,
+}
+
+async fn handle_hotkey_capture(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HotkeyCaptureRequest>,
+) -> Result<Json<HotkeyCaptureRequest>, AppError> {
+    state.set_hotkey_capture_pause(req.active).await?;
+    Ok(Json(req))
+}
+
+async fn handle_updates_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatus> {
+    Json(state.update_status())
+}
+
+async fn handle_updates_check(State(state): State<Arc<AppState>>) -> Json<UpdateStatus> {
+    Json(state.check_for_updates().await)
+}
+
+async fn handle_updates_install(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<UpdateStatus>, AppError> {
+    Ok(Json(state.install_latest_update(true).await?))
 }
 
 #[derive(Deserialize)]
@@ -2408,7 +3036,10 @@ async fn handle_market_sync(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MarketSyncRequest>,
 ) -> Result<Json<MarketPrices>, AppError> {
-    let prices = state.sync_market_prices(&req.league, false).await?;
+    let trimmed = req.league.trim();
+    let prices = state
+        .sync_market_prices(trimmed, trimmed.is_empty())
+        .await?;
     Ok(Json(prices))
 }
 
@@ -5378,6 +6009,9 @@ async fn handle_sse_events(
                 SseMessage::MarketUpdated(_) => "market_updated",
                 SseMessage::BackgroundState(_) => "background_state",
                 SseMessage::SolveProgress(_) => "solve_progress",
+                SseMessage::SettingsChanged(_) => "settings_changed",
+                SseMessage::OverlayAction(_) => "overlay_action",
+                SseMessage::HotkeyCaptured { .. } => "hotkey_captured",
             };
             let Ok(data) = serde_json::to_string(&ev) else {
                 continue;
@@ -5458,15 +6092,18 @@ fn load_setting_string(store: &CatalogStore, key: &str) -> Option<String> {
     serde_json::from_str::<String>(&raw).ok()
 }
 
-async fn persist_hotkey_sqlite(data_dir: PathBuf, canonical: String) -> Result<(), AppError> {
+async fn persist_settings_sqlite(
+    data_dir: PathBuf,
+    settings: MultitoolSettings,
+    clear_league_manual: bool,
+) -> Result<(), AppError> {
     tokio::task::spawn_blocking(move || {
         let mut store = CatalogStore::open(&data_dir)?;
-        let encoded = serde_json::to_string(&canonical)?;
-        store.set_app_setting(HOTKEY_SETTING_KEY, &encoded)?;
+        save_multitool_settings_with_league_reset(&mut store, &settings, clear_league_manual)?;
         Ok(())
     })
     .await
-    .map_err(|e| AppError::Internal(format!("hotkey persist task panicked: {e}")))?
+    .map_err(|e| AppError::Internal(format!("settings persist task panicked: {e}")))?
 }
 
 fn is_live_non_empty_prices(prices: &MarketPrices) -> bool {
@@ -6463,6 +7100,478 @@ mod trade_preview_tests {
             .unwrap();
         assert!(batch_out.0.batch.is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    async fn unified_settings_api_validates_persists_emits_sse_and_syncs_legacy_hotkey() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_unified_settings_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        let server = start_server(dir.clone(), None).await.unwrap();
+        let base = format!("http://127.0.0.1:{}", server.addr.port());
+        let token = server.token.clone();
+        let client = reqwest::Client::new();
+        let mut sse_rx = server.state.events_tx.subscribe();
+
+        // 1. GET /api/settings returns canonical defaults.
+        let initial: SettingsResponse = client
+            .get(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial.settings.version, 1);
+        assert_eq!(
+            initial.settings.display_currency,
+            poe2_core::DisplayCurrency::Exalted
+        );
+        assert_eq!(initial.settings.language, "ru");
+        assert_eq!(initial.settings.hotkeys.wallet_scan, "Ctrl+Shift+F9");
+        assert_eq!(initial.settings.hotkeys.overlay_scan, "F7");
+        assert_eq!(initial.settings.hotkeys.overlay_hide, "F10");
+        assert!(initial.settings.overlay.show_unknown_badges);
+        assert!(initial.settings.overlay.show_legend);
+        assert!(initial.settings.overlay.hide_on_focus_loss);
+        assert!((initial.settings.overlay.min_display_ex - 0.0).abs() < f64::EPSILON);
+        assert!(initial.settings.modules.expedition);
+        assert!(initial.settings.modules.ritual);
+        assert!(initial.settings.modules.essence_vaal);
+        assert_eq!(initial.current_version, env!("CARGO_PKG_VERSION"));
+
+        // 2. PATCH /api/settings updates currency, overlay, modules, updates, and all 3 hotkeys.
+        let patched: SettingsResponse = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "league": "Standard",
+                "display_currency": "Divine",
+                "language": "en",
+                "hotkeys": {
+                    "wallet_scan": "alt + c",
+                    "overlay_scan": "f8",
+                    "overlay_hide": "f11"
+                },
+                "overlay": {
+                    "show_unknown_badges": false,
+                    "show_legend": false,
+                    "hide_on_focus_loss": false,
+                    "min_display_ex": 2.5
+                },
+                "modules": {
+                    "expedition": false,
+                    "ritual": true,
+                    "essence_vaal": false
+                },
+                "updates": {
+                    "auto_check": false,
+                    "auto_install": true
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched.settings.version, 2);
+        assert_eq!(patched.settings.league, "Standard");
+        assert_eq!(
+            patched.settings.display_currency,
+            poe2_core::DisplayCurrency::Divine
+        );
+        assert_eq!(patched.settings.language, "en");
+        assert_eq!(patched.settings.hotkeys.wallet_scan, "Alt+C");
+        assert_eq!(patched.settings.hotkeys.overlay_scan, "F8");
+        assert_eq!(patched.settings.hotkeys.overlay_hide, "F11");
+        assert!(!patched.settings.overlay.show_unknown_badges);
+        assert!(!patched.settings.overlay.show_legend);
+        assert!(!patched.settings.overlay.hide_on_focus_loss);
+        assert!((patched.settings.overlay.min_display_ex - 2.5).abs() < f64::EPSILON);
+        assert!(!patched.settings.modules.expedition);
+        assert!(patched.settings.modules.ritual);
+        assert!(!patched.settings.modules.essence_vaal);
+        assert!(!patched.settings.updates.auto_check);
+        assert!(patched.settings.updates.auto_install);
+
+        // SSE `settings_changed` was broadcast with version 2.
+        let ev = sse_rx.try_recv().unwrap();
+        match ev {
+            SseMessage::SettingsChanged(msg) => assert_eq!(msg.settings.version, 2),
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+
+        // 3. Reject duplicate hotkey conflict across slots with 400.
+        let dup_resp = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "hotkeys": {
+                    "overlay_scan": "Alt+C"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status().as_u16(), 400);
+
+        // Reject negative min_display_ex and unsupported language with 400.
+        let bad_min = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "overlay": { "min_display_ex": -5.0 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_min.status().as_u16(), 400);
+
+        let bad_lang = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "language": "fr" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_lang.status().as_u16(), 400);
+
+        // 4. Legacy GET/PUT /api/settings/hotkey stays 100% synced and emits `settings_changed`.
+        let legacy_get: HotkeySettingsResponse = client
+            .get(format!("{base}/api/settings/hotkey"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(legacy_get.hotkey, "Alt+C");
+
+        let legacy_put: HotkeySettingsResponse = client
+            .put(format!("{base}/api/settings/hotkey"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "hotkey": "ctrl + shift + c" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(legacy_put.hotkey, "Ctrl+Shift+C");
+
+        let ev2 = sse_rx.try_recv().unwrap();
+        match ev2 {
+            SseMessage::SettingsChanged(msg) => {
+                assert_eq!(msg.settings.hotkeys.wallet_scan, "Ctrl+Shift+C");
+                assert_eq!(msg.settings.version, 3);
+            }
+            other => panic!("expected SettingsChanged after legacy PUT, got {other:?}"),
+        }
+
+        // 5. Reload against same SQLite data_dir: all settings & legacy mirror persisted cleanly.
+        server.state.request_shutdown();
+        let _ = server.join_handle.await;
+
+        let reloaded = start_server_with_tray(dir.clone(), None, true)
+            .await
+            .unwrap();
+        let base2 = format!("http://127.0.0.1:{}", reloaded.addr.port());
+        let token2 = reloaded.token.clone();
+
+        let after: SettingsResponse = client
+            .get(format!("{base2}/api/settings"))
+            .header("X-Session-Token", &token2)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after.settings.version, 3);
+        assert_eq!(after.settings.hotkeys.wallet_scan, "Ctrl+Shift+C");
+        assert_eq!(after.settings.hotkeys.overlay_scan, "F8");
+        assert_eq!(after.settings.hotkeys.overlay_hide, "F11");
+        assert_eq!(
+            after.settings.display_currency,
+            poe2_core::DisplayCurrency::Divine
+        );
+
+        // 6. Multi-slot tray atomic rollback on 409 AlreadyTaken + atomic 2-slot swap!
+        let (tx, rx) = std::sync::mpsc::channel::<HotkeyCommand>();
+        reloaded.state.attach_tray_hotkey_bridge_slots(
+            HotkeyBridge::new(tx, None),
+            [(true, None), (true, None), (true, None)],
+        );
+        let tray_sim = std::thread::spawn(move || {
+            let mut active: [Option<(i32, HotkeySpec)>; 3] = [
+                Some((0x2042, HotkeySpec::parse("Ctrl+Shift+C").unwrap())),
+                Some((0x2044, HotkeySpec::parse("F8").unwrap())),
+                Some((0x2046, HotkeySpec::parse("F11").unwrap())),
+            ];
+            let mut aborted = Vec::new();
+            let mut capture_events = Vec::new();
+            let mut used_commit_batch = false;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    HotkeyCommand::Prepare { slot, spec, reply } => {
+                        if spec.canonical() == "Alt+S" {
+                            let _ = reply.send(Err(HotkeyBindError::AlreadyTaken));
+                        } else if active[slot.index()]
+                            .as_ref()
+                            .is_some_and(|(_, c)| c == &spec)
+                        {
+                            let _ = reply.send(Ok(PrepareOutcome::AlreadyActive));
+                        } else if active.iter().enumerate().any(|(i, e)| {
+                            i != slot.index() && e.as_ref().is_some_and(|(_, c)| c == &spec)
+                        }) {
+                            let _ = reply.send(Ok(PrepareOutcome::OwnedByOtherSlot));
+                        } else {
+                            let (a, b) = slot.win32_id_pair();
+                            let next = match active[slot.index()] {
+                                Some((cur, _)) if cur == a => b,
+                                _ => a,
+                            };
+                            let _ = reply.send(Ok(PrepareOutcome::Registered(next)));
+                        }
+                    }
+                    HotkeyCommand::Commit {
+                        slot,
+                        new_id,
+                        spec,
+                        reply,
+                    } => {
+                        let id = new_id.unwrap_or_else(|| slot.win32_id_pair().0);
+                        active[slot.index()] = Some((id, spec));
+                        let _ = reply.send(Ok(()));
+                    }
+                    HotkeyCommand::CommitBatch { updates, reply } => {
+                        used_commit_batch = true;
+                        let mut old = std::mem::take(&mut active);
+                        let mut next: [Option<(i32, HotkeySpec)>; 3] = [None, None, None];
+                        let mut mask = [false; 3];
+                        for &(slot, _, _) in &updates {
+                            mask[slot.index()] = true;
+                        }
+                        for i in 0..3 {
+                            if !mask[i] {
+                                next[i] = old[i].take();
+                            }
+                        }
+                        for (slot, new_id, spec) in updates {
+                            let id = new_id
+                                .or_else(|| {
+                                    old.iter_mut().find_map(|e| {
+                                        e.as_ref()
+                                            .is_some_and(|(_, c)| c == &spec)
+                                            .then(|| e.take())
+                                            .flatten()
+                                            .map(|(id, _)| id)
+                                    })
+                                })
+                                .unwrap_or_else(|| slot.win32_id_pair().0);
+                            next[slot.index()] = Some((id, spec));
+                        }
+                        active = next;
+                        let _ = reply.send(Ok(()));
+                    }
+                    HotkeyCommand::Abort {
+                        slot,
+                        new_id,
+                        reply,
+                    } => {
+                        aborted.push((slot, new_id));
+                        let _ = reply.send(());
+                    }
+                    HotkeyCommand::SetCapturePause {
+                        active: flag,
+                        reply,
+                    } => {
+                        capture_events.push(flag);
+                        let _ = reply.send(());
+                    }
+                }
+            }
+            (active, aborted, capture_events, used_commit_batch)
+        });
+
+        // Verify POST /api/settings/hotkey-capture pauses and resumes hotkeys cleanly.
+        let pause_resp: serde_json::Value = client
+            .post(format!("{base2}/api/settings/hotkey-capture"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({ "active": true }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pause_resp["active"], true);
+        let resume_resp: serde_json::Value = client
+            .post(format!("{base2}/api/settings/hotkey-capture"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({ "active": false }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resume_resp["active"], false);
+
+        // Batch patch where slot 1 (`F9`) prepares OK, slot 2 (`Alt+S`) fails with 409 ->
+        // slot 1 MUST be aborted cleanly!
+        let fail_batch = client
+            .patch(format!("{base2}/api/settings"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({
+                "hotkeys": {
+                    "overlay_scan": "F9",
+                    "overlay_hide": "Alt+S"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail_batch.status().as_u16(), 409);
+
+        // Atomic 2-slot swap: F8 <-> F11 succeeds via single CommitBatch preserving Win32 IDs!
+        let swapped: SettingsResponse = client
+            .patch(format!("{base2}/api/settings"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({
+                "hotkeys": {
+                    "overlay_scan": "F11",
+                    "overlay_hide": "F8"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(swapped.settings.hotkeys.overlay_scan, "F11");
+        assert_eq!(swapped.settings.hotkeys.overlay_hide, "F8");
+        assert!(swapped.hotkey_status.overlay_scan.active);
+        assert!(swapped.hotkey_status.overlay_hide.active);
+
+        // Switching league to "" (Auto) clears `league_manual` in SQLite atomically.
+        {
+            let mut store = CatalogStore::open(&dir).unwrap();
+            store.set_app_setting("league_manual", "\"true\"").unwrap();
+        }
+        let auto_league: SettingsResponse = client
+            .patch(format!("{base2}/api/settings"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({ "league": "" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(auto_league.settings.league, "");
+        {
+            let store = CatalogStore::open(&dir).unwrap();
+            assert_eq!(store.get_app_setting("league_manual").unwrap(), None);
+        }
+
+        // Changing updates.repo invalidates cached latest_version/checked_repo, and mismatched
+        // checked_repo rejects install_latest_update with 409 Conflict.
+        reloaded.state.set_update_status(|st| {
+            st.latest_version = Some("v9.9.9".to_owned());
+            st.checked_repo = Some("UberMorgott/PoE2-Tools-Multitool".to_owned());
+            st.update_available = true;
+        });
+        let _ = client
+            .patch(format!("{base2}/api/settings"))
+            .header("X-Session-Token", &token2)
+            .json(&serde_json::json!({ "updates": { "repo": "other-owner/other-repo" } }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let cleared_upd = reloaded.state.update_status();
+        assert_eq!(cleared_upd.latest_version, None);
+        assert_eq!(cleared_upd.checked_repo, None);
+        assert!(!cleared_upd.update_available);
+
+        // Simulate stale checked_repo mismatch right before install -> must return Conflict (409).
+        reloaded.state.set_update_status(|st| {
+            st.latest_version = Some("v9.9.9".to_owned());
+            st.checked_repo = Some("stale-owner/stale-repo".to_owned());
+            st.update_available = true;
+        });
+        let install_err = reloaded
+            .state
+            .install_latest_update(false)
+            .await
+            .unwrap_err();
+        assert!(matches!(install_err, AppError::Conflict(_)));
+
+        reloaded.state.detach_tray_hotkey_bridge();
+        let (final_active, aborted, capture_events, used_commit_batch) = tray_sim.join().unwrap();
+        assert!(used_commit_batch);
+        assert_eq!(capture_events, vec![true, false]);
+        assert_eq!(aborted, vec![(HotkeySlot::OverlayScan, 0x2045)]);
+        assert_eq!(
+            final_active[HotkeySlot::OverlayScan.index()]
+                .as_ref()
+                .unwrap()
+                .0,
+            0x2046
+        );
+        assert_eq!(
+            final_active[HotkeySlot::OverlayScan.index()]
+                .as_ref()
+                .unwrap()
+                .1
+                .canonical(),
+            "F11"
+        );
+        assert_eq!(
+            final_active[HotkeySlot::OverlayHide.index()]
+                .as_ref()
+                .unwrap()
+                .0,
+            0x2044
+        );
+        assert_eq!(
+            final_active[HotkeySlot::OverlayHide.index()]
+                .as_ref()
+                .unwrap()
+                .1
+                .canonical(),
+            "F8"
+        );
+
+        reloaded.state.request_shutdown();
+        let _ = reloaded.join_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,19 +2,54 @@ pub mod capture;
 #[forbid(unsafe_code)]
 pub mod error;
 #[forbid(unsafe_code)]
+pub mod essence;
+#[forbid(unsafe_code)]
+pub mod expedition;
+#[forbid(unsafe_code)]
+pub mod game_view;
+#[forbid(unsafe_code)]
 pub mod image_buf;
 #[forbid(unsafe_code)]
 pub mod ocr;
+pub mod overlay_capture;
+#[forbid(unsafe_code)]
+pub mod ritual;
 #[forbid(unsafe_code)]
 pub mod scanner;
+pub mod win_ocr;
 
 pub use capture::{
     CaptureMethod, CapturedWindow, capture_poe2_window_png, capture_window_by_title_png,
 };
 pub use error::{Result, VisionError};
+pub use essence::{
+    CORRUPTED_ESSENCES, EssenceMonolithDetection, EssenceTier, ParsedEssenceLine, SPECIAL_ESSENCES,
+    detect_essence_monolith, is_monolith_anchor_line, next_tier_name, parse_essence_line,
+};
+pub use expedition::{
+    RuneshapePanel, default_runeshape_list_rect, locate_runeshape_panel, parse_runeshape_line,
+    runeshape_list_rect,
+};
+pub use game_view::{
+    MAX_UI_ASPECT, NormalizedView, REF_HEIGHT, compute_masked_ncc, crop_rgba, normalize_to_1440,
+};
 pub use image_buf::RgbaImage;
 pub use ocr::{OcrReading, parse_stack_text, read_stack_count};
+pub use overlay_capture::{
+    CaptureError, MAX_CAPTURE_DIM, OverlayCaptureMethod, SingleShotCapture, WindowInfo,
+    WindowsSingleShotCapture, capture_hwnd_once, foreground_poe2_window, select_capture_method,
+};
+pub use ritual::{
+    DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, NOMINAL_CELL_PX_1440, PreparedIcon,
+    RITUAL_GRID_COLS, RITUAL_GRID_ROWS, RitualGrid, SlotMatchThresholds, VisualConfidence,
+    detect_occupied_slots, locate_ritual_grid, match_slot_icon, normalized_template_dims,
+};
 pub use scanner::{
     DetectedCurrency, IconLibrary, ScanConfig, ScanResult, scan_stash_png,
     scan_stash_png_with_config,
+};
+pub use win_ocr::{
+    OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, available_ocr_languages,
+    ensure_winrt_mta_alive, parse_stack_text_u32, read_stack_count_detailed, read_stack_count_u32,
+    read_stack_status,
 };
