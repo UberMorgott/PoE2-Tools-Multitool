@@ -56,6 +56,7 @@ const HOTKEY_SLOTS: ReadonlyArray<{
 ];
 
 const CURRENCY_OPTIONS: ReadonlyArray<{ value: DisplayCurrency; label: string }> = [
+  { value: 'Auto', label: 'Авто' },
   { value: 'Exalted', label: 'Exalted' },
   { value: 'Chaos', label: 'Chaos' },
   { value: 'Divine', label: 'Divine' },
@@ -563,7 +564,7 @@ async function setLanguage(language: AppLanguage): Promise<void> {
 }
 
 async function toggleOverlay(
-  key: 'show_unknown_badges' | 'show_legend' | 'hide_on_focus_loss',
+  key: 'show_unknown_badges' | 'show_legend' | 'hide_on_focus_loss' | 'copy_overlay_screenshot',
   checked: boolean,
 ): Promise<void> {
   await patchSettings({ overlay: { [key]: checked } });
@@ -759,7 +760,8 @@ onUnmounted(() => {
               </button>
             </div>
             <p class="settings-hint">
-              Основная единица отображения цен и порогов в оверлее и советниках.
+              Авто: автоматически выбирает Div / Ch / Ex по актуальным курсам (от старшей валюты к
+              младшей).
             </p>
           </div>
 
@@ -992,6 +994,23 @@ onUnmounted(() => {
               :checked="settings.overlay.hide_on_focus_loss"
               :disabled="saving"
               @change="toggleOverlay('hide_on_focus_loss', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
+
+          <label class="toggle-row">
+            <span class="toggle-copy">
+              <span class="settings-label">Копировать скриншот с оверлеем в буфер</span>
+              <span class="settings-hint">
+                После каждого скана оверлея автоматически кладёт готовый снимок экрана с бейджами в буфер обмена (Ctrl+V)
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              class="poe-switch"
+              :checked="settings.overlay.copy_overlay_screenshot"
+              :disabled="saving"
+              @change="toggleOverlay('copy_overlay_screenshot', ($event.target as HTMLInputElement).checked)"
             />
           </label>
 

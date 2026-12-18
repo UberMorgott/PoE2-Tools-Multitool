@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 /// Preferred currency unit for displaying evaluated item values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DisplayCurrency {
+    /// Dynamically selects Divine / Chaos / Exalted from live exchange rates (highest to lowest).
     #[default]
+    Auto,
     Exalted,
     Chaos,
     Divine,
@@ -93,5 +95,15 @@ pub trait PriceBook {
     /// distinct items (e.g. tiered currency orbs, Uncut Gems, or colliding CDN icons).
     fn is_icon_ambiguous(&self, _canonical_id: &str) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisplayCurrency;
+
+    #[test]
+    fn display_currency_defaults_to_auto() {
+        assert_eq!(DisplayCurrency::default(), DisplayCurrency::Auto);
     }
 }

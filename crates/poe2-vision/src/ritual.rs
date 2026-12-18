@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use poe2_core::{FrameSnapshot, ItemSlotSize, Rect};
 
-use crate::game_view::resize_region_bilinear;
+use crate::game_view::{resize_region_bilinear, resize_region_box_area};
 use crate::win_ocr::{OverlayVisionError, pixel_luma};
 
 /// Number of columns in the `PoE` 2 Ritual Favours grid.
@@ -1305,6 +1305,15 @@ pub enum VisualConfidence {
     High,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActivePixel {
+    x: u16,
+    y: u16,
+    gray_norm: f32,
+    sobel_norm: f32,
+    rgb: [f32; 3],
+}
+
 /// Preprocessed icon template with strict 1px-eroded interior alpha mask (`alpha >= 200`),
 /// normalized grayscale & Sobel edge descriptors, and reference RGB values.
 #[derive(Debug, Clone)]
@@ -1318,10 +1327,9 @@ pub struct PreparedIcon {
     visual_fingerprint: u64,
     mask: Vec<bool>,
     mask_count: f32,
-    gray_norm: Vec<f32>,
-    sobel_norm: Vec<f32>,
     sobel_active: bool,
     rgb: Vec<[f32; 3]>,
+    active_pixels: Vec<ActivePixel>,
 }
 
 /// Thresholds for a single slot-size class (1x1 vs multi-cell) in [`IconMatchConfig`].
@@ -1456,39 +1464,51 @@ fn normalize_masked(values: &[f32], mask: &[bool], mask_count: f32) -> Option<Ve
     Some(out)
 }
 
-fn masked_dot_ncc(patch: &[f32], tmpl_norm: &[f32], mask: &[bool], mask_count: f32) -> Option<f32> {
-    let mut mean = 0.0f32;
-    for (&v, &m) in patch.iter().zip(mask) {
-        if m {
-            mean += v;
-        }
-    }
-    mean /= mask_count;
+/// Maximum shift radius (in normalized template pixels) checked during shift-invariant matching.
+const SHIFT_PAD: usize = 2;
 
-    let mut var = 0.0f32;
-    let mut dot = 0.0f32;
-    for i in 0..patch.len() {
-        if mask[i] {
-            let d = patch[i] - mean;
-            var += d * d;
-            dot += d * tmpl_norm[i];
+/// Minimum eroded interior pixels for a 1x1 template before falling back to translucent glow mode.
+const MIN_1X1_OPAQUE_ERODED_PIXELS: usize = 60;
+
+/// Dark Ritual slot background RGB used when compositing thin translucent 1x1 icons (e.g. Omens).
+const RITUAL_SLOT_BG_RGB: [u32; 3] = [12, 10, 10];
+
+#[allow(clippy::cast_possible_truncation)]
+fn pad_edge_clamped(src: &FrameSnapshot, pad: usize) -> FrameSnapshot {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let pw = sw + pad * 2;
+    let ph = sh + pad * 2;
+    let mut rgba = vec![0u8; pw * ph * 4];
+    for py in 0..ph {
+        let sy = py.saturating_sub(pad).min(sh - 1);
+        for px in 0..pw {
+            let sx = px.saturating_sub(pad).min(sw - 1);
+            let s_off = (sy * sw + sx) * 4;
+            let d_off = (py * pw + px) * 4;
+            rgba[d_off..d_off + 4].copy_from_slice(&src.rgba[s_off..s_off + 4]);
         }
     }
-    let std = (var / mask_count).sqrt();
-    if std < 4.0 {
-        return None;
+    FrameSnapshot {
+        width: pw as u32,
+        height: ph as u32,
+        rgba,
     }
-    Some((dot / var.sqrt()).clamp(-1.0, 1.0))
 }
 
 impl PreparedIcon {
     /// Preprocesses an [`IconTemplate`] with strict eroded alpha mask (`alpha >= 200` + 1px
     /// interior erosion) and TL stack-count + BR deferred-medallion corner exclusions.
+    ///
+    /// For thin translucent `1x1` icons (such as glowing Omens) where strict erosion leaves fewer
+    /// than 60 active pixels, falls back to non-eroded `alpha >= 96` composited over the dark
+    /// Ritual slot background `(12, 10, 10)` so semi-transparent glow details are preserved.
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
     )]
     pub fn prepare(template: &IconTemplate) -> Option<Self> {
         if !template.image.is_valid() || template.image.width == 0 || template.image.height == 0 {
@@ -1496,19 +1516,39 @@ impl PreparedIcon {
         }
 
         let (tw, th) = normalized_template_dims(template.slot_size);
-        let resized = resize_region_bilinear(
-            &template.image,
-            0,
-            0,
-            template.image.width,
-            template.image.height,
-            tw,
-            th,
-        );
+        let mut resized = if template.image.width > tw || template.image.height > th {
+            resize_region_box_area(
+                &template.image,
+                0,
+                0,
+                template.image.width,
+                template.image.height,
+                tw,
+                th,
+            )
+        } else {
+            resize_region_bilinear(
+                &template.image,
+                0,
+                0,
+                template.image.width,
+                template.image.height,
+                tw,
+                th,
+            )
+        };
 
         let w = tw as usize;
         let h = th as usize;
         let n = w * h;
+        let is_1x1 = template.slot_size == ItemSlotSize::ONE_BY_ONE;
+        let tl_excl_x = ((tw as f32) * 0.56).round() as usize;
+        let tl_excl_y = ((th as f32) * 0.38).round() as usize;
+        let br_excl_x = ((tw as f32) * 0.68).round() as usize;
+        let br_excl_y = ((th as f32) * 0.68).round() as usize;
+        let is_excluded_corner = |x: usize, y: usize| -> bool {
+            is_1x1 && ((x < tl_excl_x && y < tl_excl_y) || (x >= br_excl_x && y >= br_excl_y))
+        };
 
         // Raw opaque mask: alpha >= 200.
         let mut opaque = vec![false; n];
@@ -1520,17 +1560,9 @@ impl PreparedIcon {
         // the kept mask belongs strictly to the opaque icon interior (zero background bleed!).
         let erode = |eight_conn: bool| -> Vec<bool> {
             let mut m = vec![false; n];
-            let is_1x1 = template.slot_size == ItemSlotSize::ONE_BY_ONE;
-            let tl_excl_x = ((tw as f32) * 0.56).round() as usize;
-            let tl_excl_y = ((th as f32) * 0.38).round() as usize;
-            let br_excl_x = ((tw as f32) * 0.68).round() as usize;
-            let br_excl_y = ((th as f32) * 0.68).round() as usize;
-
             for y in 1..(h - 1) {
                 for x in 1..(w - 1) {
-                    if is_1x1
-                        && ((x < tl_excl_x && y < tl_excl_y) || (x >= br_excl_x && y >= br_excl_y))
-                    {
+                    if is_excluded_corner(x, y) {
                         continue;
                     }
                     let all_opaque = if eight_conn {
@@ -1558,7 +1590,52 @@ impl PreparedIcon {
 
         let mut mask = erode(true);
         let mut kept = mask.iter().filter(|&&m| m).count();
-        if kept < 20 {
+        if is_1x1 && kept < MIN_1X1_OPAQUE_ERODED_PIXELS {
+            // Preserve semi-transparent glow/sparkles on thin Omens over dark Ritual slots.
+            // Composite at full template resolution BEFORE downscaling so translucent sparkles are
+            // never double-darkened by averaging with `[0,0,0,0]` neighbors.
+            let mut soft_mask = vec![false; n];
+            let (alpha_pixels, _) = resized.rgba.as_chunks::<4>();
+            for y in 1..(h - 1) {
+                for x in 1..(w - 1) {
+                    if !is_excluded_corner(x, y) && alpha_pixels[y * w + x][3] >= 96 {
+                        soft_mask[y * w + x] = true;
+                    }
+                }
+            }
+            let mut composited_src = template.image.clone();
+            for px in composited_src.rgba.as_chunks_mut::<4>().0 {
+                let a = u32::from(px[3]);
+                let inv = 255 - a;
+                px[0] = ((u32::from(px[0]) * a + RITUAL_SLOT_BG_RGB[0] * inv + 127) / 255) as u8;
+                px[1] = ((u32::from(px[1]) * a + RITUAL_SLOT_BG_RGB[1] * inv + 127) / 255) as u8;
+                px[2] = ((u32::from(px[2]) * a + RITUAL_SLOT_BG_RGB[2] * inv + 127) / 255) as u8;
+                px[3] = 255;
+            }
+            resized = if composited_src.width > tw || composited_src.height > th {
+                resize_region_box_area(
+                    &composited_src,
+                    0,
+                    0,
+                    composited_src.width,
+                    composited_src.height,
+                    tw,
+                    th,
+                )
+            } else {
+                resize_region_bilinear(
+                    &composited_src,
+                    0,
+                    0,
+                    composited_src.width,
+                    composited_src.height,
+                    tw,
+                    th,
+                )
+            };
+            mask = soft_mask;
+            kept = mask.iter().filter(|&&m| m).count();
+        } else if kept < 20 {
             mask = erode(false);
             kept = mask.iter().filter(|&&m| m).count();
         }
@@ -1574,13 +1651,29 @@ impl PreparedIcon {
             None => (vec![0.0; n], false),
         };
 
-        let rgb = resized
+        let rgb: Vec<[f32; 3]> = resized
             .rgba
             .as_chunks::<4>()
             .0
             .iter()
             .map(|px| [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])])
             .collect();
+
+        let mut active_pixels = Vec::with_capacity(kept);
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if mask[idx] {
+                    active_pixels.push(ActivePixel {
+                        x: x as u16,
+                        y: y as u16,
+                        gray_norm: gray_norm[idx],
+                        sobel_norm: sobel_norm[idx],
+                        rgb: rgb[idx],
+                    });
+                }
+            }
+        }
 
         let fingerprint = visual_fingerprint(tw, th, &resized.rgba);
 
@@ -1594,10 +1687,9 @@ impl PreparedIcon {
             visual_fingerprint: fingerprint,
             mask,
             mask_count,
-            gray_norm,
-            sobel_norm,
             sobel_active,
             rgb,
+            active_pixels,
         })
     }
 
@@ -1614,30 +1706,62 @@ impl PreparedIcon {
             && self.rgb == other.rgb
     }
 
-    fn score_prepared_patch(
+    fn score_padded_shift(
         &self,
-        patch_gray: &[f32],
-        patch_sobel: &[f32],
-        patch_rgba: &[[u8; 4]],
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_sobel: &[f32],
+        padded_rgba: &[[u8; 4]],
+        ox: usize,
+        oy: usize,
     ) -> Option<PatchScore> {
-        let gray_ncc = masked_dot_ncc(patch_gray, &self.gray_norm, &self.mask, self.mask_count)?;
+        let mut mean_g = 0.0f32;
+        let mut mean_s = 0.0f32;
+        let mut l1_sum = 0.0f32;
+        for ap in &self.active_pixels {
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            mean_g += padded_gray[pi];
+            if self.sobel_active {
+                mean_s += padded_sobel[pi];
+            }
+            let p = padded_rgba[pi];
+            l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
+                + (f32::from(p[1]) - ap.rgb[1]).abs()
+                + (f32::from(p[2]) - ap.rgb[2]).abs();
+        }
+        mean_g /= self.mask_count;
+        mean_s /= self.mask_count;
+
+        let mut var_g = 0.0f32;
+        let mut dot_g = 0.0f32;
+        let mut var_s = 0.0f32;
+        let mut dot_s = 0.0f32;
+        for ap in &self.active_pixels {
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            let dg = padded_gray[pi] - mean_g;
+            var_g += dg * dg;
+            dot_g += dg * ap.gray_norm;
+            if self.sobel_active {
+                let ds = padded_sobel[pi] - mean_s;
+                var_s += ds * ds;
+                dot_s += ds * ap.sobel_norm;
+            }
+        }
+
+        if (var_g / self.mask_count).sqrt() < 4.0 {
+            return None;
+        }
+        let gray_ncc = (dot_g / var_g.sqrt()).clamp(-1.0, 1.0);
         let sobel_ncc = if self.sobel_active {
-            masked_dot_ncc(patch_sobel, &self.sobel_norm, &self.mask, self.mask_count)
-                .unwrap_or(0.0)
+            if (var_s / self.mask_count).sqrt() < 4.0 {
+                0.0
+            } else {
+                (dot_s / var_s.sqrt()).clamp(-1.0, 1.0)
+            }
         } else {
             gray_ncc
         };
 
-        let mut l1_sum = 0.0f32;
-        for i in 0..self.mask.len() {
-            if self.mask[i] {
-                let p = patch_rgba[i];
-                let t = self.rgb[i];
-                l1_sum += (f32::from(p[0]) - t[0]).abs()
-                    + (f32::from(p[1]) - t[1]).abs()
-                    + (f32::from(p[2]) - t[2]).abs();
-            }
-        }
         let color_l1 = l1_sum / (self.mask_count * 3.0 * 255.0);
         let score = 0.70 * gray_ncc + 0.30 * sobel_ncc - 0.45 * color_l1;
 
@@ -1647,9 +1771,186 @@ impl PreparedIcon {
             color_l1,
         })
     }
+
+    fn best_score_across_shifts(
+        &self,
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_sobel: &[f32],
+        padded_rgba: &[[u8; 4]],
+    ) -> Option<PatchScore> {
+        let mut best: Option<PatchScore> = None;
+        for oy in 0..=(SHIFT_PAD * 2) {
+            for ox in 0..=(SHIFT_PAD * 2) {
+                if let Some(ps) = self.score_padded_shift(
+                    padded_w,
+                    padded_gray,
+                    padded_sobel,
+                    padded_rgba,
+                    ox,
+                    oy,
+                ) && best.is_none_or(|cur| ps.score > cur.score)
+                {
+                    best = Some(ps);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Resamples `rect` inside `frame` into a `(tw + 2*pad) x (th + 2*pad)` padded patch at exact
+/// `(rect.width / tw, rect.height / th)` pixel scale, using box-area averaging when downscaling
+/// and pulling real surrounding pixels from `frame` for the border ring.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn resample_padded_from_frame(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    tw: u32,
+    th: u32,
+    pad: usize,
+) -> FrameSnapshot {
+    let pw = (tw as usize) + pad * 2;
+    let ph = (th as usize) + pad * 2;
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let scale_x = f64::from(rect.width) / f64::from(tw);
+    let scale_y = f64::from(rect.height) / f64::from(th);
+    let src_stride = fw * 4;
+    let dst_stride = pw * 4;
+
+    if scale_x > 1.0 || scale_y > 1.0 {
+        let mut x_ranges = Vec::with_capacity(pw);
+        for px in 0..pw {
+            let fx0 = f64::from(rect.x) + ((px as f64) - (pad as f64)) * scale_x;
+            let fx1 = f64::from(rect.x) + ((px as f64) - (pad as f64) + 1.0) * scale_x;
+            let ix0 = (fx0.floor().max(0.0) as usize).min(fw - 1);
+            let ix1 = (fx1.ceil().max(1.0) as usize).clamp(ix0 + 1, fw);
+            x_ranges.push((ix0, ix1));
+        }
+
+        let mut out = vec![0u8; pw * ph * 4];
+        for py in 0..ph {
+            let fy0 = f64::from(rect.y) + ((py as f64) - (pad as f64)) * scale_y;
+            let fy1 = f64::from(rect.y) + ((py as f64) - (pad as f64) + 1.0) * scale_y;
+            let row_y0 = (fy0.floor().max(0.0) as usize).min(fh - 1);
+            let row_y1 = (fy1.ceil().max(1.0) as usize).clamp(row_y0 + 1, fh);
+            let dst_row = &mut out[py * dst_stride..(py + 1) * dst_stride];
+
+            for (px, &(ix0, ix1)) in x_ranges.iter().enumerate() {
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut a = 0u32;
+                let count = ((row_y1 - row_y0) * (ix1 - ix0)) as u32;
+                for sy in row_y0..row_y1 {
+                    let row = &frame.rgba[sy * src_stride..];
+                    for sx in ix0..ix1 {
+                        let off = sx * 4;
+                        r += u32::from(row[off]);
+                        g += u32::from(row[off + 1]);
+                        b += u32::from(row[off + 2]);
+                        a += u32::from(row[off + 3]);
+                    }
+                }
+                let half = count / 2;
+                let doff = px * 4;
+                dst_row[doff] = ((r + half) / count) as u8;
+                dst_row[doff + 1] = ((g + half) / count) as u8;
+                dst_row[doff + 2] = ((b + half) / count) as u8;
+                dst_row[doff + 3] = ((a + half) / count) as u8;
+            }
+        }
+        return FrameSnapshot {
+            width: pw as u32,
+            height: ph as u32,
+            rgba: out,
+        };
+    }
+
+    let max_x = f64::from(frame.width.saturating_sub(1));
+    let max_y = f64::from(frame.height.saturating_sub(1));
+    let last_col = frame.width.saturating_sub(1) as usize;
+    let last_row = frame.height.saturating_sub(1) as usize;
+
+    let mut x_lut = Vec::with_capacity(pw);
+    for px in 0..pw {
+        let fx = (f64::from(rect.x) + ((px as f64) - (pad as f64) + 0.5) * scale_x - 0.5)
+            .clamp(0.0, max_x);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(last_col);
+        let wx = ((fx - (x0 as f64)) * 256.0).round() as u32;
+        x_lut.push((x0 * 4, x1 * 4, wx));
+    }
+
+    let mut out = vec![0u8; pw * ph * 4];
+    for py in 0..ph {
+        let fy = (f64::from(rect.y) + ((py as f64) - (pad as f64) + 0.5) * scale_y - 0.5)
+            .clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(last_row);
+        let wy = ((fy - (y0 as f64)) * 256.0).round() as u32;
+        let iwy = 256 - wy;
+
+        let row0 = &frame.rgba[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &frame.rgba[y1 * src_stride..(y1 + 1) * src_stride];
+        let dst_row = &mut out[py * dst_stride..(py + 1) * dst_stride];
+
+        for (px, &(o0, o1, wx)) in x_lut.iter().enumerate() {
+            let iwx = 256 - wx;
+            let w00 = iwx * iwy;
+            let w10 = wx * iwy;
+            let w01 = iwx * wy;
+            let w11 = wx * wy;
+            let doff = px * 4;
+            for c in 0..4 {
+                let v = u32::from(row0[o0 + c]) * w00
+                    + u32::from(row0[o1 + c]) * w10
+                    + u32::from(row1[o0 + c]) * w01
+                    + u32::from(row1[o1 + c]) * w11;
+                dst_row[doff + c] = ((v + 32_768) >> 16) as u8;
+            }
+        }
+    }
+
+    FrameSnapshot {
+        width: pw as u32,
+        height: ph as u32,
+        rgba: out,
+    }
+}
+
+/// Matches `rect` inside a full `frame` against `templates` of matching [`ItemSlotSize`],
+/// pulling real surrounding pixels from `frame` for the `±2` normalized-pixel shift window so
+/// slightly misaligned grid origins never chop off icon edges.
+#[must_use]
+pub fn match_slot_icon_in_frame(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    config: &IconMatchConfig,
+) -> Option<IconMatch> {
+    if !frame.is_valid()
+        || frame.width == 0
+        || frame.height == 0
+        || rect.width == 0
+        || rect.height == 0
+    {
+        return None;
+    }
+
+    let (tw, th) = normalized_template_dims(slot_size);
+    let padded = resample_padded_from_frame(frame, rect, tw, th, SHIFT_PAD);
+    match_padded_patch(&padded, tw, th, slot_size, templates, config)
 }
 
 /// Matches a cropped slot patch against `templates` of matching [`ItemSlotSize`] using
+/// shift-invariant (`dx, dy in -2..=+2` normalized pixels)
 /// `0.70 * gray_ncc + 0.30 * sobel_ncc - 0.45 * color_l1` with strict score, margin, gray-NCC,
 /// and color-L1 gates plus shared-art ambiguity detection.
 #[must_use]
@@ -1663,24 +1964,49 @@ pub fn match_slot_icon(
         return None;
     }
 
+    let (tw, th) = normalized_template_dims(slot_size);
+    let resized = if slot_patch.width > tw || slot_patch.height > th {
+        resize_region_box_area(
+            slot_patch,
+            0,
+            0,
+            slot_patch.width,
+            slot_patch.height,
+            tw,
+            th,
+        )
+    } else {
+        resize_region_bilinear(
+            slot_patch,
+            0,
+            0,
+            slot_patch.width,
+            slot_patch.height,
+            tw,
+            th,
+        )
+    };
+    let padded = pad_edge_clamped(&resized, SHIFT_PAD);
+    match_padded_patch(&padded, tw, th, slot_size, templates, config)
+}
+
+fn match_padded_patch(
+    padded: &FrameSnapshot,
+    tw: u32,
+    th: u32,
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    config: &IconMatchConfig,
+) -> Option<IconMatch> {
     let thresholds = if slot_size == ItemSlotSize::ONE_BY_ONE {
         &config.one_by_one
     } else {
         &config.multi_cell
     };
 
-    let (tw, th) = normalized_template_dims(slot_size);
-    let resized = resize_region_bilinear(
-        slot_patch,
-        0,
-        0,
-        slot_patch.width,
-        slot_patch.height,
-        tw,
-        th,
-    );
-    let (patch_gray, patch_sobel) = compute_gray_and_sobel(&resized);
-    let (patch_rgba, _) = resized.rgba.as_chunks::<4>();
+    let padded_w = padded.width as usize;
+    let (padded_gray, padded_sobel) = compute_gray_and_sobel(padded);
+    let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
 
     let mut best_idx = None::<usize>;
     let mut best = PatchScore {
@@ -1694,7 +2020,9 @@ pub fn match_slot_icon(
         if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
             continue;
         }
-        let Some(ps) = tmpl.score_prepared_patch(&patch_gray, &patch_sobel, patch_rgba) else {
+        let Some(ps) =
+            tmpl.best_score_across_shifts(padded_w, &padded_gray, &padded_sobel, padded_rgba)
+        else {
             continue;
         };
         scored.push((idx, ps.score));
@@ -2407,5 +2735,232 @@ mod tests {
         .expect("decode WebP via from_bytes");
         assert_eq!((webp_tmpl.image.width, webp_tmpl.image.height), (48, 48));
         assert_eq!(webp_tmpl.image.rgba, icon.rgba);
+    }
+
+    #[test]
+    fn locates_ritual_grid_and_slots_on_inventory_open_fixture() {
+        let raw = load_fixture_jpg("en/ritual_favours_inventory_open_sample.jpg");
+        let (_, norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("must locate Ritual grid with inventory open");
+        let slots = detect_occupied_slots(&norm, &grid);
+        assert!(
+            slots.len() >= 7,
+            "expected >= 7 detected slots on inventory-open fixture, got {}: {slots:?}",
+            slots.len()
+        );
+        // Verify shifted crops (-2, 0) and (-1, +1) in normalized 24x24 space (~6px / ~3px at 1440p)
+        // still match their own slot templates cleanly with score >= 0.80.
+        let one_by_one: Vec<_> = slots
+            .iter()
+            .filter(|s| !s.occluded && s.slot_size() == ItemSlotSize::ONE_BY_ONE)
+            .collect();
+        assert!(
+            one_by_one.len() >= 2,
+            "expected >= 2 1x1 slots on inventory-open fixture, got {slots:?}"
+        );
+        let templates: Vec<PreparedIcon> = one_by_one
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("inv_slot_{i}"),
+                    name: format!("Inv Slot {i}"),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: crop_rgba(&norm, s.rect).expect("crop 1x1"),
+                })
+            })
+            .collect();
+        let cfg = IconMatchConfig::default();
+        for (i, slot) in one_by_one.iter().enumerate() {
+            for (dx_1440, dy_1440) in [(-5i32, 0i32), (-3, 3), (5, -2)] {
+                let shifted_rect = Rect {
+                    x: (slot.rect.x.cast_signed() + dx_1440).max(0).cast_unsigned(),
+                    y: (slot.rect.y.cast_signed() + dy_1440).max(0).cast_unsigned(),
+                    width: slot.rect.width,
+                    height: slot.rect.height,
+                };
+                let shifted_crop = crop_rgba(&norm, shifted_rect).expect("shifted crop");
+                let m = match_slot_icon(&shifted_crop, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+                    .unwrap_or_else(|| {
+                        panic!("slot {i} shifted by ({dx_1440},{dy_1440}) failed to match")
+                    });
+                assert_eq!(m.canonical_id, format!("inv_slot_{i}"));
+                assert!(
+                    m.score >= 0.80,
+                    "expected shifted score >= 0.80 for slot {i} at ({dx_1440},{dy_1440}), got {}",
+                    m.score
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_sign_loss)]
+    fn matches_shifted_synthetic_icons() {
+        let icons = [
+            IconTemplate {
+                canonical_id: "exalted".to_owned(),
+                name: "Exalted Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(0, 70, 70),
+            },
+            IconTemplate {
+                canonical_id: "divine".to_owned(),
+                name: "Divine Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(1, 70, 70),
+            },
+            IconTemplate {
+                canonical_id: "omen".to_owned(),
+                name: "Omen of Whittling".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(2, 70, 70),
+            },
+        ];
+        let prepared: Vec<PreparedIcon> = icons.iter().filter_map(PreparedIcon::prepare).collect();
+        let cfg = IconMatchConfig::default();
+
+        // Shift `divine` by (-6px, 0px), (-3px, +3px), (+6px, -3px) in 70x70 (~(-2,0), (-1,+1), (+2,-1) in 24x24).
+        for (sx, sy) in [(-6i32, 0i32), (-3, 3), (6, -3)] {
+            let mut shifted = FrameSnapshot {
+                width: 70,
+                height: 70,
+                rgba: [12u8, 10, 10, 255].repeat(70 * 70),
+            };
+            let src = &icons[1].image;
+            for y in 0..70i32 {
+                for x in 0..70i32 {
+                    let ox = x - sx;
+                    let oy = y - sy;
+                    if (0..70).contains(&ox) && (0..70).contains(&oy) {
+                        let s_off = ((oy as usize) * 70 + (ox as usize)) * 4;
+                        if src.rgba[s_off + 3] >= 200 {
+                            let d_off = ((y as usize) * 70 + (x as usize)) * 4;
+                            shifted.rgba[d_off..d_off + 4]
+                                .copy_from_slice(&src.rgba[s_off..s_off + 4]);
+                        }
+                    }
+                }
+            }
+            let m = match_slot_icon(&shifted, ItemSlotSize::ONE_BY_ONE, &prepared, &cfg)
+                .unwrap_or_else(|| panic!("shifted divine ({sx},{sy}) must match"));
+            assert_eq!(m.canonical_id, "divine");
+            assert!(
+                m.score >= 0.80,
+                "shifted divine ({sx},{sy}) expected score >= 0.80, got {}",
+                m.score
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn matches_thin_translucent_glowing_omen() {
+        let cfg = IconMatchConfig::default();
+        // Thin glowing Omen (narrow opaque arch + semi-transparent teal vs violet glow).
+        // Under strict alpha >= 200 + 1px erosion, opaque arch leaves < 60 pixels, triggering the
+        // non-eroded alpha >= 96 fallback composited over dark Ritual slot background (12, 10, 10).
+        let make_thin_omen = |glow_rgb: [u8; 3], ring_glow: bool| -> FrameSnapshot {
+            let mut rgba = vec![0u8; 70 * 70 * 4];
+            for y in 0..70usize {
+                for x in 0..70usize {
+                    let dx = (x as f32 - 35.0) / 28.0;
+                    let dy = (y as f32 - 38.0) / 28.0;
+                    let r = dx.hypot(dy);
+                    let off = (y * 70 + x) * 4;
+                    if (r - 0.72).abs() < 0.08 && dy < 0.4 {
+                        // Thin opaque bone arch (< 60 eroded pixels in 24x24).
+                        rgba[off..off + 4].copy_from_slice(&[205, 195, 175, 255]);
+                    } else if ring_glow && r < 0.88 && dy < 0.65 {
+                        // Central translucent teal glow (alpha 96..170).
+                        let alpha = ((1.0 - (r / 0.88) * 0.45) * 165.0).clamp(0.0, 170.0) as u8;
+                        if alpha >= 96 {
+                            let [r, g, b] = glow_rgb;
+                            rgba[off..off + 4].copy_from_slice(&[r, g, b, alpha]);
+                        }
+                    } else if !ring_glow && dx.abs() < 0.55 && dy > -0.25 && dy < 0.80 {
+                        // Distinct translucent bottom-flame violet glow (alpha 96..170).
+                        let alpha =
+                            ((1.0 - (dx.abs() / 0.55) * 0.45) * 165.0).clamp(0.0, 170.0) as u8;
+                        if alpha >= 96 {
+                            let [r, g, b] = glow_rgb;
+                            rgba[off..off + 4].copy_from_slice(&[r, g, b, alpha]);
+                        }
+                    }
+                }
+            }
+            FrameSnapshot {
+                width: 70,
+                height: 70,
+                rgba,
+            }
+        };
+
+        let teal_raw = make_thin_omen([40, 235, 210], true);
+        let violet_raw = make_thin_omen([210, 60, 235], false);
+        let teal_prep = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "omen-resurgence".to_owned(),
+            name: "Omen of Resurgence".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: teal_raw.clone(),
+        })
+        .expect("thin teal omen must prepare via translucent glow fallback");
+        assert!(
+            teal_prep.active_pixels.len() >= MIN_1X1_OPAQUE_ERODED_PIXELS,
+            "translucent fallback must recover >= 60 active pixels, got {}",
+            teal_prep.active_pixels.len()
+        );
+        let violet_prep = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "omen-refreshment".to_owned(),
+            name: "Omen of Refreshment".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: violet_raw,
+        })
+        .expect("thin violet omen must prepare via translucent glow fallback");
+
+        // Composite teal omen onto a dark Ritual slot background (12, 10, 10) shifted by (-3, 0).
+        let mut slot_patch = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: [12u8, 10, 10, 255].repeat(70 * 70),
+        };
+        for y in 0..70usize {
+            for x in 0..70usize {
+                if x + 3 < 70 {
+                    let s_off = (y * 70 + (x + 3)) * 4;
+                    let d_off = (y * 70 + x) * 4;
+                    let a = u32::from(teal_raw.rgba[s_off + 3]);
+                    let inv = 255 - a;
+                    slot_patch.rgba[d_off] =
+                        ((u32::from(teal_raw.rgba[s_off]) * a + 12 * inv + 127) / 255) as u8;
+                    slot_patch.rgba[d_off + 1] =
+                        ((u32::from(teal_raw.rgba[s_off + 1]) * a + 10 * inv + 127) / 255) as u8;
+                    slot_patch.rgba[d_off + 2] =
+                        ((u32::from(teal_raw.rgba[s_off + 2]) * a + 10 * inv + 127) / 255) as u8;
+                }
+            }
+        }
+        let m = match_slot_icon(
+            &slot_patch,
+            ItemSlotSize::ONE_BY_ONE,
+            &[teal_prep, violet_prep],
+            &cfg,
+        )
+        .expect("must distinguish teal thin omen from violet thin omen");
+        assert_eq!(m.canonical_id, "omen-resurgence");
+        assert!(
+            m.score >= 0.85,
+            "expected high score on thin translucent omen, got {}",
+            m.score
+        );
+        assert!(
+            m.runner_up_margin >= 0.15,
+            "expected clear margin over differently-colored omen, got {}",
+            m.runner_up_margin
+        );
     }
 }

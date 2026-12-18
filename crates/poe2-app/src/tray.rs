@@ -11,7 +11,7 @@ mod win_tray {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use poe2_core::{OverlayAnnotation, ScreenRect};
+    use poe2_core::{FrameSnapshot, OverlayAnnotation, ScreenRect};
     use poe2_vision::{SingleShotCapture as _, WindowsSingleShotCapture, foreground_poe2_window};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
@@ -53,7 +53,10 @@ mod win_tray {
     use crate::hotkey::{
         HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeySlot, HotkeySpec, PrepareOutcome,
     };
-    use crate::overlay::OverlayWindow;
+    use crate::overlay::{
+        OverlayWindow, composite_bgra_overlay_onto_rgba, copy_dib_to_clipboard,
+        rgba_to_cf_dib_bytes,
+    };
     use crate::portable::detect_steam_poe2_dir;
     use crate::server::{AppState, OverlayActionDto, SseMessage};
     use crate::win_hooks::open_url_in_browser;
@@ -94,6 +97,7 @@ mod win_tray {
         target_hwnd: isize,
         client_rect_screen: ScreenRect,
         annotations: Vec<OverlayAnnotation>,
+        captured_frame: Option<FrameSnapshot>,
     }
 
     #[allow(clippy::struct_excessive_bools)]
@@ -832,17 +836,34 @@ mod win_tray {
             hide_overlay_on_thread(hwnd, st);
             return;
         }
-        let updated_visible = match st.overlay.as_mut() {
-            Some(ov) => match ov.update(payload.client_rect_screen, &payload.annotations) {
-                Ok(()) => ov.is_visible(),
+        let capture_bgra = payload.captured_frame.is_some();
+        let (updated_visible, overlay_bgra) = match st.overlay.as_mut() {
+            Some(ov) => match ov.update_and_capture_bgra(
+                payload.client_rect_screen,
+                &payload.annotations,
+                capture_bgra,
+            ) {
+                Ok(bgra) => (ov.is_visible(), bgra),
                 Err(err) => {
                     eprintln!("[poe2-craft] overlay update failed: {err}");
-                    false
+                    (false, None)
                 }
             },
-            None => false,
+            None => (false, None),
         };
         if updated_visible {
+            if let (Some(base_frame), Some(bgra)) = (payload.captured_frame, overlay_bgra) {
+                let composited = composite_bgra_overlay_onto_rgba(
+                    &base_frame.rgba,
+                    base_frame.width,
+                    base_frame.height,
+                    &bgra,
+                );
+                let dib = rgba_to_cf_dib_bytes(&composited, base_frame.width, base_frame.height);
+                if let Err(err) = copy_dib_to_clipboard(&dib) {
+                    eprintln!("[poe2-craft] overlay screenshot clipboard copy failed: {err}");
+                }
+            }
             let timer_armed = if hwnd.is_null() {
                 false
             } else {
@@ -914,12 +935,14 @@ mod win_tray {
             {
                 return;
             }
+            let captured_frame = settings.overlay.copy_overlay_screenshot.then_some(frame);
             if tx
                 .send(OverlayUpdatePayload {
                     scan_gen: my_gen,
                     target_hwnd: current_win.hwnd_isize,
                     client_rect_screen: current_win.client_rect_screen,
                     annotations: scan.annotations,
+                    captured_frame,
                 })
                 .is_ok()
                 && raw_hwnd != 0

@@ -115,7 +115,7 @@ export interface HotkeyCapturedEvent {
   error: string | null;
 }
 
-export type DisplayCurrency = 'Exalted' | 'Chaos' | 'Divine';
+export type DisplayCurrency = 'Auto' | 'Exalted' | 'Chaos' | 'Divine';
 export type AppLanguage = 'ru' | 'en';
 export type HotkeySlotKey = 'wallet_scan' | 'overlay_scan' | 'overlay_hide';
 
@@ -129,6 +129,7 @@ export interface OverlaySettings {
   show_unknown_badges: boolean;
   show_legend: boolean;
   hide_on_focus_loss: boolean;
+  copy_overlay_screenshot: boolean;
   min_display_ex: number;
 }
 

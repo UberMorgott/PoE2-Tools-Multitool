@@ -7131,15 +7131,16 @@ mod trade_preview_tests {
         assert_eq!(initial.settings.version, 1);
         assert_eq!(
             initial.settings.display_currency,
-            poe2_core::DisplayCurrency::Exalted
+            poe2_core::DisplayCurrency::Auto
         );
         assert_eq!(initial.settings.language, "ru");
         assert_eq!(initial.settings.hotkeys.wallet_scan, "Ctrl+Shift+F9");
         assert_eq!(initial.settings.hotkeys.overlay_scan, "F7");
         assert_eq!(initial.settings.hotkeys.overlay_hide, "F10");
         assert!(initial.settings.overlay.show_unknown_badges);
-        assert!(initial.settings.overlay.show_legend);
+        assert!(!initial.settings.overlay.show_legend);
         assert!(initial.settings.overlay.hide_on_focus_loss);
+        assert!(!initial.settings.overlay.copy_overlay_screenshot);
         assert!((initial.settings.overlay.min_display_ex - 0.0).abs() < f64::EPSILON);
         assert!(initial.settings.modules.expedition);
         assert!(initial.settings.modules.ritual);
@@ -7161,8 +7162,9 @@ mod trade_preview_tests {
                 },
                 "overlay": {
                     "show_unknown_badges": false,
-                    "show_legend": false,
+                    "show_legend": true,
                     "hide_on_focus_loss": false,
+                    "copy_overlay_screenshot": true,
                     "min_display_ex": 2.5
                 },
                 "modules": {
@@ -7194,8 +7196,9 @@ mod trade_preview_tests {
         assert_eq!(patched.settings.hotkeys.overlay_scan, "F8");
         assert_eq!(patched.settings.hotkeys.overlay_hide, "F11");
         assert!(!patched.settings.overlay.show_unknown_badges);
-        assert!(!patched.settings.overlay.show_legend);
+        assert!(patched.settings.overlay.show_legend);
         assert!(!patched.settings.overlay.hide_on_focus_loss);
+        assert!(patched.settings.overlay.copy_overlay_screenshot);
         assert!((patched.settings.overlay.min_display_ex - 2.5).abs() < f64::EPSILON);
         assert!(!patched.settings.modules.expedition);
         assert!(patched.settings.modules.ritual);

@@ -37,7 +37,7 @@ impl ExpeditionModule {
             language,
             display_currency: poe2_core::DisplayCurrency::Exalted,
             show_unknown_badges,
-            show_legend: true,
+            show_legend: false,
             min_display_ex,
         })
     }
@@ -104,16 +104,12 @@ impl ExpeditionModule {
 
         let div_rate = prices.divine_rate_ex();
         let chaos_rate = prices.chaos_rate_ex();
-        let mut annotations = Vec::with_capacity(lines.len() + 2);
+        let mut annotations = Vec::with_capacity(lines.len() + 1);
         let mut best_known: Option<(usize, f64, String)> = None;
-        let mut non_market_rows = 0usize;
         let mut lowest_badge_bottom = panel.panel_rect.y.saturating_add(panel.panel_rect.height);
 
         for line in lines {
             let Some((qty, item_name)) = parse_runeshape_line(&line.text) else {
-                if !line.text.trim().is_empty() {
-                    non_market_rows += 1;
-                }
                 continue;
             };
 
@@ -195,58 +191,7 @@ impl ExpeditionModule {
                 Some(1),
                 cfg.language,
             );
-        } else if annotations.is_empty() && cfg.show_unknown_badges {
-            // Confirm visually that the Runeshape panel was detected even when all rows are
-            // random-category drops (e.g. `Unique Helmet`, `Unique Boots`) without market prices.
-            let count = non_market_rows.max(panel.row_rects.len());
-            let banner_w = 270u32.min(norm.width.max(1));
-            let banner_h = 30u32.min(norm.height.max(1));
-            let banner_x = panel
-                .panel_rect
-                .x
-                .saturating_add(panel.panel_rect.width)
-                .saturating_add(8);
-            let x = if banner_x.saturating_add(banner_w) <= norm.width {
-                banner_x
-            } else {
-                panel
-                    .panel_rect
-                    .x
-                    .saturating_add(16)
-                    .min(norm.width.saturating_sub(banner_w))
-            };
-            let y = panel
-                .text_list_rect
-                .y
-                .saturating_add(4)
-                .min(norm.height.saturating_sub(banner_h));
-            lowest_badge_bottom = lowest_badge_bottom.max(y.saturating_add(banner_h));
-            annotations.push(OverlayAnnotation {
-                rect: view.to_client_rect(Rect {
-                    x,
-                    y,
-                    width: banner_w,
-                    height: banner_h,
-                }),
-                badge_text: format!("No market items ({count})"),
-                highlight_rank: None,
-                confidence: PriceConfidence::Unknown,
-                tooltip_lines: vec![
-                    "Runeshape panel detected, but rows are random categories (no fixed price)."
-                        .to_owned(),
-                ],
-            });
         }
-
-        let header_text = build_expedition_header_text(prices);
-        let header_rect_1440 = header_pill_rect(&panel, &header_text, norm.width, norm.height);
-        annotations.push(OverlayAnnotation {
-            rect: view.to_client_rect(header_rect_1440),
-            badge_text: header_text,
-            highlight_rank: None,
-            confidence: PriceConfidence::Unknown,
-            tooltip_lines: vec!["Expedition Runeshape status".to_owned()],
-        });
 
         if cfg.show_legend && !annotations.is_empty() {
             annotations.push(build_legend_annotation(
@@ -318,50 +263,6 @@ fn badge_rect_for_row(panel: &RuneshapePanel, line_rect: Rect, frame_w: u32, fra
     }
 }
 
-/// Formats the compact single-line Expedition header showing league, Divine scale, and badge legend.
-fn build_expedition_header_text(prices: &dyn PriceBook) -> String {
-    let mut parts = Vec::with_capacity(5);
-    if let Some(league) = prices.league_name() {
-        parts.push(league.to_owned());
-    }
-    if let Some(div) = prices
-        .divine_rate_ex()
-        .filter(|r| r.is_finite() && *r > 0.0)
-    {
-        parts.push(format!("1 Div ≈ {div:.0} Ex"));
-    }
-    parts.push("★ best".to_owned());
-    parts.push("⚠ unstable".to_owned());
-    if prices.is_stale() {
-        parts.push("stale".to_owned());
-    }
-    parts.join(" · ")
-}
-
-/// Computes the compact header pill rectangle directly above `panel.panel_rect` (clamped to `y >= 4`).
-fn header_pill_rect(panel: &RuneshapePanel, header_text: &str, frame_w: u32, frame_h: u32) -> Rect {
-    let header_h = 28u32.min(frame_h.max(1));
-    let est_w = u32::try_from(header_text.chars().count())
-        .unwrap_or(u32::MAX)
-        .saturating_mul(9)
-        .saturating_add(24);
-    let max_w = frame_w.saturating_sub(8).max(1);
-    let width = panel.panel_rect.width.max(est_w).min(max_w).max(1);
-    let x = panel.panel_rect.x.min(frame_w.saturating_sub(width));
-    let y = panel
-        .panel_rect
-        .y
-        .saturating_sub(header_h + 8)
-        .max(4)
-        .min(frame_h.saturating_sub(header_h));
-    Rect {
-        x,
-        y,
-        width,
-        height: header_h,
-    }
-}
-
 impl OverlayModule for ExpeditionModule {
     fn id(&self) -> &'static str {
         "expedition"
@@ -380,42 +281,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use poe2_core::{
-        DisplayCurrency, FrameSnapshot, GameLanguage, PriceBook, PriceConfidence, PriceQuote, Rect,
+        DisplayCurrency, FrameSnapshot, GameLanguage, PriceConfidence, PriceQuote, Rect,
     };
     use poe2_market::LivePriceBook;
     use poe2_vision::expedition::RuneshapePanel;
     use poe2_vision::win_ocr::available_ocr_languages;
 
-    use super::{
-        ExpeditionModule, badge_rect_for_row, build_expedition_header_text, header_pill_rect,
-    };
+    use super::{ExpeditionModule, badge_rect_for_row};
     use crate::overlay_modules::{
         LEGEND_TEXT_EN, LEGEND_TEXT_RU, OverlayModule, OverlayScanConfig,
     };
-
-    struct StubBook {
-        league: Option<&'static str>,
-        div: Option<f64>,
-        stale: bool,
-    }
-
-    impl PriceBook for StubBook {
-        fn lookup(&self, _key: &str) -> Option<PriceQuote> {
-            None
-        }
-
-        fn divine_rate_ex(&self) -> Option<f64> {
-            self.div
-        }
-
-        fn league_name(&self) -> Option<&str> {
-            self.league
-        }
-
-        fn is_stale(&self) -> bool {
-            self.stale
-        }
-    }
 
     fn fixture_path(rel: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -522,50 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn expedition_header_text_and_rect_clamping() {
-        let fresh = StubBook {
-            league: Some("Conquerors of Wraeclast"),
-            div: Some(152.4),
-            stale: false,
-        };
-        assert_eq!(
-            build_expedition_header_text(&fresh),
-            "Conquerors of Wraeclast · 1 Div ≈ 152 Ex · ★ best · ⚠ unstable"
-        );
-
-        let no_div_stale = StubBook {
-            league: Some("Standard"),
-            div: None,
-            stale: true,
-        };
-        assert_eq!(
-            build_expedition_header_text(&no_div_stale),
-            "Standard · ★ best · ⚠ unstable · stale"
-        );
-
-        let top_panel = RuneshapePanel {
-            panel_rect: Rect {
-                x: 80,
-                y: 10,
-                width: 400,
-                height: 600,
-            },
-            text_list_rect: Rect {
-                x: 200,
-                y: 60,
-                width: 260,
-                height: 500,
-            },
-            row_rects: Vec::new(),
-        };
-        let text = build_expedition_header_text(&fresh);
-        let rect = header_pill_rect(&top_panel, &text, 2560, 1440);
-        assert!(rect.y >= 4);
-        assert!(rect.width >= top_panel.panel_rect.width);
-        assert!(rect.x + rect.width <= 2560);
-    }
-
-    #[test]
     #[allow(clippy::too_many_lines)]
     fn expedition_module_end_to_end_on_real_fixture() {
         if !has_en_ocr() {
@@ -606,8 +437,8 @@ mod tests {
         let annotations = module.analyze(&frame, &book);
 
         assert!(
-            annotations.len() >= 8,
-            "expected >= 8 parsed Runeshape annotations (including header + legend), got {annotations:?}"
+            annotations.len() >= 6,
+            "expected >= 6 parsed Runeshape item annotations, got {annotations:?}"
         );
 
         for ann in &annotations {
@@ -652,17 +483,21 @@ mod tests {
             "expected Exalted Orb (1 Ex) in {annotations:?}"
         );
         assert!(
-            annotations
-                .iter()
-                .any(|a| a.badge_text == "TestLeague · 1 Div ≈ 150 Ex · ★ best · ⚠ unstable"),
-            "expected Expedition header pill in {annotations:?}"
+            !annotations.iter().any(|a| {
+                a.badge_text.contains("TestLeague")
+                    || a.badge_text.contains("1 Div")
+                    || a.badge_text.starts_with("No market items")
+            }),
+            "extra top/empty status banners must not be emitted: {annotations:?}"
         );
         assert!(
-            annotations.iter().any(|a| a.badge_text == LEGEND_TEXT_EN),
-            "expected EN legend pill when show_legend=true in {annotations:?}"
+            !annotations
+                .iter()
+                .any(|a| a.badge_text == LEGEND_TEXT_EN || a.badge_text == LEGEND_TEXT_RU),
+            "legend pill must be suppressed by default (show_legend=false): {annotations:?}"
         );
 
-        // Verify DisplayCurrency::Chaos and show_legend=false toggle.
+        // Verify DisplayCurrency::Chaos and explicit show_legend=true toggle.
         let chaos_anns = module.analyze_with_config(
             &frame,
             &book,
@@ -670,7 +505,7 @@ mod tests {
                 language: GameLanguage::En,
                 display_currency: DisplayCurrency::Chaos,
                 show_unknown_badges: true,
-                show_legend: false,
+                show_legend: true,
                 min_display_ex: 0.0,
             },
         );
@@ -683,10 +518,8 @@ mod tests {
             "expected Chaos currency conversion for Greater Inspiration Rune (12/4=3 Ch) in {chaos_anns:?}"
         );
         assert!(
-            !chaos_anns
-                .iter()
-                .any(|a| a.badge_text == LEGEND_TEXT_EN || a.badge_text == LEGEND_TEXT_RU),
-            "legend pill must be suppressed when show_legend=false"
+            chaos_anns.iter().any(|a| a.badge_text == LEGEND_TEXT_EN),
+            "expected EN legend pill when show_legend=true in {chaos_anns:?}"
         );
     }
 

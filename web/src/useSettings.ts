@@ -21,13 +21,14 @@ function makeDefaultSettings(): MultitoolSettings {
   return {
     version: 0,
     league: '',
-    display_currency: 'Exalted',
+    display_currency: 'Auto',
     language: 'ru',
     hotkeys: { ...DEFAULT_HOTKEY_BINDINGS },
     overlay: {
       show_unknown_badges: true,
-      show_legend: true,
+      show_legend: false,
       hide_on_focus_loss: true,
+      copy_overlay_screenshot: false,
       min_display_ex: 0,
     },
     modules: {
@@ -155,6 +156,50 @@ export interface CurrencyRates {
   chaosToExalted?: number;
 }
 
+interface DynamicCurrencyChoice {
+  currency: Exclude<DisplayCurrency, 'Auto'>;
+  rate: number;
+  suffix: string;
+}
+
+function selectDynamicCurrency(totalEx: number, rates: CurrencyRates): DynamicCurrencyChoice {
+  const ladder: DynamicCurrencyChoice[] = [{ currency: 'Exalted', rate: 1, suffix: 'Ex' }];
+  if (
+    rates.chaosToExalted !== undefined &&
+    Number.isFinite(rates.chaosToExalted) &&
+    rates.chaosToExalted > 0
+  ) {
+    ladder.push({ currency: 'Chaos', rate: rates.chaosToExalted, suffix: 'Ch' });
+  }
+  if (
+    rates.divineToExalted !== undefined &&
+    Number.isFinite(rates.divineToExalted) &&
+    rates.divineToExalted > 0
+  ) {
+    ladder.push({ currency: 'Divine', rate: rates.divineToExalted, suffix: 'Div' });
+  }
+  ladder.sort((a, b) => b.rate - a.rate);
+  const absEx = Math.abs(totalEx);
+  for (const entry of ladder) {
+    if (absEx >= entry.rate) {
+      return entry;
+    }
+  }
+  return ladder[ladder.length - 1] ?? { currency: 'Exalted', rate: 1, suffix: 'Ex' };
+}
+
+function formatCompactNum(val: number, oneDecimalBelow: number): string {
+  const absVal = Math.abs(val);
+  if (absVal >= oneDecimalBelow) {
+    return Math.round(val).toString();
+  }
+  const rounded = Math.round(val * 10) / 10;
+  if (Math.abs(rounded - Math.round(rounded)) < 1e-6) {
+    return Math.round(rounded).toString();
+  }
+  return rounded.toFixed(1);
+}
+
 /**
  * Formats an Exalted-denominated price in the user's preferred display currency.
  */
@@ -164,6 +209,15 @@ export function formatDisplayPrice(
   rates: CurrencyRates = {},
 ): string {
   if (!Number.isFinite(ex)) return '∞';
+  if (currency === 'Auto') {
+    const chosen = selectDynamicCurrency(ex, rates);
+    const val = ex / chosen.rate;
+    if (val > 0 && val < 0.05) {
+      return `<0.1 ${chosen.suffix}`;
+    }
+    const oneDecimalBelow = chosen.currency === 'Divine' ? 100 : 10;
+    return `${formatCompactNum(val, oneDecimalBelow)} ${chosen.suffix}`;
+  }
   if (currency === 'Divine') {
     const divRate =
       rates.divineToExalted && Number.isFinite(rates.divineToExalted) && rates.divineToExalted > 0

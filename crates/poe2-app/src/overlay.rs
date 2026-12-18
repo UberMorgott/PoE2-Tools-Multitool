@@ -46,15 +46,33 @@ impl OverlayWindow {
         client_rect_screen: ScreenRect,
         annotations: &[OverlayAnnotation],
     ) -> Result<(), String> {
+        let _ = self.update_and_capture_bgra(client_rect_screen, annotations, false)?;
+        Ok(())
+    }
+
+    /// Renders `annotations` over `client_rect_screen`, optionally returning a copy of the exact
+    /// rendered top-down 32bpp premultiplied BGRA DIB pixels when `capture_bgra` is `true` and
+    /// `annotations` is non-empty.
+    ///
+    /// # Errors
+    /// Returns an error if offscreen DIB allocation, Direct2D rendering, or `UpdateLayeredWindow`
+    /// fails.
+    pub fn update_and_capture_bgra(
+        &mut self,
+        client_rect_screen: ScreenRect,
+        annotations: &[OverlayAnnotation],
+        capture_bgra: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
-            self.inner.update(client_rect_screen, annotations)
+            self.inner
+                .update(client_rect_screen, annotations, capture_bgra)
         }
         #[cfg(not(windows))]
         {
-            let _ = client_rect_screen;
+            let _ = (client_rect_screen, capture_bgra);
             self.visible = !annotations.is_empty();
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -81,6 +99,222 @@ impl OverlayWindow {
         {
             self.visible
         }
+    }
+}
+
+/// Composites a top-down 32bpp premultiplied-alpha BGRA overlay buffer over a top-down RGBA8
+/// base screenshot using Porter-Duff `src-over`, returning an opaque RGBA8 buffer.
+///
+/// If buffer dimensions do not match `base_w * base_h * 4` (or overflow), safely returns a copy
+/// of `base_rgba` without panicking.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn composite_bgra_overlay_onto_rgba(
+    base_rgba: &[u8],
+    base_w: u32,
+    base_h: u32,
+    overlay_bgra_premul: &[u8],
+) -> Vec<u8> {
+    let expected = usize::try_from(base_w)
+        .ok()
+        .and_then(|w| usize::try_from(base_h).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(base_rgba.len()) || overlay_bgra_premul.len() != base_rgba.len() {
+        return base_rgba.to_vec();
+    }
+
+    let mut out = base_rgba.to_vec();
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(overlay_bgra_premul.as_chunks::<4>().0)
+    {
+        let src_a = src[3];
+        if src_a == 0 {
+            dst[3] = 255;
+            continue;
+        }
+        if src_a == 255 {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+            continue;
+        }
+        let inv_a = 255 - u32::from(src_a);
+        dst[0] = (u32::from(src[2]) + (u32::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
+        dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
+        dst[2] = (u32::from(src[0]) + (u32::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
+        dst[3] = 255;
+    }
+    out
+}
+
+/// Encodes a top-down RGBA8 image into a standard Windows `CF_DIB` payload: a 40-byte
+/// `BITMAPINFOHEADER` (`BI_RGB`, positive bottom-up `biHeight`, 32bpp) followed by bottom-up
+/// BGRA pixels (`alpha = 255`).
+///
+/// Returns an empty `Vec` if dimensions are zero, exceed `i32::MAX`, or do not match `rgba.len()`.
+#[must_use]
+pub fn rgba_to_cf_dib_bytes(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    const HEADER_LEN: usize = 40;
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let (Ok(w_i32), Ok(h_i32)) = (i32::try_from(width), i32::try_from(height)) else {
+        return Vec::new();
+    };
+    let Some(row_stride) = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let Some(pixel_bytes) = usize::try_from(height)
+        .ok()
+        .and_then(|h| h.checked_mul(row_stride))
+    else {
+        return Vec::new();
+    };
+    if rgba.len() != pixel_bytes {
+        return Vec::new();
+    }
+    let Ok(size_image) = u32::try_from(pixel_bytes) else {
+        return Vec::new();
+    };
+
+    let mut dib = Vec::with_capacity(HEADER_LEN + pixel_bytes);
+    // 40-byte BITMAPINFOHEADER (little-endian).
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&w_i32.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&h_i32.to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&size_image.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_stride..(y + 1) * row_stride];
+        for px in row.as_chunks::<4>().0 {
+            dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+    dib
+}
+
+/// Copies a Windows `CF_DIB` payload (40-byte `BITMAPINFOHEADER` + pixels) onto the system
+/// clipboard so the user can paste (`Ctrl+V`) into Discord, Telegram, Paint, etc.
+///
+/// # Errors
+/// Returns an error if the payload is empty, clipboard opening fails, or Win32 global memory
+/// allocation / clipboard transfer fails.
+pub fn copy_dib_to_clipboard(dib: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_clipboard::copy_dib_to_clipboard(dib)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dib;
+        Err("clipboard DIB copy is only supported on Windows".to_owned())
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_clipboard {
+    use std::ptr::null_mut;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+
+    const CF_DIB: u32 = 8;
+
+    struct GlobalMemGuard(HGLOBAL);
+
+    impl Drop for GlobalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Frees our owned `GlobalAlloc` block when ownership was NOT transferred
+                // to Windows via `SetClipboardData`.
+                unsafe {
+                    let _ = GlobalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances a successful `OpenClipboard` call on this thread.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    pub(super) fn copy_dib_to_clipboard(dib: &[u8]) -> Result<(), String> {
+        if dib.len() < 40 {
+            return Err("DIB payload is smaller than 40-byte BITMAPINFOHEADER".to_owned());
+        }
+
+        // SAFETY: Allocates a moveable global memory block of exact length `dib.len()`.
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) };
+        if hmem.is_null() {
+            return Err("GlobalAlloc(GMEM_MOVEABLE) failed".to_owned());
+        }
+        let mut mem_guard = GlobalMemGuard(hmem);
+
+        // SAFETY: Locks `hmem`, copies `dib.len()` bytes into it, and unlocks immediately.
+        unsafe {
+            let dst = GlobalLock(hmem).cast::<u8>();
+            if dst.is_null() {
+                return Err("GlobalLock failed".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        let mut opened = false;
+        for attempt in 0..3 {
+            // SAFETY: Opens the Win32 clipboard for this task; retried briefly if transiently held.
+            if unsafe { OpenClipboard(null_mut()) != 0 } {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if !opened {
+            return Err("OpenClipboard failed".to_owned());
+        }
+        let _clip_guard = ClipboardGuard;
+
+        // SAFETY: Clipboard is open on this thread; clears prior formats before setting `CF_DIB`.
+        if unsafe { EmptyClipboard() == 0 } {
+            return Err("EmptyClipboard failed".to_owned());
+        }
+
+        // SAFETY: Transfers `hmem` (populated with a valid `CF_DIB` header + pixels) to Windows.
+        // On success, Windows owns `hmem` so `mem_guard` MUST be disarmed; on failure, `mem_guard`
+        // frees `hmem` automatically on drop.
+        let handle = unsafe { SetClipboardData(CF_DIB, hmem) };
+        if handle.is_null() {
+            return Err("SetClipboardData(CF_DIB) failed".to_owned());
+        }
+        mem_guard.0 = null_mut();
+        Ok(())
     }
 }
 
@@ -286,13 +520,14 @@ mod win_overlay {
             &mut self,
             client_rect_screen: ScreenRect,
             annotations: &[OverlayAnnotation],
-        ) -> Result<(), String> {
+            capture_bgra: bool,
+        ) -> Result<Option<Vec<u8>>, String> {
             if annotations.is_empty()
                 || client_rect_screen.width == 0
                 || client_rect_screen.height == 0
             {
                 self.hide();
-                return Ok(());
+                return Ok(None);
             }
 
             let w = i32::try_from(client_rect_screen.width)
@@ -480,7 +715,23 @@ mod win_overlay {
             }
 
             self.visible = true;
-            Ok(())
+            let dib_copy = if capture_bgra {
+                let mut out = vec![0u8; byte_len];
+                // SAFETY: `bits_ptr` points to `byte_len` readable bytes of the top-down 32bpp
+                // premultiplied BGRA DIBSection just rendered by Direct2D `EndDraw` and owned by
+                // `dib` until `_dib_guard` drops at the end of this function.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bits_ptr.cast::<u8>(),
+                        out.as_mut_ptr(),
+                        byte_len,
+                    );
+                }
+                Some(out)
+            } else {
+                None
+            };
+            Ok(dib_copy)
         }
     }
 
@@ -772,5 +1023,80 @@ mod win_overlay {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{composite_bgra_overlay_onto_rgba, rgba_to_cf_dib_bytes};
+
+    #[test]
+    fn composite_bgra_overlay_handles_transparent_opaque_semitransparent_and_mismatched() {
+        // 3x1 RGBA base pixels:
+        // [0]: dark gray (40, 60, 80, 255) + transparent overlay -> unchanged
+        // [1]: (10, 20, 30, 255) + opaque gold overlay BGRA (66, 197, 245, 255) -> RGBA (245, 197, 66, 255)
+        // [2]: (100, 100, 100, 255) + premul 50% overlay BGRA (25, 50, 100, 128) -> RGBA (150, 100, 75, 255)
+        let base = vec![
+            40, 60, 80, 255, // px 0
+            10, 20, 30, 255, // px 1
+            100, 100, 100, 255, // px 2
+        ];
+        let overlay_bgra = vec![
+            99, 99, 99, 0, // transparent
+            66, 197, 245, 255, // opaque gold
+            25, 50, 100, 128, // premultiplied ~50% alpha
+        ];
+
+        let out = composite_bgra_overlay_onto_rgba(&base, 3, 1, &overlay_bgra);
+        assert_eq!(
+            out,
+            vec![
+                40, 60, 80, 255, // unchanged
+                245, 197, 66, 255, // exact BGRA -> RGBA swap
+                150, 100, 75, 255, // exact premul src-over
+            ]
+        );
+
+        // Mismatched lengths or overflowing dims never panic and safely return a copy of base.
+        assert_eq!(composite_bgra_overlay_onto_rgba(&base, 3, 1, &[0; 4]), base);
+        assert_eq!(
+            composite_bgra_overlay_onto_rgba(&base, u32::MAX, u32::MAX, &overlay_bgra),
+            base
+        );
+    }
+
+    #[test]
+    fn rgba_to_cf_dib_bytes_writes_valid_bottom_up_32bpp_header_and_bgra_pixels() {
+        // 2x2 top-down RGBA:
+        // top row (y=0):    red (255, 0, 0, 255), green (0, 255, 0, 255)
+        // bottom row (y=1): blue (0, 0, 255, 255), white (200, 210, 220, 128)
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // y = 0
+            0, 0, 255, 255, 200, 210, 220, 128, // y = 1
+        ];
+        let dib = rgba_to_cf_dib_bytes(&rgba, 2, 2);
+        assert_eq!(dib.len(), 40 + 16);
+
+        // Verify 40-byte BITMAPINFOHEADER fields.
+        assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+        assert_eq!(i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]), 2);
+        assert_eq!(i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]), 2);
+        assert_eq!(u16::from_le_bytes([dib[12], dib[13]]), 1);
+        assert_eq!(u16::from_le_bytes([dib[14], dib[15]]), 32);
+        assert_eq!(u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]), 0);
+        assert_eq!(u32::from_le_bytes([dib[20], dib[21], dib[22], dib[23]]), 16);
+
+        // Bottom-up BGRA pixels: first row in DIB is y=1 (blue, white), second is y=0 (red, green).
+        assert_eq!(
+            &dib[40..],
+            &[
+                255, 0, 0, 255, 220, 210, 200, 255, // y = 1 (BGRA, opaque alpha)
+                0, 0, 255, 255, 0, 255, 0, 255, // y = 0 (BGRA, opaque alpha)
+            ]
+        );
+
+        // Invalid dimensions or mismatched lengths safely return empty Vec.
+        assert_eq!(rgba_to_cf_dib_bytes(&rgba, 0, 2), Vec::<u8>::new());
+        assert_eq!(rgba_to_cf_dib_bytes(&rgba, 3, 2), Vec::<u8>::new());
     }
 }

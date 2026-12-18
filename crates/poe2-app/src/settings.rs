@@ -69,10 +69,12 @@ impl Default for HotkeyBindings {
 pub struct OverlaySettings {
     #[serde(default = "default_true")]
     pub show_unknown_badges: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_legend: bool,
     #[serde(default = "default_true")]
     pub hide_on_focus_loss: bool,
+    #[serde(default)]
+    pub copy_overlay_screenshot: bool,
     #[serde(default)]
     pub min_display_ex: f64,
 }
@@ -81,8 +83,9 @@ impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
             show_unknown_badges: true,
-            show_legend: true,
+            show_legend: false,
             hide_on_focus_loss: true,
+            copy_overlay_screenshot: false,
             min_display_ex: 0.0,
         }
     }
@@ -181,6 +184,7 @@ pub struct OverlaySettingsPatch {
     pub show_unknown_badges: Option<bool>,
     pub show_legend: Option<bool>,
     pub hide_on_focus_loss: Option<bool>,
+    pub copy_overlay_screenshot: Option<bool>,
     pub min_display_ex: Option<f64>,
 }
 
@@ -321,6 +325,9 @@ impl SettingsPatch {
             }
             if let Some(v) = ov.hide_on_focus_loss {
                 next.overlay.hide_on_focus_loss = v;
+            }
+            if let Some(v) = ov.copy_overlay_screenshot {
+                next.overlay.copy_overlay_screenshot = v;
             }
             if let Some(min_ex) = ov.min_display_ex {
                 if !min_ex.is_finite() || min_ex < 0.0 {
@@ -587,14 +594,15 @@ mod tests {
         let def = MultitoolSettings::default();
         assert_eq!(def.version, 1);
         assert_eq!(def.league, "");
-        assert_eq!(def.display_currency, DisplayCurrency::Exalted);
+        assert_eq!(def.display_currency, DisplayCurrency::Auto);
         assert_eq!(def.language, "ru");
         assert_eq!(def.hotkeys.wallet_scan, "Ctrl+Shift+F9");
         assert_eq!(def.hotkeys.overlay_scan, "F7");
         assert_eq!(def.hotkeys.overlay_hide, "F10");
         assert!(def.overlay.show_unknown_badges);
-        assert!(def.overlay.show_legend);
+        assert!(!def.overlay.show_legend);
         assert!(def.overlay.hide_on_focus_loss);
+        assert!(!def.overlay.copy_overlay_screenshot);
         assert!((def.overlay.min_display_ex - 0.0).abs() < f64::EPSILON);
         assert!(def.modules.expedition);
         assert!(def.modules.ritual);
@@ -684,6 +692,46 @@ mod tests {
         assert_eq!(swapped.hotkeys.overlay_hide, "F7");
         assert_eq!(specs[1].canonical(), "F10");
         assert_eq!(specs[2].canonical(), "F7");
+
+        // Patch copy_overlay_screenshot on and off, and verify serde default on legacy JSON.
+        let (enabled, _) = SettingsPatch {
+            overlay: Some(OverlaySettingsPatch {
+                copy_overlay_screenshot: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&base)
+        .unwrap();
+        assert!(enabled.overlay.copy_overlay_screenshot);
+
+        let (disabled, _) = SettingsPatch {
+            overlay: Some(OverlaySettingsPatch {
+                copy_overlay_screenshot: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&enabled)
+        .unwrap();
+        assert!(!disabled.overlay.copy_overlay_screenshot);
+
+        let legacy: OverlaySettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.show_legend);
+        assert!(!legacy.copy_overlay_screenshot);
+
+        for (variant, expected) in [
+            (DisplayCurrency::Auto, "\"Auto\""),
+            (DisplayCurrency::Exalted, "\"Exalted\""),
+            (DisplayCurrency::Chaos, "\"Chaos\""),
+            (DisplayCurrency::Divine, "\"Divine\""),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<DisplayCurrency>(expected).unwrap(),
+                variant
+            );
+        }
     }
 
     #[test]

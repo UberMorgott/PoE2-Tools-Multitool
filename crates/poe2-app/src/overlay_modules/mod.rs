@@ -43,9 +43,9 @@ impl Default for OverlayScanConfig {
     fn default() -> Self {
         Self {
             language: GameLanguage::Auto,
-            display_currency: DisplayCurrency::Exalted,
+            display_currency: DisplayCurrency::Auto,
             show_unknown_badges: true,
-            show_legend: true,
+            show_legend: false,
             min_display_ex: 0.0,
         }
     }
@@ -147,21 +147,68 @@ fn format_divine_num(val: f64) -> String {
     }
 }
 
+/// Selects the display currency from a live-rate ladder sorted descending by value in Exalted.
+///
+/// Always includes `(Exalted, 1.0, "Ex")`, plus `(Chaos, c, "Ch")` and `(Divine, d, "Div")`
+/// whenever their rates are finite and positive. Picks the highest-value currency where
+/// `total_ex >= rate_in_ex`; if `total_ex` is below every rate, picks the lowest-value currency.
+#[must_use]
+pub fn select_dynamic_currency(
+    total_ex: f64,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+) -> (DisplayCurrency, f64, &'static str) {
+    let mut ladder = [(DisplayCurrency::Exalted, 1.0, "Ex"); 3];
+    let mut len = 1usize;
+
+    if let Some(rate) = chaos_rate_ex
+        && rate.is_finite()
+        && rate > 0.0
+    {
+        ladder[len] = (DisplayCurrency::Chaos, rate, "Ch");
+        len += 1;
+    }
+    if let Some(rate) = divine_rate_ex
+        && rate.is_finite()
+        && rate > 0.0
+    {
+        ladder[len] = (DisplayCurrency::Divine, rate, "Div");
+        len += 1;
+    }
+
+    let active = &mut ladder[..len];
+    active.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    for &entry in active.iter() {
+        if total_ex >= entry.1 {
+            return entry;
+        }
+    }
+    active
+        .last()
+        .copied()
+        .unwrap_or((DisplayCurrency::Exalted, 1.0, "Ex"))
+}
+
 fn format_unit_or_total(
     total: f64,
     unit: f64,
     qty: u32,
     show_stack_breakdown: bool,
+    one_decimal_below: f64,
     suffix: &str,
 ) -> String {
     // Omit `qty×unit` breakdown when `unit` would round to `0` (`< 0.05`); show stack total instead.
     if show_stack_breakdown && qty > 1 && unit >= 0.05 {
-        return format!("{qty}×{} {suffix}", format_compact_num(unit, 10.0));
+        return format!(
+            "{qty}×{} {suffix}",
+            format_compact_num(unit, one_decimal_below)
+        );
     }
     if total > 0.0 && total < 0.05 {
         return format!("<0.1 {suffix}");
     }
-    format!("{} {suffix}", format_compact_num(total, 10.0))
+    format!("{} {suffix}", format_compact_num(total, one_decimal_below))
 }
 
 fn format_exalted_fallback(
@@ -170,10 +217,12 @@ fn format_exalted_fallback(
     qty: u32,
     show_stack_breakdown: bool,
 ) -> String {
-    format_unit_or_total(total_ex, unit_ex, qty, show_stack_breakdown, "Ex")
+    format_unit_or_total(total_ex, unit_ex, qty, show_stack_breakdown, 10.0, "Ex")
 }
 
 /// Formats a clean overlay price badge according to `display_currency`:
+/// - `DisplayCurrency::Auto`: dynamically picks `Div` / `Ch` / `Ex` from live rates via
+///   [`select_dynamic_currency`] using `total_ex`.
 /// - `DisplayCurrency::Exalted`: shows `Div` when `total_ex >= 0.95 * divine_rate_ex`, else `Ex`.
 /// - `DisplayCurrency::Chaos`: converts via `chaos_rate_ex` (`Ch`), falling back to `Ex` if unavailable.
 /// - `DisplayCurrency::Divine`: shows `Div` when `total_ex / divine_rate_ex >= 0.05` (e.g. `0.42 Div`
@@ -189,6 +238,23 @@ pub fn format_price_badge(
     show_stack_breakdown: bool,
 ) -> String {
     match display_currency {
+        DisplayCurrency::Auto => {
+            let (chosen, rate, suffix) =
+                select_dynamic_currency(total_ex, divine_rate_ex, chaos_rate_ex);
+            let one_decimal_below = if chosen == DisplayCurrency::Divine {
+                100.0
+            } else {
+                10.0
+            };
+            format_unit_or_total(
+                total_ex / rate,
+                unit_ex / rate,
+                qty,
+                show_stack_breakdown,
+                one_decimal_below,
+                suffix,
+            )
+        }
         DisplayCurrency::Exalted => {
             if let Some(rate) = divine_rate_ex
                 && rate.is_finite()
@@ -207,7 +273,14 @@ pub fn format_price_badge(
             {
                 let total_ch = total_ex / rate;
                 let unit_ch = unit_ex / rate;
-                return format_unit_or_total(total_ch, unit_ch, qty, show_stack_breakdown, "Ch");
+                return format_unit_or_total(
+                    total_ch,
+                    unit_ch,
+                    qty,
+                    show_stack_breakdown,
+                    10.0,
+                    "Ch",
+                );
             }
             format_exalted_fallback(total_ex, unit_ex, qty, show_stack_breakdown)
         }
@@ -293,6 +366,16 @@ pub fn format_suspect_range(
     }
 
     let formatted = match display_currency {
+        DisplayCurrency::Auto => {
+            let (chosen, rate, suffix) =
+                select_dynamic_currency(max_ex, divine_rate_ex, chaos_rate_ex);
+            let one_decimal_below = if chosen == DisplayCurrency::Divine {
+                100.0
+            } else {
+                10.0
+            };
+            format_scaled_range(min_ex / rate, max_ex / rate, one_decimal_below, suffix)
+        }
         DisplayCurrency::Exalted => {
             if let Some(rate) = divine_rate_ex
                 && rate.is_finite()
@@ -394,6 +477,7 @@ mod tests {
     use super::{
         LEGEND_TEXT_EN, LEGEND_TEXT_RU, OverlayScanConfig, decorate_price_badge,
         decorate_suspect_or_price_badge, format_price_badge, format_suspect_range, legend_text,
+        select_dynamic_currency,
     };
 
     #[test]
@@ -696,6 +780,132 @@ mod tests {
                 Some(3.0),
             ),
             "⚠ spread"
+        );
+    }
+
+    #[test]
+    fn auto_dynamic_currency_ladder_handles_normal_and_flipped_economies() {
+        // Normal economy: Div=265 Ex, Ch=14 Ex -> ladder [Div(265), Ch(14), Ex(1)].
+        assert_eq!(
+            select_dynamic_currency(300.0, Some(265.0), Some(14.0)),
+            (DisplayCurrency::Divine, 265.0, "Div")
+        );
+        assert_eq!(
+            select_dynamic_currency(20.0, Some(265.0), Some(14.0)),
+            (DisplayCurrency::Chaos, 14.0, "Ch")
+        );
+        assert_eq!(
+            select_dynamic_currency(5.9, Some(265.0), Some(14.0)),
+            (DisplayCurrency::Exalted, 1.0, "Ex")
+        );
+        assert_eq!(
+            select_dynamic_currency(0.8, Some(265.0), Some(14.0)),
+            (DisplayCurrency::Exalted, 1.0, "Ex")
+        );
+
+        for (total_ex, expected) in [
+            (300.0, "1.1 Div"),
+            (20.0, "1.4 Ch"),
+            (5.9, "5.9 Ex"),
+            (0.8, "0.8 Ex"),
+        ] {
+            assert_eq!(
+                format_price_badge(
+                    total_ex,
+                    total_ex,
+                    1,
+                    DisplayCurrency::Auto,
+                    Some(265.0),
+                    Some(14.0),
+                    false
+                ),
+                expected
+            );
+        }
+
+        // Flipped economy (Ex > Chaos): Div=100 Ex, Ch=0.5 Ex -> ladder [Div(100), Ex(1), Ch(0.5)].
+        assert_eq!(
+            select_dynamic_currency(150.0, Some(100.0), Some(0.5)),
+            (DisplayCurrency::Divine, 100.0, "Div")
+        );
+        assert_eq!(
+            select_dynamic_currency(3.0, Some(100.0), Some(0.5)),
+            (DisplayCurrency::Exalted, 1.0, "Ex")
+        );
+        assert_eq!(
+            select_dynamic_currency(0.6, Some(100.0), Some(0.5)),
+            (DisplayCurrency::Chaos, 0.5, "Ch")
+        );
+        assert_eq!(
+            select_dynamic_currency(0.2, Some(100.0), Some(0.5)),
+            (DisplayCurrency::Chaos, 0.5, "Ch")
+        );
+
+        for (total_ex, expected) in [
+            (150.0, "1.5 Div"),
+            (3.0, "3 Ex"),
+            (0.6, "1.2 Ch"),
+            (0.2, "0.4 Ch"),
+        ] {
+            assert_eq!(
+                format_price_badge(
+                    total_ex,
+                    total_ex,
+                    1,
+                    DisplayCurrency::Auto,
+                    Some(100.0),
+                    Some(0.5),
+                    false
+                ),
+                expected
+            );
+        }
+
+        // Stack breakdown under Auto converts both total & unit in the chosen currency.
+        assert_eq!(
+            format_price_badge(
+                45.0,
+                15.0,
+                3,
+                DisplayCurrency::Auto,
+                Some(265.0),
+                Some(14.0),
+                true
+            ),
+            "3×1.1 Ch"
+        );
+    }
+
+    #[test]
+    fn suspect_range_under_auto_uses_max_bound_currency() {
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "6.5 Ex",
+                PriceConfidence::Suspect,
+                Some("diverging: 4.0\u{2013}9.0 Ex (source divergence 2.25x)"),
+                1,
+                auto_cfg,
+                Some(265.0),
+                Some(14.0),
+            ),
+            "⚠ 4\u{2013}9 Ex"
+        );
+        assert_eq!(
+            decorate_suspect_or_price_badge(
+                "2.1 Ch",
+                PriceConfidence::Suspect,
+                Some("diverging: 20.0\u{2013}40.0 Ex (source divergence 2.00x)"),
+                1,
+                auto_cfg,
+                Some(265.0),
+                Some(14.0),
+            ),
+            "⚠ 1.4\u{2013}2.9 Ch"
         );
     }
 }

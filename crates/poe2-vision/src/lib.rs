@@ -42,7 +42,8 @@ pub use overlay_capture::{
 pub use ritual::{
     DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, NOMINAL_CELL_PX_1440, PreparedIcon,
     RITUAL_GRID_COLS, RITUAL_GRID_ROWS, RitualGrid, SlotMatchThresholds, VisualConfidence,
-    detect_occupied_slots, locate_ritual_grid, match_slot_icon, normalized_template_dims,
+    detect_occupied_slots, locate_ritual_grid, match_slot_icon, match_slot_icon_in_frame,
+    normalized_template_dims,
 };
 pub use scanner::{
     DetectedCurrency, IconLibrary, ScanConfig, ScanResult, scan_stash_png,

@@ -11,7 +11,7 @@ use poe2_core::{
 use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
 use poe2_vision::ritual::{
     IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS, VisualConfidence,
-    detect_occupied_slots, locate_ritual_grid, match_slot_icon,
+    detect_occupied_slots, locate_ritual_grid, match_slot_icon_in_frame,
 };
 use poe2_vision::win_ocr::{StackRead, read_stack_status};
 
@@ -58,7 +58,7 @@ impl RitualModule {
                 language: GameLanguage::En,
                 display_currency: DisplayCurrency::Exalted,
                 show_unknown_badges,
-                show_legend: true,
+                show_legend: false,
                 min_display_ex,
             },
         }
@@ -125,24 +125,26 @@ impl RitualModule {
             cfg,
             div_rate: prices.divine_rate_ex(),
             chaos_rate: prices.chaos_rate_ex(),
-            annotations: Vec::with_capacity(slots.len() + 2),
+            annotations: Vec::with_capacity(slots.len() + 1),
             best_known: None,
-            priced_count: 0,
         };
-        let mut visible_slots = 0usize;
 
         for slot in &slots {
             if slot.occluded {
                 continue;
             }
-            visible_slots += 1;
 
             let Some(crop) = crop_rgba(&norm, slot.rect) else {
                 continue;
             };
             let slot_size = slot.slot_size();
-            let matched =
-                match_slot_icon(&crop, slot_size, &icon_bank.templates, &self.match_config);
+            let matched = match_slot_icon_in_frame(
+                &norm,
+                slot.rect,
+                slot_size,
+                &icon_bank.templates,
+                &self.match_config,
+            );
 
             // When a detected `2x1` slot fails to match any `2x1` template (e.g. two adjacent
             // 1x1 items merged across a shared tint/seam), split into `(col, row)` and
@@ -155,9 +157,10 @@ impl RitualModule {
                 let sub_cells = [slot.col, slot.col + 1].map(|sub_col| {
                     let sub_rect = grid.cell_rect(sub_col, slot.row);
                     let sub_crop = crop_rgba(&norm, sub_rect);
-                    let sub_match = sub_crop.as_ref().and_then(|c| {
-                        match_slot_icon(
-                            c,
+                    let sub_match = sub_crop.as_ref().and_then(|_| {
+                        match_slot_icon_in_frame(
+                            &norm,
+                            sub_rect,
                             ItemSlotSize::ONE_BY_ONE,
                             &icon_bank.templates,
                             &self.match_config,
@@ -166,7 +169,6 @@ impl RitualModule {
                     (sub_rect, sub_crop, sub_match)
                 });
                 if sub_cells.iter().any(|(_, _, m)| m.is_some()) {
-                    visible_slots += 1;
                     for (sub_rect, sub_crop, sub_match) in sub_cells {
                         let sub_stack = sub_crop.as_ref().map_or(StackRead::NoDigits, |c| {
                             read_stack_status(&c.rgba, c.width, c.height)
@@ -197,62 +199,12 @@ impl RitualModule {
 
         let mut annotations = acc.annotations;
         let best_known = acc.best_known;
-        let priced_count = acc.priced_count;
 
         if let Some((best_idx, _, best_price, best_conf)) = &best_known {
             annotations[*best_idx].highlight_rank = Some(1);
             annotations[*best_idx].badge_text =
                 decorate_price_badge(best_price, *best_conf, Some(1), cfg.language);
         }
-
-        // Compact header status annotation directly above the Ritual Favours grid.
-        let header_h = 34u32;
-        let header_rect_1440 = Rect {
-            x: grid.bounds.x,
-            y: grid.bounds.y.saturating_sub(header_h + 8),
-            width: grid.bounds.width.min(560),
-            height: header_h,
-        };
-        let is_stale = prices.is_stale();
-        let single_source = !prices.scout_available();
-        let mut status_flags = Vec::new();
-        if is_stale {
-            status_flags.push("stale");
-        }
-        if single_source {
-            status_flags.push("single-source");
-        }
-        let suffix = if status_flags.is_empty() {
-            String::new()
-        } else {
-            format!(" • {}", status_flags.join(", "))
-        };
-        let (header_text, header_conf) = match best_known {
-            Some((_, _, best_badge, best_conf)) => (
-                format!(
-                    "Ritual: {priced_count}/{visible_slots} priced • Best {best_badge}{suffix}"
-                ),
-                if is_stale {
-                    PriceConfidence::Unknown
-                } else {
-                    best_conf
-                },
-            ),
-            None => (
-                format!(
-                    "Ritual: {priced_count}/{visible_slots} priced ({} icons){suffix}",
-                    icon_bank.templates.len()
-                ),
-                PriceConfidence::Unknown,
-            ),
-        };
-        annotations.push(OverlayAnnotation {
-            rect: view.to_client_rect(header_rect_1440),
-            badge_text: header_text,
-            highlight_rank: None,
-            confidence: header_conf,
-            tooltip_lines: vec!["Ritual Favours scan summary".to_owned()],
-        });
 
         if cfg.show_legend && !annotations.is_empty() {
             annotations.push(build_legend_annotation(
@@ -278,7 +230,6 @@ struct RitualScanAccumulator<'a> {
     chaos_rate: Option<f64>,
     annotations: Vec<OverlayAnnotation>,
     best_known: Option<(usize, f64, String, PriceConfidence)>,
-    priced_count: usize,
 }
 
 impl RitualScanAccumulator<'_> {
@@ -410,7 +361,6 @@ impl RitualScanAccumulator<'_> {
                 confidence: effective_confidence,
                 tooltip_lines,
             });
-            self.priced_count += 1;
 
             // Only high-confidence non-ambiguous visual matches with Solid quotes and known
             // stack counts win `*BEST*`.
@@ -444,7 +394,7 @@ impl RitualScanAccumulator<'_> {
     }
 }
 
-/// Decodes cached PNG and WebP icon files into [`PreparedIcon`] templates ready for [`match_slot_icon`].
+/// Decodes cached PNG and WebP icon files into [`PreparedIcon`] templates ready for [`match_slot_icon_in_frame`].
 #[must_use]
 pub fn prepare_icons_from_paths(
     catalog: &[CatalogIconEntry],
@@ -621,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn ritual_module_end_to_end_on_real_fixture_and_header_status() {
+    fn ritual_module_end_to_end_on_real_fixture() {
         let frame = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
         let fresh_single_source = LivePriceBook::new(
             "TestLeague",
@@ -635,26 +585,53 @@ mod tests {
         let module = RitualModule::default();
         let annotations = module.analyze(&frame, &fresh_single_source);
 
+        assert_eq!(
+            annotations.len(),
+            8,
+            "expected ONLY 8 slot annotations (no header pill, no legend by default), got {annotations:?}"
+        );
         let unknown_slots = annotations.iter().filter(|a| a.badge_text == "?").count();
         assert_eq!(
             unknown_slots, 8,
             "expected 8 detected Ritual slots with `?` badges, got {annotations:?}"
         );
-        let header = annotations
-            .iter()
-            .find(|a| a.badge_text.starts_with("Ritual:"))
-            .expect("compact header status annotation");
         assert!(
-            header.badge_text.contains("single-source"),
-            "expected single-source marker when scout_available==false, got {:?}",
-            header.badge_text
+            !annotations
+                .iter()
+                .any(|a| a.badge_text.starts_with("Ritual:")),
+            "top Ritual status header must not be emitted: {annotations:?}"
         );
         assert!(
-            annotations.iter().any(|a| a.badge_text == LEGEND_TEXT_EN),
-            "expected EN legend pill when show_legend=true"
+            !annotations
+                .iter()
+                .any(|a| a.badge_text == LEGEND_TEXT_EN || a.badge_text == LEGEND_TEXT_RU),
+            "legend pill must be suppressed when show_legend=false"
         );
 
-        // Verify RU legend pill and show_legend=false toggle.
+        // Verify EN and RU legend pills when show_legend=true.
+        let (en_legend_anns, _) = module.analyze_with_config(
+            &frame,
+            &fresh_single_source,
+            &RitualIconBank::default(),
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: true,
+                show_legend: true,
+                min_display_ex: 0.0,
+            },
+        );
+        assert!(
+            en_legend_anns
+                .iter()
+                .any(|a| a.badge_text == LEGEND_TEXT_EN)
+        );
+        assert!(
+            !en_legend_anns
+                .iter()
+                .any(|a| a.badge_text.starts_with("Ritual:"))
+        );
+
         let (ru_anns, _) = module.analyze_with_config(
             &frame,
             &fresh_single_source,
@@ -668,45 +645,6 @@ mod tests {
             },
         );
         assert!(ru_anns.iter().any(|a| a.badge_text == LEGEND_TEXT_RU));
-
-        let (no_legend_anns, _) = module.analyze_with_config(
-            &frame,
-            &fresh_single_source,
-            &RitualIconBank::default(),
-            OverlayScanConfig {
-                language: GameLanguage::Ru,
-                display_currency: DisplayCurrency::Exalted,
-                show_unknown_badges: true,
-                show_legend: false,
-                min_display_ex: 0.0,
-            },
-        );
-        assert!(
-            !no_legend_anns
-                .iter()
-                .any(|a| a.badge_text == LEGEND_TEXT_RU || a.badge_text == LEGEND_TEXT_EN)
-        );
-
-        // Stale snapshot must be surfaced clearly on the header annotation.
-        let stale_book = LivePriceBook::new(
-            "TestLeague",
-            1000,
-            150.0,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            Vec::new(),
-        )
-        .with_scout_available(true);
-        let stale_anns = module.analyze(&frame, &stale_book);
-        let stale_header = stale_anns
-            .iter()
-            .find(|a| a.badge_text.starts_with("Ritual:"))
-            .expect("stale header");
-        assert!(
-            stale_header.badge_text.contains("stale"),
-            "expected stale marker on header, got {:?}",
-            stale_header.badge_text
-        );
 
         for ann in &annotations {
             assert!(
@@ -892,11 +830,12 @@ mod tests {
         assert_eq!(solid_ann.highlight_rank, Some(1));
         assert!(solid_ann.badge_text.starts_with("★ "));
 
-        let header = annotations
-            .iter()
-            .find(|a| a.badge_text.starts_with("Ritual:"))
-            .expect("ritual header");
-        assert!(header.badge_text.contains("2/8 priced") && header.badge_text.contains("Best "));
+        assert!(
+            !annotations
+                .iter()
+                .any(|a| a.badge_text.starts_with("Ritual:")),
+            "top Ritual status header must not be emitted"
+        );
     }
 
     #[test]
@@ -1334,11 +1273,18 @@ mod tests {
         let mut degraded_rgba = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
-                let src = ((y + 1).min(h - 1) * w + (x + 1).min(w - 1)) * 4;
-                let dst = (y * w + x) * 4;
-                degraded_rgba[dst] = crop_med_orig.rgba[src].saturating_add(40);
-                degraded_rgba[dst + 1] = crop_med_orig.rgba[src + 1].saturating_sub(28);
-                degraded_rgba[dst + 2] = crop_med_orig.rgba[src + 2].saturating_add(42);
+                let src = (y * w + x) * 4;
+                let dst = src;
+                let band = if (y / 9) % 2 == 0 { 35u8 } else { 0u8 };
+                degraded_rgba[dst] = crop_med_orig.rgba[src]
+                    .saturating_add(36)
+                    .saturating_add(band);
+                degraded_rgba[dst + 1] = crop_med_orig.rgba[src + 1]
+                    .saturating_sub(24)
+                    .saturating_add(band);
+                degraded_rgba[dst + 2] = crop_med_orig.rgba[src + 2]
+                    .saturating_add(36)
+                    .saturating_add(band / 2);
                 degraded_rgba[dst + 3] = crop_med_orig.rgba[src + 3];
             }
         }
@@ -1482,16 +1428,17 @@ mod tests {
         let annotations =
             RitualModule::with_templates(templates, true, 0.0).analyze(&ritual_frame, &book);
 
+        assert_eq!(annotations.len(), 8);
         assert_eq!(
             annotations.iter().filter(|a| a.badge_text == "?").count(),
             8
         );
         assert!(annotations.iter().all(|a| a.highlight_rank.is_none()));
-        let header = annotations
-            .iter()
-            .find(|a| a.badge_text.starts_with("Ritual:"))
-            .expect("ritual header");
-        assert!(header.badge_text.contains("0/8 priced"));
+        assert!(
+            !annotations
+                .iter()
+                .any(|a| a.badge_text.starts_with("Ritual:"))
+        );
 
         let grid = locate_ritual_grid(&ritual_norm).expect("grid");
         let slots = detect_occupied_slots(&ritual_norm, &grid);

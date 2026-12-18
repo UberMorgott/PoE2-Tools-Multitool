@@ -67,7 +67,7 @@ impl EssenceModule {
             language,
             display_currency: DisplayCurrency::Exalted,
             show_unknown_badges,
-            show_legend: true,
+            show_legend: false,
             min_display_ex,
         })
     }
@@ -1159,7 +1159,11 @@ mod tests {
         assert_eq!(names, vec!["Perfect Essence of Sorcery"]);
 
         let anns = module.analyze(&frame, &book);
-        assert_eq!(anns.len(), 3, "expected row + summary + legend: {anns:?}");
+        assert_eq!(
+            anns.len(),
+            2,
+            "expected row + summary (no legend): {anns:?}"
+        );
         assert_eq!(anns[0].badge_text, "2.2 Ex");
         assert!(
             anns[1].badge_text.contains("VAAL ✓") && anns[1].badge_text.contains("Hysteria"),
@@ -1167,9 +1171,27 @@ mod tests {
             anns[1].badge_text
         );
         assert_eq!(anns[1].highlight_rank, Some(1));
-        assert_eq!(anns[2].badge_text, LEGEND_TEXT_EN);
+        assert!(!anns.iter().any(|a| a.badge_text == LEGEND_TEXT_EN));
 
-        for ann in &anns {
+        let anns_with_legend = module.analyze_with_config(
+            &frame,
+            &book,
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: true,
+                show_legend: true,
+                min_display_ex: 0.0,
+            },
+        );
+        assert_eq!(
+            anns_with_legend.len(),
+            3,
+            "expected row + summary + legend: {anns_with_legend:?}"
+        );
+        assert_eq!(anns_with_legend[2].badge_text, LEGEND_TEXT_EN);
+
+        for ann in &anns_with_legend {
             assert!(ann.rect.width > 0 && ann.rect.height > 0);
             assert!(ann.rect.x + ann.rect.width <= frame.width);
             assert!(ann.rect.y + ann.rect.height <= frame.height);
