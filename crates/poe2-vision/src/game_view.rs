@@ -405,7 +405,8 @@ pub(crate) fn resize_region_box_area(
 
 /// Fast bilinear resampler over a source sub-rectangle (used for upscaling and icon resizing).
 #[must_use]
-pub(crate) fn resize_region_bilinear(
+#[allow(clippy::too_many_arguments)]
+pub fn resize_region_bilinear(
     src: &FrameSnapshot,
     src_x: u32,
     src_y: u32,

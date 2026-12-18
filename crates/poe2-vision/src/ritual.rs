@@ -228,6 +228,8 @@ impl GridMaps {
         }
 
         // Sum vertical ridge energy along all 13 vertical gridlines (and mid-cell baseline).
+        // Outer vertical lines (`k = 0`, `k = 12`) carry equal `1.0` weight to avoid biasing a
+        // +1 column right-shift when column 0 is densely occupied.
         let mut v_on = 0.0f64;
         let mut v_active = 0usize;
         for k in 0..=usize::from(RITUAL_GRID_COLS) {
@@ -240,23 +242,24 @@ impl GridMaps {
             if per_px >= 1.5 {
                 v_active += 1;
             }
-            // Interior lines (1..=11) carry higher structural specificity than outer frame edges.
-            let weight = if k == 0 || k == usize::from(RITUAL_GRID_COLS) {
-                0.6
-            } else {
-                1.0
-            };
-            v_on += per_px * weight;
+            v_on += per_px;
         }
 
         let mut h_on = 0.0f64;
         let mut h_active = 0usize;
-        for k in 0..=usize::from(RITUAL_GRID_ROWS) {
+        let mut best_ly = [0usize; (RITUAL_GRID_ROWS as usize) + 1];
+        for (k, slot_ly) in best_ly.iter_mut().enumerate() {
             let ly = (oy + (k as f64) * cell_h).round() as usize;
             let mut best = 0u32;
+            let mut peak_row = ly;
             for dy in ly.saturating_sub(slack)..=(ly + slack).min(self.h - 1) {
-                best = best.max(self.h_seg(dy, x0, x1));
+                let seg = self.h_seg(dy, x0, x1);
+                if seg > best {
+                    best = seg;
+                    peak_row = dy;
+                }
             }
+            *slot_ly = peak_row;
             let per_px = f64::from(best) / (grid_w as f64);
             if per_px >= 1.5 {
                 h_active += 1;
@@ -267,6 +270,10 @@ impl GridMaps {
                 1.0
             };
             h_on += per_px * weight;
+        }
+
+        if !self.has_valid_outer_columns(&best_ly, ox, cell_w, x0, x1, y0, y1, slack) {
+            return None;
         }
 
         // Measure off-gridline response at cell centers to reject noisy high-frequency textures.
@@ -281,7 +288,7 @@ impl GridMaps {
             h_off += f64::from(self.h_seg(my, x0, x1)) / (grid_w as f64);
         }
 
-        let mean_on = (v_on + h_on) / 22.4;
+        let mean_on = (v_on + h_on) / 23.2;
         let mean_off = (v_off + h_off) / 22.0;
         let contrast_ratio = mean_on / (mean_off + 0.6);
 
@@ -312,6 +319,73 @@ impl GridMaps {
         Some((score, contrast_ratio, v_active, h_active))
     }
 
+    /// Rejects shifted candidates whose outermost column falls outside the Ritual frame
+    /// (wooden bezel `col_h ~ 2..3` vs occupied grid column `col_h ~ 11..30`) or where a
+    /// real grid column continues immediately to the left (`c = -1`).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_arguments
+    )]
+    fn has_valid_outer_columns(
+        &self,
+        best_ly: &[usize; (RITUAL_GRID_ROWS as usize) + 1],
+        ox: f64,
+        cell_w: f64,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        slack: usize,
+    ) -> bool {
+        let col0_x1 = (ox + cell_w).round() as usize;
+        let col11_x0 = (ox + f64::from(RITUAL_GRID_COLS - 1) * cell_w).round() as usize;
+        let col0_h = self.col_mean_h(best_ly, x0, col0_x1);
+        let col11_h = self.col_mean_h(best_ly, col11_x0, x1);
+        if col0_h.min(col11_h) < 6.0 {
+            return false;
+        }
+        if ox >= cell_w + (slack as f64) {
+            let prev_x0 = (ox - cell_w).round() as usize;
+            let grid_h = (y1.saturating_sub(y0)).max(1) as f64;
+            if x0 > prev_x0 + 4 {
+                let left_h = self.col_mean_h(best_ly, prev_x0, x0);
+                let check_slack = slack.max(2);
+                let mut left_v_best = 0u32;
+                for dx in
+                    prev_x0.saturating_sub(check_slack)..=(prev_x0 + check_slack).min(self.w - 1)
+                {
+                    left_v_best = left_v_best.max(self.v_seg(dx, y0, y1));
+                }
+                let left_v = f64::from(left_v_best) / grid_h;
+                if left_h >= 6.0 && left_v >= 6.0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn col_mean_h(
+        &self,
+        best_ly: &[usize; (RITUAL_GRID_ROWS as usize) + 1],
+        cx0: usize,
+        cx1: usize,
+    ) -> f64 {
+        if cx1 <= cx0 {
+            return 0.0;
+        }
+        let cw = (cx1 - cx0) as f64;
+        let sum: f64 = best_ly
+            .iter()
+            .map(|&ly| f64::from(self.h_seg(ly, cx0, cx1)) / cw)
+            .sum();
+        sum / (best_ly.len() as f64)
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -333,12 +407,15 @@ impl GridMaps {
         if y_r11 + slack >= self.h || y_r11 <= y1 + 4 {
             return false;
         }
+        if self.dark_frac(x0, y1, x1, y_r11) < 0.45 {
+            return false;
+        }
         let grid_w = (x1 - x0).max(1) as f64;
         let mut h11 = 0u32;
         for dy in y_r11.saturating_sub(slack)..=(y_r11 + slack).min(self.h - 1) {
             h11 = h11.max(self.h_seg(dy, x0, x1));
         }
-        if f64::from(h11) / grid_w < 1.5 {
+        if f64::from(h11) / grid_w < 6.0 {
             return false;
         }
         let mut v_active = 0usize;
@@ -348,7 +425,7 @@ impl GridMaps {
             for dx in lx.saturating_sub(slack)..=(lx + slack).min(self.w - 1) {
                 best = best.max(self.v_seg(dx, y1, y_r11));
             }
-            if f64::from(best) / cell_h >= 1.5 {
+            if f64::from(best) / cell_h >= 6.0 {
                 v_active += 1;
             }
         }
@@ -379,12 +456,15 @@ impl GridMaps {
         if y0 <= y_rm1 + 4 {
             return false;
         }
+        if self.dark_frac(x0, y_rm1, x1, y0) < 0.45 {
+            return false;
+        }
         let grid_w = (x1 - x0).max(1) as f64;
         let mut hm1 = 0u32;
         for dy in y_rm1.saturating_sub(slack)..=(y_rm1 + slack).min(self.h - 1) {
             hm1 = hm1.max(self.h_seg(dy, x0, x1));
         }
-        if f64::from(hm1) / grid_w < 1.5 {
+        if f64::from(hm1) / grid_w < 6.0 {
             return false;
         }
         let mut v_active = 0usize;
@@ -394,7 +474,7 @@ impl GridMaps {
             for dx in lx.saturating_sub(slack)..=(lx + slack).min(self.w - 1) {
                 best = best.max(self.v_seg(dx, y_rm1, y0));
             }
-            if f64::from(best) / cell_h >= 1.5 {
+            if f64::from(best) / cell_h >= 6.0 {
                 v_active += 1;
             }
         }
@@ -759,12 +839,22 @@ fn measure_seam_strength(
     }
 }
 
+#[inline]
+fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) * num) / den;
+    sorted[idx]
+}
+
 /// Evaluates whether a straight unbroken UI border line separates two adjacent cells.
 ///
 /// Inside a multi-cell `PoE` 2 item, the sprite crosses the mathematical cell boundary so no
-/// single 1px line in `[-2..=+2]` has low longitudinal variance + border ridge/valley/tint step.
-/// Between two separate items, `PoE` 2 draws a continuous straight 1-2px separator line (`std <= 7`)
-/// accompanied by either a luma ridge/valley or a background tint step across the boundary.
+/// single 1px line in `[-2..=+2]` has low longitudinal IQR + low sprite-crossing fraction +
+/// consistent per-scanline border ridge/valley. Between two separate items, `PoE` 2 draws a
+/// continuous straight 1-2px separator line whose median per-scanline ridge remains strong even
+/// when an item sprite touches 15-25% of one flank.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -777,75 +867,108 @@ fn score_seam_line(
     end: u32,
     is_vertical: bool,
 ) -> f32 {
-    const OFF_COUNT: usize = 11; // offsets -5..=+5
-    let n = (end - start) as f32;
-    let mut sum_l = [0.0f32; OFF_COUNT];
-    let mut sum_l2 = [0.0f32; OFF_COUNT];
+    const OFF_COUNT: usize = 13; // offsets -6..=+6
+    let len = end.saturating_sub(start) as usize;
+    if len == 0 {
+        return 1.0;
+    }
+    let n = len as f32;
+    let mut luma_cols = vec![0.0f32; OFF_COUNT * len];
     let mut sum_rgb = [[0.0f32; 3]; OFF_COUNT];
 
-    for t in start..end {
+    for (i, t) in (start..end).enumerate() {
         for oi in 0..OFF_COUNT {
-            let off = (oi as i32) - 5;
+            let off = (oi as i32) - 6;
             let p = (coord.cast_signed() + off).max(0).cast_unsigned();
             let px = if is_vertical {
                 frame_px(frame, p, t)
             } else {
                 frame_px(frame, t, p)
             };
-            let l = pixel_luma(px);
-            sum_l[oi] += l;
-            sum_l2[oi] += l * l;
+            luma_cols[oi * len + i] = pixel_luma(px);
             sum_rgb[oi][0] += f32::from(px[0]);
             sum_rgb[oi][1] += f32::from(px[1]);
             sum_rgb[oi][2] += f32::from(px[2]);
         }
     }
 
-    let mut mean_l = [0.0f32; OFF_COUNT];
-    let mut std_l = [0.0f32; OFF_COUNT];
     let mut mean_rgb = [[0.0f32; 3]; OFF_COUNT];
     for oi in 0..OFF_COUNT {
-        mean_l[oi] = sum_l[oi] / n;
-        std_l[oi] = (sum_l2[oi] / n - mean_l[oi] * mean_l[oi]).max(0.0).sqrt();
-        for c in 0..3 {
-            mean_rgb[oi][c] = sum_rgb[oi][c] / n;
+        for ch in 0..3 {
+            mean_rgb[oi][ch] = sum_rgb[oi][ch] / n;
         }
     }
 
-    // Flank averages at [-5, -4] (indices 0, 1) and [+4, +5] (indices 9, 10).
-    let flank_left = f32::midpoint(mean_l[0], mean_l[1]);
-    let flank_right = f32::midpoint(mean_l[9], mean_l[10]);
-    let mut tint_step = 0.0f32;
-    for c in 0..3 {
-        let l_c = f32::midpoint(mean_rgb[0][c], mean_rgb[1][c]);
-        let r_c = f32::midpoint(mean_rgb[9][c], mean_rgb[10][c]);
-        tint_step += (l_c - r_c).abs();
-    }
-    tint_step /= 3.0;
+    let mut center_buf = vec![0.0f32; len];
+    let mut contrast_buf = vec![0.0f32; len];
 
-    // Inspect candidate separator lines at offsets -2..=+2 (indices 3..=7).
+    // Inspect candidate separator lines at offsets -2..=+2 (indices 4..=8).
     let mut best_seam = 0.0f32;
-    for oi in 3..=7 {
-        let m = mean_l[oi];
-        let s = std_l[oi];
-        // Straightness factor: 1.0 when `std <= 4.0`, tapering smoothly to 0.0 at `std >= 11.0`.
-        let straightness = ((11.0 - s) / 7.0).clamp(0.0, 1.0);
-        if straightness <= 0.0 {
+    for oi in 4..=8 {
+        let mut sprite_crossings = 0usize;
+        let mut ridge_hits = 0usize;
+        for i in 0..len {
+            let c = luma_cols[oi * len + i];
+            let l_flank =
+                f32::midpoint(luma_cols[(oi - 3) * len + i], luma_cols[(oi - 4) * len + i]);
+            let r_flank =
+                f32::midpoint(luma_cols[(oi + 3) * len + i], luma_cols[(oi + 4) * len + i]);
+
+            center_buf[i] = c;
+
+            // Per-scanline ridge (with 0.7x one-sided fallback when one flank is dark background
+            // < 24) so a sprite touching 15-25% of one edge cannot collapse a real UI border.
+            let two_sided_ridge = (c - l_flank).min(c - r_flank).max(0.0);
+            let one_sided_ridge = if l_flank < 24.0 || r_flank < 24.0 {
+                0.7 * (c - l_flank.min(r_flank)).max(0.0)
+            } else {
+                0.0
+            };
+            let ridge = two_sided_ridge.max(one_sided_ridge);
+            let valley = (l_flank - c).min(r_flank - c).max(0.0);
+            let edge_contrast = ridge.max(valley);
+            contrast_buf[i] = edge_contrast;
+            if edge_contrast >= 8.0 {
+                ridge_hits += 1;
+            }
+
+            // Sprite crossing: bright item sprite pixels on both flanks simultaneously
+            // (excluding a dark separator valley between two bright loot-filter cells).
+            if l_flank > 36.0 && r_flank > 36.0 && valley < 12.0 {
+                sprite_crossings += 1;
+            }
+        }
+
+        center_buf.sort_unstable_by(f32::total_cmp);
+        contrast_buf.sort_unstable_by(f32::total_cmp);
+
+        let iqr = percentile_sorted(&center_buf, 3, 4) - percentile_sorted(&center_buf, 1, 4);
+        let p25_contrast = percentile_sorted(&contrast_buf, 1, 4);
+        let med_contrast = percentile_sorted(&contrast_buf, 1, 2);
+        let ridge_frac = (ridge_hits as f32) / n;
+        let cross_frac = (sprite_crossings as f32) / n;
+
+        let iqr_straight = ((26.0 - iqr) / 14.0).clamp(0.0, 1.0);
+        let continuity = ((ridge_frac - 0.60) / 0.30).clamp(0.0, 1.0);
+        let cross_penalty = ((0.30 - cross_frac) / 0.22).clamp(0.0, 1.0);
+        if iqr_straight <= 0.0 || cross_penalty <= 0.0 {
             continue;
         }
 
-        // Ridge (brighter than both flanks) or valley (darker than both flanks).
-        // Subtract a 4-luma deadzone so faint gridlines peeking through a translucent multi-cell
-        // item background never trigger a false split, while real opaque item-box borders (>= 14)
-        // score near 1.0.
-        let ridge = (m - flank_left).min(m - flank_right).max(0.0);
-        let valley = (flank_left - m).min(flank_right - m).max(0.0);
-        let line_contrast = (ridge.max(valley) - 4.0).max(0.0);
+        let mut tint_step = 0.0f32;
+        for ch in 0..3 {
+            let l_c = f32::midpoint(mean_rgb[oi - 3][ch], mean_rgb[oi - 4][ch]);
+            let r_c = f32::midpoint(mean_rgb[oi + 3][ch], mean_rgb[oi + 4][ch]);
+            tint_step += (l_c - r_c).abs();
+        }
+        tint_step /= 3.0;
 
-        // Score combines border line contrast and cross-seam background tint step, gated by
-        // straightness so sprites crossing an intra-item boundary never score high.
-        let contrast_score = (line_contrast / 12.0).min(1.0) + (tint_step / 24.0).min(0.8);
-        best_seam = best_seam.max(straightness * contrast_score);
+        let robust_contrast = 0.65 * p25_contrast + 0.35 * med_contrast;
+        let line_contrast = (robust_contrast - 7.0).max(0.0);
+        let ridge_score = iqr_straight * continuity * (line_contrast / 10.0).min(1.0);
+        let tint_straight = ((10.0 - iqr) / 6.0).clamp(0.0, 1.0);
+        let tint_score = tint_straight * (tint_step / 24.0).min(0.8);
+        best_seam = best_seam.max(cross_penalty * (ridge_score + tint_score));
     }
 
     best_seam
@@ -865,8 +988,12 @@ fn looks_like_tooltip_occluder(
     let w_cells = max_c - min_c + 1;
     let h_cells = max_r - min_r + 1;
 
-    // Tooltips span >= 3 columns and >= 2 rows (impossible for any real PoE 2 item).
-    if w_cells < 3 || h_cells < 2 {
+    // Tooltips span >= 3 columns and >= 2 rows (impossible for any real PoE 2 item) and form a
+    // near-solid rectangular footprint so L-shaped adjacent items are never discarded as tooltips.
+    if w_cells < 3
+        || h_cells < 2
+        || cells.len() * 100 < usize::from(w_cells) * usize::from(h_cells) * 85
+    {
         return false;
     }
 
@@ -1055,17 +1182,6 @@ fn split_connected_cells(cells: &[(u8, u8)]) -> Vec<Vec<(u8, u8)>> {
 /// Seam score below which adjacent occupied cells are merged into one multi-cell item.
 const SEAM_MERGE_THRESHOLD: f32 = 0.65;
 
-/// Returns `true` when two adjacent occupied cells are both sprite-free translucent item-box
-/// corners (e.g. empty corner cells of a curved 2x4 bow) sharing the same background tint.
-#[inline]
-fn are_matching_box_corners(a: &CellStats, b: &CellStats) -> bool {
-    a.mean_luma < 14.0
-        && b.mean_luma < 14.0
-        && a.edge_energy < 3.5
-        && b.edge_energy < 3.5
-        && patch_l1_diff(&a.patch_rgb, &b.patch_rgb) < 6.0
-}
-
 /// Detects occupied slots inside `grid`, merging continuous multi-cell gear (e.g. `2x3` armour,
 /// `2x4` shields/weapons) into single [`DetectedSlot`] footprints and flagging tooltip-occluded
 /// regions.
@@ -1115,14 +1231,8 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
             if occupied[usize::from(c)][usize::from(r)]
                 && occupied[usize::from(c + 1)][usize::from(r)]
             {
-                let sa = &stats[usize::from(r) * usize::from(RITUAL_GRID_COLS) + usize::from(c)];
-                let sb =
-                    &stats[usize::from(r) * usize::from(RITUAL_GRID_COLS) + usize::from(c + 1)];
-                seams.vert[usize::from(c)][usize::from(r)] = if are_matching_box_corners(sa, sb) {
-                    0.0
-                } else {
-                    measure_seam_strength(norm_1440, grid, c, r, c + 1, r)
-                };
+                seams.vert[usize::from(c)][usize::from(r)] =
+                    measure_seam_strength(norm_1440, grid, c, r, c + 1, r);
             }
         }
     }
@@ -1131,21 +1241,15 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
             if occupied[usize::from(c)][usize::from(r)]
                 && occupied[usize::from(c)][usize::from(r + 1)]
             {
-                let sa = &stats[usize::from(r) * usize::from(RITUAL_GRID_COLS) + usize::from(c)];
-                let sb =
-                    &stats[usize::from(r + 1) * usize::from(RITUAL_GRID_COLS) + usize::from(c)];
-                seams.horiz[usize::from(c)][usize::from(r)] = if are_matching_box_corners(sa, sb) {
-                    0.0
-                } else {
-                    measure_seam_strength(norm_1440, grid, c, r, c, r + 1)
-                };
+                seams.horiz[usize::from(c)][usize::from(r)] =
+                    measure_seam_strength(norm_1440, grid, c, r, c, r + 1);
             }
         }
     }
 
     // Connected components over occupied cells linked by low-seam (continuous) boundaries.
     let mut visited = [[false; 10]; 12];
-    let mut slots = Vec::new();
+    let mut components: Vec<Vec<(u8, u8)>> = Vec::new();
     let mut queue = VecDeque::new();
 
     for r in 0..RITUAL_GRID_ROWS {
@@ -1202,9 +1306,48 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
                 }
             }
 
-            let occluded = looks_like_tooltip_occluder(norm_1440, grid, &comp);
-            partition_into_valid_rectangles(&comp, &seams, occluded, grid, &mut slots);
+            components.push(comp);
         }
+    }
+
+    // Re-attach an isolated sprite-free corner cell (e.g. empty dark corner of a curved 2x4 bow
+    // or tall weapon) ONLY when it fills the missing hole inside an adjacent valid item bounding
+    // box (`cols <= 2 && rows <= 4`). Never merges two distinct items.
+    let mut absorbed = vec![false; components.len()];
+    for i in 0..components.len() {
+        if absorbed[i] || components[i].len() != 1 {
+            continue;
+        }
+        let (cc, cr) = components[i][0];
+        let st = &stats[usize::from(cr) * usize::from(RITUAL_GRID_COLS) + usize::from(cc)];
+        if st.mean_luma >= 16.0 || st.edge_energy >= 2.5 {
+            continue;
+        }
+        let target = (0..components.len()).find(|&j| {
+            if j == i || absorbed[j] || components[j].len() < 2 {
+                return false;
+            }
+            let min_c = components[j].iter().map(|&(c, _)| c).min().unwrap_or(0);
+            let max_c = components[j].iter().map(|&(c, _)| c).max().unwrap_or(0);
+            let min_r = components[j].iter().map(|&(_, r)| r).min().unwrap_or(0);
+            let max_r = components[j].iter().map(|&(_, r)| r).max().unwrap_or(0);
+            let cols = max_c - min_c + 1;
+            let rows = max_r - min_r + 1;
+            cols <= 2 && rows <= 4 && cc >= min_c && cc <= max_c && cr >= min_r && cr <= max_r
+        });
+        if let Some(j) = target {
+            components[j].push((cc, cr));
+            absorbed[i] = true;
+        }
+    }
+
+    let mut slots = Vec::new();
+    for (idx, comp) in components.into_iter().enumerate() {
+        if absorbed[idx] {
+            continue;
+        }
+        let occluded = looks_like_tooltip_occluder(norm_1440, grid, &comp);
+        partition_into_valid_rectangles(&comp, &seams, occluded, grid, &mut slots);
     }
 
     // Deterministic reading order (row-major, then column).
@@ -2962,5 +3105,110 @@ mod tests {
             "expected clear margin over differently-colored omen, got {}",
             m.runner_up_margin
         );
+    }
+
+    #[test]
+    fn locates_exact_ritual_grid_origin_across_all_five_fixtures_without_column_shift() {
+        for fixture in [
+            "en/ritual_favours_sample.jpg",
+            "en/ritual_favours_inventory_open_sample.jpg",
+            "en/ritual_favours_full_col0_sample.jpg",
+            "en/ritual_favours_blue_adjacent_1.jpg",
+            "en/ritual_favours_blue_adjacent_2.jpg",
+        ] {
+            let raw = load_fixture_jpg(fixture);
+            let (_, norm) = normalize_to_1440(&raw);
+            let grid = locate_ritual_grid(&norm)
+                .unwrap_or_else(|| panic!("must locate Ritual grid on {fixture}"));
+            assert!(
+                (405.0..=415.0).contains(&grid.origin_x)
+                    && (350.0..=360.0).contains(&grid.origin_y),
+                "{fixture}: expected origin within x0=405..=415, y0=350..=360, got ({:.2}, {:.2})",
+                grid.origin_x,
+                grid.origin_y
+            );
+            let slots = detect_occupied_slots(&norm, &grid);
+            assert!(
+                !slots.iter().any(|s| s.col == RITUAL_GRID_COLS - 1),
+                "{fixture}: unexpected phantom slot on col 11: {slots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn separates_adjacent_blue_slots_without_merging_or_false_tooltip_occlusion() {
+        // Fixture 1: Body Armours at (0..1, 2..4) and (2..3, 4..6) share vertical edge (1,4)-(2,4).
+        {
+            let raw = load_fixture_jpg("en/ritual_favours_blue_adjacent_1.jpg");
+            let (_, norm) = normalize_to_1440(&raw);
+            let grid = locate_ritual_grid(&norm).expect("grid on blue_adjacent_1");
+            let sep = measure_seam_strength(&norm, &grid, 1, 4, 2, 4);
+            assert!(
+                sep > 0.85,
+                "expected SEP (1,4)-(2,4) > 0.85 on blue_adjacent_1, got {sep:.3}"
+            );
+            for (c1, r1, c2, r2) in [(0, 2, 1, 2), (0, 3, 1, 3), (0, 4, 1, 4), (2, 4, 3, 4)] {
+                let intra = measure_seam_strength(&norm, &grid, c1, r1, c2, r2);
+                assert!(
+                    intra < 0.40,
+                    "expected INT ({c1},{r1})-({c2},{r2}) < 0.40 on blue_adjacent_1, got {intra:.3}"
+                );
+            }
+            let slots = detect_occupied_slots(&norm, &grid);
+            assert!(
+                slots.iter().any(|s| !s.occluded
+                    && s.col == 0
+                    && s.row == 2
+                    && s.cols == 2
+                    && s.rows == 3),
+                "missing non-occluded Body Armour (0,2) 2x3 on blue_adjacent_1: {slots:?}"
+            );
+            assert!(
+                slots.iter().any(|s| !s.occluded
+                    && s.col == 2
+                    && s.row == 4
+                    && s.cols == 2
+                    && s.rows == 3),
+                "missing non-occluded Body Armour (2,4) 2x3 on blue_adjacent_1: {slots:?}"
+            );
+        }
+
+        // Fixture 2: Helmet at (0..1, 2..3) and Shield at (2..3, 0..3) share (1,2)-(2,2) & (1,3)-(2,3).
+        {
+            let raw = load_fixture_jpg("en/ritual_favours_blue_adjacent_2.jpg");
+            let (_, norm) = normalize_to_1440(&raw);
+            let grid = locate_ritual_grid(&norm).expect("grid on blue_adjacent_2");
+            for (c1, r1, c2, r2) in [(1, 2, 2, 2), (1, 3, 2, 3)] {
+                let sep = measure_seam_strength(&norm, &grid, c1, r1, c2, r2);
+                assert!(
+                    sep > 0.85,
+                    "expected SEP ({c1},{r1})-({c2},{r2}) > 0.85 on blue_adjacent_2, got {sep:.3}"
+                );
+            }
+            for (c1, r1, c2, r2) in [(0, 2, 1, 2), (0, 3, 1, 3), (1, 2, 1, 3), (2, 2, 3, 2)] {
+                let intra = measure_seam_strength(&norm, &grid, c1, r1, c2, r2);
+                assert!(
+                    intra < 0.40,
+                    "expected INT ({c1},{r1})-({c2},{r2}) < 0.40 on blue_adjacent_2, got {intra:.3}"
+                );
+            }
+            let slots = detect_occupied_slots(&norm, &grid);
+            assert!(
+                slots.iter().any(|s| !s.occluded
+                    && s.col == 0
+                    && s.row == 2
+                    && s.cols == 2
+                    && s.rows == 2),
+                "missing non-occluded Helmet (0,2) 2x2 on blue_adjacent_2: {slots:?}"
+            );
+            assert!(
+                slots.iter().any(|s| !s.occluded
+                    && s.col == 2
+                    && s.row == 0
+                    && s.cols == 2
+                    && s.rows == 4),
+                "missing non-occluded Shield (2,0) 2x4 on blue_adjacent_2: {slots:?}"
+            );
+        }
     }
 }

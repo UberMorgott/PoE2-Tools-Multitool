@@ -148,17 +148,28 @@ pub fn evaluate_consensus(samples: &[SourceSample], config: &ConsensusConfig) ->
         effective_turnover_ex,
     );
 
-    // Refuse to display misleading prices on cheap dead-book items (keep expensive rares visible as LowVol).
+    let to_divine = |price_ex: f64| {
+        config
+            .divine_rate_ex
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .map(|rate| price_ex / rate)
+    };
+
+    // Keep cheap dead-book items visible as conservative LowVol using the lowest valid source price
+    // (minimizing thin-book overpricing while avoiding `?` on recognized market items).
     if effective_turnover_ex < config.min_priced_turnover_ex
         && consensus_price < config.min_priced_bypass_ex
     {
-        return unknown_quote(
+        return PriceQuote {
+            chaos_or_exalt_value: min_price,
+            divine_value: to_divine(min_price),
+            confidence: PriceConfidence::LowVol,
             sources,
-            format!(
-                "illiquid market: {effective_turnover_ex:.0} ex turnover across {} source(s)",
+            note: Some(format!(
+                "illiquid (<min turnover): {effective_turnover_ex:.0} ex turnover across {} source(s)",
                 fresh.len()
-            ),
-        );
+            )),
+        };
     }
 
     let confirming_sources = count_confirming_sources(&fresh, config);
@@ -193,14 +204,9 @@ pub fn evaluate_consensus(samples: &[SourceSample], config: &ConsensusConfig) ->
         (PriceConfidence::Solid, None)
     };
 
-    let divine_value = config
-        .divine_rate_ex
-        .filter(|rate| rate.is_finite() && *rate > 0.0)
-        .map(|rate| consensus_price / rate);
-
     PriceQuote {
         chaos_or_exalt_value: consensus_price,
-        divine_value,
+        divine_value: to_divine(consensus_price),
         confidence,
         sources,
         note,
@@ -532,16 +538,15 @@ mod tests {
             PriceConfidence::LowVol
         );
 
-        // Cheap dead-book across 3 correlated sources each with 120 Ex (< 200 Ex) -> Unknown.
+        // Cheap dead-book across 3 correlated sources each with 120 Ex (< 200 Ex) -> conservative LowVol.
         let dead_three = [
             sample("ggg-cx", 1.2, 100, 60),
-            sample("poe.ninja", 1.2, 100, 60),
-            sample("poe2scout", 1.2, 100, 60),
+            sample("poe.ninja", 1.4, 100, 60),
+            sample("poe2scout", 1.5, 100, 60),
         ];
         let dead_q = evaluate_consensus(&dead_three, &config);
-        assert_eq!(dead_q.confidence, PriceConfidence::Unknown);
-        assert!((dead_q.chaos_or_exalt_value - 0.0).abs() < 1e-12);
-        assert!(dead_q.divine_value.is_none());
+        assert_eq!(dead_q.confidence, PriceConfidence::LowVol);
+        assert!((dead_q.chaos_or_exalt_value - 1.2).abs() < 1e-12);
         assert!(
             dead_q
                 .note
@@ -715,15 +720,15 @@ mod tests {
     fn turnover_gate_hides_cheap_dead_book_downgrades_thin_keeps_rares_and_liquid_cheap() {
         let config = ConsensusConfig::default();
 
-        // (a) Cheap dead-book (Lesser Desert Rune-like): < 200 Ex turnover & < 10 Ex -> Unknown.
+        // (a) Cheap dead-book (Lesser Desert Rune-like): < 200 Ex turnover & < 10 Ex -> conservative
+        // LowVol using the lowest source price (1.50 Ex) with an `illiquid` note.
         let dead_book = [
             sample("poe.ninja", 1.50, 50, 60),
             sample("poe2scout", 1.96, 40, 60),
         ];
         let dead_q = evaluate_consensus(&dead_book, &config);
-        assert_eq!(dead_q.confidence, PriceConfidence::Unknown);
-        assert!((dead_q.chaos_or_exalt_value - 0.0).abs() < 1e-12);
-        assert!(dead_q.divine_value.is_none());
+        assert_eq!(dead_q.confidence, PriceConfidence::LowVol);
+        assert!((dead_q.chaos_or_exalt_value - 1.50).abs() < 1e-12);
         assert_eq!(dead_q.sources.len(), 2);
         assert!(
             dead_q

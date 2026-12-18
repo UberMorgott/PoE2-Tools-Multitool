@@ -1571,9 +1571,14 @@ mod market_tests {
             &items,
             &ConsensusConfig::default(),
         );
-        assert_eq!(
-            high.lookup("Lesser Desert Rune").unwrap().confidence,
-            PriceConfidence::Unknown
+        let high_desert = high.lookup("Lesser Desert Rune").unwrap();
+        assert_eq!(high_desert.confidence, PriceConfidence::LowVol);
+        assert!((high_desert.chaos_or_exalt_value - 1.56).abs() < 1e-9);
+        assert!(
+            high_desert
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("illiquid"))
         );
         assert_eq!(
             high.lookup("Lesser Glacial Rune").unwrap().confidence,
@@ -1592,9 +1597,13 @@ mod market_tests {
             &items,
             &ConsensusConfig::default(),
         );
-        assert_eq!(
-            low.lookup("Lesser Desert Rune").unwrap().confidence,
-            PriceConfidence::LowVol
+        let low_desert = low.lookup("Lesser Desert Rune").unwrap();
+        assert_eq!(low_desert.confidence, PriceConfidence::LowVol);
+        assert!(
+            !low_desert
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("illiquid"))
         );
         assert_eq!(
             low.lookup("Lesser Glacial Rune").unwrap().confidence,

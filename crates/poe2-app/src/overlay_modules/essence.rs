@@ -3,14 +3,14 @@
 use std::sync::Mutex;
 
 use poe2_core::{
-    DisplayCurrency, FrameSnapshot, GameLanguage, OverlayAnnotation, PriceBook, PriceConfidence,
-    PriceQuote, Rect,
+    DisplayCurrency, FrameSnapshot, GameLanguage, OcrLine, OverlayAnnotation, PriceBook,
+    PriceConfidence, PriceQuote, Rect,
 };
 use poe2_vision::essence::{
     CORRUPTED_ESSENCES, EssenceMonolithDetection, EssenceTier, ParsedEssenceLine,
-    detect_essence_monolith, next_tier_name,
+    detect_essence_monolith, is_monolith_anchor_line, next_tier_name,
 };
-use poe2_vision::game_view::normalize_to_1440;
+use poe2_vision::game_view::{normalize_to_1440, resize_region_bilinear};
 use poe2_vision::win_ocr::OcrEngineHandle;
 
 use crate::overlay_modules::{
@@ -128,9 +128,7 @@ impl EssenceModule {
         }
         let (_, norm) = normalize_to_1440(frame);
         let engine = self.get_or_init_ocr(language)?;
-        let scan_rect = monolith_scan_rect(norm.width, norm.height);
-        let lines = engine.recognize_lines(&norm, scan_rect).ok()?;
-        detect_essence_monolith(&lines, norm.width, norm.height)
+        detect_monolith_two_pass(&engine, &norm)
     }
 
     /// Runs single-shot Essence Monolith analysis using a per-scan [`OverlayScanConfig`].
@@ -150,12 +148,7 @@ impl EssenceModule {
         let Some(engine) = self.get_or_init_ocr(cfg.language) else {
             return Vec::new();
         };
-        let scan_rect = monolith_scan_rect(norm.width, norm.height);
-        let Ok(lines) = engine.recognize_lines(&norm, scan_rect) else {
-            return Vec::new();
-        };
-
-        let Some(detection) = detect_essence_monolith(&lines, norm.width, norm.height) else {
+        let Some(detection) = detect_monolith_two_pass(&engine, &norm) else {
             return Vec::new();
         };
 
@@ -595,17 +588,15 @@ pub fn evaluate_vaal_advice(
         );
     }
 
-    let fresh_solid_inputs = !prices.is_stale()
-        && vaal_conf == PriceConfidence::Solid
-        && summary.source_pricing == SourcePricing::AllSolid;
-    evaluate_vaal_with_prices(summary, prices, vaal_orb_ex, fresh_solid_inputs)
+    let vaal_fresh_solid = !prices.is_stale() && vaal_conf == PriceConfidence::Solid;
+    evaluate_vaal_with_prices(summary, prices, vaal_orb_ex, vaal_fresh_solid)
 }
 
 fn evaluate_vaal_with_prices(
     summary: MonolithSummary,
     prices: &dyn PriceBook,
     vaal_orb_ex: f64,
-    fresh_solid_inputs: bool,
+    vaal_fresh_solid: bool,
 ) -> VaalDecision {
     let totals = (summary.total_ex, summary.max_single_ex);
     let mk = |advice, kind, ru, en, targets| {
@@ -613,6 +604,12 @@ fn evaluate_vaal_with_prices(
     };
     let corrupted_targets = top_corrupted_targets(prices);
     let best_upgrade_ex = summary.best_upgrade.as_ref().map_or(0.0, |(_, p, _)| *p);
+    let fresh_solid_inputs = vaal_fresh_solid && summary.source_pricing == SourcePricing::AllSolid;
+    // Cheap LowVol source essences (< max(4x Vaal, 15 Ex)) still carry negligible downside when
+    // Vaal Orb and the target outcome are fresh & Solid.
+    let cheap_lowvol_ok = vaal_fresh_solid
+        && summary.source_pricing == SourcePricing::LowConfidence
+        && summary.total_ex < (vaal_orb_ex * 4.0).max(15.0);
 
     if summary.max_single_ex >= (vaal_orb_ex * 6.0).max(30.0) {
         return mk(
@@ -633,15 +630,17 @@ fn evaluate_vaal_with_prices(
         );
     }
     if summary.has_perfect && summary.total_ex < (vaal_orb_ex * 5.0).max(25.0) {
-        let raw_targets = if corrupted_targets.is_empty() {
-            summary.best_upgrade.into_iter().collect()
-        } else {
+        let has_corrupted_targets = !corrupted_targets.is_empty();
+        let raw_targets = if has_corrupted_targets {
             corrupted_targets
+        } else {
+            summary.best_upgrade.into_iter().collect()
         };
+        let allow_vaal = fresh_solid_inputs || (cheap_lowvol_ok && has_corrupted_targets);
         return decide_vaal_with_targets(
             totals,
             vaal_orb_ex,
-            fresh_solid_inputs,
+            allow_vaal,
             raw_targets,
             VaalReasonKind::CheapPerfect,
             "дешёвая Perfect → Corrupted",
@@ -657,10 +656,11 @@ fn evaluate_vaal_with_prices(
             .into_iter()
             .map(|(n, p, c)| (shorten_essence_label(&n), p, c))
             .collect();
+        let allow_vaal = fresh_solid_inputs || cheap_lowvol_ok;
         return decide_vaal_with_targets(
             totals,
             vaal_orb_ex,
-            fresh_solid_inputs,
+            allow_vaal,
             raw_targets,
             VaalReasonKind::HighTierUpgrade,
             "выгодный апгрейд тира",
@@ -695,6 +695,76 @@ fn monolith_scan_rect(frame_w: u32, frame_h: u32) -> Rect {
         width: frame_w,
         height: height.max(1).min(frame_h),
     }
+}
+
+/// Two-pass Essence Monolith detector: Pass 1 locates the bright italic anchor line on the
+/// 1440p-normalized frame, then Pass 2 re-runs `WinRT` OCR on a 2× bilinearly upscaled crop of
+/// the tooltip box directly above the anchor so small blue-purple Essence lines are never dropped.
+fn detect_monolith_two_pass(
+    engine: &OcrEngineHandle,
+    norm: &FrameSnapshot,
+) -> Option<EssenceMonolithDetection> {
+    let scan_rect = monolith_scan_rect(norm.width, norm.height);
+    let pass1_lines = engine.recognize_lines(norm, scan_rect).ok()?;
+    let pass1_det = detect_essence_monolith(&pass1_lines, norm.width, norm.height);
+
+    let anchor_rect = pass1_det.as_ref().map(|d| d.anchor_rect).or_else(|| {
+        pass1_lines
+            .iter()
+            .filter(|line| is_monolith_anchor_line(&line.text))
+            .max_by_key(|line| line.rect.width)
+            .map(|line| line.rect)
+    })?;
+
+    let left = anchor_rect.x.saturating_sub(60);
+    let top = anchor_rect.y.saturating_sub(300);
+    let right = anchor_rect
+        .x
+        .saturating_add(anchor_rect.width)
+        .saturating_add(80)
+        .min(norm.width);
+    let bottom = anchor_rect
+        .y
+        .saturating_add(anchor_rect.height)
+        .saturating_add(16)
+        .min(norm.height);
+    let crop_w = right.saturating_sub(left);
+    let crop_h = bottom.saturating_sub(top);
+    if crop_w < 32 || crop_h < 24 {
+        return pass1_det;
+    }
+
+    let up_w = crop_w.saturating_mul(2);
+    let up_h = crop_h.saturating_mul(2);
+    let upscaled = resize_region_bilinear(norm, left, top, crop_w, crop_h, up_w, up_h);
+    let up_rect = Rect {
+        x: 0,
+        y: 0,
+        width: up_w,
+        height: up_h,
+    };
+    if let Ok(up_lines) = engine.recognize_lines(&upscaled, up_rect) {
+        let mapped: Vec<OcrLine> = up_lines
+            .into_iter()
+            .map(|line| OcrLine {
+                text: line.text,
+                rect: Rect {
+                    x: left.saturating_add(line.rect.x / 2),
+                    y: top.saturating_add(line.rect.y / 2),
+                    width: line.rect.width.div_ceil(2).max(1),
+                    height: line.rect.height.div_ceil(2).max(1),
+                },
+            })
+            .collect();
+        if let Some(pass2_det) = detect_essence_monolith(&mapped, norm.width, norm.height) {
+            let pass1_count = pass1_det.as_ref().map_or(0, |d| d.essences.len());
+            if pass2_det.essences.len() >= pass1_count {
+                return Some(pass2_det);
+            }
+        }
+    }
+
+    pass1_det
 }
 
 fn lookup_essence_raw_quote(
@@ -834,11 +904,15 @@ fn format_vaal_summary(
         },
         VaalAdvice::Risk => {
             let vaal = vaal_opt.as_deref().unwrap_or("?");
-            if decision.reason_kind == VaalReasonKind::LowConfidencePrices || targets_str.is_empty()
-            {
+            let prefix = if decision.reason_kind == VaalReasonKind::LowConfidencePrices {
                 format!("Итого {total_str} | РИСК — спорные цены (Ваал {vaal})")
             } else {
-                format!("Итого {total_str} | РИСК (Ваал {vaal}) → {targets_str}")
+                format!("Итого {total_str} | РИСК (Ваал {vaal})")
+            };
+            if targets_str.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} → {targets_str}")
             }
         }
         VaalAdvice::Unknown => {
@@ -1498,6 +1572,195 @@ mod tests {
         assert_eq!(
             summary,
             "Итого 6.6 Ex | КИДАЙ ВААЛ (4 Ex) → Hysteria 1.5 Div / Horror 7.5 Ch"
+        );
+    }
+
+    #[test]
+    fn vaal_advisor_allows_cheap_lowvol_perfect_and_shows_risk_targets() {
+        let now = now_unix_secs();
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+
+        // 1. Cheap LowVol Perfect Essence (2.3 Ex) + Solid Vaal (4.4 Ex) + Solid Corrupted targets -> Vaal!
+        let perfect_lowvol_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 4.4, PriceConfidence::Solid),
+                (
+                    "perfect-essence-of-the-infinite",
+                    "Perfect Essence of the Infinite",
+                    2.3,
+                    PriceConfidence::LowVol,
+                ),
+                (
+                    "essence-of-hysteria",
+                    "Essence of Hysteria",
+                    400.0,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "essence-of-horror",
+                    "Essence of Horror",
+                    105.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            now,
+        );
+        let inf_dec = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Perfect Essence of the Infinite",
+                EssenceTier::Perfect,
+                "the Infinite",
+            )],
+            &perfect_lowvol_book,
+        );
+        assert_eq!(inf_dec.advice, VaalAdvice::Vaal);
+        let inf_summary = super::format_vaal_summary(&inf_dec, auto_cfg, Some(265.0), Some(14.0));
+        assert!(
+            inf_summary.contains("КИДАЙ ВААЛ (4.4 Ex) → Hysteria")
+                && inf_summary.contains("Horror"),
+            "unexpected cheap LowVol Perfect summary: {inf_summary}"
+        );
+
+        // 2. Risk with LowConfidencePrices (e.g. LowVol Vaal Orb) MUST still show `→ targets`.
+        let lowvol_vaal_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 4.4, PriceConfidence::LowVol),
+                (
+                    "perfect-essence-of-the-infinite",
+                    "Perfect Essence of the Infinite",
+                    2.3,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "essence-of-hysteria",
+                    "Essence of Hysteria",
+                    400.0,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "essence-of-horror",
+                    "Essence of Horror",
+                    105.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            now,
+        );
+        let risk_dec = evaluate_vaal_advice(
+            &[mk_parsed(
+                "Perfect Essence of the Infinite",
+                EssenceTier::Perfect,
+                "the Infinite",
+            )],
+            &lowvol_vaal_book,
+        );
+        assert_eq!(risk_dec.advice, VaalAdvice::Risk);
+        let risk_summary = super::format_vaal_summary(&risk_dec, auto_cfg, Some(265.0), Some(14.0));
+        assert!(
+            risk_summary.contains("РИСК — спорные цены (Ваал 4.4 Ex) → Hysteria")
+                && risk_summary.contains("Horror"),
+            "Risk summary must append targets when known: {risk_summary}"
+        );
+    }
+
+    #[test]
+    fn vaal_advisor_allows_cheap_lowvol_three_greater_monolith_upgrade_to_solid_perfect() {
+        let now = now_unix_secs();
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+        let three_greater_book = build_essence_book_conf(
+            &[
+                ("vaal", "Vaal Orb", 4.4, PriceConfidence::Solid),
+                (
+                    "greater-essence-of-thawing",
+                    "Greater Essence of Thawing",
+                    5.1,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "greater-essence-of-the-body",
+                    "Greater Essence of the Body",
+                    1.4,
+                    PriceConfidence::LowVol,
+                ),
+                (
+                    "greater-essence-of-battle",
+                    "Greater Essence of Battle",
+                    0.3,
+                    PriceConfidence::LowVol,
+                ),
+                (
+                    "perfect-essence-of-battle",
+                    "Perfect Essence of Battle",
+                    85.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            now,
+        );
+        let three_greater_monolith = vec![
+            mk_parsed(
+                "Greater Essence of Thawing",
+                EssenceTier::Greater,
+                "Thawing",
+            ),
+            mk_parsed(
+                "Greater Essence of the Body",
+                EssenceTier::Greater,
+                "the Body",
+            ),
+            mk_parsed("Greater Essence of Battle", EssenceTier::Greater, "Battle"),
+        ];
+        let upgrade_dec = evaluate_vaal_advice(&three_greater_monolith, &three_greater_book);
+        assert_eq!(upgrade_dec.advice, VaalAdvice::Vaal);
+        assert!(
+            upgrade_dec
+                .targets
+                .iter()
+                .any(|(name, _)| name.contains("Battle")),
+            "expected Battle target, got {:?}",
+            upgrade_dec.targets
+        );
+        let upgrade_summary =
+            super::format_vaal_summary(&upgrade_dec, auto_cfg, Some(265.0), Some(14.0));
+        assert!(
+            upgrade_summary.contains("КИДАЙ ВААЛ (4.4 Ex) → Perfect Battle"),
+            "unexpected 3-greater summary: {upgrade_summary}"
+        );
+    }
+
+    #[test]
+    fn real_fixture_three_greater_essence_monolith_two_pass_ocr_recovers_all_three_lines() {
+        if !has_en_ocr() {
+            return;
+        }
+        let frame = load_image_snapshot(&fixture_path(
+            "en/essence_monolith_three_greater_sample.jpg",
+        ));
+        let module = EssenceModule::new(GameLanguage::En, true, 0.0);
+        let det = module.detect_on_frame(&frame, GameLanguage::En).expect(
+            "must detect 3-greater Essence monolith on essence_monolith_three_greater_sample.jpg",
+        );
+        assert!(!det.is_corrupted);
+        let names: Vec<&str> = det
+            .essences
+            .iter()
+            .map(|e| e.canonical_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Greater Essence of Thawing",
+                "Greater Essence of the Body",
+                "Greater Essence of Battle",
+            ]
         );
     }
 }

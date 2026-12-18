@@ -716,7 +716,8 @@ mod tests {
         let rune_quote = book
             .lookup_at("Lesser Desert Rune", now_unix)
             .expect("rune quote");
-        assert_eq!(rune_quote.confidence, PriceConfidence::Unknown);
+        assert_eq!(rune_quote.confidence, PriceConfidence::LowVol);
+        assert!((rune_quote.chaos_or_exalt_value - 1.5).abs() < 1e-9);
         assert!(
             rune_quote
                 .note

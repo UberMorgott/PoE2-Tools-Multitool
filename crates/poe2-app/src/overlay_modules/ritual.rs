@@ -1620,24 +1620,43 @@ mod tests {
         let grid = locate_ritual_grid(&norm).expect("locate ritual grid on bow sample");
         let slots = detect_occupied_slots(&norm, &grid);
 
-        let (bow_body, top_strip) = slots
+        let (bow_body, top_rect, top_slot_count) = slots
             .iter()
             .filter(|s| !s.occluded && s.cols == 2 && s.rows == 3 && s.row > 0)
             .find_map(|body| {
-                let top = slots.iter().find(|s| {
+                let top_row = body.row - 1;
+                if let Some(single) = slots.iter().find(|s| {
                     !s.occluded
                         && s.col == body.col
-                        && s.row == body.row - 1
+                        && s.row == top_row
                         && s.cols == 2
                         && s.rows == 1
+                }) {
+                    return Some((*body, single.rect, 1usize));
+                }
+                let left = slots.iter().find(|s| {
+                    !s.occluded
+                        && s.col == body.col
+                        && s.row == top_row
+                        && s.cols == 1
+                        && s.rows == 1
                 })?;
-                Some((*body, *top))
+                let right = slots.iter().find(|s| {
+                    !s.occluded
+                        && s.col == body.col + 1
+                        && s.row == top_row
+                        && s.cols == 1
+                        && s.rows == 1
+                })?;
+                Some((*body, super::rect_union(left.rect, right.rect), 2usize))
             })
             .unwrap_or_else(|| {
-                panic!("expected 2x3 slot directly below 2x1 slot on bow fixture; slots={slots:?}")
+                panic!(
+                    "expected 2x3 slot directly below 2x1 (or two 1x1) strip on bow fixture; slots={slots:?}"
+                )
             });
 
-        let merged_rect = super::rect_union(bow_body.rect, top_strip.rect);
+        let merged_rect = super::rect_union(bow_body.rect, top_rect);
         let bow_crop = crop_rgba(&norm, merged_rect).expect("crop merged 2x4 bow");
         let bow_template = PreparedIcon::prepare(&IconTemplate {
             canonical_id: "widowhail".to_owned(),
@@ -1657,9 +1676,9 @@ mod tests {
             RitualModule::with_templates(vec![bow_template], true, 0.0).analyze(&frame, &book);
 
         assert_eq!(
-            with_template.len() + 1,
+            with_template.len() + top_slot_count,
             without_template.len(),
-            "expected 2x1 + 2x3 to merge into 1 2x4 bow annotation: with={with_template:?}"
+            "expected strip ({top_slot_count} slot(s)) + 2x3 to merge into 1 2x4 bow annotation: with={with_template:?}"
         );
         let bow_ann = with_template
             .iter()

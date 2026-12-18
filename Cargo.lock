@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "poe2-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "getrandom 0.4.4",
@@ -1198,14 +1198,14 @@ dependencies = [
 
 [[package]]
 name = "poe2-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "poe2-data"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image_dds",
  "oozextract",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "poe2-market"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "poe2-core",
  "reqwest",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "poe2-solver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "poe2-core",
  "rayon",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "poe2-vision"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "png",
