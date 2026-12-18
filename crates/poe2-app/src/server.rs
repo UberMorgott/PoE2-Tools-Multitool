@@ -43,16 +43,17 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::catalog_bridge::{
     AutoSelectionResult, BreakEvenTradeFilterDto, ClipboardMatchResponse, CopilotStepRequest,
-    CopilotStepResponse, ExpectedTradeAffixDto, ItemClassSummaryDto, SolveRequest, WandCatalogDto,
-    WeightQualityDto, build_break_even_trade_filters, build_item_catalog_dto,
-    build_solve_inputs_for_base_at_ilvl, build_wand_catalog_dto, collect_fallback_price_currencies,
-    compute_weight_quality_for_base, craft_currency_slug_for_class, decode_base64_png,
-    evaluate_copilot_step, evaluate_copilot_step_cached, find_item_class_spec,
-    find_item_class_spec_for_trade_query, list_craftable_classes, listing_matches_expected_affixes,
-    normalize_currency_key, parse_and_match_clipboard, parse_trade_listing_to_offer,
-    rarest_mappable_fractured_candidates, resolve_action_icons_for_class,
-    resolve_copilot_live_base_and_ilvl, select_optimal_base_and_ilvl_with_progress,
-    validate_global_required_structure, wand_bases_sorted,
+    CopilotStepResponse, CustomEntryOfferInput, ExpectedTradeAffixDto, ItemClassSummaryDto,
+    SolveRequest, WandCatalogDto, WeightQualityDto, build_break_even_trade_filters,
+    build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl, build_wand_catalog_dto,
+    collect_fallback_price_currencies, compute_weight_quality_for_base,
+    craft_currency_slug_for_class, decode_base64_png, evaluate_copilot_step,
+    evaluate_copilot_step_cached, find_item_class_spec, find_item_class_spec_for_trade_query,
+    list_craftable_classes, listing_matches_expected_affixes, normalize_currency_key,
+    parse_and_match_clipboard, parse_trade_listing_to_offer, rarest_mappable_fractured_candidates,
+    resolve_action_icons_for_class, resolve_copilot_live_base_and_ilvl,
+    select_optimal_base_and_ilvl_with_progress, validate_global_required_structure,
+    wand_bases_sorted,
 };
 use crate::error::AppError;
 use crate::hotkey::{
@@ -66,11 +67,18 @@ use crate::portable::{
 use crate::simulator::{
     SimActionsRequest, SimActionsResponse, SimStepRequest, SimStepResponse, SimStrategyMode,
     SimStrategyRequest, SimStrategyResponse, SimulatorOfferStore, execute_simulator_step,
-    list_simulator_actions, run_strategy_simulation_cached, run_strategy_simulation_resolved,
+    list_simulator_actions, run_strategy_simulation_cached_controlled,
+    run_strategy_simulation_resolved_controlled,
 };
 
 const DEFAULT_LEAGUE: &str = "Conquerors of Wraeclast";
 const LEAGUES_CACHE_TTL_SECS: i64 = 3_600;
+const WEIGHTS_SYNC_TTL_SECS: u64 = 24 * 3_600;
+const WEIGHTS_LAST_SYNC_KEY: &str = "weights_last_sync_unix";
+const WEIGHTS_LAST_SOURCE_KEY: &str = "weights_last_sync_source";
+const WEIGHTS_SNAPSHOT_KEY: &str = "weights_sync_snapshot";
+const WEIGHTS_PARTIAL_KEY: &str = "weights_sync_partial";
+const WEIGHTS_RETRY_SECS: u64 = 3_600;
 const TRADE_CACHE_TTL_SECS: i64 = 300;
 const MARKET_CACHE_MAX_AGE_SECS: u64 = 30 * 60;
 const MAX_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -219,9 +227,11 @@ pub struct AppState {
     hotkey_lock: tokio::sync::Mutex<()>,
     dump_lock: Mutex<()>,
     weights_lock: Mutex<()>,
+    weights_sync_lock: tokio::sync::Mutex<()>,
     market_sync_lock: tokio::sync::Mutex<()>,
     leagues_fetch_lock: tokio::sync::Mutex<()>,
     solve_semaphore: Arc<tokio::sync::Semaphore>,
+    sampling: Mutex<HashMap<String, Arc<SolveProgressShared>>>,
     pub simulator_offers: Arc<Mutex<SimulatorOfferStore>>,
     pub solved_cache: Mutex<Option<Arc<CachedSolvedBundle>>>,
     cache_gen: AtomicU64,
@@ -377,9 +387,11 @@ impl AppState {
             hotkey_lock: tokio::sync::Mutex::new(()),
             dump_lock: Mutex::new(()),
             weights_lock: Mutex::new(()),
+            weights_sync_lock: tokio::sync::Mutex::new(()),
             market_sync_lock: tokio::sync::Mutex::new(()),
             leagues_fetch_lock: tokio::sync::Mutex::new(()),
             solve_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            sampling: Mutex::new(HashMap::new()),
             simulator_offers: Arc::new(Mutex::new(SimulatorOfferStore::new())),
             solved_cache: Mutex::new(None),
             cache_gen: AtomicU64::new(0),
@@ -1035,6 +1047,248 @@ impl AppState {
         }
     }
 
+    /// Returns current persisted community/manual weight sync status.
+    ///
+    /// # Errors
+    /// Returns an error if the active snapshot cannot be read.
+    pub fn weights_sync_status(&self) -> Result<WeightsSyncResponse, AppError> {
+        let snap = self.current_data_snapshot()?;
+        let manual_count = snap.weights.iter().filter(|w| w.manual_override).count();
+        let community_count = snap.weights.len().saturating_sub(manual_count);
+        let store = CatalogStore::open(&self.data_dir)?;
+        let current = load_setting_string(&store, WEIGHTS_SNAPSHOT_KEY)
+            .and_then(|s| s.parse::<i64>().ok())
+            == Some(snap.snapshot_meta.id);
+        let last_sync_unix = load_setting_string(&store, WEIGHTS_LAST_SYNC_KEY)
+            .filter(|_| current)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let source = load_setting_string(&store, WEIGHTS_LAST_SOURCE_KEY)
+            .filter(|_| current)
+            .unwrap_or_else(|| "local".to_owned());
+        let partial =
+            current && store.get_app_setting(WEIGHTS_PARTIAL_KEY)?.as_deref() == Some("true");
+        let interval = if partial {
+            WEIGHTS_RETRY_SECS
+        } else {
+            WEIGHTS_SYNC_TTL_SECS
+        };
+        Ok(WeightsSyncResponse {
+            synced: false,
+            source,
+            entries_applied: 0,
+            community_count,
+            manual_count,
+            last_sync_unix,
+            auto_sync_interval_hours: interval / 3_600,
+            message: format!(
+                "В базе {community_count} весов сообщества (+{manual_count} ручных правок)"
+            ),
+        })
+    }
+
+    async fn fetch_community_weights(
+        &self,
+        catalog: &Arc<CatalogData>,
+    ) -> Result<(poe2_data::WeightOverlay, bool), AppError> {
+        let coe_entries = if let Ok(body) = self
+            .economy_client
+            .fetch_public_text(poe2_data::CRAFT_OF_EXILE_POE2_URL)
+            .await
+        {
+            let data = Arc::clone(catalog);
+            tokio::task::spawn_blocking(move || {
+                poe2_data::parse_craft_of_exile_weights(&body, &data).unwrap_or_default()
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        let mut partial = coe_entries.is_empty();
+        let mut poe2db_entries = Vec::new();
+        for &(slug, base_tag) in poe2_data::POE2DB_WEIGHT_PAGES {
+            let url = format!("https://poe2db.tw/us/{slug}");
+            match self.economy_client.fetch_public_text(&url).await {
+                Ok(html) => {
+                    let data = Arc::clone(catalog);
+                    let entries = tokio::task::spawn_blocking(move || {
+                        poe2_data::parse_poe2db_mods_view_weights(&html, &data, base_tag)
+                    })
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                    partial |= entries.is_empty();
+                    poe2db_entries.extend(entries);
+                }
+                Err(poe2_market::MarketError::Status { status: 404, .. }) => partial = true,
+                Err(_) => {
+                    partial = true;
+                    break;
+                }
+            }
+        }
+        let source = match (coe_entries.is_empty(), poe2db_entries.is_empty()) {
+            (false, false) => "craftofexile+poe2db",
+            (false, true) => "craftofexile",
+            (true, false) => "poe2db",
+            (true, true) => "",
+        };
+        Ok((
+            poe2_data::build_merged_community_weight_overlay(
+                coe_entries,
+                poe2db_entries,
+                source,
+                "1.0",
+            ),
+            partial,
+        ))
+    }
+
+    /// Synchronizes community mod spawn weights from Craft of Exile (`poec_data.json`) and
+    /// `poe2db.tw` (`ModsView` for fresh `PoE` 2 `1.0` classes), preserving all `manual_override`
+    /// rows and respecting client `.datc64` `weight == 0` bans.
+    ///
+    /// Automatic refresh waits one day after success or one hour after partial coverage.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite persistence or snapshot locking fails.
+    pub async fn sync_community_weights(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Result<WeightsSyncResponse, AppError> {
+        let _sync_guard = self.weights_sync_lock.lock().await;
+        let now = unix_now_u64();
+
+        if !force {
+            let status = self.weights_sync_status()?;
+            if status.community_count > 0
+                && status.last_sync_unix > 0
+                && now >= status.last_sync_unix
+                && now - status.last_sync_unix < status.auto_sync_interval_hours * 3_600
+            {
+                return Ok(status);
+            }
+        }
+
+        let snap = self.current_data_snapshot()?;
+        let (overlay, partial) = self.fetch_community_weights(&snap.catalog).await?;
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.apply_community_weights(&snap, &overlay, partial))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+
+    fn apply_community_weights(
+        &self,
+        snap: &RuntimeDataSnapshot,
+        overlay: &poe2_data::WeightOverlay,
+        partial: bool,
+    ) -> Result<WeightsSyncResponse, AppError> {
+        if overlay.source.is_empty() {
+            let status = self.weights_sync_status()?;
+            return Ok(WeightsSyncResponse {
+                synced: false,
+                message: "Не удалось получить веса из сети (сохранены текущие локальные веса)"
+                    .to_owned(),
+                ..status
+            });
+        }
+        if overlay.entries.is_empty() {
+            let status = self.weights_sync_status()?;
+            return Ok(WeightsSyncResponse {
+                synced: false,
+                message:
+                    "Удалённые источники не совпали с текущим каталогом (локальные веса сохранены)"
+                        .to_owned(),
+                ..status
+            });
+        }
+
+        let now = unix_now_u64();
+        let source_label = if partial {
+            format!("{} (частично)", overlay.source)
+        } else {
+            overlay.source.clone()
+        };
+        let entries_applied = overlay.entries.len();
+        let (community_count, manual_count) = {
+            let _dump_guard = self
+                .dump_lock
+                .lock()
+                .map_err(|_| AppError::Internal("dump lock poisoned".to_owned()))?;
+            let _w_guard = self
+                .weights_lock
+                .lock()
+                .map_err(|_| AppError::Internal("weights lock poisoned".to_owned()))?;
+            let active = self.current_data_snapshot()?;
+            if active.snapshot_meta.id != snap.snapshot_meta.id
+                || active.weights_hash != snap.weights_hash
+            {
+                return Err(AppError::Conflict(
+                    "Каталог или веса изменились во время загрузки. Повторите обновление."
+                        .to_owned(),
+                ));
+            }
+            let mut store = CatalogStore::open(&self.data_dir)?;
+            store.merge_weight_overlay(
+                overlay,
+                &[
+                    (
+                        WEIGHTS_LAST_SYNC_KEY,
+                        serde_json::to_string(&now.to_string())?,
+                    ),
+                    (
+                        WEIGHTS_LAST_SOURCE_KEY,
+                        serde_json::to_string(&source_label)?,
+                    ),
+                    (
+                        WEIGHTS_SNAPSHOT_KEY,
+                        serde_json::to_string(&snap.snapshot_meta.id.to_string())?,
+                    ),
+                    (WEIGHTS_PARTIAL_KEY, partial.to_string()),
+                ],
+            )?;
+            let updated_weights = Arc::new(store.load_weights(None)?);
+            let manual_cnt = updated_weights.iter().filter(|w| w.manual_override).count();
+            let comm_cnt = updated_weights.len().saturating_sub(manual_cnt);
+            let updated_weights_hash = compute_weights_hash(&updated_weights);
+            self.publish_runtime_data(|cur| RuntimeDataSnapshot {
+                revision: cur.revision,
+                price_revision: cur.price_revision,
+                snapshot_meta: cur.snapshot_meta.clone(),
+                catalog_sig: cur.catalog_sig.clone(),
+                weights_hash: updated_weights_hash,
+                catalog: Arc::clone(&cur.catalog),
+                weights: updated_weights,
+                prices: Arc::clone(&cur.prices),
+            });
+            (comm_cnt, manual_cnt)
+        };
+
+        if let Ok(status) = self.build_status() {
+            let _ = self
+                .events_tx
+                .send(SseMessage::DumpUpdated(Box::new(status)));
+        }
+
+        Ok(WeightsSyncResponse {
+            synced: true,
+            source: source_label.clone(),
+            entries_applied,
+            community_count,
+            manual_count,
+            last_sync_unix: now,
+            auto_sync_interval_hours: if partial {
+                WEIGHTS_RETRY_SECS
+            } else {
+                WEIGHTS_SYNC_TTL_SECS
+            } / 3_600,
+            message: format!(
+                "Веса обновлены ({source_label}): {entries_applied} записей ({community_count} сообщества, {manual_count} ручных)"
+            ),
+        })
+    }
+
     /// Fetches active `PoE` 2 leagues dynamically (cached in SQLite for 1 hour) from
     /// `poe.ninja` `index-state` -> public Trade2 leagues API -> offline fallback.
     /// Serialized by `leagues_fetch_lock` so concurrent cache misses never duplicate HTTP requests.
@@ -1325,6 +1579,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/weights/override", post(handle_weight_override))
         .route("/weights/export", get(handle_weights_export))
         .route("/weights/import", post(handle_weights_import))
+        .route("/weights/status", get(handle_weights_status))
+        .route("/weights/sync", post(handle_weights_sync))
         .route("/wallet", get(handle_get_wallet).put(handle_put_wallet))
         .route(
             "/wallet/scan-screenshot",
@@ -1335,6 +1591,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/market/sync", post(handle_market_sync))
         .route("/trade/preview", post(handle_trade_preview))
         .route("/solve", post(handle_solve))
+        .route("/sampling/stop", post(stop_sampling))
+        .route("/sampling/progress", get(sampling_progress))
         .route("/copilot/step", post(handle_copilot_step))
         .route("/simulator/actions", post(handle_simulator_actions))
         .route("/simulator/step", post(handle_simulator_step))
@@ -1910,6 +2168,30 @@ async fn handle_weight_override(
             manual_override: false,
         }))
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WeightsSyncResponse {
+    pub synced: bool,
+    pub source: String,
+    pub entries_applied: usize,
+    pub community_count: usize,
+    pub manual_count: usize,
+    pub last_sync_unix: u64,
+    pub auto_sync_interval_hours: u64,
+    pub message: String,
+}
+
+async fn handle_weights_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WeightsSyncResponse>, AppError> {
+    Ok(Json(state.weights_sync_status()?))
+}
+
+async fn handle_weights_sync(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WeightsSyncResponse>, AppError> {
+    Ok(Json(state.sync_community_weights(true).await?))
 }
 
 async fn handle_weights_export(
@@ -2567,6 +2849,8 @@ struct SolveResponse {
     step1_trade_listing: Option<TradeListingPreview>,
     #[serde(default)]
     step1_offer_previews: HashMap<String, OfferTradePreviewDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_entry_offers: Vec<CustomEntryOfferInput>,
     divine_to_exalted: f64,
     #[serde(default)]
     fallback_price_currencies: Vec<String>,
@@ -3439,18 +3723,94 @@ async fn prepare_solve_with_trade(
     ))
 }
 
+fn sampling_id(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-solve-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+}
+
+/// Register before queueing. A disconnected request must also stop its blocking worker.
+struct SamplingJob<'a> {
+    state: &'a AppState,
+    id: Option<String>,
+    progress: Arc<SolveProgressShared>,
+}
+
+impl<'a> SamplingJob<'a> {
+    fn new(state: &'a AppState, headers: &HeaderMap) -> Result<Self, AppError> {
+        let id = sampling_id(headers).map(str::to_owned);
+        let progress = Arc::new(SolveProgressShared::new());
+        if let Some(key) = &id {
+            let mut jobs = state
+                .sampling
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if jobs.contains_key(key) {
+                return Err(AppError::BadRequest("Этот расчёт уже запущен.".to_owned()));
+            }
+            jobs.insert(key.clone(), Arc::clone(&progress));
+        }
+        Ok(Self {
+            state,
+            id,
+            progress,
+        })
+    }
+}
+
+impl Drop for SamplingJob<'_> {
+    fn drop(&mut self) {
+        self.progress.request_stop();
+        if let Some(id) = &self.id {
+            self.state
+                .sampling
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(id);
+        }
+    }
+}
+
+fn active_sampling(state: &AppState, headers: &HeaderMap) -> Option<Arc<SolveProgressShared>> {
+    state
+        .sampling
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(sampling_id(headers)?)
+        .cloned()
+}
+
+async fn stop_sampling(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<bool> {
+    let job = active_sampling(&state, &headers);
+    if let Some(progress) = &job {
+        progress.request_stop();
+    }
+    Json(job.is_some())
+}
+
+async fn sampling_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<Option<serde_json::Value>> {
+    Json(active_sampling(&state, &headers).map(|job| {
+        let (phase, count, _, _) = job.snapshot();
+        serde_json::json!({
+            "samples": if phase == SolveProgressShared::STAGE_SAMPLING { count } else { 0 },
+            "mean_error_pct": job.sample_error_pct()
+        })
+    }))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_solve(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<SolveRequest>,
 ) -> Result<Json<SolveResponse>, AppError> {
-    let solve_id = headers
-        .get("x-solve-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(str::to_owned);
+    let job = SamplingJob::new(&state, &headers)?;
+    let solve_id = job.id.clone();
     let solve_permit = Arc::clone(&state.solve_semaphore)
         .acquire_owned()
         .await
@@ -3498,7 +3858,7 @@ async fn handle_solve(
 
     // Spawn a lightweight 200ms SSE progress ticker backed by lock-free relaxed atomics so the
     // UI displays live stage/percentage progress without any hot-path solver allocations.
-    let solve_progress = Arc::new(SolveProgressShared::new());
+    let solve_progress = Arc::clone(&job.progress);
     let progress_ticker = {
         let tx = state.events_tx.clone();
         let prog = Arc::clone(&solve_progress);
@@ -3534,6 +3894,12 @@ async fn handle_solve(
                         "strategies",
                         "Оптимизация стратегий (SSP / Pareto / Монте-Карло)…".to_owned(),
                     ),
+                    SolveProgressShared::STAGE_SAMPLING => {
+                        let error = prog.sample_error_pct().map_or_else(String::new, |e| {
+                            format!(" · оценка погрешности среднего ±{e:.1}%")
+                        });
+                        ("sampling", format!("Монте-Карло · {cur} прогонов{error}"))
+                    }
                     SolveProgressShared::STAGE_SENSITIVITY => {
                         ("sensitivity", "Проверка устойчивости к весам…".to_owned())
                     }
@@ -3744,6 +4110,8 @@ async fn handle_solve(
         &data_snap.weights,
     ));
 
+    let resolved_entry_offers = final_req.entry_offers.clone();
+
     // Publish single-slot `SolvedGraphCache` with a fresh CSPRNG `solve_id` for `<1ms`
     // `/api/copilot/step` and instant `/api/simulator/test-strategy` without rebuilding.
     let cache_solve_id = crate::portable::generate_session_token()?;
@@ -3800,6 +4168,7 @@ async fn handle_solve(
         step1_trade_browser_url,
         step1_trade_listing,
         step1_offer_previews: offer_trade_meta,
+        resolved_entry_offers,
         divine_to_exalted: final_div_rate,
         fallback_price_currencies,
         unknown_weight_tiers,
@@ -3939,10 +4308,19 @@ async fn handle_simulator_step(
 #[allow(clippy::too_many_lines)]
 async fn handle_simulator_test_strategy(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(mut req): Json<SimStrategyRequest>,
 ) -> Result<Json<SimStrategyResponse>, AppError> {
+    let job = SamplingJob::new(&state, &headers)?;
+    let progress = Arc::clone(&job.progress);
     if req.keep_base {
         req.solve_request.keep_base = true;
+    }
+    if !req.allow_essences {
+        req.solve_request.allow_essences = false;
+    }
+    if !req.allow_alloys {
+        req.solve_request.allow_alloys = false;
     }
     if !req.allow_catalysing {
         req.solve_request.allow_catalysing = false;
@@ -3982,8 +4360,17 @@ async fn handle_simulator_test_strategy(
         && solve_request_matches_cache(&req.solve_request, &cached)
     {
         let strategy_kind = req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
+        if strategy_kind == StrategyKind::BudgetSafe
+            && !cached.policies.contains_key(&strategy_kind)
+        {
+            return Err(AppError::BadRequest(
+                "Для этого расчёта нет надёжной оценки бюджета. Повторите расчёт до достижения точности.".to_owned(),
+            ));
+        }
         if cached.policies.contains_key(&strategy_kind) {
-            let batch_permit = if matches!(req.mode, SimStrategyMode::Batch { .. }) {
+            let batch_permit = if req.mode == SimStrategyMode::SingleTrace {
+                None
+            } else {
                 Some(
                     Arc::clone(&state.solve_semaphore)
                         .acquire_owned()
@@ -3992,8 +4379,6 @@ async fn handle_simulator_test_strategy(
                             AppError::ServiceUnavailable("solver semaphore closed".to_owned())
                         })?,
                 )
-            } else {
-                None
             };
             let data_dir = state.data_dir.clone();
 
@@ -4003,7 +4388,7 @@ async fn handle_simulator_test_strategy(
                     .policies
                     .get(&strategy_kind)
                     .ok_or_else(|| AppError::Internal("cached strategy missing".to_owned()))?;
-                run_strategy_simulation_cached(
+                run_strategy_simulation_cached_controlled(
                     &req,
                     &cached.final_req,
                     cached.item_class_id,
@@ -4017,6 +4402,7 @@ async fn handle_simulator_test_strategy(
                     &cached.data_snapshot.weights,
                     &cached.data_snapshot.prices,
                     &data_dir,
+                    Some(&progress),
                 )
             })
             .await
@@ -4068,7 +4454,7 @@ async fn handle_simulator_test_strategy(
 
     let resp = tokio::task::spawn_blocking(move || {
         let _permit = solve_permit;
-        run_strategy_simulation_resolved(
+        run_strategy_simulation_resolved_controlled(
             &req,
             Some((
                 prepared.best_base_id,
@@ -4079,6 +4465,7 @@ async fn handle_simulator_test_strategy(
             &data_snap.weights,
             &data_snap.prices,
             &data_dir,
+            Some(&progress),
         )
     })
     .await
@@ -5448,12 +5835,14 @@ mod trade_preview_tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             crate::catalog_bridge::SolveModReqInput {
                 mod_group: cast_fam.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
 
@@ -5545,6 +5934,45 @@ mod trade_preview_tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn partial_online_weight_update_retries_and_rejects_stale_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_weight_sync_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::initialize(dir.clone(), "tok".to_owned(), 0, None).unwrap();
+        let original = state.current_data_snapshot().unwrap();
+        let mut overlay = poe2_data::default_wand_weight_overlay();
+        overlay.entries.truncate(1);
+        overlay.entries[0].weight += 1.0;
+        let partial = state
+            .apply_community_weights(&original, &overlay, true)
+            .unwrap();
+        assert_eq!(partial.entries_applied, 1);
+        let persisted = state.weights_sync_status().unwrap();
+        assert_eq!(persisted.auto_sync_interval_hours, 1);
+        assert_eq!(persisted.last_sync_unix, partial.last_sync_unix);
+        assert!(matches!(
+            state.apply_community_weights(&original, &overlay, false),
+            Err(AppError::Conflict(_))
+        ));
+        let updated = state.current_data_snapshot().unwrap();
+        state
+            .apply_community_weights(&updated, &overlay, false)
+            .unwrap();
+        assert_eq!(
+            state
+                .weights_sync_status()
+                .unwrap()
+                .auto_sync_interval_hours,
+            24
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[allow(clippy::unwrap_used, clippy::too_many_lines)]
     fn stale_in_flight_solve_does_not_overwrite_solved_graph_cache() {
         let dir = std::env::temp_dir().join(format!(
@@ -5585,6 +6013,7 @@ mod trade_preview_tests {
             min_tier: 1,
             max_tier: 3,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
             &req,
@@ -5859,6 +6288,7 @@ mod trade_preview_tests {
             min_tier: 1,
             max_tier: 3,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
             &req,
@@ -5941,6 +6371,8 @@ mod trade_preview_tests {
             max_steps_per_run: Some(64),
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
             keep_base: false,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -5949,7 +6381,11 @@ mod trade_preview_tests {
         };
         let single_out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            handle_simulator_test_strategy(State(Arc::clone(&state)), Json(single_req)),
+            handle_simulator_test_strategy(
+                State(Arc::clone(&state)),
+                HeaderMap::new(),
+                Json(single_req),
+            ),
         )
         .await
         .unwrap()
@@ -5964,6 +6400,8 @@ mod trade_preview_tests {
             max_steps_per_run: Some(64),
             cached_solve_id: Some("solve-fresh-ram".to_owned()),
             keep_base: false,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -5972,7 +6410,8 @@ mod trade_preview_tests {
         };
         let mut batch_handle = tokio::spawn(handle_simulator_test_strategy(
             State(Arc::clone(&state)),
-            Json(batch_req),
+            HeaderMap::new(),
+            Json(batch_req.clone()),
         ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), &mut batch_handle)
@@ -5980,7 +6419,43 @@ mod trade_preview_tests {
                 .is_err(),
             "cached Batch simulator MUST wait for solve_semaphore while permit is held"
         );
+        // Stop must work even while the worker is queued behind another solve.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-solve-id", HeaderValue::from_static("queued-batch"));
+        let mut adaptive = batch_req;
+        adaptive.mode = SimStrategyMode::Adaptive;
+        adaptive.max_steps_per_run = None;
+        let task = tokio::spawn(handle_simulator_test_strategy(
+            State(Arc::clone(&state)),
+            headers.clone(),
+            Json(adaptive),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while active_sampling(&state, &headers).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(SamplingJob::new(&state, &headers).is_err());
+        assert!(
+            !stop_sampling(State(Arc::clone(&state)), HeaderMap::new())
+                .await
+                .0
+        );
+        assert!(
+            stop_sampling(State(Arc::clone(&state)), headers.clone())
+                .await
+                .0
+        );
         drop(held_permit);
+        let result = task.await.unwrap().unwrap().0.batch.unwrap();
+        assert_eq!(
+            result.sampling.unwrap().status,
+            poe2_solver::SamplingStatus::Stopped
+        );
+        assert_eq!(result.total_runs, 0);
+        assert!(active_sampling(&state, &headers).is_none());
         let batch_out = tokio::time::timeout(std::time::Duration::from_secs(10), batch_handle)
             .await
             .unwrap()

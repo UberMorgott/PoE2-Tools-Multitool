@@ -671,7 +671,8 @@ Item Level: 82\r\n\
     let limit_msg = AppError::Solver(poe2_solver::SolverError::SearchLimitReached).to_string();
     assert!(
         !limit_msg.contains("solver error:")
-            && limit_msg.contains("Лимит состояний графа исчерпан")
+            && limit_msg.contains("Недостижимость цели не доказана")
+            && !limit_msg.contains("Глубина LAO")
             && limit_msg != unreach_msg,
         "expected distinct Russian SolverError::SearchLimitReached, got: {limit_msg}"
     );
@@ -2974,6 +2975,19 @@ async fn round4_p1_2_simulator_rejects_out_of_range_rolls_and_duplicate_specials
     ];
 
     for (label, item) in invalid_cases {
+        if label == "two Fractured affixes" {
+            let response = client
+                .post(format!("{base}/api/simulator/actions"))
+                .header("X-Session-Token", &token)
+                .json(
+                    &json!({"item_class": "Wand", "base_id": base_id, "ilvl": 82,
+                    "rule_profile": "Patch10", "current_item": item}),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+        }
         let r_act = client
             .post(format!("{base}/api/simulator/actions"))
             .header("X-Session-Token", &token)
@@ -2982,6 +2996,7 @@ async fn round4_p1_2_simulator_rejects_out_of_range_rolls_and_duplicate_specials
                 "base_id": base_id,
                 "ilvl": 82,
                 "allow_astrids_creativity": true,
+                "rule_profile": "Patch05",
                 "current_item": item
             }))
             .send()
@@ -3001,6 +3016,7 @@ async fn round4_p1_2_simulator_rejects_out_of_range_rolls_and_duplicate_specials
                 "base_id": base_id,
                 "ilvl": 82,
                 "allow_astrids_creativity": true,
+                "rule_profile": "Patch05",
                 "current_item": item,
                 "action_id": "exalt",
                 "seed": 1

@@ -45,7 +45,7 @@ struct ErrorBody {
 fn format_solver_error(err: &poe2_solver::SolverError) -> String {
     match err {
         poe2_solver::SolverError::GoalUnreachable => "Не удалось найти путь крафта до цели при текущих ограничениях (цель недостижима на выбранной базе при текущих правилах и доступных инструментах).".to_owned(),
-        poe2_solver::SolverError::SearchLimitReached => "Лимит состояний графа исчерпан — цель не найдена в пределах лимита, увеличьте лимит поиска («Глубина LAO*»).".to_owned(),
+        poe2_solver::SolverError::SearchLimitReached => "Поиск не нашёл маршрут, который учитывает все исходы крафта. Недостижимость цели не доказана.".to_owned(),
         poe2_solver::SolverError::InvalidInput(msg) => {
             let reason = match *msg {
                 "craft pool has no mod families" => "в каталоге жезлов нет доступных семейств модов",

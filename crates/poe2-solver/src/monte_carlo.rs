@@ -1,4 +1,7 @@
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::wand_craft::SolveProgressShared;
 
 use crate::desecration::{
     DesecrationScratch, desecration_action_entropic_probs_ranked,
@@ -6,9 +9,126 @@ use crate::desecration::{
 };
 use crate::graph::{ACTION_NONE, ACTION_SALVAGE, ActionKind, CraftGraph, Outcome};
 
+const BATCH: usize = 128;
+const MIN_SAMPLES: usize = 1024;
+const Z: f64 = 1.96;
+const BUDGET_ERROR_PP: f64 = 2.0;
+
+/// The largest Wilson half-width is at p = 1/2. Compare every candidate on
+/// this same seed prefix, even when estimating its mean needs more trials.
+pub(crate) fn budget_comparison_runs() -> usize {
+    ((50.0 * Z / BUDGET_ERROR_PP).powi(2).ceil() as usize).next_multiple_of(BATCH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SamplingStatus {
+    Running,
+    Converged,
+    Stopped,
+    Censored,
+    Memory,
+}
+
+/// Approximate precision at the latest batch boundary, not a confidence sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SamplingReport {
+    pub status: SamplingStatus,
+    pub mean_error_pct: Option<f64>,
+    pub budget_error_pp: Option<f64>,
+}
+
+impl SamplingReport {
+    #[must_use]
+    pub fn finished(self) -> bool {
+        self.status != SamplingStatus::Running
+    }
+}
+
+/// Welford moments and budget hits over independent, globally indexed trials.
+#[derive(Default)]
+pub struct SamplingStats {
+    n: usize,
+    hits: usize,
+    mean: f64,
+    m2: f64,
+    censored: usize,
+}
+
+impl SamplingStats {
+    /// Leave room for the graph and for geometric buffer growth between batches.
+    #[must_use]
+    pub fn fits_memory(samples: usize, max_memory_bytes: usize) -> bool {
+        let allowance = if max_memory_bytes == 0 {
+            1 << 30
+        } else {
+            max_memory_bytes
+        };
+        samples.saturating_mul(2 * (size_of::<f64>() + 2)) <= allowance / 16
+    }
+
+    pub fn push(&mut self, cost: f64, in_budget: bool) {
+        if !cost.is_finite() {
+            self.censored += 1;
+            return;
+        }
+        self.n += 1;
+        self.hits += usize::from(in_budget);
+        let delta = cost - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (cost - self.mean);
+    }
+
+    #[must_use]
+    pub fn report(&self, has_budget: bool, stopped: bool) -> SamplingReport {
+        let n = self.n as f64;
+        let usable =
+            self.censored == 0 && self.n > 1 && self.mean.is_finite() && self.m2.is_finite();
+        let half = usable.then(|| Z * (self.m2.max(0.0) / (n * (n - 1.0))).sqrt());
+        let mean_error_pct = half.and_then(|h| {
+            if h == 0.0 {
+                Some(0.0)
+            } else {
+                let pct = 100.0 * h / self.mean.abs();
+                pct.is_finite().then_some(pct)
+            }
+        });
+        // Wilson half-width in percentage points, also valid at zero or all hits.
+        let budget_error_pp = (usable && has_budget).then(|| {
+            let p = self.hits as f64 / n;
+            100.0 * Z * (n * p * (1.0 - p) + Z * Z / 4.0).sqrt() / (n + Z * Z)
+        });
+        let status = if self.censored > 0
+            && self.n > 0
+            && self.n + self.censored < MIN_SAMPLES
+            && !stopped
+        {
+            SamplingStatus::Running
+        } else if self.censored > 0 || !self.mean.is_finite() || !self.m2.is_finite() {
+            SamplingStatus::Censored
+        } else if stopped {
+            SamplingStatus::Stopped
+        } else if self.n >= MIN_SAMPLES
+            && half.is_some_and(|h| h <= (0.03 * self.mean.abs()).max(0.001))
+            && (!has_budget || self.n >= budget_comparison_runs())
+            && budget_error_pp.is_none_or(|pp| pp <= BUDGET_ERROR_PP)
+        {
+            SamplingStatus::Converged
+        } else {
+            SamplingStatus::Running
+        };
+        SamplingReport {
+            status,
+            mean_error_pct,
+            budget_error_pp,
+        }
+    }
+}
+
 /// Pre-allocated Monte Carlo rollout scratch buffer (reusable with **0 heap allocations**).
 #[derive(Clone, Debug)]
 pub struct McScratch {
+    pub(crate) budget_rank: Option<(f64, f64, f64)>,
+    pub max_memory_bytes: usize,
     pub costs: Vec<f64>,
     pub within_budget_flags: Vec<u8>,
     pub hit_step_limit: Vec<u8>,
@@ -24,6 +144,8 @@ impl McScratch {
     #[must_use]
     pub fn with_capacity(max_rollouts: usize) -> Self {
         Self {
+            budget_rank: None,
+            max_memory_bytes: 0,
             costs: vec![0.0; max_rollouts],
             within_budget_flags: vec![0; max_rollouts],
             hit_step_limit: vec![0; max_rollouts],
@@ -38,6 +160,8 @@ impl McScratch {
     #[must_use]
     pub fn for_graph(max_rollouts: usize, graph: &CraftGraph) -> Self {
         Self {
+            budget_rank: None,
+            max_memory_bytes: 0,
             costs: vec![0.0; max_rollouts],
             within_budget_flags: vec![0; max_rollouts],
             hit_step_limit: vec![0; max_rollouts],
@@ -54,8 +178,9 @@ impl McScratch {
 }
 
 /// Summary statistics from [`run_monte_carlo`] (pure `Copy`, zero heap allocations).
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Debug, Default)]
 pub struct McSummary {
+    pub sampling: Option<SamplingReport>,
     /// Number of rollouts that actually reached `GOAL` within `max_steps_per_rollout`.
     pub rollouts_completed: usize,
     /// Number of rollouts truncated at `max_steps_per_rollout` (or hitting invalid/dead action).
@@ -190,25 +315,46 @@ pub fn run_monte_carlo_with_theta(
     pool: &rayon::ThreadPool,
     mc_scratch: &mut McScratch,
 ) -> McSummary {
+    sample_policy(
+        graph,
+        policy,
+        values,
+        tie_ranks,
+        entropic_theta,
+        Some(num_rollouts),
+        base_seed,
+        budget,
+        pool,
+        mc_scratch,
+        None,
+    )
+}
+
+/// `None` requests adaptive sampling. Only the coordinator may grow storage between batches.
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn sample_policy(
+    graph: &CraftGraph,
+    policy: &[u32],
+    values: &[f64],
+    tie_ranks: Option<&[u32]>,
+    entropic_theta: Option<f64>,
+    requested: Option<usize>,
+    base_seed: u64,
+    budget: f64,
+    pool: &rayon::ThreadPool,
+    mc_scratch: &mut McScratch,
+    progress: Option<&SolveProgressShared>,
+) -> McSummary {
     let n_states = graph.num_states();
-    if num_rollouts == 0
+    mc_scratch.budget_rank = None;
+    if requested.is_some_and(|n| n == 0 || mc_scratch.capacity() == 0)
         || n_states == 0
         || policy.len() < n_states
         || values.len() < n_states
         || tie_ranks.is_some_and(|r| r.len() < n_states)
     {
-        return McSummary {
-            rollouts_completed: 0,
-            rollouts_hit_step_limit: 0,
-            mean: 0.0,
-            p10: 0.0,
-            p50: 0.0,
-            p75: 0.0,
-            p90: 0.0,
-            p99: 0.0,
-            cvar_90: 0.0,
-            prob_within_budget: 0.0,
-        };
+        return McSummary::default();
     }
 
     // Precompute exact stopping thresholds for any policy state using `DesecrationChoose3Echo`.
@@ -276,11 +422,7 @@ pub fn run_monte_carlo_with_theta(
         }
     }
 
-    let n_rollouts = num_rollouts.min(mc_scratch.capacity());
     let max_steps = mc_scratch.max_steps_per_rollout;
-    let costs = &mut mc_scratch.costs[..n_rollouts];
-    let within_flags = &mut mc_scratch.within_budget_flags[..n_rollouts];
-    let truncated = &mut mc_scratch.hit_step_limit[..n_rollouts];
     let echo_thresholds: &[f64] = if has_echo_in_policy {
         &mc_scratch.echo_thresholds[..n_states]
     } else {
@@ -288,36 +430,102 @@ pub fn run_monte_carlo_with_theta(
     };
 
     let num_threads = pool.current_num_threads().max(1);
-    let chunk_size = n_rollouts.div_ceil(num_threads).max(1);
-
-    pool.install(|| {
-        costs
-            .par_chunks_mut(chunk_size)
-            .zip(within_flags.par_chunks_mut(chunk_size))
-            .zip(truncated.par_chunks_mut(chunk_size))
-            .enumerate()
-            .for_each(|(chunk_idx, ((cost_chunk, budget_chunk), trunc_chunk))| {
-                let base_idx = chunk_idx * chunk_size;
-                for offset in 0..cost_chunk.len() {
-                    let rollout_idx = (base_idx + offset) as u64;
-                    let (c, stayed_in_budget, hit_limit) = simulate_single_rollout(
-                        graph,
-                        policy,
-                        values,
-                        tie_ranks,
-                        echo_thresholds,
-                        base_seed,
-                        rollout_idx,
-                        budget,
-                        max_steps,
-                    );
-                    cost_chunk[offset] = if hit_limit { f64::INFINITY } else { c };
-                    budget_chunk[offset] = u8::from(!hit_limit && stayed_in_budget);
-                    trunc_chunk[offset] = u8::from(hit_limit);
+    let mut n_rollouts = 0;
+    let mut stats = SamplingStats::default();
+    // Submit once. Repeated external submissions can allocate Rayon injector blocks.
+    let sampling = pool.install(|| {
+        loop {
+            let count = requested.map_or(BATCH, |n| n.min(mc_scratch.costs.len()));
+            let end = n_rollouts + count;
+            if requested.is_none() && !SamplingStats::fits_memory(end, mc_scratch.max_memory_bytes)
+            {
+                break Some(SamplingReport {
+                    status: SamplingStatus::Memory,
+                    ..stats.report(budget.is_finite(), false)
+                });
+            }
+            if end > mc_scratch.costs.len() {
+                let extra = end - mc_scratch.costs.len();
+                if mc_scratch.costs.try_reserve(extra).is_err()
+                    || mc_scratch.within_budget_flags.try_reserve(extra).is_err()
+                    || mc_scratch.hit_step_limit.try_reserve(extra).is_err()
+                {
+                    break Some(SamplingReport {
+                        status: SamplingStatus::Memory,
+                        ..stats.report(budget.is_finite(), false)
+                    });
                 }
-            });
-    });
+                mc_scratch.costs.resize(end, 0.0);
+                mc_scratch.within_budget_flags.resize(end, 0);
+                mc_scratch.hit_step_limit.resize(end, 0);
+            }
+            let costs = &mut mc_scratch.costs[n_rollouts..end];
+            let within_flags = &mut mc_scratch.within_budget_flags[n_rollouts..end];
+            let truncated = &mut mc_scratch.hit_step_limit[n_rollouts..end];
+            let chunk_size = count.div_ceil(num_threads).max(1);
 
+            let interrupt = progress;
+            if interrupt.is_some_and(SolveProgressShared::stop_requested) {
+                break Some(stats.report(budget.is_finite(), true));
+            }
+            costs
+                .par_chunks_mut(chunk_size)
+                .zip(within_flags.par_chunks_mut(chunk_size))
+                .zip(truncated.par_chunks_mut(chunk_size))
+                .enumerate()
+                .for_each(|(chunk_idx, ((cost_chunk, budget_chunk), trunc_chunk))| {
+                    let base_idx = n_rollouts + chunk_idx * chunk_size;
+                    for offset in 0..cost_chunk.len() {
+                        let rollout_idx = (base_idx + offset) as u64;
+                        let (c, stayed_in_budget, hit_limit) = simulate_single_rollout(
+                            graph,
+                            policy,
+                            values,
+                            tie_ranks,
+                            echo_thresholds,
+                            base_seed,
+                            rollout_idx,
+                            budget,
+                            max_steps,
+                            interrupt,
+                        );
+                        cost_chunk[offset] = if hit_limit { f64::INFINITY } else { c };
+                        budget_chunk[offset] = u8::from(!hit_limit && stayed_in_budget);
+                        trunc_chunk[offset] = u8::from(hit_limit);
+                    }
+                });
+            // Discard the whole interrupted batch to avoid favouring short, cheap runs.
+            if interrupt.is_some_and(SolveProgressShared::stop_requested) {
+                break Some(stats.report(budget.is_finite(), true));
+            }
+            n_rollouts = end;
+            if requested.is_some() {
+                break None;
+            }
+            for (&cost, &within) in costs.iter().zip(within_flags.iter()) {
+                stats.push(cost, within != 0);
+            }
+            let report = stats.report(
+                budget.is_finite(),
+                progress.is_some_and(SolveProgressShared::stop_requested),
+            );
+            if let Some(p) = progress {
+                p.record_samples(n_rollouts, &report);
+            }
+            if report.finished() {
+                break Some(report);
+            }
+        }
+    });
+    if n_rollouts == 0 {
+        return McSummary {
+            sampling,
+            ..McSummary::default()
+        };
+    }
+    let costs = &mut mc_scratch.costs[..n_rollouts];
+    let within_flags = &mc_scratch.within_budget_flags[..n_rollouts];
+    let truncated = &mc_scratch.hit_step_limit[..n_rollouts];
     let mut completed_sum = 0.0f64;
     let mut completed_count = 0usize;
     let mut within_budget = 0usize;
@@ -335,6 +543,21 @@ pub fn run_monte_carlo_with_theta(
         }
     }
 
+    if requested.is_none() && budget.is_finite() && n_rollouts >= budget_comparison_runs() {
+        let n = budget_comparison_runs();
+        let hits = within_flags[..n]
+            .iter()
+            .map(|&flag| usize::from(flag))
+            .sum::<usize>();
+        let prefix = &mut costs[..n];
+        prefix.sort_unstable_by(f64::total_cmp);
+        let tail = &prefix[n * 9 / 10..];
+        mc_scratch.budget_rank = Some((
+            hits as f64 / n as f64,
+            tail.iter().sum::<f64>() / tail.len() as f64,
+            quantile_sorted(prefix, 0.90),
+        ));
+    }
     // Strictly in-place sort (zero heap allocations). Censored `+inf` runs sort to the top tail.
     costs.sort_unstable_by(f64::total_cmp);
 
@@ -350,12 +573,13 @@ pub fn run_monte_carlo_with_theta(
     let p99 = quantile_sorted(costs, 0.99);
 
     let tail_start = ((n_rollouts as f64) * 0.90).floor() as usize;
-    let tail_start = tail_start.min(n_rollouts - 1);
+    let tail_start = tail_start.min(n_rollouts.saturating_sub(1));
     let tail = &costs[tail_start..];
     let tail_sum: f64 = tail.iter().copied().sum();
     let cvar_90 = tail_sum / (tail.len() as f64);
 
     McSummary {
+        sampling,
         rollouts_completed: completed_count,
         rollouts_hit_step_limit: hit_limit_count,
         mean,
@@ -381,13 +605,17 @@ fn simulate_single_rollout(
     rollout_idx: u64,
     budget: f64,
     max_steps: u32,
+    interrupt: Option<&SolveProgressShared>,
 ) -> (f64, bool, bool) {
     let mut rng = SplitMix64::from_seed_and_index(base_seed, rollout_idx);
     let mut state = graph.start_state as usize;
     let mut total_cost = 0.0f64;
     let mut stayed_within_budget = budget >= -1e-12;
 
-    for _ in 0..max_steps {
+    for step in 0..max_steps {
+        if step % 1024 == 0 && interrupt.is_some_and(SolveProgressShared::stop_requested) {
+            return (0.0, false, false);
+        }
         if graph.is_goal[state] {
             return (total_cost, stayed_within_budget, false);
         }
@@ -756,4 +984,28 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     }
     let idx = (((n - 1) as f64) * q).round() as usize;
     sorted[idx.min(n - 1)]
+}
+
+#[test]
+fn adaptive_precision_handles_long_tails_and_incomplete_trials() {
+    let mut stats = SamplingStats::default();
+    for i in 0..150_000 {
+        stats.push(if i % 32 == 0 { 100.0 } else { 0.0 }, i % 2 == 0);
+        if i == 32_767 {
+            assert_eq!(stats.report(true, false).status, SamplingStatus::Running);
+        }
+    }
+    assert_eq!(stats.report(true, false).status, SamplingStatus::Converged);
+    assert!(!SamplingStats::fits_memory(usize::MAX, 0));
+    let mut stats = SamplingStats::default();
+    stats.push(f64::INFINITY, false);
+    for _ in 1..MIN_SAMPLES {
+        stats.push(0.0, true);
+    }
+    let partial = stats.report(true, false);
+    assert_eq!(partial.status, SamplingStatus::Censored);
+    assert_eq!(
+        (partial.mean_error_pct, partial.budget_error_pp),
+        (None, None)
+    );
 }

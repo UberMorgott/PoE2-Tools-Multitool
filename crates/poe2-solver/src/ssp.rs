@@ -1085,16 +1085,18 @@ fn evaluate_policy_bicgstab(
     let scc_slice = &scratch.policy_scc_nodes[ps_start..ps_end];
     let rank_vals: &[f64] = &scratch.prev_values;
 
-    // BiCGSTAB with up to 6 restarts: warm start -> continue -> cold start (escapes huge stale
-    // previous-policy warm starts) -> deterministic perturbed shadow vector (breaks symmetric
-    // orthogonal breakdowns).
+    // BiCGSTAB with up to 6 restarts: warm start -> iterative-refinement polish on true residual
+    // -> cold start (escapes huge stale previous-policy warm starts) -> deterministic perturbed
+    // shadow vector (breaks symmetric orthogonal breakdowns).
     let mut solved = false;
+    let mut last_hit_recursive_tol = false;
     for restart in 0..6u8 {
-        if restart == 2 || restart == 4 {
+        if (restart == 2 || restart == 4) && !last_hit_recursive_tol {
             for &u_u32 in scc_slice {
                 scratch.bicg_x[u_u32 as usize] = 0.0;
             }
         }
+        last_hit_recursive_tol = false;
         if !apply_policy_operator(
             graph,
             scc_slice,
@@ -1132,182 +1134,198 @@ fn evaluate_policy_bicgstab(
                 max_r = r.abs();
             }
         }
-        if init_ok || (b_inf == 0.0 && max_r == 0.0) {
-            solved = true;
-            break;
-        }
+        let mut inner_converged = init_ok || (b_inf == 0.0 && max_r == 0.0);
 
         let mut rho_prev = 1.0f64;
         let mut alpha = 1.0f64;
         let mut omega = 1.0f64;
 
-        for _iter in 0..400u32 {
-            let mut rho = 0.0f64;
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                rho += scratch.bicg_r0[s] * scratch.residual[s];
-            }
-            if !rho.is_finite() || rho.abs() <= 1e-300 {
-                break;
-            }
-            let beta = (rho / rho_prev) * (alpha / omega);
-            if !beta.is_finite() {
-                break;
-            }
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                scratch.bicg_p[s] =
-                    scratch.residual[s] + beta * (scratch.bicg_p[s] - omega * scratch.bicg_v[s]);
-            }
-
-            if !apply_policy_operator(
-                graph,
-                scc_slice,
-                &scratch.reachable,
-                &scratch.policy,
-                rank_vals,
-                &scratch.dist,
-                &scratch.policy_desec_offsets,
-                &scratch.policy_desec_probs,
-                &scratch.bicg_p,
-                &mut scratch.bicg_v,
-                &mut scratch.desecration,
-            ) {
-                return false;
-            }
-
-            let mut denom = 0.0f64;
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                denom += scratch.bicg_r0[s] * scratch.bicg_v[s];
-            }
-            if !denom.is_finite() || denom.abs() <= 1e-300 {
-                break;
-            }
-            alpha = rho / denom;
-            if !alpha.is_finite() {
-                break;
-            }
-
-            let mut half_ok = true;
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                let sv = scratch.residual[s] - alpha * scratch.bicg_v[s];
-                scratch.next_residual[s] = sv;
-                let cand_x = (scratch.bicg_x[s] + alpha * scratch.bicg_p[s]).abs();
-                let tol_s = (1e-11 * b_inf).max(16.0 * f64::EPSILON * cand_x);
-                if sv.abs() > tol_s || (b_inf > 0.0 && sv.abs() > 1e-4 * b_inf) {
-                    half_ok = false;
-                }
-            }
-            if half_ok {
+        if !inner_converged {
+            for _iter in 0..400u32 {
+                let mut rho = 0.0f64;
                 for &u_u32 in scc_slice {
                     let s = u_u32 as usize;
-                    scratch.bicg_x[s] += alpha * scratch.bicg_p[s];
+                    rho += scratch.bicg_r0[s] * scratch.residual[s];
                 }
-                solved = true;
-                break;
-            }
+                if !rho.is_finite() || rho.abs() <= 1e-300 {
+                    break;
+                }
+                let beta = (rho / rho_prev) * (alpha / omega);
+                if !beta.is_finite() {
+                    break;
+                }
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    scratch.bicg_p[s] = scratch.residual[s]
+                        + beta * (scratch.bicg_p[s] - omega * scratch.bicg_v[s]);
+                }
 
-            if !apply_policy_operator(
-                graph,
-                scc_slice,
-                &scratch.reachable,
-                &scratch.policy,
-                rank_vals,
-                &scratch.dist,
-                &scratch.policy_desec_offsets,
-                &scratch.policy_desec_probs,
-                &scratch.next_residual,
-                &mut scratch.bicg_t,
-                &mut scratch.desecration,
-            ) {
-                return false;
-            }
+                if !apply_policy_operator(
+                    graph,
+                    scc_slice,
+                    &scratch.reachable,
+                    &scratch.policy,
+                    rank_vals,
+                    &scratch.dist,
+                    &scratch.policy_desec_offsets,
+                    &scratch.policy_desec_probs,
+                    &scratch.bicg_p,
+                    &mut scratch.bicg_v,
+                    &mut scratch.desecration,
+                ) {
+                    return false;
+                }
 
-            let mut tt = 0.0f64;
-            let mut ts = 0.0f64;
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                let tv = scratch.bicg_t[s];
-                tt += tv * tv;
-                ts += tv * scratch.next_residual[s];
-            }
-            if !tt.is_finite() || tt <= 1e-300 {
-                break;
-            }
-            omega = ts / tt;
-            if !omega.is_finite() || omega.abs() <= 1e-300 {
-                break;
-            }
+                let mut denom = 0.0f64;
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    denom += scratch.bicg_r0[s] * scratch.bicg_v[s];
+                }
+                if !denom.is_finite() || denom.abs() <= 1e-300 {
+                    break;
+                }
+                alpha = rho / denom;
+                if !alpha.is_finite() {
+                    break;
+                }
 
-            let mut step_ok = true;
-            for &u_u32 in scc_slice {
-                let s = u_u32 as usize;
-                let new_x = scratch.bicg_x[s]
-                    + alpha * scratch.bicg_p[s]
-                    + omega * scratch.next_residual[s];
-                let new_r = scratch.next_residual[s] - omega * scratch.bicg_t[s];
-                scratch.bicg_x[s] = new_x;
-                scratch.residual[s] = new_r;
-                let tol_s = (1e-11 * b_inf).max(16.0 * f64::EPSILON * new_x.abs());
-                if new_r.abs() > tol_s || (b_inf > 0.0 && new_r.abs() > 1e-4 * b_inf) {
-                    step_ok = false;
+                let mut half_ok = true;
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    let sv = scratch.residual[s] - alpha * scratch.bicg_v[s];
+                    scratch.next_residual[s] = sv;
+                    let cand_x = (scratch.bicg_x[s] + alpha * scratch.bicg_p[s]).abs();
+                    let tol_s = (1e-11 * b_inf).max(16.0 * f64::EPSILON * cand_x);
+                    if sv.abs() > tol_s || (b_inf > 0.0 && sv.abs() > 1e-4 * b_inf) {
+                        half_ok = false;
+                    }
+                }
+                if half_ok {
+                    for &u_u32 in scc_slice {
+                        let s = u_u32 as usize;
+                        scratch.bicg_x[s] += alpha * scratch.bicg_p[s];
+                    }
+                    inner_converged = true;
+                    break;
+                }
+
+                if !apply_policy_operator(
+                    graph,
+                    scc_slice,
+                    &scratch.reachable,
+                    &scratch.policy,
+                    rank_vals,
+                    &scratch.dist,
+                    &scratch.policy_desec_offsets,
+                    &scratch.policy_desec_probs,
+                    &scratch.next_residual,
+                    &mut scratch.bicg_t,
+                    &mut scratch.desecration,
+                ) {
+                    return false;
+                }
+
+                let mut tt = 0.0f64;
+                let mut ts = 0.0f64;
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    let tv = scratch.bicg_t[s];
+                    tt += tv * tv;
+                    ts += tv * scratch.next_residual[s];
+                }
+                if !tt.is_finite() || tt <= 1e-300 {
+                    break;
+                }
+                omega = ts / tt;
+                if !omega.is_finite() || omega.abs() <= 1e-300 {
+                    break;
+                }
+
+                let mut step_ok = true;
+                for &u_u32 in scc_slice {
+                    let s = u_u32 as usize;
+                    let new_x = scratch.bicg_x[s]
+                        + alpha * scratch.bicg_p[s]
+                        + omega * scratch.next_residual[s];
+                    let new_r = scratch.next_residual[s] - omega * scratch.bicg_t[s];
+                    scratch.bicg_x[s] = new_x;
+                    scratch.residual[s] = new_r;
+                    let tol_s = (1e-11 * b_inf).max(16.0 * f64::EPSILON * new_x.abs());
+                    if new_r.abs() > tol_s || (b_inf > 0.0 && new_r.abs() > 1e-4 * b_inf) {
+                        step_ok = false;
+                    }
+                }
+                rho_prev = rho;
+
+                // Backward-stable residual bound: step-cost scale `1e-11 * b_inf` plus IEEE-754
+                // rounding floor `16 * eps * |x_s|` (capped at `1e-4 * b_inf` so transient spikes
+                // never prematurely accept an unconverged iterate).
+                if step_ok {
+                    inner_converged = true;
+                    break;
                 }
             }
-            rho_prev = rho;
+        }
 
-            // Backward-stable residual bound: step-cost scale `1e-11 * b_inf` plus IEEE-754
-            // rounding floor `16 * eps * |x_s|` (capped at `1e-4 * b_inf` so transient spikes
-            // never prematurely accept an unconverged iterate).
-            if step_ok {
-                solved = true;
+        if !inner_converged {
+            continue;
+        }
+
+        // Verify finite values (plus non-negativity when all step costs are non-negative)
+        // and re-check the true Bellman residual INSIDE the restart loop so recursive-residual
+        // drift triggers a warm iterative-refinement pass instead of aborting BiCGSTAB.
+        let mut bounds_ok = true;
+        for &u_u32 in scc_slice {
+            let s = u_u32 as usize;
+            let xv = scratch.bicg_x[s];
+            if !xv.is_finite() || (!allow_negative && xv < -1e-6 * b_inf) {
+                bounds_ok = false;
+                break;
+            }
+            if !allow_negative && xv < 0.0 {
+                scratch.bicg_x[s] = 0.0;
+            }
+        }
+        if !bounds_ok {
+            for &u_u32 in scc_slice {
+                scratch.bicg_x[u_u32 as usize] = 0.0;
+            }
+            continue;
+        }
+        if !apply_policy_operator(
+            graph,
+            scc_slice,
+            &scratch.reachable,
+            &scratch.policy,
+            rank_vals,
+            &scratch.dist,
+            &scratch.policy_desec_offsets,
+            &scratch.policy_desec_probs,
+            &scratch.bicg_x,
+            &mut scratch.bicg_v,
+            &mut scratch.desecration,
+        ) {
+            return false;
+        }
+        let mut true_ok = true;
+        for &u_u32 in scc_slice {
+            let s = u_u32 as usize;
+            let resid = (scratch.bicg_rhs[s] - scratch.bicg_v[s]).abs();
+            let tol_s = (1e-8 * b_inf).max(256.0 * f64::EPSILON * scratch.bicg_x[s].abs());
+            if resid > tol_s || (b_inf > 0.0 && resid > 1e-3 * b_inf) {
+                true_ok = false;
                 break;
             }
         }
-        if solved {
+        if true_ok {
+            solved = true;
             break;
         }
+        last_hit_recursive_tol = true;
     }
 
     if !solved {
         return false;
-    }
-
-    // Verify finite values (plus non-negativity when all step costs are non-negative)
-    // and re-check the true Bellman residual.
-    for &u_u32 in scc_slice {
-        let s = u_u32 as usize;
-        let xv = scratch.bicg_x[s];
-        if !xv.is_finite() || (!allow_negative && xv < -1e-6 * b_inf) {
-            return false;
-        }
-        if !allow_negative && xv < 0.0 {
-            scratch.bicg_x[s] = 0.0;
-        }
-    }
-    if !apply_policy_operator(
-        graph,
-        scc_slice,
-        &scratch.reachable,
-        &scratch.policy,
-        rank_vals,
-        &scratch.dist,
-        &scratch.policy_desec_offsets,
-        &scratch.policy_desec_probs,
-        &scratch.bicg_x,
-        &mut scratch.bicg_v,
-        &mut scratch.desecration,
-    ) {
-        return false;
-    }
-    for &u_u32 in scc_slice {
-        let s = u_u32 as usize;
-        let resid = (scratch.bicg_rhs[s] - scratch.bicg_v[s]).abs();
-        let tol_s = (1e-8 * b_inf).max(256.0 * f64::EPSILON * scratch.bicg_x[s].abs());
-        if resid > tol_s || (b_inf > 0.0 && resid > 1e-3 * b_inf) {
-            return false;
-        }
     }
 
     for &u_u32 in scc_slice {

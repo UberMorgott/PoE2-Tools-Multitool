@@ -10,7 +10,7 @@ publish = false
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile"] }
 oozextract = "0.5"
 png = "0.18"
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde.workspace = true
 serde_json = "1.0"
 sha2 = "0.11"

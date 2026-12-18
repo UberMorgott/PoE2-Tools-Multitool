@@ -1,11 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { api, formatCost, formatDivShort, formatLabel } from '../api';
+import { api, formatCost, formatDivShort, formatLabel, makeSolveId } from '../api';
+import {
+  formatCurrencyTooltip,
+  resolveActionIconTooltips,
+  type CurrencyTooltipInfo,
+} from '../currencyTooltips';
 import { deduplicateStrategies } from '../modSearch';
+import { findEntryOfferById, isMarketPurchaseStep, isWhiteBasePlanStep } from '../sessionPersistence';
 import type {
   AffixSpecial,
   CurrentItemInput,
+  CustomEntryOfferInput,
   ModLangMode,
+  PlanStep,
   Rarity,
   SimActionDto,
   SimActionsRequest,
@@ -246,10 +254,55 @@ function baseById(baseId: number | null | undefined): WandBaseDto | null {
   return props.catalog.bases[0] ?? null;
 }
 
+const selectedStrategy = computed(() => {
+  const list = props.solveResult?.report.strategies ?? [];
+  return (
+    list.find((s) => s.kind === props.activeStrategyKind) ??
+    list.find((s) => s.kind === 'Cheapest') ??
+    list[0] ??
+    null
+  );
+});
+
+const selectedStrategyStep1 = computed(
+  () => selectedStrategy.value?.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null,
+);
+
+function matchedStrategyStartOffer(): CustomEntryOfferInput | null {
+  const st = selectedStrategyStep1.value;
+  if (!st || isWhiteBasePlanStep(st) || !st.entry_offer_id) return null;
+  return findEntryOfferById(st.entry_offer_id, props.solveResult, props.solveRequest);
+}
+
+function isNonWhiteTradeLotStep(step: PlanStep | null | undefined): boolean {
+  if (!step || isWhiteBasePlanStep(step)) return false;
+  return (
+    step.action_id.startsWith('buy_partial_base') ||
+    step.action_id.startsWith('buy_finished_item') ||
+    isMarketPurchaseStep(step)
+  );
+}
+
+function resolveBaseIdFromName(baseName: string | null | undefined): number | null {
+  if (!baseName) return null;
+  const low = baseName.toLowerCase();
+  const found = props.catalog.bases.find(
+    (b) => b.name_en.toLowerCase() === low || b.name_ru.toLowerCase() === low || b.id === baseName,
+  );
+  return found?.base_id ?? null;
+}
+
+function strategyStartsFromCurrentItem(): boolean {
+  return Boolean(props.solveRequest?.current_item) && !isMarketPurchaseStep(selectedStrategyStep1.value);
+}
+
 function defaultBaseId(): number {
+  const offerBaseId = resolveBaseIdFromName(matchedStrategyStartOffer()?.base_name);
+  const useCurrent = strategyStartsFromCurrentItem();
   const candidates = [
+    offerBaseId,
+    useCurrent ? props.solveRequest?.current_item?.base_id : null,
     props.solveResult?.best_base_id,
-    props.solveRequest?.current_item?.base_id,
     props.solveRequest?.allowed_base_ids?.[0],
     props.catalog.bases[0]?.base_id,
   ];
@@ -262,8 +315,11 @@ function defaultBaseId(): number {
 }
 
 function defaultIlvl(): number {
+  const offerIlvl = matchedStrategyStartOffer()?.ilvl;
+  const useCurrent = strategyStartsFromCurrentItem();
   const candidate =
-    props.solveRequest?.current_item?.ilvl ??
+    offerIlvl ??
+    (useCurrent ? props.solveRequest?.current_item?.ilvl : null) ??
     props.solveResult?.auto_ilvl_chosen ??
     props.solveRequest?.ilvl ??
     82;
@@ -316,6 +372,63 @@ const sandboxSortedAffixes = computed(() => sortedAffixes(affixLines.value));
 const sandboxPrefixCount = computed(() => countBySlot(affixLines.value, 'Prefix'));
 const sandboxSuffixCount = computed(() => countBySlot(affixLines.value, 'Suffix'));
 
+const currencyTooltipOpts = computed(() => ({
+  currencies: props.catalog.currencies,
+  families: props.catalog.families,
+  lang: props.lang,
+  divRate: activeSandboxDivRate.value,
+  itemClassId: props.solveResult?.item_class_id ?? props.catalog.item_class_id,
+  currencySlugs: props.solveResult?.currency_slugs,
+}));
+
+function simActionIconTip(
+  actionId: string | null | undefined,
+  icons: readonly string[],
+  idx: number,
+): CurrencyTooltipInfo | null {
+  return (
+    resolveActionIconTooltips(actionId, icons.length ? icons : [''], currencyTooltipOpts.value)[
+      idx
+    ] ?? null
+  );
+}
+
+function simCurrencyTip(currencyId: string, nameEn: string): CurrencyTooltipInfo | null {
+  return (
+    formatCurrencyTooltip(currencyId, currencyTooltipOpts.value) ??
+    formatCurrencyTooltip(nameEn, currencyTooltipOpts.value)
+  );
+}
+
+function actionEffectText(act: SimActionDto): string {
+  const ru = act.effect_ru?.trim() ?? '';
+  const en = act.effect_en?.trim() ?? '';
+  if (!ru && !en) return '';
+  return formatLabel(en || ru, ru || en, props.lang);
+}
+
+function actionDetailText(act: SimActionDto): string {
+  const ru = act.detail_ru?.trim() ?? '';
+  const en = act.detail_en?.trim() ?? '';
+  if (!ru && !en) return '';
+  return formatLabel(en || ru, ru || en, props.lang);
+}
+
+function actionTooltip(act: SimActionDto): string {
+  if (pendingUnveil.value !== null) {
+    return 'Сначала выберите аффикс в Колодце душ выше';
+  }
+  const lines = [
+    `${formatLabel(act.name_en, act.name_ru, props.lang)} (${act.cost_ex.toFixed(1)} Ex)`,
+  ];
+  const effect = actionEffectText(act);
+  if (effect) lines.push(effect);
+  const detail = actionDetailText(act);
+  if (detail) lines.push(detail);
+  if (act.disabled_reason) lines.push(`Недоступно: ${act.disabled_reason}`);
+  return lines.join('\n');
+}
+
 const filteredActionGroups = computed(() => {
   const query = actionSearch.value.trim().toLowerCase();
   const byCat = new Map<string, SimActionDto[]>();
@@ -323,7 +436,8 @@ const filteredActionGroups = computed(() => {
   for (const act of sandboxActions.value) {
     if (onlyLegalActions.value && !act.legal) continue;
     if (query) {
-      const hay = `${act.name_ru} ${act.name_en} ${act.category_ru} ${act.action_id}`.toLowerCase();
+      const hay =
+        `${act.name_ru} ${act.name_en} ${act.category_ru} ${act.action_id} ${act.effect_ru ?? ''} ${act.effect_en ?? ''} ${act.detail_ru ?? ''} ${act.detail_en ?? ''}`.toLowerCase();
       if (!hay.includes(query)) continue;
     }
     const bucket = byCat.get(act.category_ru);
@@ -375,6 +489,8 @@ function buildSandboxCommonPayload() {
     allow_whittling: sr?.allow_whittling ?? true,
     allow_fracturing: sr?.allow_fracturing ?? true,
     allow_desecration: sr?.allow_desecration ?? true,
+    allow_essences: sr?.allow_essences ?? true,
+    allow_alloys: sr?.allow_alloys ?? true,
     allow_catalysing: sr?.allow_catalysing ?? true,
     allow_hinekora_lock: sr?.allow_hinekora_lock ?? true,
     allow_putrefaction: sr?.allow_putrefaction ?? false,
@@ -565,6 +681,16 @@ function handleUndoStep(): void {
 function handleCopyGoalStart(): void {
   const sr = props.solveRequest;
   if (!sr) return;
+
+  const useCurrent = strategyStartsFromCurrentItem();
+  const step1 = selectedStrategyStep1.value;
+  const offer = useCurrent ? null : matchedStrategyStartOffer();
+  if (!useCurrent && isNonWhiteTradeLotStep(step1) && !offer) {
+    sandboxError.value =
+      'Выбранная стратегия начинается с покупки лота Trade2 (частичной базы или готового предмета), но описание его модов отсутствует в этом расчёте. Пересчитайте цель или соберите базу вручную — чистая белая база не подставлена.';
+    return;
+  }
+
   if (sandboxStepCount.value > 0 || currentItem.value.affixes.length > 0) {
     pushUndoSnapshot();
   }
@@ -574,27 +700,46 @@ function handleCopyGoalStart(): void {
   sandboxLog.value = [];
   sandboxError.value = null;
 
-  const targetIlvl = Math.max(
-    1,
-    Math.min(100, Math.round(sr.current_item?.ilvl ?? props.solveResult?.auto_ilvl_chosen ?? sr.ilvl ?? 82)),
-  );
-  const targetBaseId =
-    sr.current_item?.base_id ??
-    props.solveResult?.best_base_id ??
-    sr.allowed_base_ids[0] ??
-    props.catalog.bases[0]?.base_id ??
-    selectedBaseId.value;
+  const offerBaseId = resolveBaseIdFromName(offer?.base_name);
+
+  const rawIlvl = useCurrent
+    ? (sr.current_item?.ilvl ?? props.solveResult?.auto_ilvl_chosen ?? sr.ilvl ?? 82)
+    : (offer?.ilvl ?? props.solveResult?.auto_ilvl_chosen ?? sr.ilvl ?? 82);
+  const targetIlvl = Math.max(1, Math.min(100, Math.round(rawIlvl)));
+  const targetBaseId = useCurrent
+    ? (sr.current_item?.base_id ??
+      props.solveResult?.best_base_id ??
+      sr.allowed_base_ids[0] ??
+      props.catalog.bases[0]?.base_id ??
+      selectedBaseId.value)
+    : (offerBaseId ??
+      props.solveResult?.best_base_id ??
+      sr.allowed_base_ids[0] ??
+      props.catalog.bases[0]?.base_id ??
+      selectedBaseId.value);
 
   selectedBaseId.value = props.catalog.bases.some((b) => b.base_id === targetBaseId)
     ? targetBaseId
     : (props.catalog.bases[0]?.base_id ?? targetBaseId);
   selectedIlvl.value = targetIlvl;
 
-  if (sr.current_item) {
+  if (useCurrent && sr.current_item) {
     currentItem.value = {
       ...cloneItem(sr.current_item),
       base_id: selectedBaseId.value,
       ilvl: selectedIlvl.value,
+    };
+  } else if (offer) {
+    currentItem.value = {
+      rarity: offer.rarity,
+      base_id: selectedBaseId.value,
+      ilvl: selectedIlvl.value,
+      affixes: offer.affixes.map((a) => ({ ...a })),
+      corrupted: false,
+      mirrored: false,
+      astrid_socketed: offer.astrid_socketed ?? false,
+      has_open_augment_socket: offer.has_open_augment_socket ?? false,
+      can_add_augment_socket: offer.can_add_augment_socket ?? true,
     };
   } else {
     currentItem.value = makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value);
@@ -622,6 +767,9 @@ const seedInput = ref('');
 const strategyLoading = ref(false);
 const strategyError = ref<string | null>(null);
 const simResult = ref<SimStrategyResponse | null>(null);
+const samplingId = ref<string | null>(null);
+const samplingProgress = ref<Awaited<ReturnType<typeof api.samplingProgress>>>(null);
+const stopping = ref(false);
 
 const playIndex = ref(0);
 const isPlaying = ref(false);
@@ -649,8 +797,8 @@ const currentTraceStep = computed<SimTraceStep | null>(() => {
 
 const simBaseDto = computed(() => baseById(simResult.value?.base_id));
 
-function deltaPct(actual: number, theoretical: number): number | null {
-  if (!Number.isFinite(actual) || !Number.isFinite(theoretical) || theoretical <= 1e-9) return null;
+function deltaPct(actual: number, theoretical: number | null): number | null {
+  if (theoretical == null || !Number.isFinite(actual) || !Number.isFinite(theoretical) || theoretical <= 1e-9) return null;
   return ((actual - theoretical) / theoretical) * 100;
 }
 
@@ -749,8 +897,30 @@ function parseSeedInput(): { ok: true; value: string | null } | { ok: false; err
   return { ok: true, value: trimmed };
 }
 
+async function stopSampling(): Promise<void> {
+  const id = samplingId.value;
+  if (!id || stopping.value) return;
+  stopping.value = true;
+  strategyError.value = null;
+  try {
+    if (await api.stopSampling(id)) return;
+    if (samplingId.value === id) strategyError.value = 'Не удалось остановить серию. Повторите попытку.';
+  } catch (err) {
+    if (samplingId.value === id) strategyError.value = errorText(err, 'Ошибка остановки серии.');
+  }
+  if (samplingId.value === id) stopping.value = false;
+}
+
+function cancelStrategyTest(): void {
+  if (samplingId.value && !stopping.value) void api.stopSampling(samplingId.value).catch(() => {});
+  samplingId.value = null;
+  strategyAbort?.abort();
+  strategyAbort = null;
+  strategyLoading.value = false;
+}
+
 async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
-  if (props.solving || !props.solveRequest || !hasGoal.value) return;
+  if (props.solving || !props.solveRequest || !hasGoal.value || strategyLoading.value) return;
   const parsedSeed = parseSeedInput();
   if (!parsedSeed.ok) {
     strategyError.value = parsedSeed.error;
@@ -758,13 +928,27 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
   }
 
   stopPlayback();
-  if (strategyAbort) strategyAbort.abort();
   const controller = new AbortController();
   strategyAbort = controller;
   strategyLoading.value = true;
   strategyError.value = null;
+  samplingProgress.value = null;
+  stopping.value = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
+    const id = mode === 'Adaptive' ? makeSolveId() : undefined;
+    if (id) {
+      samplingId.value = id;
+      const poll = async () => {
+        if (samplingId.value !== id) return;
+        const progress = await api.samplingProgress(id).catch(() => null);
+        if (samplingId.value !== id) return;
+        if (progress) samplingProgress.value = progress;
+        timer = setTimeout(poll, 500);
+      };
+      timer = setTimeout(poll, 500);
+    }
     const resp = await api.simulatorTestStrategy(
       {
         solve_request: props.solveRequest,
@@ -773,6 +957,8 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
         seed: parsedSeed.value,
         cached_solve_id: props.solveResult?.solve_id ?? null,
         keep_base: props.solveRequest.keep_base ?? false,
+        allow_essences: props.solveRequest.allow_essences ?? true,
+        allow_alloys: props.solveRequest.allow_alloys ?? true,
         allow_catalysing: props.solveRequest.allow_catalysing ?? true,
         allow_hinekora_lock: props.solveRequest.allow_hinekora_lock ?? true,
         allow_putrefaction: props.solveRequest.allow_putrefaction ?? false,
@@ -780,8 +966,10 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
         allow_vaal: props.solveRequest.allow_vaal ?? false,
       },
       controller.signal,
+      id,
     );
     if (strategyAbort !== controller) return;
+    strategyError.value = null;
     simResult.value = resp;
     playIndex.value = 0;
     if (resp.single_trace && resp.single_trace.trace.length > 0) {
@@ -792,10 +980,12 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
       }
     }
   } catch (err) {
-    if (isAbortError(err)) return;
+    if (strategyAbort !== controller || isAbortError(err)) return;
     strategyError.value = errorText(err, 'Ошибка запуска теста стратегии.');
   } finally {
+    clearTimeout(timer);
     if (strategyAbort === controller) {
+      samplingId.value = null;
       strategyAbort = null;
       strategyLoading.value = false;
     }
@@ -809,11 +999,7 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
 watch(
   () => props.solving,
   (isSolving) => {
-    if (isSolving && strategyAbort) {
-      strategyAbort.abort();
-      strategyAbort = null;
-      strategyLoading.value = false;
-    }
+    if (isSolving) cancelStrategyTest();
   },
 );
 
@@ -844,6 +1030,8 @@ watch(
       aw: props.solveRequest?.allow_whittling ?? true,
       af: props.solveRequest?.allow_fracturing ?? true,
       ad: props.solveRequest?.allow_desecration ?? true,
+      ae: props.solveRequest?.allow_essences ?? true,
+      aa: props.solveRequest?.allow_alloys ?? true,
       ac: props.solveRequest?.allow_catalysing ?? true,
       hl: props.solveRequest?.allow_hinekora_lock ?? true,
       ap: props.solveRequest?.allow_putrefaction ?? false,
@@ -871,10 +1059,7 @@ onBeforeUnmount(() => {
     stepAbort.abort();
     stepAbort = null;
   }
-  if (strategyAbort) {
-    strategyAbort.abort();
-    strategyAbort = null;
-  }
+  cancelStrategyTest();
 });
 </script>
 
@@ -1098,7 +1283,15 @@ onBeforeUnmount(() => {
               <span v-if="entry.icons.length" class="orb-icons-inline orb-icons-inline--sm">
                 <template v-for="(ic, ii) in entry.icons" :key="`log-${entry.id}-${ii}`">
                   <span v-if="ii > 0" class="orb-icons-plus">+</span>
-                  <GameIcon :icon-file="ic" :alt="entry.actionId" :size="16" :kind="iconKindForFile(ic, entry.actionId)" />
+                  <GameIcon
+                    :icon-file="ic"
+                    :alt="entry.actionId"
+                    :size="16"
+                    :kind="iconKindForFile(ic, entry.actionId)"
+                    :tooltip-title="simActionIconTip(entry.actionId, entry.icons, ii)?.title"
+                    :tooltip-body="simActionIconTip(entry.actionId, entry.icons, ii)?.body"
+                    :tooltip-price="simActionIconTip(entry.actionId, entry.icons, ii)?.price"
+                  />
                 </template>
               </span>
               <span class="sim-log-text">{{ lang === 'en' ? entry.textEn : entry.textRu }}</span>
@@ -1223,11 +1416,7 @@ onBeforeUnmount(() => {
                 class="sim-action-btn"
                 :class="{ 'sim-action-btn--disabled': !act.legal || pendingUnveil !== null }"
                 :disabled="!act.legal || sandboxStepping || pendingUnveil !== null"
-                :title="
-                  pendingUnveil !== null
-                    ? 'Сначала выберите аффикс в Колодце душ выше'
-                    : act.disabled_reason || `${formatLabel(act.name_en, act.name_ru, lang)} (${act.cost_ex.toFixed(1)} Ex)`
-                "
+                :title="actionTooltip(act)"
                 @click="executeSandboxStep(act.action_id)"
               >
                 <span class="orb-icons-inline sim-action-icons">
@@ -1239,6 +1428,9 @@ onBeforeUnmount(() => {
                         :alt="act.name_en"
                         :size="act.icon_files.length > 1 ? 22 : 26"
                         :kind="iconKindForFile(ic, act.action_id)"
+                        :tooltip-title="simActionIconTip(act.action_id, act.icon_files, ii)?.title"
+                        :tooltip-body="simActionIconTip(act.action_id, act.icon_files, ii)?.body"
+                        :tooltip-price="simActionIconTip(act.action_id, act.icon_files, ii)?.price"
                       />
                     </template>
                   </template>
@@ -1248,10 +1440,14 @@ onBeforeUnmount(() => {
                     :alt="act.name_en"
                     :size="26"
                     :kind="iconKindForFile(null, act.action_id)"
+                    :tooltip-title="simActionIconTip(act.action_id, [], 0)?.title"
+                    :tooltip-body="simActionIconTip(act.action_id, [], 0)?.body"
+                    :tooltip-price="simActionIconTip(act.action_id, [], 0)?.price"
                   />
                 </span>
                 <span class="sim-action-info">
                   <span class="sim-action-name">{{ formatLabel(act.name_en, act.name_ru, lang) }}</span>
+                  <span v-if="actionEffectText(act)" class="sim-action-effect">{{ actionEffectText(act) }}</span>
                   <span class="sim-action-cost mono">
                     {{ act.cost_ex > 0 ? formatDivShort(act.cost_ex, activeSandboxDivRate) : '0 Ex' }}
                   </span>
@@ -1304,8 +1500,27 @@ onBeforeUnmount(() => {
 
         <div class="row-wrap" style="gap: 6px">
           <button
+            v-if="samplingId"
             type="button"
             class="btn btn-primary btn-sm"
+            :disabled="stopping"
+            @click="stopSampling"
+          >
+            {{ stopping ? 'Завершаем серию…' : 'Остановить и показать результат' }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="!hasGoal || strategyLoading || Boolean(solving)"
+            title="Продолжать прогоны до погрешности средней стоимости около 3%"
+            @click="runStrategyTest('Adaptive')"
+          >
+            ▶ Авто
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
             :disabled="!hasGoal || strategyLoading || Boolean(solving)"
             @click="runStrategyTest('SingleTrace')"
           >
@@ -1321,9 +1536,15 @@ onBeforeUnmount(() => {
           >
             {{ runs === 10 ? 'Прогнать 10×' : `${runs}×` }}
           </button>
-          <span v-if="strategyLoading" class="pill syncing">
+          <span v-if="strategyLoading" class="pill syncing" role="status">
             <span class="sync-dot" />
-            <span>Симуляция...</span>
+            <span v-if="samplingProgress">
+              {{ samplingProgress.samples.toLocaleString('ru-RU') }} прогонов
+              <template v-if="samplingProgress.mean_error_pct != null">
+                · погрешность среднего ±{{ samplingProgress.mean_error_pct.toFixed(1) }}%
+              </template>
+            </span>
+            <span v-else>Симуляция…</span>
           </span>
         </div>
       </div>
@@ -1347,8 +1568,10 @@ onBeforeUnmount(() => {
           Авто-тест стратегии решателя
         </div>
         <div class="muted">
-          Запустите <strong>1 крафт</strong> для пошаговой анимации с реальными роллами и сбросами, или
-          <strong>10× / 50× / 100× / 200×</strong> прогонов для сверки фактической стоимости с теорией решателя.
+          <strong>Авто</strong> подбирает число прогонов до погрешности средней стоимости около 3%.
+          При заданном бюджете погрешность шанса уложиться в него должна снизиться до 2 п. п.
+          Серию можно остановить и посмотреть промежуточный результат.
+          Для пошагового просмотра выберите <strong>1 крафт</strong>, для короткой серии — от 10 до 200 прогонов.
         </div>
       </div>
 
@@ -1441,7 +1664,7 @@ onBeforeUnmount(() => {
                 Итого: <strong class="mono">{{ formatCost(singleTrace.total_cost_ex, strategyDivRate) }}</strong>
               </span>
               <span class="pill">
-                Теория: <strong class="mono">{{ formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</strong>
+                Теория: <strong class="mono">{{ simResult.theoretical_expected_ex == null ? '—' : formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</strong>
               </span>
               <span
                 class="badge"
@@ -1603,6 +1826,9 @@ onBeforeUnmount(() => {
                         :alt="currentTraceStep.action_name_en"
                         :size="30"
                         :kind="iconKindForFile(ic, currentTraceStep.action_id)"
+                        :tooltip-title="simActionIconTip(currentTraceStep.action_id, currentTraceStep.icon_files, ii)?.title"
+                        :tooltip-body="simActionIconTip(currentTraceStep.action_id, currentTraceStep.icon_files, ii)?.body"
+                        :tooltip-price="simActionIconTip(currentTraceStep.action_id, currentTraceStep.icon_files, ii)?.price"
                       />
                     </template>
                   </template>
@@ -1612,6 +1838,9 @@ onBeforeUnmount(() => {
                     :alt="currentTraceStep.action_name_en"
                     :size="30"
                     :kind="iconKindForFile(null, currentTraceStep.action_id)"
+                    :tooltip-title="simActionIconTip(currentTraceStep.action_id, [], 0)?.title"
+                    :tooltip-body="simActionIconTip(currentTraceStep.action_id, [], 0)?.body"
+                    :tooltip-price="simActionIconTip(currentTraceStep.action_id, [], 0)?.price"
                   />
                 </span>
                 <div>
@@ -1651,6 +1880,9 @@ onBeforeUnmount(() => {
                             :alt="c.name_en"
                             :size="20"
                             :kind="iconKindForFile(c.icon_file, c.currency_id)"
+                            :tooltip-title="simCurrencyTip(c.currency_id, c.name_en)?.title"
+                            :tooltip-body="simCurrencyTip(c.currency_id, c.name_en)?.body"
+                            :tooltip-price="simCurrencyTip(c.currency_id, c.name_en)?.price"
                           />
                           <span>{{ formatLabel(c.name_en, c.name_ru, lang) }}</span>
                         </span>
@@ -1690,6 +1922,9 @@ onBeforeUnmount(() => {
                       :alt="st.action_name_en"
                       :size="16"
                       :kind="iconKindForFile(ic, st.action_id)"
+                      :tooltip-title="simActionIconTip(st.action_id, st.icon_files, ii)?.title"
+                      :tooltip-body="simActionIconTip(st.action_id, st.icon_files, ii)?.body"
+                      :tooltip-price="simActionIconTip(st.action_id, st.icon_files, ii)?.price"
                     />
                   </span>
                   <span class="sim-tl-name">
@@ -1729,15 +1964,15 @@ onBeforeUnmount(() => {
             <div class="mc-cells">
               <div class="mc-cell">
                 <div class="k">E[cost] (Ожидание)</div>
-                <div class="v mono">{{ formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ simResult.theoretical_expected_ex == null ? '—' : formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">Медиана P50</div>
-                <div class="v mono">{{ formatCost(simResult.theoretical_p50_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ simResult.theoretical_p50_ex == null ? '—' : formatCost(simResult.theoretical_p50_ex, strategyDivRate) }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">P90 (Хвост)</div>
-                <div class="v mono">{{ formatCost(simResult.theoretical_p90_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ simResult.theoretical_p90_ex == null ? '—' : formatCost(simResult.theoretical_p90_ex, strategyDivRate) }}</div>
               </div>
             </div>
             <div v-if="simResult.graph_truncated" class="alert alert-warn" style="margin-top: 10px">
@@ -1750,6 +1985,7 @@ onBeforeUnmount(() => {
               <h3>Факт симулятора ({{ batchSummary.total_runs }} прогонов)</h3>
               <div class="row-wrap" style="gap: 6px">
                 <span
+                  v-if="batchSummary.total_runs && !batchSummary.censored_runs"
                   class="badge"
                   :class="deltaBadgeClass(deltaPct(batchSummary.mean_ex, simResult.theoretical_expected_ex))"
                 >
@@ -1765,26 +2001,43 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
-            <div class="mc-cells">
+            <div v-if="batchSummary.sampling" class="row-wrap" style="gap: 6px">
+              <span v-if="batchSummary.sampling.status === 'Converged'" class="badge badge-ok">
+                Целевая точность достигнута
+              </span>
+              <span v-else-if="batchSummary.sampling.status === 'Stopped'" class="badge badge-warn">
+                {{ batchSummary.total_runs ? 'Серия остановлена' : 'Остановлено до завершения первой серии' }}
+              </span>
+              <span v-else-if="batchSummary.sampling.status === 'Memory'" class="badge badge-warn">
+                Серия остановлена из-за нехватки памяти
+              </span>
+              <span v-if="batchSummary.sampling.mean_error_pct != null && !batchSummary.censored_runs">
+                Погрешность среднего ±{{ batchSummary.sampling.mean_error_pct.toFixed(1) }}%
+              </span>
+              <span v-if="batchSummary.sampling.budget_error_pp != null && !batchSummary.censored_runs">
+                Погрешность шанса уложиться в бюджет ±{{ batchSummary.sampling.budget_error_pp.toFixed(1) }} п. п.
+              </span>
+            </div>
+            <div v-if="batchSummary.total_runs" class="mc-cells">
               <div class="mc-cell">
                 <div class="k">Среднее</div>
-                <div class="v mono">{{ formatCost(batchSummary.mean_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.mean_ex, strategyDivRate) : '—' }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">Медиана P50</div>
-                <div class="v mono">{{ formatCost(batchSummary.p50_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ batchSummary.p50_ex == null ? '—' : formatCost(batchSummary.p50_ex, strategyDivRate) }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">P90</div>
-                <div class="v mono">{{ formatCost(batchSummary.p90_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ batchSummary.p90_ex == null ? '—' : formatCost(batchSummary.p90_ex, strategyDivRate) }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">Мин</div>
-                <div class="v mono">{{ formatCost(batchSummary.min_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.min_ex, strategyDivRate) : '—' }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">Макс</div>
-                <div class="v mono">{{ formatCost(batchSummary.max_ex, strategyDivRate) }}</div>
+                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.max_ex, strategyDivRate) : '—' }}</div>
               </div>
               <div class="mc-cell">
                 <div class="k">Ср. шагов</div>
@@ -1802,13 +2055,15 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-if="batchSummary.censored_runs > 0" class="alert alert-warn" style="margin-top: 10px">
-              {{ batchSummary.censored_runs }} прогон(ов) упёрлись в лимит шагов и не завершили крафт.
+              Незавершённых прогонов — {{ batchSummary.censored_runs }}. Точность средней стоимости не подтверждена.
+              Среднее, минимум и максимум учитывают только завершённые крафты.
+              Расход валюты, шаги и попытки учитывают все прогоны до остановки.
             </div>
           </div>
         </div>
 
         <!-- Bottom grid: Average currency spent + Luckiest craft card -->
-        <div class="sim-batch-bottom-grid">
+        <div v-if="batchSummary.total_runs" class="sim-batch-bottom-grid">
           <div class="panel">
             <div class="panel-header">
               <h3>Средний расход валюты</h3>
@@ -1831,6 +2086,9 @@ onBeforeUnmount(() => {
                         :alt="c.name_en"
                         :size="20"
                         :kind="iconKindForFile(c.icon_file, c.currency_id)"
+                        :tooltip-title="simCurrencyTip(c.currency_id, c.name_en)?.title"
+                        :tooltip-body="simCurrencyTip(c.currency_id, c.name_en)?.body"
+                        :tooltip-price="simCurrencyTip(c.currency_id, c.name_en)?.price"
                       />
                       <span>{{ formatLabel(c.name_en, c.name_ru, lang) }}</span>
                     </span>
@@ -2481,6 +2739,17 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-main);
   line-height: 1.2;
+}
+
+.sim-action-effect {
+  font-size: 0.72rem;
+  color: #a9d9ea;
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 .sim-action-cost {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { api, formatLabel } from '../api';
+import { formatCurrencyTooltip, type CurrencyTooltipInfo } from '../currencyTooltips';
 import type {
   CatalogCurrencyDto,
   HotkeySettingsResponse,
@@ -95,6 +96,21 @@ const totalValueDiv = computed(() => {
   const divRate = props.catalog?.divine_to_exalted ?? 120;
   return divRate > 0 ? ex / divRate : 0;
 });
+
+const currencyTooltipOpts = computed(() => ({
+  currencies: props.catalog?.currencies,
+  families: props.catalog?.families,
+  lang: props.modLang,
+  divRate: props.catalog?.divine_to_exalted ?? 120,
+  itemClassId: props.catalog?.item_class_id,
+}));
+
+function walletCurrencyTip(slug: string, nameEn: string): CurrencyTooltipInfo | null {
+  return (
+    formatCurrencyTooltip(slug, currencyTooltipOpts.value) ??
+    formatCurrencyTooltip(nameEn, currencyTooltipOpts.value)
+  );
+}
 
 function iconKind(cat: string): 'currency' | 'omen' | 'essence' | 'bone' {
   if (cat === 'Omens') return 'omen';
@@ -348,7 +364,14 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
             <tr v-for="(item, idx) in scanResult.items" :key="`${item.currency_id}-${idx}`">
               <td>
                 <div class="row-wrap" style="gap: 8px">
-                  <GameIcon :icon-file="item.icon_file" :alt="item.name_en" :size="24" />
+                  <GameIcon
+                    :icon-file="item.icon_file"
+                    :alt="item.name_en"
+                    :size="24"
+                    :tooltip-title="walletCurrencyTip(item.currency_id, item.name_en)?.title"
+                    :tooltip-body="walletCurrencyTip(item.currency_id, item.name_en)?.body"
+                    :tooltip-price="walletCurrencyTip(item.currency_id, item.name_en)?.price"
+                  />
                   <span>{{ formatLabel(item.name_en, item.name_ru, modLang) }}</span>
                 </div>
               </td>
@@ -410,7 +433,15 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
 
       <div class="wallet-grid">
         <div v-for="c in visibleCurrencies" :key="c.id" class="wallet-card">
-          <GameIcon :icon-file="c.icon_file" :alt="c.name_en" :size="30" :kind="iconKind(c.category)" />
+          <GameIcon
+            :icon-file="c.icon_file"
+            :alt="c.name_en"
+            :size="30"
+            :kind="iconKind(c.category)"
+            :tooltip-title="walletCurrencyTip(c.id, c.name_en)?.title"
+            :tooltip-body="walletCurrencyTip(c.id, c.name_en)?.body"
+            :tooltip-price="walletCurrencyTip(c.id, c.name_en)?.price"
+          />
           <div class="wallet-info">
             <div class="wallet-name">{{ formatLabel(c.name_en, c.name_ru, modLang) }}</div>
             <div class="muted mono" style="font-size: 0.75rem">

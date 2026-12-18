@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-getrandom = "0.3"
+getrandom = "0.4"
 mime_guess = "2"
 poe2-core = { path = "../poe2-core" }
 poe2-data = { path = "../poe2-data" }
@@ -20,12 +20,12 @@ rayon.workspace = true
 rust-embed = "8"
 serde.workspace = true
 serde_json = "1.0"
-thiserror = "1.0"
+thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["fs", "rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
@@ -37,7 +37,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

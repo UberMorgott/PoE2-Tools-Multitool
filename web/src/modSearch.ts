@@ -1,5 +1,7 @@
 import type {
   ModLangMode,
+  SolveModReqInput,
+  StatDisplayTransform,
   StrategyKind,
   StrategyReport,
   WandModFamilyDto,
@@ -37,33 +39,66 @@ function expandToken(token: string): string[] {
   return Array.from(out);
 }
 
-/**
- * Matches a mod family against a RU/EN search query with crafting synonym expansion.
- */
-export function matchesModQuery(fam: WandModFamilyDto, rawQuery: string): boolean {
-  const q = rawQuery.trim().toLowerCase();
-  if (!q) return true;
+const familySearchCache = new WeakMap<WandModFamilyDto, string>();
 
-  const haystack = [
+function normalizeSearchText(raw: string): string {
+  return raw.toLowerCase().replace(/ё/g, 'е');
+}
+
+function getFamilySearchHaystack(fam: WandModFamilyDto): string {
+  const cached = familySearchCache.get(fam);
+  if (cached !== undefined) return cached;
+
+  const hasDesecrated = fam.is_desecrated || fam.tiers.some((t) => t.is_desecrated);
+  const hasEssence = fam.tiers.some((t) => t.is_essence_only || Boolean(t.essence_name_en));
+  const hasAlloy = fam.tiers.some((t) => isAlloyTier(t));
+
+  const parts: string[] = [
     fam.label_en,
     fam.label_ru,
+    String(fam.mod_group),
     fam.primary_stat_id,
     fam.family_key,
-    fam.is_desecrated ? 'desecrated бездна оскверн' : '',
     ...fam.tags,
-    ...fam.tiers.flatMap((t) => [t.essence_name_en ?? '', t.essence_name_ru ?? '']),
-  ]
-    .join(' ')
-    .toLowerCase();
+  ];
+  if (hasDesecrated) {
+    parts.push('бездна бездны abyss desecrated оскверненный');
+  }
+  if (hasEssence) {
+    parts.push('эссенция эссенции сущность essence');
+  }
+  if (hasAlloy) {
+    parts.push('сплав сплавы alloy verisium');
+  }
+  for (const t of fam.tiers) {
+    if (t.name_en) parts.push(t.name_en);
+    if (t.name_ru) parts.push(t.name_ru);
+    if (t.mod_id) parts.push(t.mod_id);
+    if (t.stat_text_en) parts.push(t.stat_text_en);
+    if (t.stat_text_ru) parts.push(t.stat_text_ru);
+    if (t.roll_summary) parts.push(t.roll_summary);
+    if (t.essence_name_en) parts.push(t.essence_name_en);
+    if (t.essence_name_ru) parts.push(t.essence_name_ru);
+    for (const st of t.stats) {
+      if (st.stat_id) parts.push(st.stat_id);
+    }
+  }
 
-  // Direct phrase match or multi-word synonym phrase match first.
+  const haystack = normalizeSearchText(parts.join(' '));
+  familySearchCache.set(fam, haystack);
+  return haystack;
+}
+
+function matchesHaystack(haystack: string, q: string): boolean {
+  if (!q) return true;
   if (haystack.includes(q)) return true;
+
   for (const [triggers, expansions] of SYNONYM_GROUPS) {
     for (const tr of triggers) {
       if (tr.includes(' ') && q.includes(tr)) {
         const rest = q.replace(tr, '').trim();
         const phraseOk = expansions.some((exp) => haystack.includes(exp));
-        if (phraseOk && (!rest || matchesModQuery(fam, rest))) return true;
+        if (phraseOk && (!rest || matchesHaystack(haystack, rest))) return true;
       }
     }
   }
@@ -73,6 +108,15 @@ export function matchesModQuery(fam: WandModFamilyDto, rawQuery: string): boolea
     const alts = expandToken(tok);
     return alts.some((alt) => haystack.includes(alt));
   });
+}
+
+/**
+ * Matches a mod family against a RU/EN search query with crafting synonym expansion.
+ */
+export function matchesModQuery(fam: WandModFamilyDto, rawQuery: string): boolean {
+  const q = normalizeSearchText(rawQuery.trim());
+  if (!q) return true;
+  return matchesHaystack(getFamilySearchHaystack(fam), q);
 }
 
 export interface TierRollBounds {
@@ -376,9 +420,615 @@ export function deduplicateStrategies(strategies: StrategyReport[]): Deduplicate
   return groups;
 }
 
+function applyStatTransform(raw: number, tr: StatDisplayTransform): number {
+  let val: number;
+  if (
+    tr.scale_num !== undefined &&
+    tr.scale_den !== undefined &&
+    Number.isFinite(tr.scale_num) &&
+    Number.isFinite(tr.scale_den) &&
+    tr.scale_den !== 0
+  ) {
+    val = (raw * tr.scale_num) / tr.scale_den;
+  } else {
+    const div = Number.isFinite(tr.divisor) && tr.divisor !== 0 ? tr.divisor : 1;
+    val = raw / div;
+  }
+  if (tr.negated) val = -val;
+  if (tr.offset && Number.isFinite(tr.offset)) val += tr.offset;
+  return Math.abs(val) < 1e-9 ? 0 : val;
+}
+
+function formatDecimalUpTo2(val: number): string {
+  const clean = Math.abs(val) < 1e-9 ? 0 : val;
+  if (Number.isInteger(clean)) return String(clean);
+  const s = clean.toFixed(2).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+  return s === '-0' ? '0' : s;
+}
+
+function isFlagLikeStat(statId: string, min: number, max: number): boolean {
+  return (
+    (min === 0 && max === 0) ||
+    statId.includes('passive_hash') ||
+    statId.includes('guaranteed_pick') ||
+    statId.endsWith('_flag')
+  );
+}
+
+function isMinMaxStatPair(s0: string, s1: string): boolean {
+  return s0.includes('minimum') && s1.includes('maximum');
+}
+
+function fallbackUnitForStat(statId: string): string {
+  if (
+    statId.includes('permyriad') ||
+    statId.endsWith('+%') ||
+    statId.endsWith('-%') ||
+    statId.endsWith('_%')
+  ) {
+    return '%';
+  }
+  return '';
+}
+
+function formatStatRangeSegment(
+  statId: string,
+  rawMin: number,
+  rawMax: number,
+  tr?: StatDisplayTransform | null,
+): string {
+  if (tr) {
+    if (tr.is_flag) return '';
+    const v1 = applyStatTransform(rawMin, tr);
+    const v2 = applyStatTransform(rawMax, tr);
+    const lo = Math.min(v1, v2);
+    const hi = Math.max(v1, v2);
+    const loStr = formatDecimalUpTo2(lo);
+    const hiStr = formatDecimalUpTo2(hi);
+    const unit = tr.unit || '';
+    if (loStr === hiStr) {
+      const prefix = !tr.negated && lo >= 0 && !unit && statId.endsWith('_+') ? '+' : '';
+      return `${prefix}${loStr}${unit}`;
+    }
+    if (lo < 0) {
+      return `${loStr}…${hiStr}${unit}`;
+    }
+    const prefix = !tr.negated && !unit && statId.endsWith('_+') ? '+' : '';
+    return `${prefix}${loStr}–${hiStr}${unit}`;
+  }
+
+  const a = Math.min(rawMin, rawMax);
+  const b = Math.max(rawMin, rawMax);
+  const isPermyriad = statId.includes('permyriad');
+  const lo = isPermyriad ? a / 100 : a;
+  const hi = isPermyriad ? b / 100 : b;
+  const unit = fallbackUnitForStat(statId);
+  const loStr = formatDecimalUpTo2(lo);
+  const hiStr = formatDecimalUpTo2(hi);
+  if (lo < 0) {
+    return loStr === hiStr ? `${loStr}${unit}` : `${loStr}…${hiStr}${unit}`;
+  }
+  const prefix = statId.endsWith('_+') ? '+' : '';
+  return loStr === hiStr ? `${prefix}${loStr}${unit}` : `${prefix}${loStr}–${hiStr}${unit}`;
+}
+
+/**
+ * Returns the primary `StatDisplayTransform` for a tier (aligned with `stats[0]`), if present.
+ */
+export function getPrimaryStatTransform(
+  tier: WandModTierDto | undefined,
+  primaryStatId?: string,
+): StatDisplayTransform | undefined {
+  if (!tier?.stats_display?.length) return undefined;
+  const statId = tier.stats[0]?.stat_id ?? primaryStatId;
+  if (statId) {
+    const match = tier.stats_display.find((d) => d.stat_id === statId);
+    if (match) return match;
+  }
+  return tier.stats_display[0];
+}
+
+/**
+ * Computes the numeric display value for a single raw roll integer using `transform` (or permyriad fallback).
+ */
+export function scaleRawStatValue(
+  raw: number,
+  transform?: StatDisplayTransform | null,
+  statId?: string,
+): number {
+  if (transform) return applyStatTransform(raw, transform);
+  if (statId?.includes('permyriad')) {
+    const v = raw / 100;
+    return Math.abs(v) < 1e-9 ? 0 : v;
+  }
+  return raw;
+}
+
+/**
+ * Inverts `scaleRawStatValue` back to a raw integer for solver submission.
+ */
+export function unscaleDisplayStatValue(
+  displayVal: number,
+  transform?: StatDisplayTransform | null,
+  statId?: string,
+): number {
+  if (transform) {
+    let val = displayVal;
+    if (transform.offset && Number.isFinite(transform.offset)) val -= transform.offset;
+    if (transform.negated) val = -val;
+    if (
+      transform.scale_num !== undefined &&
+      transform.scale_den !== undefined &&
+      Number.isFinite(transform.scale_num) &&
+      Number.isFinite(transform.scale_den) &&
+      transform.scale_num !== 0
+    ) {
+      return Math.round((val * transform.scale_den) / transform.scale_num);
+    }
+    const div = Number.isFinite(transform.divisor) && transform.divisor !== 0 ? transform.divisor : 1;
+    return Math.round(val * div);
+  }
+  if (statId?.includes('permyriad')) {
+    return Math.round(displayVal * 100);
+  }
+  return Math.round(displayVal);
+}
+
+/**
+ * Formats a single raw numeric roll value using a tier's `StatDisplayTransform` (with clean fallback).
+ */
+export function formatScaledStatValue(
+  raw: number,
+  transform?: StatDisplayTransform | null,
+  statId?: string,
+): string {
+  if (!Number.isFinite(raw)) return '';
+  if (transform) {
+    if (transform.is_flag) return '';
+    const val = applyStatTransform(raw, transform);
+    return `${formatDecimalUpTo2(val)}${transform.unit || ''}`;
+  }
+  if (statId) {
+    const val = scaleRawStatValue(raw, null, statId);
+    const unit = fallbackUnitForStat(statId);
+    const prefix = statId.endsWith('_+') && val >= 0 ? '+' : '';
+    return `${prefix}${formatDecimalUpTo2(val)}${unit}`;
+  }
+  return formatDecimalUpTo2(raw);
+}
+
+/**
+ * Formats a raw `[lo, hi]` roll bound pair into display units using `transform` (handling
+ * `permyriad` scaling and negated reductions so the lower display bound always comes first).
+ */
+export function formatScaledRollBounds(
+  rawLo: number,
+  rawHi: number,
+  transform?: StatDisplayTransform | null,
+  statId?: string,
+): string {
+  const d1 = scaleRawStatValue(rawLo, transform, statId);
+  const d2 = scaleRawStatValue(rawHi, transform, statId);
+  const dispLo = formatScaledStatValue(d1 <= d2 ? rawLo : rawHi, transform, statId);
+  const dispHi = formatScaledStatValue(d1 <= d2 ? rawHi : rawLo, transform, statId);
+  return dispLo === dispHi ? dispLo : `${dispLo}–${dispHi}`;
+}
+
+/**
+ * Parses a user-entered display roll string (e.g. `6.5` or `6.5%` for permyriad, `24` for negated
+ * reduction) back into a raw solver integer and validates it against raw `[rawLo, rawHi]`.
+ */
+export function parseDisplayRollToRaw(
+  rawInput: string,
+  tier: WandModTierDto | undefined,
+  primaryStatId?: string,
+  rawBounds?: readonly [number, number] | null,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const cleaned = rawInput.trim().replace(',', '.').replace(/%$/, '').trim();
+  const statId = tier?.stats[0]?.stat_id ?? primaryStatId;
+  const tr = getPrimaryStatTransform(tier, statId);
+  const isScaled = Boolean(
+    (tr &&
+      ((tr.scale_num !== undefined &&
+        tr.scale_den !== undefined &&
+        tr.scale_den !== 0 &&
+        tr.scale_num !== tr.scale_den) ||
+        tr.divisor !== 1)) ||
+      statId?.includes('permyriad'),
+  );
+
+  const numPattern = isScaled ? /^-?\d+(?:\.\d+)?$/ : /^-?\d+$/;
+  if (!numPattern.test(cleaned)) {
+    return {
+      ok: false,
+      error: isScaled
+        ? 'Ролл аффикса должен быть числом (например, 6.5).'
+        : 'Ролл аффикса должен быть целым числом.',
+    };
+  }
+  const displayNum = Number(cleaned);
+  if (!Number.isFinite(displayNum)) {
+    return { ok: false, error: 'Некорректное числовое значение ролла.' };
+  }
+  const rawVal = unscaleDisplayStatValue(displayNum, tr, statId);
+  if (rawBounds) {
+    const lo = Math.min(rawBounds[0], rawBounds[1]);
+    const hi = Math.max(rawBounds[0], rawBounds[1]);
+    if (rawVal < lo || rawVal > hi) {
+      const rangeStr = formatScaledRollBounds(lo, hi, tr, statId);
+      const tierTag = tier ? `T${tier.tier} ` : '';
+      return {
+        ok: false,
+        error: `Ролл ${rawInput.trim()} вне диапазона ${tierTag}(${rangeStr}).`,
+      };
+    }
+  }
+  return { ok: true, value: rawVal };
+}
+
+/**
+ * Formats a localized tier stat description respecting `modLang`, falling back to `tier.roll_summary`.
+ */
+export function formatTierStatText(tier: WandModTierDto | undefined, modLang: ModLangMode): string {
+  if (!tier) return '';
+  const en = tier.stat_text_en?.trim() ?? '';
+  const ru = tier.stat_text_ru?.trim() ?? '';
+  if (modLang === 'en') return en || ru || tier.roll_summary || '';
+  if (modLang === 'ru') return ru || en || tier.roll_summary || '';
+  if (ru && en && ru !== en) return `${ru} / ${en}`;
+  return ru || en || tier.roll_summary || '';
+}
+
+export type EssenceSourceKind =
+  | 'alloy'
+  | 'abyss_mark'
+  | 'breach'
+  | 'perfect_essence'
+  | 'essence';
+
+export function isAlloyTier(t: WandModTierDto): boolean {
+  const en = (t.essence_name_en ?? '').trim().toLowerCase();
+  if (en.includes('alloy')) return true;
+  if (t.mod_id.toLowerCase().includes('alloy')) return true;
+  return !en && (t.essence_name_ru ?? '').trim().toLowerCase().includes('сплав');
+}
+
+export function classifyEssenceTier(
+  tier: WandModTierDto,
+  primaryStatId?: string,
+): EssenceSourceKind | null {
+  if (primaryStatId === 'essence_abyss_guaranteed_pick') return 'abyss_mark';
+  if (!tier.is_essence_only && !tier.essence_name_en) return null;
+  const en = (tier.essence_name_en ?? '').trim().toLowerCase();
+  if (en === 'essence of the abyss') return 'abyss_mark';
+  if (isAlloyTier(tier)) return 'alloy';
+  if (en.includes('essence of the breach')) return 'breach';
+  if (
+    en.startsWith('perfect essence') ||
+    en.includes('corrupted') ||
+    en === 'essence of delirium' ||
+    en === 'essence of horror' ||
+    en === 'essence of hysteria' ||
+    en === 'essence of insanity'
+  ) {
+    return 'perfect_essence';
+  }
+  return 'essence';
+}
+
+export function essenceMechanicHintRu(kind: EssenceSourceKind): string {
+  switch (kind) {
+    case 'abyss_mark':
+      return 'Временная метка (Essence of the Abyss): сгорает при осквернении в Колодце Душ и гарантированно заменяется осквернённым модом. Не боевой стат.';
+    case 'alloy':
+      return 'Сплав (Alloy): удаляет случайный мод на редком предмете и добавляет этот мод (занимает крафт-слот; с Omen of Dextral/Sinistral Crystallisation удаляет только суффикс/префикс).';
+    case 'breach':
+      return 'Заменяет случайный мод на редком предмете на расколотый + крафт мод.';
+    case 'perfect_essence':
+      return 'Удаляет случайный мод на редком предмете и добавляет этот мод (занимает крафт-слот).';
+    case 'essence':
+      return 'Улучшает волшебный предмет в редкий с гарантированным модом (занимает крафт-слот).';
+  }
+}
+
+export interface HeaderSummaryTierInfo {
+  tier: WandModTierDto | undefined;
+  hasNatural: boolean;
+  hasDesecrated: boolean;
+  hasEssence: boolean;
+  hasAlloy: boolean;
+  isAbyssMark: boolean;
+  essenceTiers: WandModTierDto[];
+}
+
+/**
+ * Picks the representative header summary tier: best natural tier (non-essence, non-desecrated)
+ * when available, otherwise `fam.tiers[0]`, along with source presence flags.
+ */
+export function getHeaderSummaryTier(fam: WandModFamilyDto): HeaderSummaryTierInfo {
+  const naturalTier = fam.tiers.find((t) => !t.is_essence_only && !t.is_desecrated);
+  const hasNatural = Boolean(naturalTier);
+  const hasDesecrated = fam.is_desecrated || fam.tiers.some((t) => t.is_desecrated);
+  const isAbyssMark = fam.primary_stat_id === 'essence_abyss_guaranteed_pick';
+  const essenceTiers = fam.tiers.filter((t) => t.is_essence_only || Boolean(t.essence_name_en));
+  const hasAlloy = essenceTiers.some(
+    (t) => classifyEssenceTier(t, fam.primary_stat_id) === 'alloy',
+  );
+  const hasEssence = essenceTiers.some((t) => {
+    const kind = classifyEssenceTier(t, fam.primary_stat_id);
+    return kind !== null && kind !== 'alloy' && kind !== 'abyss_mark';
+  });
+  return {
+    tier: naturalTier ?? fam.tiers[0],
+    hasNatural,
+    hasDesecrated,
+    hasEssence,
+    hasAlloy,
+    isAbyssMark,
+    essenceTiers,
+  };
+}
+
+const ABYSS_MARK_STAT_ID = 'essence_abyss_guaranteed_pick';
+
+function familyStatIdsForRange(
+  fam: WandModFamilyDto,
+  minTier: number,
+  maxTier: number,
+): string[] {
+  const rep =
+    fam.tiers.find((t) => t.tier >= minTier && t.tier <= maxTier && t.stats.length > 0) ??
+    fam.tiers.find((t) => t.stats.length > 0);
+  const ids: string[] = [];
+  if (rep) {
+    for (const s of rep.stats) {
+      const sid = s.stat_id.trim();
+      if (sid && !ids.includes(sid)) ids.push(sid);
+    }
+  }
+  if (ids.length === 0) {
+    for (const sid of fam.primary_stat_id.split('+').map((x) => x.trim())) {
+      if (sid && !ids.includes(sid)) ids.push(sid);
+    }
+  }
+  return ids;
+}
+
+interface StatRangeConstraint {
+  minVal: number;
+  maxVal: number;
+  isNegative: boolean;
+}
+
+function targetStatConstraint(
+  tiers: readonly WandModTierDto[],
+  statId: string,
+  allowFirstFallback: boolean,
+): StatRangeConstraint | null {
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (const t of tiers) {
+    const st =
+      t.stats.find((s) => s.stat_id.trim() === statId) ??
+      (allowFirstFallback ? t.stats[0] : undefined);
+    if (!st) continue;
+    const lo = Math.min(st.min, st.max);
+    const hi = Math.max(st.min, st.max);
+    if (lo < minVal) minVal = lo;
+    if (hi > maxVal) maxVal = hi;
+  }
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return null;
+  return {
+    minVal,
+    maxVal,
+    isNegative: maxVal <= 0 && minVal < 0,
+  };
+}
+
+export type EquivalentReqFilter = Pick<
+  SolveModReqInput,
+  'min_tier' | 'max_tier' | 'min_roll_value'
+>;
+
+export interface EquivalentEssenceMatch {
+  family: WandModFamilyDto;
+  tiers: WandModTierDto[];
+}
+
+/**
+ * Finds alternative Essence/Alloy mod families (and their qualifying tiers) in the same affix slot
+ * whose per-tier stat_id set contains every stat_id of `family` and can satisfy `req`'s tier/roll
+ * bounds (including negative reduction stats where more negative is stronger).
+ */
+export function findEquivalentEssenceMatches(
+  family: WandModFamilyDto,
+  allFamilies: readonly WandModFamilyDto[],
+  allowEssences: boolean,
+  allowAlloys: boolean,
+  req?: EquivalentReqFilter,
+): EquivalentEssenceMatch[] {
+  if (!allowEssences && !allowAlloys) return [];
+  const minT = req ? Math.max(1, Math.min(req.min_tier, req.max_tier)) : 1;
+  const maxT = req ? Math.max(minT, Math.max(req.min_tier, req.max_tier)) : Number.MAX_SAFE_INTEGER;
+  const targetStats = familyStatIdsForRange(family, minT, maxT);
+  if (targetStats.length === 0 || targetStats.includes(ABYSS_MARK_STAT_ID)) return [];
+
+  const targetTiers = family.tiers.filter((t) => t.tier >= minT && t.tier <= maxT);
+  const primaryConstraint = targetStatConstraint(targetTiers, targetStats[0], true);
+  const secondaryConstraints = targetStats
+    .slice(1)
+    .map((sid) => targetStatConstraint(targetTiers, sid, false));
+  const explicitRoll =
+    req?.min_roll_value != null && Number.isFinite(req.min_roll_value)
+      ? req.min_roll_value
+      : null;
+
+  const out: EquivalentEssenceMatch[] = [];
+  for (const cand of allFamilies) {
+    if (cand.slot !== family.slot || cand.mod_group === family.mod_group) continue;
+    if (cand.primary_stat_id.split('+').some((s) => s.trim() === ABYSS_MARK_STAT_ID)) continue;
+
+    const qualifying: WandModTierDto[] = [];
+    for (const ct of cand.tiers) {
+      if (!ct.is_essence_only && ct.essence_name_en == null) continue;
+      if (isAlloyTier(ct) ? !allowAlloys : !allowEssences) continue;
+      if (ct.stats.some((s) => s.stat_id.trim() === ABYSS_MARK_STAT_ID)) continue;
+
+      if (ct.stats.length === 0) {
+        const fallbackIds = cand.primary_stat_id
+          .split('+')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (
+          explicitRoll === null &&
+          primaryConstraint === null &&
+          targetStats.every((sid) => fallbackIds.includes(sid))
+        ) {
+          qualifying.push(ct);
+        }
+        continue;
+      }
+
+      const primaryIdx = ct.stats.findIndex((s) => s.stat_id.trim() === targetStats[0]);
+      if (primaryIdx < 0) continue;
+      const primaryStat = ct.stats[primaryIdx];
+      const candLo = Math.min(primaryStat.min, primaryStat.max);
+      const candHi = Math.max(primaryStat.min, primaryStat.max);
+      const isNegPrimary = primaryConstraint?.isNegative ?? (candHi <= 0 && candLo < 0);
+
+      if (explicitRoll !== null) {
+        if (isNegPrimary) {
+          if (primaryIdx === 0 ? candLo > explicitRoll : candHi > explicitRoll) continue;
+        } else if (primaryIdx === 0 ? candHi < explicitRoll : candLo < explicitRoll) {
+          continue;
+        }
+      } else if (primaryConstraint !== null) {
+        if (primaryConstraint.isNegative) {
+          if (candLo > primaryConstraint.maxVal) continue;
+        } else if (candHi < primaryConstraint.minVal) {
+          continue;
+        }
+      }
+
+      let secondaryOk = true;
+      for (let k = 1; k < targetStats.length; k += 1) {
+        const st = ct.stats.find((s) => s.stat_id.trim() === targetStats[k]);
+        if (!st) {
+          secondaryOk = false;
+          break;
+        }
+        const sc = secondaryConstraints[k - 1];
+        if (sc !== null) {
+          const sLo = Math.min(st.min, st.max);
+          const sHi = Math.max(st.min, st.max);
+          if (sc.isNegative ? sLo > sc.maxVal : sHi < sc.minVal) {
+            secondaryOk = false;
+            break;
+          }
+        }
+      }
+      if (!secondaryOk) continue;
+
+      qualifying.push(ct);
+    }
+
+    if (qualifying.length > 0) {
+      out.push({ family: cand, tiers: qualifying });
+    }
+  }
+  return out;
+}
+
+/**
+ * Finds alternative Essence/Alloy mod families in the same affix slot matching `family` and `req`.
+ */
+export function findEquivalentEssenceFamilies(
+  family: WandModFamilyDto,
+  allFamilies: readonly WandModFamilyDto[],
+  allowEssences: boolean,
+  allowAlloys: boolean,
+  req?: EquivalentReqFilter,
+): WandModFamilyDto[] {
+  return findEquivalentEssenceMatches(family, allFamilies, allowEssences, allowAlloys, req).map(
+    (m) => m.family,
+  );
+}
+
+/**
+ * Aggregates and formats numeric roll bounds across an arbitrary slice of tiers using
+ * `stats_display` when present and clean fallback formatting otherwise.
+ */
+export function formatTiersStatsRange(tiers: readonly WandModTierDto[]): string {
+  if (tiers.length === 0) return '';
+
+  const templateTier = tiers.find((t) => t.stats.length > 0);
+  const templateStats = templateTier?.stats ?? [];
+  if (templateStats.length > 0) {
+    const rendered: Array<{ statId: string; text: string }> = [];
+    for (let si = 0; si < templateStats.length; si += 1) {
+      const statId = templateStats[si].stat_id;
+      let sMin = Infinity;
+      let sMax = -Infinity;
+      let tr: StatDisplayTransform | undefined;
+      let anyFlag = false;
+      let hasDisplayMeta = false;
+      let matchedInDisplay = false;
+
+      for (const t of tiers) {
+        if (t.stats_display?.length) {
+          hasDisplayMeta = true;
+          const match = t.stats_display.find((d) => d.stat_id === statId);
+          if (match) {
+            matchedInDisplay = true;
+            if (match.is_flag) anyFlag = true;
+            if (!tr) tr = match;
+          }
+        }
+        const st =
+          t.stats.find((x) => x.stat_id === statId) ??
+          (t.stats.length === templateStats.length ? t.stats[si] : undefined);
+        if (!st) continue;
+        const a = Math.min(st.min, st.max);
+        const b = Math.max(st.min, st.max);
+        if (a < sMin) sMin = a;
+        if (b > sMax) sMax = b;
+      }
+
+      if (!Number.isFinite(sMin) || !Number.isFinite(sMax)) continue;
+      if (anyFlag || tr?.is_flag) continue;
+      // Skip hidden `no_description` stats omitted from populated `stats_display` metadata.
+      if (hasDisplayMeta && !matchedInDisplay) continue;
+      if (!tr && isFlagLikeStat(statId, sMin, sMax)) continue;
+
+      const text = formatStatRangeSegment(statId, sMin, sMax, tr);
+      if (text) rendered.push({ statId, text });
+    }
+
+    if (rendered.length === 0) return '';
+
+    const parts: string[] = [];
+    let i = 0;
+    while (i < rendered.length) {
+      if (i + 1 < rendered.length && isMinMaxStatPair(rendered[i].statId, rendered[i + 1].statId)) {
+        parts.push(`${rendered[i].text} → ${rendered[i + 1].text}`);
+        i += 2;
+      } else {
+        parts.push(rendered[i].text);
+        i += 1;
+      }
+    }
+    return parts.join(' / ');
+  }
+
+  if (tiers.length === 1 && tiers[0].roll_summary) {
+    return tiers[0].roll_summary;
+  }
+  return '';
+}
+
 /**
  * Formats the exact numeric roll range across `[minTier..=maxTier]` for a mod family,
- * matching `format_roll_summary` / `ItemTooltipCard.vue` formatting for single & hybrid stats.
+ * using `stats_display` transforms when available and clean fallback formatting otherwise.
  */
 export function formatTierStatsRange(
   fam: WandModFamilyDto,
@@ -390,37 +1040,12 @@ export function formatTierStatsRange(
   const tiers = fam.tiers.filter((t) => t.tier >= lo && t.tier <= hi);
   if (tiers.length === 0) return '';
 
-  const templateStats = tiers[0].stats;
-  if (templateStats.length > 0) {
-    const parts: string[] = [];
-    for (let si = 0; si < templateStats.length; si += 1) {
-      const statId = templateStats[si].stat_id;
-      let sMin = Infinity;
-      let sMax = -Infinity;
-      for (const t of tiers) {
-        const st = t.stats.find((x) => x.stat_id === statId) ?? t.stats[si];
-        if (!st) continue;
-        const a = Math.min(st.min, st.max);
-        const b = Math.max(st.min, st.max);
-        if (a < sMin) sMin = a;
-        if (b > sMax) sMax = b;
-      }
-      if (!Number.isFinite(sMin) || !Number.isFinite(sMax)) continue;
-      if (statId.endsWith('+%')) {
-        parts.push(sMin === sMax ? `${sMin}%` : `${sMin}–${sMax}%`);
-      } else if (statId.endsWith('_+')) {
-        const fmtSigned = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
-        parts.push(sMin === sMax ? fmtSigned(sMin) : `${fmtSigned(sMin)}–${fmtSigned(sMax)}`);
-      } else {
-        parts.push(sMin === sMax ? `${sMin}` : `${sMin}–${sMax}`);
-      }
-    }
-    if (parts.length > 0) return parts.join(' / ');
-  }
+  const formatted = formatTiersStatsRange(tiers);
+  if (formatted) return formatted;
 
-  if (tiers.length === 1 && tiers[0].roll_summary) {
-    return tiers[0].roll_summary;
-  }
+  // If the tiers had stats and every stat was filtered as a flag / 0..0, return empty string.
+  if (tiers.some((t) => t.stats.length > 0)) return '';
+
   const bounds = rollBoundsForRange(fam, lo, hi);
   if (bounds.min === 0 && bounds.max === 0) return '';
   return bounds.min === bounds.max ? `${bounds.min}` : `${bounds.min}–${bounds.max}`;

@@ -1,7 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { formatLabel } from '../api';
-import { matchesModQuery, pluralTiersRu } from '../modSearch';
+import {
+  classifyEssenceTier,
+  essenceMechanicHintRu,
+  formatScaledStatValue,
+  formatTierStatText,
+  getHeaderSummaryTier,
+  getPrimaryStatTransform,
+  matchesModQuery,
+  pluralTiersRu,
+  type EssenceSourceKind,
+  type HeaderSummaryTierInfo,
+} from '../modSearch';
 import type {
   ModBlockInfo,
   ModLangMode,
@@ -15,6 +26,9 @@ const props = defineProps<{
   title: string;
   slotKind: 'Prefix' | 'Suffix';
   families: WandModFamilyDto[];
+  allFamilies?: WandModFamilyDto[];
+  allowEssences?: boolean;
+  allowAlloys?: boolean;
   selectedGroups: Set<number>;
   selectedReqMap: Record<number, SolveModReqInput>;
   orGroupModSet: Set<number>;
@@ -42,6 +56,57 @@ const filtered = computed(() =>
   props.families.filter((f) => matchesModQuery(f, search.value)),
 );
 
+interface FamilyEssenceMeta {
+  pillLabel: string;
+  primaryHint: string;
+  tooltip: string;
+}
+
+function buildFamilyEssenceMeta(
+  fam: WandModFamilyDto,
+  summary: HeaderSummaryTierInfo,
+): FamilyEssenceMeta {
+  const names: string[] = [];
+  const hints: string[] = [];
+  if (summary.isAbyssMark) {
+    hints.push(essenceMechanicHintRu('abyss_mark'));
+  }
+  for (const t of summary.essenceTiers) {
+    const label = formatLabel(t.essence_name_en ?? '', t.essence_name_ru ?? '', props.modLang);
+    if (label && !names.includes(label)) names.push(label);
+    const kind = classifyEssenceTier(t, fam.primary_stat_id);
+    if (kind) {
+      const h = essenceMechanicHintRu(kind);
+      if (!hints.includes(h)) hints.push(h);
+    }
+  }
+  if (summary.isAbyssMark && names.length === 0) {
+    names.push('Essence of the Abyss');
+  }
+  const pillLabel =
+    names.length === 0
+      ? ''
+      : names.length === 1
+        ? names[0]
+        : `${names[0]} (+${names.length - 1})`;
+  const primaryHint = hints[0] ?? '';
+  const tipParts: string[] = [];
+  if (names.length > 0) tipParts.push(names.join(', '));
+  for (const h of hints) tipParts.push(h);
+  return {
+    pillLabel,
+    primaryHint,
+    tooltip: tipParts.join('\n'),
+  };
+}
+
+const filteredEntries = computed(() =>
+  filtered.value.map((fam) => {
+    const summary = getHeaderSummaryTier(fam);
+    return { fam, summary, essMeta: buildFamilyEssenceMeta(fam, summary) };
+  }),
+);
+
 function toggleExpand(modGroup: number): void {
   const next = new Set(expandedGroups.value);
   if (next.has(modGroup)) next.delete(modGroup);
@@ -61,9 +126,14 @@ function reqFor(modGroup: number): SolveModReqInput | undefined {
   return props.selectedReqMap[modGroup];
 }
 
-function compactReqBadge(req: SolveModReqInput): string {
+function compactReqBadge(req: SolveModReqInput, fam: WandModFamilyDto): string {
   const tierTxt = req.min_tier === req.max_tier ? `T${req.min_tier}` : `T${req.min_tier}–T${req.max_tier}`;
-  return req.min_roll_value !== null ? `${tierTxt} · ≥${req.min_roll_value}` : tierTxt;
+  if (req.min_roll_value === null) return tierTxt;
+  const sample = fam.tiers.find((t) => t.tier >= req.min_tier && t.tier <= req.max_tier) ?? fam.tiers[0];
+  const tr = getPrimaryStatTransform(sample, fam.primary_stat_id);
+  const statId = sample?.stats[0]?.stat_id ?? fam.primary_stat_id;
+  const formatted = formatScaledStatValue(req.min_roll_value, tr, statId);
+  return formatted ? `${tierTxt} · ≥${formatted}` : tierTxt;
 }
 
 function handleAddAndOpen(fam: WandModFamilyDto, minTier?: number, maxTier?: number): void {
@@ -75,17 +145,78 @@ function handleAddAndOpen(fam: WandModFamilyDto, minTier?: number, maxTier?: num
   }
 }
 
-function isEssenceOnlyFamily(fam: WandModFamilyDto): boolean {
-  return fam.tiers.length > 0 && fam.tiers.every((t) => t.is_essence_only);
+function familyHeaderTitle(
+  fam: WandModFamilyDto,
+  summaryTier: WandModTierDto | undefined,
+  essMeta: FamilyEssenceMeta,
+): string {
+  const warn = selectedBaseWarnOf(fam.mod_group);
+  if (warn) return warn;
+  const block = blockInfoOf(fam.mod_group);
+  if (block) return block.reasonTitle;
+
+  const lines: string[] = [];
+  const statText = formatTierStatText(summaryTier, props.modLang);
+  if (statText) lines.push(statText);
+  const primary = formatLabel(fam.label_en, fam.label_ru, props.modLang);
+  const secondary =
+    props.modLang === 'ru'
+      ? fam.label_en
+      : props.modLang === 'en'
+        ? fam.label_ru
+        : '';
+  if (secondary && secondary !== primary && !statText.includes(secondary)) {
+    lines.push(secondary);
+  }
+  if (essMeta.tooltip) {
+    lines.push(essMeta.tooltip);
+  }
+  return lines.length ? lines.join('\n') : primary;
 }
 
-function hasEssenceTier(fam: WandModFamilyDto): boolean {
-  return fam.tiers.some((t) => t.is_essence_only);
+function tierRowStatText(t: WandModTierDto): string {
+  return formatTierStatText(t, props.modLang);
 }
 
-function tierWeightLabel(t: WandModTierDto): string {
+function tierEssenceKind(t: WandModTierDto, fam: WandModFamilyDto): EssenceSourceKind | null {
+  return classifyEssenceTier(t, fam.primary_stat_id);
+}
+
+function tierEssenceDotTitle(t: WandModTierDto, fam: WandModFamilyDto): string {
+  const kind = tierEssenceKind(t, fam);
+  if (!kind) return '';
+  const ess = formatLabel(t.essence_name_en ?? '', t.essence_name_ru ?? '', props.modLang);
+  const fallbackName =
+    kind === 'alloy' ? 'Сплав (Alloy)' : kind === 'abyss_mark' ? 'Essence of the Abyss' : 'Эссенция';
+  return `${ess || fallbackName}\n${essenceMechanicHintRu(kind)}`;
+}
+
+function tierRowTooltip(t: WandModTierDto, fam: WandModFamilyDto): string {
+  const parts: string[] = [];
+  const statText = formatTierStatText(t, props.modLang);
+  if (statText) parts.push(statText);
+  const flavor = formatLabel(t.name_en, t.name_ru, props.modLang);
+  if (flavor && flavor !== statText) parts.push(`«${flavor}»`);
+  const essKind = tierEssenceKind(t, fam);
+  if (essKind) {
+    const ess = formatLabel(t.essence_name_en ?? '', t.essence_name_ru ?? '', props.modLang);
+    if (ess) parts.push(ess);
+    parts.push(essenceMechanicHintRu(essKind));
+  }
+  if (t.is_desecrated) {
+    parts.push('Осквернённый мод (Колодец Душ)');
+  }
+  return parts.join('\n');
+}
+
+function tierWeightLabel(t: WandModTierDto, fam: WandModFamilyDto): string {
   if (t.is_desecrated) return 'Бездна';
-  if (t.is_essence_only) return 'Эссенц.';
+  if (t.is_essence_only) {
+    const kind = tierEssenceKind(t, fam);
+    if (kind === 'alloy') return 'Сплав';
+    if (kind === 'abyss_mark') return 'Метка';
+    return 'Эссенц.';
+  }
   if (t.weight <= 0) return '—';
   return String(Math.round(t.weight));
 }
@@ -189,7 +320,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
         </div>
 
         <div
-          v-for="fam in filtered"
+          v-for="{ fam, summary, essMeta } in filteredEntries"
           :key="fam.mod_group"
           class="fam-card"
           :class="{
@@ -211,11 +342,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
               type="button"
               class="fam-toggle-btn"
               :aria-expanded="isExpanded(fam.mod_group)"
-              :title="
-                selectedBaseWarnOf(fam.mod_group) ??
-                blockInfoOf(fam.mod_group)?.reasonTitle ??
-                `${fam.label_en} (${fam.primary_stat_id})`
-              "
+              :title="familyHeaderTitle(fam, summary.tier, essMeta)"
               @click="toggleExpand(fam.mod_group)"
             >
               <span class="fam-chevron" aria-hidden="true">
@@ -228,15 +355,68 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                 </div>
                 <div class="fam-sub">
                   <span class="fam-tier-count">{{ pluralTiersRu(fam.tiers.length) }}</span>
-                  <span v-if="fam.tiers[0]?.roll_summary" class="fam-top-roll mono">
-                    T1: {{ fam.tiers[0].roll_summary }}
-                  </span>
-                  <span v-if="fam.tiers[0]?.ilvl_req" class="fam-ilvl muted">
-                    ilvl {{ fam.tiers[0].ilvl_req }}
-                  </span>
-                  <span v-if="fam.is_desecrated" class="mini-tag mini-tag--desec">Бездна</span>
-                  <span v-else-if="isEssenceOnlyFamily(fam)" class="mini-tag mini-tag--ess">Эссенция</span>
-                  <span v-else-if="hasEssenceTier(fam)" class="mini-tag mini-tag--ess">+Эссенция</span>
+                  <template v-if="summary.hasNatural">
+                    <span v-if="summary.tier?.roll_summary" class="fam-top-roll mono">
+                      T{{ summary.tier.tier }}: {{ summary.tier.roll_summary }}
+                    </span>
+                    <span v-if="summary.tier?.ilvl_req" class="fam-ilvl muted">
+                      ilvl {{ summary.tier.ilvl_req }}
+                    </span>
+                    <span v-if="summary.hasDesecrated" class="mini-tag mini-tag--desec">+Бездна</span>
+                    <span
+                      v-if="summary.hasAlloy"
+                      class="mini-tag mini-tag--alloy"
+                      :title="essMeta.tooltip"
+                    >+Сплав</span>
+                    <span
+                      v-if="summary.hasEssence"
+                      class="mini-tag mini-tag--ess"
+                      :title="essMeta.tooltip"
+                    >+Эссенция</span>
+                    <span
+                      v-if="essMeta.pillLabel"
+                      class="fam-ess-pill"
+                      :class="{ 'fam-ess-pill--alloy': summary.hasAlloy }"
+                      :title="essMeta.tooltip"
+                    >
+                      {{ essMeta.pillLabel }}
+                    </span>
+                  </template>
+                  <template v-else>
+                    <span
+                      v-if="summary.isAbyssMark"
+                      class="mini-tag mini-tag--meta"
+                      :title="essMeta.tooltip"
+                    >Мета-крафт</span>
+                    <span v-else-if="summary.hasDesecrated" class="mini-tag mini-tag--desec">Бездна</span>
+                    <span
+                      v-if="!summary.isAbyssMark && summary.hasAlloy"
+                      class="mini-tag mini-tag--alloy"
+                      :title="essMeta.tooltip"
+                    >Сплав</span>
+                    <span
+                      v-if="!summary.isAbyssMark && summary.hasEssence"
+                      class="mini-tag mini-tag--ess"
+                      :title="essMeta.tooltip"
+                    >Эссенция</span>
+                    <span
+                      v-if="essMeta.pillLabel"
+                      class="fam-ess-pill"
+                      :class="{
+                        'fam-ess-pill--alloy': summary.hasAlloy,
+                        'fam-ess-pill--meta': summary.isAbyssMark,
+                      }"
+                      :title="essMeta.tooltip"
+                    >
+                      {{ essMeta.pillLabel }}
+                    </span>
+                    <span v-if="summary.tier?.roll_summary" class="fam-top-roll mono">
+                      {{ summary.tier.roll_summary }}
+                    </span>
+                    <span v-if="summary.tier && summary.tier.ilvl_req > 1" class="fam-ilvl muted">
+                      ilvl {{ summary.tier.ilvl_req }}
+                    </span>
+                  </template>
                   <span
                     v-if="orGroupModSet.has(fam.mod_group)"
                     class="mini-tag mini-tag--or-saved"
@@ -249,7 +429,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                     class="mini-tag mini-tag--tier-edit mono"
                     title="Нажмите на строку, чтобы настроить тир и минимальный ролл"
                   >
-                    {{ compactReqBadge(reqFor(fam.mod_group)!) }}
+                    {{ compactReqBadge(reqFor(fam.mod_group)!, fam) }}
                   </span>
                   <span
                     v-if="selectedBaseWarnOf(fam.mod_group)"
@@ -272,6 +452,9 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                   >
                     {{ blockInfoOf(fam.mod_group)?.reasonShort }}
                   </span>
+                </div>
+                <div v-if="summary.isAbyssMark && essMeta.primaryHint" class="fam-mech-hint">
+                  {{ essMeta.primaryHint }}
                 </div>
               </div>
             </button>
@@ -328,6 +511,9 @@ function isFamilyPickDisabled(modGroup: number): boolean {
             <ModTargetRow
               :req="reqFor(fam.mod_group)!"
               :family="fam"
+              :all-families="allFamilies ?? families"
+              :allow-essences="allowEssences"
+              :allow-alloys="allowAlloys"
               :mod-lang="modLang"
               inline
               @remove="emit('remove-mod', fam.mod_group)"
@@ -350,6 +536,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                 <tr
                   v-for="t in fam.tiers"
                   :key="`${fam.mod_group}-${t.tier}-${t.mod_id}`"
+                  :title="tierRowTooltip(t, fam)"
                   :class="{
                     'tier-above-ilvl': manualIlvl != null && t.ilvl_req > manualIlvl,
                     'tier-base-blocked': isTierBaseBlocked(t),
@@ -358,19 +545,40 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                   <td class="mono tier-num-cell">
                     T{{ t.tier }}
                     <span
-                      v-if="t.is_essence_only"
+                      v-if="tierEssenceKind(t, fam)"
                       class="tier-src-dot"
-                      :title="t.essence_name_ru || t.essence_name_en || 'Эссенция'"
-                    >Э</span>
+                      :class="{
+                        'tier-src-dot--alloy': tierEssenceKind(t, fam) === 'alloy',
+                        'tier-src-dot--meta': tierEssenceKind(t, fam) === 'abyss_mark',
+                      }"
+                      :title="tierEssenceDotTitle(t, fam)"
+                    >{{
+                      tierEssenceKind(t, fam) === 'alloy'
+                        ? 'С'
+                        : tierEssenceKind(t, fam) === 'abyss_mark'
+                          ? 'М'
+                          : 'Э'
+                    }}</span>
                     <span
-                      v-else-if="t.is_desecrated"
+                      v-if="t.is_desecrated"
                       class="tier-src-dot tier-src-dot--desec"
                       title="Осквернённый мод (Колодец Душ)"
                     >Б</span>
                   </td>
-                  <td class="mono tier-roll-cell">{{ t.roll_summary }}</td>
-                  <td class="mono muted">{{ t.ilvl_req }}</td>
-                  <td class="mono muted">{{ tierWeightLabel(t) }}</td>
+                  <td class="tier-roll-cell">
+                    <div v-if="t.roll_summary" class="mono tier-roll-main">{{ t.roll_summary }}</div>
+                    <div
+                      v-if="tierRowStatText(t) && tierRowStatText(t) !== t.roll_summary"
+                      class="tier-stat-text"
+                      :class="{ 'tier-stat-text--primary': !t.roll_summary }"
+                    >
+                      {{ tierRowStatText(t) }}
+                    </div>
+                  </td>
+                  <td class="mono muted">
+                    {{ t.ilvl_req > 1 || (!t.is_desecrated && !t.is_essence_only) ? t.ilvl_req : '—' }}
+                  </td>
+                  <td class="mono muted">{{ tierWeightLabel(t, fam) }}</td>
                   <td class="tier-pick-cell">
                     <button
                       v-if="t.tier > 1"
@@ -397,7 +605,7 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                         selectedBaseWarnOf(fam.mod_group) ??
                         (isTierBaseBlocked(t)
                           ? `Тир T${t.tier} недоступен на выбранной базе`
-                          : `Выбрать только T${t.tier} (${t.roll_summary})`)
+                          : `Выбрать только T${t.tier}${t.roll_summary ? ` (${t.roll_summary})` : ''}`)
                       "
                       @click="emit('add-required', fam, t.tier, t.tier)"
                     >
@@ -579,7 +787,10 @@ function isFamilyPickDisabled(modGroup: number): boolean {
 }
 
 .fam-card--base-blocked .mini-tag--desec,
-.fam-card--base-blocked .mini-tag--ess {
+.fam-card--base-blocked .mini-tag--ess,
+.fam-card--base-blocked .mini-tag--alloy,
+.fam-card--base-blocked .mini-tag--meta,
+.fam-card--base-blocked .fam-ess-pill {
   color: #8c8c8c;
   border-color: #444444;
   background: #202020;
@@ -719,6 +930,49 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   color: #91b4ff;
   border-color: rgba(121, 152, 248, 0.45);
   background: rgba(121, 152, 248, 0.1);
+}
+
+.mini-tag--alloy {
+  color: #f0b86e;
+  border-color: rgba(230, 162, 74, 0.5);
+  background: rgba(230, 162, 74, 0.12);
+}
+
+.mini-tag--meta {
+  color: #d6a4ff;
+  border-color: rgba(186, 120, 245, 0.5);
+  background: rgba(164, 92, 224, 0.14);
+}
+
+.fam-ess-pill {
+  padding: 0 5px;
+  font-size: 0.68rem;
+  color: #b4c8f2;
+  border: 1px solid rgba(121, 152, 248, 0.28);
+  background: rgba(121, 152, 248, 0.06);
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fam-ess-pill--alloy {
+  color: #e8c796;
+  border-color: rgba(230, 162, 74, 0.32);
+  background: rgba(230, 162, 74, 0.07);
+}
+
+.fam-ess-pill--meta {
+  color: #d9b8f5;
+  border-color: rgba(186, 120, 245, 0.34);
+  background: rgba(164, 92, 224, 0.08);
+}
+
+.fam-mech-hint {
+  margin-top: 3px;
+  font-size: 0.69rem;
+  line-height: 1.28;
+  color: var(--text-muted);
 }
 
 .mini-tag--base-blocked {
@@ -887,6 +1141,26 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   font-weight: 600;
 }
 
+.tier-roll-main {
+  line-height: 1.25;
+}
+
+.tier-stat-text {
+  font-size: 0.68rem;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.25;
+  margin-top: 1px;
+  word-break: break-word;
+}
+
+.tier-stat-text--primary {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-main);
+  margin-top: 0;
+}
+
 .tier-src-dot {
   display: inline-block;
   margin-left: 3px;
@@ -894,6 +1168,16 @@ function isFamilyPickDisabled(modGroup: number): boolean {
   font-size: 0.63rem;
   color: #91b4ff;
   border: 1px solid rgba(121, 152, 248, 0.45);
+}
+
+.tier-src-dot--alloy {
+  color: #f0b86e;
+  border-color: rgba(230, 162, 74, 0.5);
+}
+
+.tier-src-dot--meta {
+  color: #d6a4ff;
+  border-color: rgba(186, 120, 245, 0.5);
 }
 
 .tier-src-dot--desec {

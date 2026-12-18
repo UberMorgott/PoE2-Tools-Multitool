@@ -2388,18 +2388,21 @@ fn craft_net_v2_actively_guides_search_and_predicts_all_new_mechanics() {
                 min_tier: spell_t,
                 max_tier: spell_t.saturating_add(1),
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: plus_lvl_fam.mod_group,
                 min_tier: lvl_t,
                 max_tier: lvl_t.saturating_add(1),
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_fam.mod_group,
                 min_tier: cast_t,
                 max_tier: cast_t.saturating_add(1),
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ],
         groups: Vec::new(),
@@ -2440,6 +2443,8 @@ fn craft_net_v2_actively_guides_search_and_predicts_all_new_mechanics() {
         allow_whittling: true,
         allow_fracturing: false,
         allow_desecration: true,
+        allow_essences: true,
+        allow_alloys: true,
         rule_profile: RuleProfile::Patch05,
         allow_hinekora_lock: false,
         allow_catalysing: false,
@@ -2470,7 +2475,8 @@ fn craft_net_v2_actively_guides_search_and_predicts_all_new_mechanics() {
     };
     cfg_on.max_states = 2_500;
     cfg_on.max_outcomes = 4_000_000;
-    cfg_on.max_build_ms = 15_000;
+    // Compare the same state and outcome budgets regardless of competing build activity.
+    cfg_on.max_build_ms = 0;
     cfg_on.mc_rollouts = 200;
     cfg_on.use_neural_guide = true;
 

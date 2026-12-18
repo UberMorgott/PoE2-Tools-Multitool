@@ -1,23 +1,35 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import {
   api,
   formatBreakEvenCeiling,
   formatCost,
   formatDivShort,
+  makeSolveId,
   formatLabel,
 } from '../api';
+import {
+  formatCurrencyTooltip,
+  resolveActionIconTooltips,
+  type CurrencyTooltipInfo,
+} from '../currencyTooltips';
 import {
   annotateTierRangesInText,
   computeSummaryDiff,
   deduplicateStrategies,
+  formatScaledStatValue,
+  formatTiersStatsRange,
+  getPrimaryStatTransform,
   matchesModQuery,
+  parseDisplayRollToRaw,
   requiredIlvlForMod,
   tierRollMax,
   tierRollMin,
   type DeduplicatedStrategy,
 } from '../modSearch';
 import {
+  UNIDENTIFIED_START_ITEM_ERROR,
+  applyBaseAffixPin,
   buildHistoryTitle,
   buildInitialWizardProgress,
   cloneCurrentItem,
@@ -27,16 +39,18 @@ import {
   encodePersistedStartItem,
   isPendingDesecrateSpecial,
   isSpecialAffix,
+  pendingDesecrateBone,
   remapPersistedGoal,
   sanitizePersistedStartItem,
   startAffixRollBounds,
+  strategyStartsWithMarketPurchase,
   stripStartItemMetadata,
+  validateStartItem as validateStartItemState,
   type SanitizedStartItemResult,
+  type StartItemValidation,
 } from '../sessionPersistence';
 import type {
   AffixSlot,
-  AffixSpecial,
-  BoneTier,
   BranchSummary,
   ClipboardMatchResponse,
   CraftEditorDraft,
@@ -73,10 +87,11 @@ import type {
 } from '../types';
 import CraftFlowGraph from './CraftFlowGraph.vue';
 import CraftMasterWizard from './CraftMasterWizard.vue';
-import CraftSimulatorTab from './CraftSimulatorTab.vue';
 import GameIcon from './GameIcon.vue';
 import ItemTooltipCard, { type OrPickingTarget } from './ItemTooltipCard.vue';
 import ModFamilyColumn from './ModFamilyColumn.vue';
+
+const CraftSimulatorTab = defineAsyncComponent(() => import('./CraftSimulatorTab.vue'));
 
 const props = defineProps<{
   catalog: WandCatalogDto | null;
@@ -85,6 +100,7 @@ const props = defineProps<{
   wallet: Record<string, number>;
   savedGoals: SavedGoal[];
   liveClipboard: ClipboardMatchResponse | null;
+  clipboardCaptureSeq: number;
   modLang: ModLangMode;
   league: string;
   customEntryOffers: CustomEntryOfferInput[];
@@ -201,6 +217,8 @@ const salvageGoodMissEx = ref(0);
 const speedPriority = ref(35); // 0 = cheapest, 100 = fastest
 const allowDesecration = ref(true);
 const allowFracturing = ref(true);
+const allowEssences = ref(true);
+const allowAlloys = ref(true);
 const allowHinekoraLock = ref(true);
 const allowCatalysing = ref(true);
 const allowWhittling = ref(false);
@@ -209,11 +227,37 @@ const allowAstridsCreativity = ref(false);
 const allowPutrefaction = ref(false);
 const allowSanctification = ref(false);
 const allowVaal = ref(false);
-const keepBase = ref(false);
+const continueKeepBase = ref(true);
+const scratchKeepBase = ref(false);
+const activeKeepBase = computed<boolean>({
+  get: () => (craftMode.value === 'continue' ? continueKeepBase.value : scratchKeepBase.value),
+  set: (val: boolean) => {
+    if (craftMode.value === 'continue') continueKeepBase.value = val;
+    else scratchKeepBase.value = val;
+  },
+});
 const useNeuralGuide = ref(false);
 const ruleProfile = ref<RuleProfile>('Patch10');
 const AUTO_SEARCH_STATES = 32000;
 const maxStatesDepth = ref<number>(AUTO_SEARCH_STATES);
+const weightsSyncing = ref(false);
+const weightsMessage = ref('');
+
+async function syncWeightsFromLab(): Promise<void> {
+  if (weightsSyncing.value) return;
+  weightsSyncing.value = true;
+  weightsMessage.value = '';
+  try {
+    const result = await api.syncWeights();
+    weightsMessage.value = result.synced
+      ? `${result.message}. Повторите расчёт, чтобы применить новые веса.`
+      : result.message;
+  } catch (err) {
+    weightsMessage.value = err instanceof Error ? err.message : 'Не удалось обновить веса.';
+  } finally {
+    weightsSyncing.value = false;
+  }
+}
 
 const ASTRID_SOCKETABLE_CLASSES = new Set([
   'Wand',
@@ -261,6 +305,7 @@ const isAstridSocketableClass = computed(() =>
 // Clipboard & manual starting-base builder state
 const manualClipboardText = ref('');
 const clipboardError = ref('');
+const pendingSameClassClipboard = ref<ClipboardMatchResponse | null>(null);
 const manualAffixSearch = ref('');
 const manualAffixModGroup = ref<number>(0);
 const manualAffixTier = ref<number>(1);
@@ -276,6 +321,7 @@ const solveResult = ref<SolveResponse | null>(null);
 const lastSolvedRequest = ref<SolveRequest | null>(null);
 const solveRunId = ref(0);
 const activeSolveId = ref<string | null>(null);
+const stoppingSamples = ref(false);
 const selectedStrategyKind = ref<StrategyKind>('Cheapest');
 const initializedDefaults = ref(false);
 const openingTradeOfferId = ref<string | null>(null);
@@ -713,227 +759,36 @@ const minGoalIlvl = computed<number | null>(() => {
   return maxReq;
 });
 
-interface StartItemValidation {
-  valid: boolean;
-  errors: string[];
-  warnings: string[];
-  prefixCount: number;
-  suffixCount: number;
-  fracturedCount: number;
-  craftedCount: number;
-  desecratedOrPendingCount: number;
-  pendingCount: number;
-}
-
-function pendingDesecrateBone(special: AffixSpecial | undefined): BoneTier | null {
-  return typeof special === 'object' && special !== null && 'PendingDesecrate' in special
-    ? special.PendingDesecrate.bone
-    : null;
-}
-
 function validateStartItem(
   item: CurrentItemInput | null,
   requireBase = false,
 ): StartItemValidation {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  let prefixCount = 0;
-  let suffixCount = 0;
-  let fracturedCount = 0;
-  let craftedCount = 0;
-  let desecratedOrPendingCount = 0;
-  let pendingCount = 0;
-  let nonPutrefactionPendingCount = 0;
-  let putrefactionPendingCount = 0;
-
-  if (!item) {
-    return {
-      valid: false,
-      errors: ['Стартовый предмет не задан'],
-      warnings,
-      prefixCount,
-      suffixCount,
-      fracturedCount,
-      craftedCount,
-      desecratedOrPendingCount,
-      pendingCount,
-    };
-  }
-
-  const bases = props.catalog?.bases ?? [];
-  if (requireBase || item.base_id != null) {
-    if (item.base_id == null || !bases.some((b) => b.base_id === item.base_id)) {
-      errors.push('Выберите действительную базу предмета из текущего класса.');
-    }
-  }
-  if (
-    item.ilvl != null &&
-    (!Number.isFinite(item.ilvl) || !Number.isInteger(item.ilvl) || item.ilvl < 1 || item.ilvl > 100)
-  ) {
-    errors.push('Уровень предмета (ilvl) должен быть целым числом от 1 до 100.');
-  }
-  if (item.astrid_socketed && !isAstridSocketableClass.value) {
-    errors.push('Изобретательность Астрид недоступна для этого класса предмета.');
-  }
-  if (item.rarity === 'Unique') {
-    errors.push('Уникальные предметы нельзя докрафчивать.');
-  }
-
-  const seenGroups = new Set<number>();
-  const seenExcl = new Map<number, string>();
-
-  for (const a of item.affixes) {
-    if (isSpecialAffix(a)) {
-      const slot: AffixSlot = a.slot === 'Suffix' ? 'Suffix' : 'Prefix';
-      if (slot === 'Prefix') prefixCount += 1;
-      else suffixCount += 1;
-      if (isPendingDesecrateSpecial(a.special)) {
-        pendingCount += 1;
-        desecratedOrPendingCount += 1;
-        if (a.provenance === 'Fractured') {
-          errors.push('Нераскрытый мод Бездны не может быть расколотым.');
-        }
-        if (pendingDesecrateBone(a.special) === 'Putrefaction') {
-          putrefactionPendingCount += 1;
-        } else {
-          nonPutrefactionPendingCount += 1;
-        }
-      } else if (a.special === 'MarkOfAbyssalLord') {
-        craftedCount += 1;
-        if (a.provenance === 'Fractured') fracturedCount += 1;
-      }
-      if (a.rolled_value != null) {
-        errors.push('Специальный аффикс (нераскрытая Бездна / Метка) не может иметь числовой ролл.');
-      }
-      continue;
-    }
-
-    const fam = familyByGroup(a.mod_group);
-    if (!fam) {
-      errors.push(`Неизвестный аффикс #${a.mod_group} в текущем каталоге.`);
-      continue;
-    }
-    const label = formatLabel(fam.label_en, fam.label_ru, props.modLang);
-    if (seenGroups.has(fam.mod_group)) {
-      errors.push(`Дубликат аффикса «${label}».`);
-    } else {
-      seenGroups.add(fam.mod_group);
-    }
-
-    const excl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
-    for (const eg of excl) {
-      const prevLabel = seenExcl.get(eg);
-      if (prevLabel && prevLabel !== label) {
-        errors.push(`Взаимоисключающие моды: «${prevLabel}» и «${label}».`);
-      } else {
-        seenExcl.set(eg, label);
-      }
-    }
-
-    const tierObj = fam.tiers.find((t) => t.tier === a.tier);
-    if (!tierObj) {
-      errors.push(`Неизвестный тир T${a.tier} для «${label}».`);
-    } else if (a.rolled_value != null) {
-      if (!Number.isInteger(a.rolled_value)) {
-        errors.push(`Ролл «${label}» должен быть целым числом.`);
-      } else {
-        const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, a.provenance);
-        if (a.rolled_value < lo || a.rolled_value > hi) {
-          errors.push(`Ролл ${a.rolled_value} для «${label}» T${a.tier} вне диапазона (${lo}–${hi}).`);
-        }
-      }
-    }
-
-    if (item.base_id != null && fam.compatible_base_ids && !fam.compatible_base_ids.includes(item.base_id)) {
-      warnings.push(`Мод «${label}» не выпадает естественно на выбранной базе.`);
-    }
-
-    if (fam.slot === 'Prefix') prefixCount += 1;
-    else suffixCount += 1;
-    if (a.provenance === 'Fractured') fracturedCount += 1;
-    if (a.is_crafted || a.provenance === 'Essence') craftedCount += 1;
-    if (a.provenance === 'Desecrated') desecratedOrPendingCount += 1;
-  }
-
-  if (item.rarity === 'Normal') {
-    if (item.affixes.length > 0) {
-      errors.push('Обычный (Normal) предмет не может иметь модов (переключите на Волшебный или Редкий).');
-    }
-  } else if (item.rarity === 'Magic') {
-    if (prefixCount > 1 || suffixCount > 1) {
-      errors.push(
-        `Волшебный (Magic) предмет допускает максимум 1 префикс и 1 суффикс (сейчас ${prefixCount}П / ${suffixCount}С).`,
-      );
-    }
-    if (fracturedCount > 0) {
-      errors.push('Волшебный (Magic) предмет не может иметь расколотые (Fractured) моды — переключите на Редкий.');
-    }
-    if (desecratedOrPendingCount > 0) {
-      errors.push('Волшебный (Magic) предмет не может иметь осквернённые / нераскрытые моды Бездны — переключите на Редкий.');
-    }
-    const maxCraftedMagic = item.astrid_socketed && isAstridSocketableClass.value ? 2 : 1;
-    if (craftedCount > maxCraftedMagic) {
-      errors.push(
-        maxCraftedMagic === 2
-          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
-          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}).`,
-      );
-    }
-  } else if (item.rarity === 'Rare') {
-    if (prefixCount > 3 || suffixCount > 3) {
-      errors.push(
-        `Редкий (Rare) предмет допускает максимум 3 префикса и 3 суффикса (сейчас ${prefixCount}П / ${suffixCount}С).`,
-      );
-    }
-    if (fracturedCount > 1) {
-      errors.push(`На предмете может быть максимум 1 расколотый (Fractured) мод (сейчас ${fracturedCount}).`);
-    }
-    const maxCrafted = item.astrid_socketed && isAstridSocketableClass.value ? 2 : 1;
-    if (craftedCount > maxCrafted) {
-      errors.push(
-        maxCrafted === 2
-          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
-          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}). Включите Астрид для 2-го.`,
-      );
-    }
-    if (!item.corrupted && desecratedOrPendingCount > 1) {
-      errors.push(
-        `На неосквернённом предмете допускается максимум 1 осквернённый / нераскрытый мод Бездны (сейчас ${desecratedOrPendingCount}).`,
-      );
-    }
-  }
-
-  if (nonPutrefactionPendingCount > 1) {
-    errors.push(
-      `На предмете допускается не более 1 обычного нераскрытого мода Бездны (сейчас ${nonPutrefactionPendingCount}); 2+ нераскрытых слота возможны только с Разложением (Putrefaction) на осквернённом редком предмете.`,
-    );
-  }
-  if (putrefactionPendingCount > 0 && (item.rarity !== 'Rare' || !item.corrupted)) {
-    errors.push(
-      'Нераскрытые слоты Разложения (Putrefaction) допустимы только на осквернённом редком предмете.',
-    );
-  } else if (putrefactionPendingCount > 0 && nonPutrefactionPendingCount > 0) {
-    errors.push(
-      'При 2+ нераскрытых слотах все слоты должны иметь тип Разложения (Putrefaction), без смешивания с обычным нераскрытым модом Бездны.',
-    );
-  }
-
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings,
-    prefixCount,
-    suffixCount,
-    fracturedCount,
-    craftedCount,
-    desecratedOrPendingCount,
-    pendingCount,
-  };
+  return validateStartItemState(item, {
+    catalog: props.catalog,
+    requireBase,
+    isAstridSocketableClass: isAstridSocketableClass.value,
+    ruleProfile: ruleProfile.value,
+    modLang: props.modLang,
+  });
 }
 
 const manualStartValidation = computed<StartItemValidation>(() =>
   validateStartItem(manualStartItem.value, true),
 );
+
+const manualStartUnresolvedReasons = computed<string[]>(() =>
+  (manualStartItem.value?.import_unresolved_reasons ?? [])
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0),
+);
+
+const manualStartOtherErrors = computed<string[]>(() => {
+  const skip = new Set<string>(manualStartUnresolvedReasons.value);
+  if (manualStartItem.value?.unidentified) {
+    skip.add(UNIDENTIFIED_START_ITEM_ERROR);
+  }
+  return manualStartValidation.value.errors.filter((e) => !skip.has(e));
+});
 
 const effectiveManualIlvlForHint = computed<number | null>(() => {
   if (craftMode.value === 'continue') {
@@ -947,21 +802,66 @@ const effectiveManualIlvlForHint = computed<number | null>(() => {
   return autoIlvl.value ? null : ilvl.value;
 });
 
+const clipboardStartValidation = computed<StartItemValidation | null>(() => {
+  const clip = props.liveClipboard;
+  if (!clip) return null;
+  if (clip.detected_item_class && clip.detected_item_class !== activeClassId.value) {
+    return null;
+  }
+  return validateStartItem(clip.starting_item, true);
+});
+
+const clipboardBlockReason = computed<string | null>(() => {
+  const clip = props.liveClipboard;
+  if (!clip) return null;
+  if (clip.block_reason) return clip.block_reason;
+  if (!clip.can_use_as_start) {
+    return 'Предмет нельзя использовать как стартовую базу — не определена база или уровень предмета (ilvl).';
+  }
+  const v = clipboardStartValidation.value;
+  if (v && !v.valid) {
+    return v.errors[0] ?? 'Предмет из буфера не прошёл проверку для текущего каталога.';
+  }
+  return null;
+});
+
 const continueModeItemValid = computed(() => {
   if (craftMode.value !== 'continue') return false;
   if (continueSource.value === 'manual') {
     return manualStartValidation.value.valid;
   }
-  // Clipboard items are already validated server-side (`can_use_as_start`).
-  return Boolean(props.liveClipboard?.can_use_as_start && activeStartItem.value);
+  const clip = props.liveClipboard;
+  const start = activeStartItem.value;
+  if (!clip || !clip.can_use_as_start || !start) return false;
+  if (clip.detected_item_class && clip.detected_item_class !== activeClassId.value) return false;
+  return Boolean(clipboardStartValidation.value?.valid);
+});
+
+const solveBlockedByContinueItem = computed(
+  () => craftMode.value === 'continue' && !continueModeItemValid.value,
+);
+
+const solveBlockedTitle = computed(() => {
+  if (!solveBlockedByContinueItem.value) return undefined;
+  if (continueSource.value === 'manual') {
+    return (
+      manualStartValidation.value.errors[0] ??
+      'Проверьте параметры предмета в «Конструкторе базы».'
+    );
+  }
+  return (
+    clipboardBlockReason.value ??
+    'Вставьте корректный предмет через Ctrl+C или соберите его в «Конструкторе базы».'
+  );
 });
 
 function defaultManualStartIlvl(): number {
+  if (!required.value.length && !groups.value.length) return 82;
   const goalLvl = minGoalIlvl.value;
   if (goalLvl !== null && goalLvl > 0) {
     return Math.max(1, Math.min(100, Math.round(goalLvl)));
   }
-  return 81;
+  return 82;
 }
 
 function createDefaultManualStartItem(cat: WandCatalogDto | null = props.catalog): CurrentItemInput {
@@ -993,7 +893,15 @@ function switchContinueSource(src: 'clipboard' | 'manual'): void {
   manualAffixError.value = '';
   if (src === 'manual') {
     ensureManualStartItem();
+  } else {
+    pendingSameClassClipboard.value = null;
   }
+}
+
+function onManualBuilderClassChange(ev: Event): void {
+  const nextClass = (ev.target as HTMLSelectElement).value;
+  pendingPresetToLoad.value = null;
+  emit('select-class', nextClass);
 }
 
 function openContinueTab(): void {
@@ -1003,30 +911,315 @@ function openContinueTab(): void {
   }
 }
 
-function copyClipboardToManualBuilder(): void {
+const pendingSameClassClipboardLabel = computed(() => {
+  const clip = pendingSameClassClipboard.value;
+  if (!clip) return '';
+  return clip.parsed.name || clip.matched_base_name_ru || clip.parsed.base_type || 'Предмет из буфера';
+});
+
+function isModPinnedInRequired(modGroup: number): boolean {
+  return required.value.some((r) => r.mod_group === modGroup);
+}
+
+function isModInOrGroup(modGroup: number): boolean {
+  return groups.value.some((g) => g.requirements.some((r) => r.mod_group === modGroup));
+}
+
+function isModInGoal(modGroup: number): boolean {
+  return isModPinnedInRequired(modGroup) || isModInOrGroup(modGroup);
+}
+
+function pinBlockReason(modGroup: number): string | null {
+  if (isModPinnedInRequired(modGroup)) return null;
+  if (isModInOrGroup(modGroup)) {
+    return 'Мод уже находится в группе ИЛИ (K из N) — измените группу в карточке цели';
+  }
+  const fam = familyByGroup(modGroup);
+  if (!fam || !fam.tiers.length) return 'Мод не найден в текущем каталоге';
+
+  let prefixCount = 0;
+  let suffixCount = 0;
+  for (const r of required.value) {
+    const rf = familyByGroup(r.mod_group);
+    if (!rf) continue;
+    if (rf.slot === 'Prefix') prefixCount += 1;
+    else if (rf.slot === 'Suffix') suffixCount += 1;
+    if (rf.mod_group !== fam.mod_group) {
+      const rfExcl = rf.exclusion_groups.length ? rf.exclusion_groups : [rf.mod_group];
+      const famExcl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
+      if (famExcl.some((eg) => rfExcl.includes(eg))) {
+        return `Конфликт группы исключения с «${formatLabel(rf.label_en, rf.label_ru, props.modLang)}»`;
+      }
+    }
+  }
+  if (fam.slot === 'Prefix' && prefixCount >= 3) {
+    return 'Все 3 слота префиксов в цели уже заняты';
+  }
+  if (fam.slot === 'Suffix' && suffixCount >= 3) {
+    return 'Все 3 слота суффиксов в цели уже заняты';
+  }
+  return null;
+}
+
+function pinBaseAffixToGoal(modGroup: number, tier: number): boolean {
+  return applyBaseAffixPin(
+    required.value,
+    groups.value,
+    props.catalog?.families ?? [],
+    modGroup,
+    tier,
+  );
+}
+
+function unpinBaseAffixFromGoal(modGroup: number): void {
+  removeRequiredMod(modGroup);
+}
+
+function togglePinBaseAffix(modGroup: number, tier: number): void {
+  if (isModPinnedInRequired(modGroup)) {
+    unpinBaseAffixFromGoal(modGroup);
+  } else if (isModInOrGroup(modGroup)) {
+    return;
+  } else {
+    pinBaseAffixToGoal(modGroup, tier);
+  }
+}
+
+function pinClipboardAffixes(clip: ClipboardMatchResponse | null): void {
+  if (!clip || !props.catalog) return;
+  if (clip.detected_item_class && clip.detected_item_class !== activeClassId.value) return;
+  for (const m of clip.matched_affixes) {
+    pinBaseAffixToGoal(m.mod_group, m.tier);
+  }
+}
+
+const recognizedBaseAffixes = computed<Array<{ mod_group: number; tier: number }>>(() => {
+  const out: Array<{ mod_group: number; tier: number }> = [];
+  const seen = new Set<number>();
+  if (continueSource.value === 'clipboard') {
+    const clip = props.liveClipboard;
+    if (
+      clip &&
+      (!clip.detected_item_class || clip.detected_item_class === activeClassId.value)
+    ) {
+      for (const m of clip.matched_affixes) {
+        if (seen.has(m.mod_group)) continue;
+        if (!familyByGroup(m.mod_group)) continue;
+        seen.add(m.mod_group);
+        out.push({ mod_group: m.mod_group, tier: m.tier });
+      }
+    }
+  } else {
+    for (const a of manualStartItem.value?.affixes ?? []) {
+      if (isSpecialAffix(a) || seen.has(a.mod_group)) continue;
+      if (!familyByGroup(a.mod_group)) continue;
+      seen.add(a.mod_group);
+      out.push({ mod_group: a.mod_group, tier: a.tier });
+    }
+  }
+  return out;
+});
+
+const allBaseAffixesPinned = computed(
+  () =>
+    recognizedBaseAffixes.value.length > 0 &&
+    recognizedBaseAffixes.value.every((a) => isModInGoal(a.mod_group)),
+);
+
+const anyBaseAffixPinnedInRequired = computed(() =>
+  recognizedBaseAffixes.value.some((a) => isModPinnedInRequired(a.mod_group)),
+);
+
+const anyBaseAffixInGoal = computed(() =>
+  recognizedBaseAffixes.value.some((a) => isModInGoal(a.mod_group)),
+);
+
+const showUnpinnedBaseWarning = computed(
+  () =>
+    craftMode.value === 'continue' &&
+    activeStartItem.value !== null &&
+    recognizedBaseAffixes.value.length > 0 &&
+    !anyBaseAffixInGoal.value,
+);
+
+function pinAllBaseAffixes(): void {
+  for (const a of recognizedBaseAffixes.value) {
+    pinBaseAffixToGoal(a.mod_group, a.tier);
+  }
+}
+
+function unpinAllBaseAffixes(): void {
+  for (const a of recognizedBaseAffixes.value) {
+    unpinBaseAffixFromGoal(a.mod_group);
+  }
+}
+
+function activateReceivedClipboardItem(): void {
+  const clip = pendingSameClassClipboard.value ?? props.liveClipboard;
+  pendingSameClassClipboard.value = null;
+  craftMode.value = 'continue';
+  continueSource.value = 'clipboard';
+  if (clip) {
+    pinClipboardAffixes(clip);
+  }
+}
+
+function handlePassiveClipboardItem(payload: ClipboardMatchResponse): void {
+  if (workbenchView.value === 'results') return;
+  const sameClass =
+    !payload.detected_item_class || payload.detected_item_class === activeClassId.value;
+  if (!sameClass) return;
+
+  if (continueSource.value === 'manual') {
+    pendingSameClassClipboard.value = payload;
+    return;
+  }
+
+  pendingSameClassClipboard.value = null;
+  craftMode.value = 'continue';
+  continueSource.value = 'clipboard';
+  if (payload.can_use_as_start) {
+    pinClipboardAffixes(payload);
+  }
+}
+
+function openClipboardInManualBuilder(): void {
   const clip = props.liveClipboard;
-  if (!clip?.starting_item) return;
-  const cloned = cloneCurrentItem(clip.starting_item)!;
-  if (cloned.base_id == null && clip.matched_base_id != null) {
-    cloned.base_id = clip.matched_base_id;
+  if (!clip) return;
+  const isRawUnique =
+    clip.parsed.rarity === 'Unique' ||
+    /unique|уникал/i.test(clip.parsed.raw_rarity ?? '') ||
+    clip.starting_item?.rarity === 'Unique';
+  const isUnidentified = Boolean(clip.parsed.unidentified);
+  const clipBaseKey =
+    (typeof clip.matched_base_key === 'string' && clip.matched_base_key.trim()) ||
+    (typeof clip.starting_item?.base_key === 'string' && clip.starting_item.base_key.trim()) ||
+    null;
+  let draftItem: CurrentItemInput;
+  if (clip.starting_item) {
+    draftItem = cloneCurrentItem(clip.starting_item)!;
+    if (isRawUnique) {
+      draftItem.rarity = 'Unique';
+    }
+    if (draftItem.base_id == null && clip.matched_base_id != null) {
+      draftItem.base_id = clip.matched_base_id;
+    }
+    if (!draftItem.base_key && clipBaseKey) {
+      draftItem.base_key = clipBaseKey;
+    }
+    if (draftItem.ilvl == null) {
+      draftItem.ilvl = clip.parsed.item_level ?? null;
+    }
+  } else {
+    const rawRar = clip.parsed.rarity;
+    const rarity: Rarity = isRawUnique
+      ? 'Unique'
+      : rawRar === 'Normal' || rawRar === 'Magic' || rawRar === 'Rare'
+        ? rawRar
+        : clip.matched_affixes.length === 0
+          ? 'Normal'
+          : clip.matched_affixes.length <= 2
+            ? 'Magic'
+            : 'Rare';
+    draftItem = {
+      rarity,
+      base_id: clip.matched_base_id ?? null,
+      base_key: clipBaseKey,
+      ilvl: clip.parsed.item_level ?? null,
+      affixes: clip.matched_affixes.map((m) => ({
+        mod_group: m.mod_group,
+        tier: m.tier,
+        roll_class: 0,
+        provenance: m.provenance,
+        rolled_value: m.rolled_values?.[0] ?? null,
+        is_crafted: m.provenance === 'Essence',
+        special: 'None',
+        slot: m.slot,
+        tier_mod_id: m.mod_id || null,
+      })),
+      corrupted: Boolean(clip.parsed.corrupted),
+      mirrored: Boolean(clip.parsed.mirrored),
+      astrid_socketed: false,
+      has_open_augment_socket: Boolean(clip.parsed.has_open_augment_socket),
+      can_add_augment_socket: true,
+    };
   }
-  if (cloned.ilvl == null) {
-    cloned.ilvl = clip.parsed.item_level ?? defaultManualStartIlvl();
+  const unresolvedReasons: string[] = [];
+  for (const u of clip.unmatched_mods ?? []) {
+    const trimmed = u.trim();
+    if (trimmed) {
+      unresolvedReasons.push(`Нераспознанный мод из буфера: «${trimmed}»`);
+    }
   }
+  for (const a of clip.ambiguous_mods ?? []) {
+    const trimmed = (a.raw_text ?? '').trim();
+    if (trimmed) {
+      const cands = a.candidate_labels?.length
+        ? ` (${a.candidate_labels.slice(0, 3).join(' / ')})`
+        : '';
+      unresolvedReasons.push(`Неоднозначный мод из буфера: «${trimmed}»${cands}`);
+    }
+  }
+  const hasDedicatedBlocker =
+    isUnidentified ||
+    isRawUnique ||
+    Boolean(draftItem.mirrored) ||
+    draftItem.base_id == null ||
+    draftItem.ilvl == null ||
+    unresolvedReasons.length > 0;
+  if (!clip.can_use_as_start && !hasDedicatedBlocker) {
+    unresolvedReasons.push(
+      clip.block_reason?.trim() ||
+        'Импортированный предмет содержал неразрешённые ограничения — проверьте моды и подтвердите вручную.',
+    );
+  }
+  if (isUnidentified) {
+    draftItem.unidentified = true;
+  } else {
+    delete draftItem.unidentified;
+  }
+  if (unresolvedReasons.length > 0) {
+    draftItem.import_unresolved_reasons = unresolvedReasons;
+  } else {
+    delete draftItem.import_unresolved_reasons;
+  }
+
   if (props.catalog) {
     const sanitized = sanitizePersistedStartItem(
-      cloned,
+      draftItem,
       props.catalog,
       isAstridSocketableClass.value,
       true,
     );
-    manualStartItem.value = sanitized.item ?? createDefaultManualStartItem();
+    const nextItem = sanitized.item ?? draftItem;
+    if (sanitized.droppedAffixes > 0) {
+      const extraReason = `Импорт в конструктор пропустил ${sanitized.droppedAffixes} мод(ов), несовместимых с текущим каталогом — проверьте и добавьте моды вручную.`;
+      nextItem.import_unresolved_reasons = [
+        ...(nextItem.import_unresolved_reasons ?? []),
+        extraReason,
+      ];
+    }
+    manualStartItem.value = nextItem;
   } else {
-    manualStartItem.value = cloned;
+    manualStartItem.value = draftItem;
   }
   manualAffixError.value = '';
   preservedRawManualStartItem = null;
+  pendingSameClassClipboard.value = null;
+  craftMode.value = 'continue';
   continueSource.value = 'manual';
+}
+
+function confirmManualStartIdentified(): void {
+  if (!manualStartItem.value) return;
+  delete manualStartItem.value.unidentified;
+  manualAffixError.value = '';
+}
+
+function confirmManualStartResolved(): void {
+  if (!manualStartItem.value) return;
+  delete manualStartItem.value.import_unresolved_reasons;
+  manualAffixError.value = '';
 }
 
 function setManualStartRarity(rar: Rarity): void {
@@ -1052,7 +1245,12 @@ function onManualStartBaseChange(ev: Event): void {
 
 function onManualStartIlvlInput(ev: Event): void {
   const item = ensureManualStartItem();
-  const raw = Number((ev.target as HTMLInputElement).value);
+  const str = (ev.target as HTMLInputElement).value.trim();
+  if (str === '') {
+    item.ilvl = null;
+    return;
+  }
+  const raw = Number(str);
   if (Number.isFinite(raw)) {
     item.ilvl = Math.max(1, Math.min(100, Math.round(raw)));
   }
@@ -1129,6 +1327,8 @@ function applyQuickStartPreset(entry: QuickStartGoalMod, kind: 'magic' | 'rare_f
     corrupted: false,
     mirrored: false,
     astrid_socketed: false,
+    unidentified: undefined,
+    import_unresolved_reasons: undefined,
     affixes: [
       {
         mod_group: entry.fam.mod_group,
@@ -1250,17 +1450,13 @@ function addManualStartAffix(): void {
   const rawRoll = manualAffixRollText.value.trim();
   let rolledValue: number | null = null;
   if (rawRoll !== '') {
-    if (!/^-?\d+$/.test(rawRoll)) {
-      manualAffixError.value = 'Ролл аффикса должен быть целым числом.';
+    const bounds = startAffixRollBounds(tierObj, item.corrupted, manualAffixProv.value);
+    const parsed = parseDisplayRollToRaw(rawRoll, tierObj, fam.primary_stat_id, bounds);
+    if (!parsed.ok) {
+      manualAffixError.value = parsed.error;
       return;
     }
-    const parsed = Number(rawRoll);
-    const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, manualAffixProv.value);
-    if (parsed < lo || parsed > hi) {
-      manualAffixError.value = `Ролл ${parsed} вне диапазона T${tierObj.tier} (${lo}–${hi}).`;
-      return;
-    }
-    rolledValue = parsed;
+    rolledValue = parsed.value;
   }
 
   const isPatch10Breach =
@@ -1410,17 +1606,19 @@ function manualAffixDisplayName(a: CurrentAffixInput): string {
   return fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `Мод #${a.mod_group}`;
 }
 
+function formatManualAffixRoll(a: CurrentAffixInput): string {
+  if (a.rolled_value == null) return '';
+  const fam = familyByGroup(a.mod_group);
+  const tierObj = fam?.tiers.find((t) => t.tier === a.tier) ?? fam?.tiers[0];
+  const statId = tierObj?.stats[0]?.stat_id ?? fam?.primary_stat_id;
+  const tr = getPrimaryStatTransform(tierObj, statId);
+  return formatScaledStatValue(a.rolled_value, tr, statId);
+}
+
 function setActiveSolveId(id: string | null): void {
   if (activeSolveId.value === id) return;
   activeSolveId.value = id;
   emit('solve-id-changed', id);
-}
-
-function makeSolveId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `solve-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function resetSolveState(clearActiveHistory = true): void {
@@ -1441,6 +1639,41 @@ function resetSolveState(clearActiveHistory = true): void {
   if (clearActiveHistory && props.activeHistoryId !== null) {
     emit('active-history-cleared');
   }
+}
+
+function resetCraftLab(): void {
+  required.value = [];
+  groups.value = [];
+  orPickingTarget.value = null;
+  selectedPresetId.value = '';
+  showSavePresetInput.value = false;
+  presetName.value = '';
+  budget.value = null;
+  salvageGoodMissEx.value = 0;
+  whiteBasePriceEx.value = null;
+  autoBase.value = true;
+  autoIlvl.value = true;
+  ilvl.value = 82;
+  const bases = props.catalog?.bases ?? [];
+  const neutralBase = bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? bases[0];
+  selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
+  allowEssences.value = true;
+  allowAlloys.value = true;
+  preservedRawManualStartItem = null;
+  pendingSameClassClipboard.value = null;
+  manualAffixSearch.value = '';
+  manualAffixModGroup.value = 0;
+  manualAffixTier.value = 1;
+  manualAffixRollText.value = '';
+  manualAffixProv.value = 'Normal';
+  manualAffixError.value = '';
+  manualStartItem.value =
+    continueSource.value === 'manual' ? createDefaultManualStartItem(props.catalog) : null;
+  manualClipboardText.value = '';
+  clipboardError.value = '';
+  persistenceNotice.value = '';
+  workbenchView.value = 'editor';
+  resetSolveState();
 }
 
 function findFamilyByStat(statId: string): WandModFamilyDto | undefined {
@@ -1737,6 +1970,8 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     speed_priority: speedPriority.value,
     allow_desecration: allowDesecration.value,
     allow_fracturing: allowFracturing.value,
+    allow_essences: allowEssences.value,
+    allow_alloys: allowAlloys.value,
     allow_hinekora_lock: allowHinekoraLock.value,
     allow_catalysing: allowCatalysing.value,
     allow_whittling: allowWhittling.value,
@@ -1745,7 +1980,9 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     allow_putrefaction: allowPutrefaction.value,
     allow_sanctification: allowSanctification.value,
     allow_vaal: allowVaal.value,
-    keep_base: keepBase.value,
+    keep_base: craftMode.value === 'continue' ? continueKeepBase.value : scratchKeepBase.value,
+    continue_keep_base: continueKeepBase.value,
+    scratch_keep_base: scratchKeepBase.value,
     use_neural_guide: useNeuralGuide.value,
     rule_profile: ruleProfile.value,
     max_states_depth: maxStatesDepth.value,
@@ -1802,6 +2039,10 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
     typeof draft.allow_desecration === 'boolean' ? draft.allow_desecration : true;
   allowFracturing.value =
     typeof draft.allow_fracturing === 'boolean' ? draft.allow_fracturing : true;
+  allowEssences.value =
+    typeof draft.allow_essences === 'boolean' ? draft.allow_essences : true;
+  allowAlloys.value =
+    typeof draft.allow_alloys === 'boolean' ? draft.allow_alloys : true;
   allowHinekoraLock.value =
     typeof draft.allow_hinekora_lock === 'boolean' ? draft.allow_hinekora_lock : true;
   allowCatalysing.value =
@@ -1812,7 +2053,21 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
   allowPutrefaction.value = Boolean(draft.allow_putrefaction);
   allowSanctification.value = Boolean(draft.allow_sanctification);
   allowVaal.value = Boolean(draft.allow_vaal);
-  keepBase.value = Boolean(draft.keep_base);
+  const restoredMode = craftMode.value;
+  if (typeof draft.continue_keep_base === 'boolean') {
+    continueKeepBase.value = draft.continue_keep_base;
+  } else if (restoredMode === 'continue' && typeof draft.keep_base === 'boolean') {
+    continueKeepBase.value = draft.keep_base;
+  } else {
+    continueKeepBase.value = true;
+  }
+  if (typeof draft.scratch_keep_base === 'boolean') {
+    scratchKeepBase.value = draft.scratch_keep_base;
+  } else if (restoredMode === 'scratch' && typeof draft.keep_base === 'boolean') {
+    scratchKeepBase.value = draft.keep_base;
+  } else {
+    scratchKeepBase.value = false;
+  }
   useNeuralGuide.value =
     typeof draft.use_neural_guide === 'boolean' ? draft.use_neural_guide : false;
   ruleProfile.value = draft.rule_profile === 'Patch05' ? 'Patch05' : 'Patch10';
@@ -2051,27 +2306,58 @@ watch(
         return;
       }
       const loadedClass = cat.item_class_id ?? 'Wand';
+      const stayInManualBuilder =
+        craftMode.value === 'continue' && continueSource.value === 'manual';
       preservedRawManualStartItem = null;
       manualStartItem.value = null;
+      pendingSameClassClipboard.value = null;
+      manualAffixSearch.value = '';
       manualAffixModGroup.value = 0;
+      manualAffixTier.value = 1;
+      manualAffixRollText.value = '';
+      manualAffixProv.value = 'Normal';
       manualAffixError.value = '';
-      if (
-        props.liveClipboard?.can_use_as_start === true &&
-        props.liveClipboard?.detected_item_class === loadedClass
-      ) {
-        craftMode.value = 'continue';
-        continueSource.value = 'clipboard';
-      } else {
-        craftMode.value = 'scratch';
-      }
       orPickingTarget.value = null;
       workbenchView.value = 'editor';
       persistenceNotice.value = '';
-      if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
+      const importedFromClipboard =
+        props.liveClipboard != null &&
+        props.liveClipboard.detected_item_class === loadedClass;
+      if (importedFromClipboard) {
+        craftMode.value = 'continue';
+        continueSource.value = 'clipboard';
+        pendingPresetToLoad.value = null;
+        resetSolveState();
+        const neutralBase =
+          cat.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? cat.bases[0];
+        selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
+        autoBase.value = true;
+        autoIlvl.value = true;
+        required.value = [];
+        groups.value = [];
+        budget.value = null;
+        pinClipboardAffixes(props.liveClipboard);
+      } else if (pendingPresetToLoad.value && pendingPresetToLoad.value.targetClass === loadedClass) {
+        craftMode.value = 'scratch';
         const queued = pendingPresetToLoad.value.goal;
         pendingPresetToLoad.value = null;
         applyPresetToCurrentCatalog(queued);
+      } else if (stayInManualBuilder) {
+        pendingPresetToLoad.value = null;
+        resetSolveState();
+        const neutralBase =
+          cat.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? cat.bases[0];
+        selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
+        autoBase.value = true;
+        autoIlvl.value = true;
+        required.value = [];
+        groups.value = [];
+        budget.value = null;
+        craftMode.value = 'continue';
+        continueSource.value = 'manual';
+        manualStartItem.value = createDefaultManualStartItem(cat);
       } else {
+        craftMode.value = 'scratch';
         pendingPresetToLoad.value = null;
         applyClassPreset(false, false);
       }
@@ -2114,6 +2400,7 @@ watch(
             min_tier: Math.max(1, Math.min(nextMinTier, nextMaxTier)),
             max_tier: Math.max(1, Math.max(nextMinTier, nextMaxTier)),
             min_roll_value: r.min_roll_value,
+            ...(r.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
           };
         };
 
@@ -2240,6 +2527,8 @@ watch(
     speedPriority,
     allowDesecration,
     allowFracturing,
+    allowEssences,
+    allowAlloys,
     allowHinekoraLock,
     allowCatalysing,
     allowWhittling,
@@ -2248,7 +2537,8 @@ watch(
     allowPutrefaction,
     allowSanctification,
     allowVaal,
-    keepBase,
+    continueKeepBase,
+    scratchKeepBase,
     useNeuralGuide,
     ruleProfile,
     maxStatesDepth,
@@ -2557,6 +2847,9 @@ function mergeStrictestModReq(target: SolveModReqInput, incoming: SolveModReqInp
   } else if (incoming.min_roll_value !== null) {
     target.min_roll_value = incoming.min_roll_value;
   }
+  if (incoming.allow_essence_equivalents) {
+    target.allow_essence_equivalents = true;
+  }
   return true;
 }
 
@@ -2598,10 +2891,17 @@ function familyByGroup(mg: number): WandModFamilyDto | undefined {
 async function saveCurrentPreset(): Promise<void> {
   const name = presetName.value.trim();
   if (!name) return;
-  const mapReqWithKey = (r: SolveModReqInput) => ({
-    ...r,
-    family_key: familyByGroup(r.mod_group)?.family_key ?? null,
-  });
+  const mapReqWithKey = (r: SolveModReqInput) => {
+    const fam = familyByGroup(r.mod_group);
+    const minTierObj = fam?.tiers.find((t) => t.tier === r.min_tier);
+    const maxTierObj = fam?.tiers.find((t) => t.tier === r.max_tier);
+    return {
+      ...r,
+      family_key: fam?.family_key ?? null,
+      min_tier_mod_id: minTierObj?.mod_id ?? null,
+      max_tier_mod_id: maxTierObj?.mod_id ?? null,
+    };
+  };
   await api.saveGoal(name, {
     item_class: activeClassId.value,
     base_keys: [...selectedBaseKeys.value],
@@ -2656,10 +2956,22 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
       auto_base?: boolean;
       auto_ilvl?: boolean;
       ilvl?: number;
-      required?: Array<SolveModReqInput & { family_key?: string | null }>;
+      required?: Array<
+        SolveModReqInput & {
+          family_key?: string | null;
+          min_tier_mod_id?: string | null;
+          max_tier_mod_id?: string | null;
+        }
+      >;
       groups?: Array<{
         required_count: number;
-        requirements: Array<SolveModReqInput & { family_key?: string | null }>;
+        requirements: Array<
+          SolveModReqInput & {
+            family_key?: string | null;
+            min_tier_mod_id?: string | null;
+            max_tier_mod_id?: string | null;
+          }
+        >;
       }>;
       budget?: number | null;
       budget_unit?: 'div' | 'ex';
@@ -2692,27 +3004,44 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
     }
 
     const resolveReq = (
-      r: SolveModReqInput & { family_key?: string | null },
+      r: SolveModReqInput & {
+        family_key?: string | null;
+        min_tier_mod_id?: string | null;
+        max_tier_mod_id?: string | null;
+      },
     ): SolveModReqInput | null => {
-      if (r.family_key) {
-        const fam = fams.find((f) => f.family_key === r.family_key);
-        if (!fam) return null;
-        return {
-          mod_group: fam.mod_group,
-          min_tier: r.min_tier,
-          max_tier: Math.min(r.max_tier, fam.tiers.length),
-          min_roll_value: r.min_roll_value ?? null,
-        };
+      let fam = r.family_key ? fams.find((f) => f.family_key === r.family_key) : undefined;
+      if (!fam && (r.min_tier_mod_id || r.max_tier_mod_id)) {
+        fam = fams.find((f) =>
+          f.tiers.some(
+            (t) =>
+              (r.min_tier_mod_id != null && t.mod_id === r.min_tier_mod_id) ||
+              (r.max_tier_mod_id != null && t.mod_id === r.max_tier_mod_id),
+          ),
+        );
       }
-      const fam = fams.find((f) => f.mod_group === r.mod_group);
-      return fam
-        ? {
-            mod_group: fam.mod_group,
-            min_tier: r.min_tier,
-            max_tier: r.max_tier,
-            min_roll_value: r.min_roll_value ?? null,
-          }
-        : null;
+      if (!fam && !r.family_key) {
+        fam = fams.find((f) => f.mod_group === r.mod_group);
+      }
+      if (!fam || !fam.tiers.length) return null;
+
+      const resolvedMin =
+        (r.min_tier_mod_id
+          ? fam.tiers.find((t) => t.mod_id === r.min_tier_mod_id)?.tier
+          : undefined) ?? Math.max(1, Math.min(r.min_tier, fam.tiers.length));
+      const resolvedMax =
+        (r.max_tier_mod_id
+          ? fam.tiers.find((t) => t.mod_id === r.max_tier_mod_id)?.tier
+          : undefined) ?? Math.max(1, Math.min(r.max_tier, fam.tiers.length));
+      const lo = Math.max(1, Math.min(resolvedMin, resolvedMax));
+      const hi = Math.max(lo, Math.max(resolvedMin, resolvedMax));
+      return {
+        mod_group: fam.mod_group,
+        min_tier: lo,
+        max_tier: hi,
+        min_roll_value: r.min_roll_value ?? null,
+        ...(r.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
+      };
     };
 
     if (parsed.ilvl) ilvl.value = parsed.ilvl;
@@ -2760,13 +3089,20 @@ async function removeSelectedPreset(): Promise<void> {
 
 async function parseManualClipboard(): Promise<void> {
   clipboardError.value = '';
-  if (!manualClipboardText.value.trim()) return;
+  const rawText = manualClipboardText.value;
+  if (!rawText.trim()) return;
   try {
-    const res = await api.parseClipboard(manualClipboardText.value);
-    emit('clipboard-updated', res);
-    if (res.can_use_as_start) {
+    const res = await api.parseClipboard(rawText);
+    const withRaw: ClipboardMatchResponse = { ...res, raw_text: rawText };
+    pendingSameClassClipboard.value = null;
+    emit('clipboard-updated', withRaw);
+    const sameClass = !withRaw.detected_item_class || withRaw.detected_item_class === activeClassId.value;
+    if (sameClass) {
       craftMode.value = 'continue';
       continueSource.value = 'clipboard';
+      if (withRaw.can_use_as_start) {
+        pinClipboardAffixes(withRaw);
+      }
     }
   } catch (err) {
     clipboardError.value = err instanceof Error ? err.message : String(err);
@@ -2808,10 +3144,16 @@ function buildSolveRequest(): SolveRequest {
     allowed_base_keys: allowedBaseKeys,
     allowed_base_ids: allowedBaseIds,
     ilvl: effectiveIlvl,
-    required: required.value.map((r) => ({ ...r })),
+    required: required.value.map((r) => ({
+      ...r,
+      allow_essence_equivalents: Boolean(r.allow_essence_equivalents),
+    })),
     groups: groups.value.map((g) => ({
       required_count: g.required_count,
-      requirements: g.requirements.map((r) => ({ ...r })),
+      requirements: g.requirements.map((r) => ({
+        ...r,
+        allow_essence_equivalents: Boolean(r.allow_essence_equivalents),
+      })),
     })),
     current_item: startItem,
     entry_offers: props.customEntryOffers,
@@ -2828,6 +3170,8 @@ function buildSolveRequest(): SolveRequest {
     allow_whittling: allowWhittling.value,
     allow_fracturing: allowFracturing.value,
     allow_desecration: allowDesecration.value,
+    allow_essences: allowEssences.value,
+    allow_alloys: allowAlloys.value,
     rule_profile: ruleProfile.value,
     allow_hinekora_lock: allowHinekoraLock.value,
     allow_catalysing: allowCatalysing.value,
@@ -2836,12 +3180,12 @@ function buildSolveRequest(): SolveRequest {
     allow_putrefaction: allowPutrefaction.value,
     allow_sanctification: allowSanctification.value,
     allow_vaal: allowVaal.value,
-    keep_base: keepBase.value,
+    keep_base: craftMode.value === 'continue' ? continueKeepBase.value : scratchKeepBase.value,
     auto_base: !isContinue && autoBase.value,
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
     use_neural_guide: useNeuralGuide.value,
-    mc_rollouts: 6000,
+    mc_rollouts: 0,
     max_states: maxStatesDepth.value,
   };
 }
@@ -2880,7 +3224,19 @@ function handleOpenSimulator(): void {
   void switchWorkbenchView('results', 'simulator');
 }
 
+async function finishSampling(): Promise<void> {
+  const id = activeSolveId.value;
+  if (!id || stoppingSamples.value) return;
+  stoppingSamples.value = true;
+  const accepted = await api.stopSampling(id).catch(() => false);
+  if (!accepted && activeSolveId.value === id) {
+    stoppingSamples.value = false;
+    solveError.value = 'Не удалось остановить прогоны. Повторите попытку.';
+  }
+}
+
 function cancelActiveSolve(): void {
+  if (activeSolveId.value) void api.stopSampling(activeSolveId.value).catch(() => {});
   activeSolveController?.abort();
   activeSolveController = null;
   solveRequestId += 1;
@@ -2916,6 +3272,8 @@ async function runSolve(
   activeSolveController = controller;
   const reqId = ++solveRequestId;
   const solveId = makeSolveId();
+  weightsMessage.value = '';
+  stoppingSamples.value = false;
   setActiveSolveId(solveId);
 
   solving.value = true;
@@ -2927,6 +3285,7 @@ async function runSolve(
     ) as SolveRequest;
     const res = await api.solve(req, controller.signal, solveId);
     if (reqId !== solveRequestId) return;
+    solveError.value = '';
     cachedTradeUrls.clear();
     lastSolvedRequest.value = req;
 
@@ -3026,9 +3385,14 @@ defineExpose({
     continueSource.value === 'manual' &&
     manualStartItem.value !== null,
   openClipboardSource: () => {
+    pendingSameClassClipboard.value = null;
     craftMode.value = 'continue';
     continueSource.value = 'clipboard';
+    if (props.liveClipboard) {
+      pinClipboardAffixes(props.liveClipboard);
+    }
   },
+  handlePassiveClipboardItem,
   getCurrentDraft: () => buildEditorDraft(props.catalog),
   flushPendingProgress: () => {
     wizardRef.value?.flushPendingProgress();
@@ -3078,6 +3442,16 @@ const activeStrategy = computed<StrategyReport | null>(() => {
   return matched?.primary ?? groups[0]?.primary ?? null;
 });
 
+const activeStrategyAbandonsBase = computed(
+  () =>
+    Boolean(lastSolvedRequest.value?.current_item) &&
+    strategyStartsWithMarketPurchase(activeStrategy.value),
+);
+
+const allPlanStepStateIds = computed(
+  () => new Set((activeStrategy.value?.plan_steps ?? []).map((s) => s.state_id)),
+);
+
 const concretePlanSteps = computed<PlanStep[]>(() => {
   const raw = activeStrategy.value?.plan_steps ?? [];
   return raw.filter((s) => s.action_id !== 'enter_market').slice(0, 12);
@@ -3102,6 +3476,7 @@ const solveProgressView = computed(() => {
   const elapsedSec = active ? Math.max(0, (active.elapsed_ms || 0) / 1000).toFixed(1) : '0.0';
   return {
     stageLabel: active?.stage_ru || 'Подготовка графа расчёта…',
+    sampling: active?.stage === 'sampling',
     pct,
     current,
     total,
@@ -3141,6 +3516,157 @@ function branchDiffText(step: PlanStep, br: BranchSummary): string {
   return annotateText(formatLabel(diffEn, diffRu, props.modLang));
 }
 
+function isLockActionId(actionId: string | null | undefined): boolean {
+  const id = (actionId ?? '').toLowerCase();
+  return id.startsWith('lock_') || id.startsWith('hinekora_lock') || id.includes('lock_joint_');
+}
+
+function isCleanupActionId(actionId: string | null | undefined): boolean {
+  const id = (actionId ?? '').toLowerCase();
+  if (isLockActionId(id)) {
+    return false;
+  }
+  return (
+    id === 'restart' ||
+    id === 'sell_and_restart' ||
+    id.includes('annul') ||
+    id.includes('chaos') ||
+    id.includes('whittling') ||
+    id.includes('erasure') ||
+    id.includes('scour')
+  );
+}
+
+const NON_DIRECTIONAL_CLEANUP_ACTIONS = new Set([
+  'annul',
+  'chaos',
+  'greater_chaos',
+  'perfect_chaos',
+  'scour',
+  'restart',
+  'sell_and_restart',
+]);
+
+const JUNK_SIDE_TOKEN_RE = /(?:мусорный\s+(?:префикс|суффикс)|junk\s+(?:prefix|suffix))/gi;
+const RU_JUNK_SIDE_TOKEN_RE = /мусорный\s+(?:префикс|суффикс)/gi;
+const EN_JUNK_SIDE_TOKEN_RE = /junk\s+(?:prefix|suffix)/gi;
+const REMOVED_JUNK_SIDE_RE =
+  /[−-]\s*(?:любой\s+|any\s+)?(?:мусорный\s+(?:префикс|суффикс)|junk\s+(?:prefix|suffix))/i;
+
+function hasReplacementOrRemovalDiff(diff: string): boolean {
+  return diff.split(/,\s*|\s*·\s*|\s+\/\s+/).some((part) => {
+    const p = part.trim();
+    return (
+      p.startsWith('\u2212') ||
+      p.startsWith('- ') ||
+      p.includes('->') ||
+      p.includes('\u2192 +') ||
+      (p.includes('\u2192') && !p.startsWith('\u2192'))
+    );
+  });
+}
+
+function isSingleAddedJunkSideText(
+  text: string,
+  allowBilingual = false,
+  rejectDiffOps = false,
+): boolean {
+  if (!text || REMOVED_JUNK_SIDE_RE.test(text)) {
+    return false;
+  }
+  if (rejectDiffOps && hasReplacementOrRemovalDiff(text)) {
+    return false;
+  }
+  if (allowBilingual && props.modLang === 'both') {
+    const ruCount = text.match(RU_JUNK_SIDE_TOKEN_RE)?.length ?? 0;
+    const enCount = text.match(EN_JUNK_SIDE_TOKEN_RE)?.length ?? 0;
+    return ruCount <= 1 && enCount <= 1 && ruCount + enCount >= 1;
+  }
+  return (text.match(JUNK_SIDE_TOKEN_RE)?.length ?? 0) === 1;
+}
+
+function isSingleSymmetricJunkCandidate(item: ClassifiedBranch): boolean {
+  if (
+    !isSingleAddedJunkSideText(item.diffText, true, true) ||
+    !isSingleAddedJunkSideText(item.summaryText, true, false)
+  ) {
+    return false;
+  }
+  const br = item.branch;
+  if (br.diff_en && !isSingleAddedJunkSideText(br.diff_en, false, true)) return false;
+  if (br.diff_ru && !isSingleAddedJunkSideText(br.diff_ru, false, true)) return false;
+  if (br.summary_en && !isSingleAddedJunkSideText(br.summary_en, false, false)) return false;
+  if (br.summary_ru && !isSingleAddedJunkSideText(br.summary_ru, false, false)) return false;
+  return true;
+}
+
+function normalizeJunkSideText(text: string): string {
+  return text
+    .replace(/мусорный\s+(?:префикс|суффикс)/gi, (m) =>
+      m[0] === 'М' ? 'Мусорный мод' : 'мусорный мод',
+    )
+    .replace(/junk\s+(?:prefix|suffix)/gi, (m) => (m[0] === 'J' ? 'Junk Mod' : 'junk mod'));
+}
+
+function collapseSymmetricJunkMisses(
+  misses: ClassifiedBranch[],
+  planStepStateIds: Set<number> = allPlanStepStateIds.value,
+): ClassifiedBranch[] {
+  const out: ClassifiedBranch[] = [];
+  const groups = new Map<
+    string,
+    {
+      index: number;
+      normDiff: string;
+      normSummary: string;
+      distinctDiffs: Set<string>;
+      distinctSummaries: Set<string>;
+    }
+  >();
+
+  for (const item of misses) {
+    const actionId = (item.targetActionId ?? '').toLowerCase();
+    const hasGraphTarget = planStepStateIds.has(item.branch.next_state_id);
+
+    if (
+      hasGraphTarget ||
+      !NON_DIRECTIONAL_CLEANUP_ACTIONS.has(actionId) ||
+      !isSingleSymmetricJunkCandidate(item)
+    ) {
+      out.push({ ...item, branch: { ...item.branch } });
+      continue;
+    }
+
+    const normDiff = normalizeJunkSideText(item.diffText);
+    const normSummary = normalizeJunkSideText(item.summaryText);
+    const key = `${actionId}|${item.hintPrefix}|${item.hintActionName}|${normDiff}|${normSummary}`;
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        index: out.length,
+        normDiff,
+        normSummary,
+        distinctDiffs: new Set([item.diffText]),
+        distinctSummaries: new Set([item.summaryText]),
+      });
+      out.push({ ...item, branch: { ...item.branch } });
+    } else {
+      const target = out[existing.index];
+      target.branch.probability += item.branch.probability;
+      existing.distinctDiffs.add(item.diffText);
+      existing.distinctSummaries.add(item.summaryText);
+      if (existing.distinctDiffs.size >= 2) {
+        target.diffText = existing.normDiff;
+      }
+      if (existing.distinctSummaries.size >= 2) {
+        target.summaryText = existing.normSummary;
+      }
+    }
+  }
+
+  return out;
+}
+
 function humanMissActionPrefix(actionId: string | null | undefined): string {
   const id = (actionId ?? '').toLowerCase();
   if (id === 'sell_and_restart') {
@@ -3149,13 +3675,10 @@ function humanMissActionPrefix(actionId: string | null | undefined): string {
   if (!id || id === 'restart' || id.startsWith('buy_')) {
     return 'Взять новую базу';
   }
-  if (
-    id.includes('annul') ||
-    id.includes('chaos') ||
-    id.includes('whittling') ||
-    id.includes('erasure') ||
-    id.includes('scour')
-  ) {
+  if (isLockActionId(id) || id.includes('lock')) {
+    return 'Проверить исход →';
+  }
+  if (isCleanupActionId(id)) {
     return 'Почистить промах →';
   }
   if (id.includes('reveal') || id.includes('echo')) {
@@ -3164,13 +3687,21 @@ function humanMissActionPrefix(actionId: string | null | undefined): string {
   if (id.includes('fractur')) {
     return 'Попробовать расколоть →';
   }
-  if (id.includes('lock')) {
-    return 'Проверить исход →';
-  }
   if (id.includes('astrid')) {
     return 'Открыть 2-й крафт-слот →';
   }
   return 'Не сбрасывать — докинуть';
+}
+
+function formatRecoveryMissPrefix(
+  actionId: string | null | undefined,
+  recoveryNum: number,
+): string {
+  const base = humanMissActionPrefix(actionId);
+  if (base.endsWith('→')) {
+    return `→ ${base.slice(0, -1).trimEnd()} (↩ ${recoveryNum}) →`;
+  }
+  return `→ ${base} (↩ ${recoveryNum})`;
 }
 
 const goldenStepIndexByState = computed(() => {
@@ -3188,15 +3719,16 @@ const goldenStepIndexByState = computed(() => {
 });
 
 const recoveryStepByState = computed(() => {
-  const map = new Map<number, { actionId: string; actionName: string }>();
-  for (const step of recoveryPlanSteps.value) {
+  const map = new Map<number, { num: number; actionId: string; actionName: string }>();
+  recoveryPlanSteps.value.forEach((step, idx) => {
     if (!map.has(step.state_id)) {
       map.set(step.state_id, {
+        num: idx + 1,
         actionId: step.action_id,
         actionName: formatLabel(step.action_name_en, step.action_name_ru, props.modLang),
       });
     }
-  }
+  });
   return map;
 });
 
@@ -3209,7 +3741,30 @@ function groupGoldenStepBranches(
   const goldenMap = goldenStepIndexByState.value;
   const recoveryMap = recoveryStepByState.value;
 
-  for (const br of step.branches.slice(0, 6)) {
+  const isPinnedBranch = (br: BranchSummary): boolean => {
+    if (
+      br.is_goal ||
+      br.is_restart ||
+      goldenMap.has(br.next_state_id) ||
+      recoveryMap.has(br.next_state_id)
+    ) {
+      return true;
+    }
+    const combined = `${br.summary_ru} ${br.summary_en}`;
+    return GOAL_BRANCH_RE.test(combined) || RESTART_BRANCH_RE.test(combined);
+  };
+  const pinnedCount = step.branches.filter(isPinnedBranch).length;
+  let extraBudget = Math.max(0, 8 - pinnedCount);
+  const visibleBranches = step.branches.filter((br) => {
+    if (isPinnedBranch(br)) return true;
+    if (extraBudget > 0) {
+      extraBudget -= 1;
+      return true;
+    }
+    return false;
+  });
+
+  for (const br of visibleBranches) {
     const combined = `${br.summary_ru} ${br.summary_en}`;
     const isGoalText = br.is_goal || GOAL_BRANCH_RE.test(combined);
     const targetGolden = goldenMap.get(br.next_state_id);
@@ -3244,6 +3799,8 @@ function groupGoldenStepBranches(
       isMiss = true;
     } else if (targetGolden && targetGolden.num <= idx + 1) {
       isMiss = true;
+    } else if (isCleanupActionId(resolvedActionId)) {
+      isMiss = true;
     }
 
     const summaryText = annotateText(formatLabel(br.summary_en, br.summary_ru, props.modLang));
@@ -3268,6 +3825,10 @@ function groupGoldenStepBranches(
         targetIcons = iconsForAction('restart');
       } else if (targetGolden) {
         hintPrefix = `→ Повтор Шага ${targetGolden.num}:`;
+        hintActionName = resolvedActionName;
+        targetIcons = iconsForAction(resolvedActionId);
+      } else if (targetRecovery) {
+        hintPrefix = formatRecoveryMissPrefix(resolvedActionId, targetRecovery.num);
         hintActionName = resolvedActionName;
         targetIcons = iconsForAction(resolvedActionId);
       } else if (resolvedActionName) {
@@ -3323,8 +3884,12 @@ function groupGoldenStepBranches(
   const isLegacyUnmergedPlan = [...rawHits, ...rawMisses].some(
     (item) => item.branch.next_action_id === undefined,
   );
+  const planStepStateIds = allPlanStepStateIds.value;
   if (!isLegacyUnmergedPlan) {
-    return { hits: rawHits, misses: rawMisses };
+    return {
+      hits: rawHits,
+      misses: collapseSymmetricJunkMisses(rawMisses, planStepStateIds),
+    };
   }
 
   // Legacy client-side dedup ONLY for older cached history plans lacking `next_action_id`:
@@ -3349,7 +3914,10 @@ function groupGoldenStepBranches(
     return out;
   };
 
-  return { hits: dedupList(rawHits), misses: dedupList(rawMisses) };
+  return {
+    hits: dedupList(rawHits),
+    misses: collapseSymmetricJunkMisses(dedupList(rawMisses), planStepStateIds),
+  };
 }
 
 function spareBranchDisplay(br: BranchSummary): {
@@ -3388,6 +3956,14 @@ function spareBranchDisplay(br: BranchSummary): {
   if (targetGolden) {
     return {
       hintPrefix: `→ далее: Шаг ${targetGolden.num}`,
+      hintActionName: actionName,
+      targetActionId: actionId,
+      targetIcons: iconsForAction(actionId),
+    };
+  }
+  if (targetRecovery) {
+    return {
+      hintPrefix: formatRecoveryMissPrefix(actionId, targetRecovery.num),
       hintActionName: actionName,
       targetActionId: actionId,
       targetIcons: iconsForAction(actionId),
@@ -3504,6 +4080,31 @@ function iconForBreakdown(nameEn: string): string | null {
   return map[nameEn] ?? (slug ? map[slug] : null) ?? null;
 }
 
+const currencyTooltipOpts = computed(() => ({
+  currencies: props.catalog?.currencies,
+  families: props.catalog?.families,
+  lang: props.modLang,
+  divRate: divRate.value,
+  itemClassId: solveResult.value?.item_class_id ?? props.catalog?.item_class_id,
+  currencySlugs: solveResult.value?.currency_slugs,
+}));
+
+function actionIconTip(
+  actionId: string | null | undefined,
+  icons: readonly string[],
+  idx: number,
+): CurrencyTooltipInfo | null {
+  return (
+    resolveActionIconTooltips(actionId, icons.length ? icons : [''], currencyTooltipOpts.value)[
+      idx
+    ] ?? null
+  );
+}
+
+function breakdownIconTip(nameEn: string): CurrencyTooltipInfo | null {
+  return formatCurrencyTooltip(nameEn, currencyTooltipOpts.value);
+}
+
 function iconKindForBreakdown(nameEn: string): 'wand' | 'currency' | 'omen' | 'essence' | 'bone' {
   const slug = solveResult.value?.currency_slugs?.[nameEn] ?? '';
   if (slug === 'entry-base') return 'wand';
@@ -3596,6 +4197,10 @@ const budgetEx = computed<number | null>(() => {
   if (cur === null) return null;
   return budgetUnit.value === 'ex' ? cur : cur * divRate.value;
 });
+
+function hasSamples(strategy: StrategyReport): boolean {
+  return strategy.monte_carlo.rollouts_completed > 0 && !strategy.monte_carlo.rollouts_hit_step_limit;
+}
 
 const mcScaleMax = computed(() => {
   const mc = activeStrategy.value?.monte_carlo;
@@ -3789,6 +4394,23 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
       </button>
     </div>
 
+    <div
+      v-if="pendingSameClassClipboard && workbenchView === 'editor' && craftMode === 'scratch'"
+      class="alert alert-warn row-between notice-strip"
+    >
+      <span>
+        Получен предмет из игры (Ctrl+C): <strong>{{ pendingSameClassClipboardLabel }}</strong>
+      </span>
+      <div class="row-wrap" style="gap: 6px">
+        <button type="button" class="btn btn-sm btn-primary" @click="activateReceivedClipboardItem">
+          Использовать полученный предмет
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost" @click="pendingSameClassClipboard = null">
+          ✕
+        </button>
+      </div>
+    </div>
+
     <div v-if="marketPricesStaleBanner && solveResult" class="alert alert-warn row-between notice-strip">
       <span>Цены рынка обновились — нажмите «Пересчитать» для расчёта по новым ценам</span>
       <div class="row-wrap" style="gap: 6px">
@@ -3824,7 +4446,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :class="{ active: craftMode === 'continue' }"
             @click="openContinueTab"
           >
-            Докрафтить (Ctrl+C / База)
+            Докрафтить (Ctrl+C / Руками)
             <span
               v-if="
                 liveClipboard?.can_use_as_start ||
@@ -3864,6 +4486,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         </button>
         <button type="button" class="btn btn-sm btn-ghost" @click="applyClassPreset(false, false)">
           {{ isWandClass ? 'Стартовый +3/+4' : 'Старт 2-мод' }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          title="Очистить цель, настройки и результат расчёта"
+          @click="resetCraftLab"
+        >
+          ↺ Сбросить
         </button>
 
         <div class="preset-controls">
@@ -3931,6 +4561,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         title="Префиксы"
         slot-kind="Prefix"
         :families="prefixFamilies"
+        :all-families="catalog?.families ?? []"
+        :allow-essences="allowEssences"
+        :allow-alloys="allowAlloys"
         :selected-groups="selectedRequiredSet"
         :selected-req-map="selectedReqMap"
         :or-group-mod-set="orGroupModSet"
@@ -3988,6 +4621,29 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </span>
           </div>
 
+          <!-- Prominent keep_base toggle directly inside Continue panel -->
+          <div class="continue-keep-base-box">
+            <label class="toggle-line continue-keep-base-toggle">
+              <input v-model="continueKeepBase" type="checkbox" />
+              <span><strong>Использовать только эту базу (не сбрасывать)</strong></span>
+            </label>
+            <div v-if="!continueKeepBase" class="muted continue-keep-base-hint">
+              Разрешён сброс / старт с нуля и сравнение с Trade
+            </div>
+          </div>
+
+          <div
+            v-if="showUnpinnedBaseWarning"
+            class="alert alert-warn row-between continue-unpinned-warn"
+          >
+            <span>
+              Текущие моды базы не закреплены в цели — солвер может заменить их Хаосом или Аннулом
+            </span>
+            <button type="button" class="btn btn-sm" @click="pinAllBaseAffixes">
+              Оставить все
+            </button>
+          </div>
+
           <!-- SOURCE TAB 1: PASSIVE CLIPBOARD (Ctrl+C) -->
           <template v-if="continueSource === 'clipboard'">
             <div v-if="liveClipboard" class="copilot-card">
@@ -4004,11 +4660,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     ilvl {{ liveClipboard.parsed.item_level ?? '?' }}
                   </span>
                   <button
-                    v-if="liveClipboard.starting_item"
+                    v-if="liveClipboard.can_use_as_start && !clipboardBlockReason"
                     type="button"
                     class="btn btn-sm mb-copy-btn"
                     title="Скопировать предмет в «Конструктор базы» для правок и экспериментов"
-                    @click="copyClipboardToManualBuilder"
+                    @click="openClipboardInManualBuilder"
                   >
                     ✎ Редактировать в конструкторе
                   </button>
@@ -4017,21 +4673,79 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <div class="muted" style="font-size: 0.74rem; margin: 2px 0 5px">
                 {{ liveClipboard.parsed.base_type }} · {{ liveClipboard.parsed.raw_rarity }}
               </div>
-              <div v-if="liveClipboard.block_reason" class="alert alert-error" style="margin-bottom: 5px; padding: 5px 8px">
-                {{ liveClipboard.block_reason }}
+              <div
+                v-if="clipboardBlockReason"
+                class="alert alert-error clip-blocker-box"
+              >
+                <div class="clip-blocker-text">
+                  {{ clipboardBlockReason }}
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  @click="openClipboardInManualBuilder"
+                >
+                  Открыть в конструкторе
+                </button>
+              </div>
+              <div v-if="recognizedBaseAffixes.length" class="row-between pin-bulk-bar">
+                <span class="muted" style="font-size: 0.71rem">
+                  Сохранить моды базы в цели:
+                </span>
+                <div class="row-wrap" style="gap: 4px">
+                  <button
+                    type="button"
+                    class="btn btn-sm pin-bulk-btn"
+                    :disabled="allBaseAffixesPinned"
+                    @click="pinAllBaseAffixes"
+                  >
+                    Оставить все
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost pin-bulk-btn"
+                    :disabled="!anyBaseAffixPinnedInRequired"
+                    @click="unpinAllBaseAffixes"
+                  >
+                    Снять все
+                  </button>
+                </div>
               </div>
               <div
                 v-for="(m, i) in liveClipboard.matched_affixes"
                 :key="i"
-                class="poe-mod-line"
+                class="poe-mod-line clip-mod-row"
                 :class="{
                   fractured: m.provenance === 'Fractured',
                   desecrated: m.provenance === 'Desecrated',
                 }"
-                style="text-align: left; font-size: 0.77rem"
               >
-                [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
-                <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
+                <span class="clip-mod-text">
+                  [T{{ m.tier }}] {{ formatLabel(m.label_en, m.label_ru, modLang) }}
+                  <span v-if="m.provenance !== 'Normal'" class="muted">({{ m.provenance }})</span>
+                </span>
+                <span
+                  v-if="familyByGroup(m.mod_group) && !isModPinnedInRequired(m.mod_group) && isModInOrGroup(m.mod_group)"
+                  class="badge pin-group-pill"
+                  title="Мод уже находится в группе ИЛИ (K из N) — измените группу в карточке цели"
+                >
+                  В группе
+                </span>
+                <button
+                  v-else-if="familyByGroup(m.mod_group)"
+                  type="button"
+                  class="btn btn-sm pin-goal-btn"
+                  :class="{ active: isModPinnedInRequired(m.mod_group) }"
+                  :disabled="!isModPinnedInRequired(m.mod_group) && pinBlockReason(m.mod_group) !== null"
+                  :title="
+                    isModPinnedInRequired(m.mod_group)
+                      ? 'Убрать мод базы из цели'
+                      : (pinBlockReason(m.mod_group) ?? 'Оставить в цели на текущем тире')
+                  "
+                  @click="togglePinBaseAffix(m.mod_group, m.tier)"
+                >
+                  {{ isModPinnedInRequired(m.mod_group) ? '✓ В цели' : '+ В цель' }}
+                </button>
               </div>
               <div
                 v-for="(u, i) in liveClipboard.unmatched_mods"
@@ -4042,8 +4756,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 ? Не распознан: {{ u }}
               </div>
             </div>
-            <div v-else class="muted" style="font-size: 0.78rem; margin-bottom: 5px">
-              Нажмите <kbd>Ctrl+C</kbd> на предмете в PoE 2, вставьте текст ниже или соберите предмет во вкладке «Конструктор базы»:
+            <div v-else class="clip-empty-box">
+              <div class="muted" style="font-size: 0.78rem; margin-bottom: 6px">
+                Нажмите <kbd>Ctrl+C</kbd> на предмете в PoE 2, вставьте текст ниже или соберите предмет вручную:
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm mb-manual-entry-btn"
+                @click="switchContinueSource('manual')"
+              >
+                ✎ Нарисовать предмет вручную (Конструктор базы)
+              </button>
             </div>
 
             <textarea
@@ -4062,8 +4785,84 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
           <!-- SOURCE TAB 2: MANUAL STARTING-BASE BUILDER -->
           <div v-else-if="manualStartItem" class="manual-builder">
-            <!-- Base + ilvl -->
-            <div class="mb-top-grid">
+            <div
+              v-if="pendingSameClassClipboard"
+              class="alert alert-warn row-between mb-clip-arrived-banner"
+            >
+              <span>
+                Получен предмет из Ctrl+C: <strong>{{ pendingSameClassClipboardLabel }}</strong>
+                <span class="muted"> (черновик конструктора сохранится)</span>
+              </span>
+              <div class="row-wrap" style="gap: 5px">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  @click="activateReceivedClipboardItem"
+                >
+                  Использовать полученный предмет
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  @click="pendingSameClassClipboard = null"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div
+              v-if="manualStartItem.unidentified"
+              class="alert alert-error clip-blocker-box"
+            >
+              <div class="clip-blocker-text">
+                <strong>Предмет не опознан (Unidentified).</strong>
+                Опознайте предмет в игре, укажите его реальные моды ниже и подтвердите, прежде чем запускать расчёт.
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="confirmManualStartIdentified"
+              >
+                Предмет опознан
+              </button>
+            </div>
+            <div
+              v-if="manualStartUnresolvedReasons.length"
+              class="alert alert-error clip-blocker-box"
+            >
+              <div class="clip-blocker-text">
+                <strong>Импорт из буфера требует проверки вручную:</strong>
+                <div
+                  v-for="(reason, ri) in manualStartUnresolvedReasons"
+                  :key="`mbur-${ri}`"
+                  style="margin-top: 2px"
+                >
+                  • {{ reason }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="confirmManualStartResolved"
+              >
+                Подтвердить: я исправил моды вручную
+              </button>
+            </div>
+            <!-- Item Class + Base + ilvl -->
+            <div class="mb-top-grid" :class="{ 'mb-top-grid--with-class': itemClasses.length > 0 }">
+              <label v-if="itemClasses.length" class="mb-field">
+                <span class="field-label" style="margin-bottom: 2px">Тип предмета</span>
+                <select
+                  :value="selectedClassId"
+                  class="select mb-select"
+                  title="Класс предмета PoE 2"
+                  @change="onManualBuilderClassChange"
+                >
+                  <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+                    {{ formatLabel(cls.name_en, cls.name_ru, modLang) }}
+                  </option>
+                </select>
+              </label>
               <label class="mb-field">
                 <span class="field-label" style="margin-bottom: 2px">База предмета</span>
                 <select
@@ -4086,10 +4885,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <label class="mb-field mb-field--ilvl">
                 <span class="field-label" style="margin-bottom: 2px">ilvl</span>
                 <input
-                  :value="manualStartItem.ilvl ?? 81"
+                  :value="manualStartItem.ilvl ?? ''"
                   type="number"
                   min="1"
                   max="100"
+                  placeholder="—"
                   class="input mono mb-ilvl-input"
                   @input="onManualStartIlvlInput"
                 />
@@ -4189,14 +4989,34 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
             <!-- Current Starting Affixes List -->
             <div class="mb-affix-box">
-              <div class="row-between mb-affix-head">
+              <div class="row-between mb-affix-head" style="flex-wrap: wrap; gap: 4px">
                 <span class="field-label" style="margin-bottom: 0">
                   Текущие моды базы ({{ manualStartItem.affixes.length }})
                 </span>
-                <span class="muted mono" style="font-size: 0.71rem">
-                  {{ manualStartValidation.prefixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} П ·
-                  {{ manualStartValidation.suffixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} С
-                </span>
+                <div class="row-wrap" style="gap: 5px; align-items: center">
+                  <template v-if="recognizedBaseAffixes.length">
+                    <button
+                      type="button"
+                      class="btn btn-sm pin-bulk-btn"
+                      :disabled="allBaseAffixesPinned"
+                      @click="pinAllBaseAffixes"
+                    >
+                      Оставить все
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost pin-bulk-btn"
+                      :disabled="!anyBaseAffixPinnedInRequired"
+                      @click="unpinAllBaseAffixes"
+                    >
+                      Снять все
+                    </button>
+                  </template>
+                  <span class="muted mono" style="font-size: 0.71rem">
+                    {{ manualStartValidation.prefixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} П ·
+                    {{ manualStartValidation.suffixCount }}/{{ manualStartItem.rarity === 'Normal' ? 0 : manualStartItem.rarity === 'Magic' ? 1 : 3 }} С
+                  </span>
+                </div>
               </div>
 
               <div v-if="manualStartItem.affixes.length" class="mb-affix-list">
@@ -4223,7 +5043,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     <span class="mb-affix-name">
                       {{ manualAffixDisplayName(aff) }}
                       <span v-if="aff.rolled_value != null" class="mono mb-affix-roll">
-                        ({{ aff.rolled_value }})
+                        ({{ formatManualAffixRoll(aff) }})
                       </span>
                     </span>
                     <span v-if="isPendingDesecrateSpecial(aff.special)" class="badge badge-ok mb-affix-tag">
@@ -4240,6 +5060,28 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     </span>
                   </div>
                   <div class="mb-affix-actions">
+                    <span
+                      v-if="!isSpecialAffix(aff) && familyByGroup(aff.mod_group) && !isModPinnedInRequired(aff.mod_group) && isModInOrGroup(aff.mod_group)"
+                      class="badge pin-group-pill"
+                      title="Мод уже находится в группе ИЛИ (K из N) — измените группу в карточке цели"
+                    >
+                      В группе
+                    </span>
+                    <button
+                      v-else-if="!isSpecialAffix(aff) && familyByGroup(aff.mod_group)"
+                      type="button"
+                      class="btn btn-sm pin-goal-btn"
+                      :class="{ active: isModPinnedInRequired(aff.mod_group) }"
+                      :disabled="!isModPinnedInRequired(aff.mod_group) && pinBlockReason(aff.mod_group) !== null"
+                      :title="
+                        isModPinnedInRequired(aff.mod_group)
+                          ? 'Убрать мод базы из цели'
+                          : (pinBlockReason(aff.mod_group) ?? 'Оставить в цели на текущем тире')
+                      "
+                      @click="togglePinBaseAffix(aff.mod_group, aff.tier)"
+                    >
+                      {{ isModPinnedInRequired(aff.mod_group) ? '✓ В цели' : '+ В цель' }}
+                    </button>
                     <button
                       v-if="manualStartItem.rarity === 'Rare' && !isPendingDesecrateSpecial(aff.special)"
                       type="button"
@@ -4303,17 +5145,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     :key="`mt-${t.tier}`"
                     :value="t.tier"
                   >
-                    T{{ t.tier }} ({{ t.roll_summary }})
+                    T{{ t.tier }}{{ (formatTiersStatsRange([t]) || t.roll_summary) ? ` (${formatTiersStatsRange([t]) || t.roll_summary})` : '' }}
                   </option>
                 </select>
                 <input
                   v-if="manualAffixModGroup > 0"
                   v-model="manualAffixRollText"
                   type="text"
-                  inputmode="numeric"
+                  inputmode="decimal"
                   class="input mono mb-roll-input"
                   placeholder="ролл"
-                  title="Необязательное целое значение первого стата"
+                  title="Необязательное значение первого стата в единицах игры (например, 6.5 для 6.5%)"
                 />
                 <select v-model="manualAffixProv" class="select mb-prov-select">
                   <option value="Normal">Обычный</option>
@@ -4359,7 +5201,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               {{ manualAffixError }}
             </div>
             <div
-              v-for="(err, ei) in manualStartValidation.errors"
+              v-for="(err, ei) in manualStartOtherErrors"
               :key="`mbe-${ei}`"
               class="alert alert-error mb-inline-alert"
             >
@@ -4389,6 +5231,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :resolved-ilvl="solveResult?.auto_ilvl_chosen ?? null"
             :min-goal-ilvl="minGoalIlvl"
             :families="catalog?.families ?? []"
+            :allow-essences="allowEssences"
+            :allow-alloys="allowAlloys"
             :required="required"
             :groups="groups"
             :mod-lang="modLang"
@@ -4630,7 +5474,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} ·
                 {{ effectiveBudget !== null ? `${effectiveBudget}${budgetUnit === 'div' ? ' Div' : ' Ex'}` : 'Безлимит' }} ·
                 Авто-поиск
-                <template v-if="keepBase"> · Не сбрасывать базу</template>
+                <template v-if="activeKeepBase"> · Не сбрасывать базу</template>
                 <template v-if="allowLegacy"> · Legacy</template>
               </span>
             </button>
@@ -4710,8 +5554,17 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </div>
 
               <div class="mech-toggles">
+                <label title="Lesser / Normal / Greater / Perfect / Corrupted эссенции">
+                  <input v-model="allowEssences" type="checkbox" /> Эссенции
+                </label>
+                <label title="Verisium-сплавы, напр. Transcendent Alloy (of the Stars)">
+                  <input v-model="allowAlloys" type="checkbox" /> Сплавы (Alloys)
+                </label>
                 <label><input v-model="allowDesecration" type="checkbox" /> Осквернение (Бездна)</label>
-                <label><input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)</label>
+                <label>
+                  <input v-model="allowFracturing" type="checkbox" /> Раскол (Fracture)
+                  <template v-if="ruleProfile === 'Patch10'"> и клейма кузни (Forgemark)</template>
+                </label>
                 <label
                   title="Предпросмотр Hinekora's Lock с откатом через Blessed Orb на редких базах с числовым имплиситом."
                 >
@@ -4766,7 +5619,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <label
                   title="Запрещает заменять базу на новую при неудачном исходе — крафтить текущую базу до конца (для дорогих 2-сокетных или расколотых баз)."
                 >
-                  <input v-model="keepBase" type="checkbox" /> Не сбрасывать базу (крафтить до талого)
+                  <input v-model="activeKeepBase" type="checkbox" /> Не сбрасывать базу (крафтить до талого)
                 </label>
                 <label
                   title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими."
@@ -4782,7 +5635,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <button
               type="button"
               class="btn btn-primary solve-cta-btn"
-              :disabled="solving"
+              :disabled="solving || solveBlockedByContinueItem"
+              :title="solveBlockedTitle"
               @click="handleStartSolve"
             >
               ⚡ {{ solving ? 'РАСЧЁТ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
@@ -4827,13 +5681,18 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           <div
             v-if="solving"
             class="solve-progress-box"
-            role="progressbar"
-            :aria-valuenow="Math.round(solveProgressView.pct)"
-            aria-valuemin="0"
-            aria-valuemax="100"
           >
             <div class="solve-progress-meta">
               <span class="solve-progress-stage">{{ solveProgressView.stageLabel }}</span>
+              <button
+                v-if="solveProgressView.sampling"
+                type="button"
+                class="btn btn-sm"
+                :disabled="stoppingSamples"
+                @click="finishSampling"
+              >
+                {{ stoppingSamples ? 'Завершаю серию…' : 'Остановить и показать результат' }}
+              </button>
               <button
                 type="button"
                 class="btn btn-sm btn-crimson cancel-solve-btn"
@@ -4850,7 +5709,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <strong>{{ Math.round(solveProgressView.pct) }}%</strong>
               · {{ solveProgressView.elapsedSec }} с
             </div>
-            <div class="solve-progress-track">
+            <div class="solve-progress-track"
+              role="progressbar"
+              :aria-label="solveProgressView.stageLabel"
+              :aria-valuenow="solveProgressView.indeterminate ? undefined : Math.round(solveProgressView.pct)"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
               <div
                 class="solve-progress-fill"
                 :class="{ 'solve-progress-fill--indeterminate': solveProgressView.indeterminate }"
@@ -4900,11 +5765,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </div>
               <div class="docked-kpi-cell">
                 <span class="dk-label">Медиана P50</span>
-                <strong class="dk-val mono">{{ formatDivShort(activeStrategy.monte_carlo.p50, divRate) }}</strong>
+                <strong class="dk-val mono">{{ hasSamples(activeStrategy) ? formatDivShort(activeStrategy.monte_carlo.p50, divRate) : '—' }}</strong>
               </div>
               <div class="docked-kpi-cell">
                 <span class="dk-label">P90 (хвост)</span>
-                <strong class="dk-val mono">{{ formatDivShort(activeStrategy.monte_carlo.p90, divRate) }}</strong>
+                <strong class="dk-val mono">{{ hasSamples(activeStrategy) ? formatDivShort(activeStrategy.monte_carlo.p90, divRate) : '—' }}</strong>
               </div>
               <div class="docked-kpi-cell">
                 <span class="dk-label">В модели</span>
@@ -4923,10 +5788,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   Зазор {{ (solveResult.report.optimality_gap_pct ?? 0).toFixed(1) }}%
                 </span>
                 <span v-else-if="solveResult.report.truncated" class="badge badge-warn dk-badge">
-                  Усечён
+                  {{ solveResult.report.recovery_route ? 'С восстановлением' : 'Усечён' }}
                 </span>
                 <strong
-                  v-else-if="budgetEx !== null"
+                  v-else-if="budgetEx !== null && hasSamples(activeStrategy)"
                   class="dk-val mono"
                   style="color: var(--text-desecrated)"
                 >
@@ -4953,7 +5818,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   :disabled="solving"
                   @click="deepenAndResolve(nextDeepenDepth)"
                 >
-                  ↑ {{ nextDeepenDepth / 1000 }}k
+                  Проверить другие способы
                 </button>
               </div>
               <div v-if="(solveResult.junk_tiers_cut_vs_82 ?? 0) > 0" class="muted" style="font-size: 0.72rem; color: #7ee8ae">
@@ -4988,6 +5853,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         title="Суффиксы"
         slot-kind="Suffix"
         :families="suffixFamilies"
+        :all-families="catalog?.families ?? []"
+        :allow-essences="allowEssences"
+        :allow-alloys="allowAlloys"
         :selected-groups="selectedRequiredSet"
         :selected-req-map="selectedReqMap"
         :or-group-mod-set="orGroupModSet"
@@ -5055,6 +5923,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <button type="button" class="btn btn-sm btn-ghost" @click="focusedWizardStep = null">✕</button>
           </div>
 
+          <div v-if="activeStrategyAbandonsBase" class="alert alert-warn base-abandon-banner">
+            <strong>⚠ Ваша база не используется — выбрана покупка / старт с нуля</strong>
+          </div>
+
           <section v-if="solveResult && publishedSolveRequest && catalog" class="panel">
             <CraftMasterWizard
               ref="wizardRef"
@@ -5067,6 +5939,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               :mode="craftMode"
               :continue-source="continueSource"
               :live-clipboard="liveClipboard"
+              :clipboard-capture-seq="clipboardCaptureSeq"
               :solving="solving"
               :restored-progress="restoredWizardProgress"
               :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
@@ -5083,7 +5956,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <p class="muted">
               Запустите расчёт оптимального маршрута, чтобы получить интерактивные подсказки по каждому шагу.
             </p>
-            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="solving || solveBlockedByContinueItem"
+              :title="solveBlockedTitle"
+              @click="handleStartSolve"
+            >
               ⚡ Рассчитать оптимальный крафт
             </button>
           </section>
@@ -5096,7 +5975,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <p class="muted">
               Нажмите «Рассчитать оптимальный крафт», чтобы увидеть IF/ELSE дерево шагов, таблицу валют и оценку риска.
             </p>
-            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="solving || solveBlockedByContinueItem"
+              :title="solveBlockedTitle"
+              @click="handleStartSolve"
+            >
               ⚡ Рассчитать оптимальный крафт
             </button>
           </section>
@@ -5173,12 +6058,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 :disabled="solving"
                 @click="deepenAndResolve(nextDeepenDepth)"
               >
-                Углубить до {{ nextDeepenDepth / 1000 }}k
+                Проверить другие способы
               </button>
             </template>
             <template v-else-if="solveResult.report.truncated">
               <span class="badge badge-warn">
-                Граф ограничен ({{ solveResult.report.explored_states }})
+                {{ solveResult.report.recovery_route ? 'Маршрут с восстановлением' : 'Граф ограничен' }} ({{ solveResult.report.explored_states }})
               </span>
               <button
                 v-if="nextDeepenDepth !== null"
@@ -5186,7 +6071,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 :disabled="solving"
                 @click="deepenAndResolve(nextDeepenDepth)"
               >
-                Углубить до {{ nextDeepenDepth / 1000 }}k
+                Проверить другие способы
               </button>
             </template>
             <span
@@ -5206,6 +6091,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 Моделируемая Desecration (0.25x)
               </template>
             </span>
+            <button
+              v-if="solveResult.weight_quality && solveResult.weight_quality.estimated_tiers > 0"
+              class="btn btn-sm"
+              :disabled="weightsSyncing || solving"
+              title="Скачать актуальные веса сообщества (Craft of Exile + PoE2DB)"
+              @click="syncWeightsFromLab"
+            >
+              {{ weightsSyncing ? 'Обновляем веса...' : '↻ Обновить веса' }}
+            </button>
+            <span v-if="weightsMessage" role="status">{{ weightsMessage }}</span>
             <span
               v-if="activeNeuralStats?.enabled"
               class="badge badge-neural"
@@ -5224,7 +6119,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           class="alert alert-warn"
           style="margin-top: 10px; font-size: 0.84rem"
         >
-          <template v-if="solveResult.report.lower_bound_cost != null">
+          <template v-if="solveResult.report.recovery_route">
+            После промаха маршрут предусматривает удаление лишнего мода на той же базе.
+            Стоимость учитывает риск потерять нужные моды. Возможен более дешёвый способ крафта.
+          </template>
+          <template v-else-if="solveResult.report.lower_bound_cost != null">
             Граф усечён ({{ solveResult.report.explored_states }} состояний) — оценка стоимости является
             верхней границей, возможен более дешёвый маршрут. Доказанный минимум LAO*:
             <strong class="mono">{{ formatOutwardBound(solveResult.report.lower_bound_cost, divRate, 'floor') }}</strong>.
@@ -5423,10 +6322,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <div class="cost">{{ formatDivShort(g.primary.expected_cost, divRate) }}</div>
             <div class="meta">
               ~{{ g.primary.expected_steps.toFixed(1) }} шагов
-              <template v-if="g.primary.kind === 'RiskAverse'">
+              <template v-if="hasSamples(g.primary) && g.primary.kind === 'RiskAverse'">
                 · CVaR90: <strong>{{ formatDivShort(g.primary.monte_carlo.cvar_90, divRate) }}</strong>
               </template>
-              <template v-else-if="budgetEx !== null">
+              <template v-else-if="hasSamples(g.primary) && budgetEx !== null">
                 · В бюджет: <strong>{{ (g.primary.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
               </template>
             </div>
@@ -5465,6 +6364,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </button>
           </div>
 
+          <div v-if="activeStrategyAbandonsBase" class="alert alert-warn base-abandon-banner">
+            <strong>⚠ Ваша база не используется — выбрана покупка / старт с нуля</strong>
+          </div>
+
           <div class="plan-list">
             <div
               v-for="card in goldenStepCards"
@@ -5488,6 +6391,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                             :alt="card.step.action_name_en"
                             :size="22"
                             :kind="iconKindForFile(ic, card.step.action_id)"
+                            :tooltip-title="actionIconTip(card.step.action_id, iconsForAction(card.step.action_id), ii)?.title"
+                            :tooltip-body="actionIconTip(card.step.action_id, iconsForAction(card.step.action_id), ii)?.body"
+                            :tooltip-price="actionIconTip(card.step.action_id, iconsForAction(card.step.action_id), ii)?.price"
                           />
                         </template>
                       </template>
@@ -5497,6 +6403,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                         :alt="card.step.action_name_en"
                         :size="22"
                         :kind="iconKindForAction(card.step.action_id)"
+                        :tooltip-title="actionIconTip(card.step.action_id, [], 0)?.title"
+                        :tooltip-body="actionIconTip(card.step.action_id, [], 0)?.body"
+                        :tooltip-price="actionIconTip(card.step.action_id, [], 0)?.price"
                       />
                     </span>
                     <strong class="step-action">
@@ -5555,6 +6464,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                               :alt="item.hintActionName || item.targetActionId || ''"
                               :size="17"
                               :kind="iconKindForFile(ic, item.targetActionId)"
+                              :tooltip-title="actionIconTip(item.targetActionId, item.targetIcons, ii)?.title"
+                              :tooltip-body="actionIconTip(item.targetActionId, item.targetIcons, ii)?.body"
+                              :tooltip-price="actionIconTip(item.targetActionId, item.targetIcons, ii)?.price"
                             />
                           </template>
                         </span>
@@ -5592,6 +6504,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                               :alt="item.hintActionName || item.targetActionId || ''"
                               :size="17"
                               :kind="iconKindForFile(ic, item.targetActionId)"
+                              :tooltip-title="actionIconTip(item.targetActionId, item.targetIcons, ii)?.title"
+                              :tooltip-body="actionIconTip(item.targetActionId, item.targetIcons, ii)?.body"
+                              :tooltip-price="actionIconTip(item.targetActionId, item.targetIcons, ii)?.price"
                             />
                           </template>
                         </span>
@@ -5623,7 +6538,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 >
                   <div class="row-between" style="flex-wrap: wrap; gap: 8px">
                     <div class="row-wrap" style="gap: 7px">
-                      <span class="step-num" title="Запасной ход при промахе">↩</span>
+                      <span class="step-num" :title="`Запасной ход #${ridx + 1} при промахе`">
+                        ↩ {{ ridx + 1 }}
+                      </span>
                       <span class="orb-icons-inline">
                         <template v-if="iconsForAction(step.action_id).length">
                           <template
@@ -5636,6 +6553,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                               :alt="step.action_name_en"
                               :size="22"
                               :kind="iconKindForFile(ic, step.action_id)"
+                              :tooltip-title="actionIconTip(step.action_id, iconsForAction(step.action_id), ii)?.title"
+                              :tooltip-body="actionIconTip(step.action_id, iconsForAction(step.action_id), ii)?.body"
+                              :tooltip-price="actionIconTip(step.action_id, iconsForAction(step.action_id), ii)?.price"
                             />
                           </template>
                         </template>
@@ -5645,6 +6565,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                           :alt="step.action_name_en"
                           :size="22"
                           :kind="iconKindForAction(step.action_id)"
+                          :tooltip-title="actionIconTip(step.action_id, [], 0)?.title"
+                          :tooltip-body="actionIconTip(step.action_id, [], 0)?.body"
+                          :tooltip-price="actionIconTip(step.action_id, [], 0)?.price"
                         />
                       </span>
                       <strong class="step-action">
@@ -5663,7 +6586,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   </div>
                   <div v-if="step.branches.length" class="branch-list">
                     <div
-                      v-for="(br, bi) in step.branches.slice(0, 5)"
+                      v-for="(br, bi) in step.branches"
                       :key="bi"
                       class="branch-item"
                       :title="annotateText(formatLabel(br.summary_en, br.summary_ru, modLang))"
@@ -5707,6 +6630,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                                 "
                                 :size="16"
                                 :kind="iconKindForFile(ic, spareBranchDisplay(br).targetActionId)"
+                                :tooltip-title="actionIconTip(spareBranchDisplay(br).targetActionId, spareBranchDisplay(br).targetIcons, ii)?.title"
+                                :tooltip-body="actionIconTip(spareBranchDisplay(br).targetActionId, spareBranchDisplay(br).targetIcons, ii)?.body"
+                                :tooltip-price="actionIconTip(spareBranchDisplay(br).targetActionId, spareBranchDisplay(br).targetIcons, ii)?.price"
                               />
                             </template>
                           </span>
@@ -5751,6 +6677,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                           :alt="row.name_en"
                           :size="22"
                           :kind="iconKindForBreakdown(row.name_en)"
+                          :tooltip-title="breakdownIconTip(row.name_en)?.title"
+                          :tooltip-body="breakdownIconTip(row.name_en)?.body"
+                          :tooltip-price="breakdownIconTip(row.name_en)?.price"
                         />
                         <span>{{ formatLabel(row.name_en, row.name_ru, modLang) }}</span>
                       </div>
@@ -5804,7 +6733,24 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </span>
               </div>
 
+              <div v-if="activeStrategy.monte_carlo.sampling" class="muted" style="margin-bottom: 8px">
+                <strong v-if="activeStrategy.monte_carlo.sampling.status === 'Stopped'">
+                  {{ hasSamples(activeStrategy) ? 'Остановлено вручную. Оценка предварительная.' : 'Остановлено до завершения первой серии. Оценки риска нет.' }}
+                </strong>
+                <strong v-else-if="activeStrategy.monte_carlo.sampling.status === 'Censored'">
+                  Не завершено прогонов — {{ activeStrategy.monte_carlo.rollouts_hit_step_limit }}. Точность не подтверждена.
+                </strong>
+                <strong v-else-if="activeStrategy.monte_carlo.sampling.status === 'Memory'">Не хватило памяти. Оценка предварительная.</strong>
+                <strong v-else>Целевая точность достигнута.</strong>
+                <template v-if="activeStrategy.monte_carlo.sampling.mean_error_pct != null">
+                  Погрешность среднего около ±{{ activeStrategy.monte_carlo.sampling.mean_error_pct.toFixed(1) }}%.
+                </template>
+                <template v-if="activeStrategy.monte_carlo.sampling.budget_error_pp != null">
+                  Погрешность шанса уложиться в бюджет около ±{{ activeStrategy.monte_carlo.sampling.budget_error_pp.toFixed(1) }} п. п.
+                </template>
+              </div>
               <div
+                v-if="hasSamples(activeStrategy)"
                 class="mc-track"
                 :title="
                   budgetEx !== null
@@ -5830,7 +6776,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 />
               </div>
 
-              <div class="mc-cells">
+              <div v-if="hasSamples(activeStrategy)" class="mc-cells">
                 <div class="mc-cell"><div class="k">P10</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p10, divRate) }}</div></div>
                 <div class="mc-cell"><div class="k">P50 (мед.)</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p50, divRate) }}</div></div>
                 <div class="mc-cell"><div class="k">P75</div><div class="v">{{ formatDivShort(activeStrategy.monte_carlo.p75, divRate) }}</div></div>
@@ -5972,7 +6918,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <p class="muted">
               Запустите расчёт, чтобы исследовать интерактивное дерево переходов и вероятностей.
             </p>
-            <button type="button" class="btn btn-primary" :disabled="solving" @click="handleStartSolve">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="solving || solveBlockedByContinueItem"
+              :title="solveBlockedTitle"
+              @click="handleStartSolve"
+            >
               ⚡ Рассчитать оптимальный крафт
             </button>
           </section>
@@ -6871,6 +7823,112 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border: 1px solid #4a3a26;
 }
 
+.continue-keep-base-box {
+  margin-bottom: 7px;
+  padding: 6px 8px;
+  background: rgba(184, 148, 86, 0.08);
+  border: 1px solid rgba(184, 148, 86, 0.42);
+}
+
+.continue-keep-base-toggle {
+  font-size: 0.78rem;
+}
+
+.continue-keep-base-hint {
+  margin-top: 3px;
+  margin-left: 20px;
+  font-size: 0.72rem;
+}
+
+.continue-unpinned-warn {
+  margin-bottom: 7px;
+  padding: 6px 8px;
+  gap: 8px;
+  font-size: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.clip-blocker-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  font-size: 0.76rem;
+}
+
+.clip-blocker-text {
+  flex: 1;
+  min-width: 160px;
+}
+
+.pin-bulk-bar {
+  margin: 4px 0;
+  padding: 3px 0;
+  border-top: 1px solid rgba(90, 70, 44, 0.35);
+  border-bottom: 1px solid rgba(90, 70, 44, 0.35);
+  gap: 6px;
+}
+
+.pin-bulk-btn {
+  padding: 1px 6px;
+  font-size: 0.68rem;
+}
+
+.clip-mod-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  font-size: 0.77rem;
+  padding: 2px 0;
+}
+
+.clip-mod-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.pin-goal-btn {
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  border-color: rgba(184, 148, 86, 0.48);
+  color: var(--text-gold);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pin-goal-btn.active {
+  border-color: rgba(94, 212, 146, 0.65);
+  background: rgba(54, 152, 98, 0.26);
+  color: #9bf5c1;
+}
+
+.pin-group-pill {
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  border: 1px solid rgba(138, 178, 255, 0.45);
+  background: rgba(88, 128, 212, 0.18);
+  color: #b7d2ff;
+  white-space: nowrap;
+}
+
+.mb-clip-arrived-banner {
+  padding: 6px 8px;
+  gap: 8px;
+  font-size: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.base-abandon-banner {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  font-size: 0.83rem;
+}
+
 .mb-header-row {
   margin-bottom: 7px;
   padding-bottom: 6px;
@@ -6899,11 +7957,38 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   gap: 7px;
 }
 
+.clip-empty-box {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 5px;
+}
+
+.mb-manual-entry-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 6px 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border-color: var(--border-gold);
+  background: linear-gradient(180deg, rgba(164, 126, 59, 0.24), rgba(88, 66, 30, 0.22));
+  color: var(--text-gold);
+}
+
+.mb-manual-entry-btn:hover {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, rgba(184, 148, 86, 0.34), rgba(112, 84, 38, 0.3));
+  color: #fff2d1;
+}
+
 .mb-top-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 74px;
   gap: 7px;
   align-items: end;
+}
+
+.mb-top-grid--with-class {
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr) 68px;
 }
 
 .mb-field {
@@ -7500,8 +8585,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 21px;
+  min-width: 28px;
   height: 21px;
+  padding: 0 5px;
+  white-space: nowrap;
   border: 1px solid var(--border-gold);
   color: var(--text-gold);
   font-size: 0.76rem;

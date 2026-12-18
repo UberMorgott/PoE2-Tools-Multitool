@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -150,6 +150,13 @@ CREATE TABLE IF NOT EXISTS omens (
     dds_icon TEXT,
     PRIMARY KEY (snapshot_id, base_item_id),
     FOREIGN KEY (snapshot_id, base_item_id) REFERENCES base_items(snapshot_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mod_stat_descriptions (
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    mod_id TEXT NOT NULL,
+    display_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, mod_id)
 );
 
 CREATE TABLE IF NOT EXISTS mod_weights (
@@ -817,6 +824,28 @@ impl CatalogStore {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        let mod_descriptions = {
+            let has_table: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_stat_descriptions')",
+                [],
+                |r| r.get::<_, i32>(0).map(|v| v != 0),
+            )?;
+            let mut out = BTreeMap::new();
+            if has_table {
+                let mut stmt = tx.prepare(
+                    "SELECT mod_id, display_json
+                     FROM mod_stat_descriptions WHERE snapshot_id = ?1",
+                )?;
+                let mut rows = stmt.query(params![sid])?;
+                while let Some(r) = rows.next()? {
+                    let mod_id: String = r.get(0)?;
+                    let display_json: String = r.get(1)?;
+                    out.insert(mod_id, serde_json::from_str(&display_json)?);
+                }
+            }
+            out
+        };
+
         let catalog = CatalogData {
             schema_revision: meta.schema_revision.clone(),
             item_classes,
@@ -828,6 +857,7 @@ impl CatalogStore {
             essences,
             essence_mods,
             omens,
+            mod_descriptions,
         };
         Ok(Some((meta, catalog)))
     }
@@ -844,6 +874,27 @@ impl CatalogStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count = replace_community_weights_in_tx(&tx, overlay)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Online feeds are incremental. Only an explicit pack replacement may prune existing rows.
+    ///
+    /// # Errors
+    /// Returns a validation or database error without advancing the sync metadata.
+    pub fn merge_weight_overlay(
+        &mut self,
+        overlay: &WeightOverlay,
+        settings: &[(&str, String)],
+    ) -> Result<usize> {
+        overlay.validate()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = upsert_community_weights(&tx, overlay)?;
+        for (key, json) in settings {
+            upsert_setting(&tx, key, json)?;
+        }
         tx.commit()?;
         Ok(count)
     }
@@ -955,13 +1006,7 @@ impl CatalogStore {
     /// # Errors
     /// Returns [`DataError::Sqlite`] on write failure.
     pub fn set_app_setting(&mut self, key: &str, value_json: &str) -> Result<()> {
-        let now = unix_timestamp_secs();
-        self.conn.execute(
-            "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            params![key, value_json, now],
-        )?;
-        Ok(())
+        upsert_setting(&self.conn, key, value_json)
     }
 
     /// Fetches an application setting JSON value by key.
@@ -1890,12 +1935,36 @@ fn stage_snapshot_rows(
         }
     }
 
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO mod_stat_descriptions (snapshot_id, mod_id, display_json)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (mod_id, display) in &catalog.mod_descriptions {
+            let display_json = serde_json::to_string(display)?;
+            stmt.execute(params![snapshot_id, mod_id, display_json])?;
+        }
+    }
+
     Ok(snapshot_id)
 }
 
+fn upsert_setting(conn: &Connection, key: &str, json: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![key, json, unix_timestamp_secs()],
+    )?;
+    Ok(())
+}
+
 fn replace_community_weights_in_tx(tx: &Transaction<'_>, overlay: &WeightOverlay) -> Result<usize> {
-    let now = unix_timestamp_secs();
     tx.execute("DELETE FROM mod_weights WHERE manual_override = 0", [])?;
+    upsert_community_weights(tx, overlay)
+}
+
+fn upsert_community_weights(tx: &Transaction<'_>, overlay: &WeightOverlay) -> Result<usize> {
+    let now = unix_timestamp_secs();
     let mut count = 0usize;
     {
         let mut stmt = tx.prepare(
@@ -2362,6 +2431,25 @@ mod tests {
                     manual_override: false,
                 }],
             };
+            store
+                .merge_weight_overlay(&smaller, &[("sync", "42".to_owned())])
+                .unwrap();
+            let merged = store.load_weights(None).unwrap();
+            assert_eq!(merged.len(), inserted + 1);
+            assert!(
+                merged
+                    .iter()
+                    .any(|e| e.manual_override && (e.weight - 777.0).abs() < f64::EPSILON)
+            );
+            assert!(
+                merged
+                    .iter()
+                    .any(|e| e.source == "community_v2" && (e.weight - 333.0).abs() < f64::EPSILON)
+            );
+            assert_eq!(
+                store.get_app_setting("sync").unwrap().as_deref(),
+                Some("42")
+            );
             store.replace_weight_overlay(&smaller).unwrap();
             store.set_app_setting("locale", r#""ru""#).unwrap();
             store.set_wallet_balance("divine", 12.5).unwrap();
@@ -2857,5 +2945,62 @@ mod tests {
             !dir.0.join("poe2-craft.db").exists(),
             "opening custom_snapshot.db must not recreate poe2-craft.db"
         );
+    }
+
+    #[test]
+    fn mod_stat_descriptions_roundtrip_and_legacy_snapshot_compat() {
+        use crate::stat_descriptions::{ModDisplayInfo, StatDisplayTransform};
+
+        let dir = TempDirGuard::new("mod_stat_desc_roundtrip");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+
+        // 1. Roundtrip populated `mod_descriptions`.
+        let mut cat = build_fallback_wand_catalog();
+        cat.mod_descriptions.insert(
+            "SpellDamageOnWeapon8_".to_owned(),
+            ModDisplayInfo {
+                template_en: "#% increased Spell Damage".to_owned(),
+                template_ru: "#% увеличение урона от чар".to_owned(),
+                text_en: "105–119% increased Spell Damage".to_owned(),
+                text_ru: "105–119% увеличение урона от чар".to_owned(),
+                roll_summary: "105–119%".to_owned(),
+                stats_display: vec![StatDisplayTransform {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    scale_num: 1,
+                    scale_den: 1,
+                    offset: 0,
+                    divisor: 1.0,
+                    negated: false,
+                    unit: "%".to_owned(),
+                    is_flag: false,
+                }],
+                is_fallback: false,
+            },
+        );
+        store
+            .publish_snapshot("fp-csd-v1", "test", "0.5", &cat)
+            .unwrap();
+        let (_, loaded) = store.load_active_catalog().unwrap().unwrap();
+        assert_eq!(loaded.mod_descriptions, cat.mod_descriptions);
+
+        // 2. Legacy snapshot with 0 rows in `mod_stat_descriptions` loads cleanly with empty map.
+        let legacy_cat = build_fallback_wand_catalog();
+        assert!(legacy_cat.mod_descriptions.is_empty());
+        store
+            .publish_snapshot("fp-legacy-empty", "test", "0.4", &legacy_cat)
+            .unwrap();
+        let (_, loaded_empty) = store.load_active_catalog().unwrap().unwrap();
+        assert!(loaded_empty.mod_descriptions.is_empty());
+
+        // 3. Legacy DB file opened read-only WITHOUT `mod_stat_descriptions` table loads cleanly.
+        drop(store);
+        {
+            let conn = Connection::open(dir.0.join("poe2-craft.db")).unwrap();
+            conn.execute("DROP TABLE mod_stat_descriptions", [])
+                .unwrap();
+        }
+        let mut ro = CatalogStore::open_db_file_readonly(&dir.0.join("poe2-craft.db")).unwrap();
+        let (_, loaded_ro) = ro.load_active_catalog().unwrap().unwrap();
+        assert!(loaded_ro.mod_descriptions.is_empty());
     }
 }

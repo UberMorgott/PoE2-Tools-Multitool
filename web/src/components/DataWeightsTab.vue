@@ -7,6 +7,7 @@ import type {
   StatusResponse,
   WandCatalogDto,
   WeightPackDto,
+  WeightsSyncResponse,
 } from '../types';
 
 const props = defineProps<{
@@ -35,7 +36,38 @@ const savingModId = ref<string | null>(null);
 const packBusy = ref(false);
 const packMsg = ref('');
 const packErr = ref('');
+const weightsStatus = ref<WeightsSyncResponse | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
+
+async function loadWeightsStatus(): Promise<void> {
+  try {
+    weightsStatus.value = await api.getWeightsStatus();
+  } catch {
+    // Non-fatal UI hint.
+  }
+}
+
+async function syncWeightsOnline(): Promise<void> {
+  packBusy.value = true;
+  packMsg.value = '';
+  packErr.value = '';
+  try {
+    const res = await api.syncWeights();
+    weightsStatus.value = res;
+    if (res.synced) {
+      packMsg.value = res.message;
+      emit('weights-updated');
+    } else {
+      packErr.value = res.message;
+    }
+  } catch (err) {
+    packErr.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    packBusy.value = false;
+  }
+}
+
+watch(() => props.catalog, loadWeightsStatus, { immediate: true });
 
 watch(
   () => props.status?.game_path,
@@ -255,6 +287,14 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
             style="width: 220px"
             placeholder="Фильтр по моду или ID..."
           />
+          <button
+            class="btn btn-primary btn-sm"
+            :disabled="packBusy"
+            title="Скачать актуальные веса сообщества из Craft of Exile и PoE2DB (также обновляются автоматически раз в 24ч). Ручные правки сохраняются."
+            @click="syncWeightsOnline"
+          >
+            {{ packBusy ? 'Обновляем веса...' : '↻ Обновить веса (онлайн)' }}
+          </button>
           <button class="btn btn-sm" :disabled="packBusy" @click="exportWeightPack">
             Экспорт весов (JSON)
           </button>
@@ -271,6 +311,13 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
         </div>
       </div>
 
+      <p v-if="weightsStatus" class="muted">
+        Веса сообщества — {{ weightsStatus.community_count }}, ручные правки — {{ weightsStatus.manual_count }}.
+        <template v-if="weightsStatus.last_sync_unix">
+          Последнее обновление — {{ new Date(weightsStatus.last_sync_unix * 1000).toLocaleString('ru-RU') }}
+          ({{ weightsStatus.source }}).
+        </template>
+      </p>
       <div v-if="packMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ packMsg }}</div>
       <div v-if="packErr" class="alert alert-error" style="margin-bottom: 10px">{{ packErr }}</div>
 

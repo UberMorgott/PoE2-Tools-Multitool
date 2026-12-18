@@ -26,8 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-// v5: Family-first `DesecrationChoose3*` with `Outcome::family_id` persisted in CSR outcomes.
-const P2SC_VERSION: u32 = 5;
+// v6: Patch10 Forgemark actions and class-specific material prices.
+const P2SC_VERSION: u32 = 6;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -472,6 +472,16 @@ fn decode_special(tag: u8, a: u8, b: u8) -> Result<AffixSpecial, String> {
 
 #[allow(clippy::too_many_lines)]
 fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), String> {
+    let graph = &bundle.built.graph;
+    if graph.states.len() > MAX_STATES
+        || graph.actions.len() > MAX_ACTIONS
+        || graph.outcomes.len() > MAX_OUTCOMES
+        || graph.currency_costs.len() > MAX_CURRENCIES
+        || bundle.built.affix_defs.len() > MAX_AFFIX_DEFS
+        || bundle.policies.len() > MAX_POLICIES
+    {
+        return Err("strategy exceeds P2SC format limits".to_owned());
+    }
     let identity = DiskCacheIdentity {
         solve_id: bundle.solve_id.clone(),
         snapshot_id: bundle.data_snapshot.snapshot_meta.id,
@@ -503,6 +513,9 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
         serde_json::to_vec(&identity).map_err(|e| format!("identity JSON encode failed: {e}"))?;
     let meta_bytes =
         serde_json::to_vec(&meta).map_err(|e| format!("metadata JSON encode failed: {e}"))?;
+    if identity_bytes.len() > MAX_JSON_BYTES || meta_bytes.len() > MAX_JSON_BYTES {
+        return Err("strategy metadata exceeds P2SC format limits".to_owned());
+    }
 
     let mut file = File::create(path)
         .map_err(|e| format!("failed to create temp cache {}: {e}", path.display()))?;
@@ -646,6 +659,9 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
         w.hash
     };
 
+    if file.stream_position().map_err(|e| e.to_string())? > MAX_FILE_BYTES {
+        return Err("strategy exceeds P2SC file size limit".to_owned());
+    }
     file.seek(SeekFrom::Start(8))
         .map_err(|e| format!("failed to seek to P2SC checksum: {e}"))?;
     file.write_all(&checksum.to_le_bytes())
@@ -1051,6 +1067,7 @@ mod tests {
             min_tier: 1,
             max_tier: 3,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
 
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
@@ -1179,6 +1196,8 @@ mod tests {
             max_steps_per_run: Some(200),
             cached_solve_id: Some(solve_id),
             keep_base: false,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -1218,7 +1237,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            (sim_orig.theoretical_expected_ex - sim_loaded.theoretical_expected_ex).abs() < 1e-12
+            (sim_orig.theoretical_expected_ex.unwrap()
+                - sim_loaded.theoretical_expected_ex.unwrap())
+            .abs()
+                < 1e-12
         );
         let t_orig = sim_orig.single_trace.unwrap();
         let t_loaded = sim_loaded.single_trace.unwrap();

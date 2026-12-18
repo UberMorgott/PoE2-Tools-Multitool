@@ -731,32 +731,35 @@ fn verify_rayon_monte_carlo_zero_alloc(
     let num_rollouts = 16_000usize;
     let mut mc_scratch = McScratch::for_graph(num_rollouts, graph);
 
-    let warmup = if entropic_theta.is_some() {
-        run_monte_carlo_with_theta(
+    let warmup = run_monte_carlo_with_theta(
+        graph,
+        policy,
+        values,
+        None,
+        entropic_theta,
+        1_024,
+        1,
+        20.0,
+        &pool,
+        &mut mc_scratch,
+    );
+    assert_eq!(warmup.rollouts_completed, 1_024);
+    let adaptive = |scratch: &mut McScratch| {
+        poe2_solver::sample_policy(
             graph,
             policy,
             values,
             None,
             entropic_theta,
-            1_024,
-            1,
+            None,
+            99,
             20.0,
             &pool,
-            &mut mc_scratch,
-        )
-    } else {
-        run_monte_carlo(
-            graph,
-            policy,
-            values,
-            1_024,
-            1,
-            20.0,
-            &pool,
-            &mut mc_scratch,
+            scratch,
+            None,
         )
     };
-    assert_eq!(warmup.rollouts_completed, 1_024);
+    let warm_adaptive = adaptive(&mut mc_scratch);
 
     let _guard = ALLOC_LOCK
         .lock()
@@ -795,6 +798,7 @@ fn verify_rayon_monte_carlo_zero_alloc(
             &mut mc_scratch,
         )
     });
+    let repeated = black_box(adaptive(&mut mc_scratch));
     set_thread_counting(false);
     let mc_allocs = ALLOC_EVENTS.load(Ordering::SeqCst);
 
@@ -807,6 +811,15 @@ fn verify_rayon_monte_carlo_zero_alloc(
         "run_monte_carlo performed {mc_allocs} heap allocations on main/worker threads"
     );
     assert_eq!(mc_summary.rollouts_completed, num_rollouts);
+    assert_eq!(
+        repeated.sampling.unwrap().status,
+        poe2_solver::SamplingStatus::Converged
+    );
+    assert_eq!(
+        repeated.rollouts_completed,
+        warm_adaptive.rollouts_completed
+    );
+    assert_eq!(repeated.mean, warm_adaptive.mean);
     assert_eq!(mc_summary.rollouts_hit_step_limit, 0);
     assert!((mc_summary.mean - expected_cost).abs() / expected_cost < 0.05);
 }

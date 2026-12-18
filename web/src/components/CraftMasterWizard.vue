@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, toRaw, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel } from '../api';
+import { resolveActionIconTooltips, type CurrencyTooltipInfo } from '../currencyTooltips';
 import {
   annotateOutcomeDiffTierRanges,
   annotateTierRangesInText,
+  formatScaledStatValue,
   formatTierStatsRange,
+  formatTiersStatsRange,
+  getPrimaryStatTransform,
   matchesModQuery,
+  parseDisplayRollToRaw,
   stripKnownLabelsFromSummary,
   tierRollMax,
   tierRollMin,
@@ -16,7 +21,10 @@ import {
   computeLiveItemSig,
   defaultDesecSlots,
   deriveHistoryStatus,
+  findEntryOfferById,
+  isMarketPurchaseStep,
   isWhiteBasePlanStep,
+  startAffixRollBounds,
 } from '../sessionPersistence';
 import type {
   AffixSlot,
@@ -61,6 +69,7 @@ const props = defineProps<{
   mode: 'scratch' | 'continue';
   continueSource?: 'clipboard' | 'manual';
   liveClipboard: ClipboardMatchResponse | null;
+  clipboardCaptureSeq: number;
   solving?: boolean;
   restoredProgress?: CraftHistoryProgressPayload | null;
   restoredHistoryId?: string | null;
@@ -131,22 +140,14 @@ let copilotSeq = 0;
 let pasteSeq = 0;
 let activeController: AbortController | null = null;
 let lastAppliedClipboardObj: ClipboardMatchResponse | null = null;
-let ignoredStaleClipboardSig: string | null = null;
+let lastObservedCaptureSeq = props.clipboardCaptureSeq;
 let lastInitializedRunId = -1;
 
-function clipboardFingerprint(clip: ClipboardMatchResponse | null | undefined): string | null {
-  if (!clip) return null;
-  return `${clip.detected_item_class ?? ''}|${clip.matched_base_id ?? ''}|${clip.parsed.item_level ?? ''}|${clip.parsed.raw_rarity}|${clip.parsed.base_type}|${computeLiveItemSig(clip.starting_item)}`;
-}
-
-// Treat the clipboard already present at mount/restore/launch as stale so it never fires a transition
-// (a manually built start item must only be replaced by a genuinely fresh Ctrl+C).
+// Treat the clipboard already present at mount/restore/launch as stale so silent revalidations
+// never fire a transition; only a strictly newer Ctrl+C or explicit manual paste advances the wizard.
 function resetClipboardBaseline(): void {
   lastAppliedClipboardObj = props.liveClipboard ? toRaw(props.liveClipboard) : null;
-  ignoredStaleClipboardSig =
-    props.mode === 'continue' && props.continueSource === 'manual'
-      ? clipboardFingerprint(props.liveClipboard)
-      : null;
+  lastObservedCaptureSeq = props.clipboardCaptureSeq;
 }
 resetClipboardBaseline();
 let lastAppliedRestoreSeq = -1;
@@ -212,22 +213,28 @@ const primaryStep1 = computed<PlanStep | null>(() => {
   return strategy.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
 });
 
+const step1IsMarketPurchase = computed(() => isMarketPurchaseStep(primaryStep1.value));
+
+const strategyUsesCurrentItem = computed(
+  () => Boolean(sessionSolveRequest.value.current_item) && !step1IsMarketPurchase.value,
+);
+
 const step1IsWhiteBase = computed(() => {
-  if (sessionSolveRequest.value.current_item) return false;
+  if (strategyUsesCurrentItem.value) return false;
   return isWhiteBasePlanStep(primaryStep1.value);
 });
 
 const step1IsSpecialTradeStarter = computed(() => {
-  if (sessionSolveRequest.value.current_item) return false;
+  if (strategyUsesCurrentItem.value) return false;
   const st = primaryStep1.value;
   if (!st || isWhiteBasePlanStep(st)) return false;
-  return Boolean(st.entry_offer_id || st.action_id.startsWith('buy_') || st.trade_browser_url);
+  return isMarketPurchaseStep(st);
 });
 
 const matchedStep1Offer = computed<CustomEntryOfferInput | null>(() => {
   const oid = primaryStep1.value?.entry_offer_id;
   if (!oid || step1IsWhiteBase.value) return null;
-  return sessionSolveRequest.value.entry_offers.find((o) => o.id === oid) ?? null;
+  return findEntryOfferById(oid, sessionSolveResponse.value, sessionSolveRequest.value);
 });
 
 const knownWhiteBaseUnitPriceEx = computed<number | null>(() => {
@@ -325,7 +332,7 @@ const step1HasUnparsedTradeListing = computed(
 
 const showWhiteBaseInHandPill = computed(
   () =>
-    !sessionSolveRequest.value.current_item &&
+    !strategyUsesCurrentItem.value &&
     !step1IsSpecialTradeStarter.value &&
     phase.value !== 'buy_base' &&
     liveItem.value !== null,
@@ -771,6 +778,31 @@ const wizardStepIcons = computed<string[]>(() => {
   return resp.icon_file ? [resp.icon_file] : [];
 });
 
+const tooltipOpts = computed(() => ({
+  currencies: props.catalog.currencies,
+  families: props.catalog.families,
+  lang: props.modLang,
+  divRate: divRate.value,
+  itemClassId: sessionSolveResponse.value.item_class_id ?? props.catalog.item_class_id,
+  currencySlugs: sessionSolveResponse.value.currency_slugs,
+}));
+
+const wizardStepTooltips = computed<Array<CurrencyTooltipInfo | null>>(() =>
+  resolveActionIconTooltips(
+    stepResp.value?.action_id,
+    wizardStepIcons.value.length ? wizardStepIcons.value : [''],
+    tooltipOpts.value,
+  ),
+);
+
+function actionIconTip(
+  actionId: string | null | undefined,
+  icons: readonly string[],
+  idx: number,
+): CurrencyTooltipInfo | null {
+  return resolveActionIconTooltips(actionId, icons, tooltipOpts.value)[idx] ?? null;
+}
+
 function outcomeNextIcons(out: CopilotOutcomeOption): string[] {
   if (out.next_icon_files && out.next_icon_files.length > 0) return out.next_icon_files;
   if (out.is_restart) {
@@ -920,14 +952,20 @@ function releaseRestoreGuardOnNextTick(): void {
   });
 }
 
-function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
+function cancelPendingStepFetch(): void {
   activeController?.abort();
+  activeController = null;
+  copilotSeq += 1;
+  loading.value = false;
+}
+
+function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
+  cancelPendingStepFetch();
   if (progressDebounceTimer !== null) {
     clearTimeout(progressDebounceTimer);
     progressDebounceTimer = null;
   }
   sessionVersion += 1;
-  copilotSeq += 1;
   pasteSeq += 1;
   activePasteId.value = 0;
   sessionCatalogSig = computeCatalogSig(props.catalog);
@@ -1105,9 +1143,8 @@ async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<vo
 
 function initSession(emitChange = false): void {
   if (emitChange && props.solving) return;
-  activeController?.abort();
+  cancelPendingStepFetch();
   sessionVersion += 1;
-  copilotSeq += 1;
   pasteSeq += 1;
   activePasteId.value = 0;
   lastInitializedRunId = props.solveRunId;
@@ -1137,8 +1174,9 @@ function initSession(emitChange = false): void {
     showManualOverride.value = false;
     resetDesecSlots();
 
-    // Priority 2: Ctrl+C continue-item session always starts from the pasted item.
-    if (sessionSolveRequest.value.current_item) {
+    // Priority 2: Continue-item session starts from the pasted/built item ONLY when the
+    // selected strategy continues it (not when it chose a buy_* market entry).
+    if (strategyUsesCurrentItem.value && sessionSolveRequest.value.current_item) {
       phase.value = 'crafting';
       setLiveItemAndBump(sessionSolveRequest.value.current_item);
       if (emitChange) emitProgressChanged(false);
@@ -1249,6 +1287,7 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
   resetDesecSlots();
 
   if (outcome.is_goal) {
+    cancelPendingStepFetch();
     phase.value = 'done';
     itemVersion.value += 1;
     stepResp.value = {
@@ -1269,6 +1308,7 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
   }
 
   if (outcome.is_restart) {
+    cancelPendingStepFetch();
     // Restart transitions to HUB_MARKET: explicitly confirm buying a fresh repeatable white base.
     isRestartBuy.value = true;
     restartBasePriceInput.value = knownWhiteBaseUnitPriceEx.value;
@@ -1317,18 +1357,15 @@ function evaluateDesecrationOptions(): void {
     const raw = s.rollText.trim();
     let rolledValue: number | null = null;
     if (raw !== '') {
-      if (!/^-?\d+$/.test(raw)) {
-        errorMsg.value = `Вариант #${i + 1}: ролл должен быть целым числом (без дробей).`;
+      const parsed = parseDisplayRollToRaw(raw, matchedTier, fam.primary_stat_id, [
+        tierRollMin(matchedTier),
+        tierRollMax(matchedTier),
+      ]);
+      if (!parsed.ok) {
+        errorMsg.value = `Вариант #${i + 1}: ${parsed.error}`;
         return;
       }
-      const parsed = Number(raw);
-      const lo = Math.min(tierRollMin(matchedTier), tierRollMax(matchedTier));
-      const hi = Math.max(tierRollMin(matchedTier), tierRollMax(matchedTier));
-      if (parsed < lo || parsed > hi) {
-        errorMsg.value = `Вариант #${i + 1}: ролл ${parsed} вне диапазона T${matchedTier.tier} (${lo}–${hi}).`;
-        return;
-      }
-      rolledValue = parsed;
+      rolledValue = parsed.value;
     }
     choices.push({
       mod_group: s.mod_group,
@@ -1435,7 +1472,6 @@ function applyClipboardItem(clip: ClipboardMatchResponse): boolean {
     return false;
   }
   lastAppliedClipboardObj = rawClip;
-  ignoredStaleClipboardSig = null;
   pushUndo('Состояние из Ctrl+C');
   // When transitioning OUT of the buy_base step via Ctrl+C, record the confirmed base/lot cost
   // once (subsequent passive Ctrl+C syncs during crafting never double-charge).
@@ -1513,21 +1549,16 @@ function addManualAffixToLiveItem(): void {
   let rollClass = 0;
 
   if (rawRoll !== '') {
-    if (!/^-?\d+$/.test(rawRoll)) {
-      errorMsg.value = 'Ручной ролл аффикса должен быть целым числом.';
+    const t = tierFor(fam.mod_group, clampedTier);
+    const bounds = t
+      ? startAffixRollBounds(t, Boolean(liveItem.value.corrupted), manualModProv.value)
+      : null;
+    const parsed = parseDisplayRollToRaw(rawRoll, t, fam.primary_stat_id, bounds);
+    if (!parsed.ok) {
+      errorMsg.value = parsed.error;
       return;
     }
-    const parsed = Number(rawRoll);
-    const t = tierFor(fam.mod_group, clampedTier);
-    if (t) {
-      const lo = Math.min(tierRollMin(t), tierRollMax(t));
-      const hi = Math.max(tierRollMin(t), tierRollMax(t));
-      if (parsed < lo || parsed > hi) {
-        errorMsg.value = `Ролл ${parsed} вне диапазона T${t.tier} (${lo}–${hi}).`;
-        return;
-      }
-    }
-    rolledValue = parsed;
+    rolledValue = parsed.value;
   } else {
     // Preserve previous exact roll when editing only provenance of the same mod_group + tier.
     const existing = liveItem.value.affixes.find(
@@ -1583,6 +1614,10 @@ function setLiveRarity(rarity: Rarity): void {
   void fetchStep();
 }
 
+function formatSingleTierRange(tier: WandModTierDto): string {
+  return formatTiersStatsRange([tier]) || tier.roll_summary || '';
+}
+
 function formatAffixLine(a: CurrentAffixInput): string {
   if (isPendingDesecrateAffix(a)) {
     const ru =
@@ -1606,7 +1641,10 @@ function formatAffixLine(a: CurrentAffixInput): string {
   const name = fam ? formatLabel(fam.label_en, fam.label_ru, props.modLang) : `Мод #${a.mod_group}`;
   let val = '';
   if (a.rolled_value != null) {
-    val = ` (${a.rolled_value})`;
+    const tierObj = fam ? tierFor(fam.mod_group, a.tier) : undefined;
+    const statId = tierObj?.stats[0]?.stat_id ?? fam?.primary_stat_id;
+    const tr = getPrimaryStatTransform(tierObj, statId);
+    val = ` (${formatScaledStatValue(a.rolled_value, tr, statId)})`;
   } else if (fam) {
     const tierRange = formatTierStatsRange(fam, a.tier, a.tier);
     if (tierRange) val = ` [${tierRange}]`;
@@ -1642,10 +1680,7 @@ watch(
   () => props.solving,
   (isSolving, wasSolving) => {
     if (isSolving) {
-      activeController?.abort();
-      activeController = null;
-      copilotSeq += 1;
-      loading.value = false;
+      cancelPendingStepFetch();
     } else if (
       wasSolving &&
       phase.value === 'crafting' &&
@@ -1665,20 +1700,21 @@ watch(
     lastHandledStrategyKind = nextKind;
     if (props.solving || phase.value === 'done') return;
 
-    const hasCraftedOrCustomItem = Boolean(
-      sessionSolveRequest.value.current_item ||
-        stepCount.value > 0 ||
-        history.value.length > 0 ||
-        (phase.value === 'crafting' && liveItem.value && liveItem.value.affixes.length > 0),
-    );
-    const isFreshScratchSession = !hasCraftedOrCustomItem && !isRestartBuy.value;
+    const isFreshUnmodifiedSession =
+      stepCount.value === 0 && history.value.length === 0 && !isRestartBuy.value;
 
-    if (isFreshScratchSession) {
+    if (isFreshUnmodifiedSession) {
       errorMsg.value = '';
       resetDesecSlots();
+      if (strategyUsesCurrentItem.value && sessionSolveRequest.value.current_item) {
+        phase.value = 'crafting';
+        setLiveItemAndBump(sessionSolveRequest.value.current_item);
+        emitProgressChanged(false);
+        void fetchStep();
+        return;
+      }
       if (step1IsSpecialTradeStarter.value) {
-        activeController?.abort();
-        copilotSeq += 1;
+        cancelPendingStepFetch();
         phase.value = 'buy_base';
         setLiveItemAndBump(
           matchedStep1Offer.value ? makeItemFromOffer(matchedStep1Offer.value) : null,
@@ -1698,6 +1734,7 @@ watch(
       emitProgressChanged(false);
       void fetchStep();
     } else {
+      cancelPendingStepFetch();
       emitProgressChanged(false);
     }
   },
@@ -1712,30 +1749,19 @@ watch(forceShowDesecration, () => {
 });
 
 watch(
-  () => props.liveClipboard,
-  (nextClip, prevClip) => {
+  () => props.clipboardCaptureSeq,
+  (nextSeq) => {
+    if (nextSeq <= 0 || nextSeq <= lastObservedCaptureSeq) return;
+    lastObservedCaptureSeq = nextSeq;
+    const nextClip = props.liveClipboard;
     if (!nextClip) return;
     const rawNext = toRaw(nextClip);
-    const rawPrev = prevClip ? toRaw(prevClip) : null;
-    if (rawNext === rawPrev || rawNext === lastAppliedClipboardObj) return;
-    // Guard against stale hydrated/cloned clipboard items overwriting a manually constructed
-    // starting item on mount/reload; only sync when a genuinely fresh Ctrl+C capture arrives.
-    const nextSig = clipboardFingerprint(rawNext);
-    if (
-      props.mode === 'continue' &&
-      props.continueSource === 'manual' &&
-      ignoredStaleClipboardSig !== null &&
-      nextSig === ignoredStaleClipboardSig
-    ) {
-      lastAppliedClipboardObj = rawNext;
-      return;
-    }
+    if (rawNext === lastAppliedClipboardObj) return;
     const sameClass =
       !rawNext.detected_item_class ||
       !props.catalog.item_class_id ||
       rawNext.detected_item_class === props.catalog.item_class_id;
     if (!sameClass || !rawNext.can_use_as_start || !rawNext.starting_item) return;
-    ignoredStaleClipboardSig = null;
 
     if (autoSyncClipboard.value && !props.solving) {
       applyClipboardItem(rawNext);
@@ -1749,7 +1775,7 @@ watch(
 );
 
 onUnmounted(() => {
-  activeController?.abort();
+  cancelPendingStepFetch();
   if (progressDebounceTimer !== null) {
     clearTimeout(progressDebounceTimer);
     progressDebounceTimer = null;
@@ -1758,8 +1784,7 @@ onUnmounted(() => {
 
 defineExpose({
   cancelInFlight: () => {
-    activeController?.abort();
-    copilotSeq += 1;
+    cancelPendingStepFetch();
   },
   flushPendingProgress,
 });
@@ -2133,6 +2158,9 @@ defineExpose({
                       :alt="stepResp.action_name_en || 'Action'"
                       :size="wizardStepIcons.length > 1 ? 42 : 50"
                       :kind="iconKindForFile(ic, stepResp.action_id)"
+                      :tooltip-title="wizardStepTooltips[ii]?.title"
+                      :tooltip-body="wizardStepTooltips[ii]?.body"
+                      :tooltip-price="wizardStepTooltips[ii]?.price"
                     />
                   </template>
                 </template>
@@ -2142,6 +2170,9 @@ defineExpose({
                   :alt="stepResp.action_name_en || 'Action'"
                   :size="50"
                   :kind="iconKindForAction(stepResp.action_id)"
+                  :tooltip-title="wizardStepTooltips[0]?.title"
+                  :tooltip-body="wizardStepTooltips[0]?.body"
+                  :tooltip-price="wizardStepTooltips[0]?.price"
                 />
               </span>
               <div style="flex: 1">
@@ -2239,18 +2270,18 @@ defineExpose({
                       :key="t.tier"
                       :value="t.tier"
                     >
-                      T{{ t.tier }} ({{ t.roll_summary }})
+                      T{{ t.tier }}{{ formatSingleTierRange(t) ? ` (${formatSingleTierRange(t)})` : '' }}
                     </option>
                   </select>
                   <input
                     v-if="slot.mod_group > 0"
                     v-model="slot.rollText"
                     type="text"
-                    inputmode="numeric"
+                    inputmode="decimal"
                     class="input mono desec-roll-input"
                     :disabled="isBusy"
                     :placeholder="thresholdedModGroups.has(slot.mod_group) ? 'ролл *' : 'ролл'"
-                    title="Целое число ролла первого стата в границах тира"
+                    title="Значение ролла первого стата в единицах игры в границах тира (например, 6.5 для 6.5%)"
                     @input="onDesecRollChange"
                   />
                 </div>
@@ -2397,6 +2428,9 @@ defineExpose({
                               :alt="outcomeNextLabel(out) || out.next_action_id || ''"
                               :size="16"
                               :kind="iconKindForFile(ic, out.next_action_id ?? (out.is_restart ? 'restart' : null))"
+                              :tooltip-title="actionIconTip(out.next_action_id, outcomeNextIcons(out), ii)?.title"
+                              :tooltip-body="actionIconTip(out.next_action_id, outcomeNextIcons(out), ii)?.body"
+                              :tooltip-price="actionIconTip(out.next_action_id, outcomeNextIcons(out), ii)?.price"
                             />
                           </template>
                         </span>
@@ -2449,6 +2483,9 @@ defineExpose({
                                   :alt="outcomeNextLabel(sub) || sub.next_action_id || ''"
                                   :size="15"
                                   :kind="iconKindForFile(ic, sub.next_action_id ?? (sub.is_restart ? 'restart' : null))"
+                                  :tooltip-title="actionIconTip(sub.next_action_id, outcomeNextIcons(sub), ii)?.title"
+                                  :tooltip-body="actionIconTip(sub.next_action_id, outcomeNextIcons(sub), ii)?.body"
+                                  :tooltip-price="actionIconTip(sub.next_action_id, outcomeNextIcons(sub), ii)?.price"
                                 />
                               </template>
                             </span>
@@ -2565,18 +2602,18 @@ defineExpose({
                 :key="t.tier"
                 :value="t.tier"
               >
-                T{{ t.tier }} ({{ t.roll_summary }})
+                T{{ t.tier }}{{ formatSingleTierRange(t) ? ` (${formatSingleTierRange(t)})` : '' }}
               </option>
             </select>
             <input
               v-if="manualModGroup > 0"
               v-model="manualModRollText"
               type="text"
-              inputmode="numeric"
+              inputmode="decimal"
               class="input mono"
               style="width: 74px; font-size: 0.78rem"
               placeholder="ролл"
-              title="Точное целое значение первого стата (пусто = сохранить прежний ролл)"
+              title="Точное значение первого стата в единицах игры (пусто = сохранить прежний ролл)"
             />
             <select v-model="manualModProv" class="select" style="width: 108px; font-size: 0.78rem">
               <option value="Normal">Обычный</option>

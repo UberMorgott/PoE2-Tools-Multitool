@@ -21,6 +21,9 @@ pub enum ModLineKind {
 pub struct ParsedModLine {
     pub text: String,
     pub kind: ModLineKind,
+    /// Advanced headers establish physical modifier boundaries.
+    #[serde(skip)]
+    pub has_header: bool,
     /// Independent Crafted flag (orthogonal to `kind`, e.g. `Fractured + Crafted` from
     /// `Essence of the Breach` in `PoE` 2 `1.0`).
     #[serde(default)]
@@ -154,7 +157,7 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         }
         if section.len() == 1 {
             match section[0] {
-                "Corrupted" | "Осквернено" => {
+                "Corrupted" | "Осквернено" | "Sanctified" | "Освящено" => {
                     corrupted = true;
                     continue;
                 }
@@ -166,6 +169,10 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
                     unidentified = true;
                     continue;
                 }
+                "Fractured Item" | "Расколотый предмет" | "Split" | "Разделён" =>
+                {
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -174,12 +181,7 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
             continue;
         }
 
-        for &line in section {
-            if is_non_mod_line(line) {
-                continue;
-            }
-            mods.push(classify_mod_line(line));
-        }
+        parse_mod_section(section, &mut mods);
     }
 
     // PoE 2 Ctrl+C omits rune descriptions ("cannot be retrieved or replaced") and merges
@@ -204,6 +206,65 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         has_open_augment_socket,
         mods,
     })
+}
+
+fn parse_mod_section(section: &[&str], mods: &mut Vec<ParsedModLine>) {
+    // One advanced header covers all lines of a hybrid modifier.
+    let mut header = (ModLineKind::Explicit, false);
+    let mut first = None;
+    for &line in section {
+        if let Some(next) = parse_advanced_mod_header(line) {
+            header = next;
+            first = Some(mods.len());
+        } else if !is_non_mod_line(line) {
+            let mut m = classify_mod_line(line);
+            m.has_header = first.is_some();
+            if m.kind == ModLineKind::Explicit {
+                m.kind = header.0;
+            }
+            m.is_crafted |= header.1;
+            if let Some(previous) = first.and_then(|index| mods.get_mut(index)) {
+                previous.text.push('\n');
+                previous.text.push_str(&m.text);
+                continue;
+            }
+            mods.push(m);
+        }
+    }
+}
+
+/// Parses a `Ctrl+Alt+C` advanced modifier header line such as
+/// `{ Fractured Prefix Modifier "Cataclysmic" (Tier: 2) — Chaos, Caster, Gem }`,
+/// `{ Desecrated Prefix Modifier "Wizard's" (Tier: 5) }`, or
+/// `{ Fractured Crafted Prefix Modifier ... }`.
+fn parse_advanced_mod_header(line: &str) -> Option<(ModLineKind, bool)> {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let lower = inner
+        .split(['"', '«', '('])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let is_crafted = lower.contains("crafted") || lower.contains("ремеслен");
+    let kind = if lower.contains("implicit") || lower.contains("собствен") {
+        ModLineKind::Implicit
+    } else if lower.contains("enchant") || lower.contains("зачаров") {
+        ModLineKind::Enchant
+    } else if lower.contains("rune") || lower.contains("рун") {
+        ModLineKind::Rune
+    } else if lower.contains("fractured") || lower.contains("расколот") {
+        ModLineKind::Fractured
+    } else if lower.contains("desecrated") || lower.contains("оскверн") {
+        ModLineKind::Desecrated
+    } else if is_crafted {
+        ModLineKind::Crafted
+    } else {
+        ModLineKind::Explicit
+    };
+    Some((kind, is_crafted))
 }
 
 fn parse_header<'a>(
@@ -522,6 +583,7 @@ fn classify_mod_line(line: &str) -> ParsedModLine {
 
     ParsedModLine {
         text: clean.to_owned(),
+        has_header: false,
         kind,
         is_crafted: non_explicit_kind.is_none() && is_crafted,
     }
@@ -575,21 +637,25 @@ Corrupted\r\n";
                 ParsedModLine {
                     text: "+4 to Level of all Lightning Spell Skills".to_owned(),
                     kind: ModLineKind::Fractured,
+                    has_header: false,
                     is_crafted: false,
                 },
                 ParsedModLine {
                     text: "84% increased Spell Damage".to_owned(),
                     kind: ModLineKind::Explicit,
+                    has_header: false,
                     is_crafted: false,
                 },
                 ParsedModLine {
                     text: "29% increased Cast Speed".to_owned(),
                     kind: ModLineKind::Desecrated,
+                    has_header: false,
                     is_crafted: false,
                 },
                 ParsedModLine {
                     text: "+112 to maximum Mana".to_owned(),
                     kind: ModLineKind::Explicit,
+                    has_header: false,
                     is_crafted: false,
                 },
             ]
@@ -657,6 +723,7 @@ Item Level: 75
             vec![ParsedModLine {
                 text: "+18 to Intelligence".to_owned(),
                 kind: ModLineKind::Explicit,
+                has_header: false,
                 is_crafted: false,
             }]
         );
@@ -684,6 +751,7 @@ Item Level: 80
             vec![ParsedModLine {
                 text: "+32% to Fire Resistance".to_owned(),
                 kind: ModLineKind::Explicit,
+                has_header: false,
                 is_crafted: false,
             }]
         );
@@ -796,6 +864,35 @@ Serle's Triumph: Cannot be retrieved or replaced (rune)
         assert!(is_socket_bound_line("Socket-bound"));
         assert!(is_socket_bound_line("Не может быть заменен"));
         assert!(is_socket_bound_line("Привязано к гнезду"));
+    }
+
+    #[test]
+    fn advanced_headers_keep_distinct_fractured_mods_and_reset_on_normal_mods() {
+        let item = parse_clipboard_item(
+            r#"Item Class: Rings
+Rarity: Rare
+Breach Coil
+Gold Ring
+--------
+{ Fractured Prefix Modifier "Brilliant" (Tier: 2) }
++30 to maximum Mana
++20 to maximum Life
+{ Расколотый суффикс }
++15% to Cold Resistance
+{ Prefix Modifier "Runed" (Tier: 3) }
++5 to Armour
+--------
+Fractured Item"#,
+        )
+        .unwrap();
+        assert_eq!(item.mods.len(), 3);
+        assert!(item.mods[0].text.contains('\n'));
+        assert!(
+            item.mods[..2]
+                .iter()
+                .all(|m| m.kind == ModLineKind::Fractured)
+        );
+        assert_eq!(item.mods[2].kind, ModLineKind::Explicit);
     }
 
     #[test]

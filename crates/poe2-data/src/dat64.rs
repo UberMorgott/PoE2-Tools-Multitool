@@ -1,9 +1,10 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bundles::BundleIndex;
 use crate::error::{DataError, Result};
+use crate::stat_descriptions::{ModDisplayInfo, STAT_DESCRIPTIONS_VPATH, StatDescriptionCatalog};
 
 const SECTION_SEPARATOR: [u8; 8] = [0xBB; 8];
 const NULL_ROW_SENTINEL: u64 = 0xFEFE_FEFE_FEFE_FEFE;
@@ -438,7 +439,7 @@ impl<'a> Dat64Table<'a> {
 }
 
 /// Verified schema layout revision for `PoE` 2 `.datc64` tables (`dat-schema` v7 + live Steam build).
-pub const SCHEMA_REVISION: &str = "dat-schema-v7-poe2-2026.3";
+pub const SCHEMA_REVISION: &str = "dat-schema-v7-poe2-2026.4";
 
 /// Resolves GGG Russian conditional grammar chains (`<if:MS>{...}<elif:FS>{...}<else>{...}`),
 /// unwraps inline markup tags (`<tag>{...}`), preserves surrounding text, and strips stray
@@ -725,6 +726,9 @@ pub struct CatalogData {
     pub essences: Vec<EssenceRecord>,
     pub essence_mods: Vec<EssenceModRecord>,
     pub omens: Vec<OmenRecord>,
+    /// Compact per-mod display metadata parsed from `data/statdescriptions/stat_descriptions.csd`.
+    #[serde(default)]
+    pub mod_descriptions: BTreeMap<String, ModDisplayInfo>,
 }
 
 const EN_TABLES: &[&str] = &[
@@ -770,590 +774,664 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         }
     }
 
-    let extracted = index.extract_files(&paths)?;
-    let blobs: HashMap<String, Vec<u8>> = extracted.into_iter().collect();
-    let get_req = |p: &str| -> Result<&[u8]> {
-        blobs
-            .get(p)
-            .map(Vec::as_slice)
-            .ok_or_else(|| DataError::VirtualFileNotFound(p.to_owned()))
-    };
+    let (
+        item_classes,
+        tags,
+        mut base_items,
+        base_implicit_mod_rows,
+        inherent_skills,
+        mods,
+        currencies,
+        tiered_currencies,
+        essences,
+        essence_mods,
+        omens,
+    ) = {
+        let extracted = index.extract_files(&paths)?;
+        let blobs: HashMap<String, Vec<u8>> = extracted.into_iter().collect();
+        let get_req = |p: &str| -> Result<&[u8]> {
+            blobs
+                .get(p)
+                .map(Vec::as_slice)
+                .ok_or_else(|| DataError::VirtualFileNotFound(p.to_owned()))
+        };
 
-    // Parse core lookup tables.
-    let ic_tbl = Dat64Table::parse(
-        "ItemClasses",
-        get_req("data/balance/itemclasses.datc64")?,
-        &[150],
-    )?;
-    let ic_ru = parse_ru_id_name_map(
-        blobs
-            .get("data/balance/russian/itemclasses.datc64")
-            .map(Vec::as_slice),
-        "russian/ItemClasses",
-        &[150],
-        0,
-        8,
-    )?;
-    let mut item_classes = Vec::with_capacity(ic_tbl.row_count());
-    for r in 0..ic_tbl.row_count() {
-        let id = ic_tbl.read_string(r, 0)?;
-        let name_en = ic_tbl.read_string(r, 8)?;
-        let name_ru = ic_ru.get(&id).cloned().filter(|s| !s.is_empty());
-        item_classes.push(ItemClassRecord {
-            id,
-            name_en,
-            name_ru,
-        });
-    }
+        // Parse core lookup tables.
+        let ic_tbl = Dat64Table::parse(
+            "ItemClasses",
+            get_req("data/balance/itemclasses.datc64")?,
+            &[150],
+        )?;
+        let ic_ru = parse_ru_id_name_map(
+            blobs
+                .get("data/balance/russian/itemclasses.datc64")
+                .map(Vec::as_slice),
+            "russian/ItemClasses",
+            &[150],
+            0,
+            8,
+        )?;
+        let mut item_classes = Vec::with_capacity(ic_tbl.row_count());
+        for r in 0..ic_tbl.row_count() {
+            let id = ic_tbl.read_string(r, 0)?;
+            let name_en = ic_tbl.read_string(r, 8)?;
+            let name_ru = ic_ru.get(&id).cloned().filter(|s| !s.is_empty());
+            item_classes.push(ItemClassRecord {
+                id,
+                name_en,
+                name_ru,
+            });
+        }
 
-    let tags_tbl = Dat64Table::parse("Tags", get_req("data/balance/tags.datc64")?, &[44])?;
-    let tags_ru = parse_ru_id_name_map(
-        blobs
-            .get("data/balance/russian/tags.datc64")
-            .map(Vec::as_slice),
-        "russian/Tags",
-        &[44],
-        0,
-        12,
-    )?;
-    let mut tags = Vec::with_capacity(tags_tbl.row_count());
-    for r in 0..tags_tbl.row_count() {
-        let id = tags_tbl.read_string(r, 0)?;
-        let display_en = tags_tbl.read_string(r, 12)?;
-        let display_ru = tags_ru.get(&id).cloned().filter(|s| !s.is_empty());
-        tags.push(TagRecord {
-            id,
-            display_en,
-            display_ru,
-        });
-    }
+        let tags_tbl = Dat64Table::parse("Tags", get_req("data/balance/tags.datc64")?, &[44])?;
+        let tags_ru = parse_ru_id_name_map(
+            blobs
+                .get("data/balance/russian/tags.datc64")
+                .map(Vec::as_slice),
+            "russian/Tags",
+            &[44],
+            0,
+            12,
+        )?;
+        let mut tags = Vec::with_capacity(tags_tbl.row_count());
+        for r in 0..tags_tbl.row_count() {
+            let id = tags_tbl.read_string(r, 0)?;
+            let display_en = tags_tbl.read_string(r, 12)?;
+            let display_ru = tags_ru.get(&id).cloned().filter(|s| !s.is_empty());
+            tags.push(TagRecord {
+                id,
+                display_en,
+                display_ru,
+            });
+        }
 
-    let stats_tbl = Dat64Table::parse("Stats", get_req("data/balance/stats.datc64")?, &[106])?;
-    let mut stat_ids = Vec::with_capacity(stats_tbl.row_count());
-    for r in 0..stats_tbl.row_count() {
-        stat_ids.push(stats_tbl.read_string(r, 0)?);
-    }
+        let stats_tbl = Dat64Table::parse("Stats", get_req("data/balance/stats.datc64")?, &[106])?;
+        let mut stat_ids = Vec::with_capacity(stats_tbl.row_count());
+        for r in 0..stats_tbl.row_count() {
+            stat_ids.push(stats_tbl.read_string(r, 0)?);
+        }
 
-    let fam_tbl = Dat64Table::parse("ModFamily", get_req("data/balance/modfamily.datc64")?, &[8])?;
-    let mut family_ids = Vec::with_capacity(fam_tbl.row_count());
-    for r in 0..fam_tbl.row_count() {
-        family_ids.push(fam_tbl.read_string(r, 0)?);
-    }
+        let fam_tbl =
+            Dat64Table::parse("ModFamily", get_req("data/balance/modfamily.datc64")?, &[8])?;
+        let mut family_ids = Vec::with_capacity(fam_tbl.row_count());
+        for r in 0..fam_tbl.row_count() {
+            family_ids.push(fam_tbl.read_string(r, 0)?);
+        }
 
-    // ItemVisualIdentity: schema v7 had 968 B, later builds 992 B, current client 1033 B; only the
-    // leading Id@+0 / DDSFile@+8 columns are read, and upstream dat-schema keeps them first.
-    let ivi_tbl = Dat64Table::parse(
-        "ItemVisualIdentity",
-        get_req("data/balance/itemvisualidentity.datc64")?,
-        &[1033, 992, 968],
-    )?;
-    let mut ivi_dds = Vec::with_capacity(ivi_tbl.row_count());
-    for r in 0..ivi_tbl.row_count() {
-        let dds = ivi_tbl.read_string(r, 8)?;
-        ivi_dds.push(if dds.is_empty() { None } else { Some(dds) });
-    }
+        // ItemVisualIdentity: schema v7 had 968 B, later builds 992 B, current client 1033 B; only the
+        // leading Id@+0 / DDSFile@+8 columns are read, and upstream dat-schema keeps them first.
+        let ivi_tbl = Dat64Table::parse(
+            "ItemVisualIdentity",
+            get_req("data/balance/itemvisualidentity.datc64")?,
+            &[1033, 992, 968],
+        )?;
+        let mut ivi_dds = Vec::with_capacity(ivi_tbl.row_count());
+        for r in 0..ivi_tbl.row_count() {
+            let dds = ivi_tbl.read_string(r, 8)?;
+            ivi_dds.push(if dds.is_empty() { None } else { Some(dds) });
+        }
 
-    // BaseItemTypes (360 B; PoE 2 1.0.0.1 appended i32 + bool -> 365 B).
-    let bit_tbl = Dat64Table::parse(
-        "BaseItemTypes",
-        get_req("data/balance/baseitemtypes.datc64")?,
-        &[365, 360],
-    )?;
-    let bit_ru = parse_ru_id_name_map(
-        blobs
-            .get("data/balance/russian/baseitemtypes.datc64")
-            .map(Vec::as_slice),
-        "russian/BaseItemTypes",
-        &[365, 360],
-        0,
-        32,
-    )?;
-    let mut base_items = Vec::with_capacity(bit_tbl.row_count());
-    let mut base_implicit_mod_rows: Vec<Vec<usize>> = Vec::with_capacity(bit_tbl.row_count());
-    for r in 0..bit_tbl.row_count() {
-        let id = bit_tbl.read_string(r, 0)?;
-        let item_class_id = bit_tbl
-            .read_foreign_row(r, 8, item_classes.len())?
-            .map(|i| item_classes[i].id.clone())
-            .unwrap_or_default();
-        let name_en = bit_tbl.read_string(r, 32)?;
-        let name_ru = bit_ru
-            .get(&id)
-            .map(|s| clean_ggg_ru_text(s))
-            .filter(|s| !s.is_empty());
-        let inherits_from = bit_tbl.read_string(r, 40)?;
-        let drop_level = bit_tbl.read_i32(r, 48)?;
-        let tag_indices = bit_tbl.read_foreign_row_array(r, 104, tags.len())?;
-        let item_tags: Vec<String> = tag_indices
-            .into_iter()
-            .map(|i| tags[i].id.clone())
-            .collect();
-        let mod_domain = bit_tbl.read_i32(r, 120)?;
-        let dds_icon = bit_tbl
-            .read_foreign_row(r, 124, ivi_dds.len())?
-            .and_then(|i| ivi_dds[i].clone());
-        base_items.push(BaseItemRecord {
-            id,
-            item_class_id,
-            name_en,
-            name_ru,
-            inherits_from,
-            drop_level,
-            mod_domain,
-            tags: item_tags,
-            dds_icon,
-            implicit_mods_en: Vec::new(),
-            implicit_mods_ru: Vec::new(),
-        });
-        base_implicit_mod_rows.push(Vec::new());
-    }
+        // BaseItemTypes (360 B; PoE 2 1.0.0.1 appended i32 + bool -> 365 B).
+        let bit_tbl = Dat64Table::parse(
+            "BaseItemTypes",
+            get_req("data/balance/baseitemtypes.datc64")?,
+            &[365, 360],
+        )?;
+        let bit_ru = parse_ru_id_name_map(
+            blobs
+                .get("data/balance/russian/baseitemtypes.datc64")
+                .map(Vec::as_slice),
+            "russian/BaseItemTypes",
+            &[365, 360],
+            0,
+            32,
+        )?;
+        let mut base_items = Vec::with_capacity(bit_tbl.row_count());
+        let mut base_implicit_mod_rows: Vec<Vec<usize>> = Vec::with_capacity(bit_tbl.row_count());
+        for r in 0..bit_tbl.row_count() {
+            let id = bit_tbl.read_string(r, 0)?;
+            let item_class_id = bit_tbl
+                .read_foreign_row(r, 8, item_classes.len())?
+                .map(|i| item_classes[i].id.clone())
+                .unwrap_or_default();
+            let name_en = bit_tbl.read_string(r, 32)?;
+            let name_ru = bit_ru
+                .get(&id)
+                .map(|s| clean_ggg_ru_text(s))
+                .filter(|s| !s.is_empty());
+            let inherits_from = bit_tbl.read_string(r, 40)?;
+            let drop_level = bit_tbl.read_i32(r, 48)?;
+            let tag_indices = bit_tbl.read_foreign_row_array(r, 104, tags.len())?;
+            let item_tags: Vec<String> = tag_indices
+                .into_iter()
+                .map(|i| tags[i].id.clone())
+                .collect();
+            let mod_domain = bit_tbl.read_i32(r, 120)?;
+            let dds_icon = bit_tbl
+                .read_foreign_row(r, 124, ivi_dds.len())?
+                .and_then(|i| ivi_dds[i].clone());
+            base_items.push(BaseItemRecord {
+                id,
+                item_class_id,
+                name_en,
+                name_ru,
+                inherits_from,
+                drop_level,
+                mod_domain,
+                tags: item_tags,
+                dds_icon,
+                implicit_mods_en: Vec::new(),
+                implicit_mods_ru: Vec::new(),
+            });
+            base_implicit_mod_rows.push(Vec::new());
+        }
 
-    // Resolve `.it` inheritance chains so bases inherit class/parent tags (e.g. `wand`, `onehand`,
-    // `weapon`, `default`) strictly AFTER base-specific forbidding tags.
-    let inherited_tags = resolve_it_inherited_tags(index, &base_items)?;
-    for base in &mut base_items {
-        if let Some(extra) = inherited_tags.get(&BundleIndex::normalize_path(&base.inherits_from)) {
-            for tag in extra {
-                if !base.tags.iter().any(|existing| existing == tag) {
-                    base.tags.push(tag.clone());
+        // Resolve `.it` inheritance chains so bases inherit class/parent tags (e.g. `wand`, `onehand`,
+        // `weapon`, `default`) strictly AFTER base-specific forbidding tags.
+        let inherited_tags = resolve_it_inherited_tags(index, &base_items)?;
+        for base in &mut base_items {
+            if let Some(extra) =
+                inherited_tags.get(&BundleIndex::normalize_path(&base.inherits_from))
+            {
+                for tag in extra {
+                    if !base.tags.iter().any(|existing| existing == tag) {
+                        base.tags.push(tag.clone());
+                    }
                 }
             }
         }
-    }
 
-    // Mods (693 B).
-    let mods_tbl = Dat64Table::parse("Mods", get_req("data/balance/mods.datc64")?, &[693])?;
-    let mods_ru = parse_ru_id_name_map(
-        blobs
-            .get("data/balance/russian/mods.datc64")
-            .map(Vec::as_slice),
-        "russian/Mods",
-        &[693],
-        0,
-        98,
-    )?;
-    let mut mods = Vec::with_capacity(mods_tbl.row_count());
-    let stat_cols: [(usize, usize); 8] = [
-        (30, 126),
-        (46, 134),
-        (62, 142),
-        (78, 150),
-        (302, 294),
-        (406, 398),
-        (479, 471),
-        (495, 511),
-    ];
-    for r in 0..mods_tbl.row_count() {
-        let id = mods_tbl.read_string(r, 0)?;
-        let level = mods_tbl.read_i32(r, 26)?;
-        let domain = mods_tbl.read_i32(r, 94)?;
-        let name_en = mods_tbl.read_string(r, 98)?;
-        let name_ru = mods_ru
-            .get(&id)
-            .map(|s| clean_ggg_ru_text(s))
-            .filter(|s| !s.is_empty());
-        let generation_type = mods_tbl.read_i32(r, 106)?;
-        let families: Vec<String> = mods_tbl
-            .read_foreign_row_array(r, 110, family_ids.len())?
-            .into_iter()
-            .map(|i| family_ids[i].clone())
-            .collect();
+        // Mods (693 B).
+        let mods_tbl = Dat64Table::parse("Mods", get_req("data/balance/mods.datc64")?, &[693])?;
+        let mods_ru = parse_ru_id_name_map(
+            blobs
+                .get("data/balance/russian/mods.datc64")
+                .map(Vec::as_slice),
+            "russian/Mods",
+            &[693],
+            0,
+            98,
+        )?;
+        let mut mods = Vec::with_capacity(mods_tbl.row_count());
+        let stat_cols: [(usize, usize); 8] = [
+            (30, 126),
+            (46, 134),
+            (62, 142),
+            (78, 150),
+            (302, 294),
+            (406, 398),
+            (479, 471),
+            (495, 511),
+        ];
+        for r in 0..mods_tbl.row_count() {
+            let id = mods_tbl.read_string(r, 0)?;
+            let level = mods_tbl.read_i32(r, 26)?;
+            let domain = mods_tbl.read_i32(r, 94)?;
+            let name_en = mods_tbl.read_string(r, 98)?;
+            let name_ru = mods_ru
+                .get(&id)
+                .map(|s| clean_ggg_ru_text(s))
+                .filter(|s| !s.is_empty());
+            let generation_type = mods_tbl.read_i32(r, 106)?;
+            let families: Vec<String> = mods_tbl
+                .read_foreign_row_array(r, 110, family_ids.len())?
+                .into_iter()
+                .map(|i| family_ids[i].clone())
+                .collect();
 
-        let mut stats = Vec::new();
-        for (stat_off, val_off) in stat_cols {
-            if let Some(stat_idx) = mods_tbl.read_foreign_row(r, stat_off, stat_ids.len())? {
-                let (min, max) = mods_tbl.read_interval(r, val_off)?;
-                stats.push(ModStatBound {
-                    stat_id: stat_ids[stat_idx].clone(),
-                    min,
-                    max,
+            let mut stats = Vec::new();
+            for (stat_off, val_off) in stat_cols {
+                if let Some(stat_idx) = mods_tbl.read_foreign_row(r, stat_off, stat_ids.len())? {
+                    let (min, max) = mods_tbl.read_interval(r, val_off)?;
+                    stats.push(ModStatBound {
+                        stat_id: stat_ids[stat_idx].clone(),
+                        min,
+                        max,
+                    });
+                }
+            }
+
+            // Preserve null positions when aligning SpawnWeight_Tags and SpawnWeight_Values.
+            let sw_tags_opt = mods_tbl.read_foreign_row_array_opt(r, 158, tags.len())?;
+            let sw_vals = mods_tbl.read_i32_array(r, 677)?;
+            let spawn_weights = if sw_tags_opt.len() == sw_vals.len() {
+                sw_tags_opt
+                    .into_iter()
+                    .zip(sw_vals)
+                    .filter_map(|(tag_opt, weight)| {
+                        tag_opt.map(|tag_idx| SpawnWeightRule {
+                            tag_id: tags[tag_idx].id.clone(),
+                            weight,
+                        })
+                    })
+                    .collect()
+            } else if sw_vals.is_empty() {
+                sw_tags_opt
+                    .into_iter()
+                    .flatten()
+                    .map(|tag_idx| SpawnWeightRule {
+                        tag_id: tags[tag_idx].id.clone(),
+                        weight: -1,
+                    })
+                    .collect()
+            } else {
+                return Err(DataError::Dat64Format {
+                    table: "Mods".to_owned(),
+                    message: format!(
+                        "row {r} ({id}) mismatched SpawnWeight_Tags ({}) vs SpawnWeight_Values ({})",
+                        sw_tags_opt.len(),
+                        sw_vals.len()
+                    ),
                 });
+            };
+
+            let mod_tags: Vec<String> = mods_tbl
+                .read_foreign_row_array(r, 190, tags.len())?
+                .into_iter()
+                .map(|i| tags[i].id.clone())
+                .collect();
+            let is_essence_only = mods_tbl.read_bool(r, 672)?;
+            let spawn_level_override = mods_tbl.read_i32(r, 673)?;
+
+            mods.push(ModRecord {
+                id,
+                name_en,
+                name_ru,
+                domain,
+                generation_type,
+                level,
+                families,
+                tags: mod_tags,
+                stats,
+                spawn_weights,
+                is_essence_only,
+                spawn_level_override,
+            });
+        }
+
+        // Capture `BaseItemTypes.Implicit_Mods` (+68) row indices while `bit_tbl` is alive;
+        // formatting against `.csd` runs AFTER `blobs` is dropped to keep peak RSS minimal.
+        for (r, slot) in base_implicit_mod_rows
+            .iter_mut()
+            .enumerate()
+            .take(bit_tbl.row_count())
+        {
+            if let Ok(mod_indices) = bit_tbl.read_foreign_row_array(r, 68, mods.len()) {
+                *slot = mod_indices;
             }
         }
 
-        // Preserve null positions when aligning SpawnWeight_Tags and SpawnWeight_Values.
-        let sw_tags_opt = mods_tbl.read_foreign_row_array_opt(r, 158, tags.len())?;
-        let sw_vals = mods_tbl.read_i32_array(r, 677)?;
-        let spawn_weights = if sw_tags_opt.len() == sw_vals.len() {
-            sw_tags_opt
-                .into_iter()
-                .zip(sw_vals)
-                .filter_map(|(tag_opt, weight)| {
-                    tag_opt.map(|tag_idx| SpawnWeightRule {
-                        tag_id: tags[tag_idx].id.clone(),
-                        weight,
-                    })
-                })
-                .collect()
-        } else if sw_vals.is_empty() {
-            sw_tags_opt
-                .into_iter()
-                .flatten()
-                .map(|tag_idx| SpawnWeightRule {
-                    tag_id: tags[tag_idx].id.clone(),
-                    weight: -1,
-                })
-                .collect()
-        } else {
-            return Err(DataError::Dat64Format {
-                table: "Mods".to_owned(),
-                message: format!(
-                    "row {r} ({id}) mismatched SpawnWeight_Tags ({}) vs SpawnWeight_Values ({})",
-                    sw_tags_opt.len(),
-                    sw_vals.len()
-                ),
-            });
-        };
-
-        let mod_tags: Vec<String> = mods_tbl
-            .read_foreign_row_array(r, 190, tags.len())?
-            .into_iter()
-            .map(|i| tags[i].id.clone())
-            .collect();
-        let is_essence_only = mods_tbl.read_bool(r, 672)?;
-        let spawn_level_override = mods_tbl.read_i32(r, 673)?;
-
-        mods.push(ModRecord {
-            id,
-            name_en,
-            name_ru,
-            domain,
-            generation_type,
-            level,
-            families,
-            tags: mod_tags,
-            stats,
-            spawn_weights,
-            is_essence_only,
-            spawn_level_override,
-        });
-    }
-
-    // Resolve `BaseItemTypes.Implicit_Mods` (+68) now that `Mods` is loaded.
-    for (r, slot) in base_implicit_mod_rows
-        .iter_mut()
-        .enumerate()
-        .take(bit_tbl.row_count())
-    {
-        if let Ok(mod_indices) = bit_tbl.read_foreign_row_array(r, 68, mods.len()) {
-            *slot = mod_indices;
+        // Resolve `ItemInherentSkills` -> `SkillGems` -> `BaseItemTypes` for PoE 2 inherent weapon skills.
+        let mut inherent_skills: Vec<(usize, String, String)> = Vec::new();
+        if let (Some(inherent_bytes), Some(sg_bytes)) = (
+            blobs.get("data/balance/iteminherentskills.datc64"),
+            blobs.get("data/balance/skillgems.datc64"),
+        ) && let Ok(inherent_tbl) =
+            Dat64Table::parse("ItemInherentSkills", inherent_bytes, &[33])
+            && let Ok(sg_tbl) = parse_skill_gems_table(sg_bytes)
+        {
+            let mut skill_gem_names: Vec<Option<(String, String)>> =
+                Vec::with_capacity(sg_tbl.row_count());
+            for r in 0..sg_tbl.row_count() {
+                let pair = sg_tbl
+                    .read_foreign_row(r, 0, base_items.len())
+                    .ok()
+                    .flatten()
+                    .map(|bit_idx| {
+                        let en = base_items[bit_idx].name_en.clone();
+                        let ru = base_items[bit_idx]
+                            .name_ru
+                            .clone()
+                            .unwrap_or_else(|| en.clone());
+                        (en, ru)
+                    });
+                skill_gem_names.push(pair);
+            }
+            for r in 0..inherent_tbl.row_count() {
+                let Ok(Some(bit_idx)) = inherent_tbl.read_foreign_row(r, 0, base_items.len())
+                else {
+                    continue;
+                };
+                let Ok(sg_indices) =
+                    inherent_tbl.read_foreign_row_array(r, 16, skill_gem_names.len())
+                else {
+                    continue;
+                };
+                for sg_idx in sg_indices {
+                    if let Some((ref skill_en, ref skill_ru)) = skill_gem_names[sg_idx] {
+                        if skill_en.trim().is_empty() {
+                            continue;
+                        }
+                        let line_en = format!("Grants Skill: {skill_en}");
+                        let line_ru = format!("Дарует умение: {skill_ru}");
+                        inherent_skills.push((bit_idx, line_en, line_ru));
+                    }
+                }
+            }
         }
-    }
+
+        // CurrencyItems (209 B; PoE 2 1.0.0.1 appended a QuestFlags key -> 225 B).
+        let cur_tbl = Dat64Table::parse(
+            "CurrencyItems",
+            get_req("data/balance/currencyitems.datc64")?,
+            &[225, 209],
+        )?;
+        let cur_ru_tbl = blobs
+            .get("data/balance/russian/currencyitems.datc64")
+            .map(|b| Dat64Table::parse("russian/CurrencyItems", b, &[225, 209]))
+            .transpose()?;
+        let mut cur_ru_by_base: HashMap<usize, (String, String)> = HashMap::new();
+        if let Some(ref ru) = cur_ru_tbl {
+            for r in 0..ru.row_count() {
+                if let Some(bit_idx) = ru.read_foreign_row(r, 0, base_items.len())? {
+                    cur_ru_by_base
+                        .insert(bit_idx, (ru.read_string(r, 32)?, ru.read_string(r, 56)?));
+                }
+            }
+        }
+
+        let mut currencies = Vec::with_capacity(cur_tbl.row_count());
+        let mut currency_desc_by_base: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for r in 0..cur_tbl.row_count() {
+            let Some(bit_idx) = cur_tbl.read_foreign_row(r, 0, base_items.len())? else {
+                continue;
+            };
+            let base = &base_items[bit_idx];
+            let stack_size = cur_tbl.read_i32(r, 16)?;
+            let use_type = cur_tbl.read_i32(r, 20)?;
+            let action = cur_tbl.read_string(r, 24)?;
+            let directions_en = cur_tbl.read_string(r, 32)?;
+            let description_en = cur_tbl.read_string(r, 56)?;
+            let is_gold = cur_tbl.read_bool(r, 202)?;
+            let (directions_ru, description_ru) =
+                cur_ru_by_base
+                    .get(&bit_idx)
+                    .map_or((None, None), |(dir, desc)| {
+                        (
+                            (!dir.is_empty()).then(|| dir.clone()),
+                            (!desc.is_empty()).then(|| desc.clone()),
+                        )
+                    });
+            currency_desc_by_base.insert(
+                base.id.clone(),
+                (description_en.clone(), description_ru.clone()),
+            );
+            currencies.push(CurrencyRecord {
+                base_item_id: base.id.clone(),
+                name_en: base.name_en.clone(),
+                name_ru: base.name_ru.clone(),
+                stack_size,
+                use_type,
+                action,
+                directions_en,
+                directions_ru,
+                description_en,
+                description_ru,
+                is_gold,
+                dds_icon: base.dds_icon.clone(),
+            });
+        }
+
+        // TieredCurrency (40 B).
+        let tc_tbl = Dat64Table::parse(
+            "TieredCurrency",
+            get_req("data/balance/tieredcurrency.datc64")?,
+            &[40],
+        )?;
+        let mut tiered_currencies = Vec::with_capacity(tc_tbl.row_count());
+        for r in 0..tc_tbl.row_count() {
+            let Some(bit_idx) = tc_tbl.read_foreign_row(r, 0, base_items.len())? else {
+                continue;
+            };
+            let tier = tc_tbl.read_i32(r, 16)?;
+            let minimum_mod_level = tc_tbl.read_i32(r, 20)?;
+            let lower_tier_base_item_id = tc_tbl
+                .read_foreign_row(r, 24, base_items.len())?
+                .map(|i| base_items[i].id.clone());
+            tiered_currencies.push(TieredCurrencyRecord {
+                base_item_id: base_items[bit_idx].id.clone(),
+                tier,
+                minimum_mod_level,
+                lower_tier_base_item_id,
+            });
+        }
+
+        // Essences (161 B) + EssenceTargetItemCategories (32 B) + EssenceMods (104 B; 1.0.0.1: 105 B).
+        let ess_tbl =
+            Dat64Table::parse("Essences", get_req("data/balance/essences.datc64")?, &[161])?;
+        let mut essences = Vec::with_capacity(ess_tbl.row_count());
+        let mut essence_base_by_row: Vec<Option<String>> = Vec::with_capacity(ess_tbl.row_count());
+        for r in 0..ess_tbl.row_count() {
+            let bit_idx = ess_tbl.read_foreign_row(r, 0, base_items.len())?;
+            let is_perfect = ess_tbl.read_bool(r, 84)?;
+            let tier = ess_tbl.read_i32(r, 93)?;
+            if let Some(idx) = bit_idx {
+                let base = &base_items[idx];
+                essence_base_by_row.push(Some(base.id.clone()));
+                essences.push(EssenceRecord {
+                    base_item_id: base.id.clone(),
+                    name_en: base.name_en.clone(),
+                    name_ru: base.name_ru.clone(),
+                    tier,
+                    is_perfect,
+                    dds_icon: base.dds_icon.clone(),
+                });
+            } else {
+                essence_base_by_row.push(None);
+            }
+        }
+
+        let etc_tbl = Dat64Table::parse(
+            "EssenceTargetItemCategories",
+            get_req("data/balance/essencetargetitemcategories.datc64")?,
+            &[32],
+        )?;
+        let mut target_cats: Vec<(String, Vec<String>)> = Vec::with_capacity(etc_tbl.row_count());
+        for r in 0..etc_tbl.row_count() {
+            let id = etc_tbl.read_string(r, 0)?;
+            let classes: Vec<String> = etc_tbl
+                .read_foreign_row_array(r, 8, item_classes.len())?
+                .into_iter()
+                .map(|i| item_classes[i].id.clone())
+                .collect();
+            target_cats.push((id, classes));
+        }
+
+        let em_tbl = Dat64Table::parse(
+            "EssenceMods",
+            get_req("data/balance/essencemods.datc64")?,
+            &[105, 104],
+        )?;
+        // Build RU EssenceMods map keyed by `(essence_idx, target_cat_idx, mod_idx, display_mod_idx)`,
+        // marking duplicate keys as ambiguous (`None`) so mismatched row ordering never assigns wrong text.
+        let mut em_ru_by_key: HashMap<EssenceModKey, Option<String>> = HashMap::new();
+        if let Some(ru_bytes) = blobs.get("data/balance/russian/essencemods.datc64") {
+            let ru_tbl = Dat64Table::parse("russian/EssenceMods", ru_bytes, &[105, 104])?;
+            for r in 0..ru_tbl.row_count() {
+                let Some(ess_idx) = ru_tbl.read_foreign_row(r, 0, essence_base_by_row.len())?
+                else {
+                    continue;
+                };
+                let cat_idx = ru_tbl.read_foreign_row(r, 16, target_cats.len())?;
+                let mod_idx = ru_tbl.read_foreign_row(r, 32, mods.len())?;
+                let disp_idx = ru_tbl.read_foreign_row(r, 48, mods.len())?;
+                let text = ru_tbl.read_string(r, 64)?;
+                if text.is_empty() {
+                    continue;
+                }
+                let key = (ess_idx, cat_idx, mod_idx, disp_idx);
+                em_ru_by_key
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(text));
+            }
+        }
+
+        let mut essence_mods = Vec::with_capacity(em_tbl.row_count());
+        for r in 0..em_tbl.row_count() {
+            let Some(ess_idx) = em_tbl.read_foreign_row(r, 0, essence_base_by_row.len())? else {
+                continue;
+            };
+            let Some(essence_base_item_id) = essence_base_by_row[ess_idx].clone() else {
+                continue;
+            };
+            let cat_idx = em_tbl.read_foreign_row(r, 16, target_cats.len())?;
+            let (target_category_id, target_item_classes) =
+                cat_idx.map(|i| target_cats[i].clone()).unwrap_or_default();
+            let mod_idx = em_tbl.read_foreign_row(r, 32, mods.len())?;
+            let disp_idx = em_tbl.read_foreign_row(r, 48, mods.len())?;
+            let mod_id = mod_idx.map(|i| mods[i].id.clone());
+            let display_mod_id = disp_idx.map(|i| mods[i].id.clone());
+            let text_en = em_tbl.read_string(r, 64)?;
+            let text_ru = em_ru_by_key
+                .get(&(ess_idx, cat_idx, mod_idx, disp_idx))
+                .and_then(Clone::clone);
+
+            let outcome_opt = em_tbl.read_foreign_row_array_opt(r, 72, mods.len())?;
+            let raw_weights = em_tbl.read_i32_array(r, 88)?;
+            let (outcome_mod_ids, outcome_mod_weights) = if raw_weights.is_empty() {
+                let ids: Vec<String> = outcome_opt
+                    .into_iter()
+                    .flatten()
+                    .map(|i| mods[i].id.clone())
+                    .collect();
+                let weights = if ids.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
+                (ids, weights)
+            } else if outcome_opt.len() == raw_weights.len() {
+                let mut ids = Vec::with_capacity(outcome_opt.len());
+                let mut weights = Vec::with_capacity(raw_weights.len());
+                for (m_opt, w) in outcome_opt.into_iter().zip(raw_weights) {
+                    if let Some(m_idx) = m_opt {
+                        ids.push(mods[m_idx].id.clone());
+                        weights.push(w);
+                    }
+                }
+                (ids, Some(weights))
+            } else {
+                return Err(DataError::Dat64Format {
+                    table: "EssenceMods".to_owned(),
+                    message: format!(
+                        "row {r} mismatched OutcomeMods ({}) vs OutcomeModWeights ({})",
+                        outcome_opt.len(),
+                        raw_weights.len()
+                    ),
+                });
+            };
+
+            essence_mods.push(EssenceModRecord {
+                essence_base_item_id,
+                target_category_id,
+                target_item_classes,
+                mod_id,
+                display_mod_id,
+                text_en,
+                text_ru,
+                outcome_mod_ids,
+                outcome_mod_weights,
+            });
+        }
+
+        // Omens: read `data/balance/omens.datc64` if present, otherwise derive from BaseItemTypes,
+        // explicitly marking whether a confirmed `CurrencyItems` effect description exists.
+        let mut omens = Vec::new();
+        if let Some(omen_bytes) = blobs.get("data/balance/omens.datc64") {
+            let omen_tbl = Dat64Table::parse("Omens", omen_bytes, &[16])?;
+            for r in 0..omen_tbl.row_count() {
+                if let Some(bit_idx) = omen_tbl.read_foreign_row(r, 0, base_items.len())? {
+                    omens.push(build_omen_record(
+                        &base_items[bit_idx],
+                        &currency_desc_by_base,
+                    ));
+                }
+            }
+        } else {
+            for base in &base_items {
+                if base.item_class_id.eq_ignore_ascii_case("Omen")
+                    || base.id.contains("/Currency/Ancestors/Omen")
+                    || base.id.contains("/Omen/")
+                    || base.name_en.starts_with("Omen of ")
+                {
+                    omens.push(build_omen_record(base, &currency_desc_by_base));
+                }
+            }
+        }
+
+        (
+            item_classes,
+            tags,
+            base_items,
+            base_implicit_mod_rows,
+            inherent_skills,
+            mods,
+            currencies,
+            tiered_currencies,
+            essences,
+            essence_mods,
+            omens,
+        )
+    };
+
+    // Extract optional official `stat_descriptions.csd` AFTER `blobs` (all `.datc64` buffers)
+    // has been dropped so the ~33MB UTF-16LE buffer and `.datc64` blobs are never resident together.
+    let mod_descriptions = if index.find_file(STAT_DESCRIPTIONS_VPATH).is_some() {
+        let extracted_csd = index.extract_files(&[STAT_DESCRIPTIONS_VPATH])?;
+        if let Some((_, csd_raw)) = extracted_csd.into_iter().next() {
+            StatDescriptionCatalog::parse_and_build_for_mods(&csd_raw, &mods)
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        BTreeMap::new()
+    };
+
+    // Populate base implicit_mods from `.csd` descriptions, then append inherent skills in original order.
     for (r, mod_indices) in base_implicit_mod_rows.into_iter().enumerate() {
         for mod_idx in mod_indices {
             let m = &mods[mod_idx];
-            let en = if !m.name_en.trim().is_empty() {
-                m.name_en.trim().to_owned()
-            } else if let Some(st) = m.stats.first() {
-                format_implicit_stat_brief(st)
+            let has_variable_roll = m.stats.iter().any(|s| s.min != s.max);
+            let csd_desc = mod_descriptions
+                .get(&m.id)
+                .filter(|d| !d.is_fallback && !d.text_en.trim().is_empty())
+                .filter(|d| !has_variable_roll || d.text_en.bytes().any(|b| b.is_ascii_digit()));
+
+            let (en, ru) = if let Some(desc) = csd_desc {
+                let en = desc.text_en.trim().to_owned();
+                let ru = if desc.text_ru.trim().is_empty() {
+                    en.clone()
+                } else {
+                    desc.text_ru.trim().to_owned()
+                };
+                (en, ru)
             } else {
-                continue;
+                let en = if !m.name_en.trim().is_empty() {
+                    m.name_en.trim().to_owned()
+                } else if let Some(st) = m.stats.first() {
+                    format_implicit_stat_brief(st)
+                } else {
+                    continue;
+                };
+                let ru = m
+                    .name_ru
+                    .as_deref()
+                    .map(clean_ggg_ru_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| en.clone());
+                (en, ru)
             };
-            let ru = m
-                .name_ru
-                .as_deref()
-                .map(clean_ggg_ru_text)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| en.clone());
             if !base_items[r].implicit_mods_en.contains(&en) {
                 base_items[r].implicit_mods_en.push(en);
                 base_items[r].implicit_mods_ru.push(ru);
             }
         }
     }
-
-    // Resolve `ItemInherentSkills` -> `SkillGems` -> `BaseItemTypes` for PoE 2 inherent weapon skills.
-    if let (Some(inherent_bytes), Some(sg_bytes)) = (
-        blobs.get("data/balance/iteminherentskills.datc64"),
-        blobs.get("data/balance/skillgems.datc64"),
-    ) && let Ok(inherent_tbl) = Dat64Table::parse("ItemInherentSkills", inherent_bytes, &[33])
-        && let Ok(sg_tbl) = parse_skill_gems_table(sg_bytes)
-    {
-        let mut skill_gem_names: Vec<Option<(String, String)>> =
-            Vec::with_capacity(sg_tbl.row_count());
-        for r in 0..sg_tbl.row_count() {
-            let pair = sg_tbl
-                .read_foreign_row(r, 0, base_items.len())
-                .ok()
-                .flatten()
-                .map(|bit_idx| {
-                    let en = base_items[bit_idx].name_en.clone();
-                    let ru = base_items[bit_idx]
-                        .name_ru
-                        .clone()
-                        .unwrap_or_else(|| en.clone());
-                    (en, ru)
-                });
-            skill_gem_names.push(pair);
-        }
-        for r in 0..inherent_tbl.row_count() {
-            let Ok(Some(bit_idx)) = inherent_tbl.read_foreign_row(r, 0, base_items.len()) else {
-                continue;
-            };
-            let Ok(sg_indices) = inherent_tbl.read_foreign_row_array(r, 16, skill_gem_names.len())
-            else {
-                continue;
-            };
-            for sg_idx in sg_indices {
-                if let Some((ref skill_en, ref skill_ru)) = skill_gem_names[sg_idx] {
-                    if skill_en.trim().is_empty() {
-                        continue;
-                    }
-                    let line_en = format!("Grants Skill: {skill_en}");
-                    let line_ru = format!("Дарует умение: {skill_ru}");
-                    if !base_items[bit_idx].implicit_mods_en.contains(&line_en) {
-                        base_items[bit_idx].implicit_mods_en.push(line_en);
-                        base_items[bit_idx].implicit_mods_ru.push(line_ru);
-                    }
-                }
-            }
-        }
-    }
-
-    // CurrencyItems (209 B; PoE 2 1.0.0.1 appended a QuestFlags key -> 225 B).
-    let cur_tbl = Dat64Table::parse(
-        "CurrencyItems",
-        get_req("data/balance/currencyitems.datc64")?,
-        &[225, 209],
-    )?;
-    let cur_ru_tbl = blobs
-        .get("data/balance/russian/currencyitems.datc64")
-        .map(|b| Dat64Table::parse("russian/CurrencyItems", b, &[225, 209]))
-        .transpose()?;
-    let mut cur_ru_by_base: HashMap<usize, (String, String)> = HashMap::new();
-    if let Some(ref ru) = cur_ru_tbl {
-        for r in 0..ru.row_count() {
-            if let Some(bit_idx) = ru.read_foreign_row(r, 0, base_items.len())? {
-                cur_ru_by_base.insert(bit_idx, (ru.read_string(r, 32)?, ru.read_string(r, 56)?));
-            }
-        }
-    }
-
-    let mut currencies = Vec::with_capacity(cur_tbl.row_count());
-    let mut currency_desc_by_base: HashMap<String, (String, Option<String>)> = HashMap::new();
-    for r in 0..cur_tbl.row_count() {
-        let Some(bit_idx) = cur_tbl.read_foreign_row(r, 0, base_items.len())? else {
-            continue;
-        };
-        let base = &base_items[bit_idx];
-        let stack_size = cur_tbl.read_i32(r, 16)?;
-        let use_type = cur_tbl.read_i32(r, 20)?;
-        let action = cur_tbl.read_string(r, 24)?;
-        let directions_en = cur_tbl.read_string(r, 32)?;
-        let description_en = cur_tbl.read_string(r, 56)?;
-        let is_gold = cur_tbl.read_bool(r, 202)?;
-        let (directions_ru, description_ru) =
-            cur_ru_by_base
-                .get(&bit_idx)
-                .map_or((None, None), |(dir, desc)| {
-                    (
-                        (!dir.is_empty()).then(|| dir.clone()),
-                        (!desc.is_empty()).then(|| desc.clone()),
-                    )
-                });
-        currency_desc_by_base.insert(
-            base.id.clone(),
-            (description_en.clone(), description_ru.clone()),
-        );
-        currencies.push(CurrencyRecord {
-            base_item_id: base.id.clone(),
-            name_en: base.name_en.clone(),
-            name_ru: base.name_ru.clone(),
-            stack_size,
-            use_type,
-            action,
-            directions_en,
-            directions_ru,
-            description_en,
-            description_ru,
-            is_gold,
-            dds_icon: base.dds_icon.clone(),
-        });
-    }
-
-    // TieredCurrency (40 B).
-    let tc_tbl = Dat64Table::parse(
-        "TieredCurrency",
-        get_req("data/balance/tieredcurrency.datc64")?,
-        &[40],
-    )?;
-    let mut tiered_currencies = Vec::with_capacity(tc_tbl.row_count());
-    for r in 0..tc_tbl.row_count() {
-        let Some(bit_idx) = tc_tbl.read_foreign_row(r, 0, base_items.len())? else {
-            continue;
-        };
-        let tier = tc_tbl.read_i32(r, 16)?;
-        let minimum_mod_level = tc_tbl.read_i32(r, 20)?;
-        let lower_tier_base_item_id = tc_tbl
-            .read_foreign_row(r, 24, base_items.len())?
-            .map(|i| base_items[i].id.clone());
-        tiered_currencies.push(TieredCurrencyRecord {
-            base_item_id: base_items[bit_idx].id.clone(),
-            tier,
-            minimum_mod_level,
-            lower_tier_base_item_id,
-        });
-    }
-
-    // Essences (161 B) + EssenceTargetItemCategories (32 B) + EssenceMods (104 B; 1.0.0.1: 105 B).
-    let ess_tbl = Dat64Table::parse("Essences", get_req("data/balance/essences.datc64")?, &[161])?;
-    let mut essences = Vec::with_capacity(ess_tbl.row_count());
-    let mut essence_base_by_row: Vec<Option<String>> = Vec::with_capacity(ess_tbl.row_count());
-    for r in 0..ess_tbl.row_count() {
-        let bit_idx = ess_tbl.read_foreign_row(r, 0, base_items.len())?;
-        let is_perfect = ess_tbl.read_bool(r, 84)?;
-        let tier = ess_tbl.read_i32(r, 93)?;
-        if let Some(idx) = bit_idx {
-            let base = &base_items[idx];
-            essence_base_by_row.push(Some(base.id.clone()));
-            essences.push(EssenceRecord {
-                base_item_id: base.id.clone(),
-                name_en: base.name_en.clone(),
-                name_ru: base.name_ru.clone(),
-                tier,
-                is_perfect,
-                dds_icon: base.dds_icon.clone(),
-            });
-        } else {
-            essence_base_by_row.push(None);
-        }
-    }
-
-    let etc_tbl = Dat64Table::parse(
-        "EssenceTargetItemCategories",
-        get_req("data/balance/essencetargetitemcategories.datc64")?,
-        &[32],
-    )?;
-    let mut target_cats: Vec<(String, Vec<String>)> = Vec::with_capacity(etc_tbl.row_count());
-    for r in 0..etc_tbl.row_count() {
-        let id = etc_tbl.read_string(r, 0)?;
-        let classes: Vec<String> = etc_tbl
-            .read_foreign_row_array(r, 8, item_classes.len())?
-            .into_iter()
-            .map(|i| item_classes[i].id.clone())
-            .collect();
-        target_cats.push((id, classes));
-    }
-
-    let em_tbl = Dat64Table::parse(
-        "EssenceMods",
-        get_req("data/balance/essencemods.datc64")?,
-        &[105, 104],
-    )?;
-    // Build RU EssenceMods map keyed by `(essence_idx, target_cat_idx, mod_idx, display_mod_idx)`,
-    // marking duplicate keys as ambiguous (`None`) so mismatched row ordering never assigns wrong text.
-    let mut em_ru_by_key: HashMap<EssenceModKey, Option<String>> = HashMap::new();
-    if let Some(ru_bytes) = blobs.get("data/balance/russian/essencemods.datc64") {
-        let ru_tbl = Dat64Table::parse("russian/EssenceMods", ru_bytes, &[105, 104])?;
-        for r in 0..ru_tbl.row_count() {
-            let Some(ess_idx) = ru_tbl.read_foreign_row(r, 0, essence_base_by_row.len())? else {
-                continue;
-            };
-            let cat_idx = ru_tbl.read_foreign_row(r, 16, target_cats.len())?;
-            let mod_idx = ru_tbl.read_foreign_row(r, 32, mods.len())?;
-            let disp_idx = ru_tbl.read_foreign_row(r, 48, mods.len())?;
-            let text = ru_tbl.read_string(r, 64)?;
-            if text.is_empty() {
-                continue;
-            }
-            let key = (ess_idx, cat_idx, mod_idx, disp_idx);
-            em_ru_by_key
-                .entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(text));
-        }
-    }
-
-    let mut essence_mods = Vec::with_capacity(em_tbl.row_count());
-    for r in 0..em_tbl.row_count() {
-        let Some(ess_idx) = em_tbl.read_foreign_row(r, 0, essence_base_by_row.len())? else {
-            continue;
-        };
-        let Some(essence_base_item_id) = essence_base_by_row[ess_idx].clone() else {
-            continue;
-        };
-        let cat_idx = em_tbl.read_foreign_row(r, 16, target_cats.len())?;
-        let (target_category_id, target_item_classes) =
-            cat_idx.map(|i| target_cats[i].clone()).unwrap_or_default();
-        let mod_idx = em_tbl.read_foreign_row(r, 32, mods.len())?;
-        let disp_idx = em_tbl.read_foreign_row(r, 48, mods.len())?;
-        let mod_id = mod_idx.map(|i| mods[i].id.clone());
-        let display_mod_id = disp_idx.map(|i| mods[i].id.clone());
-        let text_en = em_tbl.read_string(r, 64)?;
-        let text_ru = em_ru_by_key
-            .get(&(ess_idx, cat_idx, mod_idx, disp_idx))
-            .and_then(Clone::clone);
-
-        let outcome_opt = em_tbl.read_foreign_row_array_opt(r, 72, mods.len())?;
-        let raw_weights = em_tbl.read_i32_array(r, 88)?;
-        let (outcome_mod_ids, outcome_mod_weights) = if raw_weights.is_empty() {
-            let ids: Vec<String> = outcome_opt
-                .into_iter()
-                .flatten()
-                .map(|i| mods[i].id.clone())
-                .collect();
-            let weights = if ids.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            (ids, weights)
-        } else if outcome_opt.len() == raw_weights.len() {
-            let mut ids = Vec::with_capacity(outcome_opt.len());
-            let mut weights = Vec::with_capacity(raw_weights.len());
-            for (m_opt, w) in outcome_opt.into_iter().zip(raw_weights) {
-                if let Some(m_idx) = m_opt {
-                    ids.push(mods[m_idx].id.clone());
-                    weights.push(w);
-                }
-            }
-            (ids, Some(weights))
-        } else {
-            return Err(DataError::Dat64Format {
-                table: "EssenceMods".to_owned(),
-                message: format!(
-                    "row {r} mismatched OutcomeMods ({}) vs OutcomeModWeights ({})",
-                    outcome_opt.len(),
-                    raw_weights.len()
-                ),
-            });
-        };
-
-        essence_mods.push(EssenceModRecord {
-            essence_base_item_id,
-            target_category_id,
-            target_item_classes,
-            mod_id,
-            display_mod_id,
-            text_en,
-            text_ru,
-            outcome_mod_ids,
-            outcome_mod_weights,
-        });
-    }
-
-    // Omens: read `data/balance/omens.datc64` if present, otherwise derive from BaseItemTypes,
-    // explicitly marking whether a confirmed `CurrencyItems` effect description exists.
-    let mut omens = Vec::new();
-    if let Some(omen_bytes) = blobs.get("data/balance/omens.datc64") {
-        let omen_tbl = Dat64Table::parse("Omens", omen_bytes, &[16])?;
-        for r in 0..omen_tbl.row_count() {
-            if let Some(bit_idx) = omen_tbl.read_foreign_row(r, 0, base_items.len())? {
-                omens.push(build_omen_record(
-                    &base_items[bit_idx],
-                    &currency_desc_by_base,
-                ));
-            }
-        }
-    } else {
-        for base in &base_items {
-            if base.item_class_id.eq_ignore_ascii_case("Omen")
-                || base.id.contains("/Currency/Ancestors/Omen")
-                || base.id.contains("/Omen/")
-                || base.name_en.starts_with("Omen of ")
-            {
-                omens.push(build_omen_record(base, &currency_desc_by_base));
-            }
+    for (bit_idx, line_en, line_ru) in inherent_skills {
+        if !base_items[bit_idx].implicit_mods_en.contains(&line_en) {
+            base_items[bit_idx].implicit_mods_en.push(line_en);
+            base_items[bit_idx].implicit_mods_ru.push(line_ru);
         }
     }
 
@@ -1368,6 +1446,7 @@ pub fn extract_catalog_from_index(index: &BundleIndex) -> Result<CatalogData> {
         essences,
         essence_mods,
         omens,
+        mod_descriptions,
     })
 }
 

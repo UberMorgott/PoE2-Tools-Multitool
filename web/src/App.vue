@@ -17,6 +17,7 @@ import {
   WORKSPACE_STATE_VERSION,
   WorkspaceSyncController,
   replayPendingSyncOpOnBoot,
+  revalidatePersistedClipboard,
 } from './sessionPersistence';
 import type {
   BackgroundActivity,
@@ -69,6 +70,7 @@ const lastSolveNeuralStats = computed(
 const activeSolveId = ref<string | null>(null);
 const solveProgress = ref<SolveProgressDto | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
+const clipboardCaptureSeq = ref(0);
 const pendingClipboardSwitch = ref<{
   payload: ClipboardMatchResponse;
   targetClassId: string;
@@ -107,6 +109,7 @@ const craftLabRef = ref<{
   applyServerSession: (state: InitialCraftRestoreState) => void;
   hasProtectedManualStartItem: () => boolean;
   openClipboardSource: () => void;
+  handlePassiveClipboardItem: (payload: ClipboardMatchResponse) => void;
   getCurrentDraft: () => CraftEditorDraft;
   flushPendingProgress: () => void;
   cancelInFlight: () => void;
@@ -227,6 +230,23 @@ async function loadHistory(): Promise<void> {
   }
 }
 
+async function reconcileRestoredClipboard(
+  clip: ClipboardMatchResponse | null,
+  cat: WandCatalogDto | null,
+): Promise<ClipboardMatchResponse | null> {
+  if (!clip) return null;
+  const rawText = typeof clip.raw_text === 'string' ? clip.raw_text.trim() : '';
+  if (rawText) {
+    try {
+      const reparsed = await api.parseClipboard(rawText);
+      return revalidatePersistedClipboard({ ...reparsed, raw_text: rawText }, cat);
+    } catch {
+      // Fall back to catalog revalidation if parse endpoint is unavailable.
+    }
+  }
+  return revalidatePersistedClipboard(clip, cat);
+}
+
 async function bootApp(): Promise<void> {
   bootError.value = '';
   sessionLoadError.value = '';
@@ -288,6 +308,8 @@ async function bootApp(): Promise<void> {
     return undefined;
   }
 
+  let restoredClipboard: ClipboardMatchResponse | null = null;
+
   if (sessionResult.status === 'fulfilled') {
     const session = sessionResult.value;
     syncCtrl.hydrateFromServer(session, !replay.failedTransient);
@@ -337,7 +359,7 @@ async function bootApp(): Promise<void> {
         tradeFilterDraft.value = s.trade_filter;
       }
       if (s.live_clipboard) {
-        liveClipboard.value = s.live_clipboard;
+        restoredClipboard = s.live_clipboard;
       }
       latestCraftDraft.value = s.craft ?? null;
       if (s.craft || effectiveActiveHistory) {
@@ -385,9 +407,23 @@ async function bootApp(): Promise<void> {
   if (seq === catalogSeq) {
     if (catResult.status === 'fulfilled') {
       catalog.value = catResult.value;
-    } else if (!bootError.value) {
-      bootError.value =
-        catResult.reason instanceof Error ? catResult.reason.message : String(catResult.reason);
+      if (restoredClipboard) {
+        liveClipboard.value = await reconcileRestoredClipboard(restoredClipboard, catResult.value);
+      }
+    } else {
+      if (restoredClipboard) {
+        liveClipboard.value = {
+          ...restoredClipboard,
+          can_use_as_start: false,
+          block_reason:
+            restoredClipboard.block_reason ||
+            'Каталог не загружен — невозможно проверить сохранённый предмет из буфера.',
+        };
+      }
+      if (!bootError.value) {
+        bootError.value =
+          catResult.reason instanceof Error ? catResult.reason.message : String(catResult.reason);
+      }
     }
     if (statusResult.status === 'fulfilled') {
       applyStatus(statusResult.value);
@@ -426,6 +462,9 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
     if (seq !== catalogSeq) return;
     bootError.value = '';
     catalog.value = cat;
+    if (liveClipboard.value) {
+      liveClipboard.value = revalidatePersistedClipboard(liveClipboard.value, cat);
+    }
     if (hkSeqAtStart !== hotkeySeq && status.value) {
       // Preserve newer hotkey state saved via PUT while this GET /api/status was in flight.
       applyStatus({
@@ -477,6 +516,7 @@ async function confirmPendingClipboardSwitch(): Promise<void> {
   if (!pending) return;
   pendingClipboardSwitch.value = null;
   liveClipboard.value = pending.payload;
+  clipboardCaptureSeq.value += 1;
   await handleSelectClass(pending.targetClassId, true);
   await nextTick();
   craftLabRef.value?.openClipboardSource?.();
@@ -536,11 +576,14 @@ function connectEvents(): void {
           } else {
             pendingClipboardSwitch.value = null;
             liveClipboard.value = msg.payload;
+            clipboardCaptureSeq.value += 1;
             void handleSelectClass(det, true);
           }
         } else {
           pendingClipboardSwitch.value = null;
           liveClipboard.value = msg.payload;
+          clipboardCaptureSeq.value += 1;
+          craftLabRef.value?.handlePassiveClipboardItem?.(msg.payload);
           syncCtrl.scheduleWorkspaceSave(true);
         }
       }
@@ -627,6 +670,7 @@ function handleCatalogResetState(persist = true): void {
 function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
   pendingClipboardSwitch.value = null;
   liveClipboard.value = parsed;
+  clipboardCaptureSeq.value += 1;
   const det = parsed.detected_item_class;
   if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
     void handleSelectClass(det, true);
@@ -748,7 +792,6 @@ async function handleConflictReloadFromServer(): Promise<void> {
       };
       const nextClass = resolveRestoredShield() ?? selectedClassId.value;
       customEntryOffers.value = Array.isArray(s.custom_entry_offers) ? s.custom_entry_offers : [];
-      liveClipboard.value = s.live_clipboard ?? null;
       latestCraftDraft.value = s.craft ?? null;
       tradeFilterDraft.value = s.trade_filter ?? null;
 
@@ -758,6 +801,10 @@ async function handleConflictReloadFromServer(): Promise<void> {
         pendingTradeSearch.value = null;
         await refreshCatalogOnly(true);
       }
+      liveClipboard.value = await reconcileRestoredClipboard(
+        s.live_clipboard ?? null,
+        catalog.value,
+      );
 
       tradeTabRef.value?.applyFilterDraft(tradeFilterDraft.value);
       const nextCraftState: InitialCraftRestoreState = {
@@ -1073,6 +1120,7 @@ onUnmounted(() => {
         :wallet="wallet"
         :saved-goals="savedGoals"
         :live-clipboard="liveClipboard"
+        :clipboard-capture-seq="clipboardCaptureSeq"
         :mod-lang="modLang"
         :league="status?.league ?? 'Standard'"
         :custom-entry-offers="customEntryOffers"
@@ -1174,7 +1222,7 @@ onUnmounted(() => {
         </span>
         <span class="telemetry-sep">·</span>
         <span class="telemetry-item">
-          Прогонов MC / стратегию: <strong>{{ fmtInt(lastSolve.report.mc_rollouts) }}</strong>
+          Максимум прогонов среди стратегий: <strong>{{ fmtInt(lastSolve.report.mc_rollouts) }}</strong>
         </span>
         <span class="telemetry-sep">·</span>
         <span class="telemetry-item">

@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use poe2_core::{
@@ -7,9 +9,10 @@ use poe2_core::{
     Rarity, RuleProfile, is_astrids_creativity_rune_line, parse_clipboard_item,
 };
 use poe2_data::{
-    BaseItemRecord, CatalogData, ModRecord, ModStatBound, ResolvedWeight, WeightConfidence,
-    WeightEntry, calibrated_tier_weight, clean_ggg_ru_text, dds_path_to_png_filename,
-    is_craftable_base_item, resolve_effective_weight,
+    BaseItemRecord, CatalogData, ModDisplayInfo, ModRecord, ModStatBound, ResolvedWeight,
+    StatDisplayTransform, WeightConfidence, WeightEntry, calibrated_tier_weight, clean_ggg_ru_text,
+    dds_path_to_png_filename, is_craftable_base_item, resolve_effective_weight,
+    sort_series_best_first,
 };
 use poe2_market::{
     MarketPrices, PriceSource, TradeListingPreview, clean_trade2_mod_markup, trade_price_to_exalted,
@@ -636,7 +639,23 @@ pub struct WandModTierDto {
     pub primary_stat_label_ru: String,
     pub primary_stat_label_en: String,
     #[serde(default)]
+    pub stat_text_en: String,
+    #[serde(default)]
+    pub stat_text_ru: String,
+    #[serde(default)]
+    pub stats_display: Vec<StatDisplayTransform>,
+    #[serde(default)]
     pub compatible_base_ids: Vec<u16>,
+}
+
+impl WandModTierDto {
+    pub(crate) fn is_breach(&self) -> bool {
+        self.mod_id == "EssenceBreach"
+            || self
+                .essence_name_en
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
+    }
 }
 
 /// Serialized targetable Wand mod family (distinct stat series; shares `exclusion_groups`
@@ -725,6 +744,8 @@ pub struct SolveModReqInput {
     pub max_tier: u8,
     #[serde(default)]
     pub min_roll_value: Option<i32>,
+    #[serde(default)]
+    pub allow_essence_equivalents: bool,
 }
 
 /// `K-of-N` optional group requirement from the UI.
@@ -904,6 +925,12 @@ pub struct SolveRequest {
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
+    /// Allow non-Alloy Essences (including `Essence of the Abyss`; default `true`).
+    #[serde(default = "default_true")]
+    pub allow_essences: bool,
+    /// Allow Verisium Alloys (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_alloys: bool,
     /// `PoE` 2 crafting rules profile (`Patch05` default matching installed client; `Patch10` GGG 1.0).
     #[serde(default)]
     pub rule_profile: RuleProfile,
@@ -1121,6 +1148,8 @@ pub struct ClipboardMatchResponse {
     #[serde(default)]
     pub is_craftable_class: bool,
     pub matched_base_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_base_key: Option<String>,
     pub matched_base_name_en: Option<String>,
     pub matched_base_name_ru: Option<String>,
     pub matched_affixes: Vec<MatchedClipboardAffix>,
@@ -1314,7 +1343,11 @@ pub fn humanize_stat_id(stat_id: &str) -> String {
         .trim_start_matches("non_skill_base_")
         .trim_start_matches("base_")
         .trim_start_matches("local_");
-    let suffix = if stripped.ends_with("_+%") || stripped.ends_with("_%") {
+    let suffix = if stripped.ends_with("_+%")
+        || stripped.ends_with("_-%")
+        || stripped.ends_with("_%")
+        || stripped.ends_with("_permyriad")
+    {
         " (%)"
     } else if stripped.ends_with("_+") {
         " (+)"
@@ -1323,16 +1356,17 @@ pub fn humanize_stat_id(stat_id: &str) -> String {
     };
     let core = stripped
         .trim_end_matches("_+%")
+        .trim_end_matches("_-%")
         .trim_end_matches("_%")
+        .trim_end_matches("_permyriad")
         .trim_end_matches("_+");
     let words: Vec<String> = core
         .split('_')
         .filter(|w| !w.is_empty())
         .map(|w| match w {
             "%" => "%".to_owned(),
-            "to" | "of" | "as" | "on" | "per" | "with" | "while" | "in" | "for" | "and" => {
-                w.to_owned()
-            }
+            "to" | "of" | "as" | "on" | "per" | "with" | "while" | "in" | "for" | "and"
+            | "from" => w.to_owned(),
             other => {
                 let mut chars = other.chars();
                 match chars.next() {
@@ -1352,455 +1386,726 @@ pub fn humanize_stat_id(stat_id: &str) -> String {
     format!("{}{suffix}", words.join(" "))
 }
 
-/// Returns human-readable `(EN, RU)` labels for a mod series based on its primary stats.
-#[must_use]
+fn is_min_max_stat_pair(a: &ModStatBound, b: &ModStatBound) -> bool {
+    a.stat_id.contains("minimum") && b.stat_id.contains("maximum")
+}
+
+fn humanize_all_stats(stats: &[ModStatBound]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(stats.len());
+    let mut i = 0;
+    while i < stats.len() {
+        let label = if i + 1 < stats.len() && is_min_max_stat_pair(&stats[i], &stats[i + 1]) {
+            let collapsed = stats[i].stat_id.replacen("minimum_", "", 1);
+            i += 2;
+            humanize_stat_id(&collapsed)
+        } else {
+            let s = humanize_stat_id(&stats[i].stat_id);
+            i += 1;
+            s
+        };
+        if !label.is_empty() && !parts.contains(&label) {
+            parts.push(label);
+        }
+    }
+    parts.join(" / ")
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn stat_series_labels(
-    stats: &[ModStatBound],
-    fallback_en: &str,
-    fallback_ru: &str,
-) -> (String, String) {
+fn curated_stat_series_labels(stats: &[ModStatBound]) -> Option<(&'static str, &'static str)> {
     let ids: Vec<&str> = stats.iter().map(|s| s.stat_id.as_str()).collect();
-    if ids.len() >= 2 {
+    if ids.len() == 2 {
         if (ids.contains(&"wand_mod_all_spell_damage_+%_final")
             || ids.contains(&"staff_mod_all_spell_damage_+%_final"))
             && ids.contains(&"base_maximum_mana")
         {
-            return (
-                "More Spell Damage & Maximum Mana".to_owned(),
-                "Больше урона от чар и Максимум маны".to_owned(),
-            );
+            return Some((
+                "More Spell Damage & Maximum Mana",
+                "Больше урона от чар и Максимум маны",
+            ));
         }
         if ids.contains(&"minion_damage_+%") && ids.contains(&"wand_mod_all_spell_damage_+%_final")
         {
-            return (
-                "More Spell & Minion Damage".to_owned(),
-                "Больше урона от чар и урон приспешников".to_owned(),
-            );
+            return Some((
+                "More Spell & Minion Damage",
+                "Больше урона от чар и урон приспешников",
+            ));
         }
         if ids.contains(&"accuracy_rating")
             && (ids.contains(&"local_critical_strike_chance_+%")
                 || ids.contains(&"local_critical_strike_chance"))
         {
-            return (
-                "Accuracy Rating & Critical Hit Chance".to_owned(),
-                "Меткость и шанс критического удара".to_owned(),
-            );
+            return Some((
+                "Accuracy Rating & Critical Hit Chance",
+                "Меткость и шанс критического удара",
+            ));
         }
         if ids.contains(&"spell_damage_+%") && ids.contains(&"base_maximum_mana") {
-            return (
-                "Increased Spell Damage & Maximum Mana".to_owned(),
-                "Урон от чар и Максимум маны".to_owned(),
-            );
+            return Some((
+                "Increased Spell Damage & Maximum Mana",
+                "Урон от чар и Максимум маны",
+            ));
         }
         if ids.contains(&"minion_damage_+%") && ids.contains(&"spell_damage_+%") {
-            return (
-                "Increased Spell & Minion Damage".to_owned(),
-                "Урон от чар и урон приспешников".to_owned(),
-            );
+            return Some((
+                "Increased Spell & Minion Damage",
+                "Урон от чар и урон приспешников",
+            ));
         }
         if ids.contains(&"light_radius_+%") && ids.contains(&"mana_regeneration_rate_+%") {
-            return (
-                "Mana Regeneration & Light Radius".to_owned(),
-                "Регенерация маны и радиус обзора".to_owned(),
-            );
+            return Some((
+                "Mana Regeneration & Light Radius",
+                "Регенерация маны и радиус обзора",
+            ));
         }
         if ids.contains(&"base_maximum_mana") && ids.contains(&"spell_skill_gem_level_+") {
-            return (
-                "+Level of Spell Skills & Maximum Mana".to_owned(),
-                "+Уровень умений чар и Максимум маны".to_owned(),
-            );
+            return Some((
+                "+Level of Spell Skills & Maximum Mana",
+                "+Уровень умений чар и Максимум маны",
+            ));
         }
         if ids.contains(&"base_cast_speed_+%")
             && ids.contains(&"non_skill_base_elemental_damage_%_to_gain_as_cold")
         {
-            return (
-                "Cast Speed & Extra Cold Elemental Damage".to_owned(),
-                "Скорость чар и доп. урон холодом от стихий".to_owned(),
-            );
+            return Some((
+                "Cast Speed & Extra Cold Elemental Damage",
+                "Скорость чар и доп. урон холодом от стихий",
+            ));
+        }
+        return None;
+    }
+    if ids.len() != 1 {
+        return None;
+    }
+    let first = ids[0];
+    match first {
+        "wand_mod_all_spell_damage_+%_final"
+        | "staff_mod_all_spell_damage_+%_final"
+        | "foci_mod_all_spell_damage_+%_final" => {
+            Some(("More Spell Damage", "Больше урона от чар"))
+        }
+        "abyss_mod_spell_damage_+%_final_with_spells_that_cost_life" => Some((
+            "More Damage with Life-Cost Spells",
+            "Больше урона чар, расходующих здоровье",
+        )),
+        "abyss_mod_damage_+%_final_with_invocated_spells" => Some((
+            "More Triggered Spell Damage",
+            "Больше урона от чар при срабатывании",
+        )),
+        "abyss_mod_spell_damage_+%_final_while_wielding_melee_weapon" => Some((
+            "More Spell Damage while Wielding Melee Weapon",
+            "Больше урона от чар с оружием ближнего боя",
+        )),
+        "curse_effect_+%" => Some(("Increased Curse Magnitude", "Усиление эффекта проклятий")),
+        "withered_magnitude_+%_legacy" | "withered_magnitude_+%" => {
+            Some(("Increased Withered Magnitude", "Усиление эффекта Увядания"))
+        }
+        "decay_inflicted_+%" => Some(("Increased Decay Damage", "Увеличение урона Распада")),
+        "damage_over_time_+%" => Some((
+            "Increased Damage over Time",
+            "Увеличение постепенного урона",
+        )),
+        "base_damaging_ailment_effect_+%" => Some((
+            "Increased Damaging Ailment Magnitude",
+            "Усиление эффекта наносящих урон состояний",
+        )),
+        "spell_skills_fire_2_additional_projectiles_final_chance_%" => Some((
+            "Chance for Spells to Fire 2 Additional Projectiles",
+            "Шанс чар выпустить 2 доп. снаряда",
+        )),
+        "chance_to_gain_1_more_power_charge_%" => Some((
+            "Chance to Gain an Additional Power Charge",
+            "Шанс получить доп. заряд энергии",
+        )),
+        "chance_to_gain_1_more_frenzy_charge_%" => Some((
+            "Chance to Gain an Additional Frenzy Charge",
+            "Шанс получить доп. заряд ярости",
+        )),
+        "chance_to_gain_1_more_endurance_charge_%" => Some((
+            "Chance to Gain an Additional Endurance Charge",
+            "Шанс получить доп. заряд выносливости",
+        )),
+        "maximum_darkness" => Some(("Maximum Darkness", "Максимум Тьмы")),
+        "shapeshift_form_stats_effect_+%" => Some((
+            "Increased Shapeshift Form Effect",
+            "Усиление эффектов смены облика",
+        )),
+        "impale_magnitude_+%" => Some(("Increased Impale Magnitude", "Усиление эффекта Прокола")),
+        "additional_spell_casting_totems_allowed" => {
+            Some(("+Maximum Spell Totems", "+Максимум тотемов чар"))
+        }
+        "additional_melee_attacking_totems_allowed" => {
+            Some(("+Maximum Melee Totems", "+Максимум тотемов ближнего боя"))
+        }
+        "add_%_maximum_energy_shield_to_stun_threshold" => Some((
+            "Energy Shield Added to Stun Threshold",
+            "Энергетический щит к порогу оглушения",
+        )),
+        "add_%_maximum_energy_shield_to_ailment_threshold" => Some((
+            "Energy Shield Added to Ailment Threshold",
+            "Энергетический щит к порогу состояний",
+        )),
+        "base_culling_strike_threshold_+%" => Some((
+            "Increased Culling Strike Threshold",
+            "Увеличение порога добивания",
+        )),
+        "hit_damage_pin_multiplier_+%" => {
+            Some(("Increased Pin Buildup", "Накопление пригвождения"))
+        }
+        "gain_X_glory_when_an_enemy_is_killed" => {
+            Some(("Glory Gained on Kill", "Слава при убийстве врага"))
+        }
+        "spell_damage_+%" => Some(("Increased Spell Damage", "Увеличение урона от чар")),
+        "spell_damage_+%_with_spells_that_cost_life" => Some((
+            "Increased Damage with Life-Cost Spells",
+            "Урон чар, расходующих здоровье",
+        )),
+        "spell_physical_damage_+%" => Some((
+            "Increased Physical Spell Damage",
+            "Увеличение урона от физ. чар",
+        )),
+        "lightning_damage_+%" => Some(("Increased Lightning Damage", "Увеличение урона от молнии")),
+        "cold_damage_+%" => Some(("Increased Cold Damage", "Увеличение урона от холода")),
+        "fire_damage_+%" => Some(("Increased Fire Damage", "Увеличение урона от огня")),
+        "chaos_damage_+%" => Some(("Increased Chaos Damage", "Увеличение урона от хаоса")),
+        "physical_damage_+%" | "local_physical_damage_+%" => {
+            Some(("Increased Physical Damage", "Увеличение физического урона"))
+        }
+        "elemental_damage_+%" => Some(("Increased Elemental Damage", "Увеличение урона от стихий")),
+        "minion_damage_+%" => Some(("Increased Minion Damage", "Увеличение урона приспешников")),
+        "invocation_spell_damage_+%" => {
+            Some(("Triggered Spell Damage", "Урон от чар при срабатывании"))
+        }
+        "base_maximum_mana" => Some(("Maximum Mana", "Максимум маны")),
+        "base_maximum_ward" => Some(("Maximum Runic Ward", "Максимум рунической Опеки")),
+        "spell_skill_gem_level_+" => {
+            Some(("+Level of all Spell Skills", "+Уровень всех умений чар"))
+        }
+        "lightning_spell_skill_gem_level_+" => Some((
+            "+Level of all Lightning Spell Skills",
+            "+Уровень всех умений чар молнии",
+        )),
+        "cold_spell_skill_gem_level_+" => Some((
+            "+Level of all Cold Spell Skills",
+            "+Уровень всех умений чар холода",
+        )),
+        "fire_spell_skill_gem_level_+" => Some((
+            "+Level of all Fire Spell Skills",
+            "+Уровень всех умений чар огня",
+        )),
+        "chaos_spell_skill_gem_level_+" => Some((
+            "+Level of all Chaos Spell Skills",
+            "+Уровень всех умений чар хаоса",
+        )),
+        "physical_spell_skill_gem_level_+" => Some((
+            "+Level of all Physical Spell Skills",
+            "+Уровень всех умений физ. чар",
+        )),
+        "base_cast_speed_+%" => Some(("Increased Cast Speed", "Скорость сотворения чар")),
+        "cast_speed_+%_while_on_full_mana" => Some((
+            "Increased Cast Speed on Full Mana",
+            "Скорость чар при полной мане",
+        )),
+        "cast_speed_+%_per_num_unique_spells_cast_recently" => Some((
+            "Cast Speed per Different Spell Cast Recently",
+            "Скорость чар за разные недавние чары",
+        )),
+        "spell_critical_strike_chance_+%" => {
+            Some(("Spell Critical Hit Chance", "Шанс крит. удара чарами"))
+        }
+        "spell_critical_strike_damage_+%" | "base_spell_critical_strike_multiplier_+" => {
+            Some(("Spell Critical Damage Bonus", "Бонус крит. урона чарами"))
+        }
+        "local_critical_strike_chance" => Some(("Critical Hit Chance", "Шанс критического удара")),
+        "local_critical_strike_multiplier_+" => {
+            Some(("Critical Damage Bonus", "Бонус критического урона"))
+        }
+        "mana_regeneration_rate_+%" => {
+            Some(("Mana Regeneration Rate", "Скорость регенерации маны"))
+        }
+        "base_mana_gained_on_enemy_death" => {
+            Some(("Mana Gained on Kill", "Мана при убийстве врага"))
+        }
+        "base_life_gained_on_enemy_death" => {
+            Some(("Life Gained on Kill", "Здоровье при убийстве врага"))
+        }
+        "local_life_gain_per_target" => Some(("Life Gained on Hit", "Здоровье при попадании")),
+        "base_mana_cost_efficiency_+%" => {
+            Some(("Mana Cost Efficiency", "Эффективность затрат маны"))
+        }
+        "base_skill_cost_efficiency_+%" => {
+            Some(("Skill Cost Efficiency", "Эффективность затрат умений"))
+        }
+        "base_attack_skill_cost_efficiency_+%" => {
+            Some(("Attack Skill Cost Efficiency", "Эффективность затрат атак"))
+        }
+        "base_spirit_reservation_efficiency_+%" => Some((
+            "Spirit Reservation Efficiency",
+            "Эффективность удержания духа",
+        )),
+        "base_skill_cost_life_instead_of_mana_%" | "spells_cost_life_instead_of_mana_%" => Some((
+            "Spell Costs Converted to Life",
+            "Часть затрат чар за счёт здоровья",
+        )),
+        "additional_intelligence" => Some(("Intelligence", "Интеллект")),
+        "additional_strength" => Some(("Strength", "Сила")),
+        "additional_dexterity" => Some(("Dexterity", "Ловкость")),
+        "additional_all_attributes" => Some(("All Attributes", "Все характеристики")),
+        "base_maximum_life" => Some(("Maximum Life", "Максимум здоровья")),
+        "base_maximum_energy_shield" | "local_energy_shield" => {
+            Some(("Maximum Energy Shield", "Максимум энергетического щита"))
+        }
+        "local_energy_shield_+%" => Some(("Increased Energy Shield", "Увеличение энерг. щита")),
+        "local_physical_damage_reduction_rating" => Some(("Armour", "Броня")),
+        "local_physical_damage_reduction_rating_+%" => {
+            Some(("Increased Armour", "Увеличение брони"))
+        }
+        "local_evasion_rating" | "base_evasion_rating" => Some(("Evasion Rating", "Уклонение")),
+        "local_evasion_rating_+%" => Some(("Increased Evasion", "Увеличение уклонения")),
+        "base_fire_damage_resistance_%" => Some(("Fire Resistance", "Сопротивление огню")),
+        "base_cold_damage_resistance_%" => Some(("Cold Resistance", "Сопротивление холоду")),
+        "base_lightning_damage_resistance_%" => {
+            Some(("Lightning Resistance", "Сопротивление молнии"))
+        }
+        "base_chaos_damage_resistance_%" => Some(("Chaos Resistance", "Сопротивление хаосу")),
+        "base_resist_all_elements_%" => {
+            Some(("All Elemental Resistances", "Сопротивление всем стихиям"))
+        }
+        "base_movement_velocity_+%" => Some(("Movement Speed", "Скорость передвижения")),
+        "base_spirit" | "local_spirit" => Some(("Spirit", "Дух")),
+        "local_spirit_+%" => Some(("Increased Spirit", "Увеличение духа")),
+        "attack_speed_+%" | "local_attack_speed_+%" => {
+            Some(("Increased Attack Speed", "Скорость атаки"))
+        }
+        "projectile_skill_gem_level_+" => {
+            Some(("+Level of Projectile Skills", "+Уровень умений снарядов"))
+        }
+        "melee_skill_gem_level_+" => {
+            Some(("+Level of Melee Skills", "+Уровень умений ближнего боя"))
+        }
+        "minion_skill_gem_level_+" => {
+            Some(("+Level of Minion Skills", "+Уровень умений приспешников"))
+        }
+        "life_regeneration_rate_per_minute_%" | "base_life_regeneration_rate_per_minute" => {
+            Some(("Life Regeneration", "Регенерация здоровья"))
+        }
+        "item_found_rarity_+%" => Some((
+            "Increased Rarity of Items Found",
+            "Редкость найденных предметов",
+        )),
+        "spell_area_of_effect_+%" => {
+            Some(("Increased Spell Area of Effect", "Область действия чар"))
+        }
+        "gain_%_damage_as_extra_lightning_damage"
+        | "non_skill_base_all_damage_%_to_gain_as_lightning" => Some((
+            "Gain % Damage as Extra Lightning",
+            "Доп. урон молнией от урона",
+        )),
+        "gain_%_damage_as_extra_cold_damage" | "non_skill_base_all_damage_%_to_gain_as_cold" => {
+            Some(("Gain % Damage as Extra Cold", "Доп. урон холодом от урона"))
+        }
+        "non_skill_base_elemental_damage_%_to_gain_as_cold" => Some((
+            "Gain % Elemental Damage as Extra Cold",
+            "Доп. урон холодом от стихийного урона",
+        )),
+        "gain_%_damage_as_extra_fire_damage" | "non_skill_base_all_damage_%_to_gain_as_fire" => {
+            Some(("Gain % Damage as Extra Fire", "Доп. урон огнём от урона"))
+        }
+        "non_skill_base_all_damage_%_to_gain_as_fire_while_missing_ward" => Some((
+            "Gain % Damage as Extra Fire (Missing Ward)",
+            "Доп. урон огнём при неполной Опеке",
+        )),
+        "gain_%_damage_as_extra_chaos_damage" => {
+            Some(("Gain % Damage as Extra Chaos", "Доп. урон хаосом от урона"))
+        }
+        "non_skill_base_all_damage_%_to_gain_as_physical" => {
+            Some(("Gain % Damage as Extra Physical", "Доп. физ. урон от урона"))
+        }
+        "shock_chance_+%" => Some(("Increased Chance to Shock", "Шанс наложить Шок")),
+        "ignite_chance_+%" => Some(("Increased Chance to Ignite", "Шанс поджога")),
+        "hit_damage_freeze_multiplier_+%" => {
+            Some(("Increased Freeze Buildup", "Накопление заморозки"))
+        }
+        "base_bleeding_effect_+%" => Some((
+            "Increased Bleeding Magnitude",
+            "Усиление эффекта кровотечения",
+        )),
+        "exposure_effect_+%" => Some((
+            "Increased Exposure Effect",
+            "Усиление эффекта Восприимчивости",
+        )),
+        "armour_break_amount_+%" => Some(("Increased Armour Break", "Увеличение разрушения брони")),
+        "armour_break_equal_to_%_physical_damage_dealt_on_critical_strike_with_spells" => Some((
+            "Break Armour on Spell Critical Hit",
+            "Разрушение брони от крит. удара чарами",
+        )),
+        "hinder_enemy_chaos_damage_taken_+%" => Some((
+            "Hindered Enemies Take More Chaos Damage",
+            "Скованные враги получают больше урона хаосом",
+        )),
+        "hinder_enemy_elemental_damage_taken_+%" => Some((
+            "Hindered Enemies Take More Elemental Damage",
+            "Скованные враги получают больше урона стихиями",
+        )),
+        "hinder_enemy_physical_damage_taken_+%" => Some((
+            "Hindered Enemies Take More Physical Damage",
+            "Скованные враги получают больше физ. урона",
+        )),
+        "local_lightning_penetration_%" => {
+            Some(("Lightning Penetration", "Пробивание сопротивления молнии"))
+        }
+        "local_cold_penetration_%" => Some(("Cold Penetration", "Пробивание сопротивления холоду")),
+        "local_fire_penetration_%" => Some(("Fire Penetration", "Пробивание сопротивления огню")),
+        "additional_maximum_infusion_stacks" => {
+            Some(("Maximum Infusion Stacks", "Максимум зарядов Насыщения"))
+        }
+        "elemental_skill_limit_+" => {
+            Some(("Additional Elemental Skill Limit", "+Лимит умений стихий"))
+        }
+        "local_socketed_items_effect_+%" => Some((
+            "Increased Effect of Socketed Runes",
+            "Усиление эффекта вставленных рун",
+        )),
+        "light_radius_+%" => Some(("Increased Light Radius", "Радиус обзора")),
+        "local_accuracy_rating" => Some(("Accuracy Rating", "Меткость")),
+        "local_attribute_requirements_+%" => Some((
+            "Reduced Attribute Requirements",
+            "Снижение требований к характеристикам",
+        )),
+        "local_base_stun_duration_+%" => {
+            Some(("Increased Stun Duration", "Длительность оглушения"))
+        }
+        "local_hit_damage_stun_multiplier_+%" => {
+            Some(("Increased Stun Buildup", "Накопление оглушения"))
+        }
+        "local_life_leech_from_physical_damage_permyriad" => Some((
+            "Physical Damage Leeched as Life",
+            "Похищение здоровья от физ. урона",
+        )),
+        "local_mana_leech_from_physical_damage_permyriad" => Some((
+            "Physical Damage Leeched as Mana",
+            "Похищение маны от физ. урона",
+        )),
+        _ => None,
+    }
+}
+
+/// Returns human-readable `(EN, RU)` labels for a mod series based on its stats.
+/// Never falls back to raw GGG affix flavor titles (`mods.name_ru` / `mods.name_en`).
+#[must_use]
+pub fn stat_series_labels(
+    stats: &[ModStatBound],
+    fallback_id: &str,
+    _fallback_ru: &str,
+) -> (String, String) {
+    if let Some((en, ru)) = curated_stat_series_labels(stats) {
+        return (en.to_owned(), ru.to_owned());
+    }
+    if !stats.is_empty() {
+        let pretty = humanize_all_stats(stats);
+        return (pretty.clone(), pretty);
+    }
+    let clean_id = fallback_id.trim();
+    let label = if clean_id.is_empty() {
+        "Modifier".to_owned()
+    } else {
+        clean_id.to_owned()
+    };
+    (label.clone(), label)
+}
+
+fn resolve_family_labels(mods: &[&ModRecord], catalog: &CatalogData) -> (String, String) {
+    let rep = mods[0];
+    if let Some((en, ru)) = curated_stat_series_labels(&rep.stats) {
+        return (en.to_owned(), ru.to_owned());
+    }
+    let rep_csd = mods
+        .iter()
+        .find(|m| {
+            !m.is_essence_only
+                && m.domain == DOMAIN_ITEM
+                && catalog.mod_descriptions.get(&m.id).is_some_and(|d| {
+                    !d.is_fallback
+                        && (!d.template_ru.trim().is_empty() || !d.template_en.trim().is_empty())
+                })
+        })
+        .or_else(|| {
+            mods.iter().find(|m| {
+                catalog.mod_descriptions.get(&m.id).is_some_and(|d| {
+                    !d.is_fallback
+                        && (!d.template_ru.trim().is_empty() || !d.template_en.trim().is_empty())
+                })
+            })
+        })
+        .and_then(|m| catalog.mod_descriptions.get(&m.id));
+
+    let csd_en = rep_csd
+        .map(|d| d.template_en.trim())
+        .filter(|s| !s.is_empty());
+    let csd_ru = rep_csd
+        .map(|d| d.template_ru.trim())
+        .filter(|s| !s.is_empty());
+
+    let humanized = if rep.stats.is_empty() {
+        String::new()
+    } else {
+        humanize_all_stats(&rep.stats)
+    };
+    let fallback = if humanized.is_empty() {
+        rep.id.clone()
+    } else {
+        humanized
+    };
+    let label_en = csd_en.map_or_else(|| fallback.clone(), str::to_owned);
+    let label_ru = csd_ru.or(csd_en).map_or(fallback, str::to_owned);
+    (label_en, label_ru)
+}
+
+fn resolve_primary_stat_labels(
+    m: &ModRecord,
+    tier_csd: Option<&ModDisplayInfo>,
+    family_en: &str,
+    family_ru: &str,
+) -> (i32, i32, String, String) {
+    let Some(first_stat) = m.stats.first() else {
+        return (0, 0, family_en.to_owned(), family_ru.to_owned());
+    };
+    if let Some((en, ru)) = curated_stat_series_labels(std::slice::from_ref(first_stat)) {
+        return (first_stat.min, first_stat.max, en.to_owned(), ru.to_owned());
+    }
+    if m.stats.len() == 1 || (m.stats.len() == 2 && is_min_max_stat_pair(&m.stats[0], &m.stats[1]))
+    {
+        return (
+            first_stat.min,
+            first_stat.max,
+            family_en.to_owned(),
+            family_ru.to_owned(),
+        );
+    }
+    let seg_en = tier_csd
+        .and_then(|d| d.template_en.split(" / ").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let seg_ru = tier_csd
+        .and_then(|d| d.template_ru.split(" / ").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let humanized = humanize_stat_id(&first_stat.stat_id);
+    let en = seg_en.map_or_else(|| humanized.clone(), str::to_owned);
+    let ru = seg_ru.or(seg_en).map_or(humanized, str::to_owned);
+    (first_stat.min, first_stat.max, en, ru)
+}
+
+fn fallback_tier_stat_text(label: &str, roll_summary: &str) -> String {
+    if roll_summary.is_empty() {
+        label.to_owned()
+    } else if label.contains('#') {
+        format!("{label} ({roll_summary})")
+    } else {
+        format!("{label}: {roll_summary}")
+    }
+}
+
+fn format_permyriad_scalar(raw: i32) -> String {
+    let neg = raw < 0;
+    let abs = raw.unsigned_abs();
+    let whole = abs / 100;
+    let frac = abs % 100;
+    let sign = if neg { "-" } else { "" };
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else if frac.is_multiple_of(10) {
+        format!("{sign}{whole}.{}", frac / 10)
+    } else {
+        format!("{sign}{whole}.{frac:02}")
+    }
+}
+
+fn is_flag_like_stat(s: &ModStatBound) -> bool {
+    (s.min == 0 && s.max == 0)
+        || s.stat_id.contains("passive_hash")
+        || s.stat_id.contains("guaranteed_pick")
+        || s.stat_id.ends_with("_flag")
+}
+
+fn format_single_stat_bound(s: &ModStatBound) -> String {
+    let (lo, hi) = if s.min <= s.max {
+        (s.min, s.max)
+    } else {
+        (s.max, s.min)
+    };
+    let is_permyriad = s.stat_id.contains("permyriad");
+    let unit = if is_permyriad
+        || s.stat_id.ends_with("+%")
+        || s.stat_id.ends_with("-%")
+        || s.stat_id.ends_with("_%")
+    {
+        "%"
+    } else {
+        ""
+    };
+    let (lo_s, hi_s) = if is_permyriad {
+        (format_permyriad_scalar(lo), format_permyriad_scalar(hi))
+    } else {
+        (lo.to_string(), hi.to_string())
+    };
+    if lo < 0 {
+        if lo == hi {
+            format!("{lo_s}{unit}")
+        } else {
+            format!("{lo_s}…{hi_s}{unit}")
+        }
+    } else {
+        let prefix = if s.stat_id.ends_with("_+") { "+" } else { "" };
+        if lo == hi {
+            format!("{prefix}{lo_s}{unit}")
+        } else {
+            format!("{prefix}{lo_s}–{hi_s}{unit}")
         }
     }
-    if let Some(&first) = ids.first() {
-        let known: Option<(&str, &str)> = match first {
-            "wand_mod_all_spell_damage_+%_final"
-            | "staff_mod_all_spell_damage_+%_final"
-            | "foci_mod_all_spell_damage_+%_final" => {
-                Some(("More Spell Damage", "Больше урона от чар"))
-            }
-            "abyss_mod_spell_damage_+%_final_with_spells_that_cost_life" => Some((
-                "More Damage with Life-Cost Spells",
-                "Больше урона чар, расходующих здоровье",
-            )),
-            "abyss_mod_damage_+%_final_with_invocated_spells" => Some((
-                "More Triggered Spell Damage",
-                "Больше урона от чар при срабатывании",
-            )),
-            "abyss_mod_spell_damage_+%_final_while_wielding_melee_weapon" => Some((
-                "More Spell Damage while Wielding Melee Weapon",
-                "Больше урона от чар с оружием ближнего боя",
-            )),
-            "curse_effect_+%" => Some(("Increased Curse Magnitude", "Усиление эффекта проклятий")),
-            "withered_magnitude_+%_legacy" | "withered_magnitude_+%" => {
-                Some(("Increased Withered Magnitude", "Усиление эффекта Увядания"))
-            }
-            "decay_inflicted_+%" => Some(("Increased Decay Damage", "Увеличение урона Распада")),
-            "damage_over_time_+%" => Some((
-                "Increased Damage over Time",
-                "Увеличение постепенного урона",
-            )),
-            "base_damaging_ailment_effect_+%" => Some((
-                "Increased Damaging Ailment Magnitude",
-                "Усиление эффекта наносящих урон состояний",
-            )),
-            "spell_skills_fire_2_additional_projectiles_final_chance_%" => Some((
-                "Chance for Spells to Fire 2 Additional Projectiles",
-                "Шанс чар выпустить 2 доп. снаряда",
-            )),
-            "chance_to_gain_1_more_power_charge_%" => Some((
-                "Chance to Gain an Additional Power Charge",
-                "Шанс получить доп. заряд энергии",
-            )),
-            "chance_to_gain_1_more_frenzy_charge_%" => Some((
-                "Chance to Gain an Additional Frenzy Charge",
-                "Шанс получить доп. заряд ярости",
-            )),
-            "chance_to_gain_1_more_endurance_charge_%" => Some((
-                "Chance to Gain an Additional Endurance Charge",
-                "Шанс получить доп. заряд выносливости",
-            )),
-            "maximum_darkness" => Some(("Maximum Darkness", "Максимум Тьмы")),
-            "shapeshift_form_stats_effect_+%" => Some((
-                "Increased Shapeshift Form Effect",
-                "Усиление эффектов смены облика",
-            )),
-            "impale_magnitude_+%" => {
-                Some(("Increased Impale Magnitude", "Усиление эффекта Прокола"))
-            }
-            "additional_spell_casting_totems_allowed" => {
-                Some(("+Maximum Spell Totems", "+Максимум тотемов чар"))
-            }
-            "additional_melee_attacking_totems_allowed" => {
-                Some(("+Maximum Melee Totems", "+Максимум тотемов ближнего боя"))
-            }
-            "add_%_maximum_energy_shield_to_stun_threshold" => Some((
-                "Energy Shield Added to Stun Threshold",
-                "Энергетический щит к порогу оглушения",
-            )),
-            "add_%_maximum_energy_shield_to_ailment_threshold" => Some((
-                "Energy Shield Added to Ailment Threshold",
-                "Энергетический щит к порогу состояний",
-            )),
-            "base_culling_strike_threshold_+%" => Some((
-                "Increased Culling Strike Threshold",
-                "Увеличение порога добивания",
-            )),
-            "hit_damage_pin_multiplier_+%" => {
-                Some(("Increased Pin Buildup", "Накопление пригвождения"))
-            }
-            "gain_X_glory_when_an_enemy_is_killed" => {
-                Some(("Glory Gained on Kill", "Слава при убийстве врага"))
-            }
-            "spell_damage_+%" => Some(("Increased Spell Damage", "Увеличение урона от чар")),
-            "spell_damage_+%_with_spells_that_cost_life" => Some((
-                "Increased Damage with Life-Cost Spells",
-                "Урон чар, расходующих здоровье",
-            )),
-            "spell_physical_damage_+%" => Some((
-                "Increased Physical Spell Damage",
-                "Увеличение урона от физ. чар",
-            )),
-            "lightning_damage_+%" => {
-                Some(("Increased Lightning Damage", "Увеличение урона от молнии"))
-            }
-            "cold_damage_+%" => Some(("Increased Cold Damage", "Увеличение урона от холода")),
-            "fire_damage_+%" => Some(("Increased Fire Damage", "Увеличение урона от огня")),
-            "chaos_damage_+%" => Some(("Increased Chaos Damage", "Увеличение урона от хаоса")),
-            "physical_damage_+%" | "local_physical_damage_+%" => {
-                Some(("Increased Physical Damage", "Увеличение физического урона"))
-            }
-            "elemental_damage_+%" => {
-                Some(("Increased Elemental Damage", "Увеличение урона от стихий"))
-            }
-            "minion_damage_+%" => {
-                Some(("Increased Minion Damage", "Увеличение урона приспешников"))
-            }
-            "invocation_spell_damage_+%" => {
-                Some(("Triggered Spell Damage", "Урон от чар при срабатывании"))
-            }
-            "base_maximum_mana" => Some(("Maximum Mana", "Максимум маны")),
-            "base_maximum_ward" => Some(("Maximum Runic Ward", "Максимум рунической Опеки")),
-            "spell_skill_gem_level_+" => {
-                Some(("+Level of all Spell Skills", "+Уровень всех умений чар"))
-            }
-            "lightning_spell_skill_gem_level_+" => Some((
-                "+Level of all Lightning Spell Skills",
-                "+Уровень всех умений чар молнии",
-            )),
-            "cold_spell_skill_gem_level_+" => Some((
-                "+Level of all Cold Spell Skills",
-                "+Уровень всех умений чар холода",
-            )),
-            "fire_spell_skill_gem_level_+" => Some((
-                "+Level of all Fire Spell Skills",
-                "+Уровень всех умений чар огня",
-            )),
-            "chaos_spell_skill_gem_level_+" => Some((
-                "+Level of all Chaos Spell Skills",
-                "+Уровень всех умений чар хаоса",
-            )),
-            "physical_spell_skill_gem_level_+" => Some((
-                "+Level of all Physical Spell Skills",
-                "+Уровень всех умений физ. чар",
-            )),
-            "base_cast_speed_+%" => Some(("Increased Cast Speed", "Скорость сотворения чар")),
-            "cast_speed_+%_while_on_full_mana" => Some((
-                "Increased Cast Speed on Full Mana",
-                "Скорость чар при полной мане",
-            )),
-            "cast_speed_+%_per_num_unique_spells_cast_recently" => Some((
-                "Cast Speed per Different Spell Cast Recently",
-                "Скорость чар за разные недавние чары",
-            )),
-            "spell_critical_strike_chance_+%" => {
-                Some(("Spell Critical Hit Chance", "Шанс крит. удара чарами"))
-            }
-            "spell_critical_strike_damage_+%" | "base_spell_critical_strike_multiplier_+" => {
-                Some(("Spell Critical Damage Bonus", "Бонус крит. урона чарами"))
-            }
-            "local_critical_strike_chance" => {
-                Some(("Critical Hit Chance", "Шанс критического удара"))
-            }
-            "local_critical_strike_multiplier_+" => {
-                Some(("Critical Damage Bonus", "Бонус критического урона"))
-            }
-            "mana_regeneration_rate_+%" => {
-                Some(("Mana Regeneration Rate", "Скорость регенерации маны"))
-            }
-            "base_mana_gained_on_enemy_death" => {
-                Some(("Mana Gained on Kill", "Мана при убийстве врага"))
-            }
-            "base_life_gained_on_enemy_death" => {
-                Some(("Life Gained on Kill", "Здоровье при убийстве врага"))
-            }
-            "local_life_gain_per_target" => Some(("Life Gained on Hit", "Здоровье при попадании")),
-            "base_mana_cost_efficiency_+%" => {
-                Some(("Mana Cost Efficiency", "Эффективность затрат маны"))
-            }
-            "base_skill_cost_efficiency_+%" => {
-                Some(("Skill Cost Efficiency", "Эффективность затрат умений"))
-            }
-            "base_attack_skill_cost_efficiency_+%" => {
-                Some(("Attack Skill Cost Efficiency", "Эффективность затрат атак"))
-            }
-            "base_spirit_reservation_efficiency_+%" => Some((
-                "Spirit Reservation Efficiency",
-                "Эффективность удержания духа",
-            )),
-            "base_skill_cost_life_instead_of_mana_%" | "spells_cost_life_instead_of_mana_%" => {
-                Some((
-                    "Spell Costs Converted to Life",
-                    "Часть затрат чар за счёт здоровья",
-                ))
-            }
-            "additional_intelligence" => Some(("Intelligence", "Интеллект")),
-            "additional_strength" => Some(("Strength", "Сила")),
-            "additional_dexterity" => Some(("Dexterity", "Ловкость")),
-            "additional_all_attributes" => Some(("All Attributes", "Все характеристики")),
-            "base_maximum_life" => Some(("Maximum Life", "Максимум здоровья")),
-            "base_maximum_energy_shield" | "local_energy_shield" => {
-                Some(("Maximum Energy Shield", "Максимум энергетического щита"))
-            }
-            "local_energy_shield_+%" => Some(("Increased Energy Shield", "Увеличение энерг. щита")),
-            "local_physical_damage_reduction_rating" => Some(("Armour", "Броня")),
-            "local_physical_damage_reduction_rating_+%" => {
-                Some(("Increased Armour", "Увеличение брони"))
-            }
-            "local_evasion_rating" | "base_evasion_rating" => Some(("Evasion Rating", "Уклонение")),
-            "local_evasion_rating_+%" => Some(("Increased Evasion", "Увеличение уклонения")),
-            "base_fire_damage_resistance_%" => Some(("Fire Resistance", "Сопротивление огню")),
-            "base_cold_damage_resistance_%" => Some(("Cold Resistance", "Сопротивление холоду")),
-            "base_lightning_damage_resistance_%" => {
-                Some(("Lightning Resistance", "Сопротивление молнии"))
-            }
-            "base_chaos_damage_resistance_%" => Some(("Chaos Resistance", "Сопротивление хаосу")),
-            "base_resist_all_elements_%" => {
-                Some(("All Elemental Resistances", "Сопротивление всем стихиям"))
-            }
-            "base_movement_velocity_+%" => Some(("Movement Speed", "Скорость передвижения")),
-            "base_spirit" | "local_spirit" => Some(("Spirit", "Дух")),
-            "local_spirit_+%" => Some(("Increased Spirit", "Увеличение духа")),
-            "attack_speed_+%" | "local_attack_speed_+%" => {
-                Some(("Increased Attack Speed", "Скорость атаки"))
-            }
-            "projectile_skill_gem_level_+" => {
-                Some(("+Level of Projectile Skills", "+Уровень умений снарядов"))
-            }
-            "melee_skill_gem_level_+" => {
-                Some(("+Level of Melee Skills", "+Уровень умений ближнего боя"))
-            }
-            "minion_skill_gem_level_+" => {
-                Some(("+Level of Minion Skills", "+Уровень умений приспешников"))
-            }
-            "life_regeneration_rate_per_minute_%" | "base_life_regeneration_rate_per_minute" => {
-                Some(("Life Regeneration", "Регенерация здоровья"))
-            }
-            "item_found_rarity_+%" => Some((
-                "Increased Rarity of Items Found",
-                "Редкость найденных предметов",
-            )),
-            "spell_area_of_effect_+%" => {
-                Some(("Increased Spell Area of Effect", "Область действия чар"))
-            }
-            "gain_%_damage_as_extra_lightning_damage"
-            | "non_skill_base_all_damage_%_to_gain_as_lightning" => Some((
-                "Gain % Damage as Extra Lightning",
-                "Доп. урон молнией от урона",
-            )),
-            "gain_%_damage_as_extra_cold_damage"
-            | "non_skill_base_all_damage_%_to_gain_as_cold" => {
-                Some(("Gain % Damage as Extra Cold", "Доп. урон холодом от урона"))
-            }
-            "non_skill_base_elemental_damage_%_to_gain_as_cold" => Some((
-                "Gain % Elemental Damage as Extra Cold",
-                "Доп. урон холодом от стихийного урона",
-            )),
-            "gain_%_damage_as_extra_fire_damage"
-            | "non_skill_base_all_damage_%_to_gain_as_fire" => {
-                Some(("Gain % Damage as Extra Fire", "Доп. урон огнём от урона"))
-            }
-            "non_skill_base_all_damage_%_to_gain_as_fire_while_missing_ward" => Some((
-                "Gain % Damage as Extra Fire (Missing Ward)",
-                "Доп. урон огнём при неполной Опеке",
-            )),
-            "gain_%_damage_as_extra_chaos_damage" => {
-                Some(("Gain % Damage as Extra Chaos", "Доп. урон хаосом от урона"))
-            }
-            "non_skill_base_all_damage_%_to_gain_as_physical" => {
-                Some(("Gain % Damage as Extra Physical", "Доп. физ. урон от урона"))
-            }
-            "shock_chance_+%" => Some(("Increased Chance to Shock", "Шанс наложить Шок")),
-            "ignite_chance_+%" => Some(("Increased Chance to Ignite", "Шанс поджога")),
-            "hit_damage_freeze_multiplier_+%" => {
-                Some(("Increased Freeze Buildup", "Накопление заморозки"))
-            }
-            "base_bleeding_effect_+%" => Some((
-                "Increased Bleeding Magnitude",
-                "Усиление эффекта кровотечения",
-            )),
-            "exposure_effect_+%" => Some((
-                "Increased Exposure Effect",
-                "Усиление эффекта Восприимчивости",
-            )),
-            "armour_break_amount_+%" => {
-                Some(("Increased Armour Break", "Увеличение разрушения брони"))
-            }
-            "armour_break_equal_to_%_physical_damage_dealt_on_critical_strike_with_spells" => {
-                Some((
-                    "Break Armour on Spell Critical Hit",
-                    "Разрушение брони от крит. удара чарами",
-                ))
-            }
-            "hinder_enemy_chaos_damage_taken_+%" => Some((
-                "Hindered Enemies Take More Chaos Damage",
-                "Скованные враги получают больше урона хаосом",
-            )),
-            "hinder_enemy_elemental_damage_taken_+%" => Some((
-                "Hindered Enemies Take More Elemental Damage",
-                "Скованные враги получают больше урона стихиями",
-            )),
-            "hinder_enemy_physical_damage_taken_+%" => Some((
-                "Hindered Enemies Take More Physical Damage",
-                "Скованные враги получают больше физ. урона",
-            )),
-            "local_lightning_penetration_%" => {
-                Some(("Lightning Penetration", "Пробивание сопротивления молнии"))
-            }
-            "local_cold_penetration_%" => {
-                Some(("Cold Penetration", "Пробивание сопротивления холоду"))
-            }
-            "local_fire_penetration_%" => {
-                Some(("Fire Penetration", "Пробивание сопротивления огню"))
-            }
-            "additional_maximum_infusion_stacks" => {
-                Some(("Maximum Infusion Stacks", "Максимум зарядов Насыщения"))
-            }
-            "elemental_skill_limit_+" => {
-                Some(("Additional Elemental Skill Limit", "+Лимит умений стихий"))
-            }
-            "local_socketed_items_effect_+%" => Some((
-                "Increased Effect of Socketed Runes",
-                "Усиление эффекта вставленных рун",
-            )),
-            "light_radius_+%" => Some(("Increased Light Radius", "Радиус обзора")),
-            "local_accuracy_rating" => Some(("Accuracy Rating", "Меткость")),
-            "local_attribute_requirements_+%" => Some((
-                "Reduced Attribute Requirements",
-                "Снижение требований к характеристикам",
-            )),
-            "local_base_stun_duration_+%" => {
-                Some(("Increased Stun Duration", "Длительность оглушения"))
-            }
-            "local_hit_damage_stun_multiplier_+%" => {
-                Some(("Increased Stun Buildup", "Накопление оглушения"))
-            }
-            "local_life_leech_from_physical_damage_permyriad" => Some((
-                "Physical Damage Leeched as Life",
-                "Похищение здоровья от физ. урона",
-            )),
-            "local_mana_leech_from_physical_damage_permyriad" => Some((
-                "Physical Damage Leeched as Mana",
-                "Похищение маны от физ. урона",
-            )),
-            _ => None,
-        };
-        if let Some((en, ru)) = known {
-            return (en.to_owned(), ru.to_owned());
-        }
-        let pretty = humanize_stat_id(first);
-        let clean_en = fallback_en.trim();
-        let clean_ru = clean_ggg_ru_text(fallback_ru);
-        let en = if clean_en.is_empty() {
-            pretty.clone()
-        } else {
-            format!("{pretty} ({clean_en})")
-        };
-        let ru = if clean_ru.is_empty() {
-            pretty
-        } else {
-            clean_ru
-        };
-        return (en, ru);
-    }
-    let clean_ru = clean_ggg_ru_text(fallback_ru);
-    (
-        fallback_en.trim().to_owned(),
-        if clean_ru.is_empty() {
-            fallback_en.trim().to_owned()
-        } else {
-            clean_ru
-        },
-    )
 }
 
 fn format_roll_summary(stats: &[ModStatBound]) -> String {
-    stats
-        .iter()
-        .map(|s| {
-            let range = if s.min == s.max {
-                format!("{}", s.min)
-            } else {
-                format!("{}–{}", s.min, s.max)
-            };
-            if s.stat_id.ends_with("+%") {
-                format!("{range}%")
-            } else if s.stat_id.ends_with("_+") {
-                format!("+{range}")
-            } else {
-                range
+    let mut parts: Vec<String> = Vec::with_capacity(stats.len());
+    let mut i = 0;
+    while i < stats.len() {
+        let s = &stats[i];
+        if is_flag_like_stat(s) {
+            i += 1;
+            continue;
+        }
+        if i + 1 < stats.len()
+            && is_min_max_stat_pair(s, &stats[i + 1])
+            && !is_flag_like_stat(&stats[i + 1])
+        {
+            let a = format_single_stat_bound(s);
+            let b = format_single_stat_bound(&stats[i + 1]);
+            parts.push(format!("{a} → {b}"));
+            i += 2;
+        } else {
+            parts.push(format_single_stat_bound(s));
+            i += 1;
+        }
+    }
+    parts.join(" / ")
+}
+
+fn humanize_camel_family(raw: &str) -> String {
+    let stem = raw.split(':').next().unwrap_or(raw).trim();
+    if stem.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(stem.len() + 8);
+    let mut prev_lower = false;
+    for ch in stem.chars() {
+        if ch == '_' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" / ")
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+    }
+    out
+}
+
+fn group_colliding_indices(
+    families: &[WandModFamilyDto],
+    indices: &[usize],
+    use_ru: bool,
+) -> Vec<Vec<usize>> {
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for &i in indices {
+        let key = if use_ru {
+            families[i].label_ru.to_lowercase()
+        } else {
+            families[i].label_en.to_lowercase()
+        };
+        map.entry(key).or_default().push(i);
+    }
+    map.into_values().filter(|g| g.len() > 1).collect()
+}
+
+fn disambiguate_colliding_family_labels(families: &mut [WandModFamilyDto]) {
+    for use_ru in [false, true] {
+        let mut buckets: HashMap<(u8, String), Vec<usize>> = HashMap::new();
+        for (idx, fam) in families.iter().enumerate() {
+            let slot_ord = u8::from(fam.slot != AffixSlot::Prefix);
+            let key_label = if use_ru {
+                fam.label_ru.to_lowercase()
+            } else {
+                fam.label_en.to_lowercase()
+            };
+            buckets.entry((slot_ord, key_label)).or_default().push(idx);
+        }
+
+        for indices in buckets.into_values().filter(|g| g.len() > 1) {
+            let all_desecrated = indices.iter().all(|&i| families[i].is_desecrated);
+            let all_essence = indices.iter().all(|&i| {
+                !families[i].tiers.is_empty() && families[i].tiers.iter().all(|t| t.is_essence_only)
+            });
+            for &i in &indices {
+                let fam = &mut families[i];
+                let is_essence_fam =
+                    !fam.tiers.is_empty() && fam.tiers.iter().all(|t| t.is_essence_only);
+                let suffix = if fam.is_desecrated && !all_desecrated {
+                    Some(if use_ru {
+                        "Осквернённый"
+                    } else {
+                        "Desecrated"
+                    })
+                } else if is_essence_fam && !all_essence {
+                    Some(if use_ru {
+                        "Сущность"
+                    } else {
+                        "Essence"
+                    })
+                } else {
+                    None
+                };
+                if let Some(tag) = suffix {
+                    let target = if use_ru {
+                        &mut fam.label_ru
+                    } else {
+                        &mut fam.label_en
+                    };
+                    let _ = write!(target, " ({tag})");
+                }
+            }
+
+            for sub in group_colliding_indices(families, &indices, use_ru) {
+                for &i in &sub {
+                    let hint = humanize_camel_family(&families[i].family_key);
+                    let mg = families[i].mod_group;
+                    let target = if use_ru {
+                        &mut families[i].label_ru
+                    } else {
+                        &mut families[i].label_en
+                    };
+                    if hint.is_empty() {
+                        let _ = write!(target, " (#{mg})");
+                    } else {
+                        let _ = write!(target, " ({hint})");
+                    }
+                }
+                for dup in group_colliding_indices(families, &sub, use_ru) {
+                    for &i in &dup {
+                        let mg = families[i].mod_group;
+                        let target = if use_ru {
+                            &mut families[i].label_ru
+                        } else {
+                            &mut families[i].label_en
+                        };
+                        let _ = write!(target, " (#{mg})");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` if `b` is a craftable (non-unique-only) `PoE` 2 Wand base item.
@@ -2234,15 +2539,8 @@ pub fn build_item_catalog_dto(
         let mod_group = next_mod_group;
         next_mod_group = next_mod_group.saturating_add(1);
 
-        // Sort descending so Tier 1 = strongest mod in series.
-        mods.sort_by(|a, b| {
-            let a_max = a.stats.first().map_or(0, |s| s.max);
-            let b_max = b.stats.first().map_or(0, |s| s.max);
-            b_max
-                .cmp(&a_max)
-                .then_with(|| b.level.cmp(&a.level))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        // Sort strongest-first (`Tier 1` at index 0) using sign-aware and min-max-aware ordering.
+        sort_series_best_first(&mut mods);
 
         let slot = if slot_ord == 0 {
             AffixSlot::Prefix
@@ -2250,8 +2548,7 @@ pub fn build_item_catalog_dto(
             AffixSlot::Suffix
         };
         let rep = mods[0];
-        let rep_ru = rep.name_ru.as_deref().unwrap_or(&rep.name_en);
-        let (label_en, label_ru) = stat_series_labels(&rep.stats, &rep.name_en, rep_ru);
+        let (label_en, label_ru) = resolve_family_labels(&mods, catalog);
 
         let mut all_tags: Vec<String> = Vec::new();
         let mut seen_tags: HashSet<&str> = HashSet::new();
@@ -2359,16 +2656,39 @@ pub fn build_item_catalog_dto(
                 .map(clean_ggg_ru_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| m.name_en.clone());
+            let tier_csd = catalog
+                .mod_descriptions
+                .get(&m.id)
+                .filter(|info| !info.is_fallback);
             let (primary_roll_min, primary_roll_max, primary_stat_label_en, primary_stat_label_ru) =
-                if let Some(first_stat) = m.stats.first() {
-                    let (en, ru) = stat_series_labels(
-                        std::slice::from_ref(first_stat),
-                        &m.name_en,
-                        &clean_mod_ru,
-                    );
-                    (first_stat.min, first_stat.max, en, ru)
+                resolve_primary_stat_labels(m, tier_csd, &label_en, &label_ru);
+            let (roll_summary, stat_text_en, stat_text_ru, stats_display) =
+                if let Some(info) = tier_csd {
+                    let text_en = if info.text_en.trim().is_empty() {
+                        fallback_tier_stat_text(&label_en, &info.roll_summary)
+                    } else {
+                        info.text_en.clone()
+                    };
+                    let text_ru = if info.text_ru.trim().is_empty() {
+                        if info.text_en.trim().is_empty() {
+                            fallback_tier_stat_text(&label_ru, &info.roll_summary)
+                        } else {
+                            info.text_en.clone()
+                        }
+                    } else {
+                        info.text_ru.clone()
+                    };
+                    (
+                        info.roll_summary.clone(),
+                        text_en,
+                        text_ru,
+                        info.stats_display.clone(),
+                    )
                 } else {
-                    (0, 0, label_en.clone(), label_ru.clone())
+                    let summary = format_roll_summary(&m.stats);
+                    let text_en = fallback_tier_stat_text(&label_en, &summary);
+                    let text_ru = fallback_tier_stat_text(&label_ru, &summary);
+                    (summary, text_en, text_ru, Vec::new())
                 };
             tiers.push(WandModTierDto {
                 tier: tier_num,
@@ -2377,7 +2697,7 @@ pub fn build_item_catalog_dto(
                 name_ru: clean_mod_ru,
                 ilvl_req,
                 stats: m.stats.clone(),
-                roll_summary: format_roll_summary(&m.stats),
+                roll_summary,
                 weight,
                 weight_source: source,
                 weight_confidence: confidence,
@@ -2395,6 +2715,9 @@ pub fn build_item_catalog_dto(
                 primary_roll_max,
                 primary_stat_label_ru,
                 primary_stat_label_en,
+                stat_text_en,
+                stat_text_ru,
+                stats_display,
                 compatible_base_ids: tier_compatible_base_ids,
             });
         }
@@ -2423,6 +2746,8 @@ pub fn build_item_catalog_dto(
             tiers,
         });
     }
+
+    disambiguate_colliding_family_labels(&mut families);
 
     let currencies = build_currency_dtos(catalog, prices, data_dir);
 
@@ -2569,6 +2894,29 @@ fn build_currency_dtos(
             price_div,
             price_status,
         });
+    }
+
+    // Older snapshots lack the new materials. Keep quoted upgrades visible to validation.
+    for class in ["Wand", "Belt", "Ring"] {
+        for currency in CraftCurrency::FORGEMARKS {
+            let slug = craft_currency_slug_for_class(currency, class);
+            if !seen_ids.contains(slug)
+                && let Some(entry) = prices.find_entry(slug)
+            {
+                let (price_ex, price_div, price_status) = resolve_quote(slug, &entry.name);
+                out.push(CatalogCurrencyDto {
+                    id: slug.to_owned(),
+                    base_item_id: String::new(),
+                    name_en: entry.name.clone(),
+                    name_ru: entry.name.clone(),
+                    category: "Forgemark".to_owned(),
+                    icon_file: None,
+                    price_ex,
+                    price_div,
+                    price_status,
+                });
+            }
+        }
     }
 
     // Ensure `Astrid's Creativity` rune (`Runes` category) is always exposed in Wallet / UI DTOs.
@@ -2842,6 +3190,14 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         } else {
             break;
         }
+    }
+    if let Some((currency, _)) = CraftCurrency::parse_forgemark_action_id(action_id) {
+        push_slug_icon(
+            &mut out,
+            currency_icons,
+            craft_currency_slug_for_class(currency, item_class_id),
+        );
+        return out;
     }
     if action_id.starts_with("buy_")
         || matches!(
@@ -3281,6 +3637,12 @@ pub fn market_to_price_table_for_class(
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(div_rate),
         fracturing: get(&["fracturing-orb"], def.fracturing),
+        forgemarks: CraftCurrency::FORGEMARKS.map(|currency| {
+            get(
+                &[craft_currency_slug_for_class(currency, item_class_id)],
+                0.0,
+            )
+        }),
         omen_sinistral_exalt: get(&["omen-of-sinistral-exaltation"], def.omen_sinistral_exalt),
         omen_dextral_exalt: get(&["omen-of-dextral-exaltation"], def.omen_dextral_exalt),
         omen_greater_exalt: get(&["omen-of-greater-exaltation"], def.omen_greater_exalt),
@@ -3405,6 +3767,10 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
         CraftCurrency::Annul => "orb-of-annulment",
         CraftCurrency::Divine => "divine-orb",
         CraftCurrency::Fracturing => "fracturing-orb",
+        CraftCurrency::Forgemark
+        | CraftCurrency::GreaterForgemark
+        | CraftCurrency::PerfectForgemark
+        | CraftCurrency::UpgradingForgemark => craft_currency_slug_for_class(c, "Wand"),
         CraftCurrency::OmenSinistralExalt => "omen-of-sinistral-exaltation",
         CraftCurrency::OmenDextralExalt => "omen-of-dextral-exaltation",
         CraftCurrency::OmenGreaterExalt => "omen-of-greater-exaltation",
@@ -3451,6 +3817,29 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
 /// Maps `CraftCurrency` to its class-appropriate slug (resolving Jawbone / Rib / Collarbone).
 #[must_use]
 pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &'static str {
+    if let Some(i) = CraftCurrency::FORGEMARKS.iter().position(|&mark| mark == c) {
+        return match find_item_class_spec(item_class_id).map(|s| s.id) {
+            Some("Ring" | "Amulet") => [
+                "vermilion-gold",
+                "auric-gold",
+                "eternal-gold",
+                "crimson-silver",
+            ][i],
+            Some("Wand" | "Staff" | "Sceptre" | "Bow" | "Crossbow" | "Warstaff" | "Quiver") => [
+                "crimson-iron",
+                "sanguine-iron",
+                "sovereign-iron",
+                "crimson-copper",
+            ][i],
+            Some(_) => [
+                "scarlet-hide",
+                "incurable-hide",
+                "undying-hide",
+                "crimson-leather",
+            ][i],
+            None => "",
+        };
+    }
     let spec = find_item_class_spec(item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
     match c {
         CraftCurrency::AbyssalBone => spec
@@ -3611,17 +4000,21 @@ fn detect_mod_lich_target(raw_mod: &ModRecord) -> LichTarget {
     }
 }
 
+fn is_verisium_alloy_essence(ess: &poe2_data::EssenceRecord) -> bool {
+    ess.base_item_id.contains("VerisiumAlloy")
+        || ess.base_item_id.contains("Alloy")
+        || ess.name_en.to_ascii_lowercase().contains("alloy")
+}
+
 fn is_essence_replace_on_rare(ess: &poe2_data::EssenceRecord) -> bool {
     if ess.is_perfect
-        || ess.base_item_id.contains("VerisiumAlloy")
-        || ess.base_item_id.contains("Alloy")
+        || is_verisium_alloy_essence(ess)
         || ess.base_item_id.contains("CorruptedEssence")
     {
         return true;
     }
     let name_low = ess.name_en.to_ascii_lowercase();
     name_low.starts_with("perfect essence")
-        || name_low.contains("alloy")
         || matches!(
             name_low.as_str(),
             "essence of delirium"
@@ -3749,6 +4142,10 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
         else {
             continue;
         };
+        let is_alloy = is_verisium_alloy_essence(ess);
+        if (is_alloy && !req.allow_alloys) || (!is_alloy && !req.allow_essences) {
+            continue;
+        }
 
         let mut candidate_mod_ids: Vec<&str> = Vec::new();
         if let Some(ref mid) = em.mod_id {
@@ -3846,38 +4243,41 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
 
     // Ensure `Essence of the Abyss` is also emitted if present in `catalog.essences` even when its
     // placeholder mods (`EssenceAbyssPrefix`/`Suffix`) were not linked in `essence_mods`.
-    for ess in &catalog.essences {
-        let slug = normalize_currency_key(&ess.name_en);
-        if is_essence_of_the_abyss(ess, &slug) && seen_ess_targets.insert((slug.clone(), 0, 1)) {
-            let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
-                .filter(|p| p.is_finite() && *p > 0.0)
-                .or_else(|| {
-                    poe2_market::fallback_price_ex_for_currency(&slug, prices.divine_to_exalted)
-                        .or_else(|| {
-                            poe2_market::fallback_price_ex_for_currency(
-                                &ess.name_en,
-                                prices.divine_to_exalted,
-                            )
-                        })
-                })
-                .unwrap_or(120.0 * div_scale);
-            essences.push(EssenceSpec {
-                id: slug,
-                name_en: ess.name_en.clone(),
-                name_ru: ess
-                    .name_ru
-                    .as_deref()
-                    .map(clean_ggg_ru_text)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ess.name_en.clone()),
-                mode: EssenceMode::ReplaceOnRare,
-                target_mod_group: 0,
-                target_tier: 1,
-                alt_targets: Vec::new(),
-                target_roll_class: None,
-                price,
-                is_abyss_mark: true,
-            });
+    if req.allow_essences {
+        for ess in &catalog.essences {
+            let slug = normalize_currency_key(&ess.name_en);
+            if is_essence_of_the_abyss(ess, &slug) && seen_ess_targets.insert((slug.clone(), 0, 1))
+            {
+                let price = lookup_currency_price_ex(prices, &slug, &ess.name_en)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| {
+                        poe2_market::fallback_price_ex_for_currency(&slug, prices.divine_to_exalted)
+                            .or_else(|| {
+                                poe2_market::fallback_price_ex_for_currency(
+                                    &ess.name_en,
+                                    prices.divine_to_exalted,
+                                )
+                            })
+                    })
+                    .unwrap_or(120.0 * div_scale);
+                essences.push(EssenceSpec {
+                    id: slug,
+                    name_en: ess.name_en.clone(),
+                    name_ru: ess
+                        .name_ru
+                        .as_deref()
+                        .map(clean_ggg_ru_text)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| ess.name_en.clone()),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 0,
+                    target_tier: 1,
+                    alt_targets: Vec::new(),
+                    target_roll_class: None,
+                    price,
+                    is_abyss_mark: true,
+                });
+            }
         }
     }
 
@@ -3887,6 +4287,442 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
         split_families,
         roll_thresholds,
     }
+}
+
+fn is_alloy_tier(t: &WandModTierDto) -> bool {
+    t.essence_name_en
+        .as_deref()
+        .is_some_and(|name| name.to_ascii_lowercase().contains("alloy"))
+        || t.mod_id.to_ascii_lowercase().contains("alloy")
+}
+
+fn tier_has_allowed_essence_or_alloy_source(
+    t: &WandModTierDto,
+    allow_essences: bool,
+    allow_alloys: bool,
+) -> bool {
+    if !(t.is_essence_only || t.essence_name_en.is_some()) {
+        return false;
+    }
+    if is_alloy_tier(t) {
+        allow_alloys
+    } else {
+        allow_essences
+    }
+}
+
+fn family_stat_ids(fam: &WandModFamilyDto, min_tier: u8, max_tier: u8) -> Vec<&str> {
+    let rep_tier = fam
+        .tiers
+        .iter()
+        .find(|t| t.tier >= min_tier && t.tier <= max_tier && !t.stats.is_empty())
+        .or_else(|| fam.tiers.iter().find(|t| !t.stats.is_empty()));
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(t) = rep_tier {
+        for s in &t.stats {
+            let sid = s.stat_id.trim();
+            if !sid.is_empty() && !ids.contains(&sid) {
+                ids.push(sid);
+            }
+        }
+    }
+    if ids.is_empty() {
+        for sid in fam.primary_stat_id.split('+').map(str::trim) {
+            if !sid.is_empty() && !ids.contains(&sid) {
+                ids.push(sid);
+            }
+        }
+    }
+    ids
+}
+
+fn stat_bounds_for_range(
+    fam: &WandModFamilyDto,
+    min_tier: u8,
+    max_tier: u8,
+    stat_idx_or_id: Result<usize, &str>,
+) -> Vec<(i32, i32)> {
+    fam.tiers
+        .iter()
+        .filter(|t| t.tier >= min_tier && t.tier <= max_tier)
+        .filter_map(|t| match stat_idx_or_id {
+            Ok(idx) => t.stats.get(idx),
+            Err(sid) => t.stats.iter().find(|s| s.stat_id.trim() == sid),
+        })
+        .map(|s| (s.min.min(s.max), s.min.max(s.max)))
+        .collect()
+}
+
+fn is_negative_bound_series(bounds: &[(i32, i32)]) -> bool {
+    !bounds.is_empty() && bounds.iter().all(|&(lo, hi)| lo < 0 && hi <= 0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn find_essence_equivalents_for_req(
+    r: &SolveModReqInput,
+    dto: &WandCatalogDto,
+    allow_essences: bool,
+    allow_alloys: bool,
+) -> Vec<SolveModReqInput> {
+    const ABYSS_MARK_STAT: &str = "essence_abyss_guaranteed_pick";
+    if !r.allow_essence_equivalents || (!allow_essences && !allow_alloys) {
+        return Vec::new();
+    }
+    let Some(target_fam) = dto.families.iter().find(|f| f.mod_group == r.mod_group) else {
+        return Vec::new();
+    };
+    let min_t = r.min_tier.max(1);
+    let max_t = r.max_tier.max(min_t);
+    let target_stat_ids = family_stat_ids(target_fam, min_t, max_t);
+    if target_stat_ids.is_empty() || target_stat_ids.contains(&ABYSS_MARK_STAT) {
+        return Vec::new();
+    }
+
+    let primary_bounds = stat_bounds_for_range(target_fam, min_t, max_t, Ok(0));
+    let primary_is_neg = is_negative_bound_series(&primary_bounds);
+    let primary_limit: Option<i32> = r.min_roll_value.or_else(|| {
+        if primary_is_neg {
+            // More negative reduction is stronger (e.g. -25..-23 > -7..-5); worst acceptable is max(hi).
+            primary_bounds.iter().map(|&(_, hi)| hi).max()
+        } else {
+            primary_bounds.iter().map(|&(lo, _)| lo).min()
+        }
+    });
+
+    let secondary_limits: Vec<(bool, Option<i32>)> = target_stat_ids[1..]
+        .iter()
+        .map(|&sid| {
+            let b = stat_bounds_for_range(target_fam, min_t, max_t, Err(sid));
+            let is_neg = is_negative_bound_series(&b);
+            let lim = if is_neg {
+                b.iter().map(|&(_, hi)| hi).max()
+            } else {
+                b.iter().map(|&(lo, _)| lo).min()
+            };
+            (is_neg, lim)
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for cand in &dto.families {
+        if cand.slot != target_fam.slot || cand.mod_group == target_fam.mod_group {
+            continue;
+        }
+        if cand
+            .primary_stat_id
+            .split('+')
+            .any(|s| s.trim() == ABYSS_MARK_STAT)
+        {
+            continue;
+        }
+
+        let mut qualifying: Vec<(u8, bool)> = Vec::new();
+        for ct in &cand.tiers {
+            if !tier_has_allowed_essence_or_alloy_source(ct, allow_essences, allow_alloys) {
+                continue;
+            }
+            if ct.stats.iter().any(|s| s.stat_id.trim() == ABYSS_MARK_STAT) {
+                continue;
+            }
+            if ct.stats.is_empty() {
+                let fallback_ids: Vec<&str> = cand
+                    .primary_stat_id
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let exact_match = !fallback_ids.is_empty()
+                    && target_stat_ids
+                        .iter()
+                        .all(|tid| fallback_ids.iter().any(|cid| cid == tid));
+                if exact_match && r.min_roll_value.is_none() && primary_limit.is_none() {
+                    qualifying.push((ct.tier.max(1), true));
+                }
+                continue;
+            }
+            let Some((primary_idx, primary_stat)) = ct
+                .stats
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.stat_id.trim() == target_stat_ids[0])
+            else {
+                continue;
+            };
+            let cand_lo = primary_stat.min.min(primary_stat.max);
+            let cand_hi = primary_stat.min.max(primary_stat.max);
+            if let Some(v) = r.min_roll_value {
+                if primary_is_neg {
+                    if primary_idx == 0 {
+                        if cand_lo > v {
+                            continue;
+                        }
+                    } else if cand_hi > v {
+                        continue;
+                    }
+                } else if primary_idx == 0 {
+                    if cand_hi < v {
+                        continue;
+                    }
+                } else if cand_lo < v {
+                    continue;
+                }
+            } else if let Some(limit) = primary_limit {
+                if primary_is_neg {
+                    if cand_lo > limit {
+                        continue;
+                    }
+                } else if cand_hi < limit {
+                    continue;
+                }
+            }
+            let secondary_ok = target_stat_ids[1..].iter().enumerate().all(|(k, &sid)| {
+                let Some(st) = ct.stats.iter().find(|s| s.stat_id.trim() == sid) else {
+                    return false;
+                };
+                let (sec_neg, sec_limit) = secondary_limits[k];
+                sec_limit.is_none_or(|lim| {
+                    if sec_neg {
+                        st.min.min(st.max) <= lim
+                    } else {
+                        st.min.max(st.max) >= lim
+                    }
+                })
+            });
+            if !secondary_ok {
+                continue;
+            }
+            qualifying.push((ct.tier.max(1), primary_idx == 0));
+        }
+
+        if qualifying.is_empty() {
+            continue;
+        }
+        qualifying.sort_unstable_by_key(|&(t, _)| t);
+        qualifying.dedup_by_key(|(t, _)| *t);
+
+        let mut run: Option<(u8, u8, bool)> = None;
+        for (tier, is_primary) in qualifying {
+            match run {
+                Some((lo, hi, p)) if tier == hi.saturating_add(1) && is_primary == p => {
+                    run = Some((lo, tier, p));
+                }
+                Some((lo, hi, p)) => {
+                    out.push(SolveModReqInput {
+                        mod_group: cand.mod_group,
+                        min_tier: lo,
+                        max_tier: hi,
+                        min_roll_value: if p { r.min_roll_value } else { None },
+                        allow_essence_equivalents: false,
+                    });
+                    run = Some((tier, tier, is_primary));
+                }
+                None => {
+                    run = Some((tier, tier, is_primary));
+                }
+            }
+        }
+        if let Some((lo, hi, p)) = run {
+            out.push(SolveModReqInput {
+                mod_group: cand.mod_group,
+                min_tier: lo,
+                max_tier: hi,
+                min_roll_value: if p { r.min_roll_value } else { None },
+                allow_essence_equivalents: false,
+            });
+        }
+    }
+    out
+}
+
+fn excl_groups_for_mod_group(dto: &WandCatalogDto, mod_group: u16) -> Vec<u16> {
+    dto.families
+        .iter()
+        .find(|f| f.mod_group == mod_group)
+        .map_or_else(|| vec![mod_group], exclusion_groups_of)
+}
+
+fn exclusion_groups_overlap(a: &[u16], b: &[u16]) -> bool {
+    a.iter().any(|eg| b.contains(eg))
+}
+
+/// Expands per-target `allow_essence_equivalents` flags into equivalent Essence/Alloy family
+/// alternatives inside `K-of-N` groups (moving expanded `required` items into new `K=1` groups
+/// and appending equivalents into existing groups), deduplicated by requirement range.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn expand_essence_equivalent_reqs(
+    required: &[SolveModReqInput],
+    groups: &[SolveGroupReqInput],
+    dto: &WandCatalogDto,
+    allow_essences: bool,
+    allow_alloys: bool,
+) -> (Vec<SolveModReqInput>, Vec<SolveGroupReqInput>) {
+    let mut out_required = Vec::with_capacity(required.len());
+    let mut out_groups = Vec::with_capacity(groups.len());
+
+    for g in groups {
+        let orig_mgs: HashSet<u16> = g.requirements.iter().map(|r| r.mod_group).collect();
+        let mut seen_reqs: HashSet<(u16, u8, u8, Option<i32>)> = g
+            .requirements
+            .iter()
+            .map(|r| (r.mod_group, r.min_tier, r.max_tier, r.min_roll_value))
+            .collect();
+        let mut reqs = Vec::with_capacity(g.requirements.len());
+        let is_multi_k = g.required_count >= 2;
+        for r in &g.requirements {
+            let mut base = r.clone();
+            base.allow_essence_equivalents = false;
+            reqs.push(base);
+            if r.allow_essence_equivalents {
+                let mut clique_excls: Vec<Vec<u16>> = if is_multi_k {
+                    vec![excl_groups_for_mod_group(dto, r.mod_group)]
+                } else {
+                    Vec::new()
+                };
+                for eq in find_essence_equivalents_for_req(r, dto, allow_essences, allow_alloys) {
+                    if orig_mgs.contains(&eq.mod_group) {
+                        continue;
+                    }
+                    if is_multi_k {
+                        let cand_excl = excl_groups_for_mod_group(dto, eq.mod_group);
+                        if !clique_excls
+                            .iter()
+                            .all(|ex| exclusion_groups_overlap(ex, &cand_excl))
+                        {
+                            continue;
+                        }
+                        if seen_reqs.insert((
+                            eq.mod_group,
+                            eq.min_tier,
+                            eq.max_tier,
+                            eq.min_roll_value,
+                        )) {
+                            clique_excls.push(cand_excl);
+                            reqs.push(eq);
+                        }
+                    } else if seen_reqs.insert((
+                        eq.mod_group,
+                        eq.min_tier,
+                        eq.max_tier,
+                        eq.min_roll_value,
+                    )) {
+                        reqs.push(eq);
+                    }
+                }
+            }
+        }
+        out_groups.push(SolveGroupReqInput {
+            required_count: g.required_count,
+            requirements: reqs,
+        });
+    }
+
+    // Merge duplicate `mod_group` entries in `required` BEFORE expansion so intersecting ranges
+    // and merged flags are respected; keep contradictory duplicates (`lo > hi`) unexpanded in
+    // `out_required` so goal validation rejects them directly.
+    let mut merged_req: Vec<SolveModReqInput> = Vec::with_capacity(required.len());
+    let mut contradictory_mgs: HashSet<u16> = HashSet::new();
+    for r in required {
+        if contradictory_mgs.contains(&r.mod_group) {
+            continue;
+        }
+        let min_t = r.min_tier.max(1);
+        let max_t = r.max_tier.max(min_t);
+        if let Some(existing) = merged_req.iter_mut().find(|m| m.mod_group == r.mod_group) {
+            let lo = existing.min_tier.max(min_t);
+            let hi = existing.max_tier.min(max_t);
+            if lo > hi {
+                contradictory_mgs.insert(r.mod_group);
+                continue;
+            }
+            existing.min_tier = lo;
+            existing.max_tier = hi;
+            existing.min_roll_value = match (existing.min_roll_value, r.min_roll_value) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            existing.allow_essence_equivalents |= r.allow_essence_equivalents;
+        } else {
+            merged_req.push(SolveModReqInput {
+                mod_group: r.mod_group,
+                min_tier: min_t,
+                max_tier: max_t,
+                min_roll_value: r.min_roll_value,
+                allow_essence_equivalents: r.allow_essence_equivalents,
+            });
+        }
+    }
+
+    for r in required {
+        if contradictory_mgs.contains(&r.mod_group) {
+            let mut raw = r.clone();
+            raw.allow_essence_equivalents = false;
+            out_required.push(raw);
+        }
+    }
+
+    for r in merged_req {
+        if contradictory_mgs.contains(&r.mod_group) {
+            continue;
+        }
+        let mut base = r.clone();
+        base.allow_essence_equivalents = false;
+        if r.allow_essence_equivalents {
+            let equivs = find_essence_equivalents_for_req(&r, dto, allow_essences, allow_alloys);
+            if !equivs.is_empty() {
+                let mut seen: HashSet<(u16, u8, u8, Option<i32>)> =
+                    HashSet::with_capacity(equivs.len() + 1);
+                seen.insert((
+                    base.mod_group,
+                    base.min_tier,
+                    base.max_tier,
+                    base.min_roll_value,
+                ));
+                let mut reqs = Vec::with_capacity(equivs.len() + 1);
+                reqs.push(base);
+                for eq in equivs {
+                    if seen.insert((eq.mod_group, eq.min_tier, eq.max_tier, eq.min_roll_value)) {
+                        reqs.push(eq);
+                    }
+                }
+                out_groups.push(SolveGroupReqInput {
+                    required_count: 1,
+                    requirements: reqs,
+                });
+                continue;
+            }
+        }
+        out_required.push(base);
+    }
+
+    (out_required, out_groups)
+}
+
+pub(crate) fn expand_solve_request_equivalents<'a>(
+    req: &'a SolveRequest,
+    dto: &WandCatalogDto,
+) -> Cow<'a, SolveRequest> {
+    let needs_expand = req.required.iter().any(|r| r.allow_essence_equivalents)
+        || req
+            .groups
+            .iter()
+            .any(|g| g.requirements.iter().any(|r| r.allow_essence_equivalents));
+    if !needs_expand {
+        return Cow::Borrowed(req);
+    }
+    let (required, groups) = expand_essence_equivalent_reqs(
+        &req.required,
+        &req.groups,
+        dto,
+        req.allow_essences,
+        req.allow_alloys,
+    );
+    let mut expanded = req.clone();
+    expanded.required = required;
+    expanded.groups = groups;
+    Cow::Owned(expanded)
 }
 
 /// Builds a solver-ready [`CraftPool`] and [`CraftSolveConfig`] for one specific base ID at an
@@ -3924,7 +4760,11 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             "white_base_price_ex must be finite and non-negative".to_owned(),
         ));
     }
-    let _ = validate_global_required_structure(req, dto)?;
+    validate_raw_goal_limits(req)?;
+    let raw_req = req;
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
+    let _ = validate_global_required_structure_expanded(req, dto)?;
 
     // In Continue Craft mode (`current_item`), ALWAYS lock ilvl to the pasted item's actual ilvl.
     let effective_ilvl = req
@@ -4096,7 +4936,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             effective_ilvl,
             dto,
             &solver_families,
-            req,
+            raw_req,
             &split_families,
             &roll_thresholds,
             white_base_price_ex,
@@ -4248,11 +5088,22 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         max_states: clamped_max_states,
         max_outcomes,
         max_build_ms,
-        mc_rollouts: req.mc_rollouts.clamp(500, 30_000),
+        adaptive_mc: req.mc_rollouts == 0,
+        mc_rollouts: if req.mc_rollouts == 0 {
+            default_mc_rollouts()
+        } else {
+            req.mc_rollouts.clamp(500, 30_000)
+        },
         mc_seed: 0x5EED_CAFE_1234_5678,
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
         salvage_good_miss_ex: req.salvage_good_miss_ex.max(0.0),
         use_neural_guide: req.use_neural_guide,
+        // The UI requests a larger graph only on explicit refinement (AUTO_SEARCH_STATES).
+        recovery: if req.max_states > 32_000 {
+            poe2_solver::RecoveryMode::Refine
+        } else {
+            poe2_solver::RecoveryMode::Automatic
+        },
         ..CraftSolveConfig::default()
     };
     // The default memory guard binds first at the 256k tier (~20.6M outcomes): report it honestly.
@@ -4306,18 +5157,20 @@ fn build_sanctify_targets_for_request(
                         .iter()
                         .any(|&(mg, tier)| mg == r.mod_group && tier == dto_tier.tier)
             });
+            let hi = stat.min.max(stat.max);
             let eligible = has_essence_source
                 || solver_fam
                     .tiers
                     .iter()
                     .find(|t| t.tier == dto_tier.tier)
                     .is_some_and(|st| {
-                        st.ilvl_req <= effective_ilvl
+                        (st.ilvl_req <= effective_ilvl
                             && (st.weight > 0.0
-                                || (req.allow_desecration && st.desecration_weight > 0.0))
+                                || (req.allow_desecration && st.desecration_weight > 0.0)))
+                            || (target_min <= hi
+                                && can_upgrade_tier(req, dto, effective_ilvl, solver_fam, st))
                     });
             if eligible {
-                let hi = stat.min.max(stat.max);
                 best_allowed_max = Some(best_allowed_max.map_or(hi, |cur| cur.max(hi)));
             }
         }
@@ -4530,7 +5383,8 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
         if !has_source {
             continue;
         }
-        if !has_essence_source && stier.ilvl_req > effective_ilvl {
+        let upgrade_only = !has_essence_source && stier.ilvl_req > effective_ilvl;
+        if upgrade_only && !can_upgrade_tier(req, dto, effective_ilvl, solver_fam, stier) {
             min_needed_ilvl =
                 Some(min_needed_ilvl.map_or(stier.ilvl_req, |cur| cur.min(stier.ilvl_req)));
             continue;
@@ -4538,7 +5392,7 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
         if let Some(min_v) = r.min_roll_value
             && dto_tier.stats.first().is_some_and(|s| {
                 let hi = s.min.max(s.max);
-                min_v > hi && min_v > sanctify_max_roll(hi)
+                min_v > hi && (upgrade_only || min_v > sanctify_max_roll(hi))
             })
         {
             continue;
@@ -4584,6 +5438,39 @@ pub(crate) struct AssignedSlot {
     min_tier: u8,
     max_tier: u8,
     min_roll_value: Option<i32>,
+}
+
+fn can_upgrade_tier(
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+    ilvl: u8,
+    family: &ModFamilySpec,
+    tier: &ModTierSpec,
+) -> bool {
+    req.rule_profile == RuleProfile::Patch10
+        && req.allow_fracturing
+        && family.can_upgrade_to(tier, ilvl)
+        && !(req.keep_base
+            && req.current_item.as_ref().is_some_and(|item| {
+                item.affixes.iter().any(|a| {
+                    a.provenance == Provenance::Fractured
+                        || dto
+                            .families
+                            .iter()
+                            .find(|f| f.mod_group == a.mod_group)
+                            .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
+                            .is_some_and(WandModTierDto::is_breach)
+                })
+            }))
+        && {
+            let slug = craft_currency_slug_for_class(
+                CraftCurrency::UpgradingForgemark,
+                &dto.item_class_id,
+            );
+            dto.currencies
+                .iter()
+                .any(|c| c.id == slug && c.price_ex.is_finite() && c.price_ex > 0.0)
+        }
 }
 
 fn exclusion_groups_of(fam: &WandModFamilyDto) -> Vec<u16> {
@@ -4747,6 +5634,7 @@ fn pick_k_from_group<S: std::hash::BuildHasher>(
                 min_tier: lo,
                 max_tier: hi,
                 min_roll_value: merged_roll,
+                allow_essence_equivalents: false,
             };
             if validate_single_mod_req_on_base(
                 &merged_req,
@@ -4846,13 +5734,7 @@ fn pick_k_from_group<S: std::hash::BuildHasher>(
     false
 }
 
-/// Validates base-independent structural invariants on `req.required` (`<= 3` Prefixes,
-/// `<= 3` Suffixes, non-conflicting `exclusion_groups`, non-empty tier intersections) BEFORE
-/// checking any specific base so users always get the root structural error immediately.
-pub(crate) fn validate_global_required_structure(
-    req: &SolveRequest,
-    dto: &WandCatalogDto,
-) -> Result<(Vec<AssignedSlot>, usize, usize), AppError> {
+fn validate_raw_goal_limits(req: &SolveRequest) -> Result<(), AppError> {
     if req.required.len() > 12 {
         return Err(AppError::BadRequest(
             "too many required mod conditions (max 12)".to_owned(),
@@ -4869,6 +5751,37 @@ pub(crate) fn validate_global_required_structure(
                 "too many candidates in one K-of-N group (max 24)".to_owned(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates base-independent structural invariants on `req.required` (`<= 3` Prefixes,
+/// `<= 3` Suffixes, non-conflicting `exclusion_groups`, non-empty tier intersections) BEFORE
+/// checking any specific base so users always get the root structural error immediately.
+pub(crate) fn validate_global_required_structure(
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+) -> Result<(Vec<AssignedSlot>, usize, usize), AppError> {
+    validate_raw_goal_limits(req)?;
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    validate_global_required_structure_expanded(&expanded_req, dto)
+}
+
+fn validate_global_required_structure_expanded(
+    req: &SolveRequest,
+    dto: &WandCatalogDto,
+) -> Result<(Vec<AssignedSlot>, usize, usize), AppError> {
+    if req.required.len() > 12 {
+        return Err(AppError::BadRequest(
+            "too many required mod conditions (max 12)".to_owned(),
+        ));
+    }
+    if req.groups.len() > 20 {
+        return Err(AppError::BadRequest(
+            "too many K-of-N groups (max 20)".to_owned(),
+        ));
+    }
+    for g in &req.groups {
         if g.required_count == 0 && !g.requirements.is_empty() {
             return Err(AppError::BadRequest(
                 "Группа «K из N» должна требовать хотя бы K >= 1 мод.".to_owned(),
@@ -4974,7 +5887,9 @@ pub fn validate_joint_goal_on_base<S: std::hash::BuildHasher>(
     if let Some(ref cur) = req.current_item {
         validate_current_item_roll_bounds(cur, dto)?;
     }
-    let (mut assigned, p_cnt, s_cnt) = validate_global_required_structure(req, dto)?;
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
+    let (mut assigned, p_cnt, s_cnt) = validate_global_required_structure_expanded(req, dto)?;
 
     for slot in &assigned {
         let merged_req = SolveModReqInput {
@@ -4982,6 +5897,7 @@ pub fn validate_joint_goal_on_base<S: std::hash::BuildHasher>(
             min_tier: slot.min_tier,
             max_tier: slot.max_tier,
             min_roll_value: slot.min_roll_value,
+            allow_essence_equivalents: false,
         };
         validate_single_mod_req_on_base(
             &merged_req,
@@ -5189,6 +6105,8 @@ pub fn build_break_even_trade_filters(
     dto: &WandCatalogDto,
     req: &SolveRequest,
 ) -> HashMap<String, BreakEvenTradeFilterDto> {
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
     let safe_div = div_rate.max(1.0);
     let mut map = HashMap::with_capacity(break_evens.len());
     for be in break_evens {
@@ -5607,7 +6525,10 @@ fn compute_ilvl_pool_signature(
         | (u8::from(ilvl >= 44) << 1)
         | (u8::from(ilvl >= 50) << 2)
         | (u8::from(ilvl >= 70) << 3)
-        | (u8::from(ilvl <= 64) << 4);
+        | (u8::from(ilvl <= 64) << 4)
+        | (u8::from(
+            req.rule_profile == RuleProfile::Patch10 && req.allow_fracturing && ilvl <= 35,
+        ) << 5);
     h = fnv1a_step(h, &[orb_flags]);
 
     for offer in &req.entry_offers {
@@ -5716,6 +6637,8 @@ pub fn compute_candidate_ilvl_breakpoints<S: std::hash::BuildHasher>(
     mod_by_id: &HashMap<&str, &ModRecord, S>,
     weights: &[WeightEntry],
 ) -> Result<(u8, Vec<u8>), AppError> {
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
     let base_floor = u8::try_from(base.drop_level.clamp(1, 84)).unwrap_or(1);
 
     // Ensure scan upper bound reaches at least 84 and covers EVERY allowed target tier > 84.
@@ -5850,7 +6773,10 @@ pub fn select_optimal_base_and_ilvl_with_progress(
             "white_base_price_ex must be finite and non-negative".to_owned(),
         ));
     }
-    let _ = validate_global_required_structure(req, dto)?;
+    validate_raw_goal_limits(req)?;
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
+    let _ = validate_global_required_structure_expanded(req, dto)?;
 
     let class_spec = find_item_class_spec(&dto.item_class_id).unwrap_or(&ITEM_CLASS_SPECS[0]);
     let mod_by_id: HashMap<&str, &ModRecord> =
@@ -6561,18 +7487,281 @@ fn match_hybrid_mod_pair<'a>(
     dto: &'a WandCatalogDto,
     strict_tiers: bool,
 ) -> Option<(&'a WandModFamilyDto, &'a WandModTierDto, Option<i32>)> {
+    match match_hybrid_mod_pair_filtered(
+        line_a,
+        line_b,
+        dto,
+        None,
+        ModOriginFilter::Any,
+        None,
+        false,
+        strict_tiers,
+    ) {
+        LineMatch::Matched(fam, tier, vals) => Some((fam, tier, vals.first().copied())),
+        LineMatch::Unmatched | LineMatch::Ambiguous(_) => None,
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum ModOriginFilter {
+    Any,
+    Crafted,
+    Desecrated,
+    Natural,
+    FracturedNatural,
+}
+
+fn line_origin_filter(line: &poe2_core::ParsedModLine) -> ModOriginFilter {
+    if line.kind == ModLineKind::Crafted || line.is_crafted {
+        ModOriginFilter::Crafted
+    } else if line.kind == ModLineKind::Desecrated {
+        ModOriginFilter::Desecrated
+    } else if line.kind == ModLineKind::Fractured {
+        ModOriginFilter::FracturedNatural
+    } else {
+        ModOriginFilter::Natural
+    }
+}
+
+fn family_and_tier_match_base(
+    fam: &WandModFamilyDto,
+    tier: &WandModTierDto,
+    base_id: Option<u16>,
+) -> bool {
+    base_id.is_none_or(|bid| {
+        (fam.compatible_base_ids.is_empty() || fam.compatible_base_ids.contains(&bid))
+            && (tier.compatible_base_ids.is_empty() || tier.compatible_base_ids.contains(&bid))
+    })
+}
+
+fn hybrid_tier_matches_filter(
+    fam: &WandModFamilyDto,
+    tier: &WandModTierDto,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+) -> bool {
+    if !family_and_tier_match_base(fam, tier, base_id) {
+        return false;
+    }
+    if !tier.is_essence_only && item_level.is_some_and(|lv| tier.ilvl_req > lv) {
+        return false;
+    }
+    match origin {
+        ModOriginFilter::Any => true,
+        ModOriginFilter::Crafted => tier.is_essence_only,
+        ModOriginFilter::Desecrated => {
+            !tier.is_essence_only && (tier.is_desecrated || tier.can_desecrate)
+        }
+        ModOriginFilter::Natural => !tier.is_essence_only && !tier.is_desecrated,
+        ModOriginFilter::FracturedNatural => !tier.is_essence_only,
+    }
+}
+
+fn format_ambiguous_candidate_label(fam: &WandModFamilyDto, tier: &WandModTierDto) -> String {
+    let label = if fam.label_ru.trim().is_empty() {
+        fam.label_en.as_str()
+    } else {
+        fam.label_ru.as_str()
+    };
+    format!("{label} (T{}, {})", tier.tier, tier.mod_id)
+}
+
+fn origin_mismatch_warning(
+    raw_candidates: &[(&WandModFamilyDto, &WandModTierDto, Vec<i32>)],
+    check_desecrated: bool,
+) -> Option<Vec<String>> {
+    let essence_only: Vec<String> = raw_candidates
+        .iter()
+        .filter(|(_, t, _)| t.is_essence_only)
+        .map(|(f, t, _)| {
+            format!(
+                "Мод из эссенции/сплава без тега (crafted): {}",
+                format_ambiguous_candidate_label(f, t)
+            )
+        })
+        .collect();
+    if !essence_only.is_empty() {
+        return Some(essence_only);
+    }
+    if check_desecrated {
+        let desec_only: Vec<String> = raw_candidates
+            .iter()
+            .filter(|(_, t, _)| t.is_desecrated)
+            .map(|(f, t, _)| {
+                format!(
+                    "Осквернённый мод без тега (desecrated): {}",
+                    format_ambiguous_candidate_label(f, t)
+                )
+            })
+            .collect();
+        if !desec_only.is_empty() {
+            return Some(desec_only);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_mod_candidates<'a>(
+    raw_candidates: Vec<(&'a WandModFamilyDto, &'a WandModTierDto, Vec<i32>)>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    if raw_candidates.is_empty() {
+        return LineMatch::Unmatched;
+    }
+
+    let mut filtered: Vec<(&'a WandModFamilyDto, &'a WandModTierDto, Vec<i32>)> = match origin {
+        ModOriginFilter::Any => raw_candidates,
+        ModOriginFilter::Crafted => raw_candidates
+            .into_iter()
+            .filter(|(_, t, _)| t.is_essence_only)
+            .collect(),
+        ModOriginFilter::Desecrated => {
+            let non_ess: Vec<_> = raw_candidates
+                .into_iter()
+                .filter(|(_, t, _)| !t.is_essence_only)
+                .collect();
+            let unveiled: Vec<_> = non_ess
+                .iter()
+                .filter(|(_, t, _)| t.is_desecrated)
+                .cloned()
+                .collect();
+            if unveiled.is_empty() {
+                non_ess
+                    .into_iter()
+                    .filter(|(_, t, _)| t.can_desecrate)
+                    .collect()
+            } else {
+                unveiled
+            }
+        }
+        ModOriginFilter::Natural => {
+            let natural: Vec<_> = raw_candidates
+                .iter()
+                .filter(|(_, t, _)| !t.is_essence_only && !t.is_desecrated)
+                .cloned()
+                .collect();
+            if natural.is_empty() {
+                return origin_mismatch_warning(&raw_candidates, true)
+                    .map_or(LineMatch::Unmatched, LineMatch::Ambiguous);
+            }
+            natural
+        }
+        ModOriginFilter::FracturedNatural => {
+            let natural: Vec<_> = raw_candidates
+                .iter()
+                .filter(|(_, t, _)| !t.is_essence_only && !t.is_desecrated)
+                .cloned()
+                .collect();
+            if natural.is_empty() {
+                let desec: Vec<_> = raw_candidates
+                    .iter()
+                    .filter(|(_, t, _)| !t.is_essence_only && t.is_desecrated)
+                    .cloned()
+                    .collect();
+                if desec.is_empty() {
+                    return origin_mismatch_warning(&raw_candidates, false)
+                        .map_or(LineMatch::Unmatched, LineMatch::Ambiguous);
+                }
+                desec
+            } else {
+                natural
+            }
+        }
+    };
+
+    if filtered.is_empty() {
+        return LineMatch::Unmatched;
+    }
+
+    filtered.sort_by(|(fa, ta, _), (fb, tb, _)| {
+        (
+            ta.is_essence_only,
+            ta.tier,
+            fa.mod_group,
+            ta.mod_id.as_str(),
+        )
+            .cmp(&(
+                tb.is_essence_only,
+                tb.tier,
+                fb.mod_group,
+                tb.mod_id.as_str(),
+            ))
+    });
+    let mut distinct: Vec<(&'a WandModFamilyDto, &'a WandModTierDto, Vec<i32>)> = Vec::new();
+    for c in filtered {
+        if !distinct
+            .iter()
+            .any(|(f, t, _)| f.mod_group == c.0.mod_group && t.mod_id == c.1.mod_id)
+        {
+            distinct.push(c);
+        }
+    }
+
+    if distinct.len() > 1
+        && let Some(lv) = item_level
+    {
+        let ilvl_ok: Vec<_> = distinct
+            .iter()
+            .filter(|(_, t, _)| t.is_essence_only || t.ilvl_req <= lv)
+            .cloned()
+            .collect();
+        if !ilvl_ok.is_empty() {
+            distinct = ilvl_ok;
+        }
+    }
+
+    match distinct.as_slice() {
+        [] => LineMatch::Unmatched,
+        [(fam, tier, nums)] => LineMatch::Matched(fam, tier, nums.clone()),
+        many => {
+            let first_group = many[0].0.mod_group;
+            let same_group = many.iter().all(|(f, _, _)| f.mod_group == first_group);
+            if same_group && !strict_tiers {
+                LineMatch::Matched(many[0].0, many[0].1, many[0].2.clone())
+            } else {
+                LineMatch::Ambiguous(
+                    many.iter()
+                        .map(|(f, t, _)| format_ambiguous_candidate_label(f, t))
+                        .collect(),
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_hybrid_mod_pair_filtered<'a>(
+    line_a: &str,
+    line_b: &str,
+    dto: &'a WandCatalogDto,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+    enforce_ilvl: bool,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
     let hints_a = infer_stat_ids_from_mod_line(line_a);
     let hints_b = infer_stat_ids_from_mod_line(line_b);
     if hints_a.is_empty() || hints_b.is_empty() {
-        return None;
+        return LineMatch::Unmatched;
     }
     let val_a = extract_integers(line_a).first().copied();
     let val_b = extract_integers(line_b).first().copied();
 
-    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Option<i32>)> = Vec::new();
+    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
     for fam in &dto.families {
         for tier in &fam.tiers {
-            if tier.stats.len() != 2 {
+            if tier.stats.len() != 2 || !family_and_tier_match_base(fam, tier, base_id) {
+                continue;
+            }
+            if enforce_ilvl
+                && !tier.is_essence_only
+                && item_level.is_some_and(|lv| tier.ilvl_req > lv)
+            {
                 continue;
             }
             let s0 = &tier.stats[0];
@@ -6582,34 +7771,28 @@ fn match_hybrid_mod_pair<'a>(
                     && val.is_none_or(|v| v >= st.min && v <= st.max)
             };
             if fits(hints_a, val_a, s0) && fits(hints_b, val_b, s1) {
-                candidates.push((fam, tier, val_a));
+                let mut vals = Vec::new();
+                if let Some(v) = val_a {
+                    vals.push(v);
+                }
+                if let Some(v) = val_b {
+                    vals.push(v);
+                }
+                candidates.push((fam, tier, vals));
             } else if fits(hints_b, val_b, s0) && fits(hints_a, val_a, s1) {
-                candidates.push((fam, tier, val_b));
+                let mut vals = Vec::new();
+                if let Some(v) = val_b {
+                    vals.push(v);
+                }
+                if let Some(v) = val_a {
+                    vals.push(v);
+                }
+                candidates.push((fam, tier, vals));
             }
         }
     }
 
-    candidates.sort_by_key(|(_, t, _)| (t.is_essence_only, t.tier));
-    let mut distinct: Vec<(&WandModFamilyDto, &WandModTierDto, Option<i32>)> = Vec::new();
-    for c in candidates {
-        if !distinct
-            .iter()
-            .any(|(f, t, _)| f.mod_group == c.0.mod_group && t.tier == c.1.tier)
-        {
-            distinct.push(c);
-        }
-    }
-    match distinct.as_slice() {
-        [single] => Some(*single),
-        many if !strict_tiers
-            && many
-                .iter()
-                .all(|(f, _, _)| f.mod_group == many[0].0.mod_group) =>
-        {
-            Some(many[0])
-        }
-        _ => None,
-    }
+    resolve_mod_candidates(candidates, origin, item_level, strict_tiers)
 }
 
 /// Parses a single Trade2 mod line into `(mod_group, tier, rolled_value)` against `dto.families`.
@@ -6619,9 +7802,547 @@ enum LineMatch<'a> {
     Ambiguous(Vec<String>),
 }
 
+fn parse_leading_f64(s: &str) -> Option<(f64, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    s[..i].parse::<f64>().ok().map(|v| (v, i))
+}
+
+fn strip_inline_roll_hints(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            let prev_is_digit = out.chars().last().is_some_and(|c| c.is_ascii_digit());
+            if prev_is_digit {
+                let mut j = i + 1;
+                let mut has_digit = false;
+                let mut valid_hint = true;
+                while j < chars.len() && chars[j] != ')' {
+                    let c = chars[j];
+                    if c.is_ascii_digit() {
+                        has_digit = true;
+                    } else if !matches!(c, '.' | '-' | '–' | '—' | '−' | '…' | '+' | ' ') {
+                        valid_hint = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if valid_hint && has_digit && j < chars.len() && chars[j] == ')' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_clipboard_line_for_match(raw: &str) -> String {
+    const TAG_SUFFIXES: &[&str] = &[
+        "(implicit)",
+        "(собственный)",
+        "(собственное)",
+        "(enchant)",
+        "(зачаровано)",
+        "(зачарованное)",
+        "(crafted)",
+        "(ремесленное)",
+        "(ремесленный)",
+        "(создано)",
+        "(fractured)",
+        "(расколотое)",
+        "(расколотый)",
+        "(desecrated)",
+        "(осквернённое)",
+        "(оскверненный)",
+        "(augmented)",
+        "(усилено)",
+        "(rune)",
+        "(руна)",
+    ];
+    let mut s = raw.trim().to_lowercase();
+    loop {
+        let trimmed = s.trim_end();
+        let mut stripped = false;
+        for tag in TAG_SUFFIXES {
+            if let Some(rest) = trimmed.strip_suffix(tag) {
+                s = rest.trim_end().to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let no_hints = strip_inline_roll_hints(&s);
+    let mut out = String::with_capacity(no_hints.len());
+    let chars: Vec<char> = no_hints.chars().collect();
+    let mut prev_ws = true;
+    for (idx, &ch) in chars.iter().enumerate() {
+        let mapped = match ch {
+            '–' | '—' | '−' => '-',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == '+'
+            && chars
+                .get(idx + 1)
+                .is_some_and(|next| next.is_ascii_digit() || *next == '#')
+        {
+            continue;
+        }
+        if mapped == ' ' {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn normalize_csd_template(tmpl: &str) -> String {
+    let mut replaced = String::with_capacity(tmpl.len());
+    let chars: Vec<char> = tmpl.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            let mut j = i + 1;
+            let mut has_digit = false;
+            while j < chars.len() && chars[j] != '}' {
+                if chars[j].is_ascii_digit() {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit && j < chars.len() && chars[j] == '}' {
+                replaced.push('#');
+                i = j + 1;
+                continue;
+            }
+        }
+        replaced.push(chars[i]);
+        i += 1;
+    }
+    normalize_clipboard_line_for_match(&replaced)
+}
+
+fn match_csd_template_captures(norm_tmpl: &str, norm_line: &str) -> Option<Vec<f64>> {
+    if norm_tmpl.is_empty() {
+        return None;
+    }
+    let segs: Vec<&str> = norm_tmpl.split('#').collect();
+    if segs.len() == 1 {
+        return (norm_line == segs[0]).then(Vec::new);
+    }
+    let mut rest = norm_line.strip_prefix(segs[0])?;
+    let mut captures = Vec::with_capacity(segs.len() - 1);
+    for seg in &segs[1..] {
+        let (val, consumed) = parse_leading_f64(rest)?;
+        captures.push(val);
+        rest = rest[consumed..].strip_prefix(seg)?;
+    }
+    rest.is_empty().then_some(captures)
+}
+
+fn displayed_to_raw_stat(
+    displayed: f64,
+    tr: &StatDisplayTransform,
+    st: &ModStatBound,
+) -> Option<i32> {
+    let mut v = displayed - f64::from(tr.offset);
+    if tr.negated {
+        v = -v;
+    }
+    let scale_num = if tr.scale_num != 0 {
+        f64::from(tr.scale_num)
+    } else {
+        1.0
+    };
+    let scale_den = if tr.scale_den != 0 {
+        f64::from(tr.scale_den)
+    } else if tr.divisor.is_finite() && tr.divisor > 0.0 {
+        tr.divisor
+    } else {
+        1.0
+    };
+    let raw_f = v * scale_den / scale_num;
+    if !raw_f.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = raw_f.round() as i32;
+    let lo = st.min.min(st.max);
+    let hi = st.min.max(st.max);
+    let tol = if tr.scale_den > 100 {
+        tr.scale_den / 200
+    } else {
+        0
+    };
+    if raw >= lo.saturating_sub(tol) && raw <= hi.saturating_add(tol) {
+        Some(raw.clamp(lo, hi))
+    } else {
+        None
+    }
+}
+
+fn resolve_tier_visible_stats<'a>(
+    tier: &'a WandModTierDto,
+    desc: &'a ModDisplayInfo,
+) -> Vec<(&'a ModStatBound, StatDisplayTransform)> {
+    let mut out = Vec::with_capacity(tier.stats.len());
+    for (idx, st) in tier.stats.iter().enumerate() {
+        let tr = desc
+            .stats_display
+            .get(idx)
+            .filter(|d| d.stat_id == st.stat_id)
+            .or_else(|| desc.stats_display.iter().find(|d| d.stat_id == st.stat_id))
+            .cloned()
+            .unwrap_or_else(|| StatDisplayTransform {
+                stat_id: st.stat_id.clone(),
+                ..StatDisplayTransform::default()
+            });
+        if !tr.is_flag {
+            out.push((st, tr));
+        }
+    }
+    out
+}
+
+fn match_tier_against_csd_single(
+    norm_line: &str,
+    tier: &WandModTierDto,
+    desc: &ModDisplayInfo,
+) -> Option<Vec<i32>> {
+    if desc.is_fallback || desc.template_en.contains(" / ") || desc.template_ru.contains(" / ") {
+        return None;
+    }
+    let captures = [desc.template_en.as_str(), desc.template_ru.as_str()]
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .find_map(|tmpl| {
+            let norm_tmpl = normalize_csd_template(tmpl);
+            match_csd_template_captures(&norm_tmpl, norm_line)
+        })?;
+    let visible = resolve_tier_visible_stats(tier, desc);
+    if captures.len() != visible.len() {
+        return None;
+    }
+    let mut raw_vals = Vec::with_capacity(captures.len());
+    for (val, (st, tr)) in captures.into_iter().zip(visible.iter()) {
+        raw_vals.push(displayed_to_raw_stat(val, tr, st)?);
+    }
+    Some(raw_vals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_single_mod_line_with_csd<'a>(
+    line: &str,
+    dto: &'a WandCatalogDto,
+    mod_descriptions: Option<&BTreeMap<String, ModDisplayInfo>>,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    if let Some(descs) = mod_descriptions
+        && !descs.is_empty()
+    {
+        let norm_line = normalize_clipboard_line_for_match(line);
+        let mut csd_candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
+        for fam in &dto.families {
+            for tier in &fam.tiers {
+                if !family_and_tier_match_base(fam, tier, base_id) {
+                    continue;
+                }
+                if let Some(desc) = descs.get(&tier.mod_id)
+                    && let Some(raw_vals) = match_tier_against_csd_single(&norm_line, tier, desc)
+                {
+                    csd_candidates.push((fam, tier, raw_vals));
+                }
+            }
+        }
+        if !csd_candidates.is_empty() {
+            let resolved = resolve_mod_candidates(csd_candidates, origin, item_level, strict_tiers);
+            if !matches!(resolved, LineMatch::Unmatched) {
+                return resolved;
+            }
+        }
+    }
+    match_single_mod_line_filtered(line, dto, base_id, origin, item_level, strict_tiers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_hybrid_mod_pair_with_csd<'a>(
+    line_a: &str,
+    line_b: &str,
+    dto: &'a WandCatalogDto,
+    mod_descriptions: Option<&BTreeMap<String, ModDisplayInfo>>,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+    enforce_ilvl: bool,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    if let Some(descs) = mod_descriptions
+        && !descs.is_empty()
+    {
+        let norm_a = normalize_clipboard_line_for_match(line_a);
+        let norm_b = normalize_clipboard_line_for_match(line_b);
+        let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
+        for fam in &dto.families {
+            for tier in &fam.tiers {
+                if !family_and_tier_match_base(fam, tier, base_id) {
+                    continue;
+                }
+                if enforce_ilvl
+                    && !tier.is_essence_only
+                    && item_level.is_some_and(|lv| tier.ilvl_req > lv)
+                {
+                    continue;
+                }
+                let Some(desc) = descs.get(&tier.mod_id).filter(|d| !d.is_fallback) else {
+                    continue;
+                };
+                let visible = resolve_tier_visible_stats(tier, desc);
+                for tmpl in [desc.template_en.as_str(), desc.template_ru.as_str()] {
+                    let Some((p0, p1)) = tmpl.split_once(" / ") else {
+                        continue;
+                    };
+                    if p1.contains(" / ") {
+                        continue;
+                    }
+                    let t0 = normalize_csd_template(p0);
+                    let t1 = normalize_csd_template(p1);
+                    let caps = match_csd_template_captures(&t0, &norm_a)
+                        .and_then(|mut ca| {
+                            let cb = match_csd_template_captures(&t1, &norm_b)?;
+                            ca.extend(cb);
+                            Some(ca)
+                        })
+                        .or_else(|| {
+                            let mut ca = match_csd_template_captures(&t0, &norm_b)?;
+                            let cb = match_csd_template_captures(&t1, &norm_a)?;
+                            ca.extend(cb);
+                            Some(ca)
+                        });
+                    if let Some(captures) = caps
+                        && captures.len() == visible.len()
+                    {
+                        let raw_vals: Option<Vec<i32>> = captures
+                            .into_iter()
+                            .zip(visible.iter())
+                            .map(|(v, (st, tr))| displayed_to_raw_stat(v, tr, st))
+                            .collect();
+                        if let Some(raw_vals) = raw_vals {
+                            candidates.push((fam, tier, raw_vals));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            let resolved = resolve_mod_candidates(candidates, origin, item_level, strict_tiers);
+            if !matches!(resolved, LineMatch::Unmatched) {
+                return resolved;
+            }
+        }
+    }
+    match_hybrid_mod_pair_filtered(
+        line_a,
+        line_b,
+        dto,
+        base_id,
+        origin,
+        item_level,
+        enforce_ilvl,
+        strict_tiers,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn find_matching_hybrid_families_for_pair<'a>(
+    a: &MatchedClipboardAffix,
+    b: &MatchedClipboardAffix,
+    dto: &'a WandCatalogDto,
+    mod_descriptions: Option<&BTreeMap<String, ModDisplayInfo>>,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+) -> Vec<&'a WandModFamilyDto> {
+    let mut matched_families: Vec<&'a WandModFamilyDto> = Vec::new();
+    let mut push_unique = |fam: &'a WandModFamilyDto| {
+        if !matched_families
+            .iter()
+            .any(|existing| existing.mod_group == fam.mod_group)
+        {
+            matched_families.push(fam);
+        }
+    };
+
+    // 1. Check CSD two-line (`" / "`) hybrid templates first (covers arbitrary multi-stat hybrids).
+    if let Some(descs) = mod_descriptions
+        && !descs.is_empty()
+    {
+        let norm_a = normalize_clipboard_line_for_match(&a.raw_text);
+        let norm_b = normalize_clipboard_line_for_match(&b.raw_text);
+        for fam in &dto.families {
+            if fam.mod_group == a.mod_group || fam.mod_group == b.mod_group {
+                continue;
+            }
+            for tier in &fam.tiers {
+                if !hybrid_tier_matches_filter(fam, tier, base_id, origin, item_level) {
+                    continue;
+                }
+                let Some(desc) = descs.get(&tier.mod_id).filter(|d| !d.is_fallback) else {
+                    continue;
+                };
+                let visible = resolve_tier_visible_stats(tier, desc);
+                let matched_csd = [desc.template_en.as_str(), desc.template_ru.as_str()]
+                    .into_iter()
+                    .any(|tmpl| {
+                        let Some((p0, p1)) = tmpl.split_once(" / ") else {
+                            return false;
+                        };
+                        if p1.contains(" / ") {
+                            return false;
+                        }
+                        let t0 = normalize_csd_template(p0);
+                        let t1 = normalize_csd_template(p1);
+                        let caps = match_csd_template_captures(&t0, &norm_a)
+                            .and_then(|mut ca| {
+                                let cb = match_csd_template_captures(&t1, &norm_b)?;
+                                ca.extend(cb);
+                                Some(ca)
+                            })
+                            .or_else(|| {
+                                let mut ca = match_csd_template_captures(&t0, &norm_b)?;
+                                let cb = match_csd_template_captures(&t1, &norm_a)?;
+                                ca.extend(cb);
+                                Some(ca)
+                            });
+                        let Some(captures) = caps else {
+                            return false;
+                        };
+                        captures.len() == visible.len()
+                            && captures
+                                .into_iter()
+                                .zip(visible.iter())
+                                .all(|(v, (st, tr))| displayed_to_raw_stat(v, tr, st).is_some())
+                    });
+                if matched_csd {
+                    push_unique(fam);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Direct stat-union check using already-resolved single-mod stat IDs & raw rolled values
+    // (works even when `.csd` is absent, e.g. fallback catalogs or synthetic fixtures).
+    let tier_a = dto
+        .families
+        .iter()
+        .find(|f| f.mod_group == a.mod_group)
+        .and_then(|f| f.tiers.iter().find(|t| t.mod_id == a.mod_id));
+    let tier_b = dto
+        .families
+        .iter()
+        .find(|f| f.mod_group == b.mod_group)
+        .and_then(|f| f.tiers.iter().find(|t| t.mod_id == b.mod_id));
+    if let (Some(ta), Some(tb)) = (tier_a, tier_b) {
+        let mut expected: Vec<(&str, i32)> = Vec::with_capacity(ta.stats.len() + tb.stats.len());
+        let mut complete = !ta.stats.is_empty() && !tb.stats.is_empty();
+        for (st, &val) in ta.stats.iter().zip(a.rolled_values.iter()) {
+            expected.push((st.stat_id.as_str(), val));
+        }
+        if ta.stats.len() != a.rolled_values.len() {
+            complete = false;
+        }
+        for (st, &val) in tb.stats.iter().zip(b.rolled_values.iter()) {
+            expected.push((st.stat_id.as_str(), val));
+        }
+        if tb.stats.len() != b.rolled_values.len() {
+            complete = false;
+        }
+        if complete && expected.len() >= 2 {
+            for fam in &dto.families {
+                if fam.mod_group == a.mod_group || fam.mod_group == b.mod_group {
+                    continue;
+                }
+                let matches_any_tier = fam.tiers.iter().any(|ht| {
+                    if ht.stats.len() != expected.len()
+                        || !hybrid_tier_matches_filter(fam, ht, base_id, origin, item_level)
+                    {
+                        return false;
+                    }
+                    let mut used = vec![false; ht.stats.len()];
+                    expected.iter().all(|&(stat_id, val)| {
+                        for (idx, hs) in ht.stats.iter().enumerate() {
+                            if !used[idx]
+                                && hs.stat_id == stat_id
+                                && val >= hs.min.min(hs.max)
+                                && val <= hs.min.max(hs.max)
+                            {
+                                used[idx] = true;
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                });
+                if matches_any_tier {
+                    push_unique(fam);
+                }
+            }
+        }
+    }
+
+    matched_families
+}
+
 fn match_single_mod_line<'a>(
     line: &str,
     dto: &'a WandCatalogDto,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    match_single_mod_line_filtered(line, dto, None, ModOriginFilter::Any, None, strict_tiers)
+}
+
+fn match_single_mod_line_filtered<'a>(
+    line: &str,
+    dto: &'a WandCatalogDto,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
     let nums = extract_integers(line);
@@ -6630,55 +8351,30 @@ fn match_single_mod_line<'a>(
         return LineMatch::Unmatched;
     }
 
-    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
+    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
     for fam in &dto.families {
         if !stat_hints.contains(&fam.primary_stat_id.as_str()) {
             continue;
         }
         for tier in &fam.tiers {
-            if tier.stats.len() != 1 {
+            if tier.stats.len() != 1 || !family_and_tier_match_base(fam, tier, base_id) {
                 continue;
             }
             if let Some(st) = tier.stats.first() {
+                let lo = st.min.min(st.max);
+                let hi = st.min.max(st.max);
                 if let Some(&v) = nums.first() {
-                    if v >= st.min && v <= st.max {
-                        candidates.push((fam, tier));
+                    if v >= lo && v <= hi {
+                        candidates.push((fam, tier, nums.clone()));
                     }
                 } else {
-                    candidates.push((fam, tier));
+                    candidates.push((fam, tier, nums.clone()));
                 }
             }
         }
     }
 
-    candidates.sort_by_key(|(_, t)| (t.is_essence_only, t.tier));
-    let mut distinct_groups: Vec<(&WandModFamilyDto, &WandModTierDto)> = Vec::new();
-    for c in candidates {
-        if !distinct_groups
-            .iter()
-            .any(|(f, t)| f.mod_group == c.0.mod_group && t.tier == c.1.tier)
-        {
-            distinct_groups.push(c);
-        }
-    }
-
-    match distinct_groups.as_slice() {
-        [] => LineMatch::Unmatched,
-        [(fam, tier)] => LineMatch::Matched(fam, tier, nums),
-        many => {
-            let first_group = many[0].0.mod_group;
-            let same_group = many.iter().all(|(f, _)| f.mod_group == first_group);
-            if same_group && !strict_tiers {
-                LineMatch::Matched(many[0].0, many[0].1, nums)
-            } else {
-                LineMatch::Ambiguous(
-                    many.iter()
-                        .map(|(f, t)| format!("{} (T{})", f.label_en, t.tier))
-                        .collect(),
-                )
-            }
-        }
-    }
+    resolve_mod_candidates(candidates, origin, item_level, strict_tiers)
 }
 
 /// Parses all explicit, fractured, desecrated, and crafted mod lines on a fetched Trade2 listing
@@ -7153,6 +8849,8 @@ pub fn parse_trade_listing_to_offer(
 
 #[allow(clippy::too_many_lines)]
 fn collect_roll_thresholds(req: &SolveRequest, dto: &WandCatalogDto) -> HashMap<u16, Vec<i32>> {
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
     let mut roll_thresholds: HashMap<u16, Vec<i32>> = HashMap::new();
     let all_reqs: Vec<&SolveModReqInput> = req
         .required
@@ -8349,6 +10047,18 @@ fn encode_current_item(
     if let Some(catalog_dto) = dto {
         validate_current_item_roll_bounds(cur, catalog_dto)?;
     }
+    if rule_profile == RuleProfile::Patch05
+        && cur
+            .affixes
+            .iter()
+            .filter(|a| a.provenance == Provenance::Fractured)
+            .count()
+            > 1
+    {
+        return Err(AppError::BadRequest(
+            "В правилах PoE 2 0.5 допустим только один расколотый мод.".to_owned(),
+        ));
+    }
     let supports_astrid = item_class_supports_astrid(class_id);
     if cur.astrid_socketed && !supports_astrid {
         return Err(AppError::BadRequest(format!(
@@ -8473,13 +10183,8 @@ fn encode_current_item(
                 .find(|f| f.mod_group == a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
         });
-        let is_patch10_breach = rule_profile == RuleProfile::Patch10
-            && dto_tier.is_some_and(|t| {
-                t.mod_id == "EssenceBreach"
-                    || t.essence_name_en
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
-            });
+        let is_patch10_breach =
+            rule_profile == RuleProfile::Patch10 && dto_tier.is_some_and(WandModTierDto::is_breach);
         let eff_provenance = if is_patch10_breach {
             Provenance::Fractured
         } else {
@@ -8596,33 +10301,211 @@ fn detect_clipboard_item_class(
     None
 }
 
+enum BaseDisambiguation<'a> {
+    None,
+    Unique(&'a WandBaseDto),
+    Ambiguous { base_name: String, count: usize },
+}
+
+fn parse_implicit_pattern(imp: &str) -> (String, Vec<(f64, f64)>) {
+    let norm = normalize_clipboard_line_for_match(imp).replace('…', "~");
+    let mut skel = String::with_capacity(norm.len());
+    let mut bounds = Vec::new();
+    let bytes = norm.as_bytes();
+    let mut i = 0usize;
+    while i < norm.len() {
+        let prev_is_alnum = skel.chars().last().is_some_and(char::is_alphanumeric);
+        let at_num_start = bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-'
+                && !prev_is_alnum
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
+        if at_num_start && let Some((a, len_a)) = parse_leading_f64(&norm[i..]) {
+            let mut end = i + len_a;
+            let mut hi = a;
+            if matches!(bytes.get(end), Some(b'-' | b'~'))
+                && let Some((b, len_b)) = parse_leading_f64(&norm[end + 1..])
+            {
+                hi = b;
+                end = end + 1 + len_b;
+            }
+            bounds.push((a.min(hi), a.max(hi)));
+            skel.push('#');
+            i = end;
+            continue;
+        }
+        let ch = norm[i..].chars().next().unwrap_or(' ');
+        skel.push(ch);
+        i += ch.len_utf8();
+    }
+    (skel, bounds)
+}
+
+fn implicit_content_words(skel: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut cur = String::new();
+    let push_word = |w: &mut String, out: &mut BTreeSet<String>| {
+        if w.is_empty() {
+            return;
+        }
+        let norm = match w.as_str() {
+            "resistances" => "resistance",
+            "attributes" => "attribute",
+            "skills" => "skill",
+            "attacks" => "attack",
+            "spells" => "spell",
+            other => other,
+        };
+        if !matches!(
+            norm,
+            "to" | "of" | "the" | "a" | "an" | "damage" | "к" | "и" | "от" | "по" | "в"
+        ) {
+            out.insert(norm.to_owned());
+        }
+        w.clear();
+    };
+    for ch in skel.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else {
+            push_word(&mut cur, &mut words);
+        }
+    }
+    push_word(&mut cur, &mut words);
+    words
+}
+
+fn implicit_matches_line_strict(imp: &str, norm_line: &str) -> bool {
+    let (tmpl, bounds) = parse_implicit_pattern(imp);
+    if bounds.is_empty() && imp.contains(':') {
+        let imp_low = imp.to_lowercase();
+        let skill_tail = imp_low
+            .split(':')
+            .nth(1)
+            .map_or(imp_low.as_str(), str::trim);
+        return !skill_tail.is_empty() && norm_line.contains(skill_tail);
+    }
+    let Some(nums) = match_csd_template_captures(&tmpl, norm_line) else {
+        return false;
+    };
+    nums.len() == bounds.len()
+        && nums
+            .iter()
+            .zip(bounds.iter())
+            .all(|(&v, &(lo, hi))| v >= lo - 1e-6 && v <= hi + 1e-6)
+}
+
+fn implicit_matches_line_legacy_words(imp: &str, norm_line: &str) -> bool {
+    let (imp_skel, imp_bounds) = parse_implicit_pattern(imp);
+    let (line_skel, line_bounds) = parse_implicit_pattern(norm_line);
+    if imp_bounds.is_empty() || imp_bounds.len() != line_bounds.len() {
+        return false;
+    }
+    let bounds_ok = line_bounds
+        .iter()
+        .zip(imp_bounds.iter())
+        .all(|(&(lv, _), &(lo, hi))| lv >= lo - 1e-6 && lv <= hi + 1e-6);
+    if !bounds_ok {
+        return false;
+    }
+    let imp_words = implicit_content_words(&imp_skel);
+    let line_words = implicit_content_words(&line_skel);
+    !imp_words.is_empty() && imp_words == line_words
+}
+
+fn score_candidate_implicit_mods(
+    b: &WandBaseDto,
+    norm_lines: &[String],
+    matcher: fn(&str, &str) -> bool,
+) -> (bool, usize) {
+    let slot_count = b.implicit_mods_en.len().max(b.implicit_mods_ru.len());
+    if slot_count == 0 {
+        return (false, 0);
+    }
+    let mut hits = 0usize;
+    for idx in 0..slot_count {
+        let en = b.implicit_mods_en.get(idx).map(String::as_str);
+        let ru = b.implicit_mods_ru.get(idx).map(String::as_str);
+        let hit = norm_lines.iter().any(|line| {
+            en.is_some_and(|imp| matcher(imp, line)) || ru.is_some_and(|imp| matcher(imp, line))
+        });
+        if hit {
+            hits += 1;
+        }
+    }
+    (hits == slot_count, hits)
+}
+
 fn disambiguate_bases<'a>(
     candidates: &[&'a WandBaseDto],
     implicit_lines: &[String],
-) -> Option<&'a WandBaseDto> {
-    if candidates.len() <= 1 {
-        return candidates.first().copied();
+) -> BaseDisambiguation<'a> {
+    match candidates {
+        [] => return BaseDisambiguation::None,
+        [single] => return BaseDisambiguation::Unique(single),
+        _ => {}
     }
-    if !implicit_lines.is_empty() {
-        let best = candidates.iter().copied().find(|b| {
-            b.implicit_mods_en
-                .iter()
-                .chain(b.implicit_mods_ru.iter())
-                .any(|imp| {
-                    let imp_low = imp.to_ascii_lowercase();
-                    let skill_tail = imp_low
-                        .split(':')
-                        .nth(1)
-                        .map_or(imp_low.as_str(), str::trim);
-                    !skill_tail.is_empty()
-                        && implicit_lines.iter().any(|line| line.contains(skill_tail))
-                })
-        });
-        if best.is_some() {
-            return best;
+    let base_name = candidates[0].name_en.clone();
+    if implicit_lines.is_empty() {
+        return BaseDisambiguation::Ambiguous {
+            base_name,
+            count: candidates.len(),
+        };
+    }
+    let norm_lines: Vec<String> = implicit_lines
+        .iter()
+        .map(|l| normalize_clipboard_line_for_match(l))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if norm_lines.is_empty() {
+        return BaseDisambiguation::Ambiguous {
+            base_name,
+            count: candidates.len(),
+        };
+    }
+
+    for matcher in [
+        implicit_matches_line_strict as fn(&str, &str) -> bool,
+        implicit_matches_line_legacy_words as fn(&str, &str) -> bool,
+    ] {
+        let mut best_score = (false, 0usize);
+        let mut winners: Vec<&WandBaseDto> = Vec::new();
+        for &cand in candidates {
+            let sc = score_candidate_implicit_mods(cand, &norm_lines, matcher);
+            if sc.1 == 0 {
+                continue;
+            }
+            if sc > best_score {
+                best_score = sc;
+                winners.clear();
+                winners.push(cand);
+            } else if sc == best_score {
+                winners.push(cand);
+            }
+        }
+        if winners.len() == 1 {
+            return BaseDisambiguation::Unique(winners[0]);
+        }
+        if winners.len() > 1 {
+            return BaseDisambiguation::Ambiguous {
+                base_name,
+                count: winners.len(),
+            };
         }
     }
-    candidates.first().copied()
+
+    BaseDisambiguation::Ambiguous {
+        base_name,
+        count: candidates.len(),
+    }
+}
+
+struct HybridPairCandidate<'a> {
+    line_i: usize,
+    affix_i: usize,
+    line_j: usize,
+    affix_j: usize,
+    origin: ModOriginFilter,
+    hybrids: Vec<&'a WandModFamilyDto>,
 }
 
 /// Parses `PoE` 2 `Ctrl+C` clipboard text and maps recognized mods to catalog `mod_group` + tier
@@ -8649,38 +10532,57 @@ pub fn parse_and_match_clipboard(
 
     let en_names: Vec<&str> = dto.bases.iter().map(|b| b.name_en.as_str()).collect();
     let ru_names: Vec<&str> = dto.bases.iter().map(|b| b.name_ru.as_str()).collect();
-    // Scan raw clipboard lines (not just `parsed.mods`) because `parse_clipboard_item` strips
-    // `Grants Skill:` / `Дарует умение:` header lines before explicit/implicit mod classification,
-    // yet those exact lines disambiguate identical-name bases like the 3 Shrine Sceptres!
-    let implicit_lines: Vec<String> = text
-        .lines()
-        .map(|l| l.trim().to_ascii_lowercase())
-        .filter(|l| !l.is_empty())
+    // Collect parsed implicit lines PLUS raw `Grants Skill:` / `Дарует умение:` / `(implicit)`
+    // lines (since `parse_clipboard_item` strips inherent skill headers before mod classification),
+    // excluding explicit mods so explicit rolls can never falsely disambiguate an ambiguous base!
+    let mut implicit_lines: Vec<String> = parsed
+        .mods
+        .iter()
+        .filter(|m| m.kind == ModLineKind::Implicit)
+        .map(|m| m.text.clone())
         .collect();
-    let matched_base = if is_craftable_class {
-        parsed
-            .resolve_base_type(&en_names)
-            .and_then(|n| {
-                let cands: Vec<&WandBaseDto> =
-                    dto.bases.iter().filter(|b| b.name_en == n).collect();
-                disambiguate_bases(&cands, &implicit_lines)
-            })
-            .or_else(|| {
-                parsed.resolve_base_type(&ru_names).and_then(|n| {
-                    let cands: Vec<&WandBaseDto> =
-                        dto.bases.iter().filter(|b| b.name_ru == n).collect();
-                    disambiguate_bases(&cands, &implicit_lines)
-                })
-            })
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if low.starts_with("grants skill:")
+            || low.starts_with("дарует умение:")
+            || low.ends_with("(implicit)")
+            || low.ends_with("(собственный)")
+            || low.ends_with("(собственное)")
+        {
+            implicit_lines.push(trimmed.to_owned());
+        }
+    }
+    let base_resolution = if is_craftable_class {
+        if let Some(n) = parsed.resolve_base_type(&en_names) {
+            let cands: Vec<&WandBaseDto> = dto.bases.iter().filter(|b| b.name_en == n).collect();
+            disambiguate_bases(&cands, &implicit_lines)
+        } else if let Some(n) = parsed.resolve_base_type(&ru_names) {
+            let cands: Vec<&WandBaseDto> = dto.bases.iter().filter(|b| b.name_ru == n).collect();
+            disambiguate_bases(&cands, &implicit_lines)
+        } else {
+            BaseDisambiguation::None
+        }
     } else {
-        None
+        BaseDisambiguation::None
+    };
+    let (matched_base, ambiguous_base) = match base_resolution {
+        BaseDisambiguation::Unique(b) => (Some(b), None),
+        BaseDisambiguation::Ambiguous { base_name, count } => (None, Some((base_name, count))),
+        BaseDisambiguation::None => (None, None),
     };
 
+    let matched_base_id = matched_base.map(|b| b.base_id);
     let mut matched_affixes = Vec::new();
     let mut unmatched_mods = Vec::new();
     let mut ambiguous_mods = Vec::new();
     let mut astrid_socketed = false;
+    let mut has_hybrid_ambiguity = false;
 
+    let mut active_lines: Vec<&poe2_core::ParsedModLine> = Vec::new();
     for line in &parsed.mods {
         // Detect socketed `Astrid's Creativity` rune lines before skipping non-explicit lines.
         if line.kind == ModLineKind::Rune {
@@ -8693,29 +10595,188 @@ pub fn parse_and_match_clipboard(
         if matches!(line.kind, ModLineKind::Implicit | ModLineKind::Enchant) {
             continue;
         }
+        active_lines.push(line);
+    }
+
+    // Pass 1: match each headered hybrid line or individual explicit line respecting base
+    // compatibility and `(crafted)` / `(desecrated)` / natural origin.
+    let mut line_matches: Vec<LineMatch<'_>> = Vec::with_capacity(active_lines.len());
+    for line in &active_lines {
+        let origin = line_origin_filter(line);
+        // Never split one advanced hybrid header into multiple independent affixes.
+        let matched = if let Some((a, b)) = line.text.split_once('\n') {
+            if b.contains('\n') {
+                LineMatch::Unmatched
+            } else {
+                match_hybrid_mod_pair_with_csd(
+                    a,
+                    b,
+                    &dto,
+                    Some(&catalog.mod_descriptions),
+                    matched_base_id,
+                    origin,
+                    parsed.item_level,
+                    false,
+                    true,
+                )
+            }
+        } else {
+            match_single_mod_line_with_csd(
+                &line.text,
+                &dto,
+                Some(&catalog.mod_descriptions),
+                matched_base_id,
+                origin,
+                parsed.item_level,
+                true,
+            )
+        };
+        line_matches.push(matched);
+    }
+
+    // Pass 2: if one or both unheadered single lines could NOT match as single mods, check
+    // whether a pair with matching origin resolves cleanly as a 2-line hybrid mod.
+    let mut consumed = vec![false; active_lines.len()];
+    let mut unmatched_hybrid_pairs: Vec<(usize, usize, LineMatch<'_>)> = Vec::new();
+    for i in 0..active_lines.len() {
+        let li = active_lines[i];
+        if li.has_header || li.text.contains('\n') {
+            continue;
+        }
+        for j in (i + 1)..active_lines.len() {
+            let lj = active_lines[j];
+            if lj.has_header
+                || lj.text.contains('\n')
+                || li.kind != lj.kind
+                || li.is_crafted != lj.is_crafted
+            {
+                continue;
+            }
+            let at_least_one_unmatched = matches!(line_matches[i], LineMatch::Unmatched)
+                || matches!(line_matches[j], LineMatch::Unmatched);
+            if !at_least_one_unmatched {
+                continue;
+            }
+            let origin = line_origin_filter(li);
+            let hyb = match_hybrid_mod_pair_with_csd(
+                &li.text,
+                &lj.text,
+                &dto,
+                Some(&catalog.mod_descriptions),
+                matched_base_id,
+                origin,
+                parsed.item_level,
+                true,
+                true,
+            );
+            if !matches!(hyb, LineMatch::Unmatched) {
+                unmatched_hybrid_pairs.push((i, j, hyb));
+            }
+        }
+    }
+    if !unmatched_hybrid_pairs.is_empty() {
+        let mut pair_degree = vec![0usize; active_lines.len()];
+        for &(i, j, _) in &unmatched_hybrid_pairs {
+            pair_degree[i] += 1;
+            pair_degree[j] += 1;
+        }
+        for (i, j, hyb) in unmatched_hybrid_pairs {
+            if consumed[i] || consumed[j] {
+                continue;
+            }
+            let li = active_lines[i];
+            let lj = active_lines[j];
+            let provenance = match li.kind {
+                ModLineKind::Fractured => Provenance::Fractured,
+                ModLineKind::Desecrated => Provenance::Desecrated,
+                ModLineKind::Crafted => Provenance::Essence,
+                _ => Provenance::Normal,
+            };
+            if pair_degree[i] == 1 && pair_degree[j] == 1 {
+                consumed[i] = true;
+                consumed[j] = true;
+                match hyb {
+                    LineMatch::Matched(fam, tier, nums) => {
+                        matched_affixes.push(MatchedClipboardAffix {
+                            raw_text: format!("{}\n{}", li.text, lj.text),
+                            kind: li.kind,
+                            mod_group: fam.mod_group,
+                            mod_id: tier.mod_id.clone(),
+                            label_en: fam.label_en.clone(),
+                            label_ru: fam.label_ru.clone(),
+                            slot: fam.slot,
+                            tier: tier.tier,
+                            provenance,
+                            rolled_values: nums,
+                            is_crafted: li.is_crafted
+                                || provenance == Provenance::Essence
+                                || tier.is_essence_only,
+                        });
+                    }
+                    LineMatch::Ambiguous(candidate_labels) => {
+                        has_hybrid_ambiguity = true;
+                        ambiguous_mods.push(AmbiguousClipboardMod {
+                            raw_text: format!("{} + {}", li.text, lj.text),
+                            kind: li.kind,
+                            candidate_labels,
+                        });
+                    }
+                    LineMatch::Unmatched => {}
+                }
+            } else {
+                has_hybrid_ambiguity = true;
+                let labels = match hyb {
+                    LineMatch::Matched(fam, tier, _) => {
+                        vec![format_ambiguous_candidate_label(fam, tier)]
+                    }
+                    LineMatch::Ambiguous(labels) => labels,
+                    LineMatch::Unmatched => Vec::new(),
+                };
+                ambiguous_mods.push(AmbiguousClipboardMod {
+                    raw_text: format!("{} + {}", li.text, lj.text),
+                    kind: li.kind,
+                    candidate_labels: labels,
+                });
+            }
+        }
+    }
+
+    // Pass 3: emit all remaining unconsumed line results and track unheadered single-line matches
+    // for generalized hybrid-vs-two-singles ambiguity detection.
+    let mut single_matched_entries: Vec<(usize, usize)> = Vec::new();
+    for (idx, (line, matched)) in active_lines.iter().zip(line_matches).enumerate() {
+        if consumed[idx] {
+            continue;
+        }
         let provenance = match line.kind {
             ModLineKind::Fractured => Provenance::Fractured,
             ModLineKind::Desecrated => Provenance::Desecrated,
             ModLineKind::Crafted => Provenance::Essence,
             _ => Provenance::Normal,
         };
-        match match_single_mod_line(&line.text, &dto, false) {
+        match matched {
             LineMatch::Unmatched => unmatched_mods.push(line.text.clone()),
-            LineMatch::Matched(fam, tier, nums) => matched_affixes.push(MatchedClipboardAffix {
-                raw_text: line.text.clone(),
-                kind: line.kind,
-                mod_group: fam.mod_group,
-                mod_id: tier.mod_id.clone(),
-                label_en: fam.label_en.clone(),
-                label_ru: fam.label_ru.clone(),
-                slot: fam.slot,
-                tier: tier.tier,
-                provenance,
-                rolled_values: nums,
-                is_crafted: line.is_crafted
-                    || provenance == Provenance::Essence
-                    || tier.is_essence_only,
-            }),
+            LineMatch::Matched(fam, tier, nums) => {
+                let affix_idx = matched_affixes.len();
+                matched_affixes.push(MatchedClipboardAffix {
+                    raw_text: line.text.clone(),
+                    kind: line.kind,
+                    mod_group: fam.mod_group,
+                    mod_id: tier.mod_id.clone(),
+                    label_en: fam.label_en.clone(),
+                    label_ru: fam.label_ru.clone(),
+                    slot: fam.slot,
+                    tier: tier.tier,
+                    provenance,
+                    rolled_values: nums,
+                    is_crafted: line.is_crafted
+                        || provenance == Provenance::Essence
+                        || tier.is_essence_only,
+                });
+                if !line.has_header && !line.text.contains('\n') {
+                    single_matched_entries.push((idx, affix_idx));
+                }
+            }
             LineMatch::Ambiguous(candidate_labels) => {
                 ambiguous_mods.push(AmbiguousClipboardMod {
                     raw_text: line.text.clone(),
@@ -8726,79 +10787,199 @@ pub fn parse_and_match_clipboard(
         }
     }
 
-    // Detect Spell Damage + Maximum Mana hybrid ambiguity (e.g. PoE 2 1.0 `25% more Spell Damage`
-    // + `+42 to maximum Mana` can be EITHER 1 hybrid `MoreSpellDamageAndManaOnWeapon7` prefix OR
-    // 2 separate prefixes `MoreSpellDamageOnWeapon2` + `IncreasedMana4`). Block auto-start when a
-    // single hybrid tier in the catalog explains both matched lines so we never miscount slots!
-    let mut hybrid_candidates_check: Vec<(usize, usize)> = Vec::new();
-    for (i, a) in matched_affixes.iter().enumerate() {
-        if a.slot != AffixSlot::Prefix || a.provenance != Provenance::Normal {
-            continue;
-        }
-        let Some(fa) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
-            continue;
-        };
-        let is_spell_dmg = matches!(
-            fa.primary_stat_id.as_str(),
-            "wand_mod_all_spell_damage_+%_final"
-                | "staff_mod_all_spell_damage_+%_final"
-                | "spell_damage_+%"
-        );
-        if !is_spell_dmg {
-            continue;
-        }
-        for (j, b) in matched_affixes.iter().enumerate() {
-            if i == j || b.slot != AffixSlot::Prefix || b.provenance != Provenance::Normal {
+    // Generalized slot-capacity-aware hybrid-vs-singles disambiguation for ANY pair of unheadered
+    // explicit lines (including cross-slot pairs such as Bow Phys% Prefix + Accuracy Suffix <->
+    // Hybrid Phys%/Acc Prefix, as well as Wand Spell Damage + Mana).
+    let max_per_side: usize = match parsed.rarity {
+        Some(Rarity::Magic) => 1,
+        Some(Rarity::Normal) => 0,
+        _ => 3,
+    };
+    let current_prefixes = matched_affixes
+        .iter()
+        .filter(|m| m.slot == AffixSlot::Prefix)
+        .count();
+    let current_suffixes = matched_affixes
+        .iter()
+        .filter(|m| m.slot == AffixSlot::Suffix)
+        .count();
+    let singles_slot_feasible =
+        current_prefixes <= max_per_side && current_suffixes <= max_per_side;
+    let replace_fits = |slot_a: AffixSlot, slot_b: AffixSlot, hybrid_slot: AffixSlot| -> bool {
+        let rm_p =
+            usize::from(slot_a == AffixSlot::Prefix) + usize::from(slot_b == AffixSlot::Prefix);
+        let rm_s =
+            usize::from(slot_a == AffixSlot::Suffix) + usize::from(slot_b == AffixSlot::Suffix);
+        let new_p = current_prefixes - rm_p + usize::from(hybrid_slot == AffixSlot::Prefix);
+        let new_s = current_suffixes - rm_s + usize::from(hybrid_slot == AffixSlot::Suffix);
+        new_p <= max_per_side && new_s <= max_per_side
+    };
+
+    let mut candidate_pairs: Vec<HybridPairCandidate<'_>> = Vec::new();
+    for p in 0..single_matched_entries.len() {
+        let (line_i, affix_i) = single_matched_entries[p];
+        let li = active_lines[line_i];
+        let origin = line_origin_filter(li);
+        for &(line_j, affix_j) in &single_matched_entries[(p + 1)..] {
+            let lj = active_lines[line_j];
+            if li.kind != lj.kind || li.is_crafted != lj.is_crafted {
                 continue;
             }
-            let Some(fb) = dto.families.iter().find(|f| f.mod_group == b.mod_group) else {
-                continue;
-            };
-            if fb.primary_stat_id == "base_maximum_mana" {
-                hybrid_candidates_check.push((i, j));
+            let a = &matched_affixes[affix_i];
+            let b = &matched_affixes[affix_j];
+            let matching_hybrids = find_matching_hybrid_families_for_pair(
+                a,
+                b,
+                &dto,
+                Some(&catalog.mod_descriptions),
+                matched_base_id,
+                origin,
+                parsed.item_level,
+            );
+            if !matching_hybrids.is_empty() {
+                candidate_pairs.push(HybridPairCandidate {
+                    line_i,
+                    affix_i,
+                    line_j,
+                    affix_j,
+                    origin,
+                    hybrids: matching_hybrids,
+                });
             }
         }
     }
-    for (i, j) in hybrid_candidates_check {
-        let a = &matched_affixes[i];
-        let b = &matched_affixes[j];
-        let (Some(&v_spell), Some(&v_mana)) = (a.rolled_values.first(), b.rolled_values.first())
-        else {
-            continue;
-        };
-        let Some(fa) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
-            continue;
-        };
-        let spell_stat = fa.primary_stat_id.as_str();
-        let matching_hybrid = dto.families.iter().find(|hf| {
-            hf.slot == AffixSlot::Prefix
-                && matched_base.is_none_or(|b| {
-                    hf.compatible_base_ids.is_empty() || hf.compatible_base_ids.contains(&b.base_id)
-                })
-                && hf.tiers.iter().any(|ht| {
-                    parsed.item_level.is_none_or(|lv| ht.ilvl_req <= lv)
-                        && matched_base.is_none_or(|b| {
-                            ht.compatible_base_ids.is_empty()
-                                || ht.compatible_base_ids.contains(&b.base_id)
-                        })
-                        && ht.stats.len() >= 2
-                        && ht.stats.iter().any(|s| {
-                            s.stat_id == spell_stat && v_spell >= s.min && v_spell <= s.max
-                        })
-                        && ht.stats.iter().any(|s| {
-                            s.stat_id == "base_maximum_mana" && v_mana >= s.min && v_mana <= s.max
-                        })
-                })
+
+    let push_hybrid_ambiguity = |ambiguous_mods: &mut Vec<AmbiguousClipboardMod>,
+                                 a: &MatchedClipboardAffix,
+                                 b: &MatchedClipboardAffix,
+                                 hybrids: Vec<&WandModFamilyDto>| {
+        let mut candidate_labels: Vec<String> = hybrids
+            .into_iter()
+            .map(|hf| {
+                let slot_ru = match hf.slot {
+                    AffixSlot::Prefix => "префикс",
+                    AffixSlot::Suffix => "суффикс",
+                };
+                format!("1 гибридный {slot_ru}: {} ({})", hf.label_ru, hf.label_en)
+            })
+            .collect();
+        candidate_labels.push(format!("2 отдельных мода: {} + {}", a.label_ru, b.label_ru));
+        ambiguous_mods.push(AmbiguousClipboardMod {
+            raw_text: format!("{} + {}", a.raw_text, b.raw_text),
+            kind: a.kind,
+            candidate_labels,
         });
-        if let Some(hf) = matching_hybrid {
-            ambiguous_mods.push(AmbiguousClipboardMod {
-                raw_text: format!("{} + {}", a.raw_text, b.raw_text),
-                kind: a.kind,
-                candidate_labels: vec![
-                    format!("1 гибридный префикс: {} ({})", hf.label_ru, hf.label_en),
-                    format!("2 отдельных префикса: {} + {}", a.label_ru, b.label_ru),
-                ],
-            });
+    };
+
+    if singles_slot_feasible {
+        for pair in candidate_pairs {
+            let a = &matched_affixes[pair.affix_i];
+            let b = &matched_affixes[pair.affix_j];
+            let feasible_hybrids: Vec<&WandModFamilyDto> = pair
+                .hybrids
+                .into_iter()
+                .filter(|hf| replace_fits(a.slot, b.slot, hf.slot))
+                .collect();
+            if !feasible_hybrids.is_empty() {
+                has_hybrid_ambiguity = true;
+                push_hybrid_ambiguity(&mut ambiguous_mods, a, b, feasible_hybrids);
+            }
+        }
+    } else {
+        let mut feasible_pairs: Vec<HybridPairCandidate<'_>> = Vec::new();
+        let mut infeasible_pairs: Vec<HybridPairCandidate<'_>> = Vec::new();
+        for mut pair in candidate_pairs {
+            let slot_a = matched_affixes[pair.affix_i].slot;
+            let slot_b = matched_affixes[pair.affix_j].slot;
+            let feasible_hybrids: Vec<&WandModFamilyDto> = pair
+                .hybrids
+                .iter()
+                .copied()
+                .filter(|hf| replace_fits(slot_a, slot_b, hf.slot))
+                .collect();
+            if feasible_hybrids.is_empty() {
+                infeasible_pairs.push(pair);
+            } else {
+                pair.hybrids = feasible_hybrids;
+                feasible_pairs.push(pair);
+            }
+        }
+        if feasible_pairs.len() == 1
+            && let Some(pair) = feasible_pairs.pop()
+        {
+            let li = active_lines[pair.line_i];
+            let lj = active_lines[pair.line_j];
+            let slot_a = matched_affixes[pair.affix_i].slot;
+            let slot_b = matched_affixes[pair.affix_j].slot;
+            let hyb = match_hybrid_mod_pair_with_csd(
+                &li.text,
+                &lj.text,
+                &dto,
+                Some(&catalog.mod_descriptions),
+                matched_base_id,
+                pair.origin,
+                parsed.item_level,
+                true,
+                true,
+            );
+            match hyb {
+                LineMatch::Matched(fam, tier, nums) if replace_fits(slot_a, slot_b, fam.slot) => {
+                    let provenance = match li.kind {
+                        ModLineKind::Fractured => Provenance::Fractured,
+                        ModLineKind::Desecrated => Provenance::Desecrated,
+                        ModLineKind::Crafted => Provenance::Essence,
+                        _ => Provenance::Normal,
+                    };
+                    let hybrid_affix = MatchedClipboardAffix {
+                        raw_text: format!("{}\n{}", li.text, lj.text),
+                        kind: li.kind,
+                        mod_group: fam.mod_group,
+                        mod_id: tier.mod_id.clone(),
+                        label_en: fam.label_en.clone(),
+                        label_ru: fam.label_ru.clone(),
+                        slot: fam.slot,
+                        tier: tier.tier,
+                        provenance,
+                        rolled_values: nums,
+                        is_crafted: li.is_crafted
+                            || provenance == Provenance::Essence
+                            || tier.is_essence_only,
+                    };
+                    let (keep_idx, drop_idx) = if pair.affix_i < pair.affix_j {
+                        (pair.affix_i, pair.affix_j)
+                    } else {
+                        (pair.affix_j, pair.affix_i)
+                    };
+                    matched_affixes[keep_idx] = hybrid_affix;
+                    matched_affixes.remove(drop_idx);
+                }
+                LineMatch::Ambiguous(candidate_labels) => {
+                    has_hybrid_ambiguity = true;
+                    ambiguous_mods.push(AmbiguousClipboardMod {
+                        raw_text: format!("{} + {}", li.text, lj.text),
+                        kind: li.kind,
+                        candidate_labels,
+                    });
+                }
+                _ => {
+                    has_hybrid_ambiguity = true;
+                    let a = &matched_affixes[pair.affix_i];
+                    let b = &matched_affixes[pair.affix_j];
+                    push_hybrid_ambiguity(&mut ambiguous_mods, a, b, pair.hybrids);
+                }
+            }
+        } else {
+            let pairs_to_flag = if feasible_pairs.is_empty() {
+                infeasible_pairs
+            } else {
+                feasible_pairs
+            };
+            for pair in pairs_to_flag {
+                has_hybrid_ambiguity = true;
+                let a = &matched_affixes[pair.affix_i];
+                let b = &matched_affixes[pair.affix_j];
+                push_hybrid_ambiguity(&mut ambiguous_mods, a, b, pair.hybrids);
+            }
         }
     }
 
@@ -8819,21 +11000,54 @@ pub fn parse_and_match_clipboard(
         Some("Предмет не опознан (Unidentified)".to_owned())
     } else if parsed.rarity == Some(Rarity::Unique) {
         Some("Уникальный предмет нельзя крафтить сферами".to_owned())
+    } else if let Some((ref base_name, count)) = ambiguous_base {
+        if parsed.item_level.is_none() {
+            Some(format!(
+                "Найдено несколько вариантов базы «{base_name}» ({count}) и отсутствует уровень предмета (ilvl) — выберите точную базу и укажите ilvl вручную в Конструкторе"
+            ))
+        } else {
+            Some(format!(
+                "Найдено несколько вариантов базы «{base_name}» ({count}) — невозможно однозначно определить базу по собственным свойствам; выберите точную базу вручную в Конструкторе"
+            ))
+        }
+    } else if matched_base.is_none() && parsed.item_level.is_none() {
+        Some(
+            "База предмета не распознана и отсутствует уровень предмета (ilvl) — выберите базу и укажите ilvl вручную в Конструкторе"
+                .to_owned(),
+        )
+    } else if matched_base.is_none() {
+        Some(
+            "База предмета не распознана в каталоге — выберите базу вручную в Конструкторе перед расчётом"
+                .to_owned(),
+        )
+    } else if parsed.item_level.is_none() {
+        Some(
+            "Отсутствует уровень предмета (Item Level / Уровень предмета) — укажите ilvl вручную в Конструкторе"
+                .to_owned(),
+        )
     } else if !unmatched_mods.is_empty() {
         Some(format!(
             "Не удалось однозначно сопоставить моды ({}): расчёт с этого предмета заблокирован, чтобы не исказить слоты",
             unmatched_mods.len()
         ))
     } else if !ambiguous_mods.is_empty() {
-        Some(format!(
-            "Неоднозначные моды ({}): требуется уточнение перед стартом с предмета",
-            ambiguous_mods.len()
-        ))
+        if has_hybrid_ambiguity {
+            Some(format!(
+                "Неоднозначность гибридного мода ({}): строки могут быть как 1 гибридным модом, так и 2 отдельными — подтвердите состав модов в Конструкторе (или скопируйте через Ctrl+Alt+C)",
+                ambiguous_mods.len()
+            ))
+        } else {
+            Some(format!(
+                "Неоднозначные моды ({}): совпало несколько тиров/модов с одинаковым значением — уточните состав в Конструкторе перед стартом с предмета",
+                ambiguous_mods.len()
+            ))
+        }
     } else {
         None
     };
 
-    let can_use_as_start = block_reason.is_none();
+    let can_use_as_start =
+        block_reason.is_none() && matched_base.is_some() && parsed.item_level.is_some();
     let max_class_sockets = item_class_max_augment_sockets(target_class_id);
     let supports_astrid_class = max_class_sockets > 0;
     let start_astrid = astrid_socketed && supports_astrid_class;
@@ -8878,6 +11092,7 @@ pub fn parse_and_match_clipboard(
         detected_item_class,
         is_craftable_class,
         matched_base_id: matched_base.map(|b| b.base_id),
+        matched_base_key: matched_base.map(|b| b.id.clone()),
         matched_base_name_en: matched_base.map(|b| b.name_en.clone()),
         matched_base_name_ru: matched_base.map(|b| b.name_ru.clone()),
         matched_affixes,
@@ -9144,6 +11359,9 @@ fn infer_stat_ids_from_mod_line(line: &str) -> &'static [&'static str] {
     {
         return &["local_physical_damage_+%", "physical_damage_+%"];
     }
+    if low.contains("to accuracy rating") || line.contains("к меткости") {
+        return &["local_accuracy_rating", "accuracy_rating"];
+    }
     &[]
 }
 
@@ -9264,6 +11482,8 @@ pub(crate) fn diagnose_goal_unreachable_error(
     valid_base_names: &[&str],
     used_states: usize,
 ) -> AppError {
+    let expanded_req = expand_solve_request_equivalents(req, dto);
+    let req = expanded_req.as_ref();
     let class_id = req.item_class.as_deref().unwrap_or(&dto.item_class_id);
     let supports_astrid = item_class_supports_astrid(class_id);
     let effective_astrid = req.allow_astrids_creativity && supports_astrid;
@@ -9395,12 +11615,13 @@ mod tests {
                 min: 1,
                 max: 5,
             }],
-            "Future",
+            "FlavorTitle",
             "<if:MS>{Будущий}<elif:FS>{Будущая}",
         );
         assert!(!unmapped.0.contains('[') && !unmapped.1.contains('['));
-        assert_eq!(unmapped.1, "Будущий");
-        assert!(unmapped.0.contains("Some Future Stat (%)"));
+        assert!(!unmapped.0.contains("FlavorTitle") && !unmapped.1.contains("Будущий"));
+        assert_eq!(unmapped.0, "Some Future Stat (%)");
+        assert_eq!(unmapped.1, "Some Future Stat (%)");
     }
 
     #[test]
@@ -9485,6 +11706,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(5),
+                allow_essence_equivalents: false,
             }],
             groups: Vec::new(),
             current_item: None,
@@ -9499,6 +11721,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -9679,6 +11903,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             groups: Vec::new(),
             current_item: None,
@@ -9693,6 +11918,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -9746,6 +11973,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             ..req
         };
@@ -9851,6 +12079,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: t2.tier,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             groups: Vec::new(),
             current_item: None,
@@ -9865,6 +12094,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -9986,6 +12217,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             groups: Vec::new(),
             current_item: None,
@@ -10000,6 +12232,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -10055,12 +12289,14 @@ mod tests {
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: cold.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             ..req_any.clone()
@@ -10098,12 +12334,14 @@ mod tests {
                     min_tier: 1,
                     max_tier: 3,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: prefixes[1],
                     min_tier: 1,
                     max_tier: 3,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             groups: vec![SolveGroupReqInput {
@@ -10114,12 +12352,14 @@ mod tests {
                         min_tier: 1,
                         max_tier: 3,
                         min_roll_value: None,
+                        allow_essence_equivalents: false,
                     },
                     SolveModReqInput {
                         mod_group: prefixes[3],
                         min_tier: 1,
                         max_tier: 3,
                         min_roll_value: None,
+                        allow_essence_equivalents: false,
                     },
                 ],
             }],
@@ -10166,12 +12406,14 @@ mod tests {
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: Some(110),
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: cast_speed.mod_group,
                     min_tier: 1,
                     max_tier: 2,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             groups: Vec::new(),
@@ -10187,6 +12429,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -10367,6 +12611,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: desec_tier.tier,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }];
             // Without FinishedItem, crafting from scratch MUST be rejected.
             assert!(
@@ -10729,18 +12974,21 @@ mod tests {
                     min_tier: 1,
                     max_tier: 3,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: chaos.mod_group,
                     min_tier: 1,
                     max_tier: 2,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: all_spell.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             groups: Vec::new(),
@@ -10756,6 +13004,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -10901,18 +13151,21 @@ mod tests {
                             min_tier: 1,
                             max_tier: 3,
                             min_roll_value: None,
+                            allow_essence_equivalents: false,
                         },
                         SolveModReqInput {
                             mod_group: ch.mod_group,
                             min_tier: 1,
                             max_tier: 2,
                             min_roll_value: None,
+                            allow_essence_equivalents: false,
                         },
                         SolveModReqInput {
                             mod_group: asg.mod_group,
                             min_tier: 1,
                             max_tier: 1,
                             min_roll_value: None,
+                            allow_essence_equivalents: false,
                         },
                     ],
                     groups: Vec::new(),
@@ -10928,6 +13181,8 @@ mod tests {
                     allow_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     rule_profile: RuleProfile::Patch05,
                     allow_hinekora_lock: true,
                     allow_catalysing: true,
@@ -11171,36 +13426,42 @@ mod tests {
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: spell_mana_hybrid.mod_group,
                     min_tier: hybrid_tier,
                     max_tier: hybrid_tier,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: spell_dmg.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: second_suffix.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: cast_speed.mod_group,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: mana_eff.mod_group,
                     min_tier: eff_tier,
                     max_tier: eff_tier,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             groups: Vec::new(),
@@ -11216,6 +13477,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -11276,6 +13539,7 @@ mod tests {
             min_tier: 1,
             max_tier: 1,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         };
 
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
@@ -11550,6 +13814,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             groups: vec![],
             current_item: None,
@@ -11564,6 +13829,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
@@ -12032,18 +14299,21 @@ mod tests {
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: alloy_mg,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: ess_mg,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
             groups: Vec::new(),
@@ -12059,6 +14329,8 @@ mod tests {
             allow_whittling: false,
             allow_fracturing: true,
             allow_desecration: false,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: false,
             allow_catalysing: false,
@@ -12094,6 +14366,7 @@ mod tests {
             min_tier: 1,
             max_tier: 1,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         req_kofn.groups = vec![SolveGroupReqInput {
             required_count: 2,
@@ -12103,12 +14376,14 @@ mod tests {
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: ess_mg,
                     min_tier: 1,
                     max_tier: 1,
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
         }];
@@ -12129,12 +14404,14 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: fire_mg,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
         let err_conflict =
@@ -12324,6 +14601,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             groups: Vec::new(),
             current_item: None,
@@ -12338,6 +14616,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             allow_whittling: false,
             allow_fracturing: false,
             allow_desecration: false,
+            allow_essences: true,
+            allow_alloys: true,
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: false,
             allow_catalysing: false,
@@ -12747,6 +15027,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 2,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
         });
         assert!(matches!(
@@ -12769,12 +15050,14 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_fam.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
         let listing = TradeListingPreview {
@@ -12974,12 +15257,14 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_fam.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
         let be_list = vec![
@@ -13088,6 +15373,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: 1,
             max_tier: 2,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         req.current_item = Some(CurrentItemInput {
             rarity: Rarity::Rare,
@@ -13194,6 +15480,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: 2,
             max_tier: 2,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
 
         let be_list = vec![
@@ -13866,6 +16153,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: 1,
             max_tier: 2,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         let (pool, _) = build_solve_inputs_for_base_at_ilvl(
             &req,
@@ -13998,6 +16286,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: target_tier.tier,
             max_tier: target_tier.tier,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         let be_list = vec![poe2_solver::EntryBreakEven {
             offer_id: format!("fractured_mod_{}", pure_spell_fam.mod_group),
@@ -14156,12 +16445,14 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_fam.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
 
@@ -14343,12 +16634,14 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 2,
                 max_tier: 2,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast.mod_group,
                 min_tier: 1,
                 max_tier: 2,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
 
@@ -14702,6 +16995,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: 1,
             max_tier: 2,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         req_scratch.keep_base = true;
         req_scratch.auto_base = false;
@@ -14941,6 +17235,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: t1.tier,
             max_tier: t1.tier,
             min_roll_value: Some(beyond_target),
+            allow_essence_equivalents: false,
         }];
 
         let Ok((pool, _)) = build_solve_inputs_for_base_at_ilvl(
@@ -15051,6 +17346,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             min_tier: 1,
             max_tier: 1,
             min_roll_value: Some(120),
+            allow_essence_equivalents: false,
         }];
         req.current_item = Some(CurrentItemInput {
             base_id: Some(base_id),
@@ -15248,18 +17544,21 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(5),
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: mg_50,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(50),
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: mg_unb,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
         req.current_item = Some(CurrentItemInput {
@@ -15410,6 +17709,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(120),
+                allow_essence_equivalents: false,
             }];
             req.current_item = Some(CurrentItemInput {
                 base_id: Some(base_id),
@@ -15583,6 +17883,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(105),
+                allow_essence_equivalents: false,
             }];
             req.groups = vec![SolveGroupReqInput {
                 required_count: 1,
@@ -15592,12 +17893,14 @@ Socket-bound: +15% increased Spell Damage (rune)
                         min_tier: 1,
                         max_tier: 1,
                         min_roll_value: Some(115),
+                        allow_essence_equivalents: false,
                     },
                     SolveModReqInput {
                         mod_group: mg_b,
                         min_tier: 1,
                         max_tier: 1,
                         min_roll_value: None,
+                        allow_essence_equivalents: false,
                     },
                 ],
             }];
@@ -16017,6 +18320,47 @@ Socket-bound: +15% increased Spell Damage (rune)
             !res_lv80.ambiguous_mods.is_empty(),
             "ilvl 80 wand matches both 1 hybrid and 2 separate prefixes -> must be ambiguous"
         );
+        let hybrid = clip_lv80.replace("25%", "{ Fractured Prefix Modifier }\n25%");
+        let result =
+            parse_and_match_clipboard(&hybrid, &wand_cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(result.matched_affixes.len(), 1);
+        assert_eq!(
+            result.matched_affixes[0].mod_id,
+            "MoreSpellDamageAndManaOnWeapon7"
+        );
+        assert_eq!(result.matched_affixes[0].provenance, Provenance::Fractured);
+        let distinct = hybrid.replace("+42", "{ Fractured Prefix Modifier }\n+42");
+        let result =
+            parse_and_match_clipboard(&distinct, &wand_cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(result.starting_item.unwrap().affixes.len(), 2);
+        let sanctified = format!("{clip_lv30}--------\nSanctified\n");
+        let result =
+            parse_and_match_clipboard(&sanctified, &wand_cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(result.parsed.corrupted && result.starting_item.is_none());
+    }
+
+    #[test]
+    fn forgemark_prices_and_icons_use_the_selected_material() {
+        let mut prices = poe2_market::default_fallback_prices("Standard");
+        for (class, slug, cost) in [
+            ("Quiver", "sovereign-iron", 2.0),
+            ("Belt", "undying-hide", 3.0),
+            ("Amulet", "eternal-gold", 4.0),
+        ] {
+            let mut entry = prices.items["divine"].clone();
+            entry.id = slug.to_owned();
+            entry.name = slug.to_owned();
+            entry.exalted_value = cost;
+            prices.items.insert(slug.to_owned(), entry);
+            let table = market_to_price_table_for_class(&prices, class);
+            assert_eq!(table.forgemarks, [0.0, 0.0, cost, 0.0]);
+            let icons = HashMap::from([(slug.to_owned(), "icon.png".to_owned())]);
+            assert_eq!(
+                resolve_action_icons_for_class("perfect_forgemark_42", class, &icons, None),
+                ["icon.png"]
+            );
+        }
     }
 
     #[test]
@@ -16057,5 +18401,2900 @@ Socket-bound: +15% increased Spell Damage (rune)
         );
         let wq_no_desec = compute_weight_quality_for_base(&dto, 1, 82, false, &cat, &weights);
         assert!(!wq_no_desec.modeled_desecration);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn csd_backed_catalog_dto_formats_labels_rolls_and_sign_aware_tiers() {
+        const TEST_CSD: &str = r#"
+description
+	1 energy_shield_recharge_rate_+%
+	1
+		1|# "{0}% increased Energy Shield Recharge Rate"
+	lang "Russian"
+	1
+		1|# "{0}% повышение скорости перезарядки энергетического щита"
+
+description
+	1 essence_abyss_guaranteed_pick
+	1
+		# "Bears the Mark of the Abyssal Lord"
+	lang "Russian"
+	1
+		# "Носит Метку Владыки Бездны"
+
+description
+	1 offering_spells_effect_+%
+	1
+		1|# "Offering Skills have {0}% increased Buff effect"
+	lang "Russian"
+	1
+		1|# "{0}% усиление эффекта Подношений"
+
+description
+	1 charm_charges_used_+%
+	2
+		1|# "{0}% increased Charm Charges used"
+		#|-1 "{0}% reduced Charm Charges used" negate 1
+	lang "Russian"
+	2
+		1|# "{0}% увеличение количества используемых зарядов оберегов"
+		#|-1 "{0}% снижение количества используемых зарядов оберегов" negate 1
+
+description
+	1 local_life_leech_from_physical_damage_permyriad
+	1
+		1|# "Leeches {0}% of Physical Damage as Life" divide_by_one_hundred 1
+	lang "Russian"
+	1
+		1|# "Похищает {0}% физического урона в виде здоровья" divide_by_one_hundred 1
+
+description
+	2 local_minimum_added_lightning_damage local_maximum_added_lightning_damage
+	1
+		# # "Adds {0} to {1} Lightning damage to Attacks"
+	lang "Russian"
+	1
+		# # "Добавляет от {0} до {1} урона молнией к атакам"
+
+description
+	2 local_physical_damage_+% local_weapon_no_physical_damage
+	1
+		1|# 0 "{0}% increased Physical Damage"
+	lang "Russian"
+	1
+		1|# 0 "{0}% увеличение физического урона"
+"#;
+
+        let mut cat = build_fallback_wand_catalog();
+        cat.mods.clear();
+        let wand_spawn = vec![
+            poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1000,
+            },
+            poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            },
+        ];
+        let mk_mod = |id: &str,
+                      name_en: &str,
+                      name_ru: &str,
+                      domain: i32,
+                      gen_type: i32,
+                      level: i32,
+                      fam: &str,
+                      stats: Vec<ModStatBound>| {
+            ModRecord {
+                id: id.to_owned(),
+                name_en: name_en.to_owned(),
+                name_ru: Some(name_ru.to_owned()),
+                domain,
+                generation_type: gen_type,
+                level,
+                spawn_level_override: 0,
+                families: vec![fam.to_owned()],
+                tags: Vec::new(),
+                stats,
+                spawn_weights: wand_spawn.clone(),
+                is_essence_only: false,
+            }
+        };
+
+        cat.mods.push(mk_mod(
+            "EsRechargeRate1",
+            "of Infusion",
+            "пропитки",
+            1,
+            2,
+            30,
+            "EsRecharge",
+            vec![ModStatBound {
+                stat_id: "energy_shield_recharge_rate_+%".to_owned(),
+                min: 20,
+                max: 25,
+            }],
+        ));
+        cat.mods.push(mk_mod(
+            "EssenceAbyssSuffix",
+            "of the Abyss",
+            "Бездны",
+            1,
+            2,
+            1,
+            "EssenceAbyss",
+            vec![ModStatBound {
+                stat_id: "essence_abyss_guaranteed_pick".to_owned(),
+                min: 1,
+                max: 1,
+            }],
+        ));
+        cat.mods.push(mk_mod(
+            "OfferingEffect1",
+            "Amanamu's",
+            "Аманаму",
+            28,
+            2,
+            60,
+            "OfferingEffect",
+            vec![ModStatBound {
+                stat_id: "offering_spells_effect_+%".to_owned(),
+                min: 20,
+                max: 30,
+            }],
+        ));
+        // Negative-stat series: T1 (-25..-23) must sort BEFORE weaker tier (-8..-5).
+        cat.mods.push(mk_mod(
+            "BeltReducedCharmChargesUsed1",
+            "of Frugality",
+            "бережливости",
+            1,
+            2,
+            10,
+            "CharmChargesUsed",
+            vec![ModStatBound {
+                stat_id: "charm_charges_used_+%".to_owned(),
+                min: -8,
+                max: -5,
+            }],
+        ));
+        cat.mods.push(mk_mod(
+            "BeltReducedCharmChargesUsed6",
+            "of Thrift",
+            "экономии",
+            1,
+            2,
+            75,
+            "CharmChargesUsed",
+            vec![ModStatBound {
+                stat_id: "charm_charges_used_+%".to_owned(),
+                min: -25,
+                max: -23,
+            }],
+        ));
+        cat.mods.push(mk_mod(
+            "LifeLeech2",
+            "of the Lamprey",
+            "миноги",
+            1,
+            2,
+            40,
+            "LifeLeech",
+            vec![ModStatBound {
+                stat_id: "local_life_leech_from_physical_damage_permyriad".to_owned(),
+                min: 600,
+                max: 690,
+            }],
+        ));
+        // AddedLightningDamage: lower tier (1..1, 4..6) vs higher tier (1..2, 33..40) at same level.
+        cat.mods.push(mk_mod(
+            "AddedLightningDamage1",
+            "Humming",
+            "гудящий",
+            1,
+            1,
+            50,
+            "AddedLightning",
+            vec![
+                ModStatBound {
+                    stat_id: "local_minimum_added_lightning_damage".to_owned(),
+                    min: 1,
+                    max: 1,
+                },
+                ModStatBound {
+                    stat_id: "local_maximum_added_lightning_damage".to_owned(),
+                    min: 4,
+                    max: 6,
+                },
+            ],
+        ));
+        cat.mods.push(mk_mod(
+            "AddedLightningDamage5",
+            "Crackling",
+            "трескучий",
+            1,
+            1,
+            50,
+            "AddedLightning",
+            vec![
+                ModStatBound {
+                    stat_id: "local_minimum_added_lightning_damage".to_owned(),
+                    min: 1,
+                    max: 2,
+                },
+                ModStatBound {
+                    stat_id: "local_maximum_added_lightning_damage".to_owned(),
+                    min: 33,
+                    max: 40,
+                },
+            ],
+        ));
+        cat.mods.push(mk_mod(
+            "LocalIncreasedPhysicalDamagePercent1",
+            "Heavy",
+            "тяжёлый",
+            1,
+            1,
+            1,
+            "LocalPhysicalDamagePercent",
+            vec![ModStatBound {
+                stat_id: "local_physical_damage_+%".to_owned(),
+                min: 40,
+                max: 49,
+            }],
+        ));
+        // Multi-stat mod whose first stat is curated: must NOT silently drop the 2nd stat!
+        cat.mods.push(mk_mod(
+            "HybridPhysAndEsRecharge1",
+            "Hybrid",
+            "пропитки",
+            1,
+            1,
+            30,
+            "HybridPhysEs",
+            vec![
+                ModStatBound {
+                    stat_id: "local_physical_damage_+%".to_owned(),
+                    min: 50,
+                    max: 60,
+                },
+                ModStatBound {
+                    stat_id: "energy_shield_recharge_rate_+%".to_owned(),
+                    min: 10,
+                    max: 15,
+                },
+            ],
+        ));
+        // Same-slot collision test: Desecrated duplicate of LocalIncreasedPhysicalDamagePercent1.
+        cat.mods.push(mk_mod(
+            "DesecratedPhysicalDamagePercent1",
+            "Amanamu's",
+            "Аманаму",
+            28,
+            1,
+            60,
+            "DesecratedPhys",
+            vec![ModStatBound {
+                stat_id: "local_physical_damage_+%".to_owned(),
+                min: 60,
+                max: 79,
+            }],
+        ));
+
+        cat.mod_descriptions = poe2_data::StatDescriptionCatalog::parse_and_build_for_mods(
+            TEST_CSD.as_bytes(),
+            &cat.mods,
+        );
+
+        let prices = default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &cat, &[], &prices, Path::new("."));
+
+        // No family label or primary_stat_label may leak raw GGG flavor titles.
+        for fam in &dto.families {
+            assert!(
+                fam.label_ru != "Бездны"
+                    && fam.label_en != "of the Abyss"
+                    && !fam.label_ru.contains("Аманаму")
+                    && !fam.label_ru.contains("пропитки")
+                    && !fam.label_en.contains("Amanamu")
+                    && !fam.label_en.contains("of Infusion"),
+                "family `{}` leaked flavor title: ru=`{}`, en=`{}`",
+                fam.family_key,
+                fam.label_ru,
+                fam.label_en
+            );
+            for t in &fam.tiers {
+                assert!(
+                    t.primary_stat_label_ru != "Бездны"
+                        && t.stat_text_ru != "Бездны"
+                        && !t.primary_stat_label_ru.contains("Аманаму")
+                        && !t.primary_stat_label_ru.contains("пропитки")
+                        && !t.stat_text_ru.contains("Аманаму")
+                        && !t.stat_text_ru.contains("пропитки"),
+                    "tier `{}` leaked flavor title: primary=`{}`, text=`{}`",
+                    t.mod_id,
+                    t.primary_stat_label_ru,
+                    t.stat_text_ru
+                );
+                assert!(
+                    !t.roll_summary.contains("--") && !t.roll_summary.contains("–-"),
+                    "tier `{}` has malformed roll_summary `{}`",
+                    t.mod_id,
+                    t.roll_summary
+                );
+            }
+        }
+
+        let find_tier = |mod_id: &str| {
+            dto.families
+                .iter()
+                .find_map(|f| f.tiers.iter().find(|t| t.mod_id == mod_id).map(|t| (f, t)))
+                .unwrap_or_else(|| panic!("missing tier {mod_id}"))
+        };
+
+        // 1. energy_shield_recharge_rate_+%
+        let (es_fam, es_t) = find_tier("EsRechargeRate1");
+        assert_eq!(
+            es_fam.label_ru,
+            "#% повышение скорости перезарядки энергетического щита"
+        );
+        assert_eq!(es_t.roll_summary, "20–25%");
+        assert_eq!(
+            es_t.stat_text_ru,
+            "20–25% повышение скорости перезарядки энергетического щита"
+        );
+        assert_eq!(es_t.name_ru, "пропитки"); // raw flavor preserved on tier for search/tooltip
+
+        // 2. EssenceAbyssSuffix
+        let (ab_fam, ab_t) = find_tier("EssenceAbyssSuffix");
+        assert_eq!(ab_fam.label_ru, "Носит Метку Владыки Бездны");
+        assert_eq!(ab_fam.label_en, "Bears the Mark of the Abyssal Lord");
+        assert_eq!(ab_t.roll_summary, "");
+        assert!(ab_t.stats_display.first().is_some_and(|s| s.is_flag));
+
+        // 3. offering_spells_effect_+%
+        let (off_fam, off_t) = find_tier("OfferingEffect1");
+        assert_eq!(off_fam.label_ru, "#% усиление эффекта Подношений");
+        assert_eq!(
+            off_t.stat_text_en,
+            "Offering Skills have 20–30% increased Buff effect"
+        );
+        assert_eq!(off_t.roll_summary, "20–30%");
+
+        // 4. BeltReducedCharmChargesUsed6 sorts as T1 ahead of BeltReducedCharmChargesUsed1.
+        let (charm_fam, charm_t1) = find_tier("BeltReducedCharmChargesUsed6");
+        assert_eq!(charm_t1.tier, 1);
+        assert_eq!(charm_fam.tiers[1].mod_id, "BeltReducedCharmChargesUsed1");
+        assert_eq!(charm_t1.roll_summary, "23–25%");
+        assert_eq!(
+            charm_t1.stat_text_ru,
+            "23–25% снижение количества используемых зарядов оберегов"
+        );
+        assert!(charm_t1.stats_display.first().is_some_and(|s| s.negated));
+
+        // 5. LifeLeech2: curated label + `.csd` permyriad roll_summary (6–6.9%, no raw 600).
+        let (leech_fam, leech_t) = find_tier("LifeLeech2");
+        assert_eq!(leech_fam.label_ru, "Похищение здоровья от физ. урона");
+        assert_eq!(leech_t.roll_summary, "6–6.9%");
+        assert!(!leech_t.stat_text_ru.contains("600"));
+
+        // 6. AddedLightningDamage5 sorts as T1 ahead of AddedLightningDamage1.
+        let (light_fam, light_t1) = find_tier("AddedLightningDamage5");
+        assert_eq!(light_t1.tier, 1);
+        assert_eq!(light_fam.tiers[1].mod_id, "AddedLightningDamage1");
+        assert_eq!(light_t1.roll_summary, "1–2 → 33–40");
+        assert_eq!(
+            light_t1.stat_text_ru,
+            "Добавляет от 1–2 до 33–40 урона молнией к атакам"
+        );
+
+        // 7. LocalIncreasedPhysicalDamagePercent1 keeps curated label + `.csd` stat_text/display.
+        let (phys_fam, phys_t) = find_tier("LocalIncreasedPhysicalDamagePercent1");
+        assert_eq!(phys_fam.label_ru, "Увеличение физического урона");
+        assert_eq!(phys_t.stat_text_en, "40–49% increased Physical Damage");
+        assert_eq!(phys_t.stat_text_ru, "40–49% увеличение физического урона");
+        assert_eq!(phys_t.roll_summary, "40–49%");
+        assert_eq!(phys_t.stats_display.len(), 1);
+
+        // 8. Hybrid Phys + ES Recharge does NOT drop the 2nd stat.
+        let (hyb_fam, _) = find_tier("HybridPhysAndEsRecharge1");
+        assert!(
+            hyb_fam.label_ru.contains("энергетического щита")
+                && hyb_fam.label_en.contains("Energy Shield Recharge Rate"),
+            "hybrid label dropped 2nd stat: en=`{}`, ru=`{}`",
+            hyb_fam.label_en,
+            hyb_fam.label_ru
+        );
+
+        // 9. Same-slot collision between Natural and Desecrated Phys% is disambiguated.
+        let (desec_phys_fam, _) = find_tier("DesecratedPhysicalDamagePercent1");
+        assert_ne!(phys_fam.label_ru, desec_phys_fam.label_ru);
+        assert_ne!(phys_fam.label_en, desec_phys_fam.label_en);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn legacy_empty_mod_descriptions_uses_humanized_fallback_and_clean_rolls() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.mods.clear();
+        cat.mod_descriptions.clear();
+        let wand_spawn = vec![poe2_data::SpawnWeightRule {
+            tag_id: "wand".to_owned(),
+            weight: 1000,
+        }];
+        cat.mods.push(ModRecord {
+            id: "LegacyNegativeMod".to_owned(),
+            name_en: "Amanamu's".to_owned(),
+            name_ru: Some("Аманаму".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 50,
+            spawn_level_override: 0,
+            families: vec!["LegacyNeg".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "base_self_ignite_duration_-%".to_owned(),
+                min: -20,
+                max: -10,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "LegacyPermyriadMod".to_owned(),
+            name_en: "of Leech".to_owned(),
+            name_ru: Some("пропитки".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 40,
+            spawn_level_override: 0,
+            families: vec!["LegacyLeech".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "custom_leech_permyriad".to_owned(),
+                min: 500,
+                max: 690,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "LegacyFlagMod".to_owned(),
+            name_en: "of the Abyss".to_owned(),
+            name_ru: Some("Бездны".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 1,
+            spawn_level_override: 0,
+            families: vec!["LegacyFlag".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "local_some_passive_hash".to_owned(),
+                min: 12345,
+                max: 12345,
+            }],
+            spawn_weights: wand_spawn,
+            is_essence_only: false,
+        });
+
+        let prices = default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Wand", &cat, &[], &prices, Path::new("."));
+
+        let neg_fam = dto
+            .families
+            .iter()
+            .find(|f| f.tiers.iter().any(|t| t.mod_id == "LegacyNegativeMod"))
+            .unwrap();
+        assert_eq!(neg_fam.label_en, "Self Ignite Duration (%)");
+        assert_eq!(neg_fam.label_ru, "Self Ignite Duration (%)");
+        assert_eq!(neg_fam.tiers[0].roll_summary, "-20…-10%");
+        assert!(!neg_fam.tiers[0].stat_text_ru.contains("Аманаму"));
+
+        let perm_fam = dto
+            .families
+            .iter()
+            .find(|f| f.tiers.iter().any(|t| t.mod_id == "LegacyPermyriadMod"))
+            .unwrap();
+        assert_eq!(perm_fam.tiers[0].roll_summary, "5–6.9%");
+        assert!(!perm_fam.label_ru.contains("пропитки"));
+
+        let flag_fam = dto
+            .families
+            .iter()
+            .find(|f| f.tiers.iter().any(|t| t.mod_id == "LegacyFlagMod"))
+            .unwrap();
+        assert_eq!(flag_fam.tiers[0].roll_summary, "");
+        assert!(!flag_fam.label_ru.contains("Бездны"));
+
+        // Direct fallback roll_summary edge cases: no `+-`, no `–-`, min+max arrow, 0..0 empty.
+        assert_eq!(
+            format_roll_summary(&[ModStatBound {
+                stat_id: "some_negative_stat_+".to_owned(),
+                min: -15,
+                max: -10,
+            }]),
+            "-15…-10"
+        );
+        assert_eq!(
+            format_roll_summary(&[
+                ModStatBound {
+                    stat_id: "local_minimum_added_lightning_damage".to_owned(),
+                    min: 1,
+                    max: 2,
+                },
+                ModStatBound {
+                    stat_id: "local_maximum_added_lightning_damage".to_owned(),
+                    min: 33,
+                    max: 40,
+                },
+            ]),
+            "1–2 → 33–40"
+        );
+        assert_eq!(
+            format_roll_summary(&[ModStatBound {
+                stat_id: "some_boolean_stat".to_owned(),
+                min: 0,
+                max: 0,
+            }]),
+            ""
+        );
+    }
+
+    #[test]
+    fn clipboard_blocks_start_when_base_or_ilvl_missing() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+
+        // 1. Unknown base (`base_id = None`), valid ilvl -> blocked with base warning.
+        let unknown_base_clip = "\
+Item Class: Wands
+Rarity: Rare
+Mystery Name
+Unrecognized Future Wand Base
+--------
+Item Level: 82
+";
+        let res_no_base =
+            parse_and_match_clipboard(unknown_base_clip, &catalog, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(res_no_base.matched_base_id.is_none());
+        assert!(!res_no_base.can_use_as_start);
+        assert!(res_no_base.starting_item.is_none());
+        assert!(
+            res_no_base
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("База")),
+            "expected base blocker, got {:?}",
+            res_no_base.block_reason
+        );
+
+        // 2. Valid base, missing ilvl (`ilvl = None`) -> blocked with ilvl warning.
+        let missing_ilvl_clip = "\
+Item Class: Wands
+Rarity: Rare
+Mystery Name
+Withered Wand
+";
+        let res_no_ilvl =
+            parse_and_match_clipboard(missing_ilvl_clip, &catalog, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(res_no_ilvl.matched_base_id.is_some());
+        assert!(res_no_ilvl.parsed.item_level.is_none());
+        assert!(!res_no_ilvl.can_use_as_start);
+        assert!(res_no_ilvl.starting_item.is_none());
+        assert!(
+            res_no_ilvl
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("ilvl") || r.contains("уровень")),
+            "expected ilvl blocker, got {:?}",
+            res_no_ilvl.block_reason
+        );
+
+        // 3. Both missing -> blocked with combined warning.
+        let missing_both_clip = "\
+Item Class: Wands
+Rarity: Rare
+Mystery Name
+Unrecognized Future Wand Base
+";
+        let res_both =
+            parse_and_match_clipboard(missing_both_clip, &catalog, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(!res_both.can_use_as_start);
+        assert!(res_both.starting_item.is_none());
+        assert!(
+            res_both
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("База") && r.contains("ilvl")),
+            "expected combined base+ilvl blocker, got {:?}",
+            res_both.block_reason
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_two_stone_ring_disambiguates_rolled_implicit_and_blocks_ambiguous() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.item_classes.push(poe2_data::ItemClassRecord {
+            id: "Ring".to_owned(),
+            name_en: "Rings".to_owned(),
+            name_ru: Some("Кольца".to_owned()),
+        });
+        let mk_ring = |id: &str, imp_en: &str, imp_ru: &str| BaseItemRecord {
+            id: id.to_owned(),
+            item_class_id: "Ring".to_owned(),
+            name_en: "Two-Stone Ring".to_owned(),
+            name_ru: Some("Кольцо с двумя камнями".to_owned()),
+            inherits_from: "Metadata/Items/Rings/AbstractRing".to_owned(),
+            drop_level: 20,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: vec![imp_en.to_owned()],
+            implicit_mods_ru: vec![imp_ru.to_owned()],
+        };
+        cat.base_items.push(mk_ring(
+            "Metadata/Items/Rings/FourRing13a",
+            "+12–16% to Fire and Cold Resistances",
+            "+12–16% к сопротивлению огню и холоду",
+        ));
+        cat.base_items.push(mk_ring(
+            "Metadata/Items/Rings/FourRing13b",
+            "+12–16% to Fire and Lightning Resistances",
+            "+12–16% к сопротивлению огню и молнии",
+        ));
+        cat.base_items.push(mk_ring(
+            "Metadata/Items/Rings/FourRing13c",
+            "+12–16% to Cold and Lightning Resistances",
+            "+12–16% к сопротивлению холоду и молнии",
+        ));
+        let prices = default_fallback_prices("Standard");
+        let ring_dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let cold_light_id = ring_dto
+            .bases
+            .iter()
+            .find(|b| b.id == "Metadata/Items/Rings/FourRing13c")
+            .unwrap()
+            .base_id;
+        let fire_cold_id = ring_dto
+            .bases
+            .iter()
+            .find(|b| b.id == "Metadata/Items/Rings/FourRing13a")
+            .unwrap()
+            .base_id;
+        assert_ne!(cold_light_id, fire_cold_id);
+
+        // 1. Rolled EN implicit `+14%` inside `12–16%` selects exact Cold+Lightning base.
+        let clip_en = "\
+Item Class: Rings
+Rarity: Rare
+Storm Band
+Two-Stone Ring
+--------
+Item Level: 82
+--------
++14% to Cold and Lightning Resistances (implicit)
+";
+        let res_en =
+            parse_and_match_clipboard(clip_en, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(res_en.matched_base_id, Some(cold_light_id));
+        assert_eq!(
+            res_en.matched_base_key.as_deref(),
+            Some("Metadata/Items/Rings/FourRing13c")
+        );
+        assert!(res_en.can_use_as_start, "block={:?}", res_en.block_reason);
+
+        // 2. Rolled RU implicit `+15%` inside `12–16%` selects exact Cold+Lightning base.
+        let clip_ru = "\
+Класс предмета: Кольца
+Редкость: Редкий
+Перстень бури
+Кольцо с двумя камнями
+--------
+Уровень предмета: 82
+--------
++15% к сопротивлению холоду и молнии (собственный)
+";
+        let res_ru =
+            parse_and_match_clipboard(clip_ru, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(res_ru.matched_base_id, Some(cold_light_id));
+        assert_eq!(
+            res_ru.matched_base_key.as_deref(),
+            Some("Metadata/Items/Rings/FourRing13c")
+        );
+        assert!(res_ru.can_use_as_start, "block={:?}", res_ru.block_reason);
+
+        // 3. Ambiguous Two-Stone Ring without matching implicit MUST NOT pick candidate #1!
+        let clip_ambig = "\
+Item Class: Rings
+Rarity: Rare
+Mystery Band
+Two-Stone Ring
+--------
+Item Level: 82
+";
+        let res_ambig =
+            parse_and_match_clipboard(clip_ambig, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            res_ambig.matched_base_id.is_none(),
+            "ambiguous Two-Stone Ring must not silently resolve to {:?}",
+            res_ambig.matched_base_id
+        );
+        assert!(
+            res_ambig.matched_base_key.is_none(),
+            "ambiguous Two-Stone Ring must expose matched_base_key=None, got {:?}",
+            res_ambig.matched_base_key
+        );
+        assert!(!res_ambig.can_use_as_start);
+        assert!(res_ambig.starting_item.is_none());
+        assert!(
+            res_ambig
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("несколько вариантов базы")),
+            "expected ambiguous base RU blocker, got {:?}",
+            res_ambig.block_reason
+        );
+
+        // 4. Legacy pre-`.csd` implicit format (`12–16 cold and lightning damage resistance%`) also resolves.
+        let mut legacy_cat = cat.clone();
+        for b in &mut legacy_cat.base_items {
+            match b.id.as_str() {
+                "Metadata/Items/Rings/FourRing13a" => {
+                    b.implicit_mods_en = vec!["12–16 fire and cold damage resistance%".to_owned()];
+                    b.implicit_mods_ru = b.implicit_mods_en.clone();
+                }
+                "Metadata/Items/Rings/FourRing13b" => {
+                    b.implicit_mods_en =
+                        vec!["12–16 fire and lightning damage resistance%".to_owned()];
+                    b.implicit_mods_ru = b.implicit_mods_en.clone();
+                }
+                "Metadata/Items/Rings/FourRing13c" => {
+                    b.implicit_mods_en =
+                        vec!["12–16 cold and lightning damage resistance%".to_owned()];
+                    b.implicit_mods_ru = b.implicit_mods_en.clone();
+                }
+                _ => {}
+            }
+        }
+        let res_legacy =
+            parse_and_match_clipboard(clip_en, &legacy_cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(res_legacy.matched_base_id, Some(cold_light_id));
+        assert!(res_legacy.can_use_as_start);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_matches_csd_permyriad_minmax_and_negated_affixes() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.item_classes.push(poe2_data::ItemClassRecord {
+            id: "Ring".to_owned(),
+            name_en: "Rings".to_owned(),
+            name_ru: Some("Кольца".to_owned()),
+        });
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Rings/Ring1".to_owned(),
+            item_class_id: "Ring".to_owned(),
+            name_en: "Iron Ring".to_owned(),
+            name_ru: Some("Железное кольцо".to_owned()),
+            inherits_from: "Metadata/Items/Rings/AbstractRing".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+
+        let ring_spawn = vec![poe2_data::SpawnWeightRule {
+            tag_id: "ring".to_owned(),
+            weight: 1000,
+        }];
+        cat.mods.push(ModRecord {
+            id: "LifeLeechRing2".to_owned(),
+            name_en: "of the Lamprey".to_owned(),
+            name_ru: Some("миноги".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 50,
+            spawn_level_override: 0,
+            families: vec!["LifeLeech".to_owned()],
+            tags: vec!["life".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "base_life_leech_from_physical_attack_damage_permyriad".to_owned(),
+                min: 600,
+                max: 690,
+            }],
+            spawn_weights: ring_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "AddedLightningRing4".to_owned(),
+            name_en: "Crackling".to_owned(),
+            name_ru: Some("Трескучий".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 44,
+            spawn_level_override: 0,
+            families: vec!["AddedLightningDamage".to_owned()],
+            tags: vec!["elemental".to_owned(), "lightning".to_owned()],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "attack_minimum_added_lightning_damage".to_owned(),
+                    min: 1,
+                    max: 2,
+                },
+                ModStatBound {
+                    stat_id: "attack_maximum_added_lightning_damage".to_owned(),
+                    min: 28,
+                    max: 35,
+                },
+            ],
+            spawn_weights: ring_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "AddedLightningRing5".to_owned(),
+            name_en: "Arcing".to_owned(),
+            name_ru: Some("Дуговой".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 60,
+            spawn_level_override: 0,
+            families: vec!["AddedLightningDamage".to_owned()],
+            tags: vec!["elemental".to_owned(), "lightning".to_owned()],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "attack_minimum_added_lightning_damage".to_owned(),
+                    min: 1,
+                    max: 2,
+                },
+                ModStatBound {
+                    stat_id: "attack_maximum_added_lightning_damage".to_owned(),
+                    min: 36,
+                    max: 45,
+                },
+            ],
+            spawn_weights: ring_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "ReducedCharmChargesUsed6".to_owned(),
+            name_en: "of Conservation".to_owned(),
+            name_ru: Some("бережливости".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 81,
+            spawn_level_override: 0,
+            families: vec!["BeltCharmChargesUsed".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "charm_charges_used_+%".to_owned(),
+                min: -25,
+                max: -23,
+            }],
+            spawn_weights: ring_spawn,
+            is_essence_only: false,
+        });
+
+        let csd = r#"
+description
+	1 base_life_leech_from_physical_attack_damage_permyriad
+	1
+		1|# "[LifeLeech|Leech] {0}% of [Physical] [Attack] Damage as Life" divide_by_one_hundred 1
+	lang "Russian"
+	1
+		1|# "{0}% [Physical|физического] урона от [Attack|атак] [LifeLeech|похищается] в виде здоровья" divide_by_one_hundred 1
+
+description
+	2 attack_minimum_added_lightning_damage attack_maximum_added_lightning_damage
+	1
+		# # "Adds {0} to {1} [Lightning] damage to [Attack|Attacks]"
+	lang "Russian"
+	1
+		# # "Добавляет от {0} до {1} урона молнией к [Attack|атакам]"
+
+description
+	1 charm_charges_used_+%
+	2
+		1|# "{0}% increased [Charm] Charges used"
+		#|-1 "{0}% reduced [Charm] Charges used" negate 1 canonical_line
+	lang "Russian"
+	2
+		1|# "{0}% увеличение количества используемых зарядов [Charm|оберегов]"
+		#|-1 "{0}% снижение количества используемых зарядов [Charm|оберегов]" negate 1 canonical_line
+"#;
+        cat.mod_descriptions =
+            poe2_data::StatDescriptionCatalog::parse_and_build_for_mods(csd.as_bytes(), &cat.mods);
+
+        let prices = default_fallback_prices("Standard");
+        let clip = "\
+Item Class: Rings
+Rarity: Rare
+Tempest Loop
+Iron Ring
+--------
+Item Level: 82
+--------
+Leech 6.5% of Physical Attack Damage as Life
+Adds 1 to 30 Lightning damage to Attacks
+24% reduced Charm Charges used
+";
+        let res = parse_and_match_clipboard(clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            res.unmatched_mods.is_empty(),
+            "unexpected unmatched mods: {:?}",
+            res.unmatched_mods
+        );
+        assert!(
+            res.ambiguous_mods.is_empty(),
+            "unexpected ambiguous mods: {:?}",
+            res.ambiguous_mods
+        );
+        assert!(res.can_use_as_start, "block={:?}", res.block_reason);
+        assert_eq!(res.matched_affixes.len(), 3);
+
+        let leech = res
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "LifeLeechRing2")
+            .unwrap();
+        assert_eq!(leech.tier, 1);
+        assert_eq!(leech.rolled_values, vec![650]);
+
+        let light = res
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "AddedLightningRing4")
+            .unwrap();
+        assert_eq!(light.tier, 2);
+        assert_eq!(light.rolled_values, vec![1, 30]);
+
+        let charm = res
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "ReducedCharmChargesUsed6")
+            .unwrap();
+        assert_eq!(charm.tier, 1);
+        assert_eq!(charm.rolled_values, vec![-24]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_shortbow_hybrid_phys_accuracy_ambiguity_and_unmatched_resolution() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.item_classes.push(poe2_data::ItemClassRecord {
+            id: "Bow".to_owned(),
+            name_en: "Bows".to_owned(),
+            name_ru: Some("Луки".to_owned()),
+        });
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Weapons/TwoHandWeapons/Bows/Bow1".to_owned(),
+            item_class_id: "Bow".to_owned(),
+            name_en: "Shortbow".to_owned(),
+            name_ru: Some("Короткий лук".to_owned()),
+            inherits_from: "Metadata/Items/Weapons/TwoHandWeapons/Bows/AbstractBow".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec![
+                "bow".to_owned(),
+                "two_hand_weapon".to_owned(),
+                "weapon".to_owned(),
+                "default".to_owned(),
+            ],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+
+        let bow_spawn = vec![
+            poe2_data::SpawnWeightRule {
+                tag_id: "bow".to_owned(),
+                weight: 1000,
+            },
+            poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            },
+        ];
+        cat.mods.push(ModRecord {
+            id: "LocalIncreasedPhysicalDamagePercent2".to_owned(),
+            name_en: "Serrated".to_owned(),
+            name_ru: Some("Зазубренный".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 11,
+            spawn_level_override: 0,
+            families: vec!["LocalPhysicalDamagePercent".to_owned()],
+            tags: vec!["physical".to_owned(), "damage".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_physical_damage_+%".to_owned(),
+                min: 35,
+                max: 49,
+            }],
+            spawn_weights: bow_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "LocalAccuracyRating3".to_owned(),
+            name_en: "of Precision".to_owned(),
+            name_ru: Some("точности".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 16,
+            spawn_level_override: 0,
+            families: vec!["LocalAccuracyRating".to_owned()],
+            tags: vec!["attack".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_accuracy_rating".to_owned(),
+                min: 60,
+                max: 99,
+            }],
+            spawn_weights: bow_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "LocalIncreasedPhysicalDamagePercentAndAccuracyRating4".to_owned(),
+            name_en: "Wicked".to_owned(),
+            name_ru: Some("Порочный".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 33,
+            spawn_level_override: 0,
+            families: vec!["LocalPhysicalDamagePercent".to_owned()],
+            tags: vec![
+                "physical".to_owned(),
+                "damage".to_owned(),
+                "attack".to_owned(),
+            ],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "local_physical_damage_+%".to_owned(),
+                    min: 35,
+                    max: 44,
+                },
+                ModStatBound {
+                    stat_id: "local_accuracy_rating".to_owned(),
+                    min: 73,
+                    max: 97,
+                },
+            ],
+            spawn_weights: bow_spawn,
+            is_essence_only: false,
+        });
+
+        let csd = r#"
+description
+	1 local_physical_damage_+%
+	1
+		1|# "{0}% increased [Physical] Damage"
+	lang "Russian"
+	1
+		1|# "{0}% увеличение [Physical|физического] урона"
+
+description
+	1 local_accuracy_rating
+	1
+		1|# "+{0} to [Accuracy] Rating"
+	lang "Russian"
+	1
+		1|# "+{0} к [Accuracy|меткости]"
+"#;
+        cat.mod_descriptions =
+            poe2_data::StatDescriptionCatalog::parse_and_build_for_mods(csd.as_bytes(), &cat.mods);
+
+        let prices = default_fallback_prices("Standard");
+        // 1. Both 2-single-mods (Prefix Phys% + Suffix Accuracy) AND 1-hybrid-mod
+        //    (`LocalIncreasedPhysicalDamagePercentAndAccuracyRating4`, 35-44 / 73-97) are valid ->
+        //    MUST be flagged ambiguous (`can_use_as_start == false`) with RU hybrid blocker!
+        let ambig_clip = "\
+Item Class: Bows
+Rarity: Rare
+Hawk String
+Shortbow
+--------
+Item Level: 50
+--------
+40% increased Physical Damage
++80 to Accuracy Rating
+";
+        let res_ambig =
+            parse_and_match_clipboard(ambig_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(
+            res_ambig.matched_base_key.as_deref(),
+            Some("Metadata/Items/Weapons/TwoHandWeapons/Bows/Bow1")
+        );
+        assert!(
+            !res_ambig.can_use_as_start,
+            "Shortbow 40% Phys + +80 Accuracy must block auto-start due to hybrid ambiguity"
+        );
+        assert!(res_ambig.starting_item.is_none());
+        assert!(
+            !res_ambig.ambiguous_mods.is_empty(),
+            "expected hybrid ambiguity entry, got {:?}",
+            res_ambig.ambiguous_mods
+        );
+        assert!(
+            res_ambig
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("гибрид")),
+            "expected RU hybrid ambiguity blocker, got {:?}",
+            res_ambig.block_reason
+        );
+
+        // 2. Roll outside hybrid range (`48%` Phys > `44%` max hybrid) resolves cleanly as 2 mods.
+        let clear_two_clip = ambig_clip.replace("40%", "48%");
+        let res_two =
+            parse_and_match_clipboard(&clear_two_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(res_two.can_use_as_start, "block={:?}", res_two.block_reason);
+        assert!(res_two.ambiguous_mods.is_empty());
+        assert_eq!(res_two.matched_affixes.len(), 2);
+
+        // 3. When one line cannot match as a single mod (remove single Accuracy range overlap),
+        //    the pair resolves directly as the 1 hybrid mod.
+        let mut hybrid_only_cat = cat.clone();
+        for m in &mut hybrid_only_cat.mods {
+            if m.id == "LocalAccuracyRating3" {
+                m.stats[0].min = 100;
+                m.stats[0].max = 150;
+            }
+        }
+        let res_hyb =
+            parse_and_match_clipboard(ambig_clip, &hybrid_only_cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(res_hyb.can_use_as_start, "block={:?}", res_hyb.block_reason);
+        assert!(res_hyb.ambiguous_mods.is_empty());
+        assert!(
+            res_hyb.unmatched_mods.is_empty(),
+            "unexpected unmatched: {:?}",
+            res_hyb.unmatched_mods
+        );
+        assert_eq!(res_hyb.matched_affixes.len(), 1);
+        assert_eq!(
+            res_hyb.matched_affixes[0].mod_id,
+            "LocalIncreasedPhysicalDamagePercentAndAccuracyRating4"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_magic_slot_capacity_disambiguates_hybrids() {
+        let prices = default_fallback_prices("Standard");
+
+        // 1. Magic Attuned Wand (ilvl 82): `25% more Spell Damage` + `+42 to maximum Mana`.
+        //    Two separate prefixes exceed Magic's 1-prefix cap, so the ONLY legal interpretation
+        //    is the single hybrid prefix `MoreSpellDamageAndManaOnWeapon7`.
+        let mut wand_cat = build_fallback_wand_catalog();
+        let wand_spawn = vec![
+            poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1,
+            },
+            poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            },
+        ];
+        wand_cat.mods.push(ModRecord {
+            id: "MoreSpellDamageOnWeapon2".to_owned(),
+            name_en: "Adept's".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 8,
+            families: vec!["WeaponCasterDamagePrefix".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "wand_mod_all_spell_damage_+%_final".to_owned(),
+                min: 24,
+                max: 26,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        wand_cat.mods.push(ModRecord {
+            id: "IncreasedMana4".to_owned(),
+            name_en: "Sapphire".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 25,
+            families: vec!["IncreasedMana".to_owned()],
+            tags: Vec::new(),
+            stats: vec![ModStatBound {
+                stat_id: "base_maximum_mana".to_owned(),
+                min: 35,
+                max: 54,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        wand_cat.mods.push(ModRecord {
+            id: "MoreSpellDamageAndManaOnWeapon7".to_owned(),
+            name_en: "Lich's".to_owned(),
+            name_ru: None,
+            domain: 1,
+            generation_type: 1,
+            level: 80,
+            families: vec!["SpellDamageAndMana".to_owned()],
+            tags: Vec::new(),
+            stats: vec![
+                ModStatBound {
+                    stat_id: "wand_mod_all_spell_damage_+%_final".to_owned(),
+                    min: 25,
+                    max: 28,
+                },
+                ModStatBound {
+                    stat_id: "base_maximum_mana".to_owned(),
+                    min: 42,
+                    max: 45,
+                },
+            ],
+            spawn_weights: wand_spawn,
+            is_essence_only: false,
+            spawn_level_override: 0,
+        });
+        let magic_wand_clip = "\
+Item Class: Wands
+Rarity: Magic
+Lich's Attuned Wand
+--------
+Item Level: 82
+--------
+25% more Spell Damage
++42 to maximum Mana
+";
+        let res_wand =
+            parse_and_match_clipboard(magic_wand_clip, &wand_cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(
+            res_wand.can_use_as_start,
+            "Magic Attuned Wand must disambiguate to 1 hybrid prefix, block={:?}",
+            res_wand.block_reason
+        );
+        assert!(res_wand.ambiguous_mods.is_empty());
+        assert_eq!(res_wand.matched_affixes.len(), 1);
+        assert_eq!(res_wand.matched_affixes[0].slot, AffixSlot::Prefix);
+        assert_eq!(
+            res_wand.matched_affixes[0].mod_id,
+            "MoreSpellDamageAndManaOnWeapon7"
+        );
+
+        // 2. Magic Shortbow: `40% increased Physical Damage` (P) + `+80 to Accuracy Rating` (S)
+        //    + `12% increased Attack Speed` (S). Two suffixes exceed Magic's 1-suffix cap, so
+        //    replacing `Phys% + Accuracy` with hybrid `LocalIncreasedPhysicalDamagePercentAndAccuracyRating4`
+        //    (P) leaves a legal 1P + 1S Magic Shortbow.
+        let mut bow_cat = build_fallback_wand_catalog();
+        bow_cat.item_classes.push(poe2_data::ItemClassRecord {
+            id: "Bow".to_owned(),
+            name_en: "Bows".to_owned(),
+            name_ru: Some("Луки".to_owned()),
+        });
+        bow_cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Weapons/TwoHandWeapons/Bows/Bow1".to_owned(),
+            item_class_id: "Bow".to_owned(),
+            name_en: "Shortbow".to_owned(),
+            name_ru: Some("Короткий лук".to_owned()),
+            inherits_from: "Metadata/Items/Weapons/TwoHandWeapons/Bows/AbstractBow".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec![
+                "bow".to_owned(),
+                "two_hand_weapon".to_owned(),
+                "weapon".to_owned(),
+                "default".to_owned(),
+            ],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        let bow_spawn = vec![
+            poe2_data::SpawnWeightRule {
+                tag_id: "bow".to_owned(),
+                weight: 1000,
+            },
+            poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            },
+        ];
+        bow_cat.mods.push(ModRecord {
+            id: "LocalIncreasedPhysicalDamagePercent2".to_owned(),
+            name_en: "Serrated".to_owned(),
+            name_ru: Some("Зазубренный".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 11,
+            spawn_level_override: 0,
+            families: vec!["LocalPhysicalDamagePercent".to_owned()],
+            tags: vec!["physical".to_owned(), "damage".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_physical_damage_+%".to_owned(),
+                min: 35,
+                max: 49,
+            }],
+            spawn_weights: bow_spawn.clone(),
+            is_essence_only: false,
+        });
+        bow_cat.mods.push(ModRecord {
+            id: "LocalAccuracyRating3".to_owned(),
+            name_en: "of Precision".to_owned(),
+            name_ru: Some("точности".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 16,
+            spawn_level_override: 0,
+            families: vec!["LocalAccuracyRating".to_owned()],
+            tags: vec!["attack".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_accuracy_rating".to_owned(),
+                min: 60,
+                max: 99,
+            }],
+            spawn_weights: bow_spawn.clone(),
+            is_essence_only: false,
+        });
+        bow_cat.mods.push(ModRecord {
+            id: "LocalIncreasedPhysicalDamagePercentAndAccuracyRating4".to_owned(),
+            name_en: "Wicked".to_owned(),
+            name_ru: Some("Порочный".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 33,
+            spawn_level_override: 0,
+            families: vec!["LocalPhysicalDamagePercent".to_owned()],
+            tags: vec![
+                "physical".to_owned(),
+                "damage".to_owned(),
+                "attack".to_owned(),
+            ],
+            stats: vec![
+                ModStatBound {
+                    stat_id: "local_physical_damage_+%".to_owned(),
+                    min: 35,
+                    max: 44,
+                },
+                ModStatBound {
+                    stat_id: "local_accuracy_rating".to_owned(),
+                    min: 73,
+                    max: 97,
+                },
+            ],
+            spawn_weights: bow_spawn.clone(),
+            is_essence_only: false,
+        });
+        bow_cat.mods.push(ModRecord {
+            id: "LocalIncreasedAttackSpeed2".to_owned(),
+            name_en: "of Ease".to_owned(),
+            name_ru: Some("лёгкости".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 11,
+            spawn_level_override: 0,
+            families: vec!["IncreasedAttackSpeed".to_owned()],
+            tags: vec!["attack".to_owned(), "speed".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "local_attack_speed_+%".to_owned(),
+                min: 10,
+                max: 14,
+            }],
+            spawn_weights: bow_spawn,
+            is_essence_only: false,
+        });
+        let csd = r#"
+description
+	1 local_physical_damage_+%
+	1
+		1|# "{0}% increased [Physical] Damage"
+	lang "Russian"
+	1
+		1|# "{0}% увеличение [Physical|физического] урона"
+
+description
+	1 local_accuracy_rating
+	1
+		1|# "+{0} to [Accuracy] Rating"
+	lang "Russian"
+	1
+		1|# "+{0} к [Accuracy|меткости]"
+
+description
+	1 local_attack_speed_+%
+	1
+		1|# "{0}% increased Attack Speed"
+	lang "Russian"
+	1
+		1|# "{0}% повышение скорости атаки"
+"#;
+        bow_cat.mod_descriptions = poe2_data::StatDescriptionCatalog::parse_and_build_for_mods(
+            csd.as_bytes(),
+            &bow_cat.mods,
+        );
+
+        let magic_bow_clip = "\
+Item Class: Bows
+Rarity: Magic
+Wicked Shortbow of Ease
+--------
+Item Level: 50
+--------
+40% increased Physical Damage
++80 to Accuracy Rating
+12% increased Attack Speed
+";
+        let res_bow =
+            parse_and_match_clipboard(magic_bow_clip, &bow_cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(
+            res_bow.can_use_as_start,
+            "Magic Shortbow must disambiguate to 1 hybrid prefix + 1 suffix, block={:?}",
+            res_bow.block_reason
+        );
+        assert!(res_bow.ambiguous_mods.is_empty());
+        assert_eq!(res_bow.matched_affixes.len(), 2);
+        let prefixes: Vec<&MatchedClipboardAffix> = res_bow
+            .matched_affixes
+            .iter()
+            .filter(|m| m.slot == AffixSlot::Prefix)
+            .collect();
+        let suffixes: Vec<&MatchedClipboardAffix> = res_bow
+            .matched_affixes
+            .iter()
+            .filter(|m| m.slot == AffixSlot::Suffix)
+            .collect();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(suffixes.len(), 1);
+        assert_eq!(
+            prefixes[0].mod_id,
+            "LocalIncreasedPhysicalDamagePercentAndAccuracyRating4"
+        );
+        assert_eq!(suffixes[0].mod_id, "LocalIncreasedAttackSpeed2");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_withered_wand_crafted_origin_and_base_compatibility() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.mods.clear();
+        cat.essence_mods.clear();
+
+        let wand_spawn = vec![
+            poe2_data::SpawnWeightRule {
+                tag_id: "wand".to_owned(),
+                weight: 1000,
+            },
+            poe2_data::SpawnWeightRule {
+                tag_id: "default".to_owned(),
+                weight: 0,
+            },
+        ];
+        // Natural +2 Spell Skills (T3) vs Essence-only +2 Spell Skills (T2).
+        cat.mods.push(ModRecord {
+            id: "GlobalSpellGemsLevelWeaponPrefix2".to_owned(),
+            name_en: "Mage's".to_owned(),
+            name_ru: Some("Мага".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 25,
+            spawn_level_override: 0,
+            families: vec!["SpellSkillGemLevel".to_owned()],
+            tags: vec!["caster".to_owned(), "gem".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "spell_skill_gem_level_+".to_owned(),
+                min: 2,
+                max: 2,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "EssenceSpellSkillLevel1HPrefix1".to_owned(),
+            name_en: "of Essence".to_owned(),
+            name_ru: Some("эссенции".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 65,
+            spawn_level_override: 0,
+            families: vec!["SpellSkillGemLevel".to_owned()],
+            tags: vec!["caster".to_owned(), "gem".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "spell_skill_gem_level_+".to_owned(),
+                min: 2,
+                max: 2,
+            }],
+            spawn_weights: Vec::new(),
+            is_essence_only: true,
+        });
+        cat.essence_mods.push(poe2_data::EssenceModRecord {
+            essence_base_item_id: "Metadata/Items/Currency/EssenceSpell".to_owned(),
+            target_category_id: "Wand".to_owned(),
+            target_item_classes: vec!["Wand".to_owned()],
+            mod_id: Some("EssenceSpellSkillLevel1HPrefix1".to_owned()),
+            display_mod_id: None,
+            text_en: "+2 to Level of all Spell Skills".to_owned(),
+            text_ru: Some("+2 к уровню всех камней умений чар".to_owned()),
+            outcome_mod_ids: vec!["EssenceSpellSkillLevel1HPrefix1".to_owned()],
+            outcome_mod_weights: None,
+        });
+
+        // Natural Exposure Effect (T1) vs Alloy Exposure Effect (T2, `is_essence_only = false`
+        // in raw datc64 but zero spawn_weights + EssenceMods -> `effective_essence_only = true`).
+        cat.mods.push(ModRecord {
+            id: "ExposureEffect2".to_owned(),
+            name_en: "of Exposure".to_owned(),
+            name_ru: Some("восприимчивости".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 60,
+            spawn_level_override: 0,
+            families: vec!["ExposureEffect".to_owned()],
+            tags: vec!["elemental".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "exposure_effect_+%".to_owned(),
+                min: 40,
+                max: 50,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "AlloyExposureEffect1".to_owned(),
+            name_en: "of the Alloy".to_owned(),
+            name_ru: Some("сплава".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 50,
+            spawn_level_override: 0,
+            families: vec!["ExposureEffect".to_owned()],
+            tags: vec!["elemental".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "exposure_effect_+%".to_owned(),
+                min: 40,
+                max: 50,
+            }],
+            spawn_weights: Vec::new(),
+            is_essence_only: false,
+        });
+        cat.essence_mods.push(poe2_data::EssenceModRecord {
+            essence_base_item_id: "Metadata/Items/Currency/AlloyExposure".to_owned(),
+            target_category_id: "Wand".to_owned(),
+            target_item_classes: vec!["Wand".to_owned()],
+            mod_id: Some("AlloyExposureEffect1".to_owned()),
+            display_mod_id: None,
+            text_en: "(40–50)% increased Exposure Effect".to_owned(),
+            text_ru: Some("(40–50)% увеличение эффекта восприимчивости".to_owned()),
+            outcome_mod_ids: vec!["AlloyExposureEffect1".to_owned()],
+            outcome_mod_weights: None,
+        });
+
+        // Base-restricted mod: banned on Bone Wand (`no_lightning_spell_mods = 0`).
+        cat.mods.push(ModRecord {
+            id: "LightningSpellLevel1".to_owned(),
+            name_en: "Tempest".to_owned(),
+            name_ru: Some("Бури".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 50,
+            spawn_level_override: 0,
+            families: vec!["LightningSpellLevel".to_owned()],
+            tags: vec!["lightning".to_owned(), "caster".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "lightning_spell_skill_gem_level_+".to_owned(),
+                min: 3,
+                max: 3,
+            }],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "no_lightning_spell_mods".to_owned(),
+                    weight: 0,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "wand".to_owned(),
+                    weight: 1000,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+        });
+
+        // Two overlapping same-origin natural tiers (testing strict tier ambiguity).
+        cat.mods.push(ModRecord {
+            id: "CastSpeedOverlap1".to_owned(),
+            name_en: "of Celerity".to_owned(),
+            name_ru: Some("стремительности".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 30,
+            spawn_level_override: 0,
+            families: vec!["CastSpeed".to_owned()],
+            tags: vec!["caster".to_owned(), "speed".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "base_cast_speed_+%".to_owned(),
+                min: 15,
+                max: 25,
+            }],
+            spawn_weights: wand_spawn.clone(),
+            is_essence_only: false,
+        });
+        cat.mods.push(ModRecord {
+            id: "CastSpeedOverlap2".to_owned(),
+            name_en: "of Acclaim".to_owned(),
+            name_ru: Some("признания".to_owned()),
+            domain: 1,
+            generation_type: 2,
+            level: 50,
+            spawn_level_override: 0,
+            families: vec!["CastSpeed".to_owned()],
+            tags: vec!["caster".to_owned(), "speed".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "base_cast_speed_+%".to_owned(),
+                min: 20,
+                max: 30,
+            }],
+            spawn_weights: wand_spawn,
+            is_essence_only: false,
+        });
+
+        let csd = r#"
+description
+	1 spell_skill_gem_level_+
+	1
+		1|# "+{0} to Level of all [Spell] Skills"
+	lang "Russian"
+	1
+		1|# "+{0} к уровню всех камней умений чар"
+
+description
+	1 exposure_effect_+%
+	1
+		1|# "{0}% increased [Exposure] Effect"
+	lang "Russian"
+	1
+		1|# "{0}% увеличение эффекта [Exposure|восприимчивости]"
+
+description
+	1 lightning_spell_skill_gem_level_+
+	1
+		1|# "+{0} to Level of all [Lightning] [Spell] Skills"
+	lang "Russian"
+	1
+		1|# "+{0} к уровню всех камней умений чар молнии"
+
+description
+	1 base_cast_speed_+%
+	1
+		1|# "{0}% increased [Cast] Speed"
+	lang "Russian"
+	1
+		1|# "{0}% увеличение скорости сотворения чар"
+"#;
+        cat.mod_descriptions =
+            poe2_data::StatDescriptionCatalog::parse_and_build_for_mods(csd.as_bytes(), &cat.mods);
+
+        let prices = default_fallback_prices("Standard");
+        // 1. Both Withered Wand `(crafted)` lines MUST match their essence/alloy tiers!
+        let crafted_clip = "\
+Item Class: Wands
+Rarity: Rare
+Blight Spire
+Withered Wand
+--------
+Item Level: 81
+--------
++2 to Level of all Spell Skills (crafted)
+45% increased Exposure Effect (crafted)
+";
+        let res_crafted =
+            parse_and_match_clipboard(crafted_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            res_crafted.can_use_as_start,
+            "expected clean crafted match, block={:?}, unmatched={:?}, ambig={:?}",
+            res_crafted.block_reason, res_crafted.unmatched_mods, res_crafted.ambiguous_mods
+        );
+        assert_eq!(res_crafted.matched_affixes.len(), 2);
+        let spell_affix = res_crafted
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "EssenceSpellSkillLevel1HPrefix1")
+            .unwrap();
+        assert!(spell_affix.is_crafted);
+        let exp_affix = res_crafted
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "AlloyExposureEffect1")
+            .unwrap();
+        assert!(exp_affix.is_crafted);
+
+        // 2. Untagged lines MUST match natural tiers and NOT crafted/essence tiers!
+        let natural_clip = "\
+Item Class: Wands
+Rarity: Rare
+Blight Spire
+Withered Wand
+--------
+Item Level: 81
+--------
++2 to Level of all Spell Skills
+45% increased Exposure Effect
+";
+        let res_nat =
+            parse_and_match_clipboard(natural_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(res_nat.can_use_as_start, "block={:?}", res_nat.block_reason);
+        assert!(
+            res_nat
+                .matched_affixes
+                .iter()
+                .any(|a| a.mod_id == "GlobalSpellGemsLevelWeaponPrefix2" && !a.is_crafted)
+        );
+        assert!(
+            res_nat
+                .matched_affixes
+                .iter()
+                .any(|a| a.mod_id == "ExposureEffect2" && !a.is_crafted)
+        );
+
+        // 3. `compatible_base_ids` filtering: `LightningSpellLevel1` is banned on `Bone Wand`
+        //    (and `Withered Wand`), so it must NOT match on `Bone Wand` while matching on
+        //    `Galvanic Wand`.
+        let bone_clip = "\
+Item Class: Wands
+Rarity: Rare
+Ivory Spire
+Bone Wand
+--------
+Item Level: 81
+--------
++3 to Level of all Lightning Spell Skills
+";
+        let res_bone =
+            parse_and_match_clipboard(bone_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            !res_bone.can_use_as_start && res_bone.unmatched_mods.len() == 1,
+            "Bone Wand must reject lightning mod via compatible_base_ids, got matched={:?}",
+            res_bone.matched_affixes
+        );
+        let galvanic_light_clip = bone_clip.replace("Bone Wand", "Galvanic Wand");
+        let res_galvanic =
+            parse_and_match_clipboard(&galvanic_light_clip, &cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(
+            res_galvanic.can_use_as_start
+                && res_galvanic
+                    .matched_affixes
+                    .iter()
+                    .any(|a| a.mod_id == "LightningSpellLevel1"),
+            "Galvanic Wand must allow lightning mod, block={:?}",
+            res_galvanic.block_reason
+        );
+
+        // 4. Same-origin overlapping tiers (`22%` fits both `15..25` and `20..30` at ilvl 81) ->
+        //    must flag ambiguity and set `can_use_as_start = false` instead of picking arbitrary tier.
+        let overlap_clip = "\
+Item Class: Wands
+Rarity: Rare
+Quick Spire
+Withered Wand
+--------
+Item Level: 81
+--------
+22% increased Cast Speed
+";
+        let res_overlap =
+            parse_and_match_clipboard(overlap_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            !res_overlap.can_use_as_start,
+            "overlapping same-origin tiers must block auto-start"
+        );
+        assert!(res_overlap.starting_item.is_none());
+        assert_eq!(res_overlap.ambiguous_mods.len(), 1);
+        assert_eq!(res_overlap.ambiguous_mods[0].candidate_labels.len(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn allow_essences_and_allow_alloys_filter_craft_pool_independently() {
+        use poe2_data::{EssenceModRecord, EssenceRecord, SpawnWeightRule};
+        use poe2_market::default_fallback_prices;
+
+        let mut cat = CatalogData::default();
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Armours/Shields/Focus1".to_owned(),
+            name_en: "Tattered Focus".to_owned(),
+            name_ru: None,
+            item_class_id: "Focus".to_owned(),
+            inherits_from: String::new(),
+            drop_level: 75,
+            mod_domain: DOMAIN_ITEM,
+            tags: vec![
+                "focus".to_owned(),
+                "armour".to_owned(),
+                "default".to_owned(),
+            ],
+            dds_icon: None,
+            implicit_mods_en: vec![],
+            implicit_mods_ru: vec![],
+        });
+        cat.mods.extend([
+            ModRecord {
+                id: "FocusSpellDamage1".to_owned(),
+                name_en: "Runic".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 70,
+                families: vec!["SpellDamage".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "spell_damage_+%".to_owned(),
+                    min: 60,
+                    max: 75,
+                }],
+                spawn_weights: vec![SpawnWeightRule {
+                    tag_id: "focus".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "AlloyCastSpeedDamageAsExtraColdHybridOneHand1".to_owned(),
+                name_en: "of the Stars".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["AlloyCastSpeedExtraCold".to_owned()],
+                tags: vec!["caster".to_owned(), "speed".to_owned()],
+                stats: vec![
+                    ModStatBound {
+                        stat_id: "base_cast_speed_+%".to_owned(),
+                        min: 16,
+                        max: 20,
+                    },
+                    ModStatBound {
+                        stat_id: "damage_+%_as_extra_cold".to_owned(),
+                        min: 10,
+                        max: 15,
+                    },
+                ],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+        ]);
+        cat.essences.extend([
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyEssenceSorcery3".to_owned(),
+                name_en: "Greater Essence of Sorcery".to_owned(),
+                name_ru: None,
+                tier: 0,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+                name_en: "Transcendent Alloy".to_owned(),
+                name_ru: None,
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss".to_owned(),
+                name_en: "Essence of the Abyss".to_owned(),
+                name_ru: None,
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+        ]);
+        cat.essence_mods.extend([
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyEssenceSorcery3".to_owned(),
+                target_category_id: "Focus".to_owned(),
+                mod_id: Some("FocusSpellDamage1".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Focus".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+                target_category_id: "Focus".to_owned(),
+                mod_id: Some("AlloyCastSpeedDamageAsExtraColdHybridOneHand1".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Focus".to_owned()],
+            },
+        ]);
+
+        let prices = default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Focus", &cat, &[], &prices, Path::new("."));
+        let spell_mg = dto
+            .families
+            .iter()
+            .find(|f| f.tiers.iter().any(|t| t.mod_id == "FocusSpellDamage1"))
+            .unwrap()
+            .mod_group;
+        let base_id = dto.bases[0].base_id;
+
+        let make_req = |allow_essences: bool, allow_alloys: bool| -> SolveRequest {
+            let mut r: SolveRequest = serde_json::from_str("{}").unwrap();
+            r.item_class = Some("Focus".to_owned());
+            r.allowed_base_ids = vec![base_id];
+            r.ilvl = 82;
+            r.allow_essences = allow_essences;
+            r.allow_alloys = allow_alloys;
+            r.required = vec![SolveModReqInput {
+                mod_group: spell_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            }];
+            r
+        };
+
+        // Default (both enabled): Sorcery + Transcendent Alloy + Abyss are all present.
+        let (pool_both, _) = build_solve_inputs_for_base_at_ilvl(
+            &make_req(true, true),
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            pool_both
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Greater Essence of Sorcery")
+        );
+        assert!(
+            pool_both
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Transcendent Alloy")
+        );
+        assert!(
+            pool_both
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Essence of the Abyss")
+        );
+
+        // allow_alloys = false: strips Transcendent Alloy, keeps Greater Essence of Sorcery & Abyss.
+        let (pool_no_alloy, _) = build_solve_inputs_for_base_at_ilvl(
+            &make_req(true, false),
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            !pool_no_alloy
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Transcendent Alloy"),
+            "allow_alloys=false must strip Transcendent Alloy"
+        );
+        assert!(
+            pool_no_alloy
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Greater Essence of Sorcery"),
+            "allow_alloys=false must keep Greater Essence of Sorcery"
+        );
+        assert!(
+            pool_no_alloy
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Essence of the Abyss")
+        );
+
+        // allow_essences = false: strips Greater Essence of Sorcery & Essence of the Abyss, keeps Transcendent Alloy.
+        let (pool_no_ess, _) = build_solve_inputs_for_base_at_ilvl(
+            &make_req(false, true),
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            !pool_no_ess
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Greater Essence of Sorcery"),
+            "allow_essences=false must strip Greater Essence of Sorcery"
+        );
+        assert!(
+            !pool_no_ess
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Essence of the Abyss"),
+            "allow_essences=false must strip Essence of the Abyss"
+        );
+        assert!(
+            pool_no_ess
+                .essences
+                .iter()
+                .any(|e| e.name_en == "Transcendent Alloy"),
+            "allow_essences=false must keep Transcendent Alloy"
+        );
+
+        // Both false: no essences or alloys remain.
+        let (pool_none, _) = build_solve_inputs_for_base_at_ilvl(
+            &make_req(false, false),
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert_eq!(pool_none.essences.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn allow_essence_equivalents_expands_focus_cast_speed_to_alloy_hybrid() {
+        use poe2_data::{EssenceModRecord, EssenceRecord, SpawnWeightRule};
+        use poe2_market::default_fallback_prices;
+
+        let mut cat = CatalogData::default();
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Armours/Shields/Focus1".to_owned(),
+            name_en: "Tattered Focus".to_owned(),
+            name_ru: None,
+            item_class_id: "Focus".to_owned(),
+            inherits_from: String::new(),
+            drop_level: 75,
+            mod_domain: DOMAIN_ITEM,
+            tags: vec![
+                "focus".to_owned(),
+                "armour".to_owned(),
+                "default".to_owned(),
+            ],
+            dds_icon: None,
+            implicit_mods_en: vec![],
+            implicit_mods_ru: vec![],
+        });
+        cat.mods.extend([
+            // Target family: IncreasedCastSpeed (Suffix) T1 (20..25), T2 (15..19).
+            ModRecord {
+                id: "IncreasedCastSpeed1".to_owned(),
+                name_en: "of Talent".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 72,
+                families: vec!["IncreasedCastSpeed".to_owned()],
+                tags: vec!["caster".to_owned(), "speed".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%".to_owned(),
+                    min: 20,
+                    max: 25,
+                }],
+                spawn_weights: vec![SpawnWeightRule {
+                    tag_id: "focus".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            ModRecord {
+                id: "IncreasedCastSpeed2".to_owned(),
+                name_en: "of Nimbleness".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 55,
+                families: vec!["IncreasedCastSpeed".to_owned()],
+                tags: vec!["caster".to_owned(), "speed".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%".to_owned(),
+                    min: 15,
+                    max: 19,
+                }],
+                spawn_weights: vec![SpawnWeightRule {
+                    tag_id: "focus".to_owned(),
+                    weight: 1000,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            },
+            // Valid Alloy hybrid equivalent in same slot (Suffix): `of the Stars`.
+            ModRecord {
+                id: "AlloyCastSpeedDamageAsExtraColdHybridOneHand1".to_owned(),
+                name_en: "of the Stars".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["AlloyCastSpeedExtraCold".to_owned()],
+                tags: vec!["caster".to_owned(), "speed".to_owned()],
+                stats: vec![
+                    ModStatBound {
+                        stat_id: "base_cast_speed_+%".to_owned(),
+                        min: 16,
+                        max: 20,
+                    },
+                    ModStatBound {
+                        stat_id: "damage_+%_as_extra_cold".to_owned(),
+                        min: 10,
+                        max: 15,
+                    },
+                ],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            // Opposite slot (Prefix) with exact same stat_id -> MUST NOT match.
+            ModRecord {
+                id: "AlloyPrefixCastSpeedTrap1".to_owned(),
+                name_en: "Stellar".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_PREFIX,
+                level: 65,
+                families: vec!["AlloyPrefixCastSpeedTrap".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%".to_owned(),
+                    min: 20,
+                    max: 25,
+                }],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            // Unrelated substring stat trap in same slot (Suffix) -> MUST NOT match.
+            ModRecord {
+                id: "AlloyCastSpeedSubstringTrap1".to_owned(),
+                name_en: "of Deception".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["AlloyCastSpeedSubstringTrap".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%_if_crit_recently".to_owned(),
+                    min: 25,
+                    max: 30,
+                }],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            // Abyss Mark stat trap -> MUST NOT match.
+            ModRecord {
+                id: "EssenceAbyssMarkTrap1".to_owned(),
+                name_en: "of the Abyssal Lord".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["EssenceAbyssMarkTrap".to_owned()],
+                tags: vec![],
+                stats: vec![
+                    ModStatBound {
+                        stat_id: "essence_abyss_guaranteed_pick".to_owned(),
+                        min: 1,
+                        max: 1,
+                    },
+                    ModStatBound {
+                        stat_id: "base_cast_speed_+%".to_owned(),
+                        min: 20,
+                        max: 25,
+                    },
+                ],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            // Below-floor Alloy equivalent (`5..8` < T2 floor `15`) -> MUST NOT match.
+            ModRecord {
+                id: "AlloyCastSpeedLowRoll1".to_owned(),
+                name_en: "of Sluggishness".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 10,
+                families: vec!["AlloyCastSpeedLowRoll".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![ModStatBound {
+                    stat_id: "base_cast_speed_+%".to_owned(),
+                    min: 5,
+                    max: 8,
+                }],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+            // Secondary-position stat equivalent (`base_cast_speed_+%` at index 1, `17..22`).
+            ModRecord {
+                id: "EssenceSecondaryCastSpeed1".to_owned(),
+                name_en: "of Arcane Haste".to_owned(),
+                name_ru: None,
+                domain: DOMAIN_ITEM,
+                generation_type: GEN_SUFFIX,
+                level: 65,
+                families: vec!["EssenceSecondaryCastSpeed".to_owned()],
+                tags: vec!["caster".to_owned()],
+                stats: vec![
+                    ModStatBound {
+                        stat_id: "damage_+%_as_extra_fire".to_owned(),
+                        min: 10,
+                        max: 15,
+                    },
+                    ModStatBound {
+                        stat_id: "base_cast_speed_+%".to_owned(),
+                        min: 17,
+                        max: 22,
+                    },
+                ],
+                spawn_weights: vec![],
+                is_essence_only: true,
+                spawn_level_override: 0,
+            },
+        ]);
+        cat.essences.extend([
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+                name_en: "Transcendent Alloy".to_owned(),
+                name_ru: None,
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyEssenceHaste4".to_owned(),
+                name_en: "Perfect Essence of Haste".to_owned(),
+                name_ru: None,
+                tier: 0,
+                is_perfect: true,
+                dds_icon: None,
+            },
+        ]);
+        cat.essence_mods.extend([
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy10".to_owned(),
+                target_category_id: "Focus".to_owned(),
+                mod_id: Some("AlloyCastSpeedDamageAsExtraColdHybridOneHand1".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![
+                    "AlloyCastSpeedDamageAsExtraColdHybridOneHand1".to_owned(),
+                    "AlloyPrefixCastSpeedTrap1".to_owned(),
+                    "AlloyCastSpeedSubstringTrap1".to_owned(),
+                    "AlloyCastSpeedLowRoll1".to_owned(),
+                ],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Focus".to_owned()],
+            },
+            EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyEssenceHaste4".to_owned(),
+                target_category_id: "Focus".to_owned(),
+                mod_id: Some("EssenceSecondaryCastSpeed1".to_owned()),
+                display_mod_id: None,
+                text_en: String::new(),
+                text_ru: None,
+                outcome_mod_ids: vec![
+                    "EssenceSecondaryCastSpeed1".to_owned(),
+                    "EssenceAbyssMarkTrap1".to_owned(),
+                ],
+                outcome_mod_weights: None,
+                target_item_classes: vec!["Focus".to_owned()],
+            },
+        ]);
+
+        let prices = default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Focus", &cat, &[], &prices, Path::new("."));
+        let find_mg = |mod_id: &str| -> u16 {
+            dto.families
+                .iter()
+                .find(|f| f.tiers.iter().any(|t| t.mod_id == mod_id))
+                .unwrap_or_else(|| panic!("missing family for {mod_id}"))
+                .mod_group
+        };
+        let cast_mg = find_mg("IncreasedCastSpeed1");
+        let stars_mg = find_mg("AlloyCastSpeedDamageAsExtraColdHybridOneHand1");
+        let secondary_mg = find_mg("EssenceSecondaryCastSpeed1");
+
+        // 1. allow_alloys = true, allow_essences = false -> K=1 group with IncreasedCastSpeed + of the Stars only.
+        let req_cast = SolveModReqInput {
+            mod_group: cast_mg,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: None,
+            allow_essence_equivalents: true,
+        };
+        let (out_req, out_groups) =
+            expand_essence_equivalent_reqs(std::slice::from_ref(&req_cast), &[], &dto, false, true);
+        assert!(
+            out_req.is_empty(),
+            "expanded required mod must move into a K=1 group"
+        );
+        assert_eq!(out_groups.len(), 1);
+        assert_eq!(out_groups[0].required_count, 1);
+        let mgs: Vec<u16> = out_groups[0]
+            .requirements
+            .iter()
+            .map(|r| r.mod_group)
+            .collect();
+        assert_eq!(
+            mgs,
+            vec![cast_mg, stars_mg],
+            "must include IncreasedCastSpeed + of the Stars and reject opposite-slot/substring/abyss/low-roll"
+        );
+        assert!(
+            out_groups[0]
+                .requirements
+                .iter()
+                .all(|r| !r.allow_essence_equivalents),
+            "expansion must clear allow_essence_equivalents for idempotency"
+        );
+
+        // 2. allow_alloys = false, allow_essences = false -> does NOT include of the Stars; stays in required.
+        let (out_req_no_alloy, out_groups_no_alloy) = expand_essence_equivalent_reqs(
+            std::slice::from_ref(&req_cast),
+            &[],
+            &dto,
+            false,
+            false,
+        );
+        assert_eq!(out_req_no_alloy.len(), 1);
+        assert_eq!(out_req_no_alloy[0].mod_group, cast_mg);
+        assert_eq!(out_groups_no_alloy.len(), 0);
+
+        // 3. Explicit min_roll_value = Some(19):
+        //    - `of the Stars` has cast speed at index 0 (`16..20`, max 20 >= 19) -> included with min_roll_value = Some(19).
+        //    - `EssenceSecondaryCastSpeed1` has cast speed at index 1 (`17..22`, min 17 < 19) -> excluded!
+        let req_roll_19 = SolveModReqInput {
+            mod_group: cast_mg,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: Some(19),
+            allow_essence_equivalents: true,
+        };
+        let (_, groups_roll_19) =
+            expand_essence_equivalent_reqs(&[req_roll_19], &[], &dto, true, true);
+        assert_eq!(groups_roll_19.len(), 1);
+        assert_eq!(groups_roll_19[0].requirements.len(), 2);
+        let stars_req = groups_roll_19[0]
+            .requirements
+            .iter()
+            .find(|r| r.mod_group == stars_mg)
+            .unwrap();
+        assert_eq!(stars_req.min_roll_value, Some(19));
+
+        // 4. Explicit min_roll_value = Some(17):
+        //    - `EssenceSecondaryCastSpeed1` has min 17 >= 17 at index 1 -> included with min_roll_value = None.
+        let req_roll_17 = SolveModReqInput {
+            mod_group: cast_mg,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: Some(17),
+            allow_essence_equivalents: true,
+        };
+        let (_, groups_roll_17) =
+            expand_essence_equivalent_reqs(&[req_roll_17], &[], &dto, true, true);
+        let sec_req = groups_roll_17[0]
+            .requirements
+            .iter()
+            .find(|r| r.mod_group == secondary_mg)
+            .unwrap();
+        assert_eq!(sec_req.min_roll_value, None);
+
+        // 5. End-to-end `build_solve_inputs_for_base_at_ilvl` builds expanded GoalSpec!
+        let base_id = dto.bases[0].base_id;
+        let mut solve_req: SolveRequest = serde_json::from_str("{}").unwrap();
+        solve_req.item_class = Some("Focus".to_owned());
+        solve_req.allowed_base_ids = vec![base_id];
+        solve_req.ilvl = 82;
+        solve_req.allow_essences = false;
+        solve_req.allow_alloys = true;
+        solve_req.required = vec![req_cast];
+        let (pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &solve_req,
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert_eq!(pool.goal.required.len(), 0);
+        assert_eq!(pool.goal.groups.len(), 1);
+        assert_eq!(pool.goal.groups[0].required_count, 1);
+        let goal_mgs: Vec<u16> = pool.goal.groups[0]
+            .requirements
+            .iter()
+            .map(|r| r.mod_group)
+            .collect();
+        assert_eq!(goal_mgs, vec![cast_mg, stars_mg]);
+        assert!(
+            pool.entry_bases
+                .iter()
+                .any(|o| o.id == format!("fractured_mod_{cast_mg}")),
+            "symbolic fractured_mod starter offer must survive required->K=1 expansion"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn allow_essence_equivalents_multi_k_exclusion_contiguous_runs_negative_and_dup_req() {
+        use poe2_data::ModStatBound;
+
+        let mk_tier = |tier: u8,
+                       mod_id: &str,
+                       stats: Vec<ModStatBound>,
+                       is_essence_only: bool,
+                       essence_name_en: Option<&str>|
+         -> WandModTierDto {
+            WandModTierDto {
+                tier,
+                mod_id: mod_id.to_owned(),
+                name_en: mod_id.to_owned(),
+                name_ru: mod_id.to_owned(),
+                ilvl_req: 1,
+                stats,
+                roll_summary: String::new(),
+                weight: if is_essence_only { 0.0 } else { 100.0 },
+                weight_source: String::new(),
+                weight_confidence: String::new(),
+                manual_override: false,
+                is_unknown_weight: false,
+                is_desecrated: false,
+                can_desecrate: false,
+                is_essence_only,
+                essence_name_en: essence_name_en.map(str::to_owned),
+                essence_name_ru: None,
+                primary_base_tag: "focus".to_owned(),
+                primary_roll_min: 0,
+                primary_roll_max: 0,
+                primary_stat_label_ru: String::new(),
+                primary_stat_label_en: String::new(),
+                stat_text_en: String::new(),
+                stat_text_ru: String::new(),
+                stats_display: Vec::new(),
+                compatible_base_ids: vec![1],
+            }
+        };
+        let mk_fam = |mod_group: u16,
+                      exclusion_groups: Vec<u16>,
+                      primary_stat_id: &str,
+                      tiers: Vec<WandModTierDto>|
+         -> WandModFamilyDto {
+            WandModFamilyDto {
+                mod_group,
+                exclusion_groups,
+                family_key: format!("fam_{mod_group}"),
+                label_en: format!("Fam {mod_group}"),
+                label_ru: format!("Fam {mod_group}"),
+                slot: AffixSlot::Suffix,
+                tags: vec![],
+                is_desecrated: false,
+                can_desecrate: false,
+                primary_stat_id: primary_stat_id.to_owned(),
+                compatible_base_ids: vec![1],
+                tiers,
+            }
+        };
+
+        let dto = WandCatalogDto {
+            item_class_id: "Focus".to_owned(),
+            item_class_name_en: "Foci".to_owned(),
+            item_class_name_ru: "Фокусы".to_owned(),
+            trade_category: "armour.focus".to_owned(),
+            bases: vec![],
+            families: vec![
+                // 100: Base cast speed (excl 10), T1 20..25, T2 15..19, T3 10..14.
+                mk_fam(
+                    100,
+                    vec![10],
+                    "base_cast_speed_+%",
+                    vec![
+                        mk_tier(
+                            1,
+                            "Cast1",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 20,
+                                max: 25,
+                            }],
+                            false,
+                            None,
+                        ),
+                        mk_tier(
+                            2,
+                            "Cast2",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 15,
+                                max: 19,
+                            }],
+                            false,
+                            None,
+                        ),
+                        mk_tier(
+                            3,
+                            "Cast3",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 10,
+                                max: 14,
+                            }],
+                            false,
+                            None,
+                        ),
+                    ],
+                ),
+                // 101: Mutually exclusive with 100 (shares excl 10) AND excl 20.
+                mk_fam(
+                    101,
+                    vec![10, 20],
+                    "base_cast_speed_+%",
+                    vec![mk_tier(
+                        1,
+                        "AlloyMutExcl1",
+                        vec![ModStatBound {
+                            stat_id: "base_cast_speed_+%".to_owned(),
+                            min: 18,
+                            max: 22,
+                        }],
+                        true,
+                        Some("Transcendent Alloy"),
+                    )],
+                ),
+                // 102: Shares excl 10 with 100 AND excl 20 with 101 -> mutually exclusive with BOTH.
+                //Wait: test a family sharing excl 10 with 100 (mutually exclusive with 100 & 101)
+                // and another family 103 that does NOT share excl 10 (can coexist with 100!).
+                mk_fam(
+                    102,
+                    vec![10, 30],
+                    "base_cast_speed_+%",
+                    vec![mk_tier(
+                        1,
+                        "AlloyMutExcl2",
+                        vec![ModStatBound {
+                            stat_id: "base_cast_speed_+%".to_owned(),
+                            min: 18,
+                            max: 22,
+                        }],
+                        true,
+                        Some("Transcendent Alloy"),
+                    )],
+                ),
+                // 103: Non-mutually-exclusive with 100 (excl 99) -> MUST be skipped in K>=2 groups!
+                mk_fam(
+                    103,
+                    vec![99],
+                    "base_cast_speed_+%",
+                    vec![mk_tier(
+                        1,
+                        "AlloyNonExcl1",
+                        vec![ModStatBound {
+                            stat_id: "base_cast_speed_+%".to_owned(),
+                            min: 18,
+                            max: 22,
+                        }],
+                        true,
+                        Some("Transcendent Alloy"),
+                    )],
+                ),
+                // 104: Unrelated second candidate for K=2 group.
+                mk_fam(
+                    104,
+                    vec![50],
+                    "spell_critical_strike_chance_+%",
+                    vec![mk_tier(
+                        1,
+                        "Crit1",
+                        vec![ModStatBound {
+                            stat_id: "spell_critical_strike_chance_+%".to_owned(),
+                            min: 50,
+                            max: 60,
+                        }],
+                        false,
+                        None,
+                    )],
+                ),
+                // 105: Non-contiguous qualifying tiers + mixed primary_idx (0 vs 1):
+                // T1 (allowed, idx 0, 20..25), T2 (natural disallowed, 18..22),
+                // T3 (allowed, idx 0, 18..20), T4 (allowed, idx 1, 18..22).
+                mk_fam(
+                    105,
+                    vec![10],
+                    "unrelated_primary_fallback",
+                    vec![
+                        mk_tier(
+                            1,
+                            "EssSplit1",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 20,
+                                max: 25,
+                            }],
+                            true,
+                            Some("Greater Essence of Haste"),
+                        ),
+                        mk_tier(
+                            2,
+                            "NatGap2",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 18,
+                                max: 22,
+                            }],
+                            false,
+                            None,
+                        ),
+                        mk_tier(
+                            3,
+                            "EssSplit3",
+                            vec![ModStatBound {
+                                stat_id: "base_cast_speed_+%".to_owned(),
+                                min: 18,
+                                max: 20,
+                            }],
+                            true,
+                            Some("Greater Essence of Haste"),
+                        ),
+                        mk_tier(
+                            4,
+                            "EssSplit4",
+                            vec![
+                                ModStatBound {
+                                    stat_id: "damage_+%_as_extra_cold".to_owned(),
+                                    min: 10,
+                                    max: 15,
+                                },
+                                ModStatBound {
+                                    stat_id: "base_cast_speed_+%".to_owned(),
+                                    min: 18,
+                                    max: 22,
+                                },
+                            ],
+                            true,
+                            Some("Greater Essence of Haste"),
+                        ),
+                    ],
+                ),
+                // 200: Negative reduction target: T1 -25..-23, T2 -18..-15.
+                mk_fam(
+                    200,
+                    vec![200],
+                    "attribute_requirements_+%",
+                    vec![
+                        mk_tier(
+                            1,
+                            "NegRed1",
+                            vec![ModStatBound {
+                                stat_id: "attribute_requirements_+%".to_owned(),
+                                min: -25,
+                                max: -23,
+                            }],
+                            false,
+                            None,
+                        ),
+                        mk_tier(
+                            2,
+                            "NegRed2",
+                            vec![ModStatBound {
+                                stat_id: "attribute_requirements_+%".to_owned(),
+                                min: -18,
+                                max: -15,
+                            }],
+                            false,
+                            None,
+                        ),
+                    ],
+                ),
+                // 201: Stronger negative equiv (-24..-20) -> MUST match T1..T2 and min_roll -20.
+                mk_fam(
+                    201,
+                    vec![201],
+                    "attribute_requirements_+%",
+                    vec![mk_tier(
+                        1,
+                        "EssNegGood1",
+                        vec![ModStatBound {
+                            stat_id: "attribute_requirements_+%".to_owned(),
+                            min: -24,
+                            max: -20,
+                        }],
+                        true,
+                        Some("Greater Essence of Reduction"),
+                    )],
+                ),
+                // 202: Weaker negative equiv (-7..-5) -> MUST NOT match ceiling -15!
+                mk_fam(
+                    202,
+                    vec![202],
+                    "attribute_requirements_+%",
+                    vec![mk_tier(
+                        1,
+                        "EssNegWeak1",
+                        vec![ModStatBound {
+                            stat_id: "attribute_requirements_+%".to_owned(),
+                            min: -7,
+                            max: -5,
+                        }],
+                        true,
+                        Some("Greater Essence of Reduction"),
+                    )],
+                ),
+            ],
+            currencies: vec![],
+            divine_to_exalted: 100.0,
+            unknown_weight_tiers: 0,
+        };
+
+        // A. K=2 group: mutually-exclusive 101 & 102 ARE included; non-mutually-exclusive 103 is SKIPPED!
+        let k2_group = SolveGroupReqInput {
+            required_count: 2,
+            requirements: vec![
+                SolveModReqInput {
+                    mod_group: 100,
+                    min_tier: 1,
+                    max_tier: 2,
+                    min_roll_value: None,
+                    allow_essence_equivalents: true,
+                },
+                SolveModReqInput {
+                    mod_group: 104,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                    allow_essence_equivalents: false,
+                },
+            ],
+        };
+        let (_, expanded_k2) =
+            expand_essence_equivalent_reqs(&[], std::slice::from_ref(&k2_group), &dto, false, true);
+        let k2_mgs: Vec<u16> = expanded_k2[0]
+            .requirements
+            .iter()
+            .map(|r| r.mod_group)
+            .collect();
+        assert!(k2_mgs.contains(&100));
+        assert!(k2_mgs.contains(&101));
+        assert!(k2_mgs.contains(&102));
+        assert!(k2_mgs.contains(&104));
+        assert!(
+            !k2_mgs.contains(&103),
+            "non-mutually-exclusive equiv 103 must NOT flat-expand into K>=2 group"
+        );
+
+        // B. Contiguous tier run splitting + mixed primary_idx (mod_group 105):
+        // With allow_essences=true, allow_alloys=false, min_roll_value=Some(18):
+        // T1 (idx 0, Some(18)), gap at T2 (disallowed), T3 (idx 0, Some(18)), T4 (idx 1, None).
+        let req_100 = SolveModReqInput {
+            mod_group: 100,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: Some(18),
+            allow_essence_equivalents: true,
+        };
+        let (_, expanded_runs) =
+            expand_essence_equivalent_reqs(std::slice::from_ref(&req_100), &[], &dto, true, false);
+        let runs_105: Vec<(u8, u8, Option<i32>)> = expanded_runs[0]
+            .requirements
+            .iter()
+            .filter(|r| r.mod_group == 105)
+            .map(|r| (r.min_tier, r.max_tier, r.min_roll_value))
+            .collect();
+        assert_eq!(
+            runs_105,
+            vec![(1, 1, Some(18)), (3, 3, Some(18)), (4, 4, None)],
+            "must split non-contiguous tiers and primary_idx transitions without admitting T2 or dropping min_roll_value"
+        );
+
+        // C. Negative reduction stat: -25..-23 / -18..-15 matches -24..-20 (201) and rejects -7..-5 (202).
+        let req_neg = SolveModReqInput {
+            mod_group: 200,
+            min_tier: 1,
+            max_tier: 2,
+            min_roll_value: None,
+            allow_essence_equivalents: true,
+        };
+        let (_, expanded_neg) =
+            expand_essence_equivalent_reqs(std::slice::from_ref(&req_neg), &[], &dto, true, false);
+        let neg_mgs: Vec<u16> = expanded_neg[0]
+            .requirements
+            .iter()
+            .map(|r| r.mod_group)
+            .collect();
+        assert_eq!(neg_mgs, vec![200, 201]);
+
+        // D. Duplicate mod_group in req.required:
+        // D1. Compatible duplicates merge before expansion (intersect T1..T2 & T2..T3 -> T2..T2, OR flag).
+        let dup_compat = vec![
+            SolveModReqInput {
+                mod_group: 100,
+                min_tier: 1,
+                max_tier: 2,
+                min_roll_value: Some(16),
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: 100,
+                min_tier: 2,
+                max_tier: 3,
+                min_roll_value: Some(18),
+                allow_essence_equivalents: true,
+            },
+        ];
+        let (compat_req, compat_groups) =
+            expand_essence_equivalent_reqs(&dup_compat, &[], &dto, false, true);
+        assert_eq!(compat_req.len(), 0);
+        assert_eq!(compat_groups.len(), 1);
+        let base_100 = compat_groups[0]
+            .requirements
+            .iter()
+            .find(|r| r.mod_group == 100)
+            .unwrap();
+        assert_eq!(
+            (
+                base_100.min_tier,
+                base_100.max_tier,
+                base_100.min_roll_value
+            ),
+            (2, 2, Some(18))
+        );
+
+        // D2. Contradictory duplicates (T1..T1 and T3..T3) stay unexpanded and fail validation!
+        let mut bad_req: SolveRequest = serde_json::from_str("{}").unwrap();
+        bad_req.required = vec![
+            SolveModReqInput {
+                mod_group: 100,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: true,
+            },
+            SolveModReqInput {
+                mod_group: 100,
+                min_tier: 3,
+                max_tier: 3,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+        ];
+        assert!(
+            matches!(
+                validate_global_required_structure(&bad_req, &dto),
+                Err(AppError::Unreachable(_))
+            ),
+            "contradictory duplicate required mods must fail validation even with allow_essence_equivalents=true"
+        );
     }
 }

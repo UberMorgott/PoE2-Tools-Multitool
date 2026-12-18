@@ -386,6 +386,8 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         allow_whittling: false,
         allow_fracturing: false,
         allow_desecration: false,
+        allow_essences: true,
+        allow_alloys: true,
         rule_profile: RuleProfile::Patch05,
         allow_hinekora_lock: false,
         allow_catalysing: item_class_supports_catalysing(item_class),
@@ -2855,12 +2857,14 @@ fn build_problem_suite(
                                 min_tier: ps[0].1,
                                 max_tier: ps[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                             SolveModReqInput {
                                 mod_group: ss[0].0.mod_group,
                                 min_tier: ss[0].1,
                                 max_tier: ss[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                         ];
                         push_if_valid(
@@ -2898,12 +2902,14 @@ fn build_problem_suite(
                                 min_tier: ps[0].1,
                                 max_tier: ps[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                             SolveModReqInput {
                                 mod_group: ss[0].0.mod_group,
                                 min_tier: ss[0].1,
                                 max_tier: ss[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                         ];
                         req.entry_offers.push(CustomEntryOfferInput {
@@ -2965,6 +2971,7 @@ fn build_problem_suite(
                             min_tier: ps[0].1,
                             max_tier: ps[0].2,
                             min_roll_value: None,
+                            allow_essence_equivalents: false,
                         }];
                         req.groups = vec![SolveGroupReqInput {
                             required_count: 1,
@@ -2975,6 +2982,7 @@ fn build_problem_suite(
                                     min_tier: min_t,
                                     max_tier: max_t,
                                     min_roll_value: None,
+                                    allow_essence_equivalents: false,
                                 })
                                 .collect(),
                         }];
@@ -3007,6 +3015,7 @@ fn build_problem_suite(
                                 min_tier: min_t,
                                 max_tier: max_t,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             })
                             .collect();
                         push_if_valid(
@@ -3045,6 +3054,7 @@ fn build_problem_suite(
                                 min_tier: min_t,
                                 max_tier: max_t,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             })
                             .collect();
                         req.entry_offers.push(CustomEntryOfferInput {
@@ -3112,12 +3122,14 @@ fn build_problem_suite(
                                 min_tier: ps[0].1,
                                 max_tier: ps[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                             SolveModReqInput {
                                 mod_group: ds[0].0.mod_group,
                                 min_tier: ds[0].1,
                                 max_tier: ds[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                         ];
                         push_if_valid(
@@ -3148,6 +3160,7 @@ fn build_problem_suite(
                                 min_tier: min_t,
                                 max_tier: max_t,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             })
                             .collect();
                         push_if_valid(
@@ -3234,12 +3247,14 @@ fn build_problem_suite(
                                 min_tier: ps[0].1,
                                 max_tier: ps[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                             SolveModReqInput {
                                 mod_group: ss[0].0.mod_group,
                                 min_tier: ss[0].1,
                                 max_tier: ss[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                         ];
                         push_if_valid(
@@ -3284,6 +3299,7 @@ fn build_problem_suite(
                                 min_tier: min_t,
                                 max_tier: max_t,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             })
                             .collect();
                         req.entry_offers.push(CustomEntryOfferInput {
@@ -3352,12 +3368,14 @@ fn build_problem_suite(
                                 min_tier: ps[0].1,
                                 max_tier: ps[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                             SolveModReqInput {
                                 mod_group: ss[0].0.mod_group,
                                 min_tier: ss[0].1,
                                 max_tier: ss[0].2,
                                 min_roll_value: None,
+                                allow_essence_equivalents: false,
                             },
                         ];
                         push_if_valid(

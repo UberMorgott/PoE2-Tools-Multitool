@@ -6,6 +6,7 @@ pub mod dat64;
 pub mod error;
 pub mod fallback;
 pub mod snapshot;
+pub mod stat_descriptions;
 pub mod weights;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,10 +34,16 @@ pub use snapshot::{
     HistoryCreateOutcome, HistoryProgressOutcome, MarketCacheEntry, NewCraftHistoryInput,
     SavedGoal, SnapshotMeta, WorkspaceSaveOutcome, WorkspaceState, WorkspaceUpdateInput,
 };
+pub use stat_descriptions::{
+    ModDisplayInfo, STAT_DESCRIPTIONS_VPATH, StatDescriptionCatalog, StatDisplayTransform,
+    strip_link_markup,
+};
 pub use weights::{
-    ResolvedWeight, WEIGHT_PACK_VERSION, WeightConfidence, WeightEntry, WeightOverlay,
-    WeightPackDto, WeightPackEntryDto, calibrated_tier_weight, perturb_subset,
-    resolve_effective_weight,
+    CRAFT_OF_EXILE_POE2_URL, POE2DB_WEIGHT_PAGES, ResolvedWeight, WEIGHT_PACK_VERSION,
+    WeightConfidence, WeightEntry, WeightOverlay, WeightPackDto, WeightPackEntryDto,
+    build_merged_community_weight_overlay, calibrated_tier_weight, compare_mod_tier_strength,
+    is_negative_primary_series, parse_craft_of_exile_weights, parse_poe2db_mods_view_weights,
+    perturb_subset, resolve_effective_weight, sort_series_best_first,
 };
 
 const ASSETS_FINGERPRINT_KEY: &str = "assets_fingerprint";

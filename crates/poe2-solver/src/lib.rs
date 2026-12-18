@@ -28,7 +28,8 @@ pub use graph::{
     ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
 };
 pub use monte_carlo::{
-    McScratch, McSummary, run_monte_carlo, run_monte_carlo_ranked, run_monte_carlo_with_theta,
+    McScratch, McSummary, SamplingReport, SamplingStats, SamplingStatus, run_monte_carlo,
+    run_monte_carlo_ranked, run_monte_carlo_with_theta, sample_policy,
 };
 pub use neural::{
     CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_HIDDEN_DIM, CRAFT_NET_INPUT_DIM, CRAFT_NET_MAGIC,
@@ -47,15 +48,16 @@ pub use wand_craft::{
     CurrencyPriceTable, CurrencyUsage, DiscoveredTechnique, EntryBaseKind, EntryBaseOffer,
     EntryBreakEven, EssenceMode, EssenceSpec, HiddenSnipeBase, MinCostSolveInfo, ModFamilySpec,
     ModTierSpec, MonteCarloReport, NeuralFeatureContext, NeuralGuideStats, PersistedActionMeta,
-    PersistedCurrencySpec, PersistedEntryOfferLink, PersistedKeyMapper, PlanStep,
+    PersistedCurrencySpec, PersistedEntryOfferLink, PersistedKeyMapper, PlanStep, RecoveryMode,
     SanctifyTargetSpec, SolveProgressShared, SolvedWandCraftBundle, StartingAffixSpec,
     StrategyKind, StrategyReport, WeightSensitivityReport, build_wand_craft_graph,
     collect_feasible_fringe_zero_alloc, compute_echo_thresholds, extract_neural_features,
     extract_neural_features_with_defs, extract_training_samples, initial_risk_averse_theta,
     recommend_copilot_step_from_cached, rerank_fringe_zero_alloc, sanctify_hit_probability,
     sanctify_min_pre_roll, solve_copilot_recommendation, solve_copilot_recommendation_for_strategy,
-    solve_strategy_policy_for_kind, solve_wand_craft, solve_wand_craft_min_cost,
-    solve_wand_craft_min_cost_info, solve_wand_craft_with_policies, solve_wand_craft_with_progress,
+    solve_strategy_policy_for_kind, solve_strategy_policy_with_progress, solve_wand_craft,
+    solve_wand_craft_min_cost, solve_wand_craft_min_cost_info, solve_wand_craft_with_policies,
+    solve_wand_craft_with_progress,
 };
 
 #[cfg(test)]

@@ -1,8 +1,16 @@
-import { ApiError, SessionConflictError, api, getSessionToken } from './api';
-import { tierRollMax, tierRollMin } from './modSearch';
+import { ApiError, SessionConflictError, api, formatLabel, getSessionToken } from './api';
+import {
+  formatScaledRollBounds,
+  formatScaledStatValue,
+  getPrimaryStatTransform,
+  tierRollMax,
+  tierRollMin,
+} from './modSearch';
 import type {
   AffixSlot,
   AffixSpecial,
+  BoneTier,
+  ClipboardMatchResponse,
   CraftEditorDraft,
   CraftHistoryEntryDto,
   CraftHistoryProgressPayload,
@@ -11,17 +19,21 @@ import type {
   CreateHistoryRequest,
   CurrentAffixInput,
   CurrentItemInput,
+  CustomEntryOfferInput,
   ModLangMode,
   PersistedModRef,
   PlanStep,
   Provenance,
   Rarity,
+  RuleProfile,
   SolveGroupReqInput,
   SolveModReqInput,
   SolveRequest,
   SolveResponse,
   StrategyKind,
+  StrategyReport,
   WandCatalogDto,
+  WandModFamilyDto,
   WandModTierDto,
   WizardDesecSlotDraft,
   WizardPhase,
@@ -126,6 +138,7 @@ export function encodePersistedModRef(
     min_tier_mod_id: minTierObj?.mod_id ?? null,
     max_tier_mod_id: maxTierObj?.mod_id ?? null,
     min_roll_value: req.min_roll_value ?? null,
+    ...(req.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
   };
 }
 
@@ -184,6 +197,9 @@ export function cloneCurrentItem(item: CurrentItemInput | null | undefined): Cur
   if (!item) return null;
   return {
     ...item,
+    ...(item.import_unresolved_reasons
+      ? { import_unresolved_reasons: [...item.import_unresolved_reasons] }
+      : {}),
     affixes: (item.affixes ?? []).map((a) => ({
       ...a,
       special: cloneAffixSpecial(a.special),
@@ -200,6 +216,9 @@ export function encodePersistedStartItem(
     item.base_id != null ? catalog?.bases.find((b) => b.base_id === item.base_id) : undefined;
   return {
     ...item,
+    ...(item.import_unresolved_reasons
+      ? { import_unresolved_reasons: [...item.import_unresolved_reasons] }
+      : {}),
     base_key: baseObj?.id ?? item.base_key ?? null,
     affixes: (item.affixes ?? []).map((a) => {
       if (isSpecialAffix(a)) {
@@ -247,8 +266,290 @@ export function stripStartItemMetadata(item: CurrentItemInput): CurrentItemInput
   };
 }
 
-const VALID_START_RARITIES: readonly Rarity[] = ['Normal', 'Magic', 'Rare'];
+const VALID_START_RARITIES: readonly Rarity[] = ['Normal', 'Magic', 'Rare', 'Unique'];
 const VALID_PROVENANCES: readonly Provenance[] = ['Normal', 'Essence', 'Fractured', 'Desecrated'];
+
+/**
+ * Pins a starting-base affix into `required` without weakening existing `required` targets
+ * or mutating K-of-N / OR `groups`. Returns `true` if the affix is already or now in `required`.
+ */
+export function applyBaseAffixPin(
+  required: SolveModReqInput[],
+  groups: readonly SolveGroupReqInput[],
+  families: readonly WandModFamilyDto[],
+  modGroup: number,
+  tier: number,
+): boolean {
+  const fam = families.find((f) => f.mod_group === modGroup);
+  if (!fam || !fam.tiers.length) return false;
+
+  // Never weaken or overwrite an existing required target (tier bounds or min_roll_value).
+  if (required.some((r) => r.mod_group === fam.mod_group)) {
+    return true;
+  }
+
+  // Never duplicate or remove a mod already present in a K-of-N / OR group.
+  if (groups.some((g) => g.requirements.some((r) => r.mod_group === fam.mod_group))) {
+    return false;
+  }
+
+  let prefixCount = 0;
+  let suffixCount = 0;
+  const famExcl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
+  for (const r of required) {
+    const rf = families.find((f) => f.mod_group === r.mod_group);
+    if (!rf) continue;
+    if (rf.slot === 'Prefix') prefixCount += 1;
+    else if (rf.slot === 'Suffix') suffixCount += 1;
+    const rfExcl = rf.exclusion_groups.length ? rf.exclusion_groups : [rf.mod_group];
+    if (famExcl.some((eg) => rfExcl.includes(eg))) {
+      return false;
+    }
+  }
+  if ((fam.slot === 'Prefix' && prefixCount >= 3) || (fam.slot === 'Suffix' && suffixCount >= 3)) {
+    return false;
+  }
+
+  const tierObj =
+    fam.tiers.find((t) => t.tier === tier) ??
+    fam.tiers[Math.max(0, Math.min(fam.tiers.length - 1, (tier || 1) - 1))];
+  const exactTier = tierObj?.tier ?? 1;
+
+  required.push({
+    mod_group: fam.mod_group,
+    min_tier: exactTier,
+    max_tier: exactTier,
+    min_roll_value: null,
+  });
+  return true;
+}
+
+/**
+ * Re-validates a persisted `Ctrl+C` clipboard item against the current catalog: verifies
+ * base existence, ilvl, supported rarity, and re-resolves affix tiers strictly by `mod_id`.
+ */
+export function revalidatePersistedClipboard(
+  clip: ClipboardMatchResponse | null | undefined,
+  catalog: WandCatalogDto | null | undefined,
+): ClipboardMatchResponse | null {
+  if (!clip) return null;
+  if (!catalog) return clip;
+  if (
+    clip.detected_item_class &&
+    catalog.item_class_id &&
+    clip.detected_item_class !== catalog.item_class_id
+  ) {
+    return clip;
+  }
+
+  const isUnique =
+    clip.parsed.rarity === 'Unique' ||
+    /unique|уникал/i.test(clip.parsed.raw_rarity ?? '') ||
+    clip.starting_item?.rarity === 'Unique';
+  const unidentified = Boolean(clip.parsed.unidentified);
+  const mirrored = Boolean(clip.parsed.mirrored || clip.starting_item?.mirrored);
+  const unsupportedClass = clip.is_craftable_class === false;
+
+  const rawBaseKey =
+    (typeof clip.matched_base_key === 'string' && clip.matched_base_key.trim()) ||
+    (typeof clip.starting_item?.base_key === 'string' && clip.starting_item.base_key.trim()) ||
+    '';
+  const baseNameCandidates = [
+    clip.matched_base_name_en,
+    clip.matched_base_name_ru,
+    clip.parsed.base_type,
+  ]
+    .map((s) => (s ?? '').trim())
+    .filter((s) => s.length > 0);
+  const baseNameLow = baseNameCandidates.map((s) => s.toLowerCase());
+
+  let resolvedBase: WandCatalogDto['bases'][number] | undefined;
+  let ambiguousBase = false;
+  if (rawBaseKey) {
+    resolvedBase = catalog.bases.find((b) => b.id === rawBaseKey);
+  } else {
+    const nameMatches =
+      baseNameLow.length > 0
+        ? catalog.bases.filter(
+            (b) =>
+              baseNameLow.includes(b.name_en.toLowerCase()) ||
+              baseNameLow.includes(b.name_ru.toLowerCase()) ||
+              baseNameCandidates.includes(b.id),
+          )
+        : [];
+    if (nameMatches.length > 1) {
+      // Legacy persisted entry without matched_base_key on a shared base name (e.g. Two-Stone Ring):
+      // never trust a legacy numeric base_id because an earlier parse may have picked the wrong variant.
+      ambiguousBase = true;
+    } else {
+      const rawBaseId = clip.matched_base_id ?? clip.starting_item?.base_id;
+      if (rawBaseId != null) {
+        const byId = catalog.bases.find((b) => b.base_id === rawBaseId);
+        if (byId) {
+          const sameNameCount = catalog.bases.filter(
+            (b) =>
+              b.name_en.toLowerCase() === byId.name_en.toLowerCase() ||
+              (byId.name_ru && b.name_ru.toLowerCase() === byId.name_ru.toLowerCase()),
+          ).length;
+          if (sameNameCount > 1) {
+            ambiguousBase = true;
+          } else {
+            const en = (clip.matched_base_name_en ?? '').trim().toLowerCase();
+            const ru = (clip.matched_base_name_ru ?? '').trim().toLowerCase();
+            const parsedType = (clip.parsed.base_type ?? '').trim().toLowerCase();
+            const enOk = !en || byId.name_en.toLowerCase() === en;
+            const ruOk = !ru || byId.name_ru.toLowerCase() === ru;
+            const fallbackOk =
+              Boolean(en || ru) ||
+              !parsedType ||
+              byId.name_en.toLowerCase() === parsedType ||
+              byId.name_ru.toLowerCase() === parsedType ||
+              byId.id.toLowerCase() === parsedType;
+            if (enOk && ruOk && fallbackOk) {
+              resolvedBase = byId;
+            }
+          }
+        }
+      }
+      if (!resolvedBase && !ambiguousBase && nameMatches.length === 1) {
+        resolvedBase = nameMatches[0];
+      }
+    }
+  }
+
+  const rawIlvl = clip.starting_item?.ilvl ?? clip.parsed.item_level ?? null;
+  const validIlvl =
+    typeof rawIlvl === 'number' && Number.isInteger(rawIlvl) && rawIlvl >= 1 && rawIlvl <= 100
+      ? rawIlvl
+      : null;
+
+  const byModId = new Map<string, { fam: WandModFamilyDto; tier: WandModTierDto }>();
+  for (const fam of catalog.families) {
+    for (const tier of fam.tiers) {
+      if (tier.mod_id) {
+        byModId.set(tier.mod_id, { fam, tier });
+      }
+    }
+  }
+
+  let staleAffix = false;
+  const nextMatchedAffixes = (clip.matched_affixes ?? []).map((m) => {
+    const hit = m.mod_id ? byModId.get(m.mod_id) : undefined;
+    if (!hit) {
+      staleAffix = true;
+      return m;
+    }
+    return {
+      ...m,
+      mod_group: hit.fam.mod_group,
+      tier: hit.tier.tier,
+      slot: hit.fam.slot,
+      label_en: hit.fam.label_en,
+      label_ru: hit.fam.label_ru,
+    };
+  });
+
+  let rebuiltStartItem: CurrentItemInput | null = null;
+  if (clip.starting_item) {
+    const corrupted = Boolean(clip.starting_item.corrupted || clip.parsed.corrupted);
+    const usedMatchedIndices = new Set<number>();
+    const nextStartAffixes: CurrentAffixInput[] = [];
+    for (const a of clip.starting_item.affixes ?? []) {
+      if (isSpecialAffix(a)) {
+        nextStartAffixes.push({ ...a, special: cloneAffixSpecial(a.special) ?? 'None' });
+        continue;
+      }
+      let modId = typeof a.tier_mod_id === 'string' ? a.tier_mod_id.trim() : '';
+      if (!modId) {
+        const idx = (clip.matched_affixes ?? []).findIndex(
+          (m, mi) =>
+            !usedMatchedIndices.has(mi) &&
+            m.mod_group === a.mod_group &&
+            m.tier === a.tier &&
+            m.provenance === a.provenance,
+        );
+        if (idx >= 0) {
+          usedMatchedIndices.add(idx);
+          modId = clip.matched_affixes[idx].mod_id;
+        }
+      }
+      const hit = modId ? byModId.get(modId) : undefined;
+      if (!hit) {
+        staleAffix = true;
+        continue;
+      }
+      let rolledValue = a.rolled_value ?? null;
+      if (rolledValue !== null) {
+        const [lo, hi] = startAffixRollBounds(hit.tier, corrupted, a.provenance);
+        if (!Number.isInteger(rolledValue) || rolledValue < lo || rolledValue > hi) {
+          staleAffix = true;
+          rolledValue = null;
+        }
+      }
+      nextStartAffixes.push({
+        ...a,
+        mod_group: hit.fam.mod_group,
+        tier: hit.tier.tier,
+        slot: hit.fam.slot,
+        rolled_value: rolledValue,
+        special: cloneAffixSpecial(a.special) ?? 'None',
+        family_key: hit.fam.family_key,
+        tier_mod_id: hit.tier.mod_id,
+      });
+    }
+    rebuiltStartItem = {
+      ...clip.starting_item,
+      rarity: isUnique ? 'Unique' : clip.starting_item.rarity,
+      base_id: resolvedBase?.base_id ?? null,
+      base_key: resolvedBase?.id ?? (ambiguousBase ? null : rawBaseKey || null),
+      ilvl: validIlvl,
+      corrupted,
+      mirrored,
+      affixes: nextStartAffixes,
+    };
+  }
+
+  let blocker: string | null = null;
+  if (unsupportedClass) {
+    blocker = clip.block_reason || 'Этот класс предметов не поддерживается для крафта.';
+  } else if (unidentified) {
+    blocker = 'Неопознанный предмет нельзя использовать как стартовую базу.';
+  } else if (isUnique) {
+    blocker = 'Уникальные предметы не поддерживаются для крафта.';
+  } else if (mirrored) {
+    blocker = 'Отражённый (Mirrored) предмет нельзя докрафчивать.';
+  } else if (ambiguousBase) {
+    blocker =
+      'Неоднозначная база предмета — скопируйте предмет заново через Ctrl+C или выберите вариант в конструкторе';
+  } else if (!resolvedBase) {
+    blocker = 'База предмета не найдена в текущем каталоге.';
+  } else if (validIlvl === null) {
+    blocker = 'Уровень предмета (ilvl) не определён.';
+  } else if ((clip.unmatched_mods?.length ?? 0) > 0 || (clip.ambiguous_mods?.length ?? 0) > 0) {
+    blocker = clip.block_reason || 'На предмете есть нераспознанные или неоднозначные моды.';
+  } else if (staleAffix) {
+    blocker =
+      'Сохранённый предмет из буфера устарел для текущего каталога — скопируйте предмет в игре через Ctrl+C ещё раз.';
+  } else if (!rebuiltStartItem) {
+    blocker =
+      clip.block_reason ||
+      'Стартовый предмет не сформирован — скопируйте предмет в игре через Ctrl+C ещё раз.';
+  } else if (!clip.can_use_as_start) {
+    blocker = clip.block_reason || 'Предмет нельзя использовать как стартовую базу.';
+  }
+
+  return {
+    ...clip,
+    matched_base_id: resolvedBase?.base_id ?? null,
+    matched_base_key: resolvedBase?.id ?? null,
+    matched_base_name_en: resolvedBase?.name_en ?? clip.matched_base_name_en,
+    matched_base_name_ru: resolvedBase?.name_ru ?? clip.matched_base_name_ru,
+    matched_affixes: nextMatchedAffixes,
+    starting_item: rebuiltStartItem,
+    can_use_as_start: blocker === null,
+    block_reason: blocker,
+  };
+}
 
 export interface SanitizedStartItemResult {
   item: CurrentItemInput | null;
@@ -268,8 +569,6 @@ export function sanitizePersistedStartItem(
   }
 
   const rarity: Rarity = VALID_START_RARITIES.includes(item.rarity) ? item.rarity : 'Rare';
-  const defaultBase =
-    catalog.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? catalog.bases[0] ?? null;
 
   const rawBaseKey = typeof item.base_key === 'string' ? item.base_key.trim() : '';
   let resolvedBase: WandCatalogDto['bases'][number] | undefined;
@@ -278,10 +577,14 @@ export function sanitizePersistedStartItem(
 
   if (rawBaseKey) {
     // Match strictly by stable base_key: never silently fall back to an unrelated base sharing old numeric base_id.
-    const keyLow = rawBaseKey.toLowerCase();
-    resolvedBase = catalog.bases.find(
-      (b) => b.id === rawBaseKey || b.name_en.toLowerCase() === keyLow,
-    );
+    resolvedBase = catalog.bases.find((b) => b.id === rawBaseKey);
+    if (!resolvedBase) {
+      const keyLow = rawBaseKey.toLowerCase();
+      const nameHits = catalog.bases.filter((b) => b.name_en.toLowerCase() === keyLow);
+      if (nameHits.length === 1) {
+        resolvedBase = nameHits[0];
+      }
+    }
     if (!resolvedBase) {
       baseUnmatched = true;
       unmatchedBaseKey = rawBaseKey;
@@ -295,12 +598,13 @@ export function sanitizePersistedStartItem(
       unmatchedBaseKey = `#${item.base_id}`;
     }
   }
-  const baseObj = resolvedBase ?? (baseUnmatched ? null : defaultBase);
+  // Never silently substitute bases[0] when base is unset or unmatched.
+  const baseObj = resolvedBase ?? null;
 
   const ilvl =
     typeof item.ilvl === 'number' && Number.isFinite(item.ilvl)
       ? Math.max(1, Math.min(100, Math.round(item.ilvl)))
-      : 81;
+      : null;
   const corrupted = Boolean(item.corrupted);
   const mirrored = Boolean(item.mirrored);
   const astridSocketed = supportsAstrid && Boolean(item.astrid_socketed);
@@ -426,6 +730,13 @@ export function sanitizePersistedStartItem(
     }
   }
 
+  const unidentified = Boolean(item.unidentified);
+  const importUnresolvedReasons = Array.isArray(item.import_unresolved_reasons)
+    ? item.import_unresolved_reasons
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => s.trim())
+    : [];
+
   return {
     item: {
       rarity,
@@ -438,10 +749,271 @@ export function sanitizePersistedStartItem(
       astrid_socketed: astridSocketed,
       has_open_augment_socket: Boolean(item.has_open_augment_socket),
       can_add_augment_socket: item.can_add_augment_socket !== false,
+      ...(unidentified ? { unidentified: true } : {}),
+      ...(importUnresolvedReasons.length > 0
+        ? { import_unresolved_reasons: importUnresolvedReasons }
+        : {}),
     },
     droppedAffixes,
     baseUnmatched,
     unmatchedBaseKey,
+  };
+}
+
+export const UNIDENTIFIED_START_ITEM_ERROR =
+  'Неопознанный предмет нельзя использовать как стартовую базу — опознайте его в игре, задайте моды вручную и подтвердите в конструкторе.';
+
+export interface StartItemValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  prefixCount: number;
+  suffixCount: number;
+  fracturedCount: number;
+  craftedCount: number;
+  desecratedOrPendingCount: number;
+  pendingCount: number;
+}
+
+export interface ValidateStartItemOptions {
+  catalog: WandCatalogDto | null | undefined;
+  requireBase?: boolean;
+  isAstridSocketableClass?: boolean;
+  ruleProfile?: RuleProfile;
+  modLang?: ModLangMode;
+}
+
+export function pendingDesecrateBone(special: AffixSpecial | undefined): BoneTier | null {
+  return typeof special === 'object' && special !== null && 'PendingDesecrate' in special
+    ? special.PendingDesecrate.bone
+    : null;
+}
+
+export function validateStartItem(
+  item: CurrentItemInput | null,
+  opts: ValidateStartItemOptions,
+): StartItemValidation {
+  const requireBase = Boolean(opts.requireBase);
+  const isAstridSocketable = Boolean(opts.isAstridSocketableClass);
+  const ruleProfile: RuleProfile = opts.ruleProfile ?? 'Patch05';
+  const modLang: ModLangMode = opts.modLang ?? 'ru';
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  let prefixCount = 0;
+  let suffixCount = 0;
+  let fracturedCount = 0;
+  let craftedCount = 0;
+  let desecratedOrPendingCount = 0;
+  let pendingCount = 0;
+  let nonPutrefactionPendingCount = 0;
+  let putrefactionPendingCount = 0;
+
+  if (!item) {
+    return {
+      valid: false,
+      errors: ['Стартовый предмет не задан'],
+      warnings,
+      prefixCount,
+      suffixCount,
+      fracturedCount,
+      craftedCount,
+      desecratedOrPendingCount,
+      pendingCount,
+    };
+  }
+
+  if (item.unidentified) {
+    errors.push(UNIDENTIFIED_START_ITEM_ERROR);
+  }
+  if (Array.isArray(item.import_unresolved_reasons)) {
+    for (const reason of item.import_unresolved_reasons) {
+      const trimmed = typeof reason === 'string' ? reason.trim() : '';
+      if (trimmed) {
+        errors.push(trimmed);
+      }
+    }
+  }
+
+  const bases = opts.catalog?.bases ?? [];
+  const families = opts.catalog?.families ?? [];
+  if (requireBase || item.base_id != null) {
+    if (item.base_id == null || !bases.some((b) => b.base_id === item.base_id)) {
+      errors.push('Выберите базу предмета');
+    }
+  }
+  if (requireBase && item.ilvl == null) {
+    errors.push('Укажите уровень предмета (ilvl)');
+  } else if (
+    item.ilvl != null &&
+    (!Number.isFinite(item.ilvl) || !Number.isInteger(item.ilvl) || item.ilvl < 1 || item.ilvl > 100)
+  ) {
+    errors.push('Уровень предмета (ilvl) должен быть целым числом от 1 до 100.');
+  }
+  if (item.astrid_socketed && !isAstridSocketable) {
+    errors.push('Изобретательность Астрид недоступна для этого класса предмета.');
+  }
+  if (item.rarity === 'Unique') {
+    errors.push('Уникальные предметы не поддерживаются для крафта');
+  }
+  if (item.mirrored) {
+    errors.push('Отражённые (Mirrored) предметы нельзя докрафчивать.');
+  }
+
+  const seenGroups = new Set<number>();
+  const seenExcl = new Map<number, string>();
+
+  for (const a of item.affixes) {
+    if (isSpecialAffix(a)) {
+      const slot: AffixSlot = a.slot === 'Suffix' ? 'Suffix' : 'Prefix';
+      if (slot === 'Prefix') prefixCount += 1;
+      else suffixCount += 1;
+      if (isPendingDesecrateSpecial(a.special)) {
+        pendingCount += 1;
+        desecratedOrPendingCount += 1;
+        if (a.provenance === 'Fractured') {
+          errors.push('Нераскрытый мод Бездны не может быть расколотым.');
+        }
+        if (pendingDesecrateBone(a.special) === 'Putrefaction') {
+          putrefactionPendingCount += 1;
+        } else {
+          nonPutrefactionPendingCount += 1;
+        }
+      } else if (a.special === 'MarkOfAbyssalLord') {
+        craftedCount += 1;
+        if (a.provenance === 'Fractured') fracturedCount += 1;
+      }
+      if (a.rolled_value != null) {
+        errors.push('Специальный аффикс (нераскрытая Бездна / Метка) не может иметь числовой ролл.');
+      }
+      continue;
+    }
+
+    const fam = families.find((f) => f.mod_group === a.mod_group);
+    if (!fam) {
+      errors.push(`Неизвестный аффикс #${a.mod_group} в текущем каталоге.`);
+      continue;
+    }
+    const label = formatLabel(fam.label_en, fam.label_ru, modLang);
+    if (seenGroups.has(fam.mod_group)) {
+      errors.push(`Дубликат аффикса «${label}».`);
+    } else {
+      seenGroups.add(fam.mod_group);
+    }
+
+    const excl = fam.exclusion_groups.length ? fam.exclusion_groups : [fam.mod_group];
+    for (const eg of excl) {
+      const prevLabel = seenExcl.get(eg);
+      if (prevLabel && prevLabel !== label) {
+        errors.push(`Взаимоисключающие моды: «${prevLabel}» и «${label}».`);
+      } else {
+        seenExcl.set(eg, label);
+      }
+    }
+
+    const tierObj = fam.tiers.find((t) => t.tier === a.tier);
+    if (!tierObj) {
+      errors.push(`Неизвестный тир T${a.tier} для «${label}».`);
+    } else if (a.rolled_value != null) {
+      if (!Number.isInteger(a.rolled_value)) {
+        errors.push(`Ролл «${label}» должен быть целым числом.`);
+      } else {
+        const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, a.provenance);
+        if (a.rolled_value < lo || a.rolled_value > hi) {
+          const statId = tierObj.stats[0]?.stat_id ?? fam.primary_stat_id;
+          const tr = getPrimaryStatTransform(tierObj, statId);
+          const rolledDisp = formatScaledStatValue(a.rolled_value, tr, statId);
+          const rangeDisp = formatScaledRollBounds(lo, hi, tr, statId);
+          errors.push(`Ролл ${rolledDisp} для «${label}» T${a.tier} вне диапазона (${rangeDisp}).`);
+        }
+      }
+    }
+
+    if (item.base_id != null && fam.compatible_base_ids && !fam.compatible_base_ids.includes(item.base_id)) {
+      warnings.push(`Мод «${label}» не выпадает естественно на выбранной базе.`);
+    }
+
+    if (fam.slot === 'Prefix') prefixCount += 1;
+    else suffixCount += 1;
+    if (a.provenance === 'Fractured') fracturedCount += 1;
+    if (a.is_crafted || a.provenance === 'Essence') craftedCount += 1;
+    if (a.provenance === 'Desecrated') desecratedOrPendingCount += 1;
+  }
+
+  if (item.rarity === 'Normal') {
+    if (item.affixes.length > 0) {
+      errors.push('Обычный (Normal) предмет не может иметь модов (переключите на Волшебный или Редкий).');
+    }
+  } else if (item.rarity === 'Magic') {
+    if (prefixCount > 1 || suffixCount > 1) {
+      errors.push(
+        `Волшебный (Magic) предмет допускает максимум 1 префикс и 1 суффикс (сейчас ${prefixCount}П / ${suffixCount}С).`,
+      );
+    }
+    if (fracturedCount > 0) {
+      errors.push('Волшебный (Magic) предмет не может иметь расколотые (Fractured) моды — переключите на Редкий.');
+    }
+    if (desecratedOrPendingCount > 0) {
+      errors.push('Волшебный (Magic) предмет не может иметь осквернённые / нераскрытые моды Бездны — переключите на Редкий.');
+    }
+    const maxCraftedMagic = item.astrid_socketed && isAstridSocketable ? 2 : 1;
+    if (craftedCount > maxCraftedMagic) {
+      errors.push(
+        maxCraftedMagic === 2
+          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
+          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}).`,
+      );
+    }
+  } else if (item.rarity === 'Rare') {
+    if (prefixCount > 3 || suffixCount > 3) {
+      errors.push(
+        `Редкий (Rare) предмет допускает максимум 3 префикса и 3 суффикса (сейчас ${prefixCount}П / ${suffixCount}С).`,
+      );
+    }
+    if (fracturedCount > 1 && ruleProfile === 'Patch05') {
+      errors.push(
+        `В правилах 0.5 на предмете может быть максимум 1 расколотый (Fractured) мод (сейчас ${fracturedCount}). Переключите профиль на PoE 2 1.0 для мульти-раскола.`,
+      );
+    }
+    const maxCrafted = item.astrid_socketed && isAstridSocketable ? 2 : 1;
+    if (craftedCount > maxCrafted) {
+      errors.push(
+        maxCrafted === 2
+          ? `С Астрид допускается максимум 2 крафтовых мода Эссенции/Сплава (сейчас ${craftedCount}).`
+          : `Допускается максимум 1 крафтовый мод Эссенции/Сплава (сейчас ${craftedCount}). Включите Астрид для 2-го.`,
+      );
+    }
+    if (!item.corrupted && desecratedOrPendingCount > 1) {
+      errors.push(
+        `На неосквернённом предмете допускается максимум 1 осквернённый / нераскрытый мод Бездны (сейчас ${desecratedOrPendingCount}).`,
+      );
+    }
+  }
+
+  if (nonPutrefactionPendingCount > 1) {
+    errors.push(
+      `На предмете допускается не более 1 обычного нераскрытого мода Бездны (сейчас ${nonPutrefactionPendingCount}); 2+ нераскрытых слота возможны только с Разложением (Putrefaction) на осквернённом редком предмете.`,
+    );
+  }
+  if (putrefactionPendingCount > 0 && (item.rarity !== 'Rare' || !item.corrupted)) {
+    errors.push(
+      'Нераскрытые слоты Разложения (Putrefaction) допустимы только на осквернённом редком предмете.',
+    );
+  } else if (putrefactionPendingCount > 0 && nonPutrefactionPendingCount > 0) {
+    errors.push(
+      'При 2+ нераскрытых слотах все слоты должны иметь тип Разложения (Putrefaction), без смешивания с обычным нераскрытым модом Бездны.',
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    prefixCount,
+    suffixCount,
+    fracturedCount,
+    craftedCount,
+    desecratedOrPendingCount,
+    pendingCount,
   };
 }
 
@@ -478,23 +1050,48 @@ export function remapPersistedGoal(
           ]
         : [];
 
+  const resolveExactRef = (ref: PersistedModRef): SolveModReqInput => {
+    const fam =
+      catalog.families.find((f) => f.mod_group === ref.mod_group) ??
+      (ref.family_key
+        ? catalog.families.find((f) => f.slot === ref.slot && f.family_key === ref.family_key) ??
+          catalog.families.find((f) => f.family_key === ref.family_key)
+        : undefined);
+    if (!fam || !fam.tiers.length) {
+      return {
+        mod_group: ref.mod_group,
+        min_tier: ref.min_tier,
+        max_tier: ref.max_tier,
+        min_roll_value: ref.min_roll_value ?? null,
+        ...(ref.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
+      };
+    }
+    const minById = ref.min_tier_mod_id
+      ? fam.tiers.find((t) => t.mod_id === ref.min_tier_mod_id)?.tier
+      : undefined;
+    const maxById = ref.max_tier_mod_id
+      ? fam.tiers.find((t) => t.mod_id === ref.max_tier_mod_id)?.tier
+      : undefined;
+    const nextMin = minById ?? ref.min_tier;
+    const nextMax = maxById ?? ref.max_tier;
+    const lo = Math.max(1, Math.min(nextMin, nextMax));
+    const hi = Math.max(lo, Math.max(nextMin, nextMax));
+    return {
+      mod_group: fam.mod_group,
+      min_tier: lo,
+      max_tier: hi,
+      min_roll_value: ref.min_roll_value ?? null,
+      ...(ref.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
+    };
+  };
+
   if (draft.catalog_sig && draft.catalog_sig === currentSig) {
     return {
       exactMatch: true,
-      required: (draft.required ?? []).map((r) => ({
-        mod_group: r.mod_group,
-        min_tier: r.min_tier,
-        max_tier: r.max_tier,
-        min_roll_value: r.min_roll_value ?? null,
-      })),
+      required: (draft.required ?? []).map(resolveExactRef),
       groups: (draft.groups ?? []).map((g) => ({
         required_count: g.required_count,
-        requirements: (g.requirements ?? []).map((r) => ({
-          mod_group: r.mod_group,
-          min_tier: r.min_tier,
-          max_tier: r.max_tier,
-          min_roll_value: r.min_roll_value ?? null,
-        })),
+        requirements: (g.requirements ?? []).map(resolveExactRef),
       })),
       selectedBaseKeys,
       droppedMods: 0,
@@ -568,6 +1165,7 @@ export function remapPersistedGoal(
       min_tier: lo,
       max_tier: hi,
       min_roll_value: ref.min_roll_value ?? null,
+      ...(ref.allow_essence_equivalents ? { allow_essence_equivalents: true } : {}),
     };
   };
 
@@ -636,6 +1234,35 @@ export function isWhiteBasePlanStep(step: PlanStep | null | undefined): boolean 
   return step.entry_offer_id === 'white_base' || step.action_id === 'buy_white_base';
 }
 
+export function isMarketPurchaseStep(step: PlanStep | null | undefined): boolean {
+  if (!step) return false;
+  if (step.action_id === 'continue_current') return false;
+  return Boolean(
+    step.action_id.startsWith('buy_') || step.entry_offer_id || step.trade_browser_url,
+  );
+}
+
+export function strategyStartsWithMarketPurchase(
+  strategy: StrategyReport | null | undefined,
+): boolean {
+  if (!strategy) return false;
+  const step1 = strategy.plan_steps.find((s) => s.action_id !== 'enter_market') ?? null;
+  return isMarketPurchaseStep(step1);
+}
+
+export function findEntryOfferById(
+  offerId: string | null | undefined,
+  solveResponse: SolveResponse | null | undefined,
+  solveRequest: SolveRequest | null | undefined,
+): CustomEntryOfferInput | null {
+  if (!offerId) return null;
+  return (
+    solveResponse?.resolved_entry_offers?.find((o) => o.id === offerId) ??
+    solveRequest?.entry_offers?.find((o) => o.id === offerId) ??
+    null
+  );
+}
+
 export function buildInitialWizardProgress(
   solveRequest: SolveRequest,
   solveResponse: SolveResponse,
@@ -654,7 +1281,7 @@ export function buildInitialWizardProgress(
   const step1IsWhiteBase = isWhiteBasePlanStep(primaryStep1);
   const matchedOffer =
     primaryStep1?.entry_offer_id && !step1IsWhiteBase
-      ? (solveRequest.entry_offers.find((o) => o.id === primaryStep1.entry_offer_id) ?? null)
+      ? findEntryOfferById(primaryStep1.entry_offer_id, solveResponse, solveRequest)
       : null;
 
   let knownWhitePrice: number | null =
@@ -673,16 +1300,12 @@ export function buildInitialWizardProgress(
     }
   }
 
+  const step1IsMarketPurchase = isMarketPurchaseStep(primaryStep1);
+  const startFromCurrentItem = Boolean(solveRequest.current_item) && !step1IsMarketPurchase;
   const step1IsSpecialTradeStarter =
-    !solveRequest.current_item &&
+    !startFromCurrentItem &&
     !solveRequest.keep_base &&
-    Boolean(
-      primaryStep1 &&
-        !step1IsWhiteBase &&
-        (primaryStep1.entry_offer_id ||
-          primaryStep1.action_id.startsWith('buy_') ||
-          primaryStep1.trade_browser_url),
-    );
+    Boolean(primaryStep1 && !step1IsWhiteBase && step1IsMarketPurchase);
 
   const makeWhiteBase = (): CurrentItemInput => ({
     rarity: 'Normal',
@@ -699,7 +1322,7 @@ export function buildInitialWizardProgress(
   let phase: WizardPhase = 'crafting';
   let liveItem: CurrentItemInput | null = makeWhiteBase();
 
-  if (solveRequest.current_item) {
+  if (startFromCurrentItem && solveRequest.current_item) {
     phase = 'crafting';
     liveItem = {
       ...solveRequest.current_item,

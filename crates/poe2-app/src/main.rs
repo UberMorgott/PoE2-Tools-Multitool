@@ -124,13 +124,25 @@ fn main() -> ExitCode {
         });
     }
 
-    // Automatically synchronize live poe.ninja / poe2scout rates in the background if missing,
-    // fallback, or older than 30 minutes.
+    // Automatically synchronize live poe.ninja / poe2scout rates (30m TTL) and community mod
+    // spawn weights (24h TTL, Craft of Exile + PoE2DB) on startup and periodically while running.
     if !cli.no_auto_sync {
         let state_for_sync = Arc::clone(&running.state);
+        let mut sync_shutdown_rx = running.state.shutdown_tx.subscribe();
         rt.spawn(async move {
-            if let Some(league) = state_for_sync.market_needs_startup_sync() {
-                let _ = state_for_sync.sync_market_prices(&league, true).await;
+            loop {
+                if let Some(league) = state_for_sync.market_needs_startup_sync() {
+                    let _ = state_for_sync.sync_market_prices(&league, true).await;
+                }
+                let _ = state_for_sync.sync_community_weights(false).await;
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(30 * 60)) => {}
+                    changed = sync_shutdown_rx.changed() => {
+                        if changed.is_err() || *sync_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
         });
     }

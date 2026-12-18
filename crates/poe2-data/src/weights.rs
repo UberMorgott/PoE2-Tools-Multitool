@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::dat64::ModRecord;
+use crate::dat64::{CatalogData, ModRecord};
 use crate::error::{DataError, Result};
 
 /// Provenance confidence level for a mod spawn weight.
@@ -162,9 +164,8 @@ impl ResolvedWeight {
 
 /// Resolves the effective spawn eligibility & weight for `mod_rec` on an item with ordered
 /// `base_tags`, following exact priority:
-/// 1. User manual override (`manual_override == true`) on any matching tag.
-/// 2. Client `.datc64` `spawn_weights` forbidding rules (`weight == 0` -> `Forbidden`) evaluated
-///    in rule order BEFORE any generic community overlay so base-specific bans are never bypassed.
+/// 1. Client `.datc64` `spawn_weights` forbidding rules (`weight == 0` -> `Forbidden`) in rule order.
+/// 2. User manual override (`manual_override == true`) on any matching tag.
 /// 3. Community overlay weight on matching tag.
 /// 4. Client `.datc64` positive rule (`weight > 1` -> `Known`, `weight == 1 || weight == -1` ->
 ///    `EligibleUnknownWeight` because `PoE` 2 scrubs server weights to binary availability flags).
@@ -394,12 +395,99 @@ impl WeightPackDto {
     }
 }
 
+/// Returns `true` when every stat-bearing mod in `series` has a strictly negative primary stat
+/// (`max <= 0 && min < 0`), indicating a reduction series where more-negative values are stronger.
+#[must_use]
+pub fn is_negative_primary_series(series: &[&ModRecord]) -> bool {
+    let mut saw_stat = false;
+    for m in series {
+        if let Some(s0) = m.stats.first() {
+            saw_stat = true;
+            if !(s0.max <= 0 && s0.min < 0) {
+                return false;
+            }
+        }
+    }
+    saw_stat
+}
+
+fn is_min_max_stat_pair(m: &ModRecord) -> bool {
+    m.stats.len() >= 2
+        && m.stats[0].stat_id.contains("minimum")
+        && m.stats[1].stat_id.contains("maximum")
+}
+
+fn compare_mod_stats_best_first(a: &ModRecord, b: &ModRecord, negative_primary: bool) -> Ordering {
+    if is_min_max_stat_pair(a) && is_min_max_stat_pair(b) {
+        let a_sum_max = i64::from(a.stats[0].max) + i64::from(a.stats[1].max);
+        let b_sum_max = i64::from(b.stats[0].max) + i64::from(b.stats[1].max);
+        let a_sum_min = i64::from(a.stats[0].min) + i64::from(a.stats[1].min);
+        let b_sum_min = i64::from(b.stats[0].min) + i64::from(b.stats[1].min);
+        let ord = b_sum_max
+            .cmp(&a_sum_max)
+            .then_with(|| b_sum_min.cmp(&a_sum_min))
+            .then_with(|| b.stats[1].max.cmp(&a.stats[1].max))
+            .then_with(|| b.stats[0].max.cmp(&a.stats[0].max));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    let max_len = a.stats.len().max(b.stats.len());
+    for i in 0..max_len {
+        let a_st = a.stats.get(i);
+        let b_st = b.stats.get(i);
+        let (a_min, a_max) = a_st.map_or((0, 0), |s| (s.min, s.max));
+        let (b_min, b_max) = b_st.map_or((0, 0), |s| (s.min, s.max));
+
+        let neg = if i == 0 {
+            negative_primary
+        } else {
+            a_st.is_some_and(|s| s.max <= 0 && s.min < 0)
+                && b_st.is_some_and(|s| s.max <= 0 && s.min < 0)
+        };
+
+        let ord = if neg {
+            // More negative reduction magnitude is stronger (e.g. -60..-56 beats -40..-36).
+            a_min.cmp(&b_min).then_with(|| a_max.cmp(&b_max))
+        } else {
+            b_max.cmp(&a_max).then_with(|| b_min.cmp(&a_min))
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Compares two mods within the same family best-first (`Ordering::Less` means `a` is stronger /
+/// higher tier than `b`) without blind global `abs()`.
+///
+/// - Compares sign-aware stat strength first (`negative_primary = true` ranks larger reduction
+///   magnitude first; min+max pairs compare combined `stats[0] + stats[1]`; otherwise higher
+///   `max`/`min` wins across primary and secondary stats) so higher-level lower-roll Essence/Alloy
+///   mods never outrank a stronger natural tier.
+/// - Breaks ties by higher `level`, then deterministic `mod_id`.
+#[must_use]
+pub fn compare_mod_tier_strength(a: &ModRecord, b: &ModRecord, negative_primary: bool) -> Ordering {
+    compare_mod_stats_best_first(a, b, negative_primary)
+        .then_with(|| b.level.cmp(&a.level))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Sorts a family's mods best-first (`T1` at index `0`) using [`compare_mod_tier_strength`] with
+/// series-level negative-sign detection via [`is_negative_primary_series`].
+pub fn sort_series_best_first(series: &mut [&ModRecord]) {
+    let negative_primary = is_negative_primary_series(series);
+    series.sort_by(|a, b| compare_mod_tier_strength(a, b, negative_primary));
+}
+
 /// Principled `PoE` 2 family & tier rarity curve estimator used ONLY for mods whose live client
 /// `.datc64` weight was scrubbed to binary availability (`EligibleUnknownWeight`) and which have
 /// neither a manual override nor a community-pack entry.
 ///
-/// `all_mods_in_family` is sorted strongest-first (`T1` = index `0`, lowest tier = last index)
-/// so rarer top tiers receive lower spawn weight than common low tiers.
+/// `all_mods_in_family` is ranked strongest-first (`T1` = index `0`, lowest tier = last index)
+/// via [`compare_mod_tier_strength`] so rarer top tiers receive lower spawn weight than common low tiers.
 #[must_use]
 pub fn calibrated_tier_weight(mod_record: &ModRecord, all_mods_in_family: &[&ModRecord]) -> f64 {
     if mod_record.is_essence_only {
@@ -422,17 +510,13 @@ pub fn calibrated_tier_weight(mod_record: &ModRecord, all_mods_in_family: &[&Mod
     }
 
     // Determine strongest-first rank of `mod_record` within `all_mods_in_family`.
+    let negative_primary = is_negative_primary_series(all_mods_in_family);
     let mut rank = 0usize;
-    let target_max = mod_record.stats.first().map_or(0, |s| s.max);
     for m in all_mods_in_family {
         if m.id == mod_record.id {
             continue;
         }
-        let m_max = m.stats.first().map_or(0, |s| s.max);
-        let stronger = m_max > target_max
-            || (m_max == target_max && m.level > mod_record.level)
-            || (m_max == target_max && m.level == mod_record.level && m.id < mod_record.id);
-        if stronger {
+        if compare_mod_tier_strength(m, mod_record, negative_primary).is_lt() {
             rank += 1;
         }
     }
@@ -569,6 +653,348 @@ pub fn perturb_subset(
         out.push(cloned);
     }
     Ok(out)
+}
+
+/// Public Craft of Exile `PoE` 2 modifier weight dataset (covers all item classes in 1 request).
+pub const CRAFT_OF_EXILE_POE2_URL: &str =
+    "https://www.craftofexile.com/json/poe2/main/poec_data.json";
+
+/// Key `poe2db.tw` class pages (`(url_slug, canonical_base_tag)`) supplying fresh `PoE` 2 `1.0`
+/// `ModsView` weights (including the 4-way Shield split and new 1.0 caster mods).
+pub const POE2DB_WEIGHT_PAGES: &[(&str, &str)] = &[
+    ("Wands", "wand"),
+    ("Staves", "staff"),
+    ("Foci", "focus"),
+    ("Bows", "bow"),
+    ("Crossbows", "crossbow"),
+    ("Quivers", "quiver"),
+    ("Rings", "ring"),
+    ("Amulets", "amulet"),
+    ("Belts", "belt"),
+    ("Tower_Shields", "str_shield"),
+    ("Crest_Shields", "str_int_shield"),
+    ("Targes", "str_dex_shield"),
+    ("Bucklers", "dex_shield"),
+    ("Sceptres", "sceptre"),
+    ("Spears", "spear"),
+    ("Quarterstaves", "warstaff"),
+    ("Body_Armours", "body_armour"),
+    ("Helmets", "helmet"),
+    ("Gloves", "gloves"),
+    ("Boots", "boots"),
+];
+
+/// Maps a Craft of Exile `name_base` string (e.g. `"Chaos Wand"`, `"Shield (STR/INT)"`,
+/// `"Body Armour (INT)"`) to the canonical `PoE` 2 client `base_tag`.
+fn coe_base_name_to_tag(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    let tag = match lower.as_str() {
+        "wand" | "chaos wand" | "fire wand" | "ice wand" | "lightning wand" | "physical wand" => {
+            "wand"
+        }
+        "staff" | "chaos staff" | "fire staff" | "ice staff" | "lightning staff"
+        | "physical staff" => "staff",
+        "warstaff" | "quarterstaff" => "warstaff",
+        "focus" => "focus",
+        "sceptre" => "sceptre",
+        "bow" => "bow",
+        "crossbow" => "crossbow",
+        "quiver" => "quiver",
+        "ring" => "ring",
+        "amulet" => "amulet",
+        "belt" => "belt",
+        "spear" => "spear",
+        "dagger" => "dagger",
+        "claw" => "claw",
+        "flail" => "flail",
+        "shield (str)" | "tower shield" => "str_shield",
+        "shield (dex)" | "buckler" => "dex_shield",
+        "shield (str/dex)" | "targe" => "str_dex_shield",
+        "shield (str/int)" | "crest shield" => "str_int_shield",
+        // Attribute tags such as str_armour are shared across equipment slots.
+        "body armour (str)"
+        | "body armour (dex)"
+        | "body armour (int)"
+        | "body armour (str/dex)"
+        | "body armour (str/int)"
+        | "body armour (dex/int)" => "body_armour",
+        "helmet (str)" | "helmet (dex)" | "helmet (int)" | "helmet (str/dex)"
+        | "helmet (str/int)" | "helmet (dex/int)" => "helmet",
+        "gloves (str)" | "gloves (dex)" | "gloves (int)" | "gloves (str/dex)"
+        | "gloves (str/int)" | "gloves (dex/int)" => "gloves",
+        "boots (str)" | "boots (dex)" | "boots (int)" | "boots (str/dex)" | "boots (str/int)"
+        | "boots (dex/int)" => "boots",
+        _ => return None,
+    };
+    Some(tag)
+}
+
+fn base_tag_sets<'a>(catalog: &'a CatalogData, tag: &str) -> Vec<&'a [String]> {
+    catalog
+        .base_items
+        .iter()
+        .filter(|b| b.tags.iter().any(|t| t == tag))
+        .map(|b| b.tags.as_slice())
+        .collect()
+}
+
+fn mod_allows_base_tag(m: &ModRecord, tag: &str, bases: &[&[String]]) -> bool {
+    // Parent tags may grant access, but an earlier rule can forbid the concrete base.
+    let eligible = |tags: &[String]| {
+        m.spawn_weights
+            .iter()
+            .find(|rule| {
+                rule.tag_id == "default" || rule.tag_id == tag || tags.contains(&rule.tag_id)
+            })
+            .is_some_and(|rule| rule.weight != 0)
+    };
+    if bases.is_empty() {
+        eligible(&[])
+    } else {
+        bases.iter().any(|tags| eligible(tags))
+    }
+}
+
+fn json_i32(value: &Value) -> Option<i32> {
+    value
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+const DOMAIN_ITEM: i32 = 1;
+const DOMAIN_UNVEILED: i32 = 28;
+
+type ModsByTier<'a> = HashMap<(i32, i32, i32), Vec<&'a ModRecord>>;
+
+fn index_community_mods(catalog: &CatalogData) -> ModsByTier<'_> {
+    let mut index = ModsByTier::new();
+    for m in &catalog.mods {
+        if matches!(m.domain, DOMAIN_ITEM | DOMAIN_UNVEILED)
+            && matches!(m.generation_type, 1 | 2)
+            && !m.is_essence_only
+        {
+            index
+                .entry((m.domain, m.generation_type, m.level))
+                .or_default()
+                .push(m);
+        }
+    }
+    index
+}
+
+fn unique_community_mod<'a>(
+    candidates: &[&'a ModRecord],
+    base_tag: &str,
+    bases: &[&[String]],
+    name: &str,
+    families: &[String],
+) -> Option<&'a ModRecord> {
+    if name.is_empty() && families.is_empty() {
+        return None;
+    }
+    let mut matches = candidates.iter().copied().filter(|m| {
+        // A hybrid sharing one family with a single-stat mod is a different modifier.
+        let has_family = |list: &[String], fam: &str| {
+            list.iter()
+                .any(|s| s.trim().eq_ignore_ascii_case(fam.trim()))
+        };
+        (name.is_empty() || m.name_en.eq_ignore_ascii_case(name))
+            && (families.is_empty()
+                || (families.iter().all(|fam| has_family(&m.families, fam))
+                    && m.families.iter().all(|fam| has_family(families, fam))))
+            && mod_allows_base_tag(m, base_tag, bases)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn measured_weight(value: &Value) -> Option<f64> {
+    let weight = value.as_f64().or_else(|| value.as_str()?.parse().ok())?;
+    (weight.is_finite() && weight > 1.0).then_some(weight)
+}
+
+fn measured_entry(
+    m: &ModRecord,
+    base_tag: &str,
+    weight: f64,
+    source: &str,
+    patch: &str,
+) -> WeightEntry {
+    WeightEntry {
+        mod_id: m.id.clone(),
+        base_tag: base_tag.to_owned(),
+        weight,
+        source: source.to_owned(),
+        patch: patch.to_owned(),
+        confidence: WeightConfidence::CommunityMeasured,
+        manual_override: false,
+    }
+}
+
+fn consistent_entries(entries: impl IntoIterator<Item = WeightEntry>) -> Vec<WeightEntry> {
+    let mut map: BTreeMap<(String, String), Option<WeightEntry>> = BTreeMap::new();
+    for entry in entries {
+        if entry.manual_override || !entry.weight.is_finite() || entry.weight <= 1.0 {
+            continue;
+        }
+        // Keep a tombstone so a third row cannot resurrect a conflicting pair.
+        map.entry((entry.mod_id.clone(), entry.base_tag.clone()))
+            .and_modify(|prev| {
+                if prev
+                    .as_ref()
+                    .is_some_and(|e| e.weight.to_bits() != entry.weight.to_bits())
+                {
+                    *prev = None;
+                }
+            })
+            .or_insert(Some(entry));
+    }
+    map.into_values().flatten().collect()
+}
+
+/// Parses Craft of Exile's `poec_data.json` (with optional `poecd=` JS prefix) and maps all
+/// non-sentinel (`weighting > 1`) tier weights onto matching `ModRecord`s in `catalog`.
+///
+/// Only emits entries whose `(mod_id, base_tag)` is permitted by client `spawn_weights`, with
+/// `manual_override = false` and `WeightConfidence::CommunityMeasured`.
+/// Retains all observations until [`build_merged_community_weight_overlay`] resolves conflicts.
+///
+/// # Errors
+/// Returns [`DataError::Json`] or [`DataError::Validation`] if the payload is not valid `CoE` JSON.
+pub fn parse_craft_of_exile_weights(body: &str, catalog: &CatalogData) -> Result<Vec<WeightEntry>> {
+    let trimmed = body.trim();
+    let json_str = trimmed.strip_prefix("poecd=").unwrap_or(trimmed);
+    let root: Value = serde_json::from_str(json_str)?;
+    let Some(tiers) = root.get("tiers").and_then(Value::as_object) else {
+        return Err(DataError::Validation(
+            "Craft of Exile JSON missing tiers object".to_owned(),
+        ));
+    };
+
+    let mut base_tags = HashMap::new();
+    for row in root["bases"]["seq"].as_array().into_iter().flatten() {
+        if let Some(id) = row["id_base"].as_str()
+            && let Some(tag) = row["name_base"].as_str().and_then(coe_base_name_to_tag)
+        {
+            base_tags.insert(id, (tag, base_tag_sets(catalog, tag)));
+        }
+    }
+
+    let index = index_community_mods(catalog);
+    let mut entries = Vec::new();
+    for modifier in root["modifiers"]["seq"].as_array().into_iter().flatten() {
+        // Craft of Exile mgroups: Base = 1, Desecrated = 10, Essence = 13.
+        let domain = match json_i32(&modifier["id_mgroup"]) {
+            Some(1) => DOMAIN_ITEM,
+            Some(10) => DOMAIN_UNVEILED,
+            _ => continue,
+        };
+        let gen_type = match modifier["affix"].as_str() {
+            Some("prefix") => 1,
+            Some("suffix") => 2,
+            _ => continue,
+        };
+        let Some(by_base) = modifier["id_modifier"]
+            .as_str()
+            .and_then(|id| tiers.get(id))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let Some(groups) = modifier["modgroups"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        else {
+            continue;
+        };
+        for (base_id, tier) in by_base {
+            let Some((tag, bases)) = base_tags.get(base_id.as_str()) else {
+                continue;
+            };
+            let rows = tier
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(tier), Vec::as_slice);
+            for row in rows {
+                if let Some(level) = json_i32(&row["ilvl"])
+                    && let Some(weight) = measured_weight(&row["weighting"])
+                    && let Some(candidates) = index.get(&(domain, gen_type, level))
+                    && let Some(m) = unique_community_mod(candidates, tag, bases, "", &groups)
+                {
+                    entries.push(measured_entry(m, tag, weight, "craftofexile", "poe2-live"));
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_mods_view(html: &str) -> Option<Value> {
+    let (_, rest) = html.split_once("new ModsView(")?;
+    Value::deserialize(&mut serde_json::Deserializer::from_str(rest)).ok()
+}
+
+/// Parses a `poe2db.tw/us/<Class>` HTML page's embedded `new ModsView({...});` JSON payload and
+/// extracts all `DropChance > 1` weights for `normal` and `desecrated` modifiers matching
+/// `catalog` on `base_tag`. Merge all observations before applying them.
+#[must_use]
+pub fn parse_poe2db_mods_view_weights(
+    html: &str,
+    catalog: &CatalogData,
+    base_tag: &str,
+) -> Vec<WeightEntry> {
+    let Some(root) = parse_mods_view(html) else {
+        return Vec::new();
+    };
+
+    let index = index_community_mods(catalog);
+    let bases = base_tag_sets(catalog, base_tag);
+    let mut entries = Vec::new();
+    for (section, domain) in [("normal", DOMAIN_ITEM), ("desecrated", DOMAIN_UNVEILED)] {
+        for row in root[section].as_array().into_iter().flatten() {
+            let Some(weight) = measured_weight(&row["DropChance"]) else {
+                continue;
+            };
+            let Some(gen_type) = json_i32(&row["ModGenerationTypeID"]) else {
+                continue;
+            };
+            let Some(level) = json_i32(&row["Level"]) else {
+                continue;
+            };
+            let Some(candidates) = index.get(&(domain, gen_type, level)) else {
+                continue;
+            };
+            let name = row["Name"].as_str().unwrap_or_default().trim();
+            let families = match row.get("ModFamilyList") {
+                None => Vec::new(),
+                Some(value) => {
+                    let Ok(families) = Vec::<String>::deserialize(value) else {
+                        continue;
+                    };
+                    families
+                }
+            };
+            if let Some(m) = unique_community_mod(candidates, base_tag, &bases, name, &families) {
+                entries.push(measured_entry(m, base_tag, weight, "poe2db", "1.0"));
+            }
+        }
+    }
+    entries
+}
+
+/// Merges Craft of Exile and `PoE2DB` measurements, omitting conflicting keys.
+#[must_use]
+pub fn build_merged_community_weight_overlay(
+    coe_entries: Vec<WeightEntry>,
+    poe2db_entries: Vec<WeightEntry>,
+    source: &str,
+    patch: &str,
+) -> WeightOverlay {
+    WeightOverlay {
+        source: source.to_owned(),
+        patch: patch.to_owned(),
+        entries: consistent_entries(poe2db_entries.into_iter().chain(coe_entries)),
+    }
 }
 
 #[cfg(test)]
@@ -814,5 +1240,308 @@ mod tests {
             ],
         };
         assert!(dup.to_community_overlay().is_err());
+    }
+
+    fn weight_catalog() -> CatalogData {
+        let mut cast_t1 = sample_mod("CastSpeed1", vec![("wand", 1)]);
+        cast_t1.generation_type = 2;
+        cast_t1.level = 1;
+        cast_t1.name_en = "of Talent".to_owned();
+        cast_t1.families = vec!["IncreasedCastSpeed".to_owned()];
+
+        let mut banned_mod = sample_mod("BannedFireMod", vec![("wand", 0), ("default", 1)]);
+        banned_mod.generation_type = 1;
+        banned_mod.level = 10;
+        banned_mod.name_en = "Ember".to_owned();
+        banned_mod.families = vec!["FireDamage".to_owned()];
+
+        CatalogData {
+            schema_revision: crate::dat64::SCHEMA_REVISION.to_owned(),
+            tags: Vec::new(),
+            item_classes: Vec::new(),
+            base_items: Vec::new(),
+            mods: vec![cast_t1, banned_mod],
+            currencies: Vec::new(),
+            essences: Vec::new(),
+            essence_mods: Vec::new(),
+            omens: Vec::new(),
+            tiered_currencies: Vec::new(),
+            mod_descriptions: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn parses_craft_of_exile_and_poe2db_community_weights_respecting_client_bans() {
+        let catalog = weight_catalog();
+        let coe_raw = r#"poecd={
+            "bases":{"seq":[{"id_base":"18","name_base":"Wand"}]},
+            "modifiers":{"seq":[
+                {"id_modifier":"101","id_mgroup":"1","affix":"suffix","modgroups":"[\"IncreasedCastSpeed\"]"},
+                {"id_modifier":"102","id_mgroup":"1","affix":"prefix","modgroups":"[\"FireDamage\"]"}
+            ]},
+            "tiers":{
+                "101":{"18":[{"ilvl":"1","weighting":"750"}]},
+                "102":{"18":[{"ilvl":"10","weighting":"500"}]}
+            }
+        }"#;
+        let coe_entries = parse_craft_of_exile_weights(coe_raw, &catalog).unwrap();
+        assert_eq!(coe_entries.len(), 1, "banned mod must not be emitted");
+        assert_eq!(coe_entries[0].mod_id, "CastSpeed1");
+        assert_eq!(coe_entries[0].base_tag, "wand");
+        assert!((coe_entries[0].weight - 750.0).abs() < 1e-9);
+        assert!(!coe_entries[0].manual_override);
+
+        let poe2db_html = r#"<html><script>new ModsView({"normal":[{"Name":"of Talent","Level":"1","ModGenerationTypeID":"2","ModFamilyList":["IncreasedCastSpeed"],"DropChance":"1000"}]});</script></html>"#;
+        let db_entries = parse_poe2db_mods_view_weights(poe2db_html, &catalog, "wand");
+        assert_eq!(db_entries.len(), 1);
+        assert!((db_entries[0].weight - 1000.0).abs() < 1e-9);
+        // A malformed remote level must not wrap to level 1.
+        let bad_level = poe2db_html.replace(r#""Level":"1""#, r#""Level":4294967297"#);
+        assert_eq!(
+            parse_poe2db_mods_view_weights(&bad_level, &catalog, "wand"),
+            []
+        );
+
+        let merged = build_merged_community_weight_overlay(
+            coe_entries,
+            db_entries.clone(),
+            "poe2db+craftofexile",
+            "1.0",
+        );
+        assert_eq!(
+            merged.entries,
+            [],
+            "conflicting sources must not win by order"
+        );
+        let equal = build_merged_community_weight_overlay(
+            db_entries.clone(),
+            db_entries.clone(),
+            "poe2db",
+            "1.0",
+        );
+        assert_eq!(equal.entries, db_entries);
+    }
+
+    #[test]
+    fn community_weights_require_unique_matches_in_the_right_domain() {
+        let mut catalog = weight_catalog();
+        for domain in [25, 28] {
+            let mut variant = catalog.mods[0].clone();
+            variant.domain = domain;
+            variant.id = format!("CastSpeedDomain{domain}");
+            catalog.mods.push(variant);
+        }
+        let coe = r#"{
+            "bases":{"seq":[{"id_base":"18","name_base":"Wand"}]},
+            "modifiers":{"seq":[
+                {"id_modifier":"1","id_mgroup":10,"affix":"suffix","modgroups":"[\"IncreasedCastSpeed\"]"},
+                {"id_modifier":"2","id_mgroup":"13","affix":"suffix","modgroups":"[\"IncreasedCastSpeed\"]"},
+                {"id_modifier":"3","affix":"suffix","modgroups":"[\"IncreasedCastSpeed\"]"}
+            ]},
+            "tiers":{
+                "1":{"18":{"ilvl":1,"weighting":100}},
+                "2":{"18":{"ilvl":1,"weighting":200}},
+                "3":{"18":{"ilvl":1,"weighting":300}}
+            }
+        }"#;
+        let html = r#"new ModsView({"desecrated":[
+            {"Name":"of Talent","Level":1,"ModGenerationTypeID":2,"DropChance":100}
+        ]});"#;
+        let from_coe = parse_craft_of_exile_weights(coe, &catalog).unwrap();
+        let from_db = parse_poe2db_mods_view_weights(html, &catalog, "wand");
+        for entries in [&from_coe, &from_db] {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].mod_id, "CastSpeedDomain28");
+        }
+        let mut duplicate = catalog.mods[3].clone();
+        duplicate.id = "OtherCastSpeed".to_owned();
+        catalog.mods.push(duplicate);
+        assert_eq!(parse_craft_of_exile_weights(coe, &catalog).unwrap(), []);
+        assert_eq!(parse_poe2db_mods_view_weights(html, &catalog, "wand"), []);
+    }
+
+    #[test]
+    fn hybrid_weights_require_all_families_and_slot_specific_tags() {
+        let mut hybrid = sample_mod("SpellDamageAndMana", vec![("wand", 1)]);
+        hybrid.families = vec!["SpellDamage".to_owned(), "Mana".to_owned()];
+        let pure = vec!["SpellDamage".to_owned()];
+        let both = vec![" mana ".to_owned(), "SPELLDAMAGE".to_owned()];
+        assert_eq!(
+            unique_community_mod(&[&hybrid], "wand", &[], "", &pure),
+            None
+        );
+        assert_eq!(
+            unique_community_mod(&[&hybrid], "wand", &[], "", &both),
+            Some(&hybrid)
+        );
+        hybrid.families = pure;
+        assert_eq!(
+            unique_community_mod(&[&hybrid], "wand", &[], "", &both),
+            None
+        );
+        let inherited = sample_mod("Inherited", vec![("blocked", 0), ("armour", 1)]);
+        let allowed = ["helmet".into(), "armour".into()];
+        let blocked = ["blocked".into(), "helmet".into(), "armour".into()];
+        assert!(mod_allows_base_tag(&inherited, "helmet", &[&allowed]));
+        assert!(!mod_allows_base_tag(&inherited, "helmet", &[&blocked]));
+        assert_eq!(
+            coe_base_name_to_tag("Body Armour (STR)"),
+            Some("body_armour")
+        );
+        assert_eq!(coe_base_name_to_tag("Helmet (STR)"), Some("helmet"));
+        assert_eq!(coe_base_name_to_tag("One Hand Mace"), None);
+    }
+
+    #[test]
+    fn conflicting_community_weights_stay_rejected_after_another_duplicate() {
+        let html = r#"new ModsView({"normal":[
+            {"Name":"of Talent","Level":1,"ModGenerationTypeID":2,"DropChance":100},
+            {"Name":"of Talent","Level":1,"ModGenerationTypeID":2,"DropChance":200},
+            {"Name":"of Talent","Level":1,"ModGenerationTypeID":2,"DropChance":100}
+        ]});"#;
+        let mut observations = parse_poe2db_mods_view_weights(html, &weight_catalog(), "wand");
+        assert_eq!(observations.len(), 3);
+        assert_eq!(
+            build_merged_community_weight_overlay(
+                Vec::new(),
+                observations.clone(),
+                "poe2db",
+                "1.0"
+            )
+            .entries,
+            []
+        );
+        let other_source = observations.split_off(2);
+        assert_eq!(
+            build_merged_community_weight_overlay(observations, other_source, "both", "1.0")
+                .entries,
+            []
+        );
+    }
+
+    #[test]
+    fn sign_aware_tier_ordering_ranks_negative_and_min_max_series_accurately() {
+        // Negative reduction series: T1 (`-25..-23`, lvl 81) must be stronger & rarer than T6 (`-7..-5`, lvl 1),
+        // and even at equal level `-60..-56` must beat `-40..-36`.
+        let mut charm_t1 = sample_mod("BeltReducedCharmChargesUsed6", vec![("belt", 1)]);
+        charm_t1.level = 81;
+        charm_t1.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "charm_charges_used_+%".to_owned(),
+            min: -25,
+            max: -23,
+        }];
+        let mut charm_t6 = sample_mod("BeltReducedCharmChargesUsed1", vec![("belt", 1)]);
+        charm_t6.level = 1;
+        charm_t6.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "charm_charges_used_+%".to_owned(),
+            min: -7,
+            max: -5,
+        }];
+        let mut charm_series = vec![&charm_t6, &charm_t1];
+        sort_series_best_first(&mut charm_series);
+        assert_eq!(charm_series[0].id, "BeltReducedCharmChargesUsed6");
+        assert_eq!(charm_series[1].id, "BeltReducedCharmChargesUsed1");
+
+        let w_t1 = calibrated_tier_weight(&charm_t1, &charm_series);
+        let w_t6 = calibrated_tier_weight(&charm_t6, &charm_series);
+        assert!(
+            w_t1 < w_t6,
+            "negative T1 ({w_t1}) must be rarer than low tier ({w_t6})"
+        );
+
+        // Equal-level negative series.
+        let mut bleed_hi = sample_mod("ReducedBleedHigh", vec![("ring", 1)]);
+        bleed_hi.level = 1;
+        bleed_hi.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "self_bleed_duration_+%".to_owned(),
+            min: -60,
+            max: -56,
+        }];
+        let mut bleed_lo = sample_mod("ReducedBleedLow", vec![("ring", 1)]);
+        bleed_lo.level = 1;
+        bleed_lo.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "self_bleed_duration_+%".to_owned(),
+            min: -40,
+            max: -36,
+        }];
+        let mut bleed_series = vec![&bleed_lo, &bleed_hi];
+        sort_series_best_first(&mut bleed_series);
+        assert_eq!(bleed_series[0].id, "ReducedBleedHigh");
+
+        // Mixed positive/negative series must NOT blindly use `abs()` (so +10 beats -30).
+        let mut pos_mod = sample_mod("PosMod", vec![("ring", 1)]);
+        pos_mod.level = 1;
+        pos_mod.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "some_stat".to_owned(),
+            min: 5,
+            max: 10,
+        }];
+        let mut neg_mod = sample_mod("NegMod", vec![("ring", 1)]);
+        neg_mod.level = 1;
+        neg_mod.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "some_stat".to_owned(),
+            min: -30,
+            max: -20,
+        }];
+        let mut mixed = vec![&neg_mod, &pos_mod];
+        assert!(!is_negative_primary_series(&mixed));
+        sort_series_best_first(&mut mixed);
+        assert_eq!(mixed[0].id, "PosMod");
+
+        // Min+max pair with identical `stats[0]` (`1..1`) uses `stats[0].max + stats[1].max`.
+        let mut light_lo = sample_mod("AddedLightningA", vec![("ring", 1)]);
+        light_lo.level = 46;
+        light_lo.stats = vec![
+            crate::dat64::ModStatBound {
+                stat_id: "attack_minimum_added_lightning_damage".to_owned(),
+                min: 1,
+                max: 1,
+            },
+            crate::dat64::ModStatBound {
+                stat_id: "attack_maximum_added_lightning_damage".to_owned(),
+                min: 28,
+                max: 32,
+            },
+        ];
+        let mut light_hi = sample_mod("AddedLightningB", vec![("ring", 1)]);
+        light_hi.level = 46;
+        light_hi.stats = vec![
+            crate::dat64::ModStatBound {
+                stat_id: "attack_minimum_added_lightning_damage".to_owned(),
+                min: 1,
+                max: 1,
+            },
+            crate::dat64::ModStatBound {
+                stat_id: "attack_maximum_added_lightning_damage".to_owned(),
+                min: 40,
+                max: 50,
+            },
+        ];
+        let mut light_series = vec![&light_lo, &light_hi];
+        sort_series_best_first(&mut light_series);
+        assert_eq!(light_series[0].id, "AddedLightningB");
+    }
+
+    #[test]
+    fn stat_strength_outranks_higher_level_weaker_essence_tier() {
+        // Stronger natural tier (+3 at lvl 60) must outrank higher-level weaker Essence (+2 at lvl 72).
+        let mut nat_spell3 = sample_mod("GlobalSpellGemsLevelWeaponPrefix3", vec![("wand", 1)]);
+        nat_spell3.level = 60;
+        nat_spell3.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "spell_skill_gem_level_+".to_owned(),
+            min: 3,
+            max: 3,
+        }];
+        let mut ess_spell2 = sample_mod("EssenceSpellSkillLevel1HPrefix1", vec![("wand", 0)]);
+        ess_spell2.level = 72;
+        ess_spell2.is_essence_only = true;
+        ess_spell2.stats = vec![crate::dat64::ModStatBound {
+            stat_id: "spell_skill_gem_level_+".to_owned(),
+            min: 2,
+            max: 2,
+        }];
+        let mut spell_series = vec![&ess_spell2, &nat_spell3];
+        sort_series_best_first(&mut spell_series);
+        assert_eq!(spell_series[0].id, "GlobalSpellGemsLevelWeaponPrefix3");
     }
 }

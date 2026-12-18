@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { formatCost, formatDivShort, formatLabel } from '../api';
+import { resolveActionIconTooltips, type CurrencyTooltipInfo } from '../currencyTooltips';
 import { annotateTierRangesInText, computeSummaryDiff } from '../modSearch';
 import type {
   BranchSummary,
@@ -32,8 +33,8 @@ const STEP_CARD_W = 332;
 const TERM_CARD_W = 248;
 const TERM_CARD_H = 114;
 const COL_GAP = 148;
-const ROW_GAP = 76;
-const PAD_X = 72;
+const ROW_GAP = 88;
+const PAD_X = 96;
 const PAD_BOTTOM = 110;
 const MIN_ZOOM = 0.28;
 const MAX_ZOOM = 1.8;
@@ -42,6 +43,33 @@ const MAX_CARD_PILLS = 4;
 
 const GOAL_BRANCH_RE = /готово|цель достигнута|goal reached/i;
 const RESTART_BRANCH_RE = /сброс|новая база|restart/i;
+const MISS_BRANCH_RE =
+  /сброс|новая база|мусор|ниже цели|промах|неподходящ|restart|trash|junk|below goal|brick/i;
+const NON_TARGET_PREFIX_RE = /нецелев(?:ой|ая|ое|ые)?\s+префикс|non-target\s+prefix/i;
+const NON_TARGET_SUFFIX_RE = /нецелев(?:ой|ая|ое|ые)?\s+суффикс|non-target\s+suffix/i;
+const RECOVERY_MISS_RE =
+  /мусор|ниже цели|вне цели|нецелев|промах|неподходящ|junk|trash|below goal|outside goal|non-target|brick/i;
+const RARITY_CLAUSE_RE = /^→\s*(?:Волшебный|Редкий|Обычный|Magic|Rare|Normal)$/i;
+const NEXT_HINT_SPLIT_RE = /\s*·\s*(?:далее|next)\s*:/i;
+const JUNK_SIDE_TOKEN_RE =
+  /мусорн(?:ый|ая|ое|ые)?\s+(префикс|суффикс)|(?:junk|trash)\s+(prefix|suffix)/gi;
+const REMOVAL_CLAUSE_RE = /(?:^|[·,;→[\]]\s*)[−-]\s*/;
+const NON_DIRECTIONAL_CLEANUP_ACTIONS = new Set([
+  'annul',
+  'chaos',
+  'greater_chaos',
+  'perfect_chaos',
+  'scour',
+]);
+
+function isCleanupActionId(actionId: string | null | undefined): boolean {
+  if (!actionId) return false;
+  const id = actionId.toLowerCase();
+  if (id.startsWith('lock_') || id.startsWith('hinekora_lock') || id.includes('lock_joint_')) {
+    return false;
+  }
+  return /(?:annul|chaos|whittling|erasure|scour|restart|sell_and_restart)/.test(id);
+}
 
 const graphUid = `cfg-${useId()}`;
 
@@ -57,6 +85,15 @@ interface CardBranchPill {
   shortLabel: string;
   fullLabel: string;
   isClickable: boolean;
+  hasEdge: boolean;
+}
+
+interface MeasuredNodeAnchors {
+  h: number;
+  headY: number;
+  headH: number;
+  pillY: Record<string, number>;
+  moreY: number | null;
 }
 
 interface LayoutNode {
@@ -74,11 +111,13 @@ interface LayoutNode {
   isRecoveryNode: boolean;
   isEntry: boolean;
   icons: string[];
+  iconTooltips: Array<CurrencyTooltipInfo | null>;
   actionTitle: string;
   summaryText: string;
   pills: CardBranchPill[];
   allPills: CardBranchPill[];
   hiddenBranchesCount: number;
+  hasOverflowEdge: boolean;
   incomingCount: number;
   incomingProbSum: number;
 }
@@ -110,6 +149,7 @@ const rootEl = ref<HTMLElement | null>(null);
 const worldEl = ref<HTMLElement | null>(null);
 const viewportW = ref(960);
 const viewportH = ref(560);
+const measuredNodes = ref<Record<string, MeasuredNodeAnchors>>({});
 
 // Live camera state kept outside Vue reactivity for 120Hz+ zero-lag pan & zoom.
 let liveCamX = 0;
@@ -126,10 +166,12 @@ const navHistory = ref<string[]>([]);
 
 let rafId: number | null = null;
 let transformRafId: number | null = null;
+let measureRafId: number | null = null;
 let zoomSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let pulseRafId: number | null = null;
 let pulseTimer: ReturnType<typeof setTimeout> | null = null;
 let resizeObserver: ResizeObserver | null = null;
+let nodeResizeObserver: ResizeObserver | null = null;
 let hasFittedCurrentStrategy = false;
 
 // Pointer drag state
@@ -236,11 +278,152 @@ function annotateText(text: string): string {
   return annotateTierRangesInText(text, fams, props.lang);
 }
 
+function normalizeJunkSideText(text: string): string {
+  return text
+    .replace(/мусорн(?:ый|ая|ое|ые)?\s+(?:префикс|суффикс)/gi, (m) =>
+      m[0] === 'М' ? 'Мусорный мод' : 'мусорный мод',
+    )
+    .replace(/(?:junk|trash)\s+(?:prefix|suffix)/gi, (m) =>
+      m[0] === 'J' || m[0] === 'T' ? 'Junk Mod' : 'junk mod',
+    );
+}
+
+function singleAddedJunkSide(text: string): 'prefix' | 'suffix' | null {
+  if (!text || REMOVAL_CLAUSE_RE.test(text)) return null;
+  JUNK_SIDE_TOKEN_RE.lastIndex = 0;
+  const matches = Array.from(text.matchAll(JUNK_SIDE_TOKEN_RE));
+  if (matches.length !== 1) return null;
+  const m = matches[0];
+  const idx = m.index ?? 0;
+  const before = text.slice(0, idx);
+  const clauseStart = Math.max(
+    before.lastIndexOf(','),
+    before.lastIndexOf('·'),
+    before.lastIndexOf('→'),
+    before.lastIndexOf(';'),
+    before.lastIndexOf('['),
+  );
+  if (/^[−-]/.test(before.slice(clauseStart + 1).trim())) return null;
+  const ruSide = (m[1] ?? '').toLowerCase();
+  const enSide = (m[2] ?? '').toLowerCase();
+  if (ruSide === 'префикс' || enSide === 'prefix') return 'prefix';
+  if (ruSide === 'суффикс' || enSide === 'suffix') return 'suffix';
+  return null;
+}
+
+function stripRemovedDiffClauses(text: string): string {
+  if (!text) return '';
+  return text
+    .split(/\s*(?:→|·|,|;)\s*/)
+    .filter((clause) => {
+      const trimmed = clause.trim();
+      return trimmed.length > 0 && !/^[−-]/.test(trimmed);
+    })
+    .join(' ');
+}
+
+function inferNonTargetSide(text: string): 'prefix' | 'suffix' | null {
+  if (!text) return null;
+  const hasPre = NON_TARGET_PREFIX_RE.test(text);
+  const hasSuf = NON_TARGET_SUFFIX_RE.test(text);
+  if (hasPre && !hasSuf) return 'prefix';
+  if (hasSuf && !hasPre) return 'suffix';
+  return null;
+}
+
+function inferAddedModSlot(text: string): 'prefix' | 'suffix' | null {
+  const explicit = singleAddedJunkSide(text) ?? inferNonTargetSide(text);
+  if (explicit) return explicit;
+  const fams = props.catalog?.families;
+  if (!fams?.length || !text) return null;
+  const addedLower = stripRemovedDiffClauses(text).toLowerCase();
+  if (!addedLower) return null;
+  let bestLen = 0;
+  let matchedSlot: 'prefix' | 'suffix' | null = null;
+  let ambiguous = false;
+  for (const fam of fams) {
+    const slot: 'prefix' | 'suffix' = fam.slot === 'Prefix' ? 'prefix' : 'suffix';
+    for (const rawLbl of [fam.label_ru, fam.label_en]) {
+      const lbl = rawLbl?.trim().toLowerCase();
+      if (!lbl || lbl.length < 4 || !addedLower.includes(lbl)) continue;
+      if (lbl.length > bestLen) {
+        bestLen = lbl.length;
+        matchedSlot = slot;
+        ambiguous = false;
+      } else if (lbl.length === bestLen && matchedSlot !== slot) {
+        ambiguous = true;
+      }
+    }
+  }
+  return ambiguous ? null : matchedSlot;
+}
+
+function splitTopLevelCommas(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      const slice = text.slice(start, i).trim();
+      if (slice) parts.push(slice);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parsePillClauses(shortLabel: string): {
+  core: string;
+  affixClauses: string[];
+  rarityClause: string | null;
+} {
+  const hintMatch = shortLabel.match(NEXT_HINT_SPLIT_RE);
+  const core = (
+    hintMatch && hintMatch.index !== undefined ? shortLabel.slice(0, hintMatch.index) : shortLabel
+  ).trim();
+  const affixClauses: string[] = [];
+  let rarityClause: string | null = null;
+  for (const clause of splitTopLevelCommas(core)) {
+    if (RARITY_CLAUSE_RE.test(clause)) {
+      rarityClause = clause;
+    } else {
+      affixClauses.push(clause);
+    }
+  }
+  return { core, affixClauses, rarityClause };
+}
+
+function inferVaryingClauseSlot(
+  clause: string,
+  clauseIdx: number,
+  affixCount: number,
+  member: { symJunkSide: 'prefix' | 'suffix' | null; effDiffRu: string; effDiffEn: string },
+): 'prefix' | 'suffix' | null {
+  const direct = inferAddedModSlot(clause);
+  if (direct) return direct;
+  if (affixCount === 1 && member.symJunkSide) return member.symJunkSide;
+  for (const rawDiff of [member.effDiffRu, member.effDiffEn]) {
+    if (!rawDiff) continue;
+    const parsed = parsePillClauses(rawDiff);
+    if (parsed.affixClauses.length === affixCount) {
+      const side = inferAddedModSlot(parsed.affixClauses[clauseIdx]);
+      if (side) return side;
+    }
+  }
+  return null;
+}
+
 function stripJunkDiff(text: string): { isJunk: boolean; clean: string } {
   if (!JUNK_DIFF_RE.test(text)) return { isJunk: false, clean: text };
+  // Preserve server-provided `(ilvl ...)` tags: Rust already strips redundant ilvl labels
+  // with full knowledge of aggregated restart outcomes.
   const clean = text
-    .replace(/\s*\(ilvl\s*\d+(?:\s*[–—-]\s*\d+)?\)/gi, '')
-    .replace(/\s*[—–-]\s*[^·]+$/g, '')
+    .replace(/\s+[—–-]\s+[^·]+$/g, '')
     .replace(/\s*\(#\d+\)\s*$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -345,6 +528,90 @@ function resolveBranchTarget(
   return { targetId: null, isRestart: false };
 }
 
+function isUnexpandedMissBranch(step: PlanStep, br: BranchSummary): boolean {
+  if (isCleanupActionId(br.next_action_id)) return true;
+  const diffTxt = stripRemovedDiffClauses(branchConciseDiff(step, br));
+  const rawDiffEn = stripRemovedDiffClauses(br.diff_en ?? '');
+  const rawDiffRu = stripRemovedDiffClauses(br.diff_ru ?? '');
+  const combined = `${diffTxt} ${rawDiffEn} ${rawDiffRu} ${br.summary_ru} ${br.summary_en}`;
+  return MISS_BRANCH_RE.test(combined);
+}
+
+interface Point2D {
+  x: number;
+  y: number;
+}
+
+interface ObstacleRect {
+  id: string;
+  col: number;
+  row: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function pointHitsRect(x: number, y: number, r: ObstacleRect, padX: number, padY = padX): boolean {
+  return x >= r.left - padX && x <= r.right + padX && y >= r.top - padY && y <= r.bottom + padY;
+}
+
+function segmentIntersectsRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  r: ObstacleRect,
+  pad: number,
+): boolean {
+  const minX = r.left - pad;
+  const maxX = r.right + pad;
+  const minY = r.top - pad;
+  const maxY = r.bottom + pad;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let t0 = 0;
+  let t1 = 1;
+
+  if (dx === 0) {
+    if (x1 < minX || x1 > maxX) return false;
+  } else {
+    const invDx = 1 / dx;
+    let tx1 = (minX - x1) * invDx;
+    let tx2 = (maxX - x1) * invDx;
+    if (tx1 > tx2) {
+      const tmp = tx1;
+      tx1 = tx2;
+      tx2 = tmp;
+    }
+    if (tx1 > t0) t0 = tx1;
+    if (tx2 < t1) t1 = tx2;
+    if (t0 > t1) return false;
+  }
+
+  if (dy === 0) {
+    if (y1 < minY || y1 > maxY) return false;
+  } else {
+    const invDy = 1 / dy;
+    let ty1 = (minY - y1) * invDy;
+    let ty2 = (maxY - y1) * invDy;
+    if (ty1 > ty2) {
+      const tmp = ty1;
+      ty1 = ty2;
+      ty2 = tmp;
+    }
+    if (ty1 > t0) t0 = ty1;
+    if (ty2 < t1) t1 = ty2;
+    if (t0 > t1) return false;
+  }
+
+  return t0 <= t1;
+}
+
+function hSegHitsRect(x1: number, x2: number, y: number, r: ObstacleRect, pad: number): boolean {
+  return segmentIntersectsRect(x1, y, x2, y, r, pad);
+}
+
 function cubicMidpoint(
   x0: number,
   y0: number,
@@ -355,7 +622,7 @@ function cubicMidpoint(
   x3: number,
   y3: number,
   t = 0.5,
-): { x: number; y: number } {
+): Point2D {
   const mt = 1 - t;
   const mt2 = mt * mt;
   const t2 = t * t;
@@ -363,6 +630,97 @@ function cubicMidpoint(
     x: mt2 * mt * x0 + 3 * mt2 * t * cx1 + 3 * mt * t2 * cx2 + t2 * t * x3,
     y: mt2 * mt * y0 + 3 * mt2 * t * cy1 + 3 * mt * t2 * cy2 + t2 * t * y3,
   };
+}
+
+function cubicHitsAnyObstacle(
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x3: number,
+  y3: number,
+  obstacles: ObstacleRect[],
+  ignoreA: string,
+  ignoreB: string,
+  pad = 10,
+): boolean {
+  const dist = Math.hypot(x3 - x0, y3 - y0);
+  const samples = Math.max(32, Math.ceil(dist / 24));
+  let prevX = x0;
+  let prevY = y0;
+  for (let i = 1; i <= samples; i++) {
+    const t = i / samples;
+    const pt = cubicMidpoint(x0, y0, cx1, cy1, cx2, cy2, x3, y3, t);
+    for (const r of obstacles) {
+      if (r.id === ignoreA || r.id === ignoreB) continue;
+      if (segmentIntersectsRect(prevX, prevY, pt.x, pt.y, r, pad)) return true;
+    }
+    prevX = pt.x;
+    prevY = pt.y;
+  }
+  return false;
+}
+
+function buildRoundedOrthoPath(rawPoints: Point2D[], maxRadius = 14): string {
+  const deduped: Point2D[] = [];
+  for (const pt of rawPoints) {
+    const prev = deduped[deduped.length - 1];
+    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 0.5) {
+      deduped.push(pt);
+    }
+  }
+  if (deduped.length < 2) return '';
+
+  // Remove redundant collinear intermediate points
+  const pts: Point2D[] = [deduped[0]];
+  for (let i = 1; i < deduped.length - 1; i++) {
+    const a = pts[pts.length - 1];
+    const b = deduped[i];
+    const c = deduped[i + 1];
+    const sameX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - c.x) < 0.5;
+    const sameY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - c.y) < 0.5;
+    if (!sameX && !sameY) {
+      pts.push(b);
+    }
+  }
+  pts.push(deduped[deduped.length - 1]);
+
+  const parts: string[] = [`M ${pts[0].x} ${pts[0].y}`];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const next = pts[i + 1];
+    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    const r = Math.min(maxRadius, d1 * 0.45, d2 * 0.45);
+    if (r < 1) {
+      parts.push(`L ${curr.x} ${curr.y}`);
+    } else {
+      const inX = curr.x - ((curr.x - prev.x) / d1) * r;
+      const inY = curr.y - ((curr.y - prev.y) / d1) * r;
+      const outX = curr.x + ((next.x - curr.x) / d2) * r;
+      const outY = curr.y + ((next.y - curr.y) / d2) * r;
+      parts.push(`L ${inX} ${inY} Q ${curr.x} ${curr.y}, ${outX} ${outY}`);
+    }
+  }
+  const last = pts[pts.length - 1];
+  parts.push(`L ${last.x} ${last.y}`);
+  return parts.join(' ');
+}
+
+function pillHitsAnyObstacle(
+  x: number,
+  y: number,
+  obstacles: ObstacleRect[],
+  padX: number,
+  padY: number,
+): ObstacleRect | null {
+  for (const r of obstacles) {
+    if (pointHitsRect(x, y, r, padX, padY)) return r;
+  }
+  return null;
 }
 
 const layout = computed<GraphLayout>(() => {
@@ -598,23 +956,34 @@ const layout = computed<GraphLayout>(() => {
     else cols.set(c, [st]);
   }
 
+  // Reserve row 0 exclusively for Golden-Path spine nodes + GOAL so recovery/side branches
+  // never obstruct row 0 between spine steps (even in columns that contain no spine node).
+  const reserveRow0 = spineSet.size > 0;
   const rowOf = new Map<string, number>();
   for (const [, colSteps] of cols) {
     colSteps.sort((a, b) => {
       const idA = stepNodeId(a.state_id);
       const idB = stepNodeId(b.state_id);
-      const spineA = spineSet.has(idA) ? 0 : 1;
-      const spineB = spineSet.has(idB) ? 0 : 1;
+      const spineA = spineSet.has(idA) && (!a.is_recovery || idA === entryId) ? 0 : 1;
+      const spineB = spineSet.has(idB) && (!b.is_recovery || idB === entryId) ? 0 : 1;
       if (spineA !== spineB) return spineA - spineB;
       const recA = a.is_recovery ? 1 : 0;
       const recB = b.is_recovery ? 1 : 0;
       if (recA !== recB) return recA - recB;
       return b.expected_visits - a.expected_visits;
     });
-    colSteps.forEach((st, idx) => {
+    let nextSideRow = reserveRow0 ? 1 : 0;
+    let placedSpineRow0 = false;
+    for (const st of colSteps) {
       const id = stepNodeId(st.state_id);
-      rowOf.set(id, idx);
-    });
+      const isRow0Spine = reserveRow0 && spineSet.has(id) && (!st.is_recovery || id === entryId);
+      if (isRow0Spine && !placedSpineRow0) {
+        rowOf.set(id, 0);
+        placedSpineRow0 = true;
+      } else {
+        rowOf.set(id, nextSideRow++);
+      }
+    }
   }
 
   // Place synthetic GOAL terminal and optional RESTART terminal (only for one-shot/continue_current
@@ -626,7 +995,7 @@ const layout = computed<GraphLayout>(() => {
   }
   if (hasRestartTerminal) {
     colOf.set(RESTART_NODE_ID, terminalCol);
-    rowOf.set(RESTART_NODE_ID, hasGoal ? 1 : 0);
+    rowOf.set(RESTART_NODE_ID, hasGoal || reserveRow0 ? 1 : 0);
   }
 
   // Pre-build branch pills for each step to estimate exact card height
@@ -638,7 +1007,7 @@ const layout = computed<GraphLayout>(() => {
     const uId = stepNodeId(st.state_id);
     const uCol = colOf.get(uId) ?? 0;
 
-    // Sort branches: goal first, then forward progress, then cycle/recovery, then restart, descending prob
+    // Sort branches: goal first, then forward progress, then cycle/recovery/miss, then restart, descending prob
     const sorted = [...st.branches].sort((a, b) => {
       const rank = (br: BranchSummary): number => {
         const res = resolveBranchTarget(
@@ -651,8 +1020,16 @@ const layout = computed<GraphLayout>(() => {
         );
         if (res.targetId === GOAL_NODE_ID) return 0;
         if (res.isRestart) return 3;
-        if (res.targetId && (colOf.get(res.targetId) ?? 0) > uCol) return 1;
-        return 2;
+        if (res.targetId) {
+          const tCol = colOf.get(res.targetId) ?? 0;
+          const tStep = stepByState.get(Number(res.targetId.slice(2)));
+          if (res.targetId === uId || trueBackEdges.has(`${uId}->${res.targetId}`) || tCol <= uCol) {
+            return 2;
+          }
+          if (tStep?.is_recovery) return 2;
+          return 1;
+        }
+        return isUnexpandedMissBranch(st, br) ? 2 : 1;
       };
       const ra = rank(a);
       const rb = rank(b);
@@ -660,7 +1037,7 @@ const layout = computed<GraphLayout>(() => {
       return b.probability - a.probability;
     });
 
-    const mappedRaw = sorted.map((br, idx) => {
+    const preMapped = sorted.map((br, idx) => {
       const res = resolveBranchTarget(
         st,
         br,
@@ -671,7 +1048,7 @@ const layout = computed<GraphLayout>(() => {
       );
       const rawTarget = res.targetId;
       let kind: EdgeKind = 'progress';
-      let rank = 2;
+      let rank = 1;
       if (rawTarget === GOAL_NODE_ID) {
         kind = 'goal';
         rank = 0;
@@ -691,6 +1068,9 @@ const layout = computed<GraphLayout>(() => {
           kind = 'progress';
           rank = 1;
         }
+      } else if (isUnexpandedMissBranch(st, br)) {
+        kind = 'recovery';
+        rank = 2;
       }
 
       const summary = annotateText(compactSummary(br.summary_en, br.summary_ru));
@@ -699,8 +1079,8 @@ const layout = computed<GraphLayout>(() => {
         br.next_action_ru || br.next_action_en
           ? compactSummary(br.next_action_en ?? '', br.next_action_ru ?? '')
           : '';
-      let shortTarget = diffTxt || fallbackAction || summary;
-      let fullTarget = diffTxt || summary || fallbackAction;
+      const shortTarget = diffTxt || fallbackAction || summary;
+      const fullTarget = diffTxt || summary || fallbackAction;
       const appendNextHint = rawTarget === null && !res.isRestart && Boolean(fallbackAction);
       const nextHintSuffix =
         appendNextHint && !shortTarget.toLowerCase().includes(fallbackAction.toLowerCase())
@@ -730,37 +1110,118 @@ const layout = computed<GraphLayout>(() => {
           : `${fullTarget} · далее: ${fallbackAction}`;
       }
 
-      const junkInfo = stripJunkDiff(shortTarget);
-      const nextActionKey = appendNextHint ? `|next:${fallbackAction.toLowerCase()}` : '';
+      const rawSummaryEn = br.summary_en ?? '';
+      const rawSummaryRu = br.summary_ru ?? '';
+      const rawDiffEn = br.diff_en ?? '';
+      const rawDiffRu = br.diff_ru ?? '';
+      const nextActionId = br.next_action_id ?? null;
+
+      return {
+        br,
+        idx,
+        rawTarget,
+        isRestart: res.isRestart,
+        kind,
+        rank,
+        shortTarget,
+        fullTarget,
+        displayShort,
+        displayFull,
+        appendNextHint,
+        fallbackAction,
+        nextHintSuffix,
+        nextActionId,
+        rawSummaryEn,
+        rawSummaryRu,
+        rawDiffEn,
+        rawDiffRu,
+      };
+    });
+
+    const mappedRaw = preMapped.map((item) => {
+      const junkInfo = stripJunkDiff(item.shortTarget);
+      const effSummaryEn = item.rawSummaryEn;
+      const effSummaryRu = item.rawSummaryRu;
+      const effDiffEn = item.rawDiffEn;
+      const effDiffRu = item.rawDiffRu;
+
+      const actionKey = (item.nextActionId ?? '').toLowerCase();
+      const nextActionKey = item.appendNextHint
+        ? `|next:${item.fallbackAction.toLowerCase()}`
+        : '';
       const cleanJunkWithHint =
-        junkInfo.isJunk && nextHintSuffix ? `${junkInfo.clean}${nextHintSuffix}` : junkInfo.clean;
-      const collapseKey = junkInfo.isJunk
-        ? `${rawTarget ?? 'null'}|${kind}|junk:${junkInfo.clean.toLowerCase()}${nextActionKey}`
-        : `${rawTarget ?? 'null'}|${kind}|exact:${displayShort.toLowerCase()}${nextActionKey}`;
+        junkInfo.isJunk && item.nextHintSuffix
+          ? `${junkInfo.clean}${item.nextHintSuffix}`
+          : junkInfo.clean;
+      const rawSig = `${effSummaryEn.toLowerCase()}|${effSummaryRu.toLowerCase()}|${effDiffEn.toLowerCase()}|${effDiffRu.toLowerCase()}`;
+      const collapseKey = item.isRestart
+        ? `${item.rawTarget ?? 'null'}|restart|${item.displayShort.toLowerCase()}`
+        : junkInfo.isJunk
+          ? `${item.rawTarget ?? 'null'}|${item.kind}|act:${actionKey}|junk:${junkInfo.clean.toLowerCase()}|${rawSig}${nextActionKey}`
+          : `${item.rawTarget ?? 'null'}|${item.kind}|act:${actionKey}|exact:${item.displayShort.toLowerCase()}|${rawSig}${nextActionKey}`;
+
+      // Verify strictly ONE added (non-removed) junk-side token across labels and raw diff/summary.
+      let symJunkSide: 'prefix' | 'suffix' | null = singleAddedJunkSide(item.displayShort);
+      if (symJunkSide !== null) {
+        const fullSide = singleAddedJunkSide(item.displayFull || item.displayShort);
+        if (fullSide !== symJunkSide) {
+          symJunkSide = null;
+        } else {
+          for (const rawTxt of [
+            item.rawDiffEn,
+            item.rawDiffRu,
+            item.rawSummaryEn,
+            item.rawSummaryRu,
+          ]) {
+            if (!rawTxt) continue;
+            if (singleAddedJunkSide(rawTxt) !== symJunkSide) {
+              symJunkSide = null;
+              break;
+            }
+          }
+        }
+      }
 
       return {
         pill: {
-          key: `${uId}-br-${idx}`,
-          targetId: rawTarget,
-          probability: br.probability,
-          kind,
-          shortLabel: displayShort,
-          fullLabel: displayFull || displayShort,
-          isClickable: rawTarget !== null && !(rawTarget === RESTART_NODE_ID && hideRestarts.value),
+          key: `${uId}-br-${item.idx}`,
+          targetId: item.rawTarget,
+          probability: item.br.probability,
+          kind: item.kind,
+          shortLabel: item.displayShort,
+          fullLabel: item.displayFull || item.displayShort,
+          isClickable:
+            item.rawTarget !== null && !(item.rawTarget === RESTART_NODE_ID && hideRestarts.value),
+          hasEdge: false,
         } as CardBranchPill,
-        rank,
+        rank: item.rank,
         collapseKey,
         junkInfo: { ...junkInfo, clean: cleanJunkWithHint },
+        nextActionId: item.nextActionId,
+        nextHintSuffix: item.nextHintSuffix,
+        effSummaryEn,
+        effSummaryRu,
+        effDiffEn,
+        effDiffRu,
+        symJunkSide,
       };
     });
 
     // Collapse identical junk or duplicate-target pills within the node and sum their probabilities.
-    const collapsedEntries: Array<{
+    interface CollapsedPillEntry {
       pill: CardBranchPill;
       rank: number;
       mergedCount: number;
       cleanJunkLabel: string | null;
-    }> = [];
+      nextActionId: string | null;
+      nextHintSuffix: string;
+      effSummaryEn: string;
+      effSummaryRu: string;
+      effDiffEn: string;
+      effDiffRu: string;
+      symJunkSide: 'prefix' | 'suffix' | null;
+    }
+    const collapsedEntries: CollapsedPillEntry[] = [];
     const byCollapseKey = new Map<string, number>();
     for (const item of mappedRaw) {
       const prevIdx = byCollapseKey.get(item.collapseKey);
@@ -768,6 +1229,9 @@ const layout = computed<GraphLayout>(() => {
         const entry = collapsedEntries[prevIdx];
         entry.pill.probability += item.pill.probability;
         entry.mergedCount += 1;
+        if (entry.symJunkSide !== item.symJunkSide) {
+          entry.symJunkSide = null;
+        }
         if (entry.cleanJunkLabel) {
           entry.pill.shortLabel = entry.cleanJunkLabel;
           entry.pill.fullLabel = entry.cleanJunkLabel;
@@ -779,28 +1243,282 @@ const layout = computed<GraphLayout>(() => {
           rank: item.rank,
           mergedCount: 1,
           cleanJunkLabel: item.junkInfo.isJunk ? item.junkInfo.clean : null,
+          nextActionId: item.nextActionId,
+          nextHintSuffix: item.nextHintSuffix,
+          effSummaryEn: item.effSummaryEn,
+          effSummaryRu: item.effSummaryRu,
+          effDiffEn: item.effDiffEn,
+          effDiffRu: item.effDiffRu,
+          symJunkSide: item.symJunkSide,
         });
       }
     }
 
-    collapsedEntries.sort((a, b) => {
+    // Collapse symmetric Junk Prefix + Junk Suffix leaf pills sharing the same non-directional cleanup action
+    // and strictly ONE added junk-side token (preserving server-provided `(ilvl ...)` conditions).
+    const symGroups = new Map<
+      string,
+      { prefix: number[]; suffix: number[]; normShort: string; normFull: string }
+    >();
+    collapsedEntries.forEach((entry, idx) => {
+      const actionId = (entry.nextActionId ?? '').toLowerCase();
+      if (
+        entry.pill.targetId !== null ||
+        entry.pill.kind === 'restart' ||
+        !NON_DIRECTIONAL_CLEANUP_ACTIONS.has(actionId) ||
+        entry.symJunkSide === null
+      ) {
+        return;
+      }
+      const effShort = entry.pill.shortLabel;
+      const effFull = entry.pill.fullLabel;
+      if (
+        singleAddedJunkSide(effShort) !== entry.symJunkSide ||
+        singleAddedJunkSide(effFull) !== entry.symJunkSide
+      ) {
+        return;
+      }
+      const normShort = normalizeJunkSideText(effShort);
+      const normFull = normalizeJunkSideText(effFull);
+      if (normShort === effShort && normFull === effFull) return;
+      const normDiffEn = normalizeJunkSideText(entry.effDiffEn);
+      const normDiffRu = normalizeJunkSideText(entry.effDiffRu);
+      const normSummaryEn = normalizeJunkSideText(entry.effSummaryEn);
+      const normSummaryRu = normalizeJunkSideText(entry.effSummaryRu);
+      const gKey = `${entry.pill.kind}|${actionId}|${entry.nextHintSuffix}|${normShort.toLowerCase()}|${normFull.toLowerCase()}|${normDiffEn.toLowerCase()}|${normDiffRu.toLowerCase()}|${normSummaryEn.toLowerCase()}|${normSummaryRu.toLowerCase()}`;
+      let grp = symGroups.get(gKey);
+      if (!grp) {
+        grp = { prefix: [], suffix: [], normShort, normFull };
+        symGroups.set(gKey, grp);
+      }
+      if (entry.symJunkSide === 'prefix') grp.prefix.push(idx);
+      else grp.suffix.push(idx);
+    });
+    const removedIdx = new Set<number>();
+    for (const grp of symGroups.values()) {
+      if (grp.prefix.length === 0 || grp.suffix.length === 0) continue;
+      const allIdx = [...grp.prefix, ...grp.suffix].sort((a, b) => a - b);
+      const keep = collapsedEntries[allIdx[0]];
+      for (let i = 1; i < allIdx.length; i++) {
+        keep.pill.probability += collapsedEntries[allIdx[i]].pill.probability;
+        keep.mergedCount += collapsedEntries[allIdx[i]].mergedCount;
+        removedIdx.add(allIdx[i]);
+      }
+      keep.pill.shortLabel = grp.normShort;
+      keep.pill.fullLabel = grp.normFull;
+    }
+    const finalEntries =
+      removedIdx.size > 0
+        ? collapsedEntries.filter((_, idx) => !removedIdx.has(idx))
+        : collapsedEntries;
+
+    finalEntries.sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank;
       return b.pill.probability - a.pill.probability;
     });
-    const mapped = collapsedEntries.map((e) => e.pill);
+    const mapped = finalEntries.map((e) => e.pill);
 
-    const shown = mapped.slice(0, MAX_CARD_PILLS);
-    const hiddenCount = Math.max(0, mapped.length - MAX_CARD_PILLS);
+    // Group compact card pills sharing the exact same recovery target node (non-restart)
+    // so the card shows 1 pill + 1 port dot matching `mergedMap`, while `allPills` keeps
+    // every individual branch row intact for the floating node inspector.
+    const cardEntries: Array<{ pill: CardBranchPill; rank: number }> = [];
+    const recoveryGroups = new Map<
+      string,
+      {
+        cardIdx: number;
+        targetStep: PlanStep;
+        members: CollapsedPillEntry[];
+      }
+    >();
+    for (const entry of finalEntries) {
+      const targetId = entry.pill.targetId;
+      const targetStep =
+        targetId !== null && targetId.startsWith('s:')
+          ? stepByState.get(Number(targetId.slice(2)))
+          : undefined;
+      if (targetId !== null && targetStep?.is_recovery && entry.pill.kind !== 'restart') {
+        const gKey = `${targetId}|${entry.pill.kind}`;
+        const existing = recoveryGroups.get(gKey);
+        if (existing) {
+          existing.members.push(entry);
+        } else {
+          recoveryGroups.set(gKey, {
+            cardIdx: cardEntries.length,
+            targetStep,
+            members: [entry],
+          });
+          cardEntries.push({ pill: { ...entry.pill }, rank: entry.rank });
+        }
+      } else {
+        cardEntries.push({ pill: { ...entry.pill }, rank: entry.rank });
+      }
+    }
+    for (const grp of recoveryGroups.values()) {
+      if (grp.members.length < 2) continue;
+      const first = grp.members[0];
+      const totalProb = grp.members.reduce((sum, m) => sum + m.pill.probability, 0);
+      const parsedMembers = grp.members.map((m) => ({
+        member: m,
+        ...parsePillClauses(m.pill.shortLabel),
+      }));
+      const hasRemoval = parsedMembers.some((p) => REMOVAL_CLAUSE_RE.test(p.core));
+      const firstRarity = parsedMembers[0].rarityClause;
+      const sharedRarityClause =
+        firstRarity &&
+        parsedMembers.every((p) => p.rarityClause?.toLowerCase() === firstRarity.toLowerCase())
+          ? firstRarity
+          : null;
+      const sharedRaritySuffix = sharedRarityClause ? `, ${sharedRarityClause}` : '';
+
+      let generalizedClauses: string[] | null = null;
+      const affixCount = parsedMembers[0].affixClauses.length;
+      if (
+        !hasRemoval &&
+        affixCount >= 1 &&
+        parsedMembers.every((p) => p.affixClauses.length === affixCount)
+      ) {
+        const commonCounts = new Map<string, number>();
+        for (const clause of parsedMembers[0].affixClauses) {
+          const key = clause.toLowerCase();
+          commonCounts.set(key, (commonCounts.get(key) ?? 0) + 1);
+        }
+        for (let i = 1; i < parsedMembers.length; i++) {
+          const counts = new Map<string, number>();
+          for (const clause of parsedMembers[i].affixClauses) {
+            const key = clause.toLowerCase();
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+          }
+          for (const [key, prev] of commonCounts.entries()) {
+            const next = Math.min(prev, counts.get(key) ?? 0);
+            if (next === 0) commonCounts.delete(key);
+            else commonCounts.set(key, next);
+          }
+        }
+        let totalCommon = 0;
+        for (const n of commonCounts.values()) totalCommon += n;
+
+        if (totalCommon === affixCount - 1) {
+          const varyingEntries = parsedMembers.map((p) => {
+            const remaining = new Map(commonCounts);
+            let varyingIdx = 0;
+            for (let idx = 0; idx < p.affixClauses.length; idx++) {
+              const key = p.affixClauses[idx].toLowerCase();
+              const rem = remaining.get(key) ?? 0;
+              if (rem > 0) {
+                remaining.set(key, rem - 1);
+              } else {
+                varyingIdx = idx;
+              }
+            }
+            return {
+              member: p.member,
+              clause: p.affixClauses[varyingIdx],
+              idx: varyingIdx,
+            };
+          });
+
+          const allVaryingNonTarget = varyingEntries.every(
+            (v) => !REMOVAL_CLAUSE_RE.test(v.clause) && RECOVERY_MISS_RE.test(v.clause),
+          );
+          if (allVaryingNonTarget) {
+            // Only generalize to `+ Non-target prefix/suffix` when Rust explicitly emitted the
+            // canonical generalized marker on the target recovery card (never override explicit
+            // ilvl alternatives that Rust preserved due to a conflicting sibling).
+            const targetSummaryBoth = `${grp.targetStep.state_summary_ru} ${grp.targetStep.state_summary_en}`;
+            const targetHasGenSuffix = /нецелевой\s+суффикс|non-target\s+suffix/i.test(
+              targetSummaryBoth,
+            );
+            const targetHasGenPrefix = /нецелевой\s+префикс|non-target\s+prefix/i.test(
+              targetSummaryBoth,
+            );
+            const canonicalSide: 'prefix' | 'suffix' | null =
+              targetHasGenSuffix && !targetHasGenPrefix
+                ? 'suffix'
+                : targetHasGenPrefix && !targetHasGenSuffix
+                  ? 'prefix'
+                  : null;
+            if (canonicalSide) {
+              const sides = varyingEntries.map((v) =>
+                inferVaryingClauseSlot(v.clause, v.idx, affixCount, v.member),
+              );
+              if (sides.every((s) => s === null || s === canonicalSide)) {
+                const generalized =
+                  props.lang === 'en'
+                    ? canonicalSide === 'suffix'
+                      ? '+ Non-target suffix'
+                      : '+ Non-target prefix'
+                    : canonicalSide === 'suffix'
+                      ? '+ Нецелевой суффикс'
+                      : '+ Нецелевой префикс';
+                generalizedClauses = [...parsedMembers[0].affixClauses];
+                generalizedClauses[varyingEntries[0].idx] = generalized;
+              }
+            }
+          }
+        }
+      }
+
+      const firstCore = sharedRarityClause
+        ? parsedMembers[0].affixClauses.join(', ') || parsedMembers[0].core
+        : parsedMembers[0].core;
+      const secondCore = sharedRarityClause
+        ? parsedMembers[1].affixClauses.join(', ') || parsedMembers[1].core
+        : parsedMembers[1].core;
+      const allIdenticalCore = parsedMembers.every(
+        (p) => p.core.toLowerCase() === parsedMembers[0].core.toLowerCase(),
+      );
+      let shortLabel: string;
+      if (generalizedClauses) {
+        shortLabel = `${generalizedClauses.join(', ')}${sharedRaritySuffix}`;
+      } else if (allIdenticalCore) {
+        shortLabel = parsedMembers[0].core;
+      } else if (
+        grp.members.length === 2 &&
+        firstCore.length + secondCore.length + sharedRaritySuffix.length <= 42
+      ) {
+        shortLabel = `${firstCore} · ${secondCore}${sharedRaritySuffix}`;
+      } else {
+        shortLabel =
+          props.lang === 'en'
+            ? `${firstCore} · + ${grp.members.length - 1} more${sharedRaritySuffix}`
+            : `${firstCore} · + ещё ${grp.members.length - 1}${sharedRaritySuffix}`;
+      }
+
+      const fullLabel = grp.members
+        .map((m) => `${formatPct(m.pill.probability)} ${m.pill.fullLabel || m.pill.shortLabel}`)
+        .join('; ');
+
+      const dst = cardEntries[grp.cardIdx];
+      dst.rank = Math.min(...grp.members.map((m) => m.rank));
+      dst.pill = {
+        ...first.pill,
+        probability: totalProb,
+        shortLabel,
+        fullLabel,
+        hasEdge: false,
+      };
+    }
+
+    cardEntries.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return b.pill.probability - a.pill.probability;
+    });
+    const cardPills = cardEntries.map((e) => e.pill);
+
+    const shown = cardPills.slice(0, MAX_CARD_PILLS);
+    const hiddenCount = Math.max(0, cardPills.length - MAX_CARD_PILLS);
     pillsByNode.set(uId, { pills: shown, allPills: mapped, hiddenCount });
   }
 
-  // Count back-edges on row 0 to reserve clean overhead arc headroom
+  // Count overhead corridor lanes & left-of-col-0 lanes to reserve clean margins with zero clipping
   let topArcCount = 0;
+  let leftCol0Count = 0;
   for (const st of steps) {
     const uId = stepNodeId(st.state_id);
     const uCol = colOf.get(uId) ?? 0;
     const uRow = rowOf.get(uId) ?? 0;
-    const seenTargets = new Set<string>();
+    const seenNormal = new Set<string>();
+    const seenRestart = new Set<string>();
     for (const br of st.branches) {
       const res = resolveBranchTarget(
         st,
@@ -811,19 +1529,36 @@ const layout = computed<GraphLayout>(() => {
         entryId,
       );
       const vId = res.targetId;
-      if (!vId || vId === GOAL_NODE_ID || res.isRestart || seenTargets.has(vId)) continue;
-      seenTargets.add(vId);
+      if (!vId) continue;
+      if (res.isRestart) {
+        if (hideRestarts.value || seenRestart.has(vId)) continue;
+        seenRestart.add(vId);
+        if ((colOf.get(vId) ?? 0) === 0) leftCol0Count += 1;
+        continue;
+      }
+      if (seenNormal.has(vId)) continue;
+      seenNormal.add(vId);
       const vCol = colOf.get(vId) ?? 0;
       const vRow = rowOf.get(vId) ?? 0;
-      if (vCol <= uCol && uRow === 0 && vRow === 0) {
+      if (vCol <= uCol) {
+        if (vRow === 0) {
+          topArcCount += 1;
+        } else {
+          if (uRow === 0) topArcCount += 1;
+          if (vCol === 0) leftCol0Count += 1;
+        }
+      } else if (vCol - uCol > 1 && (uRow === 0 || vRow === 0)) {
         topArcCount += 1;
       }
     }
   }
-  const topLaneY = 82 + Math.min(topArcCount, 5) * 32;
+  const padLeft = Math.max(PAD_X, 44 + leftCol0Count * 14);
+  const topLaneY = 64 + Math.max(1, topArcCount) * 28;
 
-  // Estimate per-node height (accounting for wrapped titles, summaries & multi-line branch pills)
+  // Estimate per-node height & fallback pill centers, preferring DOM-measured metrics when available
+  const measured = measuredNodes.value;
   const estHeightOf = new Map<string, number>();
+  const estPillYOf = new Map<string, number>();
   const maxRowHeight = new Map<number, number>();
   const summaryTextOf = new Map<string, string>();
 
@@ -838,40 +1573,42 @@ const layout = computed<GraphLayout>(() => {
 
     const titleLines = Math.max(1, Math.ceil(actionTitle.length / 26));
     const summaryLines = Math.max(1, Math.ceil(summaryText.length / 38));
+    // Header(24) + Action + Summary + Metrics(28) + Gaps/Padding(44)
+    const bodyTopH = 24 + Math.max(36, titleLines * 18) + summaryLines * 16 + 28 + 44;
     let pillsH = 0;
     for (const p of shownPills) {
       const pillLines = Math.max(1, Math.ceil(p.shortLabel.length / 26));
-      pillsH += 10 + pillLines * 16 + 4;
+      const rowH = 10 + pillLines * 16;
+      estPillYOf.set(p.key, bodyTopH + pillsH + rowH / 2);
+      pillsH += rowH + 4;
     }
-    // Header(24) + Action + Summary + Metrics(28) + Gaps/Padding(50) + Wrapped Pills + More
-    const h =
-      24 +
-      Math.max(38, titleLines * 18) +
-      summaryLines * 16 +
-      28 +
-      50 +
-      pillsH +
-      (hasMore ? 20 : 0);
+    const estH = bodyTopH + pillsH + (hasMore ? 20 : 0) + 6;
+    const h = measured[id]?.h ?? estH;
     estHeightOf.set(id, h);
     const r = rowOf.get(id) ?? 0;
     maxRowHeight.set(r, Math.max(maxRowHeight.get(r) ?? 0, h));
   }
   if (hasGoal) {
-    estHeightOf.set(GOAL_NODE_ID, TERM_CARD_H);
-    maxRowHeight.set(0, Math.max(maxRowHeight.get(0) ?? 0, TERM_CARD_H));
+    const goalH = measured[GOAL_NODE_ID]?.h ?? TERM_CARD_H;
+    estHeightOf.set(GOAL_NODE_ID, goalH);
+    maxRowHeight.set(0, Math.max(maxRowHeight.get(0) ?? 0, goalH));
   }
   if (hasRestartTerminal) {
-    const rRow = rowOf.get(RESTART_NODE_ID) ?? (hasGoal ? 1 : 0);
-    estHeightOf.set(RESTART_NODE_ID, TERM_CARD_H);
-    maxRowHeight.set(rRow, Math.max(maxRowHeight.get(rRow) ?? 0, TERM_CARD_H));
+    const rRow = rowOf.get(RESTART_NODE_ID) ?? (hasGoal || reserveRow0 ? 1 : 0);
+    const restartH = measured[RESTART_NODE_ID]?.h ?? TERM_CARD_H;
+    estHeightOf.set(RESTART_NODE_ID, restartH);
+    maxRowHeight.set(rRow, Math.max(maxRowHeight.get(rRow) ?? 0, restartH));
   }
 
   const totalRows = Math.max(...Array.from(maxRowHeight.keys()), 0) + 1;
   const rowY: number[] = [];
+  const rowBottom: number[] = [];
   let accY = topLaneY;
   for (let r = 0; r < totalRows; r++) {
+    const rh = maxRowHeight.get(r) ?? 180;
     rowY[r] = accY;
-    accY += (maxRowHeight.get(r) ?? 180) + ROW_GAP;
+    rowBottom[r] = accY + rh;
+    accY += rh + ROW_GAP;
   }
 
   // Construct LayoutNode array
@@ -882,7 +1619,7 @@ const layout = computed<GraphLayout>(() => {
     const id = stepNodeId(st.state_id);
     const col = colOf.get(id) ?? 0;
     const row = rowOf.get(id) ?? 0;
-    const x = PAD_X + col * (STEP_CARD_W + COL_GAP);
+    const x = padLeft + col * (STEP_CARD_W + COL_GAP);
     const y = rowY[row] ?? topLaneY;
     const h = estHeightOf.get(id) ?? 220;
     const pillBundle = pillsByNode.get(id) ?? { pills: [], allPills: [], hiddenCount: 0 };
@@ -902,6 +1639,18 @@ const layout = computed<GraphLayout>(() => {
       isRecoveryNode: Boolean(st.is_recovery),
       isEntry: id === entryId,
       icons: iconsForAction(st.action_id),
+      iconTooltips: resolveActionIconTooltips(
+        st.action_id,
+        iconsForAction(st.action_id).length ? iconsForAction(st.action_id) : [''],
+        {
+          currencies: props.catalog?.currencies,
+          families: props.catalog?.families,
+          lang: props.lang,
+          divRate: props.divRate,
+          itemClassId: props.solveResult.item_class_id ?? props.catalog?.item_class_id,
+          currencySlugs: props.solveResult.currency_slugs,
+        },
+      ),
       actionTitle: textForLang(st.action_name_en, st.action_name_ru),
       summaryText:
         summaryTextOf.get(id) ??
@@ -909,6 +1658,7 @@ const layout = computed<GraphLayout>(() => {
       pills: pillBundle.pills,
       allPills: pillBundle.allPills,
       hiddenBranchesCount: pillBundle.hiddenCount,
+      hasOverflowEdge: false,
       incomingCount: 0,
       incomingProbSum: 0,
     };
@@ -919,21 +1669,23 @@ const layout = computed<GraphLayout>(() => {
   if (hasGoal) {
     const col = colOf.get(GOAL_NODE_ID) ?? terminalCol;
     const row0H = maxRowHeight.get(0) ?? TERM_CARD_H;
+    const goalH = estHeightOf.get(GOAL_NODE_ID) ?? TERM_CARD_H;
     const goalNode: LayoutNode = {
       id: GOAL_NODE_ID,
       kind: 'goal',
       step: null,
       col,
       row: 0,
-      x: PAD_X + col * (STEP_CARD_W + COL_GAP),
-      y: (rowY[0] ?? topLaneY) + Math.max(0, Math.round((row0H - TERM_CARD_H) / 2)),
+      x: padLeft + col * (STEP_CARD_W + COL_GAP),
+      y: (rowY[0] ?? topLaneY) + Math.max(0, Math.round((row0H - goalH) / 2)),
       w: TERM_CARD_W,
-      h: TERM_CARD_H,
+      h: goalH,
       stepIndex: null,
       isCycleNode: false,
       isRecoveryNode: false,
       isEntry: false,
       icons: props.solveResult.best_base_icon_file ? [props.solveResult.best_base_icon_file] : [],
+      iconTooltips: [],
       actionTitle: 'ГОТОВО · ЦЕЛЬ ДОСТИГНУТА',
       summaryText: textForLang(
         props.solveResult.best_base_name_en,
@@ -942,6 +1694,7 @@ const layout = computed<GraphLayout>(() => {
       pills: [],
       allPills: [],
       hiddenBranchesCount: 0,
+      hasOverflowEdge: false,
       incomingCount: 0,
       incomingProbSum: 0,
     };
@@ -951,28 +1704,31 @@ const layout = computed<GraphLayout>(() => {
 
   if (hasRestartTerminal) {
     const col = colOf.get(RESTART_NODE_ID) ?? terminalCol;
-    const row = rowOf.get(RESTART_NODE_ID) ?? (hasGoal ? 1 : 0);
+    const row = rowOf.get(RESTART_NODE_ID) ?? (hasGoal || reserveRow0 ? 1 : 0);
     const rowH = maxRowHeight.get(row) ?? TERM_CARD_H;
+    const restartH = estHeightOf.get(RESTART_NODE_ID) ?? TERM_CARD_H;
     const restartNode: LayoutNode = {
       id: RESTART_NODE_ID,
       kind: 'restart',
       step: null,
       col,
       row,
-      x: PAD_X + col * (STEP_CARD_W + COL_GAP),
-      y: (rowY[row] ?? topLaneY) + Math.max(0, Math.round((rowH - TERM_CARD_H) / 2)),
+      x: padLeft + col * (STEP_CARD_W + COL_GAP),
+      y: (rowY[row] ?? topLaneY) + Math.max(0, Math.round((rowH - restartH) / 2)),
       w: TERM_CARD_W,
-      h: TERM_CARD_H,
+      h: restartH,
       stepIndex: null,
       isCycleNode: false,
       isRecoveryNode: false,
       isEntry: false,
       icons: props.solveResult.best_base_icon_file ? [props.solveResult.best_base_icon_file] : [],
+      iconTooltips: [],
       actionTitle: 'Сброс · новая база',
       summaryText: 'Продать или сбросить попытку и начать с новой повторяемой базы',
       pills: [],
       allPills: [],
       hiddenBranchesCount: 0,
+      hasOverflowEdge: false,
       incomingCount: 0,
       incomingProbSum: 0,
     };
@@ -1036,9 +1792,42 @@ const layout = computed<GraphLayout>(() => {
     }
   }
 
-  // Port distribution tables for forward edges so arrows never stack at card ports
-  const outForward = new Map<string, RawMergedEdge[]>();
-  const inForward = new Map<string, RawMergedEdge[]>();
+  // Build exact obstacle rects for all cards
+  const obstacles: ObstacleRect[] = nodes.map((n) => ({
+    id: n.id,
+    col: n.col,
+    row: n.row,
+    left: n.x,
+    right: n.x + n.w,
+    top: n.y,
+    bottom: n.y + n.h,
+  }));
+
+  const getHeaderBand = (n: LayoutNode): { minY: number; maxY: number; centerY: number } => {
+    const m = measured[n.id];
+    const headH = m?.headH ?? 24;
+    const headY = m?.headY ?? 22;
+    const half = Math.max(0, headH / 2 - 3);
+    const minY = Math.max(4, headY - half);
+    const maxY = Math.max(minY, headY + half);
+    const centerY = clamp(headY, minY, maxY);
+    return { minY, maxY, centerY };
+  };
+
+  const matchPillForEdge = (u: LayoutNode, me: RawMergedEdge): CardBranchPill | null => {
+    const wantRestart = me.kind === 'restart';
+    return (
+      u.pills.find(
+        (p) =>
+          p.targetId === me.toId && (wantRestart ? p.kind === 'restart' : p.kind !== 'restart'),
+      ) ?? null
+    );
+  };
+
+  // Exact outgoing port Y (matched pill center) & incoming header slot tables
+  const sourceYOf = new Map<RawMergedEdge, number>();
+  const inLeftHeader = new Map<string, RawMergedEdge[]>();
+  const inTopHeader = new Map<string, RawMergedEdge[]>();
   const normalMerged: RawMergedEdge[] = [];
   const restartMerged: RawMergedEdge[] = [];
 
@@ -1049,37 +1838,174 @@ const layout = computed<GraphLayout>(() => {
     v.incomingCount += 1;
     v.incomingProbSum += me.probability;
 
+    // Match outgoing pill and compute exact right-edge exit Y
+    const matchedPill = matchPillForEdge(u, me);
+    const uMeasured = measured[u.id];
+    let srcY: number;
+    if (matchedPill) {
+      matchedPill.hasEdge = true;
+      const relY =
+        uMeasured?.pillY[matchedPill.key] ??
+        estPillYOf.get(matchedPill.key) ??
+        Math.max(40, u.h - 24);
+      srcY = u.y + clamp(relY, 24, Math.max(28, u.h - 10));
+    } else {
+      u.hasOverflowEdge = true;
+      const relY = uMeasured?.moreY ?? Math.max(40, u.h - 14);
+      srcY = u.y + clamp(relY, 24, Math.max(28, u.h - 8));
+    }
+    sourceYOf.set(me, srcY);
+
     if (me.kind === 'restart') {
       restartMerged.push(me);
+      const lList = inLeftHeader.get(me.toId);
+      if (lList) lList.push(me);
+      else inLeftHeader.set(me.toId, [me]);
       continue;
     }
+
     normalMerged.push(me);
-
     const isBack = me.fromId === me.toId || v.col <= u.col;
-    if (!isBack) {
-      const oList = outForward.get(me.fromId);
-      if (oList) oList.push(me);
-      else outForward.set(me.fromId, [me]);
-
-      const iList = inForward.get(me.toId);
-      if (iList) iList.push(me);
-      else inForward.set(me.toId, [me]);
+    if (isBack && v.row === 0) {
+      const tList = inTopHeader.get(me.toId);
+      if (tList) tList.push(me);
+      else inTopHeader.set(me.toId, [me]);
+    } else {
+      const lList = inLeftHeader.get(me.toId);
+      if (lList) lList.push(me);
+      else inLeftHeader.set(me.toId, [me]);
     }
   }
 
-  // Sort outgoing/incoming ports by target/source Y so crossings are minimized
-  for (const list of outForward.values()) {
-    list.sort((a, b) => (nodeMap.get(a.toId)?.y ?? 0) - (nodeMap.get(b.toId)?.y ?? 0));
+  // Sort incoming header slots to minimize crossings
+  for (const list of inLeftHeader.values()) {
+    list.sort((a, b) => {
+      const catA = a.kind === 'restart' ? 2 : (nodeMap.get(a.fromId)?.col ?? 0) >= (nodeMap.get(a.toId)?.col ?? 0) ? 1 : 0;
+      const catB = b.kind === 'restart' ? 2 : (nodeMap.get(b.fromId)?.col ?? 0) >= (nodeMap.get(b.toId)?.col ?? 0) ? 1 : 0;
+      if (catA !== catB) return catA - catB;
+      return (sourceYOf.get(a) ?? 0) - (sourceYOf.get(b) ?? 0);
+    });
   }
-  for (const list of inForward.values()) {
-    list.sort((a, b) => (nodeMap.get(a.fromId)?.y ?? 0) - (nodeMap.get(b.fromId)?.y ?? 0));
+  for (const list of inTopHeader.values()) {
+    list.sort((a, b) => {
+      const colDiff = (nodeMap.get(a.fromId)?.col ?? 0) - (nodeMap.get(b.fromId)?.col ?? 0);
+      if (colDiff !== 0) return colDiff;
+      return (sourceYOf.get(a) ?? 0) - (sourceYOf.get(b) ?? 0);
+    });
   }
 
-  // Generate SVG Bézier paths and initial pill anchors
+  const getLeftHeaderEntryY = (v: LayoutNode, me: RawMergedEdge): number => {
+    const band = getHeaderBand(v);
+    const list = inLeftHeader.get(v.id) ?? [me];
+    if (list.length <= 1) return v.y + band.centerY;
+    const idx = Math.max(0, list.indexOf(me));
+    return v.y + band.minY + ((band.maxY - band.minY) * idx) / (list.length - 1);
+  };
+
+  const getTopHeaderEntryX = (v: LayoutNode, me: RawMergedEdge): number => {
+    const list = inTopHeader.get(v.id) ?? [me];
+    const minX = v.x + 36;
+    const maxX = v.x + Math.max(40, v.w - 36);
+    if (list.length <= 1) return (minX + maxX) / 2;
+    const idx = Math.max(0, list.indexOf(me));
+    return minX + ((maxX - minX) * idx) / (list.length - 1);
+  };
+
+  // Gutter & corridor lane allocators so parallel routed wires stay cleanly separated
+  const outGutterCounts = new Map<number, number>();
+  const inGutterCounts = new Map<number, number>();
+  const corridorLaneCounts = new Map<string, number>();
+  let topCorridorLane = 0;
+  let bottomCorridorLane = 0;
+  let leftCol0Lane = 0;
+
+  const nextOutGutterX = (u: LayoutNode): number => {
+    const lane = outGutterCounts.get(u.col) ?? 0;
+    outGutterCounts.set(u.col, lane + 1);
+    return u.x + u.w + 20 + (lane % 4) * 12;
+  };
+
+  const nextInGutterX = (v: LayoutNode): number => {
+    if (v.col === 0) {
+      const lane = leftCol0Lane++;
+      return Math.max(16, v.x - 28 - lane * 14);
+    }
+    const lane = inGutterCounts.get(v.col) ?? 0;
+    inGutterCounts.set(v.col, lane + 1);
+    return v.x - 20 - (lane % 4) * 12;
+  };
+
+  const BETWEEN_OFFSETS = [0, -18, 18, -26, 26];
+  const lastRowBottom = rowBottom[totalRows - 1] ?? topLaneY + 180;
+  let maxArcBottomY = lastRowBottom;
+  let remainingTopBackLanes = 0;
+  for (const list of inTopHeader.values()) remainingTopBackLanes += list.length;
+
+  const allocateClearCorridorY = (xStart: number, xEnd: number, preferredY: number): number => {
+    interface CorridorCand {
+      key: string;
+      kind: 'between' | 'top' | 'bottom';
+      y: number;
+    }
+    const candidates: CorridorCand[] = [];
+    for (let r = 0; r < totalRows - 1; r++) {
+      const mid = (rowBottom[r] + rowY[r + 1]) / 2;
+      const lane = corridorLaneCounts.get(`b:${r}`) ?? 0;
+      const offset = BETWEEN_OFFSETS[lane % BETWEEN_OFFSETS.length];
+      candidates.push({ key: `b:${r}`, kind: 'between', y: mid + offset });
+    }
+    const topY = (rowY[0] ?? topLaneY) - 34 - topCorridorLane * 28;
+    // Reserve enough vertical headroom above y=26 for remaining row-0 back-edges so overhead lanes never clip.
+    if (topY >= 26 + remainingTopBackLanes * 28) {
+      candidates.push({
+        key: 'top',
+        kind: 'top',
+        y: topY,
+      });
+    }
+    candidates.push({
+      key: 'bottom',
+      kind: 'bottom',
+      y: lastRowBottom + 34 + bottomCorridorLane * 26,
+    });
+
+    const clearCands = candidates.filter(
+      (c) => !obstacles.some((obs) => hSegHitsRect(xStart, xEnd, c.y, obs, 10)),
+    );
+    const pool = clearCands.length > 0 ? clearCands : [candidates[candidates.length - 1]];
+    pool.sort((a, b) => Math.abs(a.y - preferredY) - Math.abs(b.y - preferredY));
+    const chosen = pool[0];
+
+    if (chosen.kind === 'top') {
+      topCorridorLane += 1;
+    } else if (chosen.kind === 'bottom') {
+      bottomCorridorLane += 1;
+      if (chosen.y + 34 > maxArcBottomY) maxArcBottomY = chosen.y + 34;
+    } else {
+      corridorLaneCounts.set(chosen.key, (corridorLaneCounts.get(chosen.key) ?? 0) + 1);
+    }
+    return chosen.y;
+  };
+
+  // Track optional horizontal segment bounds & exact route geometry for pill repulsion / fallback placement
+  type EdgeRoute =
+    | {
+        kind: 'cubic';
+        x0: number;
+        y0: number;
+        cx1: number;
+        cy1: number;
+        cx2: number;
+        cy2: number;
+        x3: number;
+        y3: number;
+      }
+    | { kind: 'ortho'; points: Point2D[] };
+  const edgePillSeg = new Map<string, { minX: number; maxX: number }>();
+  const edgeRoutes = new Map<string, EdgeRoute>();
   const edges: LayoutEdge[] = [];
-  let topBackLane = 0;
-  let bottomBackLane = 0;
-  let maxArcBottomY = 0;
+  const PILL_W = 54;
+  const PILL_H = 22;
 
   for (const me of normalMerged) {
     const u = nodeMap.get(me.fromId);
@@ -1088,94 +2014,102 @@ const layout = computed<GraphLayout>(() => {
 
     const isSelfLoop = me.fromId === me.toId;
     const isBackEdge = !isSelfLoop && v.col <= u.col;
+    const x1 = u.x + u.w;
+    const y1 = sourceYOf.get(me) ?? u.y + u.h * 0.5;
+    const edgeId = `${me.fromId}=>${me.toId}:n`;
+
     let path = '';
     let pillX = 0;
     let pillY = 0;
 
-    if (isSelfLoop) {
-      // Smooth overhead reroll loop arc
-      const x1 = u.x + u.w * 0.72;
-      const y1 = u.y;
-      const x2 = u.x + u.w * 0.28;
-      const y2 = u.y;
-      const arcH = 58;
-      const cx1 = x1 + 26;
-      const cy1 = y1 - arcH;
-      const cx2 = x2 - 26;
-      const cy2 = y2 - arcH;
-      path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-      const mid = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, 0.5);
-      pillX = mid.x;
-      pillY = mid.y - 2;
-    } else if (isBackEdge) {
-      // Graceful arched back-edge (above row 0 if both are on row 0, else below lower card)
-      const routeAbove = u.row === 0 && v.row === 0;
-      if (routeAbove) {
-        const lane = topBackLane++;
-        const arcLift = 52 + lane * 30;
-        const x1 = u.x + u.w * 0.54;
-        const y1 = u.y;
-        const x2 = v.x + v.w * 0.46;
+    if (isSelfLoop || isBackEdge) {
+      const gx1 = nextOutGutterX(u);
+      if (v.row === 0) {
+        // Enter TOP edge of v's header via clear overhead corridor
+        const x2 = getTopHeaderEntryX(v, me);
         const y2 = v.y;
-        const topY = Math.min(y1, y2) - arcLift;
-        path = `M ${x1} ${y1} C ${x1} ${topY}, ${x2} ${topY}, ${x2} ${y2}`;
-        const mid = cubicMidpoint(x1, y1, x1, topY, x2, topY, x2, y2, 0.5);
-        pillX = mid.x;
-        pillY = mid.y;
+        remainingTopBackLanes = Math.max(0, remainingTopBackLanes - 1);
+        const corrY = (rowY[0] ?? topLaneY) - 34 - topCorridorLane++ * 28;
+        const pts: Point2D[] = [
+          { x: x1, y: y1 },
+          { x: gx1, y: y1 },
+          { x: gx1, y: corrY },
+          { x: x2, y: corrY },
+          { x: x2, y: y2 },
+        ];
+        path = buildRoundedOrthoPath(pts);
+        pillX = (gx1 + x2) / 2;
+        pillY = corrY;
+        edgePillSeg.set(edgeId, { minX: Math.min(gx1, x2), maxX: Math.max(gx1, x2) });
+        edgeRoutes.set(edgeId, { kind: 'ortho', points: pts });
       } else {
-        const lane = bottomBackLane++;
-        const arcDrop = 46 + lane * 28;
-        const x1 = u.x + u.w * 0.48;
-        const y1 = u.y + u.h;
-        const x2 = v.x + v.w * 0.52;
-        const y2 = v.y + v.h;
-        const botY = Math.max(y1, y2) + arcDrop;
-        path = `M ${x1} ${y1} C ${x1} ${botY}, ${x2} ${botY}, ${x2} ${y2}`;
-        const mid = cubicMidpoint(x1, y1, x1, botY, x2, botY, x2, y2, 0.5);
-        pillX = mid.x;
-        pillY = mid.y;
-        if (mid.y + 34 > maxArcBottomY) maxArcBottomY = mid.y + 34;
+        // Enter LEFT edge of v's header via clear horizontal corridor + v's left gutter
+        const x2 = v.x;
+        const y2 = getLeftHeaderEntryY(v, me);
+        const gx2 = nextInGutterX(v);
+        const preferredY = Math.min(y1, y2) - 24;
+        const corrY = allocateClearCorridorY(gx1, gx2, preferredY);
+        const pts: Point2D[] = [
+          { x: x1, y: y1 },
+          { x: gx1, y: y1 },
+          { x: gx1, y: corrY },
+          { x: gx2, y: corrY },
+          { x: gx2, y: y2 },
+          { x: x2, y: y2 },
+        ];
+        path = buildRoundedOrthoPath(pts);
+        pillX = (gx1 + gx2) / 2;
+        pillY = corrY;
+        edgePillSeg.set(edgeId, { minX: Math.min(gx1, gx2), maxX: Math.max(gx1, gx2) });
+        edgeRoutes.set(edgeId, { kind: 'ortho', points: pts });
       }
     } else {
-      // Forward edge (left-to-right cubic Bézier with distributed ports)
-      const oList = outForward.get(me.fromId) ?? [me];
-      const iList = inForward.get(me.toId) ?? [me];
-      const oIdx = Math.max(0, oList.indexOf(me));
-      const iIdx = Math.max(0, iList.indexOf(me));
-
-      const oFrac = oList.length <= 1 ? 0.42 : 0.24 + (0.52 * oIdx) / (oList.length - 1);
-      const iFrac = iList.length <= 1 ? 0.42 : 0.24 + (0.52 * iIdx) / (iList.length - 1);
-
-      const x1 = u.x + u.w;
-      const y1 = u.y + u.h * oFrac;
+      // Forward edge: right edge of matched pill -> left edge of target header
       const x2 = v.x;
-      const y2 = v.y + v.h * iFrac;
+      const y2 = getLeftHeaderEntryY(v, me);
       const dx = Math.max(40, x2 - x1);
-      const colSpan = v.col - u.col;
+      const cx1 = x1 + dx * 0.46;
+      const cy1 = y1;
+      const cx2 = x2 - dx * 0.46;
+      const cy2 = y2;
 
-      let cx1 = x1 + dx * 0.48;
-      let cy1 = y1;
-      let cx2 = x2 - dx * 0.48;
-      let cy2 = y2;
-
-      // Long skip edges bow softly into the inter-row corridor so they don't bisect middle cards
-      if (colSpan > 1 && u.row === v.row) {
-        const bow = u.row === 0 ? -56 : 56;
-        cy1 = y1 + bow;
-        cy2 = y2 + bow;
-        cx1 = x1 + dx * 0.34;
-        cx2 = x2 - dx * 0.34;
+      if (!cubicHitsAnyObstacle(x1, y1, cx1, cy1, cx2, cy2, x2, y2, obstacles, u.id, v.id, 10)) {
+        path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
+        const tCandidates = [0.5, 0.38, 0.62, 0.28, 0.72];
+        let picked = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, 0.5);
+        for (const t of tCandidates) {
+          const pt = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, t);
+          if (!pillHitsAnyObstacle(pt.x, pt.y, obstacles, PILL_W / 2 + 4, PILL_H / 2 + 4)) {
+            picked = pt;
+            break;
+          }
+        }
+        pillX = picked.x;
+        pillY = picked.y;
+        edgeRoutes.set(edgeId, { kind: 'cubic', x0: x1, y0: y1, cx1, cy1, cx2, cy2, x3: x2, y3: y2 });
+      } else {
+        // Obstacle detected on direct curve -> detour through nearest clear horizontal corridor
+        const gx1 = nextOutGutterX(u);
+        const gx2 = nextInGutterX(v);
+        const corrY = allocateClearCorridorY(gx1, gx2, (y1 + y2) / 2);
+        const pts: Point2D[] = [
+          { x: x1, y: y1 },
+          { x: gx1, y: y1 },
+          { x: gx1, y: corrY },
+          { x: gx2, y: corrY },
+          { x: gx2, y: y2 },
+          { x: x2, y: y2 },
+        ];
+        path = buildRoundedOrthoPath(pts);
+        pillX = (gx1 + gx2) / 2;
+        pillY = corrY;
+        edgePillSeg.set(edgeId, { minX: Math.min(gx1, gx2), maxX: Math.max(gx1, gx2) });
+        edgeRoutes.set(edgeId, { kind: 'ortho', points: pts });
       }
-
-      path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-      const tAnchor = oList.length > 2 ? 0.38 + (oIdx % 2) * 0.22 : 0.5;
-      const mid = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, tAnchor);
-      pillX = mid.x;
-      pillY = mid.y;
     }
 
     edges.push({
-      id: `${me.fromId}=>${me.toId}:n`,
+      id: edgeId,
       fromId: me.fromId,
       toId: me.toId,
       kind: me.kind,
@@ -1189,15 +2123,9 @@ const layout = computed<GraphLayout>(() => {
     });
   }
 
-  // Render crimson dashed bottom-sweep reset arcs cleanly underneath the graph directly into ШАГ 1 [СТАРТ]
+  // Render crimson dashed reset arcs: exit matched pill -> right gutter -> clear bottom corridor
+  // -> left gutter of target -> enter LEFT edge of target header (never stabbing card bottoms!)
   if (restartMerged.length > 0) {
-    let graphBottomY = 0;
-    for (const n of nodes) {
-      if (n.y + n.h > graphBottomY) graphBottomY = n.y + n.h;
-    }
-    const hasNodeBelow = (col: number, row: number): boolean =>
-      nodes.some((n) => n.col === col && n.row > row);
-
     restartMerged.sort((a, b) => {
       const ua = nodeMap.get(a.fromId);
       const ub = nodeMap.get(b.fromId);
@@ -1206,8 +2134,7 @@ const layout = computed<GraphLayout>(() => {
       return (ub?.row ?? 0) - (ua?.row ?? 0);
     });
 
-    const corridorStartY = Math.max(graphBottomY, maxArcBottomY) + 46;
-    const totalRestarts = restartMerged.length;
+    const corridorStartY = Math.max(lastRowBottom, maxArcBottomY) + 40;
 
     restartMerged.forEach((me, idx) => {
       const u = nodeMap.get(me.fromId);
@@ -1215,82 +2142,32 @@ const layout = computed<GraphLayout>(() => {
       if (!u || !v) return;
 
       const isSelfLoop = me.fromId === me.toId;
-      const vHasBelow = hasNodeBelow(v.col, v.row);
-      let path = '';
-      let pillX = 0;
-      let pillY = 0;
+      const x1 = u.x + u.w;
+      const y1 = sourceYOf.get(me) ?? u.y + u.h - 20;
+      const gx1 = nextOutGutterX(u);
+      const laneY = corridorStartY + idx * 26;
+      const lx = nextInGutterX(v);
+      const x2 = v.x;
+      const y2 = getLeftHeaderEntryY(v, me);
+      const edgeId = `${me.fromId}=>${me.toId}:r`;
 
-      if (isSelfLoop) {
-        if (!vHasBelow) {
-          const x1 = u.x + u.w * 0.72;
-          const y1 = u.y + u.h;
-          const x2 = u.x + u.w * 0.24;
-          const y2 = u.y + u.h;
-          const drop = 56 + idx * 24;
-          const cx1 = x1 + 18;
-          const cy1 = y1 + drop;
-          const cx2 = x2 - 18;
-          const cy2 = y2 + drop;
-          path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-          const mid = cubicMidpoint(x1, y1, cx1, cy1, cx2, cy2, x2, y2, 0.5);
-          pillX = mid.x;
-          pillY = mid.y;
-          if (mid.y + 34 > maxArcBottomY) maxArcBottomY = mid.y + 34;
-        } else {
-          const x1 = u.x;
-          const y1 = u.y + u.h * 0.76;
-          const x2 = u.x;
-          const y2 = u.y + u.h * 0.28;
-          const lx = Math.max(12, u.x - 44 - idx * 14);
-          path = `M ${x1} ${y1} C ${lx} ${y1}, ${lx} ${y2}, ${x2} ${y2}`;
-          const mid = cubicMidpoint(x1, y1, lx, y1, lx, y2, x2, y2, 0.5);
-          pillX = mid.x;
-          pillY = mid.y;
-        }
-      } else {
-        const laneY = corridorStartY + idx * 28;
-        const uHasBelow = hasNodeBelow(u.col, u.row);
-        const startX = uHasBelow ? u.x + u.w - 18 : u.x + u.w * 0.5;
-        const startY = u.y + u.h;
-        const dropX = uHasBelow ? u.x + u.w + 26 + (idx % 3) * 10 : startX;
-
-        const frac = totalRestarts <= 1 ? 0.36 : 0.16 + (0.56 * idx) / (totalRestarts - 1);
-        const r = Math.min(34, Math.max(12, Math.abs(dropX - (v.x + v.w * frac)) * 0.22));
-
-        let prefixPath: string;
-        if (uHasBelow) {
-          const bendY = startY + 22;
-          prefixPath = `M ${startX} ${startY} C ${startX} ${bendY}, ${dropX} ${startY + 6}, ${dropX} ${bendY + 12} L ${dropX} ${laneY - r}`;
-        } else {
-          prefixPath = `M ${startX} ${startY} L ${dropX} ${laneY - r}`;
-        }
-
-        if (!vHasBelow) {
-          const x2 = v.x + v.w * frac;
-          const y2 = v.y + v.h;
-          const sweepLeft = dropX >= x2;
-          const corner1X = sweepLeft ? dropX - r : dropX + r;
-          const corner2X = sweepLeft ? x2 + r : x2 - r;
-          path = `${prefixPath} Q ${dropX} ${laneY}, ${corner1X} ${laneY} L ${corner2X} ${laneY} Q ${x2} ${laneY}, ${x2} ${laneY - r} L ${x2} ${y2}`;
-          pillX = (dropX + x2) / 2;
-          pillY = laneY;
-        } else {
-          const lx = Math.max(14, v.x - 32 - idx * 14);
-          const x2 = v.x;
-          const y2 = v.y + v.h * (0.52 + 0.3 * frac);
-          const rl = Math.min(24, Math.max(10, v.x - lx));
-          const sweepLeft = dropX >= lx;
-          const corner1X = sweepLeft ? dropX - r : dropX + r;
-          const corner2X = sweepLeft ? lx + rl : lx - rl;
-          path = `${prefixPath} Q ${dropX} ${laneY}, ${corner1X} ${laneY} L ${corner2X} ${laneY} Q ${lx} ${laneY}, ${lx} ${laneY - rl} L ${lx} ${y2 + rl} Q ${lx} ${y2}, ${x2} ${y2}`;
-          pillX = (dropX + lx) / 2;
-          pillY = laneY;
-        }
-        if (laneY + 42 > maxArcBottomY) maxArcBottomY = laneY + 42;
-      }
+      const pts: Point2D[] = [
+        { x: x1, y: y1 },
+        { x: gx1, y: y1 },
+        { x: gx1, y: laneY },
+        { x: lx, y: laneY },
+        { x: lx, y: y2 },
+        { x: x2, y: y2 },
+      ];
+      const path = buildRoundedOrthoPath(pts);
+      const pillX = (gx1 + lx) / 2;
+      const pillY = laneY;
+      edgePillSeg.set(edgeId, { minX: Math.min(gx1, lx), maxX: Math.max(gx1, lx) });
+      edgeRoutes.set(edgeId, { kind: 'ortho', points: pts });
+      if (laneY + 42 > maxArcBottomY) maxArcBottomY = laneY + 42;
 
       edges.push({
-        id: `${me.fromId}=>${me.toId}:r`,
+        id: edgeId,
         fromId: me.fromId,
         toId: me.toId,
         kind: 'restart',
@@ -1307,25 +2184,161 @@ const layout = computed<GraphLayout>(() => {
     });
   }
 
-  // Deterministic pill-repulsion pass (<0.1ms) so no two edge probability pills overlap
-  const PILL_W = 54;
-  const PILL_H = 22;
-  for (let pass = 0; pass < 3; pass++) {
+  // Deterministic pill-repulsion & card-avoidance pass (<0.2ms) so pills never overlap each other or cards
+  const pillPadX = PILL_W / 2 + 4;
+  const pillPadY = PILL_H / 2 + 4;
+  const clampPillSegX = (x: number, seg: { minX: number; maxX: number }): number => {
+    const lo = seg.minX + 30;
+    const hi = seg.maxX - 30;
+    return lo > hi ? (seg.minX + seg.maxX) / 2 : clamp(x, lo, hi);
+  };
+  for (let pass = 0; pass < 4; pass++) {
     for (let i = 0; i < edges.length; i++) {
       for (let j = i + 1; j < edges.length; j++) {
         const a = edges[i];
         const b = edges[j];
         if (Math.abs(a.pillX - b.pillX) < PILL_W && Math.abs(a.pillY - b.pillY) < PILL_H) {
-          const push = (PILL_H - Math.abs(a.pillY - b.pillY)) * 0.55 + 2;
-          if (a.pillY <= b.pillY) {
-            a.pillY -= push;
-            b.pillY += push;
+          const segA = edgePillSeg.get(a.id);
+          const segB = edgePillSeg.get(b.id);
+          if (segA && segB && Math.abs(a.pillY - b.pillY) < 6) {
+            const pushX = (PILL_W - Math.abs(a.pillX - b.pillX)) * 0.55 + 4;
+            if (a.pillX <= b.pillX) {
+              a.pillX = clampPillSegX(a.pillX - pushX, segA);
+              b.pillX = clampPillSegX(b.pillX + pushX, segB);
+            } else {
+              a.pillX = clampPillSegX(a.pillX + pushX, segA);
+              b.pillX = clampPillSegX(b.pillX - pushX, segB);
+            }
           } else {
-            a.pillY += push;
-            b.pillY -= push;
+            const push = (PILL_H - Math.abs(a.pillY - b.pillY)) * 0.55 + 2;
+            if (a.pillY <= b.pillY) {
+              a.pillY -= push;
+              b.pillY += push;
+            } else {
+              a.pillY += push;
+              b.pillY -= push;
+            }
           }
         }
       }
+    }
+    for (const e of edges) {
+      if (e.pillY < 16) e.pillY = 16;
+      const hit = pillHitsAnyObstacle(e.pillX, e.pillY, obstacles, pillPadX, pillPadY);
+      if (hit) {
+        const dTop = Math.abs(e.pillY - (hit.top - pillPadY));
+        const dBot = Math.abs(e.pillY - (hit.bottom + pillPadY));
+        const dLeft = Math.abs(e.pillX - (hit.left - pillPadX));
+        const dRight = Math.abs(e.pillX - (hit.right + pillPadX));
+        const minD = Math.min(dTop, dBot, dLeft, dRight);
+        if (minD === dTop && hit.top - pillPadY >= 16) e.pillY = hit.top - pillPadY;
+        else if (minD === dBot) e.pillY = hit.bottom + pillPadY;
+        else if (minD === dLeft && hit.left - pillPadX >= 28) e.pillX = hit.left - pillPadX;
+        else e.pillX = hit.right + pillPadX;
+      }
+    }
+  }
+
+  // Residual overlap resolution along each edge's own route against earlier pills and all card rects.
+  const PILL_CLEAR_W = PILL_W + 6;
+  const PILL_CLEAR_H = PILL_H + 4;
+  const CUBIC_RESIDUAL_TS = [
+    0.5, 0.46, 0.54, 0.42, 0.58, 0.38, 0.62, 0.34, 0.66, 0.3, 0.7, 0.26, 0.74, 0.22, 0.78, 0.18,
+    0.82,
+  ];
+  const scorePillPos = (x: number, y: number, earlierCount: number): number => {
+    let score = y < 16 ? (16 - y) * 100 : 0;
+    for (const r of obstacles) {
+      if (pointHitsRect(x, y, r, pillPadX, pillPadY)) {
+        const penX = Math.min(x - (r.left - pillPadX), r.right + pillPadX - x) + 1;
+        const penY = Math.min(y - (r.top - pillPadY), r.bottom + pillPadY - y) + 1;
+        score += 10000 + penX * penY;
+      }
+    }
+    for (let k = 0; k < earlierCount; k++) {
+      const p = edges[k];
+      const dx = Math.abs(x - p.pillX);
+      const dy = Math.abs(y - p.pillY);
+      if (dx < PILL_CLEAR_W && dy < PILL_CLEAR_H) {
+        score += (PILL_CLEAR_W - dx) * (PILL_CLEAR_H - dy) + 1;
+      }
+    }
+    return score;
+  };
+  const routePillCandidates = (route: EdgeRoute): Point2D[] => {
+    if (route.kind === 'cubic') {
+      return CUBIC_RESIDUAL_TS.map((t) =>
+        cubicMidpoint(
+          route.x0,
+          route.y0,
+          route.cx1,
+          route.cy1,
+          route.cx2,
+          route.cy2,
+          route.x3,
+          route.y3,
+          t,
+        ),
+      );
+    }
+    const segs: Array<{ a: Point2D; b: Point2D; len: number; isHoriz: boolean }> = [];
+    for (let s = 1; s < route.points.length - 2; s++) {
+      const a = route.points[s];
+      const b = route.points[s + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len >= 24) {
+        segs.push({ a, b, len, isHoriz: Math.abs(a.y - b.y) < 1 });
+      }
+    }
+    // Prefer horizontal corridor segments first, then longer interior vertical segments.
+    segs.sort((s1, s2) => {
+      if (s1.isHoriz !== s2.isHoriz) return s1.isHoriz ? -1 : 1;
+      return s2.len - s1.len;
+    });
+    const out: Point2D[] = [];
+    for (const seg of segs) {
+      const margin = Math.min(28, seg.len * 0.25);
+      const span = Math.max(0, seg.len - 2 * margin);
+      const halfSteps = Math.max(0, Math.floor(span / 56));
+      const midX = (seg.a.x + seg.b.x) / 2;
+      const midY = (seg.a.y + seg.b.y) / 2;
+      const ux = (seg.b.x - seg.a.x) / seg.len;
+      const uy = (seg.b.y - seg.a.y) / seg.len;
+      out.push({ x: midX, y: midY });
+      for (let step = 1; step <= halfSteps; step++) {
+        const d = step * 28;
+        out.push({ x: midX - ux * d, y: midY - uy * d });
+        out.push({ x: midX + ux * d, y: midY + uy * d });
+      }
+    }
+    return out;
+  };
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    const currentScore = scorePillPos(e.pillX, e.pillY, i);
+    if (currentScore === 0) continue;
+    const route = edgeRoutes.get(e.id);
+    if (!route) continue;
+    let bestScore = currentScore;
+    let bestX = e.pillX;
+    let bestY = e.pillY;
+    for (const cand of routePillCandidates(route)) {
+      const s = scorePillPos(cand.x, cand.y, i);
+      if (s === 0) {
+        bestScore = 0;
+        bestX = cand.x;
+        bestY = cand.y;
+        break;
+      }
+      if (s < bestScore) {
+        bestScore = s;
+        bestX = cand.x;
+        bestY = cand.y;
+      }
+    }
+    if (bestScore < currentScore) {
+      e.pillX = bestX;
+      e.pillY = bestY;
     }
   }
 
@@ -1337,6 +2350,7 @@ const layout = computed<GraphLayout>(() => {
     if (n.y + n.h + PAD_BOTTOM > maxY) maxY = n.y + n.h + PAD_BOTTOM;
   }
   for (const e of edges) {
+    if (e.pillX + 48 > maxX) maxX = e.pillX + 48;
     if (e.pillY + 64 > maxY) maxY = e.pillY + 64;
   }
 
@@ -1722,6 +2736,112 @@ function isActiveWizardStep(node: LayoutNode): boolean {
   );
 }
 
+function offsetTopWithin(el: HTMLElement, ancestor: HTMLElement): number {
+  let y = 0;
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== ancestor) {
+    y += cur.offsetTop;
+    const parent = cur.offsetParent as HTMLElement | null;
+    if (!parent) break;
+    if (parent !== ancestor) {
+      y += parent.clientTop || 0;
+    }
+    cur = parent;
+  }
+  return y;
+}
+
+function measureDomAnchors(): void {
+  const world = worldEl.value;
+  if (!world) return;
+  const nodeEls = world.querySelectorAll<HTMLElement>('.cfg-node[data-node-id]');
+  if (nodeEls.length === 0) return;
+
+  const prev = measuredNodes.value;
+  const next: Record<string, MeasuredNodeAnchors> = {};
+  let changed = false;
+
+  for (const nodeEl of nodeEls) {
+    const id = nodeEl.dataset.nodeId;
+    if (!id) continue;
+    const h = nodeEl.offsetHeight;
+    if (h <= 0) continue;
+
+    const borderTop = nodeEl.clientTop || 0;
+    const headEl = nodeEl.querySelector<HTMLElement>('.cfg-node-head');
+    const headH = headEl ? headEl.offsetHeight : 24;
+    const headY = headEl ? borderTop + offsetTopWithin(headEl, nodeEl) + headH / 2 : 22;
+
+    const pillY: Record<string, number> = {};
+    const pillEls = nodeEl.querySelectorAll<HTMLElement>('.cfg-branch-pill[data-pill-key]');
+    for (const pillEl of pillEls) {
+      const key = pillEl.dataset.pillKey;
+      if (!key) continue;
+      pillY[key] = borderTop + offsetTopWithin(pillEl, nodeEl) + pillEl.offsetHeight / 2;
+    }
+
+    const moreEl = nodeEl.querySelector<HTMLElement>('.cfg-more-branches');
+    const moreY = moreEl ? borderTop + offsetTopWithin(moreEl, nodeEl) + moreEl.offsetHeight / 2 : null;
+
+    const entry: MeasuredNodeAnchors = { h, headY, headH, pillY, moreY };
+    next[id] = entry;
+
+    const old = prev[id];
+    if (!old) {
+      changed = true;
+    } else if (
+      Math.abs(old.h - entry.h) >= 0.5 ||
+      Math.abs(old.headY - entry.headY) >= 0.5 ||
+      Math.abs(old.headH - entry.headH) >= 0.5 ||
+      (old.moreY === null) !== (entry.moreY === null) ||
+      (old.moreY !== null && entry.moreY !== null && Math.abs(old.moreY - entry.moreY) >= 0.5)
+    ) {
+      changed = true;
+    } else {
+      const oldKeys = Object.keys(old.pillY);
+      const newKeys = Object.keys(entry.pillY);
+      if (oldKeys.length !== newKeys.length) {
+        changed = true;
+      } else {
+        for (const k of newKeys) {
+          if (old.pillY[k] === undefined || Math.abs(old.pillY[k] - entry.pillY[k]) >= 0.5) {
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!changed && Object.keys(prev).length === Object.keys(next).length) return;
+  measuredNodes.value = next;
+}
+
+function scheduleMeasureAnchors(): void {
+  if (measureRafId !== null) return;
+  measureRafId = requestAnimationFrame(() => {
+    measureRafId = null;
+    measureDomAnchors();
+  });
+}
+
+function observeNodeElements(): void {
+  if (typeof ResizeObserver === 'undefined') return;
+  if (!nodeResizeObserver) {
+    nodeResizeObserver = new ResizeObserver(() => {
+      scheduleMeasureAnchors();
+    });
+  } else {
+    nodeResizeObserver.disconnect();
+  }
+  const world = worldEl.value;
+  if (!world) return;
+  const nodeEls = world.querySelectorAll<HTMLElement>('.cfg-node[data-node-id]');
+  for (const el of nodeEls) {
+    nodeResizeObserver.observe(el);
+  }
+}
+
 function syncViewportSize(): void {
   if (!rootEl.value) return;
   const rect = rootEl.value.getBoundingClientRect();
@@ -1741,18 +2861,36 @@ watch(
     navHistory.value = [];
     selectedNodeId.value = null;
     hasFittedCurrentStrategy = false;
+    measuredNodes.value = {};
     nextTick(() => {
-      syncViewportSize();
-      if (viewportW.value > 0 && viewportH.value > 0 && layout.value.nodes.length > 0) {
-        hasFittedCurrentStrategy = true;
-        fitToView(true);
-      }
+      measureDomAnchors();
+      observeNodeElements();
+      nextTick(() => {
+        syncViewportSize();
+        if (viewportW.value > 0 && viewportH.value > 0 && layout.value.nodes.length > 0) {
+          hasFittedCurrentStrategy = true;
+          fitToView(true);
+        }
+      });
+    });
+  },
+);
+
+watch(
+  [() => props.lang, hideRestarts, () => layout.value.nodes.length],
+  () => {
+    nextTick(() => {
+      measureDomAnchors();
+      observeNodeElements();
     });
   },
 );
 
 watch(hideRestarts, () => {
-  nextTick(() => fitToView(true));
+  nextTick(() => {
+    measureDomAnchors();
+    nextTick(() => fitToView(true));
+  });
 });
 
 watch(
@@ -1767,7 +2905,13 @@ watch(
 );
 
 watch(worldEl, (el) => {
-  if (el) applyWorldTransformNow();
+  if (el) {
+    applyWorldTransformNow();
+    nextTick(() => {
+      measureDomAnchors();
+      observeNodeElements();
+    });
+  }
 });
 
 onMounted(() => {
@@ -1779,18 +2923,26 @@ onMounted(() => {
     resizeObserver.observe(rootEl.value);
   }
   nextTick(() => {
-    syncViewportSize();
-    if (!hasFittedCurrentStrategy && layout.value.nodes.length > 0) {
-      hasFittedCurrentStrategy = true;
-      fitToView(false);
-    } else {
-      applyWorldTransformNow();
-    }
+    measureDomAnchors();
+    observeNodeElements();
+    nextTick(() => {
+      syncViewportSize();
+      if (!hasFittedCurrentStrategy && layout.value.nodes.length > 0) {
+        hasFittedCurrentStrategy = true;
+        fitToView(false);
+      } else {
+        applyWorldTransformNow();
+      }
+    });
   });
 });
 
 onBeforeUnmount(() => {
   cancelCameraAnimation();
+  if (measureRafId !== null) {
+    cancelAnimationFrame(measureRafId);
+    measureRafId = null;
+  }
   if (zoomSyncTimer !== null) {
     clearTimeout(zoomSyncTimer);
     zoomSyncTimer = null;
@@ -1810,6 +2962,10 @@ onBeforeUnmount(() => {
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
+  }
+  if (nodeResizeObserver) {
+    nodeResizeObserver.disconnect();
+    nodeResizeObserver = null;
   }
 });
 </script>
@@ -2013,6 +3169,7 @@ onBeforeUnmount(() => {
       <article
         v-for="node in layout.nodes"
         :key="node.id"
+        :data-node-id="node.id"
         class="cfg-node"
         :class="[
           `cfg-node--${node.kind}`,
@@ -2029,7 +3186,7 @@ onBeforeUnmount(() => {
           left: `${node.x}px`,
           top: `${node.y}px`,
           width: `${node.w}px`,
-          minHeight: `${node.h}px`,
+          minHeight: node.kind !== 'step' ? `${TERM_CARD_H}px` : undefined,
         }"
         @click.stop="onNodeClick(node)"
       >
@@ -2086,6 +3243,9 @@ onBeforeUnmount(() => {
                     :alt="node.actionTitle"
                     :size="28"
                     :kind="iconKindForFile(ic, node.step.action_id)"
+                    :tooltip-title="node.iconTooltips[ii]?.title"
+                    :tooltip-body="node.iconTooltips[ii]?.body"
+                    :tooltip-price="node.iconTooltips[ii]?.price"
                   />
                 </template>
               </template>
@@ -2095,6 +3255,9 @@ onBeforeUnmount(() => {
                 :alt="node.actionTitle"
                 :size="28"
                 :kind="iconKindForAction(node.step.action_id)"
+                :tooltip-title="node.iconTooltips[0]?.title"
+                :tooltip-body="node.iconTooltips[0]?.body"
+                :tooltip-price="node.iconTooltips[0]?.price"
               />
             </span>
             <div class="cfg-action-title" :title="node.actionTitle">
@@ -2121,9 +3284,13 @@ onBeforeUnmount(() => {
             <button
               v-for="pill in node.pills"
               :key="pill.key"
+              :data-pill-key="pill.key"
               type="button"
               class="cfg-branch-pill"
-              :class="[edgeColorClass(pill.kind), { 'is-static': !pill.isClickable }]"
+              :class="[
+                edgeColorClass(pill.kind),
+                { 'is-static': !pill.isClickable, 'has-edge': pill.hasEdge },
+              ]"
               :disabled="!pill.isClickable"
               :title="`${formatPct(pill.probability)} → ${pill.fullLabel}`"
               @click.stop="onBranchPillClick(node.id, pill)"
@@ -2133,7 +3300,12 @@ onBeforeUnmount(() => {
               <span class="cfg-bp-arrow">→</span>
               <span class="cfg-bp-label">{{ pill.shortLabel }}</span>
             </button>
-            <div v-if="node.hiddenBranchesCount > 0" class="cfg-more-branches muted">
+            <div
+              v-if="node.hiddenBranchesCount > 0"
+              class="cfg-more-branches muted"
+              :class="{ 'has-edge': node.hasOverflowEdge }"
+              data-more-branches="true"
+            >
               +{{ node.hiddenBranchesCount }} ещё (нажмите на узел)
             </div>
           </div>
@@ -2165,6 +3337,9 @@ onBeforeUnmount(() => {
                 :alt="selectedNode.actionTitle"
                 :size="22"
                 :kind="iconKindForFile(ic, selectedNode.step?.action_id)"
+                :tooltip-title="selectedNode.iconTooltips[ii]?.title"
+                :tooltip-body="selectedNode.iconTooltips[ii]?.body"
+                :tooltip-price="selectedNode.iconTooltips[ii]?.price"
               />
             </template>
           </span>
@@ -2734,6 +3909,7 @@ onBeforeUnmount(() => {
 }
 
 .cfg-branch-pill {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 5px;
@@ -2747,6 +3923,47 @@ onBeforeUnmount(() => {
   background: rgba(12, 10, 9, 0.8);
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.cfg-node .cfg-branch-pill.has-edge::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: -13px;
+  width: 12px;
+  height: 2px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  opacity: 0.78;
+}
+
+.cfg-node .cfg-branch-pill.has-edge::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: -16.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid #0b0908;
+  transform: translateY(-50%);
+  pointer-events: none;
+  box-shadow: 0 0 5px rgba(0, 0, 0, 0.85);
+}
+
+.cfg-node .cfg-branch-pill.has-edge.is-emerald::before,
+.cfg-node .cfg-branch-pill.has-edge.is-emerald::after {
+  background: #4fd18b;
+}
+
+.cfg-node .cfg-branch-pill.has-edge.is-amber::before,
+.cfg-node .cfg-branch-pill.has-edge.is-amber::after {
+  background: #e5a94c;
+}
+
+.cfg-node .cfg-branch-pill.has-edge.is-crimson::before,
+.cfg-node .cfg-branch-pill.has-edge.is-crimson::after {
+  background: #c75450;
 }
 
 .cfg-branch-pill.is-emerald {
@@ -2807,9 +4024,37 @@ onBeforeUnmount(() => {
 }
 
 .cfg-more-branches {
+  position: relative;
   font-size: 0.69rem;
   text-align: center;
   padding-top: 1px;
+}
+
+.cfg-node .cfg-more-branches.has-edge::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: -12px;
+  width: 12px;
+  height: 2px;
+  transform: translateY(-50%);
+  background: #e5a94c;
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.cfg-node .cfg-more-branches.has-edge::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: -15.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid #0b0908;
+  transform: translateY(-50%);
+  background: #e5a94c;
+  pointer-events: none;
 }
 
 /* Floating Mini-Inspector Bar */

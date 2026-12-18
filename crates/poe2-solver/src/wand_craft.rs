@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Instant;
 
 use poe2_core::{
@@ -20,7 +20,7 @@ use crate::desecration::{
 use crate::graph::{
     ACTION_NONE, ACTION_SALVAGE, Action, ActionKind, CraftGraph, NO_SALVAGE, Outcome, SolverError,
 };
-use crate::monte_carlo::{McScratch, McSummary, run_monte_carlo_with_theta};
+use crate::monte_carlo::{McScratch, McSummary, SamplingReport, SamplingStatus, sample_policy};
 use crate::neural::{
     CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION, CraftNet,
     NeuralActionFamily, TrainingSample, classify_action_id,
@@ -155,6 +155,10 @@ pub enum CraftCurrency {
     Annul,
     Divine,
     Fracturing,
+    Forgemark,
+    GreaterForgemark,
+    PerfectForgemark,
+    UpgradingForgemark,
     HinekorasLock,
     BlessedOrb,
     ArtificersOrb,
@@ -198,6 +202,47 @@ pub enum CraftCurrency {
 }
 
 impl CraftCurrency {
+    pub const FORGEMARKS: [Self; 4] = [
+        Self::Forgemark,
+        Self::GreaterForgemark,
+        Self::PerfectForgemark,
+        Self::UpgradingForgemark,
+    ];
+
+    #[must_use]
+    pub const fn forgemark_min_ilvl(self) -> Option<u8> {
+        match self {
+            Self::Forgemark => Some(0),
+            Self::GreaterForgemark => Some(35),
+            Self::PerfectForgemark => Some(50),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn forgemark_action_id(self, mod_group: u16) -> String {
+        let prefix = match self {
+            Self::GreaterForgemark => "greater_",
+            Self::PerfectForgemark => "perfect_",
+            Self::UpgradingForgemark => "upgrading_",
+            _ => "",
+        };
+        format!("{prefix}forgemark_{mod_group}")
+    }
+
+    #[must_use]
+    pub fn parse_forgemark_action_id(id: &str) -> Option<(Self, u16)> {
+        let (prefix, group) = id.split_once("forgemark_")?;
+        let currency = match prefix {
+            "" => Self::Forgemark,
+            "greater_" => Self::GreaterForgemark,
+            "perfect_" => Self::PerfectForgemark,
+            "upgrading_" => Self::UpgradingForgemark,
+            _ => return None,
+        };
+        Some((currency, group.parse().ok()?))
+    }
+
     /// Returns localized `(English, Russian)` display names for standard currencies.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -225,6 +270,10 @@ impl CraftCurrency {
             Self::Annul => ("Orb of Annulment", "Сфера отмены"),
             Self::Divine => ("Divine Orb", "Божественная сфера"),
             Self::Fracturing => ("Fracturing Orb", "Раскалывающая сфера"),
+            Self::Forgemark => ("Forgemark", "Клеймо кузни"),
+            Self::GreaterForgemark => ("Greater Forgemark", "Великое клеймо кузни"),
+            Self::PerfectForgemark => ("Perfect Forgemark", "Совершенное клеймо кузни"),
+            Self::UpgradingForgemark => ("Upgrading Forgemark", "Улучшающее клеймо кузни"),
             Self::HinekorasLock => ("Hinekora's Lock", "Прядь Хинекоры"),
             Self::BlessedOrb => ("Blessed Orb", "Благодатная сфера"),
             Self::ArtificersOrb => ("Artificer's Orb", "Сфера ремесленника"),
@@ -360,6 +409,9 @@ pub struct CurrencyPriceTable {
     pub annul: f64,
     pub divine: f64,
     pub fracturing: f64,
+    /// Class-specific material quotes in `CraftCurrency::FORGEMARKS` order. Zero means unavailable.
+    #[serde(default)]
+    pub forgemarks: [f64; 4],
     #[serde(default = "default_sinistral_coronation_price")]
     pub omen_sinistral_coronation: f64,
     #[serde(default = "default_dextral_coronation_price")]
@@ -563,6 +615,7 @@ impl Default for CurrencyPriceTable {
             annul: 12.0,
             divine: 120.0,
             fracturing: 240.0,
+            forgemarks: [0.0; 4],
             omen_sinistral_coronation: default_sinistral_coronation_price(),
             omen_dextral_coronation: default_dextral_coronation_price(),
             omen_homogenising_coronation: default_homogenising_coronation_price(),
@@ -606,6 +659,14 @@ impl Default for CurrencyPriceTable {
 
 impl CurrencyPriceTable {
     #[must_use]
+    pub fn forgemark_price(&self, currency: CraftCurrency) -> f64 {
+        CraftCurrency::FORGEMARKS
+            .iter()
+            .position(|&c| c == currency)
+            .map_or(0.0, |i| self.forgemarks[i])
+    }
+
+    #[must_use]
     pub fn unit_price(&self, currency: CraftCurrency, pool: &CraftPool) -> f64 {
         match currency {
             CraftCurrency::Transmute => self.transmute,
@@ -627,6 +688,10 @@ impl CurrencyPriceTable {
             CraftCurrency::Annul => self.annul,
             CraftCurrency::Divine => self.divine,
             CraftCurrency::Fracturing => self.fracturing,
+            CraftCurrency::Forgemark
+            | CraftCurrency::GreaterForgemark
+            | CraftCurrency::PerfectForgemark
+            | CraftCurrency::UpgradingForgemark => self.forgemark_price(currency),
             CraftCurrency::HinekorasLock => self.hinekoras_lock,
             CraftCurrency::BlessedOrb => self.blessed_orb,
             CraftCurrency::ArtificersOrb => self.artificers_orb,
@@ -710,6 +775,20 @@ pub struct ModFamilySpec {
     pub slot: AffixSlot,
     pub tag_mask: u64,
     pub tiers: Vec<ModTierSpec>,
+}
+
+impl ModFamilySpec {
+    /// An Upgrading Forgemark can cross the item-level cap by exactly one tier.
+    #[must_use]
+    pub fn can_upgrade_to(&self, tier: &ModTierSpec, ilvl: u8) -> bool {
+        ilvl <= 35
+            && tier.weight > 0.0
+            && self.tiers.iter().any(|prev| {
+                Some(prev.tier) == tier.tier.checked_add(1)
+                    && prev.ilvl_req <= ilvl
+                    && prev.weight > 0.0
+            })
+    }
 }
 
 /// `PoE` 2 `0.3/0.4` Essence mechanics mode.
@@ -941,7 +1020,7 @@ pub struct CraftPool {
     /// Enables Omen of Whittling + exact Rare junk `ilvl` tracking (opt-in; default `false`).
     #[serde(default)]
     pub allow_whittling: bool,
-    /// Enables Fracturing Orb.
+    /// Enables Fracturing Orb and quoted Patch10 Forgemark materials.
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
     /// Enables Abyssal Desecration (Well of Souls).
@@ -994,6 +1073,27 @@ pub struct CraftPool {
     pub keep_base: bool,
 }
 
+impl CraftPool {
+    fn active_forgemarks(&self) -> impl Iterator<Item = (CraftCurrency, f64)> + '_ {
+        CraftCurrency::FORGEMARKS
+            .into_iter()
+            .zip(self.prices.forgemarks)
+            .filter(|(currency, price)| {
+                self.allow_fracturing
+                    && self.rule_profile == RuleProfile::Patch10
+                    && !(self.keep_base
+                        && self
+                            .current_item
+                            .is_some_and(|key| key.flags().has_fractured()))
+                    && price.is_finite()
+                    && *price > 0.0
+                    && currency
+                        .forgemark_min_ilvl()
+                        .map_or(self.item_ilvl <= 35, |floor| self.item_ilvl >= floor)
+            })
+    }
+}
+
 const fn default_catalyst_weight_mult() -> f64 {
     5.0
 }
@@ -1018,6 +1118,15 @@ const fn default_true() -> bool {
     true
 }
 
+/// Policy search for items the player cannot abandon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum RecoveryMode {
+    #[default]
+    Disabled,
+    Automatic,
+    Refine,
+}
+
 /// Solver configuration for [`solve_wand_craft`].
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CraftSolveConfig {
@@ -1032,8 +1141,10 @@ pub struct CraftSolveConfig {
     pub trade_time_penalty: f64,
     /// Maximum reachable abstract item states expanded during BFS (prevents OOM).
     pub max_states: usize,
-    /// Number of parallel Monte Carlo rollouts per strategy.
+    /// Fixed rollouts per strategy when adaptive sampling is off.
     pub mc_rollouts: usize,
+    #[serde(default)]
+    pub adaptive_mc: bool,
     /// Deterministic PRNG seed for Monte Carlo rollouts.
     pub mc_seed: u64,
     /// Relative weight perturbation for sensitivity check (e.g., `0.20` for ±20%).
@@ -1061,6 +1172,9 @@ pub struct CraftSolveConfig {
     /// Never modifies admissible `h(s)`, lower bound `L`, or optimality certification.
     #[serde(default)]
     pub use_neural_guide: bool,
+    /// Allow a closed add-and-repair policy outside the exploratory LAO* budget.
+    #[serde(default)]
+    pub recovery: RecoveryMode,
     /// Inner Bellman SSP tolerances.
     #[serde(skip)]
     pub ssp_config: SspConfig,
@@ -1092,6 +1206,7 @@ impl Default for CraftSolveConfig {
             trade_time_penalty: 0.0,
             max_states: 16_000,
             mc_rollouts: 10_000,
+            adaptive_mc: false,
             mc_seed: 0x5EED_CAFE_1234_5678,
             sensitivity_pct: 0.20,
             salvage_good_miss_ex: 0.0,
@@ -1100,6 +1215,7 @@ impl Default for CraftSolveConfig {
             max_memory_bytes: default_max_memory_bytes(),
             convergence_rel_gap: default_convergence_rel_gap(),
             use_neural_guide: false,
+            recovery: RecoveryMode::Disabled,
             ssp_config: SspConfig::default(),
         }
     }
@@ -1129,6 +1245,8 @@ pub struct CurrencyUsage {
 /// Serializable summary of Monte Carlo cost distribution.
 #[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct MonteCarloReport {
+    #[serde(default)]
+    pub sampling: Option<SamplingReport>,
     pub rollouts_completed: usize,
     pub rollouts_hit_step_limit: usize,
     pub mean: f64,
@@ -1144,6 +1262,7 @@ pub struct MonteCarloReport {
 impl From<McSummary> for MonteCarloReport {
     fn from(s: McSummary) -> Self {
         Self {
+            sampling: s.sampling,
             rollouts_completed: s.rollouts_completed,
             rollouts_hit_step_limit: s.rollouts_hit_step_limit,
             mean: s.mean,
@@ -1304,6 +1423,9 @@ pub struct NeuralGuideStats {
 /// Full result returned by [`solve_wand_craft`].
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CraftReport {
+    /// Search optimized over a closed subset of actions, without a global certificate.
+    #[serde(default)]
+    pub recovery_route: bool,
     pub explored_states: usize,
     pub evaluated_actions: usize,
     pub evaluated_outcomes: usize,
@@ -2663,6 +2785,22 @@ impl CanonicalCatalog {
             }
         }
 
+        let can_upgrade = pool
+            .active_forgemarks()
+            .any(|(c, _)| c == CraftCurrency::UpgradingForgemark);
+        if can_upgrade {
+            // Protecting a non-goal blocker can change the odds of a later removal.
+            for family in &pool.families {
+                if family
+                    .tiers
+                    .iter()
+                    .any(|t| family.can_upgrade_to(t, pool.item_ilvl))
+                {
+                    tracked_groups.entry(family.mod_group).or_insert(false);
+                }
+            }
+        }
+
         // Automatic bounded selection of temporary non-goal Desecration `exclusion_group` blockers
         // (e.g., Amanamu `Increased Elemental Damage` blocking 40 Fire/Cold/Lightning/Phys/Chaos
         // Wand prefixes before `Sinistral + Exalt` -> `Omen of Light + Annul`). Keeps at most
@@ -2999,16 +3137,16 @@ impl CanonicalCatalog {
             }
         }
 
-        // Exact lossless quotient for `is_crafted` / `Provenance::Essence`: the Patch 0.5 / 1.0
-        // Single Crafted Modifier Cap ONLY constrains `EssenceMode::ReplaceOnRare` (Verisium
-        // Alloys, Perfect/Corrupted Essences, Essence of the Abyss) on Rare items. When ZERO
-        // active `ReplaceOnRare` essences exist in `pool.essences`, `is_crafted` can NEVER affect
-        // any Rare transition, so collapsing `Essence` -> `Normal` merges identical Rare states
-        // losslessly (~2x fewer states!).
-        let track_crafted_flag = pool.essences.iter().enumerate().any(|(idx, ess)| {
-            active_essences[idx]
-                && (ess.mode == EssenceMode::ReplaceOnRare || pool.allow_astrids_creativity)
-        });
+        // Crafted provenance affects both the essence cap and Forgemark eligibility.
+        let can_reforge = pool
+            .active_forgemarks()
+            .any(|(c, _)| c != CraftCurrency::UpgradingForgemark);
+        let track_crafted_flag = can_reforge
+            || can_upgrade
+            || pool.essences.iter().enumerate().any(|(idx, ess)| {
+                active_essences[idx]
+                    && (ess.mode == EssenceMode::ReplaceOnRare || pool.allow_astrids_creativity)
+            });
 
         // Track active essence-targeted families so deterministic Essence actions never merge into
         // a Symmetry Class with non-essence families.
@@ -3099,7 +3237,7 @@ impl CanonicalCatalog {
         // bucket `98 - k` per distinct `ilvl_req` when `allow_whittling == true`).
         let mut canonical_tier_map: HashMap<(u16, u8), u8> = HashMap::new();
         for fam in &pool.families {
-            if !desec_blocker_groups.contains(&fam.mod_group) {
+            if can_upgrade || !desec_blocker_groups.contains(&fam.mod_group) {
                 continue;
             }
             if pool.allow_whittling {
@@ -3130,7 +3268,8 @@ impl CanonicalCatalog {
                 }
             }
         }
-        if !pool.allow_whittling {
+        // Adjacent tiers can lead to different Upgrading Forgemark results.
+        if !pool.allow_whittling && !can_upgrade {
             let all_reqs: Vec<&poe2_core::ModRequirement> = pool
                 .goal
                 .required
@@ -3226,7 +3365,8 @@ impl CanonicalCatalog {
         // signatures at every active min_mod_level floor (plus Desecration pool when enabled).
         let mut symmetry_classes: HashMap<u16, SymmetryClassInfo> = HashMap::new();
         let mut symmetry_class_of: HashMap<u16, u16> = HashMap::new();
-        if enable_symmetry_merging {
+        // The selected modifier must retain its real group in action IDs and replay.
+        if enable_symmetry_merging && !can_reforge {
             let mut active_floors: Vec<u8> = vec![0];
             for fl in [
                 pool.greater_magic_min_ilvl,
@@ -3477,6 +3617,13 @@ impl CanonicalCatalog {
             let is_roll_constrained = roll_constrained.contains_key(&fam.mod_group);
 
             for t in &fam.tiers {
+                if is_roll_constrained
+                    && !t.roll_class_weights.is_empty()
+                    && (t.ilvl_req <= pool.item_ilvl || can_upgrade)
+                {
+                    cat.roll_weights
+                        .insert((fam.mod_group, t.tier), t.roll_class_weights.clone());
+                }
                 if t.ilvl_req > pool.item_ilvl {
                     continue;
                 }
@@ -3486,10 +3633,6 @@ impl CanonicalCatalog {
                     } else {
                         vec![1.0]
                     };
-                if is_roll_constrained && !t.roll_class_weights.is_empty() {
-                    cat.roll_weights
-                        .insert((fam.mod_group, t.tier), t.roll_class_weights.clone());
-                }
                 let rc_total: f64 = rc_weights.iter().copied().filter(|w| *w > 0.0).sum();
                 if rc_total <= 0.0 {
                     continue;
@@ -4130,6 +4273,70 @@ impl CanonicalCatalog {
             spec.provenance,
             spec.is_crafted,
         )
+    }
+
+    fn forgemark_distribution(
+        &mut self,
+        pool: &CraftPool,
+        stripped: ItemKey,
+        target: AffixDef,
+        currency: CraftCurrency,
+    ) -> Result<Vec<(ItemKey, f64)>, SolverError> {
+        let side = target.slot;
+        let mut out = Vec::new();
+        if let Some(floor) = currency.forgemark_min_ilvl() {
+            let ids = |key: ItemKey| match side {
+                AffixSlot::Prefix => key.prefixes(),
+                AffixSlot::Suffix => key.suffixes(),
+            };
+            let kept = ids(stripped);
+            out = self.add_one_mod_distribution(stripped, Some(side), floor, None, 3);
+            for (key, _) in &mut out {
+                let added = ids(*key)
+                    .into_iter()
+                    .find(|id| !id.is_empty() && !kept.contains(id))
+                    .ok_or(SolverError::InvalidGraph("missing Forgemark roll"))?;
+                let locked = self.intern_fractured_variant(pool, added)?;
+                *key = stripped
+                    .with_added_affix(side, locked)
+                    .ok_or(SolverError::InvalidGraph("missing Forgemark slot"))?;
+            }
+        } else if self.tracked_groups.contains_key(&target.mod_group)
+            && let Some(family) = pool
+                .families
+                .iter()
+                .find(|f| f.mod_group == target.mod_group)
+            && let Some(tier) = family.tiers.iter().find(|t| {
+                t.tier > 0 && t.tier.checked_add(1) == Some(target.tier) && t.weight > 0.0
+            })
+        {
+            let weights = if self
+                .roll_weights
+                .contains_key(&(target.mod_group, tier.tier))
+            {
+                tier.roll_class_weights.as_slice()
+            } else {
+                &[1.0][..]
+            };
+            let total: f64 = weights.iter().filter(|&&w| w > 0.0).sum();
+            for (rc, &weight) in weights.iter().enumerate() {
+                if weight > 0.0 {
+                    let id = self.intern_tracked(
+                        family,
+                        tier.tier,
+                        rc as u8,
+                        tier.ilvl_req,
+                        Provenance::Fractured,
+                        false,
+                    )?;
+                    let key = stripped
+                        .with_added_affix(side, id)
+                        .ok_or(SolverError::InvalidGraph("missing upgrade slot"))?;
+                    out.push((key, weight / total));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn intern_fractured_variant(
@@ -6291,14 +6498,21 @@ fn goal_requires_sanctification(pool: &CraftPool, cat: &CanonicalCatalog) -> boo
         if !has_sanctify_push {
             continue;
         }
+        let can_upgrade = pool
+            .active_forgemarks()
+            .any(|(c, _)| c == CraftCurrency::UpgradingForgemark);
         let natural_can_pass = pool
             .families
             .iter()
             .filter(|f| f.mod_group == req.mod_group)
-            .flat_map(|f| f.tiers.iter())
+            .flat_map(|f| {
+                f.tiers.iter().filter(move |t| {
+                    t.ilvl_req <= pool.item_ilvl
+                        || (can_upgrade && f.can_upgrade_to(t, pool.item_ilvl))
+                })
+            })
             .filter(|t| {
-                t.ilvl_req <= pool.item_ilvl
-                    && t.tier >= req.min_tier
+                t.tier >= req.min_tier
                     && t.tier <= req.max_tier
                     && (t.weight > 0.0 || t.desecration_weight > 0.0)
             })
@@ -7630,6 +7844,15 @@ impl SideRelaxation {
         let frac_orb_enabled =
             pool.allow_fracturing && p_prices.fracturing.is_finite() && p_prices.fracturing >= 0.0;
         let c_fracturing = p_prices.fracturing;
+        let forgemarks: Vec<_> = pool
+            .active_forgemarks()
+            .map(|(c, cost)| {
+                let p = c
+                    .forgemark_min_ilvl()
+                    .map_or(1.0, |floor| std_hit_upper(floor, max_rare_present, 1.0).0);
+                (cost, p)
+            })
+            .collect();
         // Enable unfractured goal-mod destruction risk ONLY when all goal requirements on `side`
         // come strictly from `goal.required` (no K-of-N groups where removing a matched mod might
         // not increase `m`) so every break event strictly increments `m -> m + 1`.
@@ -8274,6 +8497,19 @@ impl SideRelaxation {
                                                 + mul_prob(p_f, v_f_hit)
                                                 + mul_prob(1.0 - p_f, v_f_miss),
                                         );
+                                    }
+
+                                    // Selected replacement keeps occupancy. Relax targeting to a free
+                                    // choice of junk and let a miss retain the option to try again.
+                                    if !fg && pm_slot == 0 && open < 3 {
+                                        for &(cost, p) in &forgemarks {
+                                            let hit = same_state(m - 1, open, c_st, desec, true);
+                                            let miss = h[idx].min(hub_v);
+                                            best = best.min(
+                                                cost + mul_prob(p, hit.min(miss))
+                                                    + mul_prob(1.0 - p, miss),
+                                            );
+                                        }
                                     }
 
                                     // 0. Phase 2 Reveal (if pending on `side`)
@@ -9160,6 +9396,11 @@ impl AdmissibleHeuristic {
             f64::INFINITY
         };
         let c_rare_1 = c_exalt_min
+            .min(
+                pool.active_forgemarks()
+                    .map(|(_, cost)| cost)
+                    .fold(f64::INFINITY, f64::min),
+            )
             .min(c_chaos_min)
             .min(c_ess_rare_min)
             .min(c_bone_min);
@@ -11461,12 +11702,20 @@ pub struct CopilotDesecrationChoice {
 
 /// Zero-allocation lock-free shared progress tracker polled by the app's SSE ticker during
 /// multi-second solves (never allocates on solver hot paths).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SolveProgressShared {
+    stop_sampling: AtomicBool,
+    sample_error: AtomicU32,
     stage: AtomicU8,
     current: AtomicU32,
     total: AtomicU32,
     pct: AtomicU8,
+}
+
+impl Default for SolveProgressShared {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SolveProgressShared {
@@ -11477,10 +11726,13 @@ impl SolveProgressShared {
     pub const STAGE_STRATEGIES: u8 = 4;
     pub const STAGE_SENSITIVITY: u8 = 5;
     pub const STAGE_DONE: u8 = 6;
+    pub const STAGE_SAMPLING: u8 = 7;
 
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            stop_sampling: AtomicBool::new(false),
+            sample_error: AtomicU32::new(u32::MAX),
             stage: AtomicU8::new(Self::STAGE_IDLE),
             current: AtomicU32::new(0),
             total: AtomicU32::new(0),
@@ -11489,10 +11741,43 @@ impl SolveProgressShared {
     }
 
     pub fn set(&self, stage: u8, current: u32, total: u32, pct: u8) {
+        if stage != Self::STAGE_SAMPLING {
+            self.sample_error.store(u32::MAX, Ordering::Relaxed);
+        }
         self.stage.store(stage, Ordering::Relaxed);
         self.current.store(current, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
         self.pct.store(pct.min(100), Ordering::Relaxed);
+    }
+
+    pub fn request_stop(&self) {
+        self.stop_sampling.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop_sampling.load(Ordering::Relaxed)
+    }
+
+    pub fn record_samples(&self, count: usize, report: &SamplingReport) {
+        self.sample_error.store(
+            report
+                .mean_error_pct
+                .map_or(u32::MAX, |e| (e * 100.0).round() as u32),
+            Ordering::Relaxed,
+        );
+        self.set(
+            Self::STAGE_SAMPLING,
+            u32::try_from(count).unwrap_or(u32::MAX),
+            0,
+            80,
+        );
+    }
+
+    #[must_use]
+    pub fn sample_error_pct(&self) -> Option<f64> {
+        let value = self.sample_error.load(Ordering::Relaxed);
+        (value != u32::MAX).then(|| f64::from(value) / 100.0)
     }
 
     pub fn bump_screening(&self, total: u32) {
@@ -13946,8 +14231,15 @@ pub fn extract_training_samples(
     let mut exact_cfg = config.clone();
     exact_cfg.convergence_rel_gap = 0.0;
     let mut capture_slot: Option<TrainingGraphCapture> = None;
-    let built =
-        build_wand_craft_graph_core(pool, &exact_cfg, &[], true, None, Some(&mut capture_slot))?;
+    let built = build_wand_craft_graph_core(
+        pool,
+        &exact_cfg,
+        &[],
+        true,
+        None,
+        Some(&mut capture_slot),
+        false,
+    )?;
     if built.truncated {
         return Ok(Vec::new());
     }
@@ -14102,15 +14394,7 @@ pub fn build_wand_craft_graph(
     pool: &CraftPool,
     config: &CraftSolveConfig,
 ) -> Result<BuiltWandGraph, SolverError> {
-    build_wand_craft_graph_internal(pool, config, &[], true, None)
-}
-
-fn build_wand_craft_graph_with_desec_evals(
-    pool: &CraftPool,
-    config: &CraftSolveConfig,
-    desecration_eval_choices: &[CopilotDesecrationChoice],
-) -> Result<BuiltWandGraph, SolverError> {
-    build_wand_craft_graph_internal(pool, config, desecration_eval_choices, true, None)
+    build_strategy_graph(pool, config, &[], None).map(|(graph, _)| graph)
 }
 
 fn build_wand_craft_graph_internal(
@@ -14135,6 +14419,7 @@ fn build_wand_craft_graph_internal(
                     enable_symmetry_merging,
                     progress,
                     None,
+                    false,
                 )
             });
         }
@@ -14146,6 +14431,7 @@ fn build_wand_craft_graph_internal(
         enable_symmetry_merging,
         progress,
         None,
+        false,
     )
 }
 
@@ -14157,6 +14443,7 @@ fn build_wand_craft_graph_core(
     enable_symmetry_merging: bool,
     progress: Option<&SolveProgressShared>,
     training_capture: Option<&mut Option<TrainingGraphCapture>>,
+    recovery: bool,
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
     let build_started = Instant::now();
@@ -14165,6 +14452,19 @@ fn build_wand_craft_graph_core(
         config.salvage_good_miss_ex > 0.0,
         enable_symmetry_merging,
     )?;
+    if recovery {
+        // Keep original currency indices and whole rows, including every random alternative.
+        for (active, e) in cat.active_essences.iter_mut().zip(&pool.essences) {
+            *active &= !e.is_abyss_mark
+                && std::iter::once((e.target_mod_group, e.target_tier))
+                    .chain(e.alt_targets.iter().copied())
+                    .all(|(group, tier)| {
+                        cat.goal_tier_ranges.get(&group).is_some_and(|ranges| {
+                            ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&tier))
+                        })
+                    });
+        }
+    }
     let mut cur = CurrencyInterner::new();
     let zero_cid = cur.intern(pool, &[], 0.0);
 
@@ -14728,7 +15028,12 @@ fn build_wand_craft_graph_core(
         .min(lao_mem_cap)
         .min(262_144)
         .max(FIRST_ITEM_STATE as usize);
-    let mut lao_ws = LaoWorkspace::with_capacity(lao_state_cap, heuristic.sink_values.len());
+    let mut lao_ws = if recovery {
+        LaoWorkspace::with_capacity(0, 0)
+    } else {
+        LaoWorkspace::with_capacity(lao_state_cap, heuristic.sink_values.len())
+    };
+    let goal_slots = goal_slot_count(&pool.goal);
 
     // Optional zero-hallucination CraftNet guide (NEVER alters h_admissible, L, or certification).
     let neural_net = if config.use_neural_guide {
@@ -14889,7 +15194,8 @@ fn build_wand_craft_graph_core(
     let defer_ancient_to_pass2 =
         emit_ancient_bone && pool.prices.ancient_bone >= pool.prices.abyssal_bone;
 
-    let lao_mode = training_capture.is_none() && heuristic.guidance_valid && !root_truncated;
+    let lao_mode =
+        !recovery && training_capture.is_none() && heuristic.guidance_valid && !root_truncated;
     // Keep the seed phase and per-round LAO* expansion batch budget-invariant once `max_states`
     // passes the small-graph threshold so larger budgets (`32k`, `256k`) never burn memory on a
     // giant blind Round-0 BFS before LAO* Value-of-Information guidance kicks in.
@@ -14911,6 +15217,7 @@ fn build_wand_craft_graph_core(
         .iter()
         .enumerate()
         .any(|(i, _)| cat.active_essences.get(i).copied().unwrap_or(false));
+    let forgemarks: Vec<_> = pool.active_forgemarks().map(|(c, _)| c).collect();
     let has_any_active_rare_essence = pool.essences.iter().enumerate().any(|(i, e)| {
         cat.active_essences.get(i).copied().unwrap_or(false) && e.mode == EssenceMode::ReplaceOnRare
     });
@@ -15267,6 +15574,17 @@ fn build_wand_craft_graph_core(
             let flags = key.flags();
             let pending_sides = cat.find_pending_desecrate_sides(key);
             let pending_desec = pending_sides[0].or(pending_sides[1]);
+            // Keep every miss and every possible lost target. Only add to clean subsets.
+            let (missing, junk) = if recovery {
+                goal_progress_priority(&pool.goal, key, &cat.affix_defs)
+            } else {
+                (0, 0)
+            };
+            // Two matches for a 1-of-N group can block another target on that side.
+            let repair = recovery
+                && (junk > 0
+                    || (!has_any_roll_bound
+                        && key.total_affix_count() + usize::from(missing) > goal_slots));
             let corrupted_with_pending = flags.is_corrupted()
                 && flags.has_unrevealed_desecrated()
                 && pending_desec.is_some();
@@ -15318,7 +15636,15 @@ fn build_wand_craft_graph_core(
                  heaps: &mut Vec<RootFrontier>,
                  truncated: &mut bool,
                  affix_defs: &[AffixDef]| {
-                    if dist.is_empty() || seed_limit_hit.get() {
+                    if dist.is_empty()
+                        || seed_limit_hit.get()
+                        || (repair
+                            && !comps.iter().any(|(c, _)| {
+                                *c == CraftCurrency::Annul
+                                    || (flags.rarity() == Rarity::Rare
+                                        && matches!(c, CraftCurrency::Essence(_)))
+                            }))
+                    {
                         return;
                     }
                     // Aggregate probability by canonical `ItemKey` with flags derived from slots.
@@ -16382,7 +16708,7 @@ fn build_wand_craft_graph_core(
                     // On `CORRUPTED | HAS_UNREVEALED_DESECRATED` items (e.g. `Omen of Putrefaction`),
                     // ONLY Well of Souls reveals are legal — block ALL orbs, essences, fractures,
                     // Vaal, Sanctification, and Hinekora's Lock!
-                    if !flags.is_corrupted() {
+                    if !flags.is_corrupted() && (!recovery || pending_desec.is_none()) {
                         // 1. Divine Orb (only when non-locked constrained roll_class mods exist on item).
                         let divine_dist = cat.divine_distribution(pool, key);
                         if divine_dist.len() > 1
@@ -16593,6 +16919,57 @@ fn build_wand_craft_graph_core(
                                     &mut truncated,
                                     &cat.affix_defs,
                                 );
+                            }
+                        }
+
+                        // shortcut: one selected mark + immediate reforge, extend to batches
+                        // when the joint reveal order and mixed-tier rules are confirmed.
+                        if !forgemarks.is_empty()
+                            && !flags.has_fractured()
+                            && pending_desec.is_none()
+                        {
+                            for &(side, idx) in &rem_all {
+                                let id = match side {
+                                    AffixSlot::Prefix => key.prefixes()[idx],
+                                    AffixSlot::Suffix => key.suffixes()[idx],
+                                };
+                                let target = cat.affix_defs[id.as_usize()];
+                                if target.provenance != Provenance::Normal
+                                    || target.counts_as_crafted()
+                                    || target.special != AffixSpecial::None
+                                {
+                                    continue;
+                                }
+                                let Some(stripped) = key.with_removed_slot(side, idx) else {
+                                    continue;
+                                };
+                                let Some(family) = pool
+                                    .families
+                                    .iter()
+                                    .find(|f| f.mod_group == target.mod_group)
+                                else {
+                                    continue;
+                                };
+                                for &currency in &forgemarks {
+                                    let dist = cat
+                                        .forgemark_distribution(pool, stripped, target, currency)?;
+                                    if dist.is_empty() {
+                                        continue;
+                                    }
+                                    let (en, ru) = currency.standard_names();
+                                    push_stochastic(
+                                        dist,
+                                        &[(currency, 1.0)],
+                                        currency.forgemark_action_id(target.mod_group),
+                                        format!("{en} ({}) + Reforge", family.name_en),
+                                        format!("{ru} ({}) + перековка", family.name_ru),
+                                        &mut states,
+                                        &mut key_to_state,
+                                        &mut heaps,
+                                        &mut truncated,
+                                        &cat.affix_defs,
+                                    );
+                                }
                             }
                         }
 
@@ -17008,7 +17385,7 @@ fn build_wand_craft_graph_core(
                             ),
                         ];
 
-                        if open_slots > 0 {
+                        if open_slots > 0 && !repair {
                             let active_tags = key.combined_tag_mask(&cat.affix_defs);
                             for (orb, min_ilvl, slug, en, ru) in exalt_tiers {
                                 // Omen of Homogenising Exaltation (legacy; gated by `allow_homogenising`).
@@ -17330,7 +17707,10 @@ fn build_wand_craft_graph_core(
                         //    - `< 6` mods: 50/50 Prefix/Suffix if both sides open, or forced side via Necromancy / full side.
                         //    - `6` mods: removes 1 random non-fractured mod (or on Necromancy side) & places Pending on that side.
                         //    - Optional Lich Omen (`Sovereign` / `Liege` / `Blackblooded`) paid on Bone application.
-                        if pool.allow_desecration && !cat.has_desecrated(key) {
+                        if pool.allow_desecration
+                            && !cat.has_desecrated(key)
+                            && (!recovery || (!repair && open_slots > 0 && missing == 1))
+                        {
                             let mut bone_modes: Vec<(BoneTier, CraftCurrency, &str, &str, &str)> =
                                 Vec::with_capacity(3);
                             if pool.item_ilvl <= 64 {
@@ -17693,7 +18073,7 @@ fn build_wand_craft_graph_core(
                         //    (preserving ties), then reuse those distributions when building wider
                         //    `Sinistral`/`Dextral` Erasure and `Plain` Chaos rows. Overflowing
                         //    `max_outcomes` or `max_states` on a non-Whittling slot NEVER drops Whittling!
-                        if !rem_all.is_empty() {
+                        if !recovery && !rem_all.is_empty() {
                             let chaos_tiers = [
                                 (
                                     CraftCurrency::PerfectChaos,
@@ -18686,6 +19066,9 @@ fn build_wand_craft_graph_core(
             }
         }
 
+        if recovery {
+            break;
+        }
         // In LAO* mode, once Round 0 seed finishes (or after each targeted expansion batch),
         // expand any LAO*-selected Pass2/Lock batches and then solve the optimistic MDP to
         // either certify global optimality or pick the next frontier batch under `π_opt`.
@@ -21391,7 +21774,7 @@ fn build_wand_craft_graph_core(
         || opt_truncated_placeholders.iter().any(|v| !v.is_empty());
     let any_unexpanded = state_expanded.iter().any(|&e| !e);
     let fully_expanded =
-        !truncated && !root_truncated && !any_unexpanded && !any_deferred_remaining;
+        !recovery && !truncated && !root_truncated && !any_unexpanded && !any_deferred_remaining;
     let final_certified = if heuristic.bounds_valid {
         certified_optimal || fully_expanded
     } else {
@@ -22426,16 +22809,38 @@ fn format_ilvl_ranges(template: &str, values_per_slot: &[Vec<u8>]) -> String {
 /// Merges branches that share the same outcome class (`is_goal`, `is_restart`, stripped summary,
 /// `next_action_id`, and golden-path step target), dropping noisy `(ilvl NN)` tags when all ilvl
 /// variants take the exact same next action and formatting exact contiguous ilvl runs otherwise.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn merge_identical_outcome_branches(
     branches: Vec<BranchSummary>,
     golden_step_map: &HashMap<u32, usize>,
     preferred_next: Option<u32>,
     restart_stripped_ru: &std::collections::HashSet<String>,
 ) -> Vec<BranchSummary> {
+    let tagged = branches.into_iter().map(|br| (br, Vec::new())).collect();
+    merge_identical_outcome_branches_with_members(
+        tagged,
+        golden_step_map,
+        preferred_next,
+        restart_stripped_ru,
+        None,
+    )
+    .into_iter()
+    .map(|(br, _)| br)
+    .collect()
+}
+
+#[allow(clippy::too_many_lines)]
+fn merge_identical_outcome_branches_with_members(
+    branches: Vec<(BranchSummary, Vec<(u32, f64)>)>,
+    golden_step_map: &HashMap<u32, usize>,
+    preferred_next: Option<u32>,
+    restart_stripped_ru: &std::collections::HashSet<String>,
+    merged_summary_targets: Option<&HashMap<u32, MergedRecoveryClassInfo>>,
+) -> Vec<(BranchSummary, Vec<(u32, f64)>)> {
     struct MergedBranchGroup {
         rep: BranchSummary,
-        members: Vec<BranchSummary>,
+        members: Vec<(BranchSummary, Vec<(u32, f64)>)>,
+        raw_members: Vec<(u32, f64)>,
         best_member_prob: f64,
         stripped_en: String,
         stripped_ru: String,
@@ -22452,7 +22857,7 @@ fn merge_identical_outcome_branches(
     let mut groups: Vec<MergedBranchGroup> = Vec::with_capacity(branches.len());
     let mut group_idx: HashMap<MergeGroupKey, usize> = HashMap::with_capacity(branches.len());
 
-    for br in branches {
+    for (br, raw) in branches {
         let stripped_en = strip_junk_ilvl_suffix(&br.summary_en);
         let stripped_ru = strip_junk_ilvl_suffix(&br.summary_ru);
         let diff_stripped_en = strip_junk_ilvl_suffix(&br.diff_en);
@@ -22493,16 +22898,19 @@ fn merge_identical_outcome_branches(
             } else {
                 g.diff_ilvl_values_valid = false;
             }
-            g.members.push(br);
+            g.raw_members.extend_from_slice(&raw);
+            g.members.push((br, raw));
         } else {
             let idx = groups.len();
             let ilvl_values: Vec<Vec<u8>> = ilvls.into_iter().map(|v| vec![v]).collect();
             let diff_ilvl_values: Vec<Vec<u8>> = diff_ilvls.into_iter().map(|v| vec![v]).collect();
             let best_member_prob = br.probability;
+            let raw_members = raw.clone();
             group_idx.insert(key, idx);
             groups.push(MergedBranchGroup {
                 rep: br.clone(),
-                members: vec![br],
+                members: vec![(br, raw)],
+                raw_members,
                 best_member_prob,
                 stripped_en,
                 stripped_ru,
@@ -22534,11 +22942,20 @@ fn merge_identical_outcome_branches(
             .copied()
             .unwrap_or(1);
         if distinct_for_base <= 1 {
-            g.rep.summary_en = g.stripped_en;
-            g.rep.summary_ru = g.stripped_ru;
-            g.rep.diff_en = g.diff_stripped_en;
-            g.rep.diff_ru = g.diff_stripped_ru;
-            out.push(g.rep);
+            let summary_had_no_ilvl = g.rep.summary_ru == g.stripped_ru;
+            let dst_is_merged_summary =
+                merged_summary_targets.is_some_and(|m| m.contains_key(&g.rep.next_state_id));
+            if !dst_is_merged_summary {
+                g.rep.summary_en = g.stripped_en;
+                g.rep.summary_ru = g.stripped_ru;
+            }
+            let diff_is_source_removal = has_replacement_or_removal_diff(&g.rep.diff_en)
+                && (merged_summary_targets.is_some() || summary_had_no_ilvl);
+            if !diff_is_source_removal {
+                g.rep.diff_en = g.diff_stripped_en;
+                g.rep.diff_ru = g.diff_stripped_ru;
+            }
+            out.push((g.rep, g.raw_members));
             continue;
         }
         if g.ilvl_values_valid && !g.ilvl_values.is_empty() {
@@ -22558,29 +22975,201 @@ fn merge_identical_outcome_branches(
                     g.rep.diff_en = format_ilvl_ranges(&g.rep.diff_en, &g.diff_ilvl_values);
                     g.rep.diff_ru = format_ilvl_ranges(&g.rep.diff_ru, &g.diff_ilvl_values);
                 }
-                out.push(g.rep);
+                out.push((g.rep, g.raw_members));
                 continue;
             }
         }
         // Multiple ilvl slots vary simultaneously (e.g. `(20, 50)` + `(50, 20)` alongside
         // `(50, 50)` with a different action): collapse ONLY exact verbatim summaries so we
         // never fabricate a Cartesian product overlapping another action's condition.
-        let mut exact_rows: Vec<BranchSummary> = Vec::with_capacity(g.members.len());
+        let mut exact_rows: Vec<(BranchSummary, Vec<(u32, f64)>)> =
+            Vec::with_capacity(g.members.len());
         let mut exact_idx: HashMap<String, usize> = HashMap::with_capacity(g.members.len());
-        for m in g.members {
+        for (m, m_raw) in g.members {
             if let Some(&ei) = exact_idx.get(&m.summary_ru) {
-                exact_rows[ei].probability += m.probability;
+                exact_rows[ei].0.probability += m.probability;
                 if Some(m.next_state_id) == preferred_next {
-                    exact_rows[ei].next_state_id = m.next_state_id;
+                    exact_rows[ei].0.next_state_id = m.next_state_id;
                 }
+                exact_rows[ei].1.extend(m_raw);
             } else {
                 let ei = exact_rows.len();
                 exact_idx.insert(m.summary_ru.clone(), ei);
-                exact_rows.push(m);
+                exact_rows.push((m, m_raw));
             }
         }
         out.extend(exact_rows);
     }
+    out
+}
+
+fn is_non_directional_cleanup_action(action_id: Option<&str>) -> bool {
+    matches!(
+        action_id,
+        Some(
+            "annul"
+                | "chaos"
+                | "greater_chaos"
+                | "perfect_chaos"
+                | "scour"
+                | "restart"
+                | "sell_and_restart"
+        )
+    )
+}
+
+fn count_junk_side_en(s: &str) -> usize {
+    s.matches("Junk Prefix").count() + s.matches("Junk Suffix").count()
+}
+
+fn count_junk_side_ru(s: &str) -> usize {
+    s.matches("Мусорный префикс").count() + s.matches("Мусорный суффикс").count()
+}
+
+fn has_replacement_or_removal_diff(diff: &str) -> bool {
+    diff.split(", ").any(|part| {
+        let p = part.trim();
+        p.starts_with('\u{2212}')
+            || p.starts_with("- ")
+            || p.contains("->")
+            || p.contains("\u{2192} +")
+            || (p.contains('\u{2192}') && !p.starts_with('\u{2192}'))
+    })
+}
+
+fn is_single_symmetric_junk_candidate(br: &BranchSummary) -> bool {
+    count_junk_side_en(&br.summary_en) == 1
+        && count_junk_side_ru(&br.summary_ru) == 1
+        && count_junk_side_en(&br.diff_en) == 1
+        && count_junk_side_ru(&br.diff_ru) == 1
+        && !has_replacement_or_removal_diff(&br.diff_en)
+        && !has_replacement_or_removal_diff(&br.diff_ru)
+}
+
+fn normalize_junk_side_en(s: &str) -> String {
+    s.replace("Junk Prefix", "Junk Mod")
+        .replace("Junk Suffix", "Junk Mod")
+}
+
+fn normalize_junk_side_ru(s: &str) -> String {
+    s.replace("Мусорный префикс", "Мусорный мод")
+        .replace("Мусорный суффикс", "Мусорный мод")
+}
+
+/// Merges symmetric single-junk `Junk Prefix` / `Junk Suffix` add branches that take the exact
+/// same non-directional cleanup action and are not expanded/pinned graph targets.
+#[cfg(test)]
+fn merge_symmetric_junk_cleanup_branches(
+    branches: Vec<BranchSummary>,
+    step_map: &HashMap<u32, usize>,
+    preferred_next: Option<u32>,
+    pinned_targets: Option<&std::collections::HashSet<u32>>,
+) -> Vec<BranchSummary> {
+    let tagged = branches.into_iter().map(|br| (br, Vec::new())).collect();
+    merge_symmetric_junk_cleanup_branches_with_members(
+        tagged,
+        step_map,
+        preferred_next,
+        pinned_targets,
+    )
+    .into_iter()
+    .map(|(br, _)| br)
+    .collect()
+}
+
+fn merge_symmetric_junk_cleanup_branches_with_members(
+    branches: Vec<(BranchSummary, Vec<(u32, f64)>)>,
+    step_map: &HashMap<u32, usize>,
+    preferred_next: Option<u32>,
+    pinned_targets: Option<&std::collections::HashSet<u32>>,
+) -> Vec<(BranchSummary, Vec<(u32, f64)>)> {
+    type CleanupMergeKey = (String, String, String, String, Option<String>);
+
+    struct CleanupGroup {
+        out_idx: usize,
+        best_member_prob: f64,
+        has_distinct_original: bool,
+        norm_summary_en: String,
+        norm_summary_ru: String,
+        norm_diff_en: String,
+        norm_diff_ru: String,
+    }
+
+    let mut out: Vec<(BranchSummary, Vec<(u32, f64)>)> = Vec::with_capacity(branches.len());
+    let mut groups: Vec<CleanupGroup> = Vec::new();
+    let mut group_idx: HashMap<CleanupMergeKey, usize> = HashMap::new();
+
+    for (br, raw) in branches {
+        let is_locked_target = br.is_goal
+            || br.is_restart
+            || step_map.contains_key(&br.next_state_id)
+            || Some(br.next_state_id) == preferred_next
+            || pinned_targets.is_some_and(|set| set.contains(&br.next_state_id));
+        if is_locked_target
+            || !is_non_directional_cleanup_action(br.next_action_id.as_deref())
+            || !is_single_symmetric_junk_candidate(&br)
+        {
+            out.push((br, raw));
+            continue;
+        }
+
+        let norm_summary_en = normalize_junk_side_en(&br.summary_en);
+        let norm_summary_ru = normalize_junk_side_ru(&br.summary_ru);
+        let norm_diff_en = normalize_junk_side_en(&br.diff_en);
+        let norm_diff_ru = normalize_junk_side_ru(&br.diff_ru);
+
+        let key: CleanupMergeKey = (
+            norm_summary_en.clone(),
+            norm_summary_ru.clone(),
+            norm_diff_en.clone(),
+            norm_diff_ru.clone(),
+            br.next_action_id.clone(),
+        );
+        if let Some(&idx) = group_idx.get(&key) {
+            let g = &mut groups[idx];
+            let (rep, rep_raw) = &mut out[g.out_idx];
+            if !g.has_distinct_original
+                && (br.summary_en != rep.summary_en
+                    || br.summary_ru != rep.summary_ru
+                    || br.diff_en != rep.diff_en
+                    || br.diff_ru != rep.diff_ru)
+            {
+                g.has_distinct_original = true;
+            }
+            rep.probability += br.probability;
+            if br.probability > g.best_member_prob {
+                g.best_member_prob = br.probability;
+                rep.next_state_id = br.next_state_id;
+            }
+            rep_raw.extend(raw);
+        } else {
+            let g_idx = groups.len();
+            let out_idx = out.len();
+            let best_member_prob = br.probability;
+            group_idx.insert(key, g_idx);
+            groups.push(CleanupGroup {
+                out_idx,
+                best_member_prob,
+                has_distinct_original: false,
+                norm_summary_en,
+                norm_summary_ru,
+                norm_diff_en,
+                norm_diff_ru,
+            });
+            out.push((br, raw));
+        }
+    }
+
+    for g in groups {
+        if g.has_distinct_original {
+            let rep = &mut out[g.out_idx].0;
+            rep.summary_en = g.norm_summary_en;
+            rep.summary_ru = g.norm_summary_ru;
+            rep.diff_en = g.norm_diff_en;
+            rep.diff_ru = g.norm_diff_ru;
+        }
+    }
+
     out
 }
 
@@ -22702,6 +23291,17 @@ fn is_below_goal_affix_id(built: &BuiltWandGraph, id: AffixId) -> bool {
 /// Formats a concise diff-only `(en, ru)` label describing ONLY what changed from `prev_sid` to
 /// `next_sid` without ever repeating unchanged existing affixes.
 fn describe_state_diff(built: &BuiltWandGraph, prev_sid: u32, next_sid: u32) -> (String, String) {
+    describe_state_diff_with_merged(built, prev_sid, next_sid, None, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn describe_state_diff_with_merged(
+    built: &BuiltWandGraph,
+    prev_sid: u32,
+    next_sid: u32,
+    src_merged: Option<&MergedRecoveryClassInfo>,
+    dst_merged: Option<&MergedRecoveryClassInfo>,
+) -> (String, String) {
     if let Some((_, en, ru)) = built.preview_state_meta.get(&next_sid) {
         return (en.clone(), ru.clone());
     }
@@ -22729,17 +23329,10 @@ fn describe_state_diff(built: &BuiltWandGraph, prev_sid: u32, next_sid: u32) -> 
     let next_key = built.graph.states[next_sid as usize];
     let diff = compute_state_affix_diff(built, prev_key, next_key);
 
-    let lbl_en = |id: AffixId| -> &str {
-        built
-            .affix_labels
-            .get(id.as_usize())
-            .map_or("Mod", |(en, _)| en.as_str())
-    };
-    let lbl_ru = |id: AffixId| -> &str {
-        built
-            .affix_labels
-            .get(id.as_usize())
-            .map_or("Мод", |(_, ru)| ru.as_str())
+    let add_merged = if src_merged.is_some() {
+        dst_merged
+    } else {
+        None
     };
 
     let mut en_parts: Vec<String> = Vec::new();
@@ -22748,22 +23341,27 @@ fn describe_state_diff(built: &BuiltWandGraph, prev_sid: u32, next_sid: u32) -> 
     if diff.removed.len() == 1 && diff.added.len() == 1 {
         let r = diff.removed[0];
         let a = diff.added[0];
-        en_parts.push(format!("\u{2212} {} \u{2192} + {}", lbl_en(r), lbl_en(a)));
-        ru_parts.push(format!("\u{2212} {} \u{2192} + {}", lbl_ru(r), lbl_ru(a)));
+        let (r_en, r_ru) = format_affix_with_merged_info(built, r, src_merged);
+        let (a_en, a_ru) = format_affix_with_merged_info(built, a, add_merged);
+        en_parts.push(format!("\u{2212} {r_en} \u{2192} + {a_en}"));
+        ru_parts.push(format!("\u{2212} {r_ru} \u{2192} + {a_ru}"));
     } else {
         for &r in &diff.removed {
-            en_parts.push(format!("\u{2212} {}", lbl_en(r)));
-            ru_parts.push(format!("\u{2212} {}", lbl_ru(r)));
+            let (r_en, r_ru) = format_affix_with_merged_info(built, r, src_merged);
+            en_parts.push(format!("\u{2212} {r_en}"));
+            ru_parts.push(format!("\u{2212} {r_ru}"));
         }
         for &a in &diff.added {
-            en_parts.push(format!("+ {}", lbl_en(a)));
-            ru_parts.push(format!("+ {}", lbl_ru(a)));
+            let (a_en, a_ru) = format_affix_with_merged_info(built, a, add_merged);
+            en_parts.push(format!("+ {a_en}"));
+            ru_parts.push(format!("+ {a_ru}"));
         }
     }
 
     for &(prev_id, _) in &diff.fractured {
-        en_parts.push(format!("\u{1f512} Fractured: {}", lbl_en(prev_id)));
-        ru_parts.push(format!("\u{1f512} Раскололся: {}", lbl_ru(prev_id)));
+        let (f_en, f_ru) = format_affix_with_merged_info(built, prev_id, src_merged);
+        en_parts.push(format!("\u{1f512} Fractured: {f_en}"));
+        ru_parts.push(format!("\u{1f512} Раскололся: {f_ru}"));
     }
 
     let prev_fl = prev_key.flags();
@@ -22888,12 +23486,12 @@ fn resolved_policy_outcomes(
     let action = &built.graph.actions[act_idx as usize];
     let outcomes = built.graph.action_outcomes(action);
 
-    let mut raw_probs: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut raw_terms: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
     match action.kind {
         ActionKind::Stochastic => {
             for o in outcomes {
                 if o.weight > 0.0 {
-                    *raw_probs.entry(o.next_state).or_insert(0.0) += o.weight;
+                    raw_terms.entry(o.next_state).or_default().push(o.weight);
                 }
             }
         }
@@ -22925,37 +23523,1081 @@ fn resolved_policy_outcomes(
             }
             let win_probs = scratch.desecration.probs(outcomes.len());
             for (o, &p) in outcomes.iter().zip(win_probs.iter()) {
-                if p > 1e-12 {
-                    *raw_probs.entry(o.next_state).or_insert(0.0) += p;
+                if p > 0.0 {
+                    raw_terms.entry(o.next_state).or_default().push(p);
                 }
             }
         }
     }
 
-    // Transparently unfold internal 0-cost `resolve_desecration_roll` helper states.
-    let mut resolved: BTreeMap<u32, f64> = BTreeMap::new();
-    for (ns, p) in raw_probs {
+    let sum_canonical = |mut terms: Vec<f64>| -> f64 {
+        if terms.len() > 1 {
+            terms.sort_unstable_by(f64::total_cmp);
+        }
+        let s: f64 = terms.into_iter().sum();
+        if s == 0.0 { 0.0 } else { s }
+    };
+
+    // Transparently unfold internal 0-cost `resolve_desecration_roll` helper states while
+    // retaining all strictly positive transitions (`p > 0.0`) with order-independent summation.
+    let mut resolved_terms: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    for (ns, terms) in raw_terms {
+        let p = sum_canonical(terms);
+        if p <= 0.0 {
+            continue;
+        }
         if is_resolve_desecration_roll_state(built, ns) {
             let sub_actions = built.graph.state_actions(ns as usize);
             if let Some(sub_act) = sub_actions.first() {
                 for so in built.graph.action_outcomes(sub_act) {
                     if so.weight > 0.0 {
-                        *resolved.entry(so.next_state).or_insert(0.0) += p * so.weight;
+                        let prod = p * so.weight;
+                        if prod > 0.0 {
+                            resolved_terms.entry(so.next_state).or_default().push(prod);
+                        }
                     }
                 }
                 continue;
             }
         }
-        *resolved.entry(ns).or_insert(0.0) += p;
+        resolved_terms.entry(ns).or_default().push(p);
     }
 
-    resolved.into_iter().filter(|&(_, p)| p > 1e-12).collect()
+    resolved_terms
+        .into_iter()
+        .filter_map(|(ns, terms)| {
+            let p = sum_canonical(terms);
+            (p > 0.0).then_some((ns, p))
+        })
+        .collect()
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+enum CanonAffix {
+    Exact(AffixId),
+    NonTarget {
+        slot_is_suffix: bool,
+        provenance_code: u8,
+        locked: bool,
+        is_crafted: bool,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+enum CanonDelta {
+    Goal,
+    Restart,
+    Special(u32),
+    Item {
+        next_flags_raw: u8,
+        removed: Vec<CanonAffix>,
+        added: Vec<CanonAffix>,
+        fractured: Vec<(CanonAffix, CanonAffix)>,
+    },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+enum BisimTarget {
+    Local(u32),
+    Goal(u32),
+    DirectHub,
+    Restart(u32),
+    Singleton(u32),
+}
+
+#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+struct BisimActionSig {
+    action_id: String,
+    name_en: String,
+    name_ru: String,
+    entry_offer_id: Option<String>,
+    monetary_cost_q: i64,
+    trade_penalty_q: i64,
+    currency_qty_q: i64,
+    components_q: Vec<(CraftCurrency, i64)>,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+struct BisimInitKey {
+    flags_raw: u8,
+    prefixes: [Option<CanonAffix>; 3],
+    suffixes: [Option<CanonAffix>; 3],
+    action: BisimActionSig,
+}
+
+#[derive(Clone, Debug)]
+enum MergedSideMode {
+    KeepExact,
+    StripIlvl,
+    IlvlRuns(Vec<u8>),
+    GeneralizeNonTarget,
+    ExplicitAlternatives { en: String, ru: String },
+}
+
+#[derive(Clone, Debug)]
+struct MergedRecoveryClassInfo {
+    expected_visits: f64,
+    summary_en: String,
+    summary_ru: String,
+    canon_modes: Vec<(CanonAffix, MergedSideMode)>,
+}
+
+impl MergedRecoveryClassInfo {
+    fn mode_for(&self, canon: CanonAffix) -> Option<&MergedSideMode> {
+        self.canon_modes
+            .iter()
+            .find_map(|(c, m)| (*c == canon).then_some(m))
+    }
+}
+
+struct LocalBisimulation {
+    state_to_class: HashMap<u32, u32>,
+    classes: Vec<Vec<u32>>,
+    class_rep: Vec<u32>,
+    seen_neighbors: HashSet<u32>,
+}
+
+impl LocalBisimulation {
+    fn canonical_node(&self, sid: u32) -> u32 {
+        self.state_to_class
+            .get(&sid)
+            .map_or(sid, |&cid| self.class_rep[cid as usize])
+    }
+
+    fn class_members_for_rep(&self, rep_sid: u32) -> Option<&[u32]> {
+        self.state_to_class
+            .get(&rep_sid)
+            .map(|&cid| self.classes[cid as usize].as_slice())
+    }
+}
+
+fn quantize_f64_1e9(x: f64) -> i64 {
+    if !x.is_finite() {
+        return i64::MAX;
+    }
+    let scaled = (x * 1e9).round();
+    if scaled >= (i64::MAX as f64) {
+        i64::MAX
+    } else if scaled <= (i64::MIN as f64) {
+        i64::MIN
+    } else {
+        scaled as i64
+    }
+}
+
+fn canonicalize_affix_for_bisim(built: &BuiltWandGraph, id: AffixId) -> CanonAffix {
+    if let Some(def) = built.affix_defs.get(id.as_usize())
+        && def.special == AffixSpecial::None
+        && (is_junk_affix_id(built, id) || is_below_goal_affix_id(built, id))
+    {
+        return CanonAffix::NonTarget {
+            slot_is_suffix: matches!(def.slot, AffixSlot::Suffix),
+            provenance_code: provenance_code(def.provenance),
+            locked: def.is_locked(),
+            is_crafted: def.is_crafted,
+        };
+    }
+    CanonAffix::Exact(id)
+}
+
+fn canonical_slot_array(built: &BuiltWandGraph, slots: [AffixId; 3]) -> [Option<CanonAffix>; 3] {
+    let mut vals = [None; 3];
+    let mut len = 0usize;
+    for id in slots {
+        if !id.is_empty() {
+            vals[len] = Some(canonicalize_affix_for_bisim(built, id));
+            len += 1;
+        }
+    }
+    vals[..len].sort_unstable();
+    vals
+}
+
+fn format_non_target_affix_label(
+    slot_is_suffix: bool,
+    provenance: Provenance,
+    locked: bool,
+    is_crafted: bool,
+) -> (String, String) {
+    let (base_en, base_ru) = if slot_is_suffix {
+        ("Non-target suffix", "Нецелевой суффикс")
+    } else {
+        ("Non-target prefix", "Нецелевой префикс")
+    };
+    let is_fractured = locked || matches!(provenance, Provenance::Fractured);
+    let (prov_en, prov_ru) = match (is_fractured, provenance, is_crafted) {
+        (true, _, true) => (" [Fractured, Crafted]", " [Расколот, Крафт]"),
+        (true, _, false) => (" [Fractured]", " [Расколот]"),
+        (false, Provenance::Desecrated, _) => (" [Desecrated]", " [Осквернён]"),
+        (false, Provenance::Essence, _) | (false, _, true) => (" [Crafted]", " [Крафт]"),
+        (false, Provenance::Normal | Provenance::Fractured, false) => ("", ""),
+    };
+    (format!("{base_en}{prov_en}"), format!("{base_ru}{prov_ru}"))
+}
+
+fn format_affix_with_merged_info(
+    built: &BuiltWandGraph,
+    id: AffixId,
+    info: Option<&MergedRecoveryClassInfo>,
+) -> (String, String) {
+    let (en, ru) = built
+        .affix_labels
+        .get(id.as_usize())
+        .map_or(("Mod", "Мод"), |(e, r)| (e.as_str(), r.as_str()));
+    if let Some(info) = info
+        && let Some(def) = built.affix_defs.get(id.as_usize())
+    {
+        let canon = canonicalize_affix_for_bisim(built, id);
+        if matches!(canon, CanonAffix::NonTarget { .. })
+            && let Some(mode) = info.mode_for(canon)
+        {
+            match mode {
+                MergedSideMode::KeepExact => {}
+                MergedSideMode::StripIlvl => {
+                    return (strip_junk_ilvl_suffix(en), strip_junk_ilvl_suffix(ru));
+                }
+                MergedSideMode::IlvlRuns(vals) => {
+                    let single = std::slice::from_ref(vals);
+                    return (
+                        format_ilvl_ranges(en, single),
+                        format_ilvl_ranges(ru, single),
+                    );
+                }
+                MergedSideMode::GeneralizeNonTarget => {
+                    return format_non_target_affix_label(
+                        matches!(def.slot, AffixSlot::Suffix),
+                        def.provenance,
+                        def.is_locked(),
+                        def.is_crafted,
+                    );
+                }
+                MergedSideMode::ExplicitAlternatives {
+                    en: alt_en,
+                    ru: alt_ru,
+                } => {
+                    return (alt_en.clone(), alt_ru.clone());
+                }
+            }
+        }
+    }
+    (en.to_owned(), ru.to_owned())
+}
+
+fn build_action_signature(built: &BuiltWandGraph, act_idx: u32) -> BisimActionSig {
+    let action = &built.graph.actions[act_idx as usize];
+    let meta = &built.action_meta[act_idx as usize];
+    let (monetary_cost, trade_penalty, components) = built
+        .currency_specs
+        .get(action.currency_id.as_usize())
+        .map_or((0.0, 0.0, &[][..]), |spec| {
+            (
+                spec.monetary_cost,
+                spec.trade_penalty,
+                spec.components.as_slice(),
+            )
+        });
+    let mut comp_map: BTreeMap<CraftCurrency, f64> = BTreeMap::new();
+    for &(cur, qty) in components {
+        *comp_map.entry(cur).or_insert(0.0) += qty;
+    }
+    let components_q = comp_map
+        .into_iter()
+        .map(|(cur, qty)| (cur, quantize_f64_1e9(qty)))
+        .collect();
+    BisimActionSig {
+        action_id: meta.id.clone(),
+        name_en: meta.name_en.clone(),
+        name_ru: meta.name_ru.clone(),
+        entry_offer_id: meta.entry_offer_id.clone(),
+        monetary_cost_q: quantize_f64_1e9(monetary_cost),
+        trade_penalty_q: quantize_f64_1e9(trade_penalty),
+        currency_qty_q: quantize_f64_1e9(action.currency_qty),
+        components_q,
+    }
+}
+
+/// Computes local fixed-policy probabilistic bisimulation over the bounded subgraph reachable from
+/// candidate recovery seeds under `policy`, using full un-truncated `resolved_policy_outcomes`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn compute_local_policy_bisimulation(
+    built: &BuiltWandGraph,
+    policy: &[u32],
+    values: &[f64],
+    dist: &[u32],
+    visits: &[f64],
+    entropic_theta: Option<f64>,
+    scratch: &mut SolverScratch,
+    trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
+    full_golden_set: &HashSet<u32>,
+    direct_seed_probs: &HashMap<u32, f64>,
+    extra_golden_seeds: &[u32],
+) -> LocalBisimulation {
+    const MAX_BISIM_STATES: usize = 4096;
+
+    enum StaticTarget {
+        Local(u32),
+        Fixed(BisimTarget),
+    }
+
+    type ExactTransSig = Vec<(BisimTarget, CanonDelta, u64)>;
+
+    let is_participant = |s: u32| -> bool {
+        s >= FIRST_ITEM_STATE
+            && !built.graph.is_goal[s as usize]
+            && !full_golden_set.contains(&s)
+            && !built.preview_state_meta.contains_key(&s)
+            && policy[s as usize] != ACTION_NONE
+            && !state_is_restart_policy(built, policy, s as usize)
+    };
+
+    let mut initial_seeds: Vec<u32> = direct_seed_probs
+        .keys()
+        .copied()
+        .filter(|&s| is_participant(s))
+        .collect();
+    initial_seeds.sort_unstable();
+
+    let mut subgraph_states: Vec<u32> = Vec::new();
+    let mut in_subgraph: HashSet<u32> = HashSet::new();
+    let mut seen_neighbors: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+
+    for s in initial_seeds.into_iter().chain(
+        extra_golden_seeds
+            .iter()
+            .copied()
+            .filter(|&s| is_participant(s)),
+    ) {
+        if subgraph_states.len() >= MAX_BISIM_STATES {
+            break;
+        }
+        if in_subgraph.insert(s) {
+            subgraph_states.push(s);
+            queue.push_back(s);
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        let edges: Vec<(u32, f64)> = trans_cache
+            .entry(u)
+            .or_insert_with(|| {
+                resolved_policy_outcomes(
+                    built,
+                    u as usize,
+                    policy,
+                    values,
+                    dist,
+                    entropic_theta,
+                    scratch,
+                )
+            })
+            .clone();
+        for &(ns, p) in &edges {
+            if p <= 0.0 {
+                continue;
+            }
+            seen_neighbors.insert(ns);
+            if is_participant(ns)
+                && !in_subgraph.contains(&ns)
+                && subgraph_states.len() < MAX_BISIM_STATES
+            {
+                in_subgraph.insert(ns);
+                subgraph_states.push(ns);
+                queue.push_back(ns);
+            }
+        }
+    }
+
+    if subgraph_states.is_empty() {
+        return LocalBisimulation {
+            state_to_class: HashMap::new(),
+            classes: Vec::new(),
+            class_rep: Vec::new(),
+            seen_neighbors,
+        };
+    }
+
+    subgraph_states.sort_unstable();
+
+    // Initial partition by observable canonical item structure + semantic action signature.
+    let mut init_groups: BTreeMap<BisimInitKey, Vec<u32>> = BTreeMap::new();
+    for &s in &subgraph_states {
+        let key = built.graph.states[s as usize];
+        let init_key = BisimInitKey {
+            flags_raw: key.flags().raw(),
+            prefixes: canonical_slot_array(built, key.prefixes()),
+            suffixes: canonical_slot_array(built, key.suffixes()),
+            action: build_action_signature(built, policy[s as usize]),
+        };
+        init_groups.entry(init_key).or_default().push(s);
+    }
+
+    let mut classes: Vec<Vec<u32>> = init_groups.into_values().collect();
+    let mut state_to_class: HashMap<u32, u32> = HashMap::with_capacity(subgraph_states.len());
+    for (cid, members) in classes.iter().enumerate() {
+        for &s in members {
+            state_to_class.insert(s, cid as u32);
+        }
+    }
+
+    // Precompute static transition descriptors for each participant state so refinement iterations
+    // only remap local targets to their current class ID.
+    let mut restart_sig_ids: HashMap<BisimActionSig, u32> = HashMap::new();
+    let mut classify_fixed_target = |ns: u32,
+                                     trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
+                                     scratch: &mut SolverScratch|
+     -> BisimTarget {
+        if built.graph.is_goal[ns as usize] {
+            return BisimTarget::Goal(ns);
+        }
+        if ns == HUB_MARKET_STATE {
+            return BisimTarget::DirectHub;
+        }
+        if !full_golden_set.contains(&ns)
+            && ns != START_STATE
+            && policy[ns as usize] != ACTION_NONE
+            && state_is_restart_policy(built, policy, ns as usize)
+        {
+            let r_edges = trans_cache.entry(ns).or_insert_with(|| {
+                resolved_policy_outcomes(
+                    built,
+                    ns as usize,
+                    policy,
+                    values,
+                    dist,
+                    entropic_theta,
+                    scratch,
+                )
+            });
+            if r_edges.len() == 1
+                && r_edges[0].0 == HUB_MARKET_STATE
+                && (r_edges[0].1 - 1.0).abs() <= 1e-9
+            {
+                let sig = build_action_signature(built, policy[ns as usize]);
+                let next_id = restart_sig_ids.len() as u32;
+                let id = *restart_sig_ids.entry(sig).or_insert(next_id);
+                return BisimTarget::Restart(id);
+            }
+        }
+        BisimTarget::Singleton(ns)
+    };
+
+    let mut static_edges: HashMap<u32, Vec<(StaticTarget, CanonDelta, f64)>> =
+        HashMap::with_capacity(subgraph_states.len());
+    for &s in &subgraph_states {
+        let edges = trans_cache.get(&s).cloned().unwrap_or_default();
+        let prev_key = built.graph.states[s as usize];
+        let mut s_edges = Vec::with_capacity(edges.len());
+        for (ns, p) in edges {
+            if p <= 0.0 {
+                continue;
+            }
+            if state_to_class.contains_key(&ns) {
+                let next_key = built.graph.states[ns as usize];
+                let diff = compute_state_affix_diff(built, prev_key, next_key);
+                let mut removed: Vec<CanonAffix> = diff
+                    .removed
+                    .iter()
+                    .map(|&id| canonicalize_affix_for_bisim(built, id))
+                    .collect();
+                removed.sort_unstable();
+                let mut added: Vec<CanonAffix> = diff
+                    .added
+                    .iter()
+                    .map(|&id| canonicalize_affix_for_bisim(built, id))
+                    .collect();
+                added.sort_unstable();
+                let mut fractured: Vec<(CanonAffix, CanonAffix)> = diff
+                    .fractured
+                    .iter()
+                    .map(|&(p_id, n_id)| {
+                        (
+                            canonicalize_affix_for_bisim(built, p_id),
+                            canonicalize_affix_for_bisim(built, n_id),
+                        )
+                    })
+                    .collect();
+                fractured.sort_unstable();
+                s_edges.push((
+                    StaticTarget::Local(ns),
+                    CanonDelta::Item {
+                        next_flags_raw: next_key.flags().raw(),
+                        removed,
+                        added,
+                        fractured,
+                    },
+                    p,
+                ));
+            } else {
+                let fixed = classify_fixed_target(ns, trans_cache, scratch);
+                let delta = match fixed {
+                    BisimTarget::Goal(_) => CanonDelta::Goal,
+                    BisimTarget::DirectHub | BisimTarget::Restart(_) => CanonDelta::Restart,
+                    BisimTarget::Singleton(t_ns) => {
+                        if t_ns < FIRST_ITEM_STATE || built.preview_state_meta.contains_key(&t_ns) {
+                            CanonDelta::Special(t_ns)
+                        } else {
+                            let next_key = built.graph.states[t_ns as usize];
+                            let diff = compute_state_affix_diff(built, prev_key, next_key);
+                            let mut removed: Vec<CanonAffix> = diff
+                                .removed
+                                .iter()
+                                .map(|&id| canonicalize_affix_for_bisim(built, id))
+                                .collect();
+                            removed.sort_unstable();
+                            let mut added: Vec<CanonAffix> = diff
+                                .added
+                                .iter()
+                                .map(|&id| canonicalize_affix_for_bisim(built, id))
+                                .collect();
+                            added.sort_unstable();
+                            let mut fractured: Vec<(CanonAffix, CanonAffix)> = diff
+                                .fractured
+                                .iter()
+                                .map(|&(p_id, n_id)| {
+                                    (
+                                        canonicalize_affix_for_bisim(built, p_id),
+                                        canonicalize_affix_for_bisim(built, n_id),
+                                    )
+                                })
+                                .collect();
+                            fractured.sort_unstable();
+                            CanonDelta::Item {
+                                next_flags_raw: next_key.flags().raw(),
+                                removed,
+                                added,
+                                fractured,
+                            }
+                        }
+                    }
+                    BisimTarget::Local(_) => unreachable!(),
+                };
+                s_edges.push((StaticTarget::Fixed(fixed), delta, p));
+            }
+        }
+        static_edges.insert(s, s_edges);
+    }
+
+    // Iterative partition refinement to fixed point.
+    loop {
+        let mut new_classes: Vec<Vec<u32>> = Vec::with_capacity(classes.len());
+        for members in &classes {
+            if members.len() <= 1 {
+                new_classes.push(members.clone());
+                continue;
+            }
+            let mut by_sig: BTreeMap<ExactTransSig, Vec<u32>> = BTreeMap::new();
+            for &s in members {
+                let mut bucket_terms: BTreeMap<(BisimTarget, CanonDelta), Vec<f64>> =
+                    BTreeMap::new();
+                if let Some(edges) = static_edges.get(&s) {
+                    for (tgt, delta, p) in edges {
+                        if *p <= 0.0 {
+                            continue;
+                        }
+                        let resolved_tgt = match *tgt {
+                            StaticTarget::Local(ns) => BisimTarget::Local(state_to_class[&ns]),
+                            StaticTarget::Fixed(ft) => ft,
+                        };
+                        bucket_terms
+                            .entry((resolved_tgt, delta.clone()))
+                            .or_default()
+                            .push(*p);
+                    }
+                }
+                let mut sig: ExactTransSig = Vec::with_capacity(bucket_terms.len());
+                for ((resolved_tgt, delta), mut terms) in bucket_terms {
+                    if terms.len() > 1 {
+                        terms.sort_unstable_by(f64::total_cmp);
+                    }
+                    let sum: f64 = terms.into_iter().sum();
+                    let sum = if sum == 0.0 { 0.0 } else { sum };
+                    if sum > 0.0 {
+                        sig.push((resolved_tgt, delta, sum.to_bits()));
+                    }
+                }
+                by_sig.entry(sig).or_default().push(s);
+            }
+            for mut cl_members in by_sig.into_values() {
+                cl_members.sort_unstable();
+                new_classes.push(cl_members);
+            }
+        }
+        if new_classes.len() == classes.len() {
+            break;
+        }
+        classes = new_classes;
+        state_to_class.clear();
+        for (cid, members) in classes.iter().enumerate() {
+            for &s in members {
+                state_to_class.insert(s, cid as u32);
+            }
+        }
+    }
+
+    // Choose a deterministic canonical representative for each class (preferring direct Golden
+    // seeds, then highest visits, then highest direct Golden edge prob, then smallest state_id).
+    let mut class_rep: Vec<u32> = Vec::with_capacity(classes.len());
+    for members in &classes {
+        let has_direct_seed = members.iter().any(|s| direct_seed_probs.contains_key(s));
+        let mut best = members[0];
+        for &s in members.iter().skip(1) {
+            let s_direct = direct_seed_probs.contains_key(&s);
+            let b_direct = direct_seed_probs.contains_key(&best);
+            if has_direct_seed && s_direct != b_direct {
+                if s_direct {
+                    best = s;
+                }
+                continue;
+            }
+            let cmp = visits[s as usize]
+                .total_cmp(&visits[best as usize])
+                .then_with(|| {
+                    direct_seed_probs
+                        .get(&s)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .total_cmp(&direct_seed_probs.get(&best).copied().unwrap_or(0.0))
+                })
+                .then_with(|| best.cmp(&s));
+            if cmp.is_gt() {
+                best = s;
+            }
+        }
+        class_rep.push(best);
+    }
+
+    LocalBisimulation {
+        state_to_class,
+        classes,
+        class_rep,
+        seen_neighbors,
+    }
+}
+
+fn join_distinct_labels_capped(mut pairs: Vec<(String, String)>) -> (String, String) {
+    const MAX_JOINED: usize = 4;
+    pairs.sort_unstable();
+    pairs.dedup();
+    let total = pairs.len();
+    let shown = total.min(MAX_JOINED);
+    let mut en = pairs[..shown]
+        .iter()
+        .map(|(e, _)| e.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let mut ru = pairs[..shown]
+        .iter()
+        .map(|(_, r)| r.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if total > MAX_JOINED {
+        let extra = total - MAX_JOINED;
+        let _ = std::fmt::Write::write_fmt(&mut en, format_args!(" (+{extra} more)"));
+        let _ = std::fmt::Write::write_fmt(&mut ru, format_args!(" (+{extra} ещё)"));
+    }
+    (en, ru)
+}
+
+fn join_distinct_member_summaries(built: &BuiltWandGraph, members: &[u32]) -> (String, String) {
+    let pairs: Vec<(String, String)> = members
+        .iter()
+        .map(|&m| describe_built_state(built, m))
+        .collect();
+    join_distinct_labels_capped(pairs)
+}
+
+fn build_canon_explicit_alternatives(
+    built: &BuiltWandGraph,
+    members: &[u32],
+    target_canon: CanonAffix,
+    preserve_ilvl: bool,
+) -> (String, String) {
+    let is_suffix = matches!(
+        target_canon,
+        CanonAffix::NonTarget {
+            slot_is_suffix: true,
+            ..
+        }
+    );
+    let mut groups: BTreeMap<(String, String), (String, String, Vec<u8>)> = BTreeMap::new();
+    for &m in members {
+        let key = built.graph.states[m as usize];
+        let slots = if is_suffix {
+            key.suffixes()
+        } else {
+            key.prefixes()
+        };
+        for id in slots {
+            if !id.is_empty()
+                && canonicalize_affix_for_bisim(built, id) == target_canon
+                && let Some((en, ru)) = built.affix_labels.get(id.as_usize())
+            {
+                let stripped_en = strip_junk_ilvl_suffix(en);
+                let stripped_ru = strip_junk_ilvl_suffix(ru);
+                let entry = groups
+                    .entry((stripped_en, stripped_ru))
+                    .or_insert_with(|| (en.clone(), ru.clone(), Vec::new()));
+                if preserve_ilvl {
+                    let lvls = extract_junk_ilvls(en);
+                    if !lvls.is_empty() {
+                        if !entry.0.contains(" (ilvl ") {
+                            entry.0.clone_from(en);
+                            entry.1.clone_from(ru);
+                        }
+                        entry.2.extend(lvls);
+                    }
+                }
+            }
+        }
+    }
+    let pairs: Vec<(String, String)> = groups
+        .into_iter()
+        .map(
+            |((stripped_en, stripped_ru), (sample_en, sample_ru, mut ilvls))| {
+                if preserve_ilvl && !ilvls.is_empty() {
+                    ilvls.sort_unstable();
+                    ilvls.dedup();
+                    let single = std::slice::from_ref(&ilvls);
+                    (
+                        format_ilvl_ranges(&sample_en, single),
+                        format_ilvl_ranges(&sample_ru, single),
+                    )
+                } else {
+                    (stripped_en, stripped_ru)
+                }
+            },
+        )
+        .collect();
+    join_distinct_labels_capped(pairs)
+}
+
+/// Builds canonicalized display metadata (`summary_en/ru`, per-`CanonAffix` formatting modes, and
+/// unique summed `expected_visits`) for a merged recovery equivalence class (`members.len() > 1`).
+#[allow(clippy::too_many_lines)]
+fn build_merged_class_info(
+    built: &BuiltWandGraph,
+    visits: &[f64],
+    rep: u32,
+    members: &[u32],
+    sibling_check_pool: &HashSet<u32>,
+) -> MergedRecoveryClassInfo {
+    struct CanonAffixStats {
+        count_in_item: usize,
+        stripped_labels: HashSet<String>,
+        has_ilvl: bool,
+        ilvl_vals: Vec<u8>,
+    }
+
+    let expected_visits: f64 = members.iter().map(|&m| visits[m as usize]).sum();
+    let member_set: HashSet<u32> = members.iter().copied().collect();
+    let rep_key = built.graph.states[rep as usize];
+    let rep_prefixes = rep_key.prefixes();
+    let rep_suffixes = rep_key.suffixes();
+    let rep_prefix_count = rep_prefixes.iter().filter(|id| !id.is_empty()).count();
+    let rep_suffix_count = rep_suffixes.iter().filter(|id| !id.is_empty()).count();
+
+    let (rep_en, rep_ru) = describe_built_state(built, rep);
+    let rep_stripped_en = strip_junk_ilvl_suffix(&rep_en);
+    let rep_stripped_ru = strip_junk_ilvl_suffix(&rep_ru);
+
+    let mut canon_stats: BTreeMap<CanonAffix, CanonAffixStats> = BTreeMap::new();
+    for id in rep_prefixes.into_iter().chain(rep_suffixes) {
+        if !id.is_empty() {
+            let canon = canonicalize_affix_for_bisim(built, id);
+            if matches!(canon, CanonAffix::NonTarget { .. }) {
+                canon_stats
+                    .entry(canon)
+                    .or_insert_with(|| CanonAffixStats {
+                        count_in_item: 0,
+                        stripped_labels: HashSet::new(),
+                        has_ilvl: false,
+                        ilvl_vals: Vec::new(),
+                    })
+                    .count_in_item += 1;
+            }
+        }
+    }
+
+    let mut all_same_stripped_summary = true;
+    let mut member_stripped_ru_set: HashSet<String> = HashSet::with_capacity(members.len());
+    member_stripped_ru_set.insert(rep_stripped_ru.clone());
+    let mut member_ilvl_slots: Vec<Vec<u8>> = extract_junk_ilvls(&rep_ru)
+        .into_iter()
+        .map(|v| vec![v])
+        .collect();
+    let mut member_ilvl_slots_valid = true;
+
+    for &m in members {
+        let key = built.graph.states[m as usize];
+        for id in key.prefixes().into_iter().chain(key.suffixes()) {
+            if !id.is_empty() {
+                let canon = canonicalize_affix_for_bisim(built, id);
+                if let Some(st) = canon_stats.get_mut(&canon)
+                    && let Some((en, _)) = built.affix_labels.get(id.as_usize())
+                {
+                    st.stripped_labels.insert(strip_junk_ilvl_suffix(en));
+                    let lvls = extract_junk_ilvls(en);
+                    if !lvls.is_empty() {
+                        st.has_ilvl = true;
+                        st.ilvl_vals.extend(lvls);
+                    }
+                }
+            }
+        }
+        if m != rep {
+            let (m_en, m_ru) = describe_built_state(built, m);
+            let m_stripped_ru = strip_junk_ilvl_suffix(&m_ru);
+            if strip_junk_ilvl_suffix(&m_en) != rep_stripped_en || m_stripped_ru != rep_stripped_ru
+            {
+                all_same_stripped_summary = false;
+            }
+            member_stripped_ru_set.insert(m_stripped_ru);
+            let lvls = extract_junk_ilvls(&m_ru);
+            if member_ilvl_slots_valid && lvls.len() == member_ilvl_slots.len() {
+                for (slot, lvl) in member_ilvl_slots.iter_mut().zip(lvls) {
+                    slot.push(lvl);
+                }
+            } else {
+                member_ilvl_slots_valid = false;
+            }
+        }
+    }
+
+    for st in canon_stats.values_mut() {
+        st.ilvl_vals.sort_unstable();
+        st.ilvl_vals.dedup();
+    }
+
+    let rep_canon_prefixes = canonical_slot_array(built, rep_prefixes);
+    let rep_canon_suffixes = canonical_slot_array(built, rep_suffixes);
+
+    let mut has_conflicting_ilvl_sibling = false;
+    let mut has_conflicting_non_target_sibling = false;
+    for &other in sibling_check_pool {
+        if member_set.contains(&other)
+            || other < FIRST_ITEM_STATE
+            || built.graph.is_goal[other as usize]
+            || built.preview_state_meta.contains_key(&other)
+        {
+            continue;
+        }
+        let ok = built.graph.states[other as usize];
+        if ok.flags().raw() != rep_key.flags().raw() {
+            continue;
+        }
+        let other_prefix_count = ok.prefixes().iter().filter(|id| !id.is_empty()).count();
+        let other_suffix_count = ok.suffixes().iter().filter(|id| !id.is_empty()).count();
+        if other_prefix_count != rep_prefix_count || other_suffix_count != rep_suffix_count {
+            continue;
+        }
+        let (_, other_ru) = describe_built_state(built, other);
+        if member_stripped_ru_set.contains(&strip_junk_ilvl_suffix(&other_ru)) {
+            has_conflicting_ilvl_sibling = true;
+            has_conflicting_non_target_sibling = true;
+            break;
+        }
+        if !has_conflicting_non_target_sibling
+            && canonical_slot_array(built, ok.prefixes()) == rep_canon_prefixes
+            && canonical_slot_array(built, ok.suffixes()) == rep_canon_suffixes
+        {
+            has_conflicting_non_target_sibling = true;
+        }
+    }
+
+    let mut canon_modes: Vec<(CanonAffix, MergedSideMode)> = canon_stats
+        .iter()
+        .map(|(&canon, st)| {
+            let mode = if st.stripped_labels.len() > 1 {
+                if has_conflicting_non_target_sibling {
+                    let (en, ru) = build_canon_explicit_alternatives(
+                        built,
+                        members,
+                        canon,
+                        has_conflicting_ilvl_sibling,
+                    );
+                    MergedSideMode::ExplicitAlternatives { en, ru }
+                } else {
+                    MergedSideMode::GeneralizeNonTarget
+                }
+            } else {
+                MergedSideMode::KeepExact
+            };
+            (canon, mode)
+        })
+        .collect();
+
+    let any_multi_label = canon_modes.iter().any(|(_, m)| {
+        matches!(
+            m,
+            MergedSideMode::GeneralizeNonTarget | MergedSideMode::ExplicitAlternatives { .. }
+        )
+    });
+
+    if all_same_stripped_summary && !any_multi_label {
+        if !has_conflicting_ilvl_sibling {
+            for (canon, mode) in &mut canon_modes {
+                if canon_stats[canon].has_ilvl {
+                    *mode = MergedSideMode::StripIlvl;
+                }
+            }
+            return MergedRecoveryClassInfo {
+                expected_visits,
+                summary_en: rep_stripped_en,
+                summary_ru: rep_stripped_ru,
+                canon_modes,
+            };
+        }
+        if member_ilvl_slots_valid && !member_ilvl_slots.is_empty() {
+            for slot in &mut member_ilvl_slots {
+                slot.sort_unstable();
+                slot.dedup();
+            }
+            let varying_slots = member_ilvl_slots.iter().filter(|s| s.len() > 1).count();
+            if varying_slots <= 1 {
+                for (canon, mode) in &mut canon_modes {
+                    let st = &canon_stats[canon];
+                    if st.has_ilvl && !st.ilvl_vals.is_empty() {
+                        *mode = if st.count_in_item == 1 {
+                            MergedSideMode::IlvlRuns(st.ilvl_vals.clone())
+                        } else {
+                            let (en, ru) =
+                                build_canon_explicit_alternatives(built, members, *canon, true);
+                            MergedSideMode::ExplicitAlternatives { en, ru }
+                        };
+                    }
+                }
+                return MergedRecoveryClassInfo {
+                    expected_visits,
+                    summary_en: format_ilvl_ranges(&rep_en, &member_ilvl_slots),
+                    summary_ru: format_ilvl_ranges(&rep_ru, &member_ilvl_slots),
+                    canon_modes,
+                };
+            }
+        }
+        for (canon, mode) in &mut canon_modes {
+            let st = &canon_stats[canon];
+            if st.has_ilvl && !st.ilvl_vals.is_empty() {
+                let (en, ru) = build_canon_explicit_alternatives(built, members, *canon, true);
+                *mode = MergedSideMode::ExplicitAlternatives { en, ru };
+            }
+        }
+        let (summary_en, summary_ru) = join_distinct_member_summaries(built, members);
+        return MergedRecoveryClassInfo {
+            expected_visits,
+            summary_en,
+            summary_ru,
+            canon_modes,
+        };
+    }
+
+    // Mixed non-target affixes (e.g. Junk Suffix + T3 Cast Speed (below goal)):
+    // strip ilvl on any non-generalized junk canon when no sibling conflicts.
+    for (canon, mode) in &mut canon_modes {
+        let st = &canon_stats[canon];
+        if !matches!(
+            mode,
+            MergedSideMode::GeneralizeNonTarget | MergedSideMode::ExplicitAlternatives { .. }
+        ) && st.has_ilvl
+        {
+            *mode = if has_conflicting_ilvl_sibling && !st.ilvl_vals.is_empty() {
+                if st.count_in_item == 1 {
+                    MergedSideMode::IlvlRuns(st.ilvl_vals.clone())
+                } else {
+                    let (en, ru) = build_canon_explicit_alternatives(built, members, *canon, true);
+                    MergedSideMode::ExplicitAlternatives { en, ru }
+                }
+            } else if !has_conflicting_ilvl_sibling {
+                MergedSideMode::StripIlvl
+            } else {
+                MergedSideMode::KeepExact
+            };
+        }
+    }
+
+    let mut varying_canon_count = 0usize;
+    let mut any_multi_slot_varying = false;
+    for st in canon_stats.values() {
+        let varies = st.stripped_labels.len() > 1 || (st.has_ilvl && st.ilvl_vals.len() > 1);
+        if varies {
+            varying_canon_count += 1;
+            if st.count_in_item > 1 {
+                any_multi_slot_varying = true;
+            }
+        }
+    }
+    if has_conflicting_non_target_sibling && (varying_canon_count > 1 || any_multi_slot_varying) {
+        let (summary_en, summary_ru) = join_distinct_member_summaries(built, members);
+        return MergedRecoveryClassInfo {
+            expected_visits,
+            summary_en,
+            summary_ru,
+            canon_modes,
+        };
+    }
+
+    let tmp_info = MergedRecoveryClassInfo {
+        expected_visits,
+        summary_en: String::new(),
+        summary_ru: String::new(),
+        canon_modes: canon_modes.clone(),
+    };
+    let (rar_en, rar_ru) = match rep_key.flags().rarity() {
+        Rarity::Normal => ("Normal", "Обычный"),
+        Rarity::Magic => ("Magic", "Волшебный"),
+        Rarity::Rare => ("Rare", "Редкий"),
+        Rarity::Unique => ("Unique", "Уникальный"),
+    };
+    let mut en_mods: Vec<String> = Vec::new();
+    let mut ru_mods: Vec<String> = Vec::new();
+    for id in [
+        rep_prefixes[0],
+        rep_prefixes[1],
+        rep_prefixes[2],
+        rep_suffixes[0],
+        rep_suffixes[1],
+        rep_suffixes[2],
+    ] {
+        if !id.is_empty() {
+            let (e, r) = format_affix_with_merged_info(built, id, Some(&tmp_info));
+            en_mods.push(e);
+            ru_mods.push(r);
+        }
+    }
+    let astrid_en = if rep_key.is_astrid_socketed() {
+        " [Astrid]"
+    } else {
+        ""
+    };
+    let astrid_ru = if rep_key.is_astrid_socketed() {
+        " [Астрид]"
+    } else {
+        ""
+    };
+    let (summary_en, summary_ru) = if en_mods.is_empty() {
+        (
+            format!("{rar_en} Item (0 mods){astrid_en}"),
+            format!("{rar_ru} предмет (0 модов){astrid_ru}"),
+        )
+    } else {
+        (
+            format!("{rar_en} [{}]{astrid_en}", en_mods.join(", ")),
+            format!("{rar_ru} [{}]{astrid_ru}", ru_mods.join(", ")),
+        )
+    };
+    MergedRecoveryClassInfo {
+        expected_visits,
+        summary_en,
+        summary_ru,
+        canon_modes,
+    }
 }
 
 /// Finds the highest-probability (minimum `∑ -ln(P)`) simple non-restart path from `seed` to any
-/// state in `targets` under `policy`, bounded by `max_hops` and `max_expansions`.
+/// state in `targets` under `policy`, operating over bisimulation equivalence-class nodes so
+/// outgoing probabilities into the same equivalence class are summed before relaxation.
 ///
-/// Uses `(state_id, hops)` Dijkstra state so a slightly less probable shorter path that still fits
+/// Uses `(node_id, hops)` Dijkstra state so a slightly less probable shorter path that still fits
 /// within `max_hops` is never shadowed by a longer higher-probability path that exceeds `max_hops`.
 /// Returns `Some((chain, terminal_target))` where `chain = [seed, ...]` excludes `terminal_target`
 /// and every node in `chain` is outside `included_states`.
@@ -22968,6 +24610,7 @@ fn find_recovery_chain(
     entropic_theta: Option<f64>,
     scratch: &mut SolverScratch,
     trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
+    bisim: &LocalBisimulation,
     seed: u32,
     targets: &std::collections::HashSet<u32>,
     included_states: &std::collections::HashSet<u32>,
@@ -23028,7 +24671,7 @@ fn find_recovery_chain(
             continue;
         }
 
-        let edges: &[(u32, f64)] = trans_cache.entry(u).or_insert_with(|| {
+        let raw_edges: &[(u32, f64)] = trans_cache.entry(u).or_insert_with(|| {
             resolved_policy_outcomes(
                 built,
                 u as usize,
@@ -23040,9 +24683,17 @@ fn find_recovery_chain(
             )
         });
 
+        let mut class_edges: BTreeMap<u32, f64> = BTreeMap::new();
+        for &(raw_ns, p) in raw_edges {
+            if p > 0.0 {
+                let c_ns = bisim.canonical_node(raw_ns);
+                *class_edges.entry(c_ns).or_insert(0.0) += p;
+            }
+        }
+
         let next_hops = hops + 1;
-        for &(ns, p) in edges {
-            if p <= 1e-12 || ns == seed || ns == START_STATE || ns == HUB_MARKET_STATE {
+        for (ns, p) in class_edges {
+            if p <= 0.0 || ns == seed || ns == u || ns == START_STATE || ns == HUB_MARKET_STATE {
                 continue;
             }
             let is_target = targets.contains(&ns);
@@ -23110,6 +24761,8 @@ fn build_single_plan_step(
     scratch: &mut SolverScratch,
     trans_cache: &mut HashMap<u32, Vec<(u32, f64)>>,
     step_map: &HashMap<u32, usize>,
+    recovery_aliases: &HashMap<u32, u32>,
+    merged_classes: &HashMap<u32, MergedRecoveryClassInfo>,
     primary_step_state: u32,
     start_is_enter_market: bool,
     s_u32: u32,
@@ -23117,7 +24770,17 @@ fn build_single_plan_step(
     is_recovery: bool,
     preferred_next: Option<u32>,
     pinned_targets: Option<&std::collections::HashSet<u32>>,
+    visible_raw_members: Option<&mut Vec<(u32, f64)>>,
 ) -> Option<PlanStep> {
+    struct DisplayGroup {
+        has_goal: bool,
+        has_preferred: bool,
+        is_pinned_or_displayed: bool,
+        group_prob: f64,
+        first_idx: usize,
+        members: Vec<(BranchSummary, Vec<(u32, f64)>)>,
+    }
+
     let s = s_u32 as usize;
     let act_idx = policy[s];
     if act_idx == ACTION_NONE {
@@ -23125,8 +24788,11 @@ fn build_single_plan_step(
     }
     let action = &built.graph.actions[act_idx as usize];
     let meta = &built.action_meta[act_idx as usize];
+    let src_merged = merged_classes.get(&s_u32);
     let (state_en, state_ru) = if s_u32 == primary_step_state && start_is_enter_market {
         ("Start".to_owned(), "Старт".to_owned())
+    } else if let Some(info) = src_merged {
+        (info.summary_en.clone(), info.summary_ru.clone())
     } else {
         describe_built_state(built, s_u32)
     };
@@ -23161,7 +24827,7 @@ fn build_single_plan_step(
     };
 
     let step_is_restart = state_is_restart_policy(built, policy, s);
-    let mut continuing: Vec<BranchSummary> = Vec::new();
+    let mut continuing: Vec<(BranchSummary, Vec<(u32, f64)>)> = Vec::new();
     let mut restart_stripped_ru: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut restart_prob = 0.0f64;
@@ -23169,31 +24835,52 @@ fn build_single_plan_step(
 
     if step_is_restart {
         for (ns, prob) in edges {
-            let (en, ru) = describe_built_state(built, ns);
-            let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
+            if prob <= 0.0 {
+                continue;
+            }
+            let target = recovery_aliases.get(&ns).copied().unwrap_or(ns);
+            let dst_merged = if src_merged.is_some() {
+                merged_classes.get(&target)
+            } else {
+                None
+            };
+            let (en, ru) = if let Some(dst_info) = dst_merged {
+                (dst_info.summary_en.clone(), dst_info.summary_ru.clone())
+            } else {
+                describe_built_state(built, ns)
+            };
+            let (diff_en, diff_ru) =
+                describe_state_diff_with_merged(built, s_u32, ns, src_merged, dst_merged);
             let is_goal = built.graph.is_goal[ns as usize];
             let is_restart = ns == HUB_MARKET_STATE;
             let (next_action_id, next_action_en, next_action_ru) =
-                next_action_fields(ns, is_goal, is_restart);
-            continuing.push(BranchSummary {
-                next_state_id: ns,
-                probability: prob,
-                is_goal,
-                is_restart,
-                summary_en: en,
-                summary_ru: ru,
-                diff_en,
-                diff_ru,
-                next_action_id,
-                next_action_en,
-                next_action_ru,
-            });
+                next_action_fields(target, is_goal, is_restart);
+            continuing.push((
+                BranchSummary {
+                    next_state_id: target,
+                    probability: prob,
+                    is_goal,
+                    is_restart,
+                    summary_en: en,
+                    summary_ru: ru,
+                    diff_en,
+                    diff_ru,
+                    next_action_id,
+                    next_action_en,
+                    next_action_ru,
+                },
+                vec![(ns, prob)],
+            ));
         }
     } else {
         for (ns, prob) in edges {
+            if prob <= 0.0 {
+                continue;
+            }
+            let target = recovery_aliases.get(&ns).copied().unwrap_or(ns);
             let is_goal = built.graph.is_goal[ns as usize];
             let lands_in_restart = !is_goal
-                && Some(ns) != preferred_next
+                && Some(target) != preferred_next
                 && ((ns == HUB_MARKET_STATE && s_u32 != START_STATE && s_u32 != HUB_MARKET_STATE)
                     || (s_u32 != START_STATE
                         && state_is_restart_policy(built, policy, ns as usize)));
@@ -23214,54 +24901,144 @@ fn build_single_plan_step(
                 }
                 continue;
             }
-            let (en, ru) = describe_built_state(built, ns);
-            let (diff_en, diff_ru) = describe_state_diff(built, s_u32, ns);
+            let dst_merged = if src_merged.is_some() {
+                merged_classes.get(&target)
+            } else {
+                None
+            };
+            let (en, ru) = if let Some(dst_info) = dst_merged {
+                (dst_info.summary_en.clone(), dst_info.summary_ru.clone())
+            } else {
+                describe_built_state(built, ns)
+            };
+            let (diff_en, diff_ru) =
+                describe_state_diff_with_merged(built, s_u32, ns, src_merged, dst_merged);
             let (next_action_id, next_action_en, next_action_ru) =
-                next_action_fields(ns, is_goal, false);
-            continuing.push(BranchSummary {
-                next_state_id: ns,
-                probability: prob,
-                is_goal,
-                is_restart: false,
-                summary_en: en,
-                summary_ru: ru,
-                diff_en,
-                diff_ru,
-                next_action_id,
-                next_action_en,
-                next_action_ru,
-            });
+                next_action_fields(target, is_goal, false);
+            continuing.push((
+                BranchSummary {
+                    next_state_id: target,
+                    probability: prob,
+                    is_goal,
+                    is_restart: false,
+                    summary_en: en,
+                    summary_ru: ru,
+                    diff_en,
+                    diff_ru,
+                    next_action_id,
+                    next_action_en,
+                    next_action_ru,
+                },
+                vec![(ns, prob)],
+            ));
         }
     }
 
-    let mut continuing = merge_identical_outcome_branches(
+    let continuing = merge_identical_outcome_branches_with_members(
         continuing,
         step_map,
         preferred_next,
         &restart_stripped_ru,
+        src_merged.map(|_| merged_classes),
+    );
+    let continuing = merge_symmetric_junk_cleanup_branches_with_members(
+        continuing,
+        step_map,
+        preferred_next,
+        pinned_targets,
     );
 
-    let is_pinned = |ns: u32| -> bool { pinned_targets.is_some_and(|set| set.contains(&ns)) };
+    // Group branches targeting the same displayed/pinned step into ONE display slot before
+    // truncation so sibling branches aliasing to the same recovery card (e.g. Junk Suffix 52.5%
+    // + T3 Cast Speed 2.9% -> R1) are kept or dropped atomically with their full combined mass.
+    let mut groups: Vec<DisplayGroup> = Vec::with_capacity(continuing.len());
+    let mut shared_group_idx: HashMap<u32, usize> = HashMap::new();
+    for (idx, (br, raw)) in continuing.into_iter().enumerate() {
+        let member_preferred = Some(br.next_state_id) == preferred_next;
+        let member_pinned = pinned_targets.is_some_and(|set| set.contains(&br.next_state_id));
+        let member_in_step_map = step_map.contains_key(&br.next_state_id);
+        let member_pinned_or_displayed = member_pinned || member_in_step_map;
+        let is_shared_target = !br.is_goal && !br.is_restart && member_pinned_or_displayed;
+        if is_shared_target {
+            if let Some(&g_idx) = shared_group_idx.get(&br.next_state_id) {
+                let g = &mut groups[g_idx];
+                g.has_goal |= br.is_goal;
+                g.has_preferred |= member_preferred;
+                g.is_pinned_or_displayed |= member_pinned_or_displayed;
+                g.group_prob += br.probability;
+                g.members.push((br, raw));
+                continue;
+            }
+            let g_idx = groups.len();
+            shared_group_idx.insert(br.next_state_id, g_idx);
+            groups.push(DisplayGroup {
+                has_goal: br.is_goal,
+                has_preferred: member_preferred,
+                is_pinned_or_displayed: member_pinned_or_displayed,
+                group_prob: br.probability,
+                first_idx: idx,
+                members: vec![(br, raw)],
+            });
+        } else {
+            groups.push(DisplayGroup {
+                has_goal: br.is_goal,
+                has_preferred: member_preferred,
+                is_pinned_or_displayed: member_pinned_or_displayed,
+                group_prob: br.probability,
+                first_idx: idx,
+                members: vec![(br, raw)],
+            });
+        }
+    }
 
-    continuing.sort_unstable_by(|a, b| {
-        b.is_goal
-            .cmp(&a.is_goal)
-            .then_with(|| {
-                (Some(b.next_state_id) == preferred_next)
-                    .cmp(&(Some(a.next_state_id) == preferred_next))
-            })
-            .then_with(|| is_pinned(b.next_state_id).cmp(&is_pinned(a.next_state_id)))
-            .then_with(|| b.probability.total_cmp(&a.probability))
+    // Apply the 1e-12 display threshold only after alias/group aggregation and only to
+    // non-essential unpinned branches, so rare Golden/preferred/pinned/displayed links survive.
+    groups.retain(|g| {
+        g.has_goal || g.has_preferred || g.is_pinned_or_displayed || g.group_prob > 1e-12
+    });
+
+    groups.sort_unstable_by(|a, b| {
+        b.has_goal
+            .cmp(&a.has_goal)
+            .then_with(|| b.has_preferred.cmp(&a.has_preferred))
+            .then_with(|| b.is_pinned_or_displayed.cmp(&a.is_pinned_or_displayed))
+            .then_with(|| b.group_prob.total_cmp(&a.group_prob))
+            .then_with(|| a.first_idx.cmp(&b.first_idx))
     });
     let base_max_continuing = if restart_prob > 1e-6 { 4 } else { 5 };
-    let pinned_count = continuing
+    let essential_group_count = groups
         .iter()
-        .filter(|b| {
-            b.is_goal || Some(b.next_state_id) == preferred_next || is_pinned(b.next_state_id)
-        })
+        .filter(|g| g.has_goal || g.has_preferred || g.is_pinned_or_displayed)
         .count();
-    let max_continuing = base_max_continuing.max(pinned_count);
-    continuing.truncate(max_continuing);
+    let max_continuing = base_max_continuing.max(essential_group_count);
+    groups.truncate(max_continuing);
+
+    let mut continuing: Vec<BranchSummary> = Vec::with_capacity(groups.len());
+    let mut visible_raw_out = visible_raw_members;
+    for mut g in groups {
+        if g.members.len() > 1 {
+            g.members.sort_unstable_by(|a, b| {
+                b.0.is_goal
+                    .cmp(&a.0.is_goal)
+                    .then_with(|| {
+                        (Some(b.0.next_state_id) == preferred_next)
+                            .cmp(&(Some(a.0.next_state_id) == preferred_next))
+                    })
+                    .then_with(|| b.0.probability.total_cmp(&a.0.probability))
+                    .then_with(|| a.0.next_state_id.cmp(&b.0.next_state_id))
+                    .then_with(|| a.0.summary_en.cmp(&b.0.summary_en))
+            });
+        }
+        for (br, raw) in g.members {
+            if let Some(out_raw) = visible_raw_out.as_deref_mut()
+                && !br.is_goal
+                && !br.is_restart
+            {
+                out_raw.extend_from_slice(&raw);
+            }
+            continuing.push(br);
+        }
+    }
     if restart_prob > 1e-6 {
         let (en, ru, d_en, d_ru) = if any_salvage_miss {
             (
@@ -23338,6 +25115,15 @@ fn extract_plan_steps(
     const MAX_RECOVERY_CHAINS: usize = 3;
     const MAX_RECOVERY_CHAIN_HOPS: u8 = 5;
     const MAX_RECOVERY_DIJKSTRA_POPS: usize = 4096;
+
+    struct CandidateClass {
+        rep_sid: u32,
+        min_g_idx: usize,
+        expected_visits: f64,
+        max_entry_prob: f64,
+        rep_value: f64,
+        min_state_id: u32,
+    }
 
     let n = built.graph.num_states();
     // Hide the internal 0-cost `START -> HUB_MARKET` routing hop (`enter_market`) so Step 1
@@ -23458,15 +25244,19 @@ fn extract_plan_steps(
     let mut next_step_ordinal = golden_path.len() + 1;
 
     // 1. Build all Golden Path steps first so recovery seeds are harvested strictly from the real
-    //    merged & visible outgoing branches (guaranteeing every recovery node has an incoming edge
-    //    whose `next_state_id` matches the seed).
+    //    merged & visible outgoing branches (preserving ALL underlying raw `next_state_id`s inside
+    //    merged ilvl/cleanup groups, not only `rep.next_state_id`).
     let mut steps: Vec<PlanStep> = Vec::with_capacity(max_steps);
     let mut included_states: std::collections::HashSet<u32> =
         std::collections::HashSet::with_capacity(max_steps);
     let mut displayed_golden_ids: Vec<u32> = Vec::with_capacity(golden_path.len());
     let mut golden_idx_map: HashMap<u32, usize> = HashMap::with_capacity(golden_path.len());
+    let empty_aliases: HashMap<u32, u32> = HashMap::new();
+    let empty_merged: HashMap<u32, MergedRecoveryClassInfo> = HashMap::new();
+    let mut golden_visible_raw: Vec<Vec<(u32, f64)>> = Vec::with_capacity(golden_path.len());
 
     for &sid in &golden_path {
+        let mut raw_members = Vec::new();
         if let Some(step) = build_single_plan_step(
             built,
             policy,
@@ -23476,6 +25266,8 @@ fn extract_plan_steps(
             scratch,
             &mut trans_cache,
             &known_step_map,
+            &empty_aliases,
+            &empty_merged,
             primary_step_state,
             start_is_enter_market,
             sid,
@@ -23483,22 +25275,24 @@ fn extract_plan_steps(
             false,
             golden_next.get(&sid).copied(),
             None,
+            Some(&mut raw_members),
         ) {
             golden_idx_map.insert(sid, displayed_golden_ids.len());
             included_states.insert(sid);
             displayed_golden_ids.push(sid);
+            golden_visible_raw.push(raw_members);
             steps.push(step);
         }
     }
 
-    // 2. Harvest recovery seed candidates directly from visible Golden Path branches.
-    let mut seed_candidates_map: HashMap<u32, (usize, f64, f64, f64)> = HashMap::new();
-    for (g_idx, step) in steps.iter().enumerate() {
-        for br in &step.branches {
-            if br.is_goal || br.is_restart {
-                continue;
-            }
-            let seed = br.next_state_id;
+    // 2. Harvest ALL raw non-golden recovery seed candidates from visible Pass-1 Golden branches
+    //    and compute local fixed-policy probabilistic bisimulation before `MAX_RECOVERY_CHAINS`.
+    let mut direct_seed_max_prob: HashMap<u32, f64> = HashMap::new();
+    let mut golden_raw_candidates: Vec<Vec<(u32, f64)>> =
+        Vec::with_capacity(golden_visible_raw.len());
+    for raw_list in &golden_visible_raw {
+        let mut filtered = Vec::new();
+        for &(seed, prob) in raw_list {
             if seed == GOAL_STATE
                 || seed == START_STATE
                 || seed == HUB_MARKET_STATE
@@ -23506,50 +25300,154 @@ fn extract_plan_steps(
                 || full_golden_set.contains(&seed)
                 || state_is_restart_policy(built, policy, seed as usize)
                 || policy[seed as usize] == ACTION_NONE
-                || visits[seed as usize] <= 1e-6
             {
                 continue;
             }
-            let v_seed = visits[seed as usize];
-            let val_seed = values[seed as usize];
-            seed_candidates_map
+            direct_seed_max_prob
                 .entry(seed)
-                .and_modify(|(min_g, _, max_p, _)| {
-                    if g_idx < *min_g {
-                        *min_g = g_idx;
-                    }
-                    if br.probability > *max_p {
-                        *max_p = br.probability;
+                .and_modify(|max_p| {
+                    if prob > *max_p {
+                        *max_p = prob;
                     }
                 })
-                .or_insert((g_idx, v_seed, br.probability, val_seed));
+                .or_insert(prob);
+            filtered.push((seed, prob));
+        }
+        golden_raw_candidates.push(filtered);
+    }
+
+    // Also seed bisimulation with remaining non-golden continuing edges from displayed Golden
+    // steps that were truncated in Pass 1 (e.g. a 2.9% T3 below-goal branch bisimilar to a 52.5%
+    // Junk Suffix recovery card), while keeping `seed_candidates` anchored to Pass-1 visible seeds.
+    let mut extra_golden_seeds: Vec<u32> = Vec::new();
+    for &gid in &displayed_golden_ids {
+        if let Some(edges) = trans_cache.get(&gid) {
+            for &(ns, p) in edges {
+                if p > 0.0
+                    && !direct_seed_max_prob.contains_key(&ns)
+                    && ns != GOAL_STATE
+                    && ns != START_STATE
+                    && ns != HUB_MARKET_STATE
+                    && !included_states.contains(&ns)
+                    && !full_golden_set.contains(&ns)
+                    && !state_is_restart_policy(built, policy, ns as usize)
+                    && policy[ns as usize] != ACTION_NONE
+                {
+                    extra_golden_seeds.push(ns);
+                }
+            }
         }
     }
-    let mut seed_candidates: Vec<(u32, usize, f64, f64, f64)> = seed_candidates_map
-        .into_iter()
-        .map(|(sid, (g_idx, v, p, val))| (sid, g_idx, v, p, val))
-        .collect();
+    extra_golden_seeds.sort_unstable();
+    extra_golden_seeds.dedup();
+
+    let bisim = compute_local_policy_bisimulation(
+        built,
+        policy,
+        values,
+        dist,
+        visits,
+        entropic_theta,
+        scratch,
+        &mut trans_cache,
+        &full_golden_set,
+        &direct_seed_max_prob,
+        &extra_golden_seeds,
+    );
+
+    // Aggregate candidate equivalence classes:
+    // - `expected_visits(C)` = sum of `visits[s]` over unique members of `C` (never double-counted).
+    // - `max_entry_prob(C)` = max over Golden parents of summed incoming edge probs into `C`.
+    let mut class_min_g: HashMap<u32, usize> = HashMap::new();
+    let mut class_max_parent_prob: HashMap<u32, f64> = HashMap::new();
+    for (g_idx, filtered) in golden_raw_candidates.iter().enumerate() {
+        let mut per_parent_class_prob: HashMap<u32, f64> = HashMap::new();
+        for &(raw_seed, prob) in filtered {
+            let rep = bisim.canonical_node(raw_seed);
+            *per_parent_class_prob.entry(rep).or_insert(0.0) += prob;
+        }
+        for (rep, p_sum) in per_parent_class_prob {
+            class_min_g
+                .entry(rep)
+                .and_modify(|mg| {
+                    if g_idx < *mg {
+                        *mg = g_idx;
+                    }
+                })
+                .or_insert(g_idx);
+            class_max_parent_prob
+                .entry(rep)
+                .and_modify(|mp| {
+                    if p_sum > *mp {
+                        *mp = p_sum;
+                    }
+                })
+                .or_insert(p_sum);
+        }
+    }
+
+    let mut seed_candidates: Vec<CandidateClass> = Vec::with_capacity(class_min_g.len());
+    for (rep_sid, min_g_idx) in class_min_g {
+        let (expected_visits, min_state_id) =
+            if let Some(members) = bisim.class_members_for_rep(rep_sid) {
+                let sum_v: f64 = members.iter().map(|&m| visits[m as usize]).sum();
+                let min_id = members.first().copied().unwrap_or(rep_sid);
+                (sum_v, min_id)
+            } else {
+                (visits[rep_sid as usize], rep_sid)
+            };
+        if expected_visits <= 1e-6 {
+            continue;
+        }
+        seed_candidates.push(CandidateClass {
+            rep_sid,
+            min_g_idx,
+            expected_visits,
+            max_entry_prob: class_max_parent_prob.get(&rep_sid).copied().unwrap_or(0.0),
+            rep_value: values[rep_sid as usize],
+            min_state_id,
+        });
+    }
     seed_candidates.sort_unstable_by(|a, b| {
-        b.2.total_cmp(&a.2)
-            .then_with(|| b.3.total_cmp(&a.3))
-            .then_with(|| a.4.total_cmp(&b.4))
-            .then_with(|| a.0.cmp(&b.0))
+        b.expected_visits
+            .total_cmp(&a.expected_visits)
+            .then_with(|| b.max_entry_prob.total_cmp(&a.max_entry_prob))
+            .then_with(|| a.rep_value.total_cmp(&b.rep_value))
+            .then_with(|| a.min_state_id.cmp(&b.min_state_id))
     });
 
-    // 3. For up to 3 recovery seeds, find a complete continuation chain back into a downstream
-    //    displayed step (or `GOAL_STATE`) and add the chain atomically only if it fits `max_steps`.
+    // Pool of observed non-member states for accurate ilvl-sibling conflict detection when
+    // canonicalizing merged recovery class headers.
+    let mut sibling_check_pool: HashSet<u32> = bisim.seen_neighbors.clone();
+    sibling_check_pool.extend(bisim.state_to_class.keys().copied());
+    for &gid in &displayed_golden_ids {
+        if let Some(edges) = trans_cache.get(&gid) {
+            for &(ns, p) in edges {
+                if p > 0.0 {
+                    sibling_check_pool.insert(ns);
+                }
+            }
+        }
+    }
+
+    // 3. For up to 3 recovery classes, find a complete class-level continuation chain back into a
+    //    downstream displayed step (or `GOAL_STATE`) and add the chain atomically if it fits.
     let mut added_recovery_states: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
     let mut recovery_progress_idx: HashMap<u32, usize> = HashMap::new();
     let mut recovery_preferred_next: HashMap<u32, u32> = HashMap::new();
     let mut accepted_recovery_seeds: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
+    let mut recovery_aliases: HashMap<u32, u32> = HashMap::new();
+    let mut merged_classes: HashMap<u32, MergedRecoveryClassInfo> = HashMap::new();
     // Block both already-included states AND any truncated Golden Path tail states from appearing
     // as intermediate recovery nodes (a hidden 13th main-route step must never become "recovery").
     let mut blocked_intermediate: std::collections::HashSet<u32> = full_golden_set;
     let mut accepted_chains = 0usize;
 
-    for (seed, min_g_idx, _, _, _) in seed_candidates {
+    for cand in seed_candidates {
+        let seed = cand.rep_sid;
+        let min_g_idx = cand.min_g_idx;
         if accepted_chains >= MAX_RECOVERY_CHAINS || steps.len() >= max_steps {
             break;
         }
@@ -23588,6 +25486,7 @@ fn extract_plan_steps(
             entropic_theta,
             scratch,
             &mut trans_cache,
+            &bisim,
             seed,
             &forward_targets,
             &blocked_intermediate,
@@ -23612,6 +25511,7 @@ fn extract_plan_steps(
                 entropic_theta,
                 scratch,
                 &mut trans_cache,
+                &bisim,
                 seed,
                 &all_targets,
                 &blocked_intermediate,
@@ -23638,14 +25538,24 @@ fn extract_plan_steps(
                 .unwrap_or(0)
         };
 
-        // Reserve step ordinals for every node in this chain so the final rebuild keeps every
-        // displayed step distinct inside `merge_identical_outcome_branches`.
+        // Reserve step ordinals and register all bisimulation class members for every node in this
+        // chain before building steps so aliases and merged headers are immediately consistent.
         for &sid in &chain {
             known_step_map.entry(sid).or_insert_with(|| {
                 let ord = next_step_ordinal;
                 next_step_ordinal += 1;
                 ord
             });
+            if let Some(members) = bisim.class_members_for_rep(sid) {
+                for &m in members {
+                    recovery_aliases.insert(m, sid);
+                }
+                if members.len() > 1 {
+                    let info =
+                        build_merged_class_info(built, visits, sid, members, &sibling_check_pool);
+                    merged_classes.insert(sid, info);
+                }
+            }
         }
 
         for (i, &sid) in chain.iter().enumerate() {
@@ -23654,6 +25564,9 @@ fn extract_plan_steps(
             } else {
                 terminal_target
             };
+            let display_visits = merged_classes
+                .get(&sid)
+                .map_or(visits[sid as usize], |info| info.expected_visits);
             if let Some(step) = build_single_plan_step(
                 built,
                 policy,
@@ -23663,12 +25576,15 @@ fn extract_plan_steps(
                 scratch,
                 &mut trans_cache,
                 &known_step_map,
+                &recovery_aliases,
+                &merged_classes,
                 primary_step_state,
                 start_is_enter_market,
                 sid,
-                visits[sid as usize],
+                display_visits,
                 true,
                 Some(next_target),
+                None,
                 None,
             ) {
                 included_states.insert(sid);
@@ -23684,17 +25600,24 @@ fn extract_plan_steps(
     }
 
     // 4. Rebuild ALL displayed steps (both Golden Path and earlier recovery steps) against the
-    //    final `known_step_map` so any sibling outcome that originally merged into a later-added
-    //    node separates cleanly with its exact individual transition probability.
+    //    final `known_step_map`, `recovery_aliases`, and `merged_classes` so equivalent members
+    //    unite cleanly into their canonical recovery cards while diverging siblings stay separate.
     if !accepted_recovery_seeds.is_empty() {
         for slot in &mut steps {
             let sid = slot.state_id;
-            let (preferred_next, pinned) = if slot.is_recovery {
-                (recovery_preferred_next.get(&sid).copied(), None)
+            let (preferred_next, pinned, display_visits) = if slot.is_recovery {
+                (
+                    recovery_preferred_next.get(&sid).copied(),
+                    None,
+                    merged_classes
+                        .get(&sid)
+                        .map_or(visits[sid as usize], |info| info.expected_visits),
+                )
             } else {
                 (
                     golden_next.get(&sid).copied(),
                     Some(&accepted_recovery_seeds),
+                    visits[sid as usize],
                 )
             };
             if let Some(rebuilt) = build_single_plan_step(
@@ -23706,13 +25629,16 @@ fn extract_plan_steps(
                 scratch,
                 &mut trans_cache,
                 &known_step_map,
+                &recovery_aliases,
+                &merged_classes,
                 primary_step_state,
                 start_is_enter_market,
                 sid,
-                visits[sid as usize],
+                display_visits,
                 slot.is_recovery,
                 preferred_next,
                 pinned,
+                None,
             ) {
                 *slot = rebuilt;
             }
@@ -24269,6 +26195,7 @@ fn build_strategy_report_from_solved(
     capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
+    progress: Option<&SolveProgressShared>,
     rayon_pool: &rayon::ThreadPool,
     policy_buf: &mut [u32],
     values_buf: &mut [f64],
@@ -24320,21 +26247,19 @@ fn build_strategy_report_from_solved(
     } else {
         f64::INFINITY
     };
-    let mut mc = run_monte_carlo_with_theta(
+    let mc = sample_policy(
         &built.graph,
         policy_buf,
         values_buf,
         Some(dist_buf),
         risk_theta,
-        config.mc_rollouts,
+        (!config.adaptive_mc).then_some(config.mc_rollouts),
         config.mc_seed,
         mc_budget,
         rayon_pool,
         mc_scratch,
+        progress,
     );
-    if config.budget <= 0.0 {
-        mc.prob_within_budget = 1.0;
-    }
 
     // Restore costs with penalty.
     for (dst, spec) in built
@@ -24352,6 +26277,11 @@ fn build_strategy_report_from_solved(
     enrich_goal_branch_diffs(pool, built, &mut plan_steps);
 
     let cached_policy = if capture_policy {
+        let (p50, p90) = if mc.rollouts_completed == 0 {
+            (f64::INFINITY, f64::INFINITY)
+        } else {
+            (mc.p50, mc.p90)
+        };
         Some(build_cached_strategy_policy(
             built,
             kind,
@@ -24360,8 +26290,8 @@ fn build_strategy_report_from_solved(
             dist_buf,
             risk_theta,
             monetary_cost,
-            mc.p50,
-            mc.p90,
+            p50,
+            p90,
             scratch,
         ))
     } else {
@@ -24400,6 +26330,7 @@ fn evaluate_strategy(
     capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
+    progress: Option<&SolveProgressShared>,
     rayon_pool: &rayon::ThreadPool,
     policy_buf: &mut [u32],
     values_buf: &mut [f64],
@@ -24437,6 +26368,7 @@ fn evaluate_strategy(
         capture_policy,
         scratch,
         mc_scratch,
+        progress,
         rayon_pool,
         policy_buf,
         values_buf,
@@ -24465,6 +26397,7 @@ fn evaluate_risk_averse_strategy(
     capture_policy: bool,
     scratch: &mut SolverScratch,
     mc_scratch: &mut McScratch,
+    progress: Option<&SolveProgressShared>,
     rayon_pool: &rayon::ThreadPool,
     policy_buf: &mut [u32],
     values_buf: &mut [f64],
@@ -24502,6 +26435,7 @@ fn evaluate_risk_averse_strategy(
                     capture_policy,
                     scratch,
                     mc_scratch,
+                    progress,
                     rayon_pool,
                     policy_buf,
                     values_buf,
@@ -25596,6 +27530,80 @@ const fn map_unreachable_on_truncated(err: SolverError, truncated: bool) -> Solv
     }
 }
 
+fn goal_slot_count(goal: &GoalSpec) -> usize {
+    goal.required.len()
+        + goal
+            .groups
+            .iter()
+            .map(|g| usize::from(g.required_count))
+            .sum::<usize>()
+}
+
+/// Close all branches of a restricted policy, including annuls that lose a target.
+/// A missing route in this subgraph says nothing about reachability in the full graph.
+fn build_strategy_graph(
+    pool: &CraftPool,
+    config: &CraftSolveConfig,
+    choices: &[CopilotDesecrationChoice],
+    progress: Option<&SolveProgressShared>,
+) -> Result<(BuiltWandGraph, bool), SolverError> {
+    let explore = || build_wand_craft_graph_internal(pool, config, choices, true, progress);
+    if config.recovery == RecoveryMode::Disabled || !pool.keep_base {
+        return explore().map(|g| (g, false));
+    }
+    validate_pool(pool, config)?;
+    let safe = |b: &BuiltWandGraph| {
+        let mut scratch = SolverScratch::for_graph(&b.graph, 0);
+        crate::ssp::compute_safe_region_and_initial_policy(&b.graph, &mut scratch);
+        scratch.safe[b.graph.start_state as usize]
+    };
+    // A full item has no room to absorb a miss. Close the recovery paths first.
+    let recovery_first = goal_slot_count(&pool.goal) == 6
+        && pool.current_item.is_none()
+        && !goal_has_any_roll_bound(&pool.goal)
+        && pool
+            .entry_bases
+            .iter()
+            .all(|o| o.symbolic_only || o.kind == EntryBaseKind::WhiteBase);
+    if !recovery_first {
+        let graph = explore()?;
+        if !graph.truncated || safe(&graph) {
+            return Ok((graph, false));
+        }
+    }
+    let mut restricted = pool.clone();
+    restricted.allow_whittling = false;
+    restricted.allow_fracturing = false;
+    restricted.allow_hinekora_lock = false;
+    restricted.allow_putrefaction = false;
+    restricted.allow_vaal = false;
+    let mut closure = config.clone();
+    // State IDs must fit the CSR representation. Keep the caller's memory guard.
+    closure.max_states = u32::MAX as usize;
+    closure.max_build_ms = 0;
+    closure.use_neural_guide = false;
+    let graph =
+        build_wand_craft_graph_core(&restricted, &closure, choices, true, None, None, true)?;
+    if recovery_first && !safe(&graph) {
+        drop(graph);
+        return explore().map(|g| (g, false));
+    }
+    // Refinement may use all enabled mechanics. Never lose a feasible incumbent.
+    if recovery_first && config.recovery == RecoveryMode::Refine {
+        let candidate = explore()?;
+        let cost = |b: &BuiltWandGraph| {
+            let mut scratch = SolverScratch::for_graph(&b.graph, 0);
+            solve_ssp(&b.graph, 0.0, config.ssp_config, &mut scratch).map(|s| s.expected_cost)
+        };
+        if let Ok(candidate_cost) = cost(&candidate)
+            && cost(&graph).map_or(true, |best| candidate_cost < best)
+        {
+            return Ok((candidate, false));
+        }
+    }
+    Ok((graph, true))
+}
+
 #[allow(clippy::too_many_lines)]
 fn solve_wand_craft_internal(
     pool: &CraftPool,
@@ -25619,7 +27627,7 @@ fn solve_wand_craft_internal(
         let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
         prog.set(SolveProgressShared::STAGE_GRAPH, 0, tot, 25);
     }
-    let mut built = build_wand_craft_graph_internal(pool, config, &[], true, progress)?;
+    let (mut built, recovery_route) = build_strategy_graph(pool, config, &[], progress)?;
     if let Some(prog) = progress {
         prog.set(SolveProgressShared::STAGE_STRATEGIES, 1, 4, 72);
     }
@@ -25631,7 +27639,15 @@ fn solve_wand_craft_internal(
         0
     };
     let mut scratch = SolverScratch::for_graph(&built.graph, buckets);
-    let mut mc_scratch = McScratch::for_graph(config.mc_rollouts.max(1), &built.graph);
+    let mut mc_scratch = McScratch::for_graph(
+        if config.adaptive_mc {
+            8192
+        } else {
+            config.mc_rollouts
+        },
+        &built.graph,
+    );
+    mc_scratch.max_memory_bytes = config.max_memory_bytes;
     let rayon_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(
             std::thread::available_parallelism()
@@ -25723,6 +27739,7 @@ fn solve_wand_craft_internal(
     let mut strategies: Vec<StrategyReport> = Vec::with_capacity(5);
     let mut strategy_sigs: Vec<(StrategyKind, PolicySignature)> = Vec::with_capacity(5);
     let mut candidate_policies: Vec<Option<CachedStrategyPolicy>> = Vec::with_capacity(5);
+    let mut budget_ranks = [None; 4];
 
     for (kind, lam) in [
         (StrategyKind::Cheapest, cheapest_lambda),
@@ -25735,6 +27752,7 @@ fn solve_wand_craft_internal(
             .find(|(_, s)| (s.lambda_time - lam).abs() <= 1e-12)
         {
             let mut cloned = existing.clone();
+            budget_ranks[strategies.len()] = budget_ranks[idx];
             cloned.kind = kind;
             let sig = strategy_sigs[idx].1.clone();
             let pol_clone = candidate_policies[idx].as_ref().map(|p| {
@@ -25745,6 +27763,14 @@ fn solve_wand_craft_internal(
             push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, cloned, sig);
             candidate_policies.push(pol_clone);
         } else {
+            if let Some(prog) = progress {
+                prog.set(
+                    SolveProgressShared::STAGE_STRATEGIES,
+                    strategies.len() as u32 + 1,
+                    4,
+                    80,
+                );
+            }
             let (rep, sig, pol_opt) = evaluate_strategy(
                 &mut built,
                 pool,
@@ -25755,6 +27781,7 @@ fn solve_wand_craft_internal(
                 capture_policies,
                 &mut scratch,
                 &mut mc_scratch,
+                progress,
                 &rayon_pool,
                 &mut policy_buf,
                 &mut values_buf,
@@ -25762,6 +27789,7 @@ fn solve_wand_craft_internal(
                 &mut visits_buf,
                 &mut totals_buf,
             )?;
+            budget_ranks[strategies.len()] = mc_scratch.budget_rank;
             push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, rep, sig);
             candidate_policies.push(pol_opt);
         }
@@ -25771,6 +27799,9 @@ fn solve_wand_craft_internal(
     let baseline_cost = strategies
         .first()
         .map_or(1.0, |s| s.expected_cost_with_trade_penalty);
+    if let Some(prog) = progress {
+        prog.set(SolveProgressShared::STAGE_STRATEGIES, 4, 4, 80);
+    }
     let (risk_opt, risk_note) = evaluate_risk_averse_strategy(
         &mut built,
         pool,
@@ -25780,6 +27811,7 @@ fn solve_wand_craft_internal(
         capture_policies,
         &mut scratch,
         &mut mc_scratch,
+        progress,
         &rayon_pool,
         &mut policy_buf,
         &mut values_buf,
@@ -25788,6 +27820,7 @@ fn solve_wand_craft_internal(
         &mut totals_buf,
     )?;
     if let Some((risk_rep, risk_sig, risk_pol)) = risk_opt {
+        budget_ranks[strategies.len()] = mc_scratch.budget_rank;
         push_strategy_with_dedup(&mut strategies, &mut strategy_sigs, risk_rep, risk_sig);
         candidate_policies.push(risk_pol);
     }
@@ -25796,17 +27829,26 @@ fn solve_wand_craft_internal(
         None => (None, None),
     };
 
-    // BudgetSafe: only emitted when a finite positive budget cap is active.
-    if has_budget {
+    // A stopped or censored estimate cannot justify a budget recommendation.
+    if has_budget
+        && strategies.iter().all(|s| {
+            s.monte_carlo
+                .sampling
+                .is_none_or(|r| r.status == SamplingStatus::Converged)
+        })
+    {
+        let rank = |index: usize, mc: &MonteCarloReport| {
+            budget_ranks[index].unwrap_or((mc.prob_within_budget, mc.cvar_90, mc.p90))
+        };
         let (best_idx, mut budget_safe) = strategies
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                a.monte_carlo
-                    .prob_within_budget
-                    .total_cmp(&b.monte_carlo.prob_within_budget)
-                    .then_with(|| b.monte_carlo.cvar_90.total_cmp(&a.monte_carlo.cvar_90))
-                    .then_with(|| b.monte_carlo.p90.total_cmp(&a.monte_carlo.p90))
+            .max_by(|(i, a), (j, b)| {
+                let (pa, ca, qa) = rank(*i, &a.monte_carlo);
+                let (pb, cb, qb) = rank(*j, &b.monte_carlo);
+                pa.total_cmp(&pb)
+                    .then_with(|| cb.total_cmp(&ca))
+                    .then_with(|| qb.total_cmp(&qa))
                     .then_with(|| b.expected_cost.total_cmp(&a.expected_cost))
             })
             .map(|(i, s)| (i, s.clone()))
@@ -25911,7 +27953,7 @@ fn solve_wand_craft_internal(
         prog.set(SolveProgressShared::STAGE_SENSITIVITY, 0, 3, 90);
     }
     let pct = config.sensitivity_pct;
-    let sensitivity = if pct > 0.0 {
+    let sensitivity = if pct > 0.0 && !progress.is_some_and(SolveProgressShared::stop_requested) {
         let low_pool = perturb_goal_weights(pool, 1.0 - pct);
         let high_pool = perturb_goal_weights(pool, 1.0 + pct);
         let mut sens_cfg = config.clone();
@@ -26000,10 +28042,15 @@ fn solve_wand_craft_internal(
     }
     let solve_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let report = CraftReport {
+        recovery_route,
         explored_states: built.explored_states,
         evaluated_actions: built.graph.actions.len(),
         evaluated_outcomes: built.graph.outcomes.len(),
-        mc_rollouts: config.mc_rollouts,
+        mc_rollouts: strategies
+            .iter()
+            .map(|s| s.monte_carlo.rollouts_completed + s.monte_carlo.rollouts_hit_step_limit)
+            .max()
+            .unwrap_or_default(),
         solve_ms,
         truncated: built.truncated && !certified_optimal,
         certified_optimal,
@@ -26034,7 +28081,23 @@ pub fn solve_strategy_policy_for_kind(
     kind: StrategyKind,
     rayon_pool: &rayon::ThreadPool,
 ) -> Result<CachedStrategyPolicy, SolverError> {
-    solve_strategy_policy_for_kind_internal(built, cfg, kind, Some(rayon_pool))
+    solve_strategy_policy_with_progress(built, cfg, kind, rayon_pool, None)?
+        .ok_or(SolverError::NonConverged)
+}
+
+/// Like [`solve_strategy_policy_for_kind`], with interruptible sampling for uncached replays.
+/// Returns `None` if stopped before a budget policy could be selected.
+///
+/// # Errors
+/// Returns a solver error on an invalid or unreachable policy.
+pub fn solve_strategy_policy_with_progress(
+    built: &mut BuiltWandGraph,
+    cfg: &CraftSolveConfig,
+    kind: StrategyKind,
+    rayon_pool: &rayon::ThreadPool,
+    progress: Option<&SolveProgressShared>,
+) -> Result<Option<CachedStrategyPolicy>, SolverError> {
+    solve_strategy_policy_for_kind_internal(built, cfg, kind, Some(rayon_pool), progress)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -26043,7 +28106,8 @@ fn solve_strategy_policy_for_kind_internal(
     cfg: &CraftSolveConfig,
     kind: StrategyKind,
     mc_rayon_pool: Option<&rayon::ThreadPool>,
-) -> Result<CachedStrategyPolicy, SolverError> {
+    progress: Option<&SolveProgressShared>,
+) -> Result<Option<CachedStrategyPolicy>, SolverError> {
     struct CandidateMetrics {
         cached: CachedStrategyPolicy,
         expected_cost_with_trade_penalty: f64,
@@ -26076,7 +28140,16 @@ fn solve_strategy_policy_for_kind_internal(
         None
     };
     let mut mc_scratch = if need_mc {
-        Some(McScratch::for_graph(cfg.mc_rollouts.max(1), &built.graph))
+        let mut mc = McScratch::for_graph(
+            if cfg.adaptive_mc {
+                8192
+            } else {
+                cfg.mc_rollouts
+            },
+            &built.graph,
+        );
+        mc.max_memory_bytes = cfg.max_memory_bytes;
+        Some(mc)
     } else {
         None
     };
@@ -26100,40 +28173,49 @@ fn solve_strategy_policy_for_kind_internal(
         b.set_monetary_costs();
         let br_monetary =
             compute_currency_breakdown_from_scratch_with_theta(&b.graph, theta, sc, &mut totals)?;
-        let (p50, p90, cvar_90, prob_within_budget) =
-            if let (Some(rp), Some(mcs)) = (active_pool, mc_sc.as_mut()) {
-                let mc_rollouts = cfg.mc_rollouts.min(mcs.capacity());
-                let mc_budget = if cfg.budget > 0.0 {
-                    cfg.budget
-                } else {
-                    f64::INFINITY
-                };
-                let mc = run_monte_carlo_with_theta(
-                    &b.graph,
-                    &policy,
-                    &values,
-                    Some(&tie_ranks),
-                    theta,
-                    mc_rollouts,
-                    cfg.mc_seed,
-                    mc_budget,
-                    rp,
-                    mcs,
-                );
-                let prob_within = if cfg.budget > 0.0 {
-                    mc.prob_within_budget
-                } else {
-                    1.0
-                };
-                (mc.p50, mc.p90, mc.cvar_90, prob_within)
+        let (p50, p90, cvar_90, prob_within_budget) = if let (Some(rp), Some(mcs)) =
+            (active_pool, mc_sc.as_mut())
+        {
+            let mc_budget = if cfg.budget > 0.0 {
+                cfg.budget
             } else {
-                (
-                    br_monetary.expected_currency_cost,
-                    br_monetary.expected_currency_cost,
-                    br_monetary.expected_currency_cost,
-                    0.0,
-                )
+                f64::INFINITY
             };
+            let mc = sample_policy(
+                &b.graph,
+                &policy,
+                &values,
+                Some(&tie_ranks),
+                theta,
+                if cfg.adaptive_mc && kind == StrategyKind::BudgetSafe {
+                    Some(crate::monte_carlo::budget_comparison_runs())
+                } else {
+                    (!cfg.adaptive_mc).then_some(cfg.mc_rollouts)
+                },
+                cfg.mc_seed,
+                mc_budget,
+                rp,
+                mcs,
+                progress,
+            );
+            if kind == StrategyKind::BudgetSafe && cfg.adaptive_mc && mc.rollouts_hit_step_limit > 0
+            {
+                b.set_objective_costs();
+                return Err(SolverError::NonConverged);
+            }
+            if mc.rollouts_completed == 0 {
+                (f64::INFINITY, f64::INFINITY, f64::INFINITY, 0.0)
+            } else {
+                (mc.p50, mc.p90, mc.cvar_90, mc.prob_within_budget)
+            }
+        } else {
+            (
+                br_monetary.expected_currency_cost,
+                br_monetary.expected_currency_cost,
+                br_monetary.expected_currency_cost,
+                0.0,
+            )
+        };
         b.set_objective_costs();
 
         let cached = build_cached_strategy_policy(
@@ -26304,12 +28386,18 @@ fn solve_strategy_policy_for_kind_internal(
                     &mut scratch,
                     &mut mc_scratch,
                 )?);
+                if progress.is_some_and(SolveProgressShared::stop_requested) {
+                    return Ok(None);
+                }
             }
             let baseline = candidates
                 .first()
                 .map_or(1.0, |c| c.expected_cost_with_trade_penalty);
             if let Some(risk) = solve_risk(built, baseline, &mut scratch, &mut mc_scratch)? {
                 candidates.push(risk);
+            }
+            if progress.is_some_and(SolveProgressShared::stop_requested) {
+                return Ok(None);
             }
             let mut best = candidates
                 .into_iter()
@@ -26327,6 +28415,7 @@ fn solve_strategy_policy_for_kind_internal(
             Ok(best.cached)
         }
     }
+    .map(Some)
 }
 
 /// Fast single-SSP expected monetary cost + truncation summary (no Pareto/MC/Risk/Sensitivity)
@@ -26789,7 +28878,11 @@ fn build_copilot_eval_from_policy(
                 canon_group,
                 real_mod_group: def.mod_group,
                 real_tier: def.tier,
-                eff_ilvl: if pool.allow_whittling { def.ilvl } else { 0 },
+                eff_ilvl: if built.key_mapper.allow_whittling {
+                    def.ilvl
+                } else {
+                    0
+                },
                 provenance: def.provenance,
             });
         }
@@ -27223,7 +29316,7 @@ pub fn solve_copilot_recommendation_for_strategy(
         });
     }
 
-    let mut built = build_wand_craft_graph_with_desec_evals(pool, config, desecration_choices)?;
+    let (mut built, _) = build_strategy_graph(pool, config, desecration_choices, None)?;
     let Some(curr_sid) = built.current_item_state else {
         return Err(SolverError::GoalUnreachable);
     };
@@ -27242,7 +29335,8 @@ pub fn solve_copilot_recommendation_for_strategy(
     }
 
     let solved_policy =
-        solve_strategy_policy_for_kind_internal(&mut built, config, strategy_kind, None)?;
+        solve_strategy_policy_for_kind_internal(&mut built, config, strategy_kind, None, None)?
+            .ok_or(SolverError::NonConverged)?;
     build_copilot_eval_from_policy(
         &built,
         pool,
@@ -27601,6 +29695,59 @@ mod tests {
             allow_fracturing: true,
             allow_desecration: true,
         }
+    }
+
+    #[test]
+    fn adaptive_budget_winner_matches_replay_and_stop_is_preliminary() {
+        let pool = sorceress_wand_pool();
+        let cfg = CraftSolveConfig {
+            budget: 600.0,
+            budget_buckets: 50,
+            trade_time_penalty: 5.0,
+            max_states: 600,
+            adaptive_mc: true,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let mut solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let kind = StrategyKind::BudgetSafe;
+        let winner = &solved.policies[&kind];
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let replay =
+            solve_strategy_policy_for_kind(&mut solved.built, &cfg, kind, &workers).unwrap();
+        assert_eq!(winner.policy, replay.policy);
+        for strategy in &solved.report.strategies {
+            let report = strategy.monte_carlo.sampling.unwrap();
+            assert_eq!(report.status, SamplingStatus::Converged);
+            assert!(report.budget_error_pp.unwrap() <= 2.0);
+        }
+        let progress = SolveProgressShared::default();
+        assert_eq!(progress.sample_error_pct(), None);
+        progress.request_stop();
+        let stopped = solve_wand_craft_with_policies(&pool, &cfg, Some(&progress)).unwrap();
+        assert!(
+            solve_strategy_policy_with_progress(
+                &mut solved.built,
+                &cfg,
+                kind,
+                &workers,
+                Some(&progress)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!stopped.policies.contains_key(&kind));
+        assert_eq!(stopped.report.mc_rollouts, 0);
+        assert!(
+            stopped
+                .report
+                .strategies
+                .iter()
+                .all(|s| s.monte_carlo.sampling.unwrap().status == SamplingStatus::Stopped)
+        );
     }
 
     #[test]
@@ -31112,6 +33259,151 @@ mod tests {
                 roll_class_weights: vec![],
                 lich_target,
             }],
+        }
+    }
+
+    #[test]
+    fn upgrading_forgemark_tracks_non_goal_tiers_without_skipping_levels() {
+        let mut pool = sorceress_wand_pool();
+        pool.rule_profile = RuleProfile::Patch10;
+        pool.item_ilvl = 20;
+        pool.prices.forgemarks = [0.0, 0.0, 0.0, 1.0];
+        let mut family = r1_family(
+            991,
+            "Blocker",
+            AffixSlot::Prefix,
+            0,
+            80,
+            1.0,
+            0.0,
+            LichTarget::None,
+        );
+        for (tier, ilvl_req) in [(2, 60), (3, 10)] {
+            family.tiers.push(ModTierSpec {
+                tier,
+                ilvl_req,
+                ..family.tiers[0].clone()
+            });
+        }
+        assert!(!family.can_upgrade_to(&family.tiers[0], 20));
+        assert!(family.can_upgrade_to(&family.tiers[1], 20));
+        pool.families.push(family);
+        let mut cat = CanonicalCatalog::build(&pool).unwrap();
+        let id = cat
+            .std_pool
+            .iter()
+            .find(|e| e.mod_group == 991)
+            .unwrap()
+            .affix_id;
+        let target = cat.affix_defs[id.as_usize()];
+        assert_eq!(target.tier, 3);
+        let result = cat
+            .forgemark_distribution(
+                &pool,
+                ItemKey::default(),
+                target,
+                CraftCurrency::UpgradingForgemark,
+            )
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        let upgraded = cat.affix_defs[result[0].0.prefixes()[0].as_usize()];
+        assert_eq!(
+            (upgraded.mod_group, upgraded.tier, upgraded.provenance),
+            (991, 2, Provenance::Fractured)
+        );
+    }
+
+    #[test]
+    fn forgemark_floors_preserve_misses_and_admissible_bounds() {
+        let mut family = r1_family(
+            10,
+            "Life",
+            AffixSlot::Prefix,
+            0,
+            50,
+            1.0,
+            0.0,
+            LichTarget::None,
+        );
+        for (tier, ilvl_req, weight) in [(2, 35, 2.0), (3, 1, 4.0)] {
+            family.tiers.push(ModTierSpec {
+                tier,
+                ilvl_req,
+                weight,
+                ..family.tiers[0].clone()
+            });
+        }
+        let mut pool = r1_base_pool(
+            vec![family],
+            GoalSpec {
+                required: vec![ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                }],
+                groups: vec![],
+                allowed_bases: vec![1],
+            },
+        );
+        let mut offer = sorceress_wand_pool().entry_bases.remove(1);
+        offer.affixes[0].mod_group = 10;
+        offer.affixes[0].tier = 3;
+        offer.affixes[0].provenance = Provenance::Normal;
+        offer.price = 1.0;
+        offer.requires_trade = false;
+        pool.entry_bases = vec![offer];
+        pool.prices.forgemarks = [0.01, 0.02, 0.03, 0.04];
+        pool.rule_profile = RuleProfile::Patch10;
+        assert_eq!(pool.active_forgemarks().count(), 0);
+        pool.allow_fracturing = true;
+        pool.rule_profile = RuleProfile::Patch05;
+        assert_eq!(pool.active_forgemarks().count(), 0);
+        pool.rule_profile = RuleProfile::Patch10;
+        pool.item_ilvl = 35;
+        assert_eq!(pool.active_forgemarks().count(), 3);
+        pool.item_ilvl = 50;
+        let cfg = CraftSolveConfig::default();
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let graph = &built.graph;
+        let sid = FIRST_ITEM_STATE as usize;
+        let (lo, hi) = graph.state_action_range(sid);
+        let actions = &built.action_meta[lo as usize..hi as usize];
+        for (id, p) in [
+            ("forgemark_10", 1.0 / 7.0),
+            ("greater_forgemark_10", 1.0 / 3.0),
+            ("perfect_forgemark_10", 1.0),
+        ] {
+            let ai = actions.iter().position(|a| a.id == id).unwrap() + lo as usize;
+            let roll = graph.action_outcomes(&graph.actions[ai]);
+            assert!((roll.iter().map(|o| o.weight).sum::<f64>() - 1.0).abs() < 1e-12);
+            assert!(
+                (roll
+                    .iter()
+                    .find(|o| o.next_state == GOAL_STATE)
+                    .unwrap()
+                    .weight
+                    - p)
+                    .abs()
+                    < 1e-12
+            );
+        }
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.id.starts_with("upgrading_forgemark_"))
+        );
+        let mut scratch = SolverScratch::for_graph(graph, 4);
+        let solution = solve_ssp(graph, 0.0, cfg.ssp_config, &mut scratch).unwrap();
+        assert!((solution.expected_cost - 1.03).abs() < 1e-6);
+        let cat = CanonicalCatalog::build(&pool).unwrap();
+        let h = AdmissibleHeuristic::build(&pool, &cfg, &cat, &[(1.0, Some(graph.states[sid]))]);
+        for (i, &key) in graph.states.iter().enumerate().skip(sid) {
+            assert!(
+                h.eval_h(&pool.goal, key, &built.affix_defs)
+                    <= scratch.values(graph.num_states())[i] + 1e-6
+            );
         }
     }
 
@@ -39714,6 +42006,294 @@ mod tests {
     }
 
     #[test]
+    fn merge_symmetric_junk_cleanup_branches_merges_and_guards_correctly() {
+        let make_branch = |id: u32, prob: f64, is_prefix: bool, action: &str| BranchSummary {
+            next_state_id: id,
+            probability: prob,
+            is_goal: false,
+            is_restart: false,
+            summary_en: if is_prefix {
+                "Magic [Junk Prefix]".to_owned()
+            } else {
+                "Magic [Junk Suffix]".to_owned()
+            },
+            summary_ru: if is_prefix {
+                "Волшебный [Мусорный префикс]".to_owned()
+            } else {
+                "Волшебный [Мусорный суффикс]".to_owned()
+            },
+            diff_en: if is_prefix {
+                "+ Junk Prefix, → Magic".to_owned()
+            } else {
+                "+ Junk Suffix, → Magic".to_owned()
+            },
+            diff_ru: if is_prefix {
+                "+ Мусорный префикс, → Волшебный".to_owned()
+            } else {
+                "+ Мусорный суффикс, → Волшебный".to_owned()
+            },
+            next_action_id: Some(action.to_owned()),
+            next_action_en: Some(action.to_owned()),
+            next_action_ru: Some(action.to_owned()),
+        };
+
+        let empty_steps = HashMap::new();
+
+        // 1) Junk Suffix (0.584, annul) + Junk Prefix (0.247, annul) -> single 0.831 Junk Mod row
+        //    keeping the highest-probability next_state_id (regardless of input order).
+        let merged = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_branch(101, 0.247, true, "annul"),
+                make_branch(102, 0.584, false, "annul"),
+            ],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].probability - 0.831).abs() < 1e-12);
+        assert_eq!(merged[0].next_state_id, 102);
+        assert_eq!(merged[0].summary_en, "Magic [Junk Mod]");
+        assert_eq!(merged[0].summary_ru, "Волшебный [Мусорный мод]");
+        assert_eq!(merged[0].diff_en, "+ Junk Mod, → Magic");
+        assert_eq!(merged[0].diff_ru, "+ Мусорный мод, → Волшебный");
+
+        // 2) Single-side Junk Prefix stays untouched as Junk Prefix / Мусорный префикс.
+        let single = merge_symmetric_junk_cleanup_branches(
+            vec![make_branch(201, 0.247, true, "annul")],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].summary_en, "Magic [Junk Prefix]");
+        assert_eq!(single[0].summary_ru, "Волшебный [Мусорный префикс]");
+        assert_eq!(single[0].diff_en, "+ Junk Prefix, → Magic");
+        assert_eq!(single[0].diff_ru, "+ Мусорный префикс, → Волшебный");
+
+        // 3) Directional omens and forward crafts MUST NOT merge.
+        for action in [
+            "omen_sinistral_annulment",
+            "omen_dextral_annulment",
+            "regal",
+        ] {
+            let unmerged = merge_symmetric_junk_cleanup_branches(
+                vec![
+                    make_branch(301, 0.30, true, action),
+                    make_branch(302, 0.40, false, action),
+                ],
+                &empty_steps,
+                None,
+                None,
+            );
+            assert_eq!(unmerged.len(), 2, "action {action} must not merge");
+            assert_eq!(unmerged[0].summary_en, "Magic [Junk Prefix]");
+            assert_eq!(unmerged[1].summary_en, "Magic [Junk Suffix]");
+        }
+
+        // 4) step_map / preferred_next / pinned_targets MUST NOT merge.
+        let mut step_map = HashMap::new();
+        step_map.insert(401, 1);
+        let in_step_map = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_branch(401, 0.247, true, "annul"),
+                make_branch(402, 0.584, false, "annul"),
+            ],
+            &step_map,
+            None,
+            None,
+        );
+        assert_eq!(in_step_map.len(), 2);
+        assert_eq!(in_step_map[0].summary_en, "Magic [Junk Prefix]");
+        assert_eq!(in_step_map[1].summary_en, "Magic [Junk Suffix]");
+
+        let with_preferred = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_branch(501, 0.247, true, "annul"),
+                make_branch(502, 0.584, false, "annul"),
+            ],
+            &empty_steps,
+            Some(502),
+            None,
+        );
+        assert_eq!(with_preferred.len(), 2);
+
+        let mut pinned = std::collections::HashSet::new();
+        pinned.insert(601);
+        let with_pinned = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_branch(601, 0.247, true, "annul"),
+                make_branch(602, 0.584, false, "annul"),
+            ],
+            &empty_steps,
+            None,
+            Some(&pinned),
+        );
+        assert_eq!(with_pinned.len(), 2);
+
+        // 5) Compound double-junk outcomes MUST NOT merge (Prefix+Prefix vs Suffix+Suffix
+        //    would misrepresent Prefix+Suffix taking a different action).
+        let make_custom = |id: u32,
+                           prob: f64,
+                           summary_en: &str,
+                           summary_ru: &str,
+                           diff_en: &str,
+                           diff_ru: &str| BranchSummary {
+            next_state_id: id,
+            probability: prob,
+            is_goal: false,
+            is_restart: false,
+            summary_en: summary_en.to_owned(),
+            summary_ru: summary_ru.to_owned(),
+            diff_en: diff_en.to_owned(),
+            diff_ru: diff_ru.to_owned(),
+            next_action_id: Some("annul".to_owned()),
+            next_action_en: Some("annul".to_owned()),
+            next_action_ru: Some("annul".to_owned()),
+        };
+
+        let double_junk = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_custom(
+                    701,
+                    0.20,
+                    "Rare [Junk Prefix, Junk Prefix]",
+                    "Редкий [Мусорный префикс, Мусорный префикс]",
+                    "+ Junk Prefix, + Junk Prefix",
+                    "+ Мусорный префикс, + Мусорный префикс",
+                ),
+                make_custom(
+                    702,
+                    0.30,
+                    "Rare [Junk Suffix, Junk Suffix]",
+                    "Редкий [Мусорный суффикс, Мусорный суффикс]",
+                    "+ Junk Suffix, + Junk Suffix",
+                    "+ Мусорный суффикс, + Мусорный суффикс",
+                ),
+            ],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(double_junk.len(), 2);
+        assert!((double_junk[0].probability - 0.20).abs() < 1e-12);
+        assert!((double_junk[1].probability - 0.30).abs() < 1e-12);
+        assert_eq!(double_junk[0].diff_en, "+ Junk Prefix, + Junk Prefix");
+        assert_eq!(double_junk[1].diff_en, "+ Junk Suffix, + Junk Suffix");
+
+        // 6) Existing kept junk in summary (count == 2) and replacement/removal diffs MUST NOT merge.
+        let kept_plus_added = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_custom(
+                    801,
+                    0.20,
+                    "Rare [Junk Prefix, Junk Prefix]",
+                    "Редкий [Мусорный префикс, Мусорный префикс]",
+                    "+ Junk Prefix",
+                    "+ Мусорный префикс",
+                ),
+                make_custom(
+                    802,
+                    0.30,
+                    "Rare [Junk Prefix, Junk Suffix]",
+                    "Редкий [Мусорный префикс, Мусорный суффикс]",
+                    "+ Junk Suffix",
+                    "+ Мусорный суффикс",
+                ),
+            ],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(kept_plus_added.len(), 2);
+
+        let replacement = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_custom(
+                    901,
+                    0.20,
+                    "Rare [Junk Prefix]",
+                    "Редкий [Мусорный префикс]",
+                    "\u{2212} +2 Lightning \u{2192} + Junk Prefix",
+                    "\u{2212} +2 к молнии \u{2192} + Мусорный префикс",
+                ),
+                make_custom(
+                    902,
+                    0.30,
+                    "Rare [Junk Suffix]",
+                    "Редкий [Мусорный суффикс]",
+                    "\u{2212} +2 Lightning \u{2192} + Junk Suffix",
+                    "\u{2212} +2 к молнии \u{2192} + Мусорный суффикс",
+                ),
+            ],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(replacement.len(), 2);
+
+        let removal = merge_symmetric_junk_cleanup_branches(
+            vec![
+                make_custom(
+                    911,
+                    0.20,
+                    "Rare [Junk Prefix]",
+                    "Редкий [Мусорный префикс]",
+                    "\u{2212} Junk Prefix",
+                    "\u{2212} Мусорный префикс",
+                ),
+                make_custom(
+                    912,
+                    0.30,
+                    "Rare [Junk Suffix]",
+                    "Редкий [Мусорный суффикс]",
+                    "\u{2212} Junk Suffix",
+                    "\u{2212} Мусорный суффикс",
+                ),
+            ],
+            &empty_steps,
+            None,
+            None,
+        );
+        assert_eq!(removal.len(), 2);
+
+        // 7) Aggregated restart at another ilvl (e.g. ilvl 45 -> restart) preserves distinct
+        //    (ilvl 20) vs (ilvl 40) tags in merge_identical_outcome_branches, so symmetric
+        //    cleanup merging MUST keep both rows separate with their ilvl conditions intact.
+        let mut restart_stripped = std::collections::HashSet::new();
+        restart_stripped.insert("Волшебный [Мусорный префикс]".to_owned());
+        restart_stripped.insert("Волшебный [Мусорный суффикс]".to_owned());
+        let after_primary = merge_identical_outcome_branches(
+            vec![
+                make_custom(
+                    951,
+                    0.20,
+                    "Magic [Junk Prefix (ilvl 20)]",
+                    "Волшебный [Мусорный префикс (ilvl 20)]",
+                    "+ Junk Prefix (ilvl 20), \u{2192} Magic",
+                    "+ Мусорный префикс (ilvl 20), \u{2192} Волшебный",
+                ),
+                make_custom(
+                    952,
+                    0.30,
+                    "Magic [Junk Suffix (ilvl 40)]",
+                    "Волшебный [Мусорный суффикс (ilvl 40)]",
+                    "+ Junk Suffix (ilvl 40), \u{2192} Magic",
+                    "+ Мусорный суффикс (ilvl 40), \u{2192} Волшебный",
+                ),
+            ],
+            &empty_steps,
+            None,
+            &restart_stripped,
+        );
+        let after_sym =
+            merge_symmetric_junk_cleanup_branches(after_primary, &empty_steps, None, None);
+        assert_eq!(after_sym.len(), 2);
+        assert!(after_sym[0].diff_ru.contains("(ilvl 20)"));
+        assert!(after_sym[1].diff_ru.contains("(ilvl 40)"));
+    }
+
+    #[test]
     fn pass1_neural_features_resolve_dynamically_interned_fracture_and_pending_desecrate() {
         let mut pool = sorceress_wand_pool();
         pool.allow_fracturing = true;
@@ -41077,11 +43657,12 @@ mod tests {
             );
         }
 
-        // --- Case E (P1 #1 between recovery nodes): An earlier recovery step merging siblings
-        //     (30% + 20%) must split when the 30% state becomes a visible node in a later recovery
-        //     chain, so the arrow between recovery steps carries exact 0.30 instead of 0.50.
+        // --- Case E (bisimilar recovery siblings): When both ilvl siblings (30% + 20%) have
+        //     proven identical policy, costs, and full transition distributions, local fixed-policy
+        //     bisimulation unites them into ONE recovery class so r1 -> r2_seed carries exact 0.50
+        //     and r2_seed carries summed unique expected_visits (0.5 + 0.2 = 0.7).
         {
-            let mut b = base_built;
+            let mut b = base_built.clone();
             let j55_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
             b.affix_defs.push(AffixDef {
                 id: j55_aid,
@@ -41209,10 +43790,3197 @@ mod tests {
                 .find(|br| !br.is_restart && br.next_state_id == r2_seed)
                 .unwrap();
             assert!(
-                (br_to_r2.probability - 0.30).abs() < 1e-6,
-                "arrow from earlier recovery step r1 into later recovery step r2_seed must carry exact 0.30 prob, got {}",
+                (br_to_r2.probability - 0.50).abs() < 1e-6,
+                "bisimilar siblings r2_seed + r2_sib must unite into a 0.50 arrow from r1, got {}",
                 br_to_r2.probability
             );
+            let r2_step = steps.iter().find(|s| s.state_id == r2_seed).unwrap();
+            assert!(
+                (r2_step.expected_visits - 0.70).abs() < 1e-6,
+                "merged recovery class r2_seed must sum unique visits (0.5 + 0.2 = 0.7), got {}",
+                r2_step.expected_visits
+            );
+            assert_eq!(r2_step.state_summary_en, "Magic [Junk Suffix]");
+        }
+
+        // --- Case E2 (negative diverging continuation between recovery nodes): When ilvl siblings
+        //     (30% + 20%) take the same action ID but have diverging transition probabilities
+        //     (50% GOAL vs 10% GOAL), bisimulation MUST keep them separate so r1 -> r2_seed stays
+        //     exact 0.30 and r2_sib stays separate at 0.20.
+        {
+            let mut b = base_built;
+            let j55_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j55_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 921,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 55,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 55)".to_owned(),
+                "Мусорный суффикс (ilvl 55)".to_owned(),
+            ));
+            let j70_aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: j70_aid,
+                slot: AffixSlot::Suffix,
+                mod_group: 922,
+                tier: 99,
+                roll_class: 0,
+                ilvl: 70,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((
+                "Junk Suffix (ilvl 70)".to_owned(),
+                "Мусорный суффикс (ilvl 70)".to_owned(),
+            ));
+
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let r1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r2_seed = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j55_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let r2_sib = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [j70_aid, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "act_g0",
+                "G0",
+                "G0",
+                &[(GOAL_STATE, 0.50), (r1, 0.30), (r2_seed, 0.20)],
+            );
+            let a_r1 = push_action(
+                &mut b,
+                "act_r1",
+                "R1",
+                "R1",
+                &[
+                    (GOAL_STATE, 0.40),
+                    (r2_seed, 0.30),
+                    (r2_sib, 0.20),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_r2_good = push_action(
+                &mut b,
+                "shared_r2",
+                "Shared R2",
+                "Общий R2",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_r2_bad = push_action(
+                &mut b,
+                "shared_r2",
+                "Shared R2",
+                "Общий R2",
+                &[(GOAL_STATE, 0.10), (HUB_MARKET_STATE, 0.90)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[r1 as usize] = a_r1;
+            pol[r2_seed as usize] = a_r2_good;
+            pol[r2_sib as usize] = a_r2_bad;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 2.0;
+            visits[g0 as usize] = 2.0;
+            visits[r1 as usize] = 0.9;
+            visits[r2_seed as usize] = 0.5;
+            visits[r2_sib as usize] = 0.2;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let r1_step = steps.iter().find(|s| s.state_id == r1).unwrap();
+            let br_to_r2 = r1_step
+                .branches
+                .iter()
+                .find(|br| !br.is_restart && br.next_state_id == r2_seed)
+                .unwrap();
+            assert!(
+                (br_to_r2.probability - 0.30).abs() < 1e-6,
+                "diverging sibling r2_sib must NOT merge into r2_seed; expected 0.30, got {}",
+                br_to_r2.probability
+            );
+            let br_to_sib = r1_step
+                .branches
+                .iter()
+                .find(|br| !br.is_restart && br.next_state_id == r2_sib)
+                .unwrap();
+            assert!(
+                (br_to_sib.probability - 0.20).abs() < 1e-6,
+                "diverging sibling r2_sib must remain separate at 0.20, got {}",
+                br_to_sib.probability
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines, clippy::similar_names)]
+    fn recovery_bisimulation_deduplicates_cycles_splits_whittling_tracks_multi_parent_and_hidden_branches()
+     {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: 0,
+            }],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 400,
+            mc_rollouts: 8,
+            ..CraftSolveConfig::default()
+        };
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let base_built = solved.built;
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_affix = |b: &mut BuiltWandGraph,
+                          slot: AffixSlot,
+                          mod_group: u16,
+                          tier: u8,
+                          ilvl: u8,
+                          en: &str,
+                          ru: &str|
+         -> AffixId {
+            let aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: aid,
+                slot,
+                mod_group,
+                tier,
+                roll_class: 0,
+                ilvl,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((en.to_owned(), ru.to_owned()));
+            aid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        family_id: 0,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        // --- Test 1: Augment <-> Annul cycle uniting Junk Suffix (ilvl 74, ilvl 30) + T3 Cast Speed
+        //     (below goal) into ONE pair of recovery cards with valid back-edge, summed unique
+        //     visits, generalized removal diff, and clean Golden parent arrows, while Junk Prefix
+        //     stays in a separate recovery chain.
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let t1_cast = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                20,
+                1,
+                75,
+                "T1 Cast Speed",
+                "T1 Скорость сотворения",
+            );
+            let js74 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                930,
+                99,
+                74,
+                "Junk Suffix (ilvl 74)",
+                "Мусорный суффикс (ilvl 74)",
+            );
+            let js30 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                931,
+                99,
+                30,
+                "Junk Suffix (ilvl 30)",
+                "Мусорный суффикс (ilvl 30)",
+            );
+            let t3_cast_bg = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                20,
+                3,
+                50,
+                "T3 Cast Speed (below goal)",
+                "T3 Скорость сотворения (ниже цели)",
+            );
+            let jp74 = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                932,
+                99,
+                74,
+                "Junk Prefix (ilvl 74)",
+                "Мусорный префикс (ilvl 74)",
+            );
+
+            let s_white = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_gold_t1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_js74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_js30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t3bg = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_jp74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            // Intermediate 2-mod Magic states forming Augment <-> Annul cycles
+            let s_t1_js74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t1_js30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t1_t3bg = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_jp74_t1c = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [t1_cast, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            // Separate per-branch miss states whose policy is `restart` -> HUB_MARKET_STATE
+            let s_miss74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_miss30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_miss_bg = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_white_base", "B", "К", &[(s_white, 1.0)]);
+            let a_trans = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[
+                    (s_gold_t1, 0.10),
+                    (s_js74, 0.30),
+                    (s_js30, 0.22),
+                    (s_t3bg, 0.08),
+                    (s_jp74, 0.20),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_finish = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_restart = push_action(
+                &mut b,
+                "restart",
+                "Abandon item & buy fresh base",
+                "Сбросить предмет и купить новую базу",
+                &[(HUB_MARKET_STATE, 1.0)],
+            );
+
+            // Identical Augment -> Annul <-> Suffix loop across js74, js30, and t3bg
+            let a_aug74 = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_t1_js74, 0.10), (s_miss74, 0.90)],
+            );
+            let a_aug30 = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_t1_js30, 0.10), (s_miss30, 0.90)],
+            );
+            let a_aug_bg = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_t1_t3bg, 0.10), (s_miss_bg, 0.90)],
+            );
+            let a_annul74 = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold_t1, 0.50), (s_js74, 0.50)],
+            );
+            let a_annul30 = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold_t1, 0.50), (s_js30, 0.50)],
+            );
+            let a_annul_bg = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold_t1, 0.50), (s_t3bg, 0.50)],
+            );
+
+            // Separate Junk Prefix loop
+            let a_aug_jp = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_jp74_t1c, 0.10), (s_miss74, 0.90)],
+            );
+            let a_annul_jp = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(GOAL_STATE, 0.50), (s_jp74, 0.50)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_white as usize] = a_trans;
+            pol[s_gold_t1 as usize] = a_finish;
+            pol[s_js74 as usize] = a_aug74;
+            pol[s_js30 as usize] = a_aug30;
+            pol[s_t3bg as usize] = a_aug_bg;
+            pol[s_t1_js74 as usize] = a_annul74;
+            pol[s_t1_js30 as usize] = a_annul30;
+            pol[s_t1_t3bg as usize] = a_annul_bg;
+            pol[s_jp74 as usize] = a_aug_jp;
+            pol[s_jp74_t1c as usize] = a_annul_jp;
+            pol[s_miss74 as usize] = a_restart;
+            pol[s_miss30 as usize] = a_restart;
+            pol[s_miss_bg as usize] = a_restart;
+
+            let mut vals = vec![100.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 100.0;
+            visits[s_white as usize] = 100.0;
+            visits[s_gold_t1 as usize] = 20.0;
+            visits[s_js74 as usize] = 30.0;
+            visits[s_js30 as usize] = 22.0;
+            visits[s_t3bg as usize] = 8.0;
+            visits[s_t1_js74 as usize] = 3.0;
+            visits[s_t1_js30 as usize] = 2.2;
+            visits[s_t1_t3bg as usize] = 0.8;
+            visits[s_jp74 as usize] = 20.0;
+            visits[s_jp74_t1c as usize] = 2.0;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let rec_steps: Vec<&PlanStep> = steps.iter().filter(|s| s.is_recovery).collect();
+            // Exactly 4 recovery cards total: 2 for the unified Suffix cycle + 2 for Junk Prefix!
+            assert_eq!(
+                rec_steps.len(),
+                4,
+                "3 equivalent suffix states must collapse into 1 pair (2 cards), plus 2 for Junk Prefix: {:?}",
+                rec_steps
+                    .iter()
+                    .map(|s| (s.state_id, &s.state_summary_en))
+                    .collect::<Vec<_>>()
+            );
+
+            // Suffix seed card = rep s_js74 (highest visits = 30.0 among {s_js74, s_js30, s_t3bg})
+            let suf_card = steps.iter().find(|s| s.state_id == s_js74).unwrap();
+            assert_eq!(suf_card.state_summary_en, "Magic [Non-target suffix]");
+            assert_eq!(suf_card.state_summary_ru, "Волшебный [Нецелевой суффикс]");
+            assert!(
+                (suf_card.expected_visits - 60.0).abs() < 1e-6,
+                "suffix recovery card must sum unique visits (30 + 22 + 8 = 60), got {}",
+                suf_card.expected_visits
+            );
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| s.state_id != s_js30 && s.state_id != s_t3bg),
+                "duplicate suffix states must not emit separate cards"
+            );
+
+            // Suffix intermediate Annul card = rep s_t1_js74
+            let mid_card = steps.iter().find(|s| s.state_id == s_t1_js74).unwrap();
+            assert_eq!(
+                mid_card.state_summary_en,
+                "Magic [T1 More Spell Damage, Non-target suffix]"
+            );
+            assert_eq!(
+                mid_card.state_summary_ru,
+                "Волшебный [T1 Больше урона от чар, Нецелевой суффикс]"
+            );
+            assert!(
+                (mid_card.expected_visits - 6.0).abs() < 1e-6,
+                "intermediate annul card must sum unique visits (3 + 2.2 + 0.8 = 6), got {}",
+                mid_card.expected_visits
+            );
+            let br_to_gold = mid_card
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_gold_t1)
+                .unwrap();
+            assert_eq!(br_to_gold.diff_en, "\u{2212} Non-target suffix");
+            assert_eq!(br_to_gold.diff_ru, "\u{2212} Нецелевой суффикс");
+            let br_back = mid_card
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_js74)
+                .unwrap();
+            assert!((br_back.probability - 0.50).abs() < 1e-6);
+            assert_eq!(br_back.summary_en, "Magic [Non-target suffix]");
+
+            // Golden step s_white must have ONE clean 52% Junk Suffix branch (no ilvl noise) AND
+            // exact T3 Cast Speed (below goal) 8% branch, BOTH pointing to s_js74!
+            let white_step = steps.iter().find(|s| s.state_id == s_white).unwrap();
+            let br_junk_suf = white_step
+                .branches
+                .iter()
+                .find(|br| br.summary_en == "Magic [Junk Suffix]")
+                .expect("all equivalent ilvl Junk Suffix siblings must unite without ilvl noise");
+            assert_eq!(br_junk_suf.next_state_id, s_js74);
+            assert!((br_junk_suf.probability - 0.52).abs() < 1e-6);
+            let br_t3_bg = white_step
+                .branches
+                .iter()
+                .find(|br| br.summary_en == "Magic [T3 Cast Speed (below goal)]")
+                .expect("T3 Cast Speed (below goal) must keep its exact label on Golden step");
+            assert_eq!(br_t3_bg.next_state_id, s_js74);
+            assert!((br_t3_bg.probability - 0.08).abs() < 1e-6);
+
+            // Junk Prefix must remain a separate recovery card!
+            assert!(
+                steps.iter().any(|s| s.state_id == s_jp74 && s.is_recovery),
+                "Junk Prefix must stay separate from Junk Suffix"
+            );
+        }
+
+        // --- Test 2: Same 1st hop, diverging 2nd-hop Whittling on different ilvls -> MUST stay
+        //     separate with exact `(ilvl 30)` and `(ilvl 74)` labels!
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                60,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let jp50 = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                940,
+                99,
+                50,
+                "Junk Prefix (ilvl 50)",
+                "Мусорный префикс (ilvl 50)",
+            );
+            let js30 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                941,
+                99,
+                30,
+                "Junk Suffix (ilvl 30)",
+                "Мусорный суффикс (ilvl 30)",
+            );
+            let js74 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                942,
+                99,
+                74,
+                "Junk Suffix (ilvl 74)",
+                "Мусорный суффикс (ilvl 74)",
+            );
+
+            let s_gold = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_h1_30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_h1_74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_h2_30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, jp50, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_h2_74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, jp50, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_after_whit_30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, jp50, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_after_whit_74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_gold, 1.0)]);
+            let a_gold = push_action(
+                &mut b,
+                "exalt",
+                "Exalted Orb",
+                "Сфера возвышения",
+                &[
+                    (GOAL_STATE, 0.40),
+                    (s_h1_30, 0.30),
+                    (s_h1_74, 0.25),
+                    (HUB_MARKET_STATE, 0.05),
+                ],
+            );
+            // Hop 1: identical action `exalt` with identical 50%/50% probabilities!
+            let a_h1_30 = push_action(
+                &mut b,
+                "exalt",
+                "Exalted Orb",
+                "Сфера возвышения",
+                &[(s_h2_30, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_h1_74 = push_action(
+                &mut b,
+                "exalt",
+                "Exalted Orb",
+                "Сфера возвышения",
+                &[(s_h2_74, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            // Hop 2: Whittling removes lowest ilvl (js30 on s_h2_30 -> s_after_whit_30 vs jp50 on s_h2_74 -> s_after_whit_74)!
+            let a_h2_30 = push_action(
+                &mut b,
+                "whittling_chaos",
+                "Omen of Whittling + Chaos",
+                "Предзн. обтачивания + Хаос",
+                &[(GOAL_STATE, 0.40), (s_after_whit_30, 0.60)],
+            );
+            let a_h2_74 = push_action(
+                &mut b,
+                "whittling_chaos",
+                "Omen of Whittling + Chaos",
+                "Предзн. обтачивания + Хаос",
+                &[(GOAL_STATE, 0.40), (s_after_whit_74, 0.60)],
+            );
+            let a_fin30 = push_action(
+                &mut b,
+                "annul",
+                "Annul",
+                "Отмена",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_fin74 = push_action(
+                &mut b,
+                "annul",
+                "Annul",
+                "Отмена",
+                &[(GOAL_STATE, 0.20), (HUB_MARKET_STATE, 0.80)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_gold as usize] = a_gold;
+            pol[s_h1_30 as usize] = a_h1_30;
+            pol[s_h1_74 as usize] = a_h1_74;
+            pol[s_h2_30 as usize] = a_h2_30;
+            pol[s_h2_74 as usize] = a_h2_74;
+            pol[s_after_whit_30 as usize] = a_fin30;
+            pol[s_after_whit_74 as usize] = a_fin74;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[s_gold as usize] = 10.0;
+            visits[s_h1_30 as usize] = 3.0;
+            visits[s_h1_74 as usize] = 2.5;
+            visits[s_h2_30 as usize] = 1.5;
+            visits[s_h2_74 as usize] = 1.25;
+            visits[s_after_whit_30 as usize] = 0.9;
+            visits[s_after_whit_74 as usize] = 0.75;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let c30 = steps
+                .iter()
+                .find(|s| s.state_id == s_h1_30)
+                .expect("ilvl 30 recovery card must exist");
+            let c74 = steps.iter().find(|s| s.state_id == s_h1_74).expect(
+                "ilvl 74 recovery card must stay separate due to diverging 2nd-hop Whittling",
+            );
+            assert!(
+                c30.state_summary_en.contains("(ilvl 30)"),
+                "expected exact ilvl 30 label, got {}",
+                c30.state_summary_en
+            );
+            assert!(
+                c74.state_summary_en.contains("(ilvl 74)"),
+                "expected exact ilvl 74 label, got {}",
+                c74.state_summary_en
+            );
+            let gold_step = steps.iter().find(|s| s.state_id == s_gold).unwrap();
+            let br30 = gold_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_h1_30)
+                .unwrap();
+            let br74 = gold_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_h1_74)
+                .unwrap();
+            assert!((br30.probability - 0.30).abs() < 1e-6);
+            assert!((br74.probability - 0.25).abs() < 1e-6);
+            assert!(br30.summary_en.contains("(ilvl 30)"));
+            assert!(br74.summary_en.contains("(ilvl 74)"));
+        }
+
+        // --- Test 3: Multi-parent entry into one equivalence class -> visits counted ONCE,
+        //     incoming edge probs preserved independently per Golden parent!
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let js55 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                950,
+                99,
+                55,
+                "Junk Suffix (ilvl 55)",
+                "Мусорный суффикс (ilvl 55)",
+            );
+            let js70 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                951,
+                99,
+                70,
+                "Junk Suffix (ilvl 70)",
+                "Мусорный суффикс (ilvl 70)",
+            );
+
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let g1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_a = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js55, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_b = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js70, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[(g1, 0.50), (s_a, 0.30), (s_b, 0.20)],
+            );
+            let a_g1 = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 0.70), (s_a, 0.15), (HUB_MARKET_STATE, 0.15)],
+            );
+            let a_rec = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(GOAL_STATE, 0.40), (HUB_MARKET_STATE, 0.60)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[g1 as usize] = a_g1;
+            pol[s_a as usize] = a_rec;
+            pol[s_b as usize] = a_rec;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[g0 as usize] = 10.0;
+            visits[g1 as usize] = 5.0;
+            visits[s_a as usize] = 3.75;
+            visits[s_b as usize] = 2.00;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let rec_card = steps.iter().find(|s| s.state_id == s_a).unwrap();
+            assert!(
+                (rec_card.expected_visits - 5.75).abs() < 1e-6,
+                "multi-parent class visits must be summed once (3.75 + 2.00 = 5.75), got {}",
+                rec_card.expected_visits
+            );
+            let g0_step = steps.iter().find(|s| s.state_id == g0).unwrap();
+            let g0_br = g0_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_a)
+                .unwrap();
+            assert!(
+                (g0_br.probability - 0.50).abs() < 1e-6,
+                "g0 incoming prob into class must be 0.30 + 0.20 = 0.50, got {}",
+                g0_br.probability
+            );
+            let g1_step = steps.iter().find(|s| s.state_id == g1).unwrap();
+            let g1_br = g1_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_a)
+                .unwrap();
+            assert!(
+                (g1_br.probability - 0.15).abs() < 1e-6,
+                "g1 incoming prob into class must remain independent 0.15, got {}",
+                g1_br.probability
+            );
+        }
+
+        // --- Test 4: Hidden 6th branch diverges while top 5 visible branches match -> NOT merged!
+        {
+            let mut b = base_built;
+            let js55 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                960,
+                99,
+                55,
+                "Junk Suffix (ilvl 55)",
+                "Мусорный суффикс (ilvl 55)",
+            );
+            let js70 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                961,
+                99,
+                70,
+                "Junk Suffix (ilvl 70)",
+                "Мусорный суффикс (ilvl 70)",
+            );
+
+            let g0 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_a = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js55, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_b = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js70, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let mut common_top5 = Vec::with_capacity(5);
+            for idx in 0..5u16 {
+                let aid = push_affix(
+                    &mut b,
+                    AffixSlot::Prefix,
+                    970 + idx,
+                    1,
+                    70,
+                    &format!("T1 Shared Mod {idx}"),
+                    &format!("T1 Общий мод {idx}"),
+                );
+                common_top5.push(push_state(
+                    &mut b,
+                    ItemKey::new(
+                        [aid, AffixId::EMPTY, AffixId::EMPTY],
+                        [AffixId::EMPTY; 3],
+                        ItemFlags::with_rarity(Rarity::Rare),
+                    ),
+                ));
+            }
+            let aid6_a = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                980,
+                1,
+                70,
+                "T1 Sixth A",
+                "T1 Шестой A",
+            );
+            let aid6_b = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                981,
+                1,
+                70,
+                "T1 Sixth B",
+                "T1 Шестой B",
+            );
+            let s6_a = push_state(
+                &mut b,
+                ItemKey::new(
+                    [aid6_a, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s6_b = push_state(
+                &mut b,
+                ItemKey::new(
+                    [aid6_b, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(g0, 1.0)]);
+            let a_g0 = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[(GOAL_STATE, 0.40), (s_a, 0.35), (s_b, 0.25)],
+            );
+            // Both s_a and s_b have the EXACT same top-5 continuing outcomes (0.25, 0.20, 0.18,
+            // 0.15, 0.12 -> 0.90), differing ONLY in the 6th outcome (0.10, hidden after top-5 cap).
+            let a_sa = push_action(
+                &mut b,
+                "chaos",
+                "Chaos Orb",
+                "Сфера хаоса",
+                &[
+                    (common_top5[0], 0.25),
+                    (common_top5[1], 0.20),
+                    (common_top5[2], 0.18),
+                    (common_top5[3], 0.15),
+                    (common_top5[4], 0.12),
+                    (s6_a, 0.10),
+                ],
+            );
+            let a_sb = push_action(
+                &mut b,
+                "chaos",
+                "Chaos Orb",
+                "Сфера хаоса",
+                &[
+                    (common_top5[0], 0.25),
+                    (common_top5[1], 0.20),
+                    (common_top5[2], 0.18),
+                    (common_top5[3], 0.15),
+                    (common_top5[4], 0.12),
+                    (s6_b, 0.10),
+                ],
+            );
+            let a_to_goal = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_to_goal_slow = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(GOAL_STATE, 0.05), (HUB_MARKET_STATE, 0.95)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[g0 as usize] = a_g0;
+            pol[s_a as usize] = a_sa;
+            pol[s_b as usize] = a_sb;
+            for &c in &common_top5 {
+                pol[c as usize] = a_to_goal;
+            }
+            pol[s6_a as usize] = a_to_goal;
+            pol[s6_b as usize] = a_to_goal_slow;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[g0 as usize] = 10.0;
+            visits[s_a as usize] = 3.5;
+            visits[s_b as usize] = 2.5;
+            for &c in &common_top5 {
+                visits[c as usize] = 1.0;
+            }
+            visits[s6_a as usize] = 0.35;
+            visits[s6_b as usize] = 0.25;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            assert!(
+                steps.iter().any(|s| s.state_id == s_a && s.is_recovery),
+                "s_a must be emitted as its own recovery card"
+            );
+            assert!(
+                steps.iter().any(|s| s.state_id == s_b && s.is_recovery),
+                "s_b must NOT merge with s_a when hidden 6th branch diverges"
+            );
+            let g0_step = steps.iter().find(|s| s.state_id == g0).unwrap();
+            let br_a = g0_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_a)
+                .unwrap();
+            let br_b = g0_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_b)
+                .unwrap();
+            assert!((br_a.probability - 0.35).abs() < 1e-6);
+            assert!((br_b.probability - 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines, clippy::similar_names)]
+    fn recovery_group_truncation_exact_bisim_probs_and_conflicting_sibling_headers() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: 0,
+            }],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 400,
+            mc_rollouts: 8,
+            ..CraftSolveConfig::default()
+        };
+        let base_built = solve_wand_craft_with_policies(&pool, &cfg, None)
+            .unwrap()
+            .built;
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_affix = |b: &mut BuiltWandGraph,
+                          slot: AffixSlot,
+                          mod_group: u16,
+                          tier: u8,
+                          ilvl: u8,
+                          en: &str,
+                          ru: &str|
+         -> AffixId {
+            let aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: aid,
+                slot,
+                mod_group,
+                tier,
+                roll_class: 0,
+                ilvl,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((en.to_owned(), ru.to_owned()));
+            aid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        family_id: 0,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        // --- P1 #1: Group-based truncation preserves ALL sibling branches of a shared recovery
+        //     target on the exact 6-branch table: Golden 10%, Junk Suffix -> R1 52.5%,
+        //     T3 Cast Speed -> R1 2.9%, Junk Prefix -> R2 20%, Other 4.6%, Restart 10%.
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let t1_cast = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                20,
+                1,
+                75,
+                "T1 Cast Speed",
+                "T1 Скорость сотворения",
+            );
+            let js74 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                930,
+                99,
+                74,
+                "Junk Suffix (ilvl 74)",
+                "Мусорный суффикс (ilvl 74)",
+            );
+            let t3_cast_bg = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                20,
+                3,
+                50,
+                "T3 Cast Speed (below goal)",
+                "T3 Скорость сотворения (ниже цели)",
+            );
+            let jp74 = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                931,
+                99,
+                74,
+                "Junk Prefix (ilvl 74)",
+                "Мусорный префикс (ilvl 74)",
+            );
+            let t1_other = push_affix(&mut b, AffixSlot::Prefix, 30, 1, 75, "T1 Mana", "T1 Мана");
+
+            let s_white = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_gold = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_js = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t3 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_jp = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_other = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_other, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_other_dead = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_other, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_r1_mid_js = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_r1_mid_t3 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_r2_mid = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp74, AffixId::EMPTY, AffixId::EMPTY],
+                    [t1_cast, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_white, 1.0)]);
+            let a_trans = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[
+                    (s_gold, 0.10),
+                    (s_js, 0.525),
+                    (s_t3, 0.029),
+                    (s_jp, 0.20),
+                    (s_other, 0.046),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_finish = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_aug_js = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_r1_mid_js, 0.10), (HUB_MARKET_STATE, 0.90)],
+            );
+            let a_aug_t3 = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_r1_mid_t3, 0.10), (HUB_MARKET_STATE, 0.90)],
+            );
+            let a_annul_js = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold, 0.50), (s_js, 0.50)],
+            );
+            let a_annul_t3 = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold, 0.50), (s_t3, 0.50)],
+            );
+            let a_aug_jp = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_r2_mid, 0.10), (HUB_MARKET_STATE, 0.90)],
+            );
+            let a_annul_jp = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(GOAL_STATE, 0.50), (s_jp, 0.50)],
+            );
+            let a_other = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(s_other_dead, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_restart = push_action(
+                &mut b,
+                "restart",
+                "Reset",
+                "Сброс",
+                &[(HUB_MARKET_STATE, 1.0)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_white as usize] = a_trans;
+            pol[s_gold as usize] = a_finish;
+            pol[s_js as usize] = a_aug_js;
+            pol[s_t3 as usize] = a_aug_t3;
+            pol[s_r1_mid_js as usize] = a_annul_js;
+            pol[s_r1_mid_t3 as usize] = a_annul_t3;
+            pol[s_jp as usize] = a_aug_jp;
+            pol[s_r2_mid as usize] = a_annul_jp;
+            pol[s_other as usize] = a_other;
+            pol[s_other_dead as usize] = a_restart;
+
+            let mut vals = vec![100.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 100.0;
+            visits[s_white as usize] = 100.0;
+            visits[s_gold as usize] = 15.0;
+            visits[s_js as usize] = 52.5;
+            visits[s_t3 as usize] = 2.9;
+            visits[s_r1_mid_js as usize] = 5.25;
+            visits[s_r1_mid_t3 as usize] = 0.29;
+            visits[s_jp as usize] = 20.0;
+            visits[s_r2_mid as usize] = 2.0;
+            visits[s_other as usize] = 4.6;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let white_step = steps.iter().find(|s| s.state_id == s_white).unwrap();
+            let r1_branches: Vec<&BranchSummary> = white_step
+                .branches
+                .iter()
+                .filter(|br| br.next_state_id == s_js)
+                .collect();
+            assert_eq!(
+                r1_branches.len(),
+                2,
+                "BOTH 52.5% Junk Suffix and 2.9% T3 Cast Speed branches to R1 must be retained: {:?}",
+                white_step
+                    .branches
+                    .iter()
+                    .map(|br| (br.next_state_id, &br.summary_en, br.probability))
+                    .collect::<Vec<_>>()
+            );
+            let r1_prob_sum: f64 = r1_branches.iter().map(|br| br.probability).sum();
+            assert!(
+                (r1_prob_sum - 0.554).abs() < 1e-6,
+                "R1 incoming branches must sum to 55.4% (0.525 + 0.029), got {r1_prob_sum}"
+            );
+            assert!(
+                r1_branches
+                    .iter()
+                    .any(|br| (br.probability - 0.525).abs() < 1e-6),
+                "52.5% Junk Suffix branch must be retained"
+            );
+            assert!(
+                r1_branches
+                    .iter()
+                    .any(|br| (br.probability - 0.029).abs() < 1e-6),
+                "2.9% T3 Cast Speed branch must be retained"
+            );
+            assert!(
+                white_step
+                    .branches
+                    .iter()
+                    .any(|br| br.next_state_id == s_gold && (br.probability - 0.10).abs() < 1e-6)
+            );
+            assert!(
+                white_step
+                    .branches
+                    .iter()
+                    .any(|br| br.next_state_id == s_jp && (br.probability - 0.20).abs() < 1e-6)
+            );
+            assert!(
+                white_step
+                    .branches
+                    .iter()
+                    .any(|br| br.next_state_id == s_other && (br.probability - 0.046).abs() < 1e-6)
+            );
+            assert!(
+                white_step
+                    .branches
+                    .iter()
+                    .any(|br| br.is_restart && (br.probability - 0.10).abs() < 1e-6)
+            );
+        }
+
+        // --- P1 #2: Exact transitive probability signature & no dropping of tiny `p > 0` edges.
+        //     Verify both `[1e-11, 2e-12, 1.8e-11]` and `[2e-12, 1e-11, 1.8e-11]` stay strictly
+        //     split into 3 classes regardless of state ordering, AND a differing `5e-13` edge
+        //     keeps two states strictly split!
+        for probs in [[1e-11, 2e-12, 1.8e-11], [2e-12, 1e-11, 1.8e-11]] {
+            let mut b = base_built.clone();
+            let mut sids = Vec::with_capacity(3);
+            let mut acts = Vec::with_capacity(3);
+            for (idx, p) in probs.into_iter().enumerate() {
+                let aid = push_affix(
+                    &mut b,
+                    AffixSlot::Suffix,
+                    950 + idx as u16,
+                    99,
+                    30 + (idx as u8) * 10,
+                    &format!("Junk Suffix (ilvl {})", 30 + idx * 10),
+                    &format!("Мусорный суффикс (ilvl {})", 30 + idx * 10),
+                );
+                let sid = push_state(
+                    &mut b,
+                    ItemKey::new(
+                        [AffixId::EMPTY; 3],
+                        [aid, AffixId::EMPTY, AffixId::EMPTY],
+                        ItemFlags::with_rarity(Rarity::Magic),
+                    ),
+                );
+                let act = push_action(
+                    &mut b,
+                    "exalt",
+                    "Exalt",
+                    "Возвышение",
+                    &[(GOAL_STATE, p), (HUB_MARKET_STATE, 1.0 - p)],
+                );
+                sids.push(sid);
+                acts.push(act);
+            }
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            for (&sid, &act) in sids.iter().zip(acts.iter()) {
+                pol[sid as usize] = act;
+            }
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let visits = vec![1.0; n];
+            let mut scratch = SolverScratch::new();
+            let mut trans_cache = HashMap::new();
+            let full_golden = HashSet::new();
+            let direct_seeds: HashMap<u32, f64> = sids.iter().map(|&s| (s, 0.3)).collect();
+            let bisim = compute_local_policy_bisimulation(
+                &b,
+                &pol,
+                &vals,
+                &dist,
+                &visits,
+                None,
+                &mut scratch,
+                &mut trans_cache,
+                &full_golden,
+                &direct_seeds,
+                &[],
+            );
+            assert_eq!(
+                bisim.classes.len(),
+                3,
+                "exact signature must keep {:?} strictly split into 3 classes, got {:?}",
+                probs,
+                bisim.classes
+            );
+        }
+        {
+            let mut b = base_built.clone();
+            let js30 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                960,
+                99,
+                30,
+                "Junk Suffix (ilvl 30)",
+                "Мусорный суффикс (ilvl 30)",
+            );
+            let js40 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                961,
+                99,
+                40,
+                "Junk Suffix (ilvl 40)",
+                "Мусорный суффикс (ilvl 40)",
+            );
+            let t1_x = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let s_a = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_b = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js40, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_tiny = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_x, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let a_a = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[
+                    (GOAL_STATE, 0.50),
+                    (s_tiny, 5e-13),
+                    (HUB_MARKET_STATE, 0.50 - 5e-13),
+                ],
+            );
+            let a_b = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_tiny = push_action(&mut b, "regal", "Regal", "Царей", &[(GOAL_STATE, 1.0)]);
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[s_a as usize] = a_a;
+            pol[s_b as usize] = a_b;
+            pol[s_tiny as usize] = a_tiny;
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let visits = vec![1.0; n];
+            let mut scratch = SolverScratch::new();
+            let mut trans_cache = HashMap::new();
+            let full_golden = HashSet::new();
+            let direct_seeds = HashMap::from([(s_a, 0.5), (s_b, 0.5)]);
+            let bisim = compute_local_policy_bisimulation(
+                &b,
+                &pol,
+                &vals,
+                &dist,
+                &visits,
+                None,
+                &mut scratch,
+                &mut trans_cache,
+                &full_golden,
+                &direct_seeds,
+                &[],
+            );
+            assert_ne!(
+                bisim.canonical_node(s_a),
+                bisim.canonical_node(s_b),
+                "differing 5e-13 positive transition must keep s_a and s_b strictly split"
+            );
+        }
+
+        // --- P2 #3a: Conflicting ilvl sibling (`Junk Suffix ilvl 30 + T3 Cast Speed -> Augment`
+        //     vs `Junk Suffix ilvl 74 -> Whittling`): merged card MUST preserve `(ilvl 30)` and
+        //     NOT emit bare `Non-target suffix` / `Нецелевой суффикс`!
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let js30 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                970,
+                99,
+                30,
+                "Junk Suffix (ilvl 30)",
+                "Мусорный суффикс (ilvl 30)",
+            );
+            let js74 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                971,
+                99,
+                74,
+                "Junk Suffix (ilvl 74)",
+                "Мусорный суффикс (ilvl 74)",
+            );
+            let t3_cast_bg = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                20,
+                3,
+                50,
+                "T3 Cast Speed (below goal)",
+                "T3 Скорость сотворения чар (ниже цели)",
+            );
+
+            let s_white = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_gold = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_js30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t3bg = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_js74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t1_js30 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t1_t3bg = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [t3_cast_bg, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_t1_js74 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js74, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_white, 1.0)]);
+            let a_trans = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[
+                    (s_gold, 0.20),
+                    (s_js30, 0.30),
+                    (s_t3bg, 0.15),
+                    (s_js74, 0.25),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_finish = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_aug30 = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_t1_js30, 0.20), (HUB_MARKET_STATE, 0.80)],
+            );
+            let a_aug_bg = push_action(
+                &mut b,
+                "greater_augment",
+                "Greater Augment",
+                "Великое усиление",
+                &[(s_t1_t3bg, 0.20), (HUB_MARKET_STATE, 0.80)],
+            );
+            let a_annul30 = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold, 0.50), (s_js30, 0.50)],
+            );
+            let a_annul_bg = push_action(
+                &mut b,
+                "annul",
+                "Orb of Annulment",
+                "Сфера отмены",
+                &[(s_gold, 0.50), (s_t3bg, 0.50)],
+            );
+            let a_whit74 = push_action(
+                &mut b,
+                "whittling_chaos",
+                "Omen of Whittling + Chaos",
+                "Предзн. обтачивания + Хаос",
+                &[(s_t1_js74, 0.30), (HUB_MARKET_STATE, 0.70)],
+            );
+            let a_whit74_fin = push_action(
+                &mut b,
+                "whittling_chaos",
+                "Omen of Whittling + Chaos",
+                "Предзн. обтачивания + Хаос",
+                &[(GOAL_STATE, 0.40), (HUB_MARKET_STATE, 0.60)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_white as usize] = a_trans;
+            pol[s_gold as usize] = a_finish;
+            pol[s_js30 as usize] = a_aug30;
+            pol[s_t3bg as usize] = a_aug_bg;
+            pol[s_t1_js30 as usize] = a_annul30;
+            pol[s_t1_t3bg as usize] = a_annul_bg;
+            pol[s_js74 as usize] = a_whit74;
+            pol[s_t1_js74 as usize] = a_whit74_fin;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[s_white as usize] = 10.0;
+            visits[s_gold as usize] = 4.0;
+            visits[s_js30 as usize] = 3.0;
+            visits[s_t3bg as usize] = 1.5;
+            visits[s_t1_js30 as usize] = 0.6;
+            visits[s_t1_t3bg as usize] = 0.3;
+            visits[s_js74 as usize] = 2.5;
+            visits[s_t1_js74 as usize] = 0.75;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let merged_card = steps
+                .iter()
+                .find(|s| s.state_id == s_js30 && s.is_recovery)
+                .expect("merged {ilvl 30, T3 Cast Speed} recovery card must exist");
+            assert!(
+                merged_card
+                    .state_summary_en
+                    .contains("Junk Suffix (ilvl 30)")
+                    && merged_card
+                        .state_summary_en
+                        .contains("T3 Cast Speed (below goal)"),
+                "expected exact alternatives with (ilvl 30), got {}",
+                merged_card.state_summary_en
+            );
+            assert!(
+                !merged_card.state_summary_en.contains("Non-target suffix")
+                    && !merged_card.state_summary_ru.contains("Нецелевой суффикс"),
+                "must NOT emit bare Non-target suffix when ilvl 74 sibling diverges: en={} ru={}",
+                merged_card.state_summary_en,
+                merged_card.state_summary_ru
+            );
+            assert!(
+                merged_card
+                    .state_summary_ru
+                    .contains("Мусорный суффикс (ilvl 30)")
+                    && merged_card
+                        .state_summary_ru
+                        .contains("T3 Скорость сотворения чар (ниже цели)"),
+                "expected exact RU alternatives with (ilvl 30), got {}",
+                merged_card.state_summary_ru
+            );
+
+            let mid_card = steps
+                .iter()
+                .find(|s| s.state_id == s_t1_js30 && s.is_recovery)
+                .expect("intermediate merged annul card must exist");
+            let br_to_gold = mid_card
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_gold)
+                .unwrap();
+            assert!(
+                br_to_gold.diff_en.contains("Junk Suffix (ilvl 30)")
+                    && br_to_gold.diff_en.contains("T3 Cast Speed (below goal)")
+                    && !br_to_gold.diff_en.contains("Non-target suffix"),
+                "outgoing removal diff must stay honest when sibling diverges, got {}",
+                br_to_gold.diff_en
+            );
+            let br_back = mid_card
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_js30)
+                .unwrap();
+            assert!(
+                br_back.summary_en.contains("Junk Suffix (ilvl 30)")
+                    && br_back.summary_en.contains("T3 Cast Speed (below goal)")
+                    && !br_back.summary_en.contains("Non-target suffix"),
+                "back-edge summary to merged class must preserve (ilvl 30), got {}",
+                br_back.summary_en
+            );
+        }
+
+        // --- P2 #3b: Multiple ilvl positions varying simultaneously (`(20, 50)` + `(50, 20)` while
+        //     `(50, 50)` diverges) must join distinct member summaries AND emit the combined
+        //     `− Junk Prefix (ilvl 20, 50)` outgoing removal diff for `sinistral_annul`.
+        {
+            let mut b = base_built.clone();
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let jp20 = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                980,
+                99,
+                20,
+                "Junk Prefix (ilvl 20)",
+                "Мусорный префикс (ilvl 20)",
+            );
+            let jp50 = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                981,
+                99,
+                50,
+                "Junk Prefix (ilvl 50)",
+                "Мусорный префикс (ilvl 50)",
+            );
+            let js20 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                982,
+                99,
+                20,
+                "Junk Suffix (ilvl 20)",
+                "Мусорный суффикс (ilvl 20)",
+            );
+            let js50 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                983,
+                99,
+                50,
+                "Junk Suffix (ilvl 50)",
+                "Мусорный суффикс (ilvl 50)",
+            );
+            let s_white = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_gold = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_20_50 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp20, AffixId::EMPTY, AffixId::EMPTY],
+                    [js50, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_50_20 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp50, AffixId::EMPTY, AffixId::EMPTY],
+                    [js20, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_50_50 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [jp50, AffixId::EMPTY, AffixId::EMPTY],
+                    [js50, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_only_js50 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js50, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_only_js20 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js20, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let visits_info = vec![1.0; b.graph.num_states()];
+            let pool_set = HashSet::from([s_20_50, s_50_20, s_50_50]);
+            let info =
+                build_merged_class_info(&b, &visits_info, s_20_50, &[s_20_50, s_50_20], &pool_set);
+            assert_eq!(
+                info.summary_en,
+                "Rare [Junk Prefix (ilvl 20), Junk Suffix (ilvl 50)] / Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 20)]"
+            );
+            assert_eq!(
+                info.summary_ru,
+                "Редкий [Мусорный префикс (ilvl 20), Мусорный суффикс (ilvl 50)] / Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 20)]"
+            );
+            let (diff_en, diff_ru) =
+                describe_state_diff_with_merged(&b, s_20_50, s_only_js50, Some(&info), None);
+            assert_eq!(diff_en, "\u{2212} Junk Prefix (ilvl 20, 50)");
+            assert_eq!(diff_ru, "\u{2212} Мусорный префикс (ilvl 20, 50)");
+
+            // End-to-end plan extraction with `sinistral_annul` on `{s_20_50, s_50_20}` while
+            // `s_50_50` takes a diverging `whittling_chaos` action.
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_white, 1.0)]);
+            let a_alch = push_action(
+                &mut b,
+                "alchemy",
+                "Alchemy",
+                "Алхимия",
+                &[
+                    (s_gold, 0.20),
+                    (s_20_50, 0.25),
+                    (s_50_20, 0.25),
+                    (s_50_50, 0.20),
+                    (HUB_MARKET_STATE, 0.10),
+                ],
+            );
+            let a_finish = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_sin_20_50 = push_action(
+                &mut b,
+                "sinistral_annul",
+                "Omen of Sinistral Annulment + Annul",
+                "Предзн. левого аннулирования + Отмена",
+                &[(s_only_js50, 1.0)],
+            );
+            let a_sin_50_20 = push_action(
+                &mut b,
+                "sinistral_annul",
+                "Omen of Sinistral Annulment + Annul",
+                "Предзн. левого аннулирования + Отмена",
+                &[(s_only_js20, 1.0)],
+            );
+            let a_after_js50 = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(s_gold, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_after_js20 = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(s_gold, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_whit_50_50 = push_action(
+                &mut b,
+                "whittling_chaos",
+                "Omen of Whittling + Chaos",
+                "Предзн. обтачивания + Хаос",
+                &[(GOAL_STATE, 0.40), (HUB_MARKET_STATE, 0.60)],
+            );
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_white as usize] = a_alch;
+            pol[s_gold as usize] = a_finish;
+            pol[s_20_50 as usize] = a_sin_20_50;
+            pol[s_50_20 as usize] = a_sin_50_20;
+            pol[s_only_js50 as usize] = a_after_js50;
+            pol[s_only_js20 as usize] = a_after_js20;
+            pol[s_50_50 as usize] = a_whit_50_50;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[s_white as usize] = 10.0;
+            visits[s_gold as usize] = 4.0;
+            visits[s_20_50 as usize] = 2.5;
+            visits[s_50_20 as usize] = 2.5;
+            visits[s_only_js50 as usize] = 2.5;
+            visits[s_only_js20 as usize] = 2.5;
+            visits[s_50_50 as usize] = 2.0;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let merged_sin = steps
+                .iter()
+                .find(|s| s.state_id == s_20_50 && s.is_recovery)
+                .expect("merged (20, 50) / (50, 20) sinistral_annul card must exist");
+            assert_eq!(
+                merged_sin.state_summary_en,
+                "Rare [Junk Prefix (ilvl 20), Junk Suffix (ilvl 50)] / Rare [Junk Prefix (ilvl 50), Junk Suffix (ilvl 20)]"
+            );
+            assert_eq!(
+                merged_sin.state_summary_ru,
+                "Редкий [Мусорный префикс (ilvl 20), Мусорный суффикс (ilvl 50)] / Редкий [Мусорный префикс (ilvl 50), Мусорный суффикс (ilvl 20)]"
+            );
+            let sin_br = merged_sin
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_only_js50)
+                .expect("sinistral_annul outgoing branch to s_only_js50 must exist");
+            assert_eq!(
+                sin_br.diff_en, "\u{2212} Junk Prefix (ilvl 20, 50)",
+                "multi-ilvl merged class outgoing sinistral_annul diff must list both prefix ilvls"
+            );
+            assert_eq!(
+                sin_br.diff_ru, "\u{2212} Мусорный префикс (ilvl 20, 50)",
+                "multi-ilvl merged class outgoing sinistral_annul RU diff must list both prefix ilvls"
+            );
+        }
+
+        // --- P1: Rare positive Golden link (`5e-13`) and recovery class probability aggregation
+        //     (`6e-13 + 6e-13` and `5e-13` hop) must never be dropped by the `1e-12` display floor.
+        {
+            let mut b = base_built;
+            let t1_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let s_white = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_rare_gold = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(
+                &mut b,
+                "buy_base",
+                "Buy Base",
+                "Купить базу",
+                &[(s_white, 1.0)],
+            );
+            let a_trans = push_action(
+                &mut b,
+                "transmute",
+                "Transmute",
+                "Превращение",
+                &[(HUB_MARKET_STATE, 1.0 - 5e-13), (s_rare_gold, 5e-13)],
+            );
+            let a_finish = push_action(&mut b, "regal", "Regal", "Царей", &[(GOAL_STATE, 1.0)]);
+
+            let n = b.graph.num_states();
+            let mut pol = vec![ACTION_NONE; n];
+            pol[START_STATE as usize] = a_enter;
+            pol[HUB_MARKET_STATE as usize] = a_buy;
+            pol[s_white as usize] = a_trans;
+            pol[s_rare_gold as usize] = a_finish;
+
+            let mut vals = vec![100.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 2e12;
+            visits[s_white as usize] = 2e12;
+            visits[s_rare_gold as usize] = 1.0;
+
+            let mut scratch = SolverScratch::new();
+            let steps = extract_plan_steps(&b, &pol, &vals, &dist, &visits, None, &mut scratch, 24);
+            let white_step = steps
+                .iter()
+                .find(|s| s.state_id == s_white && !s.is_recovery)
+                .expect("s_white Golden step must exist");
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.state_id == s_rare_gold && !s.is_recovery),
+                "s_rare_gold Golden step must exist"
+            );
+            let rare_link = white_step
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_rare_gold)
+                .expect("s_rare_gold must have an incoming 5e-13 Golden edge from s_white");
+            assert!(
+                (rare_link.probability - 5e-13).abs() < 1e-18,
+                "expected 5e-13 Golden edge probability, got {}",
+                rare_link.probability
+            );
+
+            // Also verify `find_recovery_chain` aggregates `6e-13 + 6e-13` per bisimulation class
+            // without prematurely filtering `<= 1e-12` members before summing.
+            let js30 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                990,
+                99,
+                30,
+                "Junk Suffix (ilvl 30)",
+                "Мусорный суффикс (ilvl 30)",
+            );
+            let js40 = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                991,
+                99,
+                40,
+                "Junk Suffix (ilvl 40)",
+                "Мусорный суффикс (ilvl 40)",
+            );
+            let s_seed = push_state(
+                &mut b,
+                ItemKey::new(
+                    [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_c1 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js30, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let s_c2 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [js40, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+            let a_seed = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[
+                    (s_c1, 6e-13),
+                    (s_c2, 6e-13),
+                    (HUB_MARKET_STATE, 1.0 - 1.2e-12),
+                ],
+            );
+            let a_c1 = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 5e-13), (HUB_MARKET_STATE, 1.0 - 5e-13)],
+            );
+            let a_c2 = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[(GOAL_STATE, 5e-13), (HUB_MARKET_STATE, 1.0 - 5e-13)],
+            );
+            let n2 = b.graph.num_states();
+            pol.resize(n2, ACTION_NONE);
+            pol[s_seed as usize] = a_seed;
+            pol[s_c1 as usize] = a_c1;
+            pol[s_c2 as usize] = a_c2;
+            vals.resize(n2, 100.0);
+            let dist2 = vec![1u32; n2];
+            visits.resize(n2, 1.0);
+            let mut trans_cache = HashMap::new();
+            let full_golden = HashSet::new();
+            let direct_seeds = HashMap::from([(s_seed, 0.5)]);
+            let bisim = compute_local_policy_bisimulation(
+                &b,
+                &pol,
+                &vals,
+                &dist2,
+                &visits,
+                None,
+                &mut scratch,
+                &mut trans_cache,
+                &full_golden,
+                &direct_seeds,
+                &[],
+            );
+            assert_eq!(
+                bisim.canonical_node(s_c1),
+                bisim.canonical_node(s_c2),
+                "bisimilar s_c1 and s_c2 must merge into one class"
+            );
+            let targets = HashSet::from([GOAL_STATE]);
+            let included = HashSet::new();
+            let chain = find_recovery_chain(
+                &b,
+                &pol,
+                &vals,
+                &dist2,
+                None,
+                &mut scratch,
+                &mut trans_cache,
+                &bisim,
+                s_seed,
+                &targets,
+                &included,
+                5,
+                256,
+            );
+            assert_eq!(
+                chain,
+                Some((vec![s_seed, bisim.canonical_node(s_c1)], GOAL_STATE)),
+                "find_recovery_chain must preserve rare positive edges and class aggregation"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_merged_removal_diff_excludes_fractured_affix() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: 0,
+            }],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 400,
+            mc_rollouts: 8,
+            ..CraftSolveConfig::default()
+        };
+        let mut b = solve_wand_craft_with_policies(&pool, &cfg, None)
+            .unwrap()
+            .built;
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_affix = |b: &mut BuiltWandGraph,
+                          slot: AffixSlot,
+                          mod_group: u16,
+                          tier: u8,
+                          ilvl: u8,
+                          provenance: Provenance,
+                          locked: bool,
+                          en: &str,
+                          ru: &str|
+         -> AffixId {
+            let aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: aid,
+                slot,
+                mod_group,
+                tier,
+                roll_class: 0,
+                ilvl,
+                tag_mask: 0,
+                provenance,
+                locked,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((en.to_owned(), ru.to_owned()));
+            aid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        family_id: 0,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        let t1_spell = push_affix(
+            &mut b,
+            AffixSlot::Prefix,
+            10,
+            1,
+            75,
+            Provenance::Normal,
+            false,
+            "T1 More Spell Damage",
+            "T1 Больше урона от чар",
+        );
+        let jp10_frac = push_affix(
+            &mut b,
+            AffixSlot::Prefix,
+            980,
+            99,
+            10,
+            Provenance::Fractured,
+            true,
+            "Junk Prefix (ilvl 10) [Fractured]",
+            "Мусорный префикс (ilvl 10) [Расколот]",
+        );
+        let jp20 = push_affix(
+            &mut b,
+            AffixSlot::Prefix,
+            981,
+            99,
+            20,
+            Provenance::Normal,
+            false,
+            "Junk Prefix (ilvl 20)",
+            "Мусорный префикс (ilvl 20)",
+        );
+        let jp50 = push_affix(
+            &mut b,
+            AffixSlot::Prefix,
+            982,
+            99,
+            50,
+            Provenance::Normal,
+            false,
+            "Junk Prefix (ilvl 50)",
+            "Мусорный префикс (ilvl 50)",
+        );
+        let jp74 = push_affix(
+            &mut b,
+            AffixSlot::Prefix,
+            983,
+            99,
+            74,
+            Provenance::Normal,
+            false,
+            "Junk Prefix (ilvl 74)",
+            "Мусорный префикс (ilvl 74)",
+        );
+        let suf20 = push_affix(
+            &mut b,
+            AffixSlot::Suffix,
+            984,
+            99,
+            20,
+            Provenance::Normal,
+            false,
+            "Junk Suffix (ilvl 20)",
+            "Мусорный суффикс (ilvl 20)",
+        );
+        let suf50 = push_affix(
+            &mut b,
+            AffixSlot::Suffix,
+            985,
+            99,
+            50,
+            Provenance::Normal,
+            false,
+            "Junk Suffix (ilvl 50)",
+            "Мусорный суффикс (ilvl 50)",
+        );
+
+        let s_white = push_state(
+            &mut b,
+            ItemKey::new(
+                [AffixId::EMPTY; 3],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Normal),
+            ),
+        );
+        let s_gold = push_state(
+            &mut b,
+            ItemKey::new(
+                [t1_spell, AffixId::EMPTY, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_frac_20 = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp20, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_frac_50 = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp50, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_frac_74 = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp74, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_only_frac = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, AffixId::EMPTY, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+
+        // Multi-slot varying check (forces `ExplicitAlternatives` path): fractured prefix must
+        // never leak into removable prefix alternatives.
+        let s_multi_a = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp20, AffixId::EMPTY],
+                [suf50, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_multi_b = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp50, AffixId::EMPTY],
+                [suf20, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_multi_sib = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, jp50, AffixId::EMPTY],
+                [suf50, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+        let s_multi_after = push_state(
+            &mut b,
+            ItemKey::new(
+                [jp10_frac, AffixId::EMPTY, AffixId::EMPTY],
+                [suf50, AffixId::EMPTY, AffixId::EMPTY],
+                ItemFlags::with_rarity(Rarity::Rare),
+            ),
+        );
+
+        let visits_tmp = vec![1.0; b.graph.num_states()];
+        let multi_pool = HashSet::from([s_multi_a, s_multi_b, s_multi_sib]);
+        let multi_info = build_merged_class_info(
+            &b,
+            &visits_tmp,
+            s_multi_a,
+            &[s_multi_a, s_multi_b],
+            &multi_pool,
+        );
+        let (multi_diff_en, multi_diff_ru) =
+            describe_state_diff_with_merged(&b, s_multi_a, s_multi_after, Some(&multi_info), None);
+        assert_eq!(multi_diff_en, "\u{2212} Junk Prefix (ilvl 20, 50)");
+        assert_eq!(multi_diff_ru, "\u{2212} Мусорный префикс (ilvl 20, 50)");
+        assert!(
+            !multi_diff_en.contains("ilvl 10")
+                && !multi_diff_en.contains("[Fractured]")
+                && !multi_diff_ru.contains("ilvl 10")
+                && !multi_diff_ru.contains("[Расколот]")
+        );
+
+        // End-to-end `extract_plan_steps`: `{s_frac_20, s_frac_50}` merge into one recovery card
+        // taking Annul while `s_frac_74` diverges on Whittling.
+        let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+        let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_white, 1.0)]);
+        let a_alch = push_action(
+            &mut b,
+            "alchemy",
+            "Alchemy",
+            "Алхимия",
+            &[
+                (s_gold, 0.20),
+                (s_frac_20, 0.25),
+                (s_frac_50, 0.25),
+                (s_frac_74, 0.20),
+                (HUB_MARKET_STATE, 0.10),
+            ],
+        );
+        let a_finish = push_action(
+            &mut b,
+            "exalt",
+            "Exalt",
+            "Возвышение",
+            &[(GOAL_STATE, 0.50), (HUB_MARKET_STATE, 0.50)],
+        );
+        let a_annul_20 = push_action(
+            &mut b,
+            "annul",
+            "Orb of Annulment",
+            "Сфера отмены",
+            &[(s_only_frac, 1.0)],
+        );
+        let a_annul_50 = push_action(
+            &mut b,
+            "annul",
+            "Orb of Annulment",
+            "Сфера отмены",
+            &[(s_only_frac, 1.0)],
+        );
+        let a_after_frac = push_action(
+            &mut b,
+            "exalt",
+            "Exalt",
+            "Возвышение",
+            &[(s_gold, 0.50), (HUB_MARKET_STATE, 0.50)],
+        );
+        let a_whit_74 = push_action(
+            &mut b,
+            "whittling_chaos",
+            "Omen of Whittling + Chaos",
+            "Предзн. обтачивания + Хаос",
+            &[(GOAL_STATE, 0.40), (HUB_MARKET_STATE, 0.60)],
+        );
+
+        let n = b.graph.num_states();
+        let mut policy = vec![ACTION_NONE; n];
+        policy[START_STATE as usize] = a_enter;
+        policy[HUB_MARKET_STATE as usize] = a_buy;
+        policy[s_white as usize] = a_alch;
+        policy[s_gold as usize] = a_finish;
+        policy[s_frac_20 as usize] = a_annul_20;
+        policy[s_frac_50 as usize] = a_annul_50;
+        policy[s_only_frac as usize] = a_after_frac;
+        policy[s_frac_74 as usize] = a_whit_74;
+
+        let mut vals = vec![50.0; n];
+        vals[GOAL_STATE as usize] = 0.0;
+        let dist = vec![1u32; n];
+        let mut visits = vec![0.0; n];
+        visits[START_STATE as usize] = 1.0;
+        visits[HUB_MARKET_STATE as usize] = 10.0;
+        visits[s_white as usize] = 10.0;
+        visits[s_gold as usize] = 4.0;
+        visits[s_frac_20 as usize] = 2.5;
+        visits[s_frac_50 as usize] = 2.5;
+        visits[s_only_frac as usize] = 5.0;
+        visits[s_frac_74 as usize] = 2.0;
+
+        let mut scratch = SolverScratch::new();
+        let steps = extract_plan_steps(&b, &policy, &vals, &dist, &visits, None, &mut scratch, 24);
+        let merged_card = steps
+            .iter()
+            .find(|s| s.state_id == s_frac_20 && s.is_recovery)
+            .expect("merged {s_frac_20, s_frac_50} recovery card must exist");
+        let annul_br = merged_card
+            .branches
+            .iter()
+            .find(|br| br.next_state_id == s_only_frac)
+            .expect("annul branch to s_only_frac must exist");
+        assert_eq!(
+            annul_br.diff_en, "\u{2212} Junk Prefix (ilvl 20, 50)",
+            "Annul removal diff must exclude shared [Fractured] ilvl 10 prefix"
+        );
+        assert_eq!(
+            annul_br.diff_ru, "\u{2212} Мусорный префикс (ilvl 20, 50)",
+            "Annul RU removal diff must exclude shared [Расколот] ilvl 10 prefix"
+        );
+        assert!(
+            !annul_br.diff_en.contains("ilvl 10")
+                && !annul_br.diff_en.contains("[Fractured]")
+                && !annul_br.diff_ru.contains("ilvl 10")
+                && !annul_br.diff_ru.contains("[Расколот]")
+        );
+    }
+
+    #[test]
+    fn recovery_step_map_edges_preserved_under_truncation() {
+        let mut pool = sorceress_wand_pool();
+        pool.allow_fracturing = false;
+        pool.allow_desecration = false;
+        pool.goal = GoalSpec {
+            allowed_bases: vec![],
+            required: vec![ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: 0,
+            }],
+            groups: vec![],
+        };
+        let cfg = CraftSolveConfig {
+            budget: 500.0,
+            max_states: 400,
+            mc_rollouts: 8,
+            ..CraftSolveConfig::default()
+        };
+        let base_built = solve_wand_craft_with_policies(&pool, &cfg, None)
+            .unwrap()
+            .built;
+
+        let push_state = |b: &mut BuiltWandGraph, key: ItemKey| -> u32 {
+            let sid = b.graph.states.len() as u32;
+            b.graph.states.push(key);
+            b.graph.is_goal.push(false);
+            b.graph.salvage_value.push(NO_SALVAGE);
+            let off = *b.graph.state_action_offsets.last().unwrap();
+            b.graph.state_action_offsets.push(off);
+            b.expanded_states.push(true);
+            sid
+        };
+        let push_affix = |b: &mut BuiltWandGraph,
+                          slot: AffixSlot,
+                          mod_group: u16,
+                          tier: u8,
+                          ilvl: u8,
+                          en: &str,
+                          ru: &str|
+         -> AffixId {
+            let aid = AffixId::new(b.affix_defs.len() as u32).unwrap();
+            b.affix_defs.push(AffixDef {
+                id: aid,
+                slot,
+                mod_group,
+                tier,
+                roll_class: 0,
+                ilvl,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            b.affix_labels.push((en.to_owned(), ru.to_owned()));
+            aid
+        };
+        let push_action =
+            |b: &mut BuiltWandGraph, id: &str, en: &str, ru: &str, outs: &[(u32, f64)]| -> u32 {
+                let start = b.graph.outcomes.len() as u32;
+                for &(ns, w) in outs {
+                    b.graph.outcomes.push(Outcome {
+                        next_state: ns,
+                        family_id: 0,
+                        weight: w,
+                    });
+                }
+                let end = b.graph.outcomes.len() as u32;
+                let aidx = b.graph.actions.len() as u32;
+                b.graph.actions.push(Action {
+                    kind: ActionKind::Stochastic,
+                    currency_id: CurrencyId(0),
+                    currency_qty: 1.0,
+                    outcome_start: start,
+                    outcome_end: end,
+                });
+                b.action_meta.push(ActionMeta {
+                    id: id.to_owned(),
+                    name_en: en.to_owned(),
+                    name_ru: ru.to_owned(),
+                    entry_offer_id: None,
+                });
+                aidx
+            };
+
+        // Test both variants: (false) 402/403/404 are NOT in step_map (only 400 + GOAL are
+        // essential), and (true) 402/403/404 ARE also recovery cards in step_map (5 essential
+        // groups exceeding `base_max_continuing = 4`).
+        for branches_in_step_map in [false, true] {
+            let mut b = base_built.clone();
+            let mod_spell = push_affix(
+                &mut b,
+                AffixSlot::Prefix,
+                10,
+                1,
+                75,
+                "T1 More Spell Damage",
+                "T1 Больше урона от чар",
+            );
+            let mod_mana = push_affix(&mut b, AffixSlot::Prefix, 21, 1, 75, "T1 Mana", "T1 Мана");
+            let mod_cast = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                22,
+                1,
+                75,
+                "T1 Cast Speed",
+                "T1 Скорость сотворения",
+            );
+            let mod_crit = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                23,
+                1,
+                75,
+                "T1 Spell Crit",
+                "T1 Крит чар",
+            );
+            let mod_dead = push_affix(
+                &mut b,
+                AffixSlot::Suffix,
+                990,
+                99,
+                75,
+                "Junk Suffix (ilvl 75)",
+                "Мусорный суффикс (ilvl 75)",
+            );
+
+            let s_400 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Normal),
+                ),
+            );
+            let s_401 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [mod_spell, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_402 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [mod_mana, AffixId::EMPTY, AffixId::EMPTY],
+                    [AffixId::EMPTY; 3],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_403 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [mod_cast, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_404 = push_state(
+                &mut b,
+                ItemKey::new(
+                    [AffixId::EMPTY; 3],
+                    [mod_crit, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Magic),
+                ),
+            );
+            let s_dead = push_state(
+                &mut b,
+                ItemKey::new(
+                    [mod_mana, AffixId::EMPTY, AffixId::EMPTY],
+                    [mod_dead, AffixId::EMPTY, AffixId::EMPTY],
+                    ItemFlags::with_rarity(Rarity::Rare),
+                ),
+            );
+
+            let a_enter = push_action(&mut b, "enter_market", "M", "Р", &[(HUB_MARKET_STATE, 1.0)]);
+            let a_buy = push_action(&mut b, "buy_base", "B", "К", &[(s_400, 1.0)]);
+            let a_400 = if branches_in_step_map {
+                push_action(
+                    &mut b,
+                    "transmute",
+                    "Transmute",
+                    "Превращение",
+                    &[(s_401, 0.40), (s_404, 0.10), (HUB_MARKET_STATE, 0.50)],
+                )
+            } else {
+                push_action(
+                    &mut b,
+                    "transmute",
+                    "Transmute",
+                    "Превращение",
+                    &[(s_401, 0.40), (HUB_MARKET_STATE, 0.60)],
+                )
+            };
+            let a_401 = push_action(
+                &mut b,
+                "regal",
+                "Regal",
+                "Царей",
+                &[
+                    (GOAL_STATE, 0.20),
+                    (s_402, 0.20),
+                    (s_403, 0.20),
+                    (s_404, 0.20),
+                    (s_400, 0.05),
+                    (HUB_MARKET_STATE, 0.15),
+                ],
+            );
+            let branch_target = if branches_in_step_map {
+                GOAL_STATE
+            } else {
+                s_dead
+            };
+            let a_402 = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(branch_target, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_403 = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(branch_target, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_404 = push_action(
+                &mut b,
+                "exalt",
+                "Exalt",
+                "Возвышение",
+                &[(branch_target, 0.50), (HUB_MARKET_STATE, 0.50)],
+            );
+            let a_restart = push_action(
+                &mut b,
+                "restart",
+                "Reset",
+                "Сброс",
+                &[(HUB_MARKET_STATE, 1.0)],
+            );
+
+            let n = b.graph.num_states();
+            let mut policy = vec![ACTION_NONE; n];
+            policy[START_STATE as usize] = a_enter;
+            policy[HUB_MARKET_STATE as usize] = a_buy;
+            policy[s_400 as usize] = a_400;
+            policy[s_401 as usize] = a_401;
+            policy[s_402 as usize] = a_402;
+            policy[s_403 as usize] = a_403;
+            policy[s_404 as usize] = a_404;
+            policy[s_dead as usize] = a_restart;
+
+            let mut vals = vec![50.0; n];
+            vals[GOAL_STATE as usize] = 0.0;
+            let dist = vec![1u32; n];
+            let mut visits = vec![0.0; n];
+            visits[START_STATE as usize] = 1.0;
+            visits[HUB_MARKET_STATE as usize] = 10.0;
+            visits[s_400 as usize] = 10.0;
+            visits[s_401 as usize] = 4.0;
+            visits[s_402 as usize] = 0.8;
+            visits[s_403 as usize] = 0.8;
+            visits[s_404 as usize] = 0.8;
+
+            let mut scratch = SolverScratch::new();
+            let steps =
+                extract_plan_steps(&b, &policy, &vals, &dist, &visits, None, &mut scratch, 24);
+            assert!(
+                steps.iter().any(|s| s.state_id == s_400),
+                "step 400 must be in displayed steps"
+            );
+            let step_401 = steps
+                .iter()
+                .find(|s| s.state_id == s_401)
+                .expect("step 401 must be in displayed steps");
+            let back_edge = step_401
+                .branches
+                .iter()
+                .find(|br| br.next_state_id == s_400)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "401 -> 400 (5%) back-edge in step_map must survive truncation (branches_in_step_map={branches_in_step_map}): {:?}",
+                        step_401
+                            .branches
+                            .iter()
+                            .map(|br| (br.next_state_id, br.probability, br.is_goal, br.is_restart))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert!(
+                (back_edge.probability - 0.05).abs() < 1e-6,
+                "expected 5% back-edge probability, got {}",
+                back_edge.probability
+            );
+            assert!(
+                step_401
+                    .branches
+                    .iter()
+                    .any(|br| br.is_goal && (br.probability - 0.20).abs() < 1e-6),
+                "20% GOAL branch must survive"
+            );
+            assert!(
+                step_401
+                    .branches
+                    .iter()
+                    .any(|br| br.is_restart && (br.probability - 0.15).abs() < 1e-6),
+                "15% restart branch must survive"
+            );
+            if branches_in_step_map {
+                for sid in [s_402, s_403, s_404] {
+                    assert!(
+                        step_401.branches.iter().any(|br| br.next_state_id == sid),
+                        "displayed step_map branch {sid} must also survive truncation"
+                    );
+                }
+            }
         }
     }
 
@@ -43116,6 +48884,16 @@ mod tests {
             solve_wand_craft_min_cost_info(&pool, &tiny_cfg).err(),
             Some(SolverError::SearchLimitReached)
         );
+
+        let automatic = CraftSolveConfig {
+            recovery: RecoveryMode::Automatic,
+            ..tiny_cfg
+        };
+        let screened = solve_wand_craft_min_cost_info(&pool, &automatic).unwrap();
+        let recovered = solve_wand_craft(&pool, &automatic).unwrap();
+        assert!(recovered.recovery_route && !recovered.certified_optimal);
+        assert!(screened.explored_states > automatic.max_states);
+        assert!((screened.expected_cost - recovered.strategies[0].expected_cost).abs() < 1e-6);
 
         let full_cfg = CraftSolveConfig {
             max_states: 256,

@@ -13,17 +13,17 @@ use poe2_solver::{
     ACTION_NONE, ACTION_SALVAGE, ActionKind, BuiltWandGraph, CachedStrategyPolicy, CatalystKind,
     CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable, EntryBaseKind, EssenceMode,
     EssenceSpec, ModFamilySpec, Outcome, StrategyKind, build_wand_craft_graph,
-    is_better_min_ranked, solve_strategy_policy_for_kind,
+    is_better_min_ranked, solve_strategy_policy_with_progress,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_bridge::{
     BasePoolBundle, CurrentAffixInput, CurrentItemInput, ITEM_CLASS_SPECS, SolveGroupReqInput,
-    SolveModReqInput, SolveRequest, WandCatalogDto, WandModFamilyDto,
+    SolveModReqInput, SolveRequest, WandCatalogDto, WandModFamilyDto, WandModTierDto,
     build_base_families_and_essences, build_item_catalog_dto, build_solve_inputs_for_base_at_ilvl,
-    craft_currency_slug_for_class, find_item_class_spec, item_class_supports_astrid,
-    item_class_supports_catalysing, item_class_supports_lich_omens,
+    craft_currency_slug_for_class, expand_solve_request_equivalents, find_item_class_spec,
+    item_class_supports_astrid, item_class_supports_catalysing, item_class_supports_lich_omens,
     market_to_price_table_for_class, min_roll_class_for_threshold, normalize_currency_key,
     resolve_action_icons_for_class, roll_class_for_value, sanctify_max_roll, sanctify_min_roll,
     scaled_default_white_base_price_ex, select_optimal_base_and_ilvl,
@@ -170,6 +170,10 @@ pub struct SimActionsRequest {
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
     #[serde(default = "default_true")]
+    pub allow_essences: bool,
+    #[serde(default = "default_true")]
+    pub allow_alloys: bool,
+    #[serde(default = "default_true")]
     pub allow_catalysing: bool,
     #[serde(default = "default_true")]
     pub allow_hinekora_lock: bool,
@@ -196,6 +200,14 @@ pub struct SimActionDto {
     pub icon_files: Vec<String>,
     pub legal: bool,
     pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_ru: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_ru: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_en: Option<String>,
 }
 
 /// Rendered concrete affix line on a simulated item.
@@ -293,6 +305,10 @@ pub struct SimStepRequest {
     #[serde(default = "default_true")]
     pub allow_desecration: bool,
     #[serde(default = "default_true")]
+    pub allow_essences: bool,
+    #[serde(default = "default_true")]
+    pub allow_alloys: bool,
+    #[serde(default = "default_true")]
     pub allow_catalysing: bool,
     #[serde(default = "default_true")]
     pub allow_hinekora_lock: bool,
@@ -335,6 +351,7 @@ pub struct SimStepResponse {
 pub enum SimStrategyMode {
     #[default]
     SingleTrace,
+    Adaptive,
     Batch {
         runs: u32,
     },
@@ -357,6 +374,10 @@ pub struct SimStrategyRequest {
     pub cached_solve_id: Option<String>,
     #[serde(default)]
     pub keep_base: bool,
+    #[serde(default = "default_true")]
+    pub allow_essences: bool,
+    #[serde(default = "default_true")]
+    pub allow_alloys: bool,
     #[serde(default = "default_true")]
     pub allow_catalysing: bool,
     #[serde(default = "default_true")]
@@ -414,16 +435,18 @@ pub struct SimSingleTraceSummary {
     pub currency_spent: Vec<SimCurrencySpent>,
 }
 
-/// Output payload for `SimStrategyMode::Batch`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Output payload for fixed and adaptive batches.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SimBatchSummary {
-    pub total_runs: u32,
-    pub completed_runs: u32,
-    pub censored_runs: u32,
+    pub total_runs: usize,
+    pub completed_runs: usize,
+    pub censored_runs: usize,
+    #[serde(default)]
+    pub sampling: Option<poe2_solver::SamplingReport>,
     pub min_ex: f64,
-    pub p50_ex: f64,
+    pub p50_ex: Option<f64>,
     pub mean_ex: f64,
-    pub p90_ex: f64,
+    pub p90_ex: Option<f64>,
     pub max_ex: f64,
     pub avg_steps: f64,
     pub avg_attempts: f64,
@@ -447,9 +470,9 @@ pub struct SimStrategyResponse {
     pub graph_states_used: usize,
     pub graph_max_states: usize,
     pub graph_truncated: bool,
-    pub theoretical_expected_ex: f64,
-    pub theoretical_p50_ex: f64,
-    pub theoretical_p90_ex: f64,
+    pub theoretical_expected_ex: Option<f64>,
+    pub theoretical_p50_ex: Option<f64>,
+    pub theoretical_p90_ex: Option<f64>,
     pub single_trace: Option<SimSingleTraceSummary>,
     pub batch: Option<SimBatchSummary>,
 }
@@ -741,6 +764,8 @@ struct SimFlags {
     allow_whittling: bool,
     allow_fracturing: bool,
     allow_desecration: bool,
+    allow_essences: bool,
+    allow_alloys: bool,
     allow_catalysing: bool,
     allow_hinekora_lock: bool,
     allow_putrefaction: bool,
@@ -877,6 +902,8 @@ fn build_sim_context(
         allow_whittling: flags.allow_whittling,
         allow_fracturing: flags.allow_fracturing,
         allow_desecration: flags.allow_desecration,
+        allow_essences: flags.allow_essences,
+        allow_alloys: flags.allow_alloys,
         rule_profile: flags.rule_profile,
         allow_hinekora_lock: flags.allow_hinekora_lock,
         allow_catalysing: flags.allow_catalysing && item_class_supports_catalysing(class_spec.id),
@@ -911,6 +938,8 @@ fn build_sim_context(
             }
         }
     }
+    let expanded_threshold_req = expand_solve_request_equivalents(&threshold_req, &dto);
+    let threshold_req = expanded_threshold_req.as_ref();
 
     let mod_by_id: HashMap<&str, &ModRecord> =
         catalog.mods.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -920,7 +949,7 @@ fn build_sim_context(
         split_families,
         roll_thresholds,
     } = build_base_families_and_essences(
-        &threshold_req,
+        threshold_req,
         class_spec,
         &selected_base_tags,
         catalog,
@@ -981,12 +1010,7 @@ fn build_sim_context(
                 .find(|f| f.mod_group == a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier));
             let is_patch10_breach = flags.rule_profile == RuleProfile::Patch10
-                && dto_tier.is_some_and(|t| {
-                    t.mod_id == "EssenceBreach"
-                        || t.essence_name_en
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
-                });
+                && dto_tier.is_some_and(WandModTierDto::is_breach);
             let eff_fractured = a.provenance == Provenance::Fractured || is_patch10_breach;
             if let Some(rolled) = a.rolled_value {
                 let bounds = dto_tier
@@ -1067,12 +1091,7 @@ fn build_sim_context(
                 .iter()
                 .find(|f| f.mod_group == a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
-                .is_some_and(|t| {
-                    t.mod_id == "EssenceBreach"
-                        || t.essence_name_en
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
-                });
+                .is_some_and(WandModTierDto::is_breach);
         if a.provenance == Provenance::Fractured || is_patch10_breach {
             fractured_cnt += 1;
         }
@@ -1093,9 +1112,9 @@ fn build_sim_context(
             "Предмет может содержать не более 1 Метки Владыки Бездны (передано: {mark_cnt})."
         )));
     }
-    if fractured_cnt > 1 {
+    if fractured_cnt > 1 && flags.rule_profile == RuleProfile::Patch05 {
         return Err(AppError::BadRequest(format!(
-            "Предмет может содержать не более 1 расколотого мода (передано: {fractured_cnt})."
+            "В правилах PoE 2 0.5 предмет может содержать не более 1 расколотого мода (передано: {fractured_cnt}). Переключите профиль на PoE 2 1.0 для мульти-раскола (Forgemark)."
         )));
     }
     if non_putrefaction_pending_cnt > 1 {
@@ -1159,13 +1178,15 @@ fn build_sim_context(
         }
     };
 
-    let has_goal = !goal_required.is_empty()
-        || goal_groups
+    let has_goal = !threshold_req.required.is_empty()
+        || threshold_req
+            .groups
             .iter()
             .any(|g| !g.requirements.is_empty() && g.required_count > 0);
     let goal = GoalSpec {
-        required: goal_required.iter().map(to_mod_req).collect(),
-        groups: goal_groups
+        required: threshold_req.required.iter().map(to_mod_req).collect(),
+        groups: threshold_req
+            .groups
             .iter()
             .filter(|g| !g.requirements.is_empty() && g.required_count > 0)
             .map(|g| AffixGroupReq {
@@ -1303,12 +1324,7 @@ impl SimContext {
                 .get(&a.mod_group)
                 .and_then(|&fi| self.dto.families.get(fi))
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
-                .is_some_and(|t| {
-                    t.mod_id == "EssenceBreach"
-                        || t.essence_name_en
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("Essence of the Breach"))
-                });
+                .is_some_and(WandModTierDto::is_breach);
             if is_breach {
                 a.provenance = Provenance::Fractured;
                 a.is_crafted = true;
@@ -1645,6 +1661,32 @@ impl SimContext {
         max_per_side: usize,
     ) -> Vec<(u16, AffixSlot, u8, u8, f64)> {
         self.eligible_standard_rolls_opts(item, slot_filter, min_ilvl, None, 0, 1.0, max_per_side)
+    }
+
+    fn forgemark_rolls(
+        &self,
+        item: &CurrentItemInput,
+        target: usize,
+        currency: CraftCurrency,
+    ) -> Vec<(u16, AffixSlot, u8, u8, f64)> {
+        let a = &item.affixes[target];
+        let slot = self.affix_slot(a);
+        if let Some(min_ilvl) = currency.forgemark_min_ilvl() {
+            let mut stripped = item.clone();
+            stripped.affixes.remove(target);
+            return self.eligible_standard_rolls(&stripped, Some(slot), min_ilvl, 3);
+        }
+        if self.ilvl <= 35
+            && a.tier > 1
+            && let Some(fam) = self.solver_family(a.mod_group)
+            && let Some(t) = fam
+                .tiers
+                .iter()
+                .find(|t| t.tier == a.tier - 1 && t.weight > 0.0)
+        {
+            return vec![(a.mod_group, slot, t.tier, t.ilvl_req, 1.0)];
+        }
+        Vec::new()
     }
 
     /// Collects eligible Desecration families on `side` for `bone`, grouped per family with
@@ -2081,6 +2123,13 @@ enum ParsedSimAction {
     Fracturing {
         cost_ex: f64,
     },
+    Forgemark {
+        target: usize,
+        currency: CraftCurrency,
+        cost_ex: f64,
+        en: String,
+        ru: String,
+    },
     Divine {
         cost_ex: f64,
     },
@@ -2151,6 +2200,7 @@ enum AnnulMode {
 fn build_all_sim_actions(
     ctx: &SimContext,
     item_locked: bool,
+    affixes: &[CurrentAffixInput],
 ) -> Vec<(String, &'static str, ParsedSimAction)> {
     let p = &ctx.prices;
     let mut list: Vec<(String, &'static str, ParsedSimAction)> = Vec::with_capacity(64);
@@ -2515,6 +2565,34 @@ fn build_all_sim_actions(
             cost_ex: p.fracturing,
         },
     ));
+    if ctx.flags.rule_profile == RuleProfile::Patch10 && ctx.flags.allow_fracturing {
+        for currency in CraftCurrency::FORGEMARKS {
+            let cost_ex = p.forgemark_price(currency);
+            if !cost_ex.is_finite() || cost_ex <= 0.0 {
+                continue;
+            }
+            let (en, ru) = currency.standard_names();
+            for (target, affix) in affixes.iter().enumerate() {
+                if affix.special != AffixSpecial::None
+                    || affix.provenance != Provenance::Normal
+                    || affix.is_crafted
+                {
+                    continue;
+                }
+                list.push((
+                    currency.forgemark_action_id(affix.mod_group),
+                    CAT_SPECIAL,
+                    ParsedSimAction::Forgemark {
+                        target,
+                        currency,
+                        cost_ex,
+                        en: format!("{en} → {}", format_affix_short_en(ctx, affix)),
+                        ru: format!("{ru} → {}", format_affix_short_ru(ctx, affix)),
+                    },
+                ));
+            }
+        }
+    }
     if ctx.flags.allow_homogenising || ctx.flags.allow_legacy_omens {
         for (min_ilvl, orb_price, slug, en, ru) in regal_tiers {
             list.push((
@@ -3025,6 +3103,9 @@ fn action_display_meta(
         | ParsedSimAction::Chaos {
             cost_ex, en, ru, ..
         }
+        | ParsedSimAction::Forgemark {
+            cost_ex, en, ru, ..
+        }
         | ParsedSimAction::ApplyBone {
             cost_ex, en, ru, ..
         }
@@ -3463,6 +3544,27 @@ fn evaluate_action_legality(
             }
             Ok(())
         }
+        ParsedSimAction::Forgemark {
+            target, currency, ..
+        } => {
+            if item.rarity != Rarity::Rare {
+                return Err("Требуется редкий (жёлтый) предмет.".to_owned());
+            }
+            if SimContext::has_any_fractured(item) {
+                return Err("На предмете уже есть расколотый мод.".to_owned());
+            }
+            if ctx.find_pending_desecrate(item).is_some() {
+                return Err("Сначала раскройте мод Бездны в Колодце душ.".to_owned());
+            }
+            if ctx.forgemark_rolls(item, *target, *currency).is_empty() {
+                return Err(match currency.forgemark_min_ilvl() {
+                    None => "Для улучшения нужен ilvl ≤ 35 и доступный следующий тир.".to_owned(),
+                    Some(min) if ctx.ilvl < min => format!("Требуется ilvl ≥ {min}."),
+                    _ => "Нет доступных модов для перековки.".to_owned(),
+                });
+            }
+            Ok(())
+        }
         ParsedSimAction::Fracturing { .. } => {
             if !ctx.flags.allow_fracturing {
                 return Err("Раскалывающая сфера отключена в настройках.".to_owned());
@@ -3857,6 +3959,164 @@ fn evaluate_action_legality(
 // Operation 1: list_simulator_actions
 // ---------------------------------------------------------------------------
 
+fn normalize_single_line(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_essence_target_text(fam: &WandModFamilyDto, tier_num: u8) -> (String, String) {
+    let (slot_ru, slot_en) = match fam.slot {
+        AffixSlot::Prefix => ("П", "P"),
+        AffixSlot::Suffix => ("С", "S"),
+    };
+    let tier = fam
+        .tiers
+        .iter()
+        .find(|t| t.tier == tier_num)
+        .or_else(|| fam.tiers.first());
+    let (body_ru, body_en) = if let Some(t) = tier {
+        let ru = normalize_single_line(&t.stat_text_ru);
+        let en = normalize_single_line(&t.stat_text_en);
+        let summary = t.roll_summary.trim();
+        let body_ru = if !ru.is_empty() {
+            ru
+        } else if !summary.is_empty() {
+            format!("{} ({summary})", fam.label_ru)
+        } else {
+            fam.label_ru.clone()
+        };
+        let body_en = if !en.is_empty() {
+            en
+        } else if !summary.is_empty() {
+            format!("{} ({summary})", fam.label_en)
+        } else {
+            fam.label_en.clone()
+        };
+        (body_ru, body_en)
+    } else {
+        (fam.label_ru.clone(), fam.label_en.clone())
+    };
+    (
+        format!("{slot_ru} · {body_ru}"),
+        format!("{slot_en} · {body_en}"),
+    )
+}
+
+fn action_effect_meta(
+    ctx: &SimContext,
+    parsed: &ParsedSimAction,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let ParsedSimAction::Essence {
+        essence_idx,
+        crystallisation_side,
+        ..
+    } = parsed
+    else {
+        return (None, None, None, None);
+    };
+    let Some(ess) = ctx.essences.get(*essence_idx) else {
+        return (None, None, None, None);
+    };
+    if ess.is_abyss_mark {
+        let (detail_ru, detail_en) = match crystallisation_side {
+            Some(AffixSlot::Prefix) => (
+                "Редкий: удаляет префикс (левая кристаллизация) и ставит Метку; при использовании Кости в Колодце душ Метка сгорает, гарантируя мод Бездны",
+                "Rare: removes a prefix (Sinistral Crystallisation) and adds the Mark; burns at the Well of Souls to guarantee a Desecrated mod",
+            ),
+            Some(AffixSlot::Suffix) => (
+                "Редкий: удаляет суффикс (правая кристаллизация) и ставит Метку; при использовании Кости в Колодце душ Метка сгорает, гарантируя мод Бездны",
+                "Rare: removes a suffix (Dextral Crystallisation) and adds the Mark; burns at the Well of Souls to guarantee a Desecrated mod",
+            ),
+            None => (
+                "Редкий: удаляет случайный мод и ставит Метку; при использовании Кости в Колодце душ Метка сгорает, гарантируя мод Бездны",
+                "Rare: removes a random mod and adds the Mark; burns at the Well of Souls to guarantee a Desecrated mod",
+            ),
+        };
+        return (
+            Some("П/С · Метка Владыки Бездны (→ гарантир. мод Бездны)".to_owned()),
+            Some("P/S · Mark of the Abyssal Lord (→ guaranteed Desecrated mod)".to_owned()),
+            Some(detail_ru.to_owned()),
+            Some(detail_en.to_owned()),
+        );
+    }
+
+    let mut seen_targets = Vec::new();
+    let mut parts_ru = Vec::new();
+    let mut parts_en = Vec::new();
+    for (mg, tier_num) in std::iter::once((ess.target_mod_group, ess.target_tier))
+        .chain(ess.alt_targets.iter().copied())
+    {
+        if seen_targets.contains(&(mg, tier_num)) {
+            continue;
+        }
+        seen_targets.push((mg, tier_num));
+        let Some(fam) = ctx.dto_family(mg) else {
+            continue;
+        };
+        let (ru, en) = format_essence_target_text(fam, tier_num);
+        parts_ru.push(ru);
+        parts_en.push(en);
+    }
+
+    let effect_ru = (!parts_ru.is_empty()).then(|| parts_ru.join(" / "));
+    let effect_en = (!parts_en.is_empty()).then(|| parts_en.join(" / "));
+
+    let (detail_ru, detail_en) = match ess.mode {
+        EssenceMode::UpgradeMagicToRare => (
+            "Волшебный → Редкий · гарантир. мод (крафт-слот)",
+            "Magic → Rare · guaranteed mod (crafted slot)",
+        ),
+        EssenceMode::ReplaceOnRare => {
+            if ess.adds_fractured_crafted_for(ctx.flags.rule_profile) {
+                match crystallisation_side {
+                    Some(AffixSlot::Prefix) => (
+                        "Редкий: удаляет префикс (левая кристаллизация) и добавляет расколотый + крафт-мод",
+                        "Rare: removes a prefix (Sinistral Crystallisation) and adds a fractured + crafted mod",
+                    ),
+                    Some(AffixSlot::Suffix) => (
+                        "Редкий: удаляет суффикс (правая кристаллизация) и добавляет расколотый + крафт-мод",
+                        "Rare: removes a suffix (Dextral Crystallisation) and adds a fractured + crafted mod",
+                    ),
+                    None => (
+                        "Редкий: заменяет случайный мод на расколотый + крафт-мод",
+                        "Rare: replaces random mod with fractured + crafted mod",
+                    ),
+                }
+            } else {
+                match crystallisation_side {
+                    Some(AffixSlot::Prefix) => (
+                        "Редкий: удаляет префикс (левая кристаллизация) и добавляет этот мод (крафт-слот)",
+                        "Rare: removes a prefix (Sinistral Crystallisation) and adds this mod (crafted slot)",
+                    ),
+                    Some(AffixSlot::Suffix) => (
+                        "Редкий: удаляет суффикс (правая кристаллизация) и добавляет этот мод (крафт-слот)",
+                        "Rare: removes a suffix (Dextral Crystallisation) and adds this mod (crafted slot)",
+                    ),
+                    None => (
+                        "Редкий: удаляет случайный мод и добавляет этот мод (крафт-слот)",
+                        "Rare: removes a random mod and adds this mod (crafted slot)",
+                    ),
+                }
+            }
+        }
+    };
+
+    (
+        effect_ru,
+        effect_en,
+        Some(detail_ru.to_owned()),
+        Some(detail_en.to_owned()),
+    )
+}
+
 /// Lists all categorized crafting actions (with live prices, icons, legality, and RU disabled
 /// reasons) for `req.current_item` on the active catalog.
 ///
@@ -3884,6 +4144,8 @@ pub fn list_simulator_actions(
             allow_whittling: req.allow_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
+            allow_essences: req.allow_essences,
+            allow_alloys: req.allow_alloys,
             allow_catalysing: req.allow_catalysing,
             allow_hinekora_lock: req.allow_hinekora_lock,
             allow_putrefaction: req.allow_putrefaction,
@@ -3901,10 +4163,15 @@ pub fn list_simulator_actions(
     let mut current_item = req.current_item.clone();
     ctx.normalize_current_item(&mut current_item);
 
-    let all_actions = build_all_sim_actions(&ctx, current_item.lock_seed.is_some());
+    let all_actions = build_all_sim_actions(
+        &ctx,
+        current_item.lock_seed.is_some(),
+        &current_item.affixes,
+    );
     let mut actions = Vec::with_capacity(all_actions.len());
     for (action_id, category_ru, parsed) in all_actions {
         let (name_en, name_ru, cost_ex) = action_display_meta(&parsed, ctx.white_base_price_ex);
+        let (effect_ru, effect_en, detail_ru, detail_en) = action_effect_meta(&ctx, &parsed);
         let legality = evaluate_action_legality(&ctx, &current_item, &parsed);
         let icon_files = ctx.icons_for(&action_id);
         actions.push(SimActionDto {
@@ -3916,6 +4183,10 @@ pub fn list_simulator_actions(
             icon_files,
             legal: legality.is_ok(),
             disabled_reason: legality.err(),
+            effect_ru,
+            effect_en,
+            detail_ru,
+            detail_en,
         });
     }
 
@@ -4207,6 +4478,7 @@ fn is_lockable_inner_action(action: &ParsedSimAction) -> bool {
         action,
         ParsedSimAction::NewWhiteBase
             | ParsedSimAction::BlessedReset { .. }
+            | ParsedSimAction::Forgemark { .. }
             | ParsedSimAction::RevealWell { .. }
             | ParsedSimAction::HinekoraLockPreview { .. }
     )
@@ -4215,9 +4487,10 @@ fn is_lockable_inner_action(action: &ParsedSimAction) -> bool {
 fn resolve_sim_action(
     ctx: &SimContext,
     raw_action_id: &str,
-    item_locked: bool,
+    item: &CurrentItemInput,
 ) -> Option<(String, ParsedSimAction)> {
-    let all_actions = build_all_sim_actions(ctx, item_locked);
+    let item_locked = item.lock_seed.is_some();
+    let all_actions = build_all_sim_actions(ctx, item_locked, &item.affixes);
     let normalized = normalize_sim_action_id(raw_action_id);
     if let Some((aid, _cat, parsed)) = all_actions
         .iter()
@@ -4324,6 +4597,8 @@ pub fn execute_simulator_step(
             allow_whittling: req.allow_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
+            allow_essences: req.allow_essences,
+            allow_alloys: req.allow_alloys,
             allow_catalysing: req.allow_catalysing,
             allow_hinekora_lock: req.allow_hinekora_lock,
             allow_putrefaction: req.allow_putrefaction,
@@ -4345,7 +4620,7 @@ pub fn execute_simulator_step(
     ctx.normalize_current_item(&mut normalized_current);
 
     let Some((action_id, parsed_action)) =
-        resolve_sim_action(&ctx, &req.action_id, normalized_current.lock_seed.is_some())
+        resolve_sim_action(&ctx, &req.action_id, &normalized_current)
     else {
         return Err(AppError::BadRequest(format!(
             "Неизвестное действие симулятора `{}`.",
@@ -4837,6 +5112,33 @@ fn apply_direct_sim_action(
             }
             log_line_ru = format!("{ru} → удалён {}", removed_ru.join(", "));
             log_line_en = format!("{en} → removed {}", removed_en.join(", "));
+        }
+        ParsedSimAction::Forgemark {
+            target,
+            currency,
+            en,
+            ru,
+            ..
+        } => {
+            let rolls = ctx.forgemark_rolls(next_item, target, currency);
+            let pick = weighted_pick_index(&rolls, |r| r.4, rng).ok_or_else(|| {
+                AppError::BadRequest("Нет доступных модов для перековки.".to_owned())
+            })?;
+            let (mod_group, slot, tier, _, _) = rolls[pick];
+            let rolled_value = ctx.sample_tier_roll(mod_group, tier, None, rng);
+            let affix = &mut next_item.affixes[target];
+            *affix = CurrentAffixInput {
+                mod_group,
+                tier,
+                rolled_value,
+                roll_class: ctx.compute_roll_class(mod_group, rolled_value),
+                slot: Some(slot),
+                provenance: Provenance::Fractured,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            };
+            log_line_ru = format!("{ru} → расколот {}", format_affix_short_ru(ctx, affix));
+            log_line_en = format!("{en} → fractured {}", format_affix_short_en(ctx, affix));
         }
         ParsedSimAction::Fracturing { .. } => {
             let frac_indices: Vec<usize> = next_item
@@ -5354,6 +5656,7 @@ fn resolve_real_tier_for_sim(
     abstract_tier: u8,
     abstract_ilvl: u8,
     is_desec: bool,
+    min_ilvl: u8,
     rng: &mut SplitMix64,
 ) -> u8 {
     let Some(fam) = ctx.dto_family(mod_group) else {
@@ -5363,9 +5666,13 @@ fn resolve_real_tier_for_sim(
             1
         };
     };
+    let floor = min_ilvl.min(ctx.max_std_ilvl.get(&mod_group).copied().unwrap_or(0));
     if abstract_tier != 99
         && abstract_tier >= 1
-        && fam.tiers.iter().any(|t| t.tier == abstract_tier)
+        && fam
+            .tiers
+            .iter()
+            .any(|t| t.tier == abstract_tier && t.ilvl_req >= floor)
     {
         return abstract_tier;
     }
@@ -5374,7 +5681,7 @@ fn resolve_real_tier_for_sim(
             .tiers
             .iter()
             .filter_map(|t| {
-                if t.ilvl_req > ctx.ilvl {
+                if t.ilvl_req > ctx.ilvl || t.ilvl_req < floor {
                     return None;
                 }
                 if abstract_ilvl > 0 && t.ilvl_req != abstract_ilvl {
@@ -5409,9 +5716,11 @@ fn sync_concrete_affixes(
     next_key: ItemKey,
     built: &BuiltWandGraph,
     ctx: &SimContext,
-    reroll_values: bool,
+    action_id: &str,
     rng: &mut SplitMix64,
 ) -> Vec<ConcreteAffix> {
+    let reroll_values = matches!(action_id, "divine" | "lock_reject_divine");
+    let forgemark = CraftCurrency::parse_forgemark_action_id(action_id);
     let mut prev_pool: Vec<Option<ConcreteAffix>> = prev.iter().cloned().map(Some).collect();
     let mut out = Vec::with_capacity(6);
     let mut used_groups: HashSet<u16> = HashSet::new();
@@ -5468,8 +5777,9 @@ fn sync_concrete_affixes(
             });
             continue;
         }
-        // Check if this is just a fractured upgrade of an existing concrete affix on `prev_pool`.
-        if def.provenance == Provenance::Fractured
+        // Forgemarks roll a new value even when the replacement is in the same family.
+        if forgemark.is_none()
+            && def.provenance == Provenance::Fractured
             && let Some(slot_opt) = prev_pool.iter_mut().find(|o| {
                 o.as_ref().is_some_and(|ca| {
                     ca.slot == def.slot
@@ -5505,8 +5815,18 @@ fn sync_concrete_affixes(
         used_groups.insert(real_mod_group);
 
         let is_desec = def.provenance == Provenance::Desecrated;
-        let real_tier =
-            resolve_real_tier_for_sim(ctx, real_mod_group, def.tier, def.ilvl, is_desec, rng);
+        let min_ilvl = forgemark
+            .and_then(|(currency, _)| currency.forgemark_min_ilvl())
+            .unwrap_or(0);
+        let real_tier = resolve_real_tier_for_sim(
+            ctx,
+            real_mod_group,
+            def.tier,
+            def.ilvl,
+            is_desec,
+            min_ilvl,
+            rng,
+        );
         let rolled_value =
             ctx.sample_tier_roll(real_mod_group, real_tier, Some(def.roll_class), rng);
         out.push(ConcreteAffix {
@@ -7583,8 +7903,7 @@ fn concretize_goal_item(
         }
     }
 
-    // Case 8: Single-mod standard add actions (Transmute, Augment, Regal, Coronation, Exalt,
-    // Sinistral/Dextral, Homogenising, Catalysing) — strictly enumerate legal pool rolls that
+    // Case 8: Single-mod add or Forgemark replacement — strictly enumerate legal pool rolls that
     // satisfy `GoalSpec` under the exact rarity slot cap (Magic 1P+1S, Rare 3P+3S) and `min_ilvl`.
     let target_rarity = if aid.contains("transmute") || aid.contains("augment") {
         Rarity::Magic
@@ -7627,47 +7946,60 @@ fn concretize_goal_item(
         (0u64, 1.0)
     };
     let base_item = make_current(target_rarity, prev);
+    let mut out = prev.to_vec();
+    let (rolls, provenance) =
+        if let Some((currency, group)) = CraftCurrency::parse_forgemark_action_id(aid) {
+            let Some(target) = prev.iter().position(|a| a.mod_group == group) else {
+                return (prev_rarity, out);
+            };
+            out.remove(target);
+            (
+                ctx.forgemark_rolls(&base_item, target, currency),
+                Provenance::Fractured,
+            )
+        } else {
+            (
+                ctx.eligible_standard_rolls_opts(
+                    &base_item,
+                    side_filter,
+                    min_action_ilvl,
+                    req_tags,
+                    boost_mask,
+                    boost_mult,
+                    max_per_side,
+                ),
+                Provenance::Normal,
+            )
+        };
     let mut single_winners: Vec<(u16, AffixSlot, u8, u8, f64)> = Vec::new();
-    for (mg, slot, tier, _ilvl_req, w) in ctx.eligible_standard_rolls_opts(
-        &base_item,
-        side_filter,
-        min_action_ilvl,
-        req_tags,
-        boost_mask,
-        boost_mult,
-        max_per_side,
-    ) {
-        if let Some((min_rc, frac)) = winning_min_roll_class(
-            prev,
-            target_rarity,
-            mg,
-            slot,
-            tier,
-            Provenance::Normal,
-            false,
-        ) {
+    for (mg, slot, tier, _ilvl_req, w) in rolls {
+        if let Some((min_rc, frac)) =
+            winning_min_roll_class(&out, target_rarity, mg, slot, tier, provenance, false)
+        {
             single_winners.push((mg, slot, tier, min_rc, (w * frac).max(1e-9)));
         }
     }
     if let Some(pick) = weighted_pick_index(&single_winners, |c| c.4, rng) {
         let (mg, slot, tier, min_rc, _) = single_winners[pick];
-        let mut out = prev.to_vec();
         out.push(ConcreteAffix {
             abstract_id: AffixId::EMPTY,
             slot,
             mod_group: mg,
             tier,
             rolled_value: ctx.sample_tier_roll_at_least(mg, tier, min_rc, rng),
-            provenance: Provenance::Normal,
+            provenance,
             is_crafted: false,
             special: AffixSpecial::None,
         });
         return (target_rarity, out);
     }
+    if provenance == Provenance::Fractured {
+        return (prev_rarity, prev.to_vec());
+    }
 
     // Defensive fallback: never violate rarity slot caps or exclusion groups even if an unknown
     // synthetic action transitions to `GOAL_STATE`.
-    let mut item_affixes = prev.to_vec();
+    let mut item_affixes = out;
     let rarity = target_rarity;
     let try_add_req =
         |req: &ModRequirement, affs: &mut Vec<ConcreteAffix>, rng: &mut SplitMix64| -> bool {
@@ -7950,6 +8282,7 @@ struct RolloutResult {
     attempts_total: u32,
     total_steps: u32,
     total_cost_ex: f64,
+    peak_cost_ex: f64,
     currency_counts: BTreeMap<CraftCurrency, f64>,
     trace_truncated: bool,
     trace: Vec<SimTraceStep>,
@@ -8089,6 +8422,7 @@ fn simulate_policy_rollout(
     max_steps: u32,
     record_trace: bool,
     materialize_final: bool,
+    interrupt: Option<&poe2_solver::SolveProgressShared>,
 ) -> RolloutResult {
     // Strictly dedicated transition PRNG: NEVER touched by display/materialization rolls so
     // `SingleTrace`, `Batch`, and `luckiest_final_affixes` replay follow identical trajectories!
@@ -8096,6 +8430,8 @@ fn simulate_policy_rollout(
     let graph = &built.graph;
     let mut state = graph.start_state as usize;
     let mut total_cost = 0.0f64;
+    // Recovering currency on salvage cannot undo an earlier budget overrun.
+    let mut peak_cost_ex = 0.0f64;
     let mut total_steps = 0u32;
     let mut attempts_total = 1u32;
     let mut currency_counts: BTreeMap<CraftCurrency, f64> = BTreeMap::new();
@@ -8111,7 +8447,12 @@ fn simulate_policy_rollout(
     };
     let mut final_attempt_steps = 0u32;
 
-    for _ in 0..max_steps {
+    for step in 0..max_steps {
+        if step % 1024 == 0
+            && interrupt.is_some_and(poe2_solver::SolveProgressShared::stop_requested)
+        {
+            break;
+        }
         if graph.is_goal[state] {
             break;
         }
@@ -8127,6 +8468,7 @@ fn simulate_policy_rollout(
                 break;
             }
             total_cost -= credit;
+            peak_cost_ex = peak_cost_ex.max(total_cost);
             *currency_counts
                 .entry(CraftCurrency::SalvageCredit)
                 .or_insert(0.0) -= credit;
@@ -8153,6 +8495,7 @@ fn simulate_policy_rollout(
         let cid = action.currency_id.as_usize();
         let step_cost = built.currency_monetary_cost(cid) * action.currency_qty;
         total_cost += step_cost;
+        peak_cost_ex = peak_cost_ex.max(total_cost);
         for &(cur, qty) in built.currency_components(cid) {
             *currency_counts.entry(cur).or_insert(0.0) += qty * action.currency_qty;
         }
@@ -8324,13 +8667,12 @@ fn simulate_policy_rollout(
                 let inner_aid = action_id_str
                     .strip_prefix("lock_accept_")
                     .unwrap_or(action_id_str);
-                let reroll = matches!(inner_aid, "divine" | "lock_reject_divine");
                 concrete_affixes = sync_concrete_affixes(
                     &concrete_affixes,
                     next_key,
                     built,
                     ctx,
-                    reroll,
+                    inner_aid,
                     &mut display_rng,
                 );
             }
@@ -8404,6 +8746,7 @@ fn simulate_policy_rollout(
         attempts_total,
         total_steps,
         total_cost_ex: total_cost,
+        peak_cost_ex,
         currency_counts,
         trace_truncated,
         trace: Vec::from(trace_deque),
@@ -8505,8 +8848,7 @@ fn quantile_sorted_f64(sorted: &[f64], q: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// Runs the exact solved optimal Markov policy in either `SingleTrace` playback mode or parallel
-/// `Batch { runs }` mode against the live catalog.
+/// Runs the solved Markov policy in single playback, fixed or adaptive batch mode.
 ///
 /// # Errors
 /// Returns [`AppError`] if the solve request is invalid or the goal is unreachable.
@@ -8525,7 +8867,6 @@ pub fn run_strategy_simulation(
 ///
 /// # Errors
 /// Returns [`AppError`] if the solve request is invalid or the goal is unreachable.
-#[allow(clippy::too_many_lines)]
 pub fn run_strategy_simulation_resolved(
     req: &SimStrategyRequest,
     resolved: Option<(u16, u8, &SolveRequest)>,
@@ -8534,10 +8875,31 @@ pub fn run_strategy_simulation_resolved(
     prices: &MarketPrices,
     data_dir: &Path,
 ) -> Result<SimStrategyResponse, AppError> {
+    run_strategy_simulation_resolved_controlled(
+        req, resolved, catalog, weights, prices, data_dir, None,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_strategy_simulation_resolved_controlled(
+    req: &SimStrategyRequest,
+    resolved: Option<(u16, u8, &SolveRequest)>,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+    progress: Option<&poe2_solver::SolveProgressShared>,
+) -> Result<SimStrategyResponse, AppError> {
     let base_solve_req = resolved.map_or(&req.solve_request, |(_, _, r)| r);
     let mut effective_solve_req = base_solve_req.clone();
     if req.keep_base {
         effective_solve_req.keep_base = true;
+    }
+    if !req.allow_essences {
+        effective_solve_req.allow_essences = false;
+    }
+    if !req.allow_alloys {
+        effective_solve_req.allow_alloys = false;
     }
     if !req.allow_catalysing {
         effective_solve_req.allow_catalysing = false;
@@ -8608,7 +8970,18 @@ pub fn run_strategy_simulation_resolved(
         .build()
         .map_err(|e| AppError::Internal(format!("failed to build rayon pool: {e}")))?;
 
-    let solved = solve_strategy_policy_for_kind(&mut built, &cfg, strategy_kind, &rayon_pool)?;
+    // Only the actual replay publishes progress. BudgetSafe needs its shared seed prefix.
+    let mut preparation = cfg.clone();
+    if strategy_kind != StrategyKind::BudgetSafe {
+        preparation.adaptive_mc = false;
+    }
+    let solved = solve_strategy_policy_with_progress(
+        &mut built,
+        &preparation,
+        strategy_kind,
+        &rayon_pool,
+        progress,
+    )?;
     run_strategy_simulation_with_policy(
         req,
         solve_req,
@@ -8618,12 +8991,13 @@ pub fn run_strategy_simulation_resolved(
         &built,
         &pool,
         &cfg,
-        &solved,
+        solved.as_ref(),
         Some(&rayon_pool),
         catalog,
         weights,
         prices,
         data_dir,
+        progress,
     )
 }
 
@@ -8648,7 +9022,7 @@ pub fn run_strategy_simulation_cached(
     prices: &MarketPrices,
     data_dir: &Path,
 ) -> Result<SimStrategyResponse, AppError> {
-    run_strategy_simulation_with_policy(
+    run_strategy_simulation_cached_controlled(
         req,
         solve_req,
         item_class_id,
@@ -8658,11 +9032,47 @@ pub fn run_strategy_simulation_cached(
         pool,
         cfg,
         solved,
+        catalog,
+        weights,
+        prices,
+        data_dir,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_strategy_simulation_cached_controlled(
+    req: &SimStrategyRequest,
+    solve_req: &SolveRequest,
+    item_class_id: &str,
+    best_base_id: u16,
+    effective_ilvl: u8,
+    built: &BuiltWandGraph,
+    pool: &CraftPool,
+    cfg: &CraftSolveConfig,
+    solved: &CachedStrategyPolicy,
+    catalog: &CatalogData,
+    weights: &[WeightEntry],
+    prices: &MarketPrices,
+    data_dir: &Path,
+    progress: Option<&poe2_solver::SolveProgressShared>,
+) -> Result<SimStrategyResponse, AppError> {
+    run_strategy_simulation_with_policy(
+        req,
+        solve_req,
+        item_class_id,
+        best_base_id,
+        effective_ilvl,
+        built,
+        pool,
+        cfg,
+        Some(solved),
         None,
         catalog,
         weights,
         prices,
         data_dir,
+        progress,
     )
 }
 
@@ -8676,14 +9086,17 @@ fn run_strategy_simulation_with_policy(
     built: &BuiltWandGraph,
     pool: &CraftPool,
     cfg: &CraftSolveConfig,
-    solved: &CachedStrategyPolicy,
+    solved: Option<&CachedStrategyPolicy>,
     existing_rayon_pool: Option<&rayon::ThreadPool>,
     catalog: &CatalogData,
     weights: &[WeightEntry],
     prices: &MarketPrices,
     data_dir: &Path,
+    progress: Option<&poe2_solver::SolveProgressShared>,
 ) -> Result<SimStrategyResponse, AppError> {
-    let strategy_kind = req.strategy_kind.unwrap_or(solved.kind);
+    let strategy_kind = req
+        .strategy_kind
+        .unwrap_or_else(|| solved.map_or(StrategyKind::BudgetSafe, |policy| policy.kind));
     let seed_used = resolve_seed(req.seed)?;
     let max_steps = req
         .max_steps_per_run
@@ -8719,6 +9132,8 @@ fn run_strategy_simulation_with_policy(
             allow_whittling: solve_req.allow_whittling,
             allow_fracturing: solve_req.allow_fracturing,
             allow_desecration: solve_req.allow_desecration,
+            allow_essences: solve_req.allow_essences && req.allow_essences,
+            allow_alloys: solve_req.allow_alloys && req.allow_alloys,
             allow_catalysing: solve_req.allow_catalysing && req.allow_catalysing,
             allow_hinekora_lock: solve_req.allow_hinekora_lock && req.allow_hinekora_lock,
             allow_putrefaction: solve_req.allow_putrefaction || req.allow_putrefaction,
@@ -8739,8 +9154,15 @@ fn run_strategy_simulation_with_policy(
         norm
     });
     let initial_current_item = normalized_initial_current_item.as_ref();
-    let (single_trace, batch) = match req.mode {
-        SimStrategyMode::SingleTrace => {
+    let (single_trace, batch) = match (solved, req.mode) {
+        (None, _) => (
+            None,
+            Some(SimBatchSummary {
+                sampling: Some(poe2_solver::SamplingStats::default().report(false, true)),
+                ..SimBatchSummary::default()
+            }),
+        ),
+        (Some(solved), SimStrategyMode::SingleTrace) => {
             let res = simulate_policy_rollout(
                 built,
                 pool,
@@ -8752,6 +9174,7 @@ fn run_strategy_simulation_with_policy(
                 max_steps,
                 true,
                 true,
+                None,
             );
             let currency_spent = format_currency_spent(&res.currency_counts, 1.0, pool, &sim_ctx);
             (
@@ -8770,7 +9193,7 @@ fn run_strategy_simulation_with_policy(
                 None,
             )
         }
-        SimStrategyMode::Batch { runs } => {
+        (Some(solved), SimStrategyMode::Batch { .. } | SimStrategyMode::Adaptive) => {
             let owned_pool;
             let rayon_pool = if let Some(p) = existing_rayon_pool {
                 p
@@ -8785,73 +9208,112 @@ fn run_strategy_simulation_with_policy(
                     .map_err(|e| AppError::Internal(format!("failed to build rayon pool: {e}")))?;
                 &owned_pool
             };
-            let n_runs = runs.clamp(1, MAX_BATCH_RUNS);
-            let results: Vec<RolloutResult> = rayon_pool.install(|| {
-                (0..n_runs)
-                    .into_par_iter()
-                    .map(|idx| {
-                        simulate_policy_rollout(
-                            built,
-                            pool,
-                            &sim_ctx,
-                            solved,
-                            initial_current_item,
-                            seed_used,
-                            u64::from(idx),
-                            max_steps,
-                            false,
-                            false,
-                        )
-                    })
-                    .collect()
-            });
-
-            let mut completed_costs: Vec<f64> = Vec::with_capacity(n_runs as usize);
-            let mut all_costs_for_quantiles: Vec<f64> = Vec::with_capacity(n_runs as usize);
-            let mut completed_runs = 0u32;
-            let mut censored_runs = 0u32;
+            let adaptive = req.mode == SimStrategyMode::Adaptive;
+            let chunk_size = if let SimStrategyMode::Batch { runs } = req.mode {
+                runs.clamp(1, MAX_BATCH_RUNS) as usize
+            } else {
+                128
+            };
+            let mut costs = Vec::with_capacity(chunk_size);
+            let mut results = Vec::with_capacity(chunk_size);
+            let mut stats = poe2_solver::SamplingStats::default();
+            let has_budget = cfg.budget.is_finite() && cfg.budget > 0.0;
+            let mut completed_runs = 0usize;
             let mut total_steps_sum = 0u64;
             let mut total_attempts_sum = 0u64;
             let mut combined_currencies: BTreeMap<CraftCurrency, f64> = BTreeMap::new();
             let mut luckiest_idx: Option<(usize, f64)> = None;
-
-            for (idx, r) in results.iter().enumerate() {
-                total_steps_sum += u64::from(r.total_steps);
-                total_attempts_sum += u64::from(r.attempts_total);
-                for (&cur, &qty) in &r.currency_counts {
-                    *combined_currencies.entry(cur).or_insert(0.0) += qty;
+            let sampling = loop {
+                let start = costs.len();
+                let interrupt = progress.filter(|_| adaptive);
+                if interrupt.is_some_and(poe2_solver::SolveProgressShared::stop_requested) {
+                    break Some(stats.report(has_budget, true));
                 }
-                if r.completed {
-                    completed_runs += 1;
-                    completed_costs.push(r.total_cost_ex);
-                    all_costs_for_quantiles.push(r.total_cost_ex);
-                    if luckiest_idx.is_none_or(|(_, best)| r.total_cost_ex < best) {
-                        luckiest_idx = Some((idx, r.total_cost_ex));
+                rayon_pool.install(|| {
+                    (start..start + chunk_size)
+                        .into_par_iter()
+                        .map(|idx| {
+                            simulate_policy_rollout(
+                                built,
+                                pool,
+                                &sim_ctx,
+                                solved,
+                                initial_current_item,
+                                seed_used,
+                                idx as u64,
+                                max_steps,
+                                false,
+                                false,
+                                interrupt,
+                            )
+                        })
+                        .collect_into_vec(&mut results);
+                });
+                if interrupt.is_some_and(poe2_solver::SolveProgressShared::stop_requested) {
+                    break Some(stats.report(has_budget, true));
+                }
+                // Fold in index order so scheduling cannot change the stopping point or best replay.
+                for r in results.drain(..) {
+                    total_steps_sum += u64::from(r.total_steps);
+                    total_attempts_sum += u64::from(r.attempts_total);
+                    for (cur, qty) in r.currency_counts {
+                        *combined_currencies.entry(cur).or_insert(0.0) += qty;
                     }
-                } else {
-                    censored_runs += 1;
-                    all_costs_for_quantiles.push(f64::INFINITY);
+                    let cost = if r.completed && r.total_cost_ex.is_finite() {
+                        completed_runs += 1;
+                        if luckiest_idx.is_none_or(|(_, best)| r.total_cost_ex < best) {
+                            luckiest_idx = Some((costs.len(), r.total_cost_ex));
+                        }
+                        r.total_cost_ex
+                    } else {
+                        f64::INFINITY
+                    };
+                    costs.push(cost);
+                    if adaptive {
+                        stats.push(
+                            cost,
+                            has_budget && cost.is_finite() && r.peak_cost_ex <= cfg.budget + 1e-12,
+                        );
+                    }
                 }
-            }
-
-            completed_costs.sort_unstable_by(f64::total_cmp);
-            all_costs_for_quantiles.sort_unstable_by(f64::total_cmp);
-
-            let (min_ex, max_ex, mean_ex) = if completed_costs.is_empty() {
+                if !adaptive {
+                    break None;
+                }
+                let mut report = stats.report(
+                    has_budget,
+                    progress.is_some_and(poe2_solver::SolveProgressShared::stop_requested),
+                );
+                if !report.finished()
+                    && (!poe2_solver::SamplingStats::fits_memory(
+                        costs.len() + chunk_size,
+                        cfg.max_memory_bytes,
+                    ) || costs.try_reserve(chunk_size).is_err())
+                {
+                    report.status = poe2_solver::SamplingStatus::Memory;
+                }
+                if let Some(p) = progress {
+                    p.record_samples(costs.len(), &report);
+                }
+                if report.finished() {
+                    break Some(report);
+                }
+            };
+            let n_runs = costs.len();
+            costs.sort_unstable_by(f64::total_cmp);
+            let completed = &costs[..completed_runs];
+            let (min_ex, max_ex, mean_ex) = if completed.is_empty() {
                 (0.0, 0.0, 0.0)
             } else {
-                let sum: f64 = completed_costs.iter().copied().sum();
                 (
-                    completed_costs[0],
-                    completed_costs[completed_costs.len() - 1],
-                    sum / (completed_costs.len() as f64),
+                    completed[0],
+                    completed[completed_runs - 1],
+                    completed.iter().sum::<f64>() / completed_runs as f64,
                 )
             };
-            // Keep JSON-valid finite numbers if all runs completed, else clamp censored tail cleanly.
-            let p50_raw = quantile_sorted_f64(&all_costs_for_quantiles, 0.50);
-            let p90_raw = quantile_sorted_f64(&all_costs_for_quantiles, 0.90);
-            let p50_ex = if p50_raw.is_finite() { p50_raw } else { max_ex };
-            let p90_ex = if p90_raw.is_finite() { p90_raw } else { max_ex };
+            let p50_raw = quantile_sorted_f64(&costs, 0.50);
+            let p90_raw = quantile_sorted_f64(&costs, 0.90);
+            let p50_ex = (n_runs > 0 && p50_raw.is_finite()).then_some(p50_raw);
+            let p90_ex = (n_runs > 0 && p90_raw.is_finite()).then_some(p90_raw);
 
             let luckiest_final_affixes = if let Some((best_run_idx, _)) = luckiest_idx {
                 // Deterministically replay only the single luckiest run to materialize concrete affixes!
@@ -8866,28 +9328,31 @@ fn run_strategy_simulation_with_policy(
                     max_steps,
                     false,
                     true,
+                    None,
                 )
                 .final_affix_lines
             } else {
                 Vec::new()
             };
 
+            let divisor = n_runs.max(1) as f64;
             let currency_avg_spent =
-                format_currency_spent(&combined_currencies, f64::from(n_runs), pool, &sim_ctx);
+                format_currency_spent(&combined_currencies, divisor, pool, &sim_ctx);
 
             (
                 None,
                 Some(SimBatchSummary {
                     total_runs: n_runs,
                     completed_runs,
-                    censored_runs,
+                    censored_runs: n_runs - completed_runs,
+                    sampling,
                     min_ex,
                     p50_ex,
                     mean_ex,
                     p90_ex,
                     max_ex,
-                    avg_steps: (total_steps_sum as f64) / f64::from(n_runs),
-                    avg_attempts: (total_attempts_sum as f64) / f64::from(n_runs),
+                    avg_steps: (total_steps_sum as f64) / divisor,
+                    avg_attempts: (total_attempts_sum as f64) / divisor,
                     currency_avg_spent,
                     luckiest_cost_ex: luckiest_idx.map(|(_, c)| c),
                     luckiest_final_affixes,
@@ -8908,17 +9373,9 @@ fn run_strategy_simulation_with_policy(
         graph_states_used: built.graph.states.len(),
         graph_max_states: cfg.max_states,
         graph_truncated: built.truncated && !built.certified_optimal,
-        theoretical_expected_ex: solved.expected_cost,
-        theoretical_p50_ex: if solved.p50.is_finite() {
-            solved.p50
-        } else {
-            solved.expected_cost
-        },
-        theoretical_p90_ex: if solved.p90.is_finite() {
-            solved.p90
-        } else {
-            solved.expected_cost
-        },
+        theoretical_expected_ex: solved.map(|p| p.expected_cost),
+        theoretical_p50_ex: solved.map(|p| p.p50).filter(|x| x.is_finite()),
+        theoretical_p90_ex: solved.map(|p| p.p90).filter(|x| x.is_finite()),
         single_trace,
         batch,
     })
@@ -8929,6 +9386,7 @@ fn run_strategy_simulation_with_policy(
 mod tests {
     use poe2_data::build_fallback_wand_catalog;
     use poe2_market::default_fallback_prices;
+    use poe2_solver::{SamplingStatus, SolveProgressShared, solve_strategy_policy_for_kind};
 
     use super::*;
 
@@ -8966,6 +9424,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9018,6 +9478,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -9076,6 +9538,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9169,6 +9633,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -9432,6 +9898,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9468,6 +9936,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9508,6 +9978,7 @@ mod tests {
                         min_tier: 1,
                         max_tier: 2,
                         min_roll_value: None,
+                        allow_essence_equivalents: false,
                     }],
                 }],
                 rule_profile: RuleProfile::Patch05,
@@ -9517,6 +9988,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9610,6 +10083,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -9646,6 +10121,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -9670,6 +10147,115 @@ mod tests {
                 frac_step.log_line_en
             );
         }
+    }
+
+    #[test]
+    fn adaptive_batch_preserves_indexed_replay_on_stop_and_runs_until_convergence() {
+        let catalog = build_fallback_wand_catalog();
+        let prices = default_fallback_prices("Standard");
+        let path = Path::new(".");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, path);
+        let base = dto.bases[0].base_id;
+        let group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap()
+            .mod_group;
+        let mut req: SimStrategyRequest = serde_json::from_value(serde_json::json!({
+            "solve_request": {
+                "item_class": "Wand", "ilvl": 82, "max_states": 2000,
+                "budget": 20.0, "budget_unit": "ex",
+                "required": [{"mod_group": group, "min_tier": 1, "max_tier": 3}]
+            },
+            "seed": 777_001, "mode": "Adaptive"
+        }))
+        .unwrap();
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req.solve_request,
+            base,
+            Some(82),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let mut built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut policy =
+            solve_strategy_policy_for_kind(&mut built, &cfg, StrategyKind::Cheapest, &workers)
+                .unwrap();
+        policy.p50 = f64::INFINITY;
+        policy.p90 = f64::INFINITY;
+        let run = |req: &SimStrategyRequest,
+                   policy: &CachedStrategyPolicy,
+                   progress: Option<&SolveProgressShared>| {
+            let response = run_strategy_simulation_cached_controlled(
+                req,
+                &req.solve_request,
+                "Wand",
+                base,
+                82,
+                &built,
+                &pool,
+                &cfg,
+                policy,
+                &catalog,
+                &[],
+                &prices,
+                path,
+                progress,
+            )
+            .unwrap();
+            assert_eq!(
+                (response.theoretical_p50_ex, response.theoretical_p90_ex),
+                (None, None)
+            );
+            response.batch.unwrap()
+        };
+        let progress = SolveProgressShared::new();
+        progress.request_stop();
+        let mut stopped = run(&req, &policy, Some(&progress));
+        assert_eq!(
+            stopped.sampling.take().unwrap().status,
+            SamplingStatus::Stopped
+        );
+        assert_eq!(progress.snapshot().1, 0);
+        assert_eq!(stopped.total_runs, 0);
+        assert_eq!((stopped.p50_ex, stopped.p90_ex), (None, None));
+        let auto = run(&req, &policy, None);
+        let report = auto.sampling.unwrap();
+        assert_eq!(report.status, SamplingStatus::Converged);
+        assert!(
+            report
+                .budget_error_pp
+                .is_some_and(|pp| pp > 0.0 && pp <= 2.0)
+        );
+        assert!(auto.completed_runs > MAX_BATCH_RUNS as usize);
+        let repeat = run(&req, &policy, None);
+        assert_eq!(
+            serde_json::to_value(&auto).unwrap(),
+            serde_json::to_value(repeat).unwrap()
+        );
+        req.mode = SimStrategyMode::Batch { runs: 128 };
+        let fixed = run(&req, &policy, None);
+        assert!(auto.luckiest_cost_ex <= fixed.luckiest_cost_ex);
+
+        // A policy with no initial action must not report a precise zero-cost craft.
+        policy.policy[built.graph.start_state as usize] = ACTION_NONE;
+        req.mode = SimStrategyMode::Adaptive;
+        let censored = run(&req, &policy, None);
+        let report = censored.sampling.unwrap();
+        assert_eq!(report.status, SamplingStatus::Censored);
+        assert_eq!(report.mean_error_pct, None);
+        assert_eq!(report.budget_error_pp, None);
+        assert_eq!(censored.censored_runs, 128);
+        assert_eq!((censored.p50_ex, censored.p90_ex), (None, None));
+        assert!(censored.luckiest_cost_ex.is_none());
     }
 
     #[test]
@@ -9705,6 +10291,7 @@ mod tests {
             min_tier: 1,
             max_tier: 3,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
 
         let single_resp = run_strategy_simulation(
@@ -9716,6 +10303,8 @@ mod tests {
                 max_steps_per_run: Some(5_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9737,6 +10326,8 @@ mod tests {
                 max_steps_per_run: Some(5_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9775,6 +10366,7 @@ mod tests {
             min_tier: 1,
             max_tier: 1,
             min_roll_value: Some(110),
+            allow_essence_equivalents: false,
         }];
         magic_req.current_item = Some(CurrentItemInput {
             rarity: Rarity::Magic,
@@ -9806,6 +10398,8 @@ mod tests {
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -9835,6 +10429,7 @@ mod tests {
             min_tier: 1,
             max_tier: 9,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         let mut saw_zero_reset_win = false;
         for s in 1u64..40 {
@@ -9847,6 +10442,8 @@ mod tests {
                     max_steps_per_run: Some(1_000),
                     cached_solve_id: None,
                     keep_base: false,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -9880,6 +10477,7 @@ mod tests {
             min_tier: 1,
             max_tier: 2,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         });
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
             &pen_req,
@@ -9935,6 +10533,8 @@ mod tests {
                     max_steps_per_run: Some(2_000),
                     cached_solve_id: None,
                     keep_base: false,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -10113,24 +10713,28 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(sd_thresh),
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: third_mod.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: fourth_mod.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_speed.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(cs_thresh),
+                allow_essence_equivalents: false,
             },
         ];
         solve_req.current_item = Some(current);
@@ -10148,6 +10752,8 @@ mod tests {
                     max_steps_per_run: Some(500),
                     cached_solve_id: None,
                     keep_base: false,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -10296,6 +10902,8 @@ mod tests {
                         allow_whittling: true,
                         allow_fracturing: true,
                         allow_desecration: true,
+                        allow_essences: true,
+                        allow_alloys: true,
                         allow_catalysing: true,
                         allow_hinekora_lock: true,
                         allow_putrefaction: false,
@@ -10338,6 +10946,7 @@ mod tests {
             min_tier: 1,
             max_tier: 1,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         solve_req.current_item = Some(fractured_item.clone());
         let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
@@ -10376,6 +10985,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10463,6 +11074,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10518,6 +11131,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10555,6 +11170,7 @@ mod tests {
             min_tier: 1,
             max_tier: 3,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         solve_req.auto_base = false;
         solve_req.auto_ilvl = false;
@@ -10580,6 +11196,8 @@ mod tests {
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10610,6 +11228,8 @@ mod tests {
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10690,12 +11310,14 @@ mod tests {
                     min_tier: 1,
                     max_tier: u8::try_from(cast_speed.tiers.len()).unwrap_or(10),
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
                 SolveModReqInput {
                     mod_group: spell_dmg.mod_group,
                     min_tier: 1,
                     max_tier: u8::try_from(spell_dmg.tiers.len()).unwrap_or(10),
                     min_roll_value: None,
+                    allow_essence_equivalents: false,
                 },
             ],
         }];
@@ -10709,6 +11331,8 @@ mod tests {
                 max_steps_per_run: Some(1_000),
                 cached_solve_id: None,
                 keep_base: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10889,6 +11513,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10939,6 +11565,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -10993,6 +11621,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -11027,6 +11657,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -11282,6 +11914,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -11345,6 +11979,148 @@ mod tests {
     }
 
     #[test]
+    fn forgemark_replaces_only_the_selected_mod_and_locks_the_result() {
+        let catalog = build_fallback_wand_catalog();
+        let mut prices = default_fallback_prices("Standard");
+        let path = Path::new(".");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, path);
+        let group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap()
+            .mod_group;
+        let other = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap()
+            .mod_group;
+        let mut req: SimStepRequest = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand",
+            "current_item": {
+                "base_id": dto.bases[0].base_id, "rarity": "Rare", "ilvl": 35,
+                "affixes": [{"mod_group": group, "tier": 3, "provenance": "Normal", "rolled_value": 18}]
+            },
+            "rule_profile": "Patch10",
+            "action_id": format!("upgrading_forgemark_{group}"), "seed": 42
+        })).unwrap();
+        let store = Mutex::new(SimulatorOfferStore::default());
+        let step = |req: &SimStepRequest, prices: &MarketPrices| {
+            execute_simulator_step(req, &catalog, &[], prices, path, &store)
+        };
+        assert!(step(&req, &prices).is_err(), "missing material quote");
+        for currency in CraftCurrency::FORGEMARKS {
+            let slug = craft_currency_slug_for_class(currency, "Wand");
+            let mut quote = prices.items["divine"].clone();
+            quote.id = slug.to_owned();
+            quote.name = slug.to_owned();
+            quote.exalted_value = 2.5;
+            prices.items.insert(quote.id.clone(), quote);
+        }
+        let upgraded = step(&req, &prices).unwrap();
+        let affix = &upgraded.next_item.affixes[0];
+        assert_eq!(affix.mod_group, group);
+        assert_eq!(affix.provenance, Provenance::Fractured);
+        assert_eq!(affix.tier, 2);
+        assert!(matches!(affix.rolled_value, Some(21..=24)));
+        assert!((upgraded.cost_ex - 2.5).abs() < f64::EPSILON);
+
+        // T2 needs level 45 to roll normally. Only the upgrade can finish this level 35 wand.
+        let strategy: SimStrategyRequest = serde_json::from_value(serde_json::json!({
+            "solve_request": {
+                "item_class": "Wand", "current_item": req.current_item, "rule_profile": "Patch10",
+                "required": [{"mod_group": group, "min_tier": 2, "max_tier": 2}],
+                "allow_fracturing": true, "allow_desecration": false, "allow_hinekora_lock": false,
+                "max_states": 512
+            },
+            "keep_base": true, "seed": 42
+        }))
+        .unwrap();
+        let replay = run_strategy_simulation(&strategy, &catalog, &[], &prices, path)
+            .unwrap()
+            .single_trace
+            .unwrap();
+        assert!(replay.goal_achieved);
+        assert_eq!(replay.trace.last().unwrap().action_id, req.action_id);
+        assert_eq!(replay.final_affix_lines.len(), 1);
+        let line = &replay.final_affix_lines[0];
+        assert_eq!(line.provenance, Provenance::Fractured);
+        assert_eq!(line.tier, 2);
+        assert!(matches!(line.rolled_value, Some(21..=24)));
+
+        let mut goal = strategy.solve_request;
+        let build = |goal: &SolveRequest, market: &MarketPrices| {
+            let dto = build_item_catalog_dto("Wand", &catalog, &[], market, path);
+            build_solve_inputs_for_base_at_ilvl(
+                goal,
+                dto.bases[0].base_id,
+                Some(35),
+                &catalog,
+                &[],
+                market,
+                &dto,
+            )
+        };
+        goal.required[0].min_roll_value = Some(25);
+        assert!(
+            matches!(build(&goal, &prices), Err(AppError::Unreachable(_))),
+            "a fractured T2 cannot be sanctified"
+        );
+        goal.required[0].max_tier = 3;
+        goal.required[0].min_roll_value = Some(21);
+        assert!(!build(&goal, &prices).unwrap().0.allow_sanctification);
+        assert!(
+            build(&goal, &default_fallback_prices("Standard"))
+                .unwrap()
+                .0
+                .allow_sanctification
+        );
+
+        goal.keep_base = true;
+        goal.current_item
+            .as_mut()
+            .unwrap()
+            .affixes
+            .push(CurrentAffixInput {
+                mod_group: other,
+                tier: 1,
+                provenance: Provenance::Fractured,
+                rolled_value: Some(105),
+                ..req.current_item.affixes[0].clone()
+            });
+        assert!(build(&goal, &prices).unwrap().0.allow_sanctification);
+
+        req.current_item.ilvl = Some(36);
+        assert!(step(&req, &prices).is_err());
+        req.current_item.ilvl = Some(82);
+        req.current_item.affixes.push(CurrentAffixInput {
+            mod_group: other,
+            tier: 1,
+            rolled_value: Some(105),
+            ..req.current_item.affixes[0].clone()
+        });
+        for prefix in ["", "greater_", "perfect_"] {
+            req.action_id = format!("{prefix}forgemark_{group}");
+            let result = step(&req, &prices).unwrap();
+            assert_eq!(result.next_item.affixes.len(), 2);
+            let replacement = &result.next_item.affixes[0];
+            assert_eq!(replacement.slot, Some(AffixSlot::Suffix));
+            assert_eq!(replacement.provenance, Provenance::Fractured);
+            assert_eq!(result.next_item.affixes[1].rolled_value, Some(105));
+            let mut retry = req.clone();
+            retry.current_item = result.next_item;
+            retry.action_id = format!("forgemark_{other}");
+            assert!(step(&retry, &prices).is_err());
+        }
+        req.action_id = format!("hinekora_lock_forgemark_{group}");
+        assert!(step(&req, &prices).is_err());
+        req.action_id = format!("forgemark_{group}");
+        req.rule_profile = RuleProfile::Patch05;
+        assert!(step(&req, &prices).is_err());
+    }
+
+    #[test]
     fn round4_p1_2_build_sim_context_rejects_out_of_bounds_roll_and_invalid_special_uniqueness() {
         let catalog = poe2_data::build_fallback_wand_catalog();
         let prices = poe2_market::default_fallback_prices("Standard");
@@ -11397,6 +12173,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -11435,6 +12213,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -11521,35 +12301,41 @@ mod tests {
             ),
         );
 
-        // 3. Two Fractured affixes
-        check_rejected(
-            "two Fractured affixes",
-            make_item(
-                Rarity::Rare,
-                vec![
-                    CurrentAffixInput {
-                        mod_group: spell_dmg.mod_group,
-                        tier: 1,
-                        roll_class: 0,
-                        provenance: Provenance::Fractured,
-                        rolled_value: Some(spell_t1_max),
-                        is_crafted: false,
-                        special: AffixSpecial::None,
-                        slot: Some(AffixSlot::Prefix),
-                    },
-                    CurrentAffixInput {
-                        mod_group: cast_speed.mod_group,
-                        tier: 1,
-                        roll_class: 0,
-                        provenance: Provenance::Fractured,
-                        rolled_value: None,
-                        is_crafted: false,
-                        special: AffixSpecial::None,
-                        slot: Some(AffixSlot::Suffix),
-                    },
-                ],
-                false,
-            ),
+        // 3. Multiple fractures are legal only in Patch10.
+        let two_frac_item = make_item(
+            Rarity::Rare,
+            vec![
+                CurrentAffixInput {
+                    mod_group: spell_dmg.mod_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: Some(spell_t1_max),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+                CurrentAffixInput {
+                    mod_group: cast_speed.mod_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            false,
+        );
+        check_rejected("two Fractured affixes", two_frac_item.clone());
+        let p10_actions_req = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand", "current_item": two_frac_item, "rule_profile": "Patch10"
+        }))
+        .unwrap();
+        assert!(
+            list_simulator_actions(&p10_actions_req, &catalog, &[], &prices, &tmp).is_ok(),
+            "Patch10 (Forgemark) must accept multi-Fractured items"
         );
 
         // 4. PendingDesecrate on Magic item & two PendingDesecrate on Rare
@@ -11652,6 +12438,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -11724,6 +12512,7 @@ mod tests {
                         min_tier: 1,
                         max_tier: 1,
                         min_roll_value: Some(threshold),
+                        allow_essence_equivalents: false,
                     }],
                     goal_groups: Vec::new(),
                     white_base_price_ex: None,
@@ -11734,6 +12523,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -11822,6 +12613,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             &[],
             SimFlags {
@@ -11832,6 +12624,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -11976,6 +12770,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             }],
             &[],
             SimFlags {
@@ -11986,6 +12781,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12208,12 +13005,14 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(i32::MIN),
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_speed.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: None,
+                allow_essence_equivalents: false,
             },
         ];
         // Also include a second finite threshold in a K-of-N group so both `i32::MIN` and a real
@@ -12225,6 +13024,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(mid),
+                allow_essence_equivalents: false,
             }],
         }];
         let ctx = build_sim_context(
@@ -12242,6 +13042,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12343,12 +13145,14 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(spell_max),
+                allow_essence_equivalents: false,
             },
             SolveModReqInput {
                 mod_group: cast_speed.mod_group,
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(cast_max),
+                allow_essence_equivalents: false,
             },
         ];
         solve_req.current_item = Some(CurrentItemInput {
@@ -12416,6 +13220,8 @@ mod tests {
                     max_steps_per_run: Some(10_000),
                     cached_solve_id: None,
                     keep_base: false,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -12686,6 +13492,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12733,6 +13541,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12787,6 +13597,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12836,6 +13648,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -12889,6 +13703,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -12948,6 +13764,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13002,6 +13820,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13041,6 +13861,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13083,6 +13905,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13142,6 +13966,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -13181,6 +14007,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: false,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -13220,6 +14048,8 @@ mod tests {
                     allow_whittling: true,
                     allow_fracturing: true,
                     allow_desecration: true,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -13256,6 +14086,7 @@ mod tests {
             min_tier: 1,
             max_tier: p_fams[0].tiers.len().min(3) as u8,
             min_roll_value: None,
+            allow_essence_equivalents: false,
         }];
         strategy_solve_req.current_item = Some(open_rare);
         strategy_solve_req.keep_base = true;
@@ -13271,6 +14102,8 @@ mod tests {
                 max_steps_per_run: Some(5000),
                 cached_solve_id: None,
                 keep_base: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13616,6 +14449,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -13624,7 +14459,7 @@ mod tests {
                 keep_base: false,
             },
         };
-        let sim_action_ids: HashSet<String> = build_all_sim_actions(&sim_ctx, false)
+        let sim_action_ids: HashSet<String> = build_all_sim_actions(&sim_ctx, false, &[])
             .into_iter()
             .map(|(aid, _, _)| aid)
             .collect();
@@ -13915,6 +14750,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -14191,6 +15028,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -14496,6 +15335,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -14910,6 +15751,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -15160,6 +16003,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction,
@@ -15417,6 +16262,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -15583,6 +16430,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -16024,6 +16873,9 @@ mod tests {
                     primary_roll_max: 4,
                     primary_stat_label_ru: f.name_ru.clone(),
                     primary_stat_label_en: f.name_en.clone(),
+                    stat_text_en: String::new(),
+                    stat_text_ru: String::new(),
+                    stats_display: Vec::new(),
                     compatible_base_ids: vec![1],
                 }],
             })
@@ -16080,6 +16932,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: true,
                 allow_putrefaction: false,
@@ -16156,6 +17010,7 @@ mod tests {
                 2_000,
                 true,
                 true,
+                None,
             );
             if res.completed {
                 saw_completed = true;
@@ -16398,6 +17253,9 @@ mod tests {
                             primary_roll_max: 109,
                             primary_stat_label_ru: f.name_ru.clone(),
                             primary_stat_label_en: f.name_en.clone(),
+                            stat_text_en: String::new(),
+                            stat_text_ru: String::new(),
+                            stats_display: Vec::new(),
                             compatible_base_ids: vec![1],
                         }],
                     })
@@ -16452,6 +17310,8 @@ mod tests {
                         allow_whittling: false,
                         allow_fracturing: false,
                         allow_desecration: false,
+                        allow_essences: true,
+                        allow_alloys: true,
                         allow_catalysing: false,
                         allow_hinekora_lock: false,
                         allow_putrefaction: false,
@@ -16830,6 +17690,9 @@ mod tests {
                     primary_roll_max: 20,
                     primary_stat_label_ru: f.name_ru.clone(),
                     primary_stat_label_en: f.name_en.clone(),
+                    stat_text_en: String::new(),
+                    stat_text_ru: String::new(),
+                    stats_display: Vec::new(),
                     compatible_base_ids: vec![1],
                 }],
             })
@@ -16884,6 +17747,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: false,
                 allow_putrefaction: false,
@@ -17015,6 +17880,7 @@ mod tests {
                 2,
                 true,
                 true,
+                None,
             );
             if res.completed {
                 saw_vaal_goal = true;
@@ -17124,6 +17990,8 @@ mod tests {
                 allow_whittling: true,
                 allow_fracturing: true,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: true,
                 allow_hinekora_lock: true,
                 allow_putrefaction: true,
@@ -17447,6 +18315,9 @@ mod tests {
                         primary_roll_max: 20,
                         primary_stat_label_ru: f.name_ru.clone(),
                         primary_stat_label_en: f.name_en.clone(),
+                        stat_text_en: String::new(),
+                        stat_text_ru: String::new(),
+                        stats_display: Vec::new(),
                         compatible_base_ids: vec![1],
                     })
                     .collect(),
@@ -17502,6 +18373,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: false,
                 allow_putrefaction: true,
@@ -17720,6 +18593,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -17775,6 +18650,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: allow_lock,
             allow_putrefaction: false,
@@ -17935,6 +18812,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -18117,6 +18996,9 @@ mod tests {
                 primary_roll_max: 20,
                 primary_stat_label_ru: name.to_owned(),
                 primary_stat_label_en: name.to_owned(),
+                stat_text_en: String::new(),
+                stat_text_ru: String::new(),
+                stats_display: Vec::new(),
                 compatible_base_ids: vec![1],
             }],
         };
@@ -18195,6 +19077,8 @@ mod tests {
                 allow_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
+                allow_essences: true,
+                allow_alloys: true,
                 allow_catalysing: false,
                 allow_hinekora_lock: false,
                 allow_putrefaction: false,
@@ -18411,6 +19295,7 @@ mod tests {
                 min_tier: 1,
                 max_tier: 1,
                 min_roll_value: Some(120),
+                allow_essence_equivalents: false,
             }];
             solve_req.current_item = Some(CurrentItemInput {
                 base_id: Some(base_id),
@@ -18444,6 +19329,8 @@ mod tests {
                     max_steps_per_run: Some(2_000),
                     cached_solve_id: None,
                     keep_base: false,
+                    allow_essences: true,
+                    allow_alloys: true,
                     allow_catalysing: true,
                     allow_hinekora_lock: true,
                     allow_putrefaction: false,
@@ -18578,6 +19465,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -18733,6 +19622,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -18756,6 +19647,8 @@ mod tests {
             allow_whittling: true,
             allow_fracturing: true,
             allow_desecration: true,
+            allow_essences: true,
+            allow_alloys: true,
             allow_catalysing: true,
             allow_hinekora_lock: true,
             allow_putrefaction: false,
@@ -18903,5 +19796,244 @@ mod tests {
         };
         assert!(relock.next_item.lock_seed.is_some());
         assert!((relock.cost_ex - lock_price).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn list_simulator_actions_populates_essence_and_alloy_effect_metadata() {
+        let mut catalog = build_fallback_wand_catalog();
+        catalog.essences.extend([
+            poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyPerfectEssenceHaste".to_owned(),
+                name_en: "Perfect Essence of Haste".to_owned(),
+                name_ru: Some("Совершенная сущность спешки".to_owned()),
+                tier: 4,
+                is_perfect: true,
+                dds_icon: None,
+            },
+            poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                name_en: "Transcendent Alloy".to_owned(),
+                name_ru: Some("Превосходный сплав".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach".to_owned(),
+                name_en: "Essence of the Breach".to_owned(),
+                name_ru: Some("Сущность Разлома".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+            poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyEssenceAbyss".to_owned(),
+                name_en: "Essence of the Abyss".to_owned(),
+                name_ru: Some("Сущность Бездны".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            },
+        ]);
+        catalog.essence_mods.extend([
+            poe2_data::EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyPerfectEssenceHaste"
+                    .to_owned(),
+                target_category_id: "FocusWand".to_owned(),
+                target_item_classes: vec!["Wand".to_owned()],
+                mod_id: Some("IncreasedCastSpeed5".to_owned()),
+                display_mod_id: Some("IncreasedCastSpeed5".to_owned()),
+                text_en: "Guarantees Cast Speed on a Wand".to_owned(),
+                text_ru: Some("Гарантирует скорость сотворения чар на жезле".to_owned()),
+                outcome_mod_ids: Vec::new(),
+                outcome_mod_weights: None,
+            },
+            poe2_data::EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyVerisiumAlloy1".to_owned(),
+                target_category_id: "Wand".to_owned(),
+                target_item_classes: vec!["Wand".to_owned()],
+                mod_id: Some("SpellDamageOnWeapon6".to_owned()),
+                display_mod_id: Some("SpellDamageOnWeapon6".to_owned()),
+                text_en: "Guarantees Spell Damage on a Wand".to_owned(),
+                text_ru: Some("Гарантирует урон от чар на жезле".to_owned()),
+                outcome_mod_ids: Vec::new(),
+                outcome_mod_weights: None,
+            },
+            poe2_data::EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach"
+                    .to_owned(),
+                target_category_id: "Wand".to_owned(),
+                target_item_classes: vec!["Wand".to_owned()],
+                mod_id: Some("SpellCriticalStrikeChance4".to_owned()),
+                display_mod_id: Some("SpellCriticalStrikeChance4".to_owned()),
+                text_en: "Guarantees Spell Critical Hit Chance on a Wand".to_owned(),
+                text_ru: Some("Гарантирует шанс критического удара чарами на жезле".to_owned()),
+                outcome_mod_ids: Vec::new(),
+                outcome_mod_weights: None,
+            },
+        ]);
+        let prices = default_fallback_prices("Standard");
+        let tmp = std::env::temp_dir();
+
+        let resp = list_simulator_actions(
+            &SimActionsRequest {
+                item_class: Some("Wand".to_owned()),
+                base_id: Some(1),
+                ilvl: Some(82),
+                current_item: CurrentItemInput {
+                    rarity: Rarity::Rare,
+                    base_id: Some(1),
+                    ilvl: Some(82),
+                    affixes: Vec::new(),
+                    corrupted: false,
+                    mirrored: false,
+                    astrid_socketed: false,
+                    has_open_augment_socket: false,
+                    can_add_augment_socket: true,
+                    lock_seed: None,
+                },
+                goal_required: Vec::new(),
+                goal_groups: Vec::new(),
+                rule_profile: RuleProfile::Patch10,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: true,
+                allow_whittling: true,
+                allow_fracturing: true,
+                allow_desecration: true,
+                allow_essences: true,
+                allow_alloys: true,
+                allow_catalysing: true,
+                allow_hinekora_lock: true,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
+                keep_base: false,
+                white_base_price_ex: None,
+            },
+            &catalog,
+            &[],
+            &prices,
+            &tmp,
+        )
+        .unwrap();
+
+        let essence_actions: Vec<&SimActionDto> = resp
+            .actions
+            .iter()
+            .filter(|a| a.category_ru == CAT_ESSENCES)
+            .collect();
+        assert!(
+            !essence_actions.is_empty(),
+            "expected Essence & Alloy actions on Wand catalog"
+        );
+
+        let mut saw_upgrade = false;
+        let mut saw_replace = false;
+        let mut saw_alloy = false;
+        let mut saw_breach_fractured = false;
+        let mut saw_sinistral_cryst = false;
+        let mut saw_dextral_cryst = false;
+        let mut saw_abyss = false;
+
+        for act in &essence_actions {
+            let eff_ru = act
+                .effect_ru
+                .as_deref()
+                .expect("essence action must have effect_ru");
+            let eff_en = act
+                .effect_en
+                .as_deref()
+                .expect("essence action must have effect_en");
+            let det_ru = act
+                .detail_ru
+                .as_deref()
+                .expect("essence action must have detail_ru");
+            let det_en = act
+                .detail_en
+                .as_deref()
+                .expect("essence action must have detail_en");
+            assert!(!eff_ru.is_empty() && !eff_en.is_empty());
+            assert!(!det_ru.is_empty() && !det_en.is_empty());
+
+            if act.action_id.contains("essence-of-the-abyss") {
+                saw_abyss = true;
+                assert!(eff_ru.contains("Метка Владыки Бездны"));
+                assert!(eff_en.contains("Mark of the Abyssal Lord"));
+                assert!(det_ru.contains("Колодце душ"));
+                assert!(det_en.contains("Well of Souls"));
+            } else {
+                assert!(
+                    eff_ru.starts_with("П · ") || eff_ru.starts_with("С · "),
+                    "unexpected effect_ru `{eff_ru}` for {}",
+                    act.action_id
+                );
+                assert!(
+                    eff_en.starts_with("P · ") || eff_en.starts_with("S · "),
+                    "unexpected effect_en `{eff_en}` for {}",
+                    act.action_id
+                );
+            }
+
+            if det_ru.contains("Волшебный → Редкий") {
+                saw_upgrade = true;
+            }
+            if act.action_id == "essence_transcendent-alloy" {
+                saw_alloy = true;
+                assert!(eff_ru.starts_with("П · "));
+                assert!(det_ru.contains("удаляет случайный мод"));
+            }
+            if act.action_id == "essence_essence-of-the-breach" {
+                saw_breach_fractured = true;
+                assert!(det_ru.contains("расколотый + крафт-мод"));
+                assert!(det_en.contains("fractured + crafted mod"));
+            }
+            if act
+                .action_id
+                .starts_with("sinistral_crystallisation_essence_")
+            {
+                saw_sinistral_cryst = true;
+                assert!(det_ru.contains("левая кристаллизация"));
+            } else if act
+                .action_id
+                .starts_with("dextral_crystallisation_essence_")
+            {
+                saw_dextral_cryst = true;
+                assert!(det_ru.contains("правая кристаллизация"));
+            } else if act.action_id == "essence_perfect-essence-of-haste" {
+                saw_replace = true;
+                assert!(eff_ru.starts_with("С · "));
+                assert!(det_ru.starts_with("Редкий:"));
+            }
+        }
+
+        assert!(saw_upgrade, "expected UpgradeMagicToRare essence");
+        assert!(saw_replace, "expected ReplaceOnRare Perfect essence");
+        assert!(saw_alloy, "expected ReplaceOnRare Alloy");
+        assert!(
+            saw_breach_fractured,
+            "expected Patch10 Breach fractured detail"
+        );
+        assert!(
+            saw_sinistral_cryst,
+            "expected Sinistral Crystallisation essence"
+        );
+        assert!(
+            saw_dextral_cryst,
+            "expected Dextral Crystallisation essence"
+        );
+        assert!(saw_abyss, "expected Essence of the Abyss");
+
+        // Non-essence actions omit effect/detail metadata.
+        let transmute = resp
+            .actions
+            .iter()
+            .find(|a| a.action_id == "transmute")
+            .expect("expected transmute action");
+        assert!(transmute.effect_ru.is_none());
+        assert!(transmute.effect_en.is_none());
+        assert!(transmute.detail_ru.is_none());
+        assert!(transmute.detail_en.is_none());
     }
 }

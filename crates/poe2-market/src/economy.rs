@@ -13,7 +13,7 @@ const DEFAULT_DIVINE_TO_EXALTED: f64 = 120.0;
 /// Abyssal Desecration bones under `Abyss`, Breach Catalysts, Runes (`Astrid's Creativity`),
 /// and Verisium Alloys (`Celestial Alloy`, etc.) optionally under `Breach`, `Runes`, and `Verisium`.
 const POE_NINJA_CATEGORIES: &[&str] = &["Currency", "Ritual", "Essences", "Abyss"];
-const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach", "Runes", "Verisium"];
+const POE_NINJA_OPTIONAL_CATEGORIES: &[&str] = &["Breach", "Runes", "Verisium", "Forgemarks"];
 
 /// Provenance of normalized market prices.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -1298,6 +1298,7 @@ impl EconomyClient {
     pub fn new() -> Result<Self> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| MarketError::Http(e.to_string()))?;
@@ -1355,6 +1356,41 @@ impl EconomyClient {
             return Err(MarketError::Status { status, body });
         }
         parse_poe_ninja_leagues(&body)
+    }
+
+    /// Fetches a public read-only HTTPS text/JSON resource from allow-listed `PoE` 2 community
+    /// weight sources (`craftofexile.com` / `poe2db.tw`) using this client's `User-Agent` and timeout.
+    ///
+    /// # Errors
+    /// Returns [`MarketError`] on disallowed host, HTTP 429, network, or non-2xx status.
+    pub async fn fetch_public_text(&self, url: &str) -> Result<String> {
+        let allowed = url.starts_with("https://www.craftofexile.com/")
+            || url.starts_with("https://poe2db.tw/");
+        if !allowed {
+            return Err(MarketError::InvalidInput(
+                "public text fetch restricted to craftofexile.com and poe2db.tw".to_owned(),
+            ));
+        }
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(MarketError::RateLimited {
+                retry_after_secs: 60,
+            });
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| MarketError::Http(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(MarketError::Status { status, body });
+        }
+        Ok(body)
     }
 
     async fn fetch_poe_ninja(&self, league: &str) -> Result<MarketPrices> {

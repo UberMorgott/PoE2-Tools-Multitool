@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, toRaw, watch } from 'vue';
 import { formatLabel } from '../api';
-import { matchesModQuery } from '../modSearch';
+import {
+  findEquivalentEssenceFamilies,
+  formatScaledStatValue,
+  formatTiersStatsRange,
+  getPrimaryStatTransform,
+  matchesModQuery,
+} from '../modSearch';
 import type {
   ClipboardMatchResponse,
+  CurrentAffixInput,
   CurrentItemInput,
   ModLangMode,
   SolveGroupReqInput,
@@ -31,6 +38,8 @@ const props = defineProps<{
   resolvedIlvl?: number | null;
   minGoalIlvl?: number | null;
   families: WandModFamilyDto[];
+  allowEssences?: boolean;
+  allowAlloys?: boolean;
   required: SolveModReqInput[];
   groups: SolveGroupReqInput[];
   modLang: ModLangMode;
@@ -167,13 +176,74 @@ function familyOf(group: number): WandModFamilyDto | undefined {
   return props.families.find((f) => f.mod_group === group);
 }
 
+function hasActiveEssenceEquivalents(
+  fam: WandModFamilyDto | undefined,
+  req: SolveModReqInput,
+): boolean {
+  if (!req.allow_essence_equivalents || !fam) return false;
+  const allowE = props.allowEssences ?? true;
+  const allowA = props.allowAlloys ?? true;
+  if (!allowE && !allowA) return false;
+  return findEquivalentEssenceFamilies(fam, props.families, allowE, allowA, req).length > 0;
+}
+
 function tierRollRange(fam: WandModFamilyDto | undefined, minTier: number, maxTier: number): string {
-  if (!fam) return minTier === maxTier ? `T${minTier}` : `T${minTier}–T${maxTier}`;
-  const best = fam.tiers.find((t) => t.tier === minTier) ?? fam.tiers[0];
-  const worst = fam.tiers.find((t) => t.tier === maxTier) ?? best;
-  if (!best) return minTier === maxTier ? `T${minTier}` : `T${minTier}–T${maxTier}`;
-  if (minTier === maxTier) return `T${minTier} (${best.roll_summary})`;
-  return `T${minTier}–T${maxTier} (${worst?.roll_summary ?? ''}..${best.roll_summary})`;
+  const lo = Math.max(1, Math.min(minTier, maxTier));
+  const hi = Math.max(lo, Math.max(minTier, maxTier));
+  const tierTag = lo === hi ? `T${lo}` : `T${lo}–T${hi}`;
+  if (!fam) return tierTag;
+  const inRange = fam.tiers.filter((t) => t.tier >= lo && t.tier <= hi);
+  const rangeText = formatTiersStatsRange(inRange);
+  return rangeText ? `${tierTag} (${rangeText})` : tierTag;
+}
+
+function formatMinRoll(fam: WandModFamilyDto | undefined, req: SolveModReqInput): string {
+  if (req.min_roll_value === null) return '';
+  const lo = Math.max(1, Math.min(req.min_tier, req.max_tier));
+  const hi = Math.max(lo, Math.max(req.min_tier, req.max_tier));
+  const tier = fam?.tiers.find((t) => t.tier >= lo && t.tier <= hi) ?? fam?.tiers[0];
+  const statId = tier?.stats[0]?.stat_id ?? fam?.primary_stat_id;
+  const tr = getPrimaryStatTransform(tier, statId);
+  return formatScaledStatValue(req.min_roll_value, tr, statId);
+}
+
+const baseAffixByGroup = computed(() => {
+  const map = new Map<number, CurrentAffixInput>();
+  if (props.mode !== 'continue' || !props.activeStartItem) return map;
+  for (const a of props.activeStartItem.affixes) {
+    if (a.mod_group < 65534) {
+      map.set(a.mod_group, a);
+    }
+  }
+  return map;
+});
+
+const baseSlotCounts = computed(() => {
+  let prefixes = 0;
+  let suffixes = 0;
+  if (props.mode === 'continue' && props.activeStartItem) {
+    for (const a of props.activeStartItem.affixes) {
+      const slot = a.slot ?? familyOf(a.mod_group)?.slot;
+      if (slot === 'Prefix') prefixes += 1;
+      else if (slot === 'Suffix') suffixes += 1;
+    }
+  }
+  return { prefixes, suffixes };
+});
+
+function isModOnActiveBase(modGroup: number): boolean {
+  return props.mode === 'continue' && props.activeStartItem != null && baseAffixByGroup.value.has(modGroup);
+}
+
+function baseModStatusTitle(req: SolveModReqInput): string | undefined {
+  if (props.mode !== 'continue' || !props.activeStartItem) return undefined;
+  const baseAff = baseAffixByGroup.value.get(req.mod_group);
+  if (!baseAff) return 'Новый целевой мод — нужно добавить на базу';
+  const lo = Math.min(req.min_tier, req.max_tier);
+  const hi = Math.max(req.min_tier, req.max_tier);
+  return baseAff.tier >= lo && baseAff.tier <= hi
+    ? `Уже присутствует на стартовой базе (T${baseAff.tier}) и закреплён в цели`
+    : `Есть на стартовой базе (T${baseAff.tier}), но цель требует T${lo}–T${hi}`;
 }
 
 const requiredPrefixes = computed(() =>
@@ -268,7 +338,18 @@ function kOptionsFor(len: number): number[] {
         <div class="tooltip-meta">
           <div>Класс: <strong>{{ classNameRu || 'Жезлы' }}</strong></div>
           <div>ilvl: <strong class="mono">{{ displayIlvlLabel }}</strong></div>
-          <div>
+          <div v-if="mode === 'continue' && activeStartItem">
+            Сейчас:
+            <strong class="mono">{{ baseSlotCounts.prefixes }}/3 П</strong> ·
+            <strong class="mono">{{ baseSlotCounts.suffixes }}/3 С</strong>
+            → Цель:
+            <strong class="mono">{{ requiredPrefixes.length }}/3 П</strong> ·
+            <strong class="mono">{{ requiredSuffixes.length }}/3 С</strong>
+            <template v-if="groups.length">
+              · <strong class="mono">{{ groups.length }} ИЛИ</strong>
+            </template>
+          </div>
+          <div v-else>
             Слоты:
             <strong class="mono">{{ requiredPrefixes.length }}/3 П</strong> ·
             <strong class="mono">{{ requiredSuffixes.length }}/3 С</strong>
@@ -348,19 +429,33 @@ function kOptionsFor(len: number): number[] {
             :class="{
               desecrated: item.fam?.is_desecrated,
               'poe-mod-line--clickable': !docked,
+              'poe-mod-line--on-base': isModOnActiveBase(item.req.mod_group),
             }"
-            :title="docked ? undefined : 'Нажмите, чтобы настроить тир и минимальный ролл'"
+            :title="docked ? baseModStatusTitle(item.req) : 'Нажмите, чтобы настроить тир и минимальный ролл'"
             @click="toggleInlineMod(`req:${item.req.mod_group}`)"
           >
             <span class="poe-mod-text">
+              <span
+                v-if="mode === 'continue' && activeStartItem"
+                class="goal-status-pill"
+                :class="isModOnActiveBase(item.req.mod_group) ? 'goal-status-pill--base' : 'goal-status-pill--add'"
+                :title="baseModStatusTitle(item.req)"
+              >
+                {{ isModOnActiveBase(item.req.mod_group) ? 'Уже на базе (в цели)' : 'Добавить' }}
+              </span>
               {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
               <span class="mod-tier-note">
                 [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
               </span>
               <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
-                ≥ {{ item.req.min_roll_value }}
+                ≥ {{ formatMinRoll(item.fam, item.req) }}
               </span>
               <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
+              <span
+                v-if="hasActiveEssenceEquivalents(item.fam, item.req)"
+                class="tag-pill"
+                title="Учитывать альтернативные моды Эссенций/Сплавов с тем же статом"
+              >(+Эсс./Сплав)</span>
             </span>
             <span v-if="!docked" class="mod-line-btns">
               <button
@@ -391,6 +486,9 @@ function kOptionsFor(len: number): number[] {
             <ModTargetRow
               :req="item.req"
               :family="item.fam"
+              :all-families="families"
+              :allow-essences="allowEssences"
+              :allow-alloys="allowAlloys"
               :mod-lang="modLang"
               inline
               @remove="emit('remove-required', item.req.mod_group)"
@@ -417,19 +515,33 @@ function kOptionsFor(len: number): number[] {
             :class="{
               desecrated: item.fam?.is_desecrated,
               'poe-mod-line--clickable': !docked,
+              'poe-mod-line--on-base': isModOnActiveBase(item.req.mod_group),
             }"
-            :title="docked ? undefined : 'Нажмите, чтобы настроить тир и минимальный ролл'"
+            :title="docked ? baseModStatusTitle(item.req) : 'Нажмите, чтобы настроить тир и минимальный ролл'"
             @click="toggleInlineMod(`req:${item.req.mod_group}`)"
           >
             <span class="poe-mod-text">
+              <span
+                v-if="mode === 'continue' && activeStartItem"
+                class="goal-status-pill"
+                :class="isModOnActiveBase(item.req.mod_group) ? 'goal-status-pill--base' : 'goal-status-pill--add'"
+                :title="baseModStatusTitle(item.req)"
+              >
+                {{ isModOnActiveBase(item.req.mod_group) ? 'Уже на базе (в цели)' : 'Добавить' }}
+              </span>
               {{ item.fam ? formatLabel(item.fam.label_en, item.fam.label_ru, modLang) : `#${item.req.mod_group}` }}
               <span class="mod-tier-note">
                 [{{ tierRollRange(item.fam, item.req.min_tier, item.req.max_tier) }}]
               </span>
               <span v-if="item.req.min_roll_value !== null" class="mod-roll-note">
-                ≥ {{ item.req.min_roll_value }}
+                ≥ {{ formatMinRoll(item.fam, item.req) }}
               </span>
               <span v-if="item.fam?.is_desecrated" class="tag-pill">(Бездна)</span>
+              <span
+                v-if="hasActiveEssenceEquivalents(item.fam, item.req)"
+                class="tag-pill"
+                title="Учитывать альтернативные моды Эссенций/Сплавов с тем же статом"
+              >(+Эсс./Сплав)</span>
             </span>
             <span v-if="!docked" class="mod-line-btns">
               <button
@@ -460,6 +572,9 @@ function kOptionsFor(len: number): number[] {
             <ModTargetRow
               :req="item.req"
               :family="item.fam"
+              :all-families="families"
+              :allow-essences="allowEssences"
+              :allow-alloys="allowAlloys"
               :mod-lang="modLang"
               inline
               @remove="emit('remove-required', item.req.mod_group)"
@@ -542,22 +657,38 @@ function kOptionsFor(len: number): number[] {
                 'card-mod-entry--editing': !docked && expandedModKey === `grp:${groupStableId(grp)}:${r.mod_group}`,
               }"
             >
-              <div
-                class="poe-mod-line poe-mod-line--removable group"
-                :class="{ 'poe-mod-line--clickable': !docked }"
-                :title="docked ? undefined : 'Нажмите, чтобы настроить тир и минимальный ролл'"
-                @click="toggleInlineMod(`grp:${groupStableId(grp)}:${r.mod_group}`)"
+          <div
+            class="poe-mod-line poe-mod-line--removable group"
+            :class="{
+              'poe-mod-line--clickable': !docked,
+              'poe-mod-line--on-base': isModOnActiveBase(r.mod_group),
+            }"
+            :title="docked ? baseModStatusTitle(r) : 'Нажмите, чтобы настроить тир и минимальный ролл'"
+            @click="toggleInlineMod(`grp:${groupStableId(grp)}:${r.mod_group}`)"
+          >
+            <span class="poe-mod-text">
+              <span
+                v-if="mode === 'continue' && activeStartItem"
+                class="goal-status-pill"
+                :class="isModOnActiveBase(r.mod_group) ? 'goal-status-pill--base' : 'goal-status-pill--add'"
+                :title="baseModStatusTitle(r)"
               >
-                <span class="poe-mod-text">
-                  {{
-                    familyOf(r.mod_group)
-                      ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang)
-                      : `#${r.mod_group}`
-                  }}
+                {{ isModOnActiveBase(r.mod_group) ? 'Уже на базе (в цели)' : 'Добавить' }}
+              </span>
+              {{
+                familyOf(r.mod_group)
+                  ? formatLabel(familyOf(r.mod_group)!.label_en, familyOf(r.mod_group)!.label_ru, modLang)
+                  : `#${r.mod_group}`
+              }}
                   <span class="mod-tier-note">
                     [{{ tierRollRange(familyOf(r.mod_group), r.min_tier, r.max_tier) }}]
                   </span>
-                  <span v-if="r.min_roll_value !== null" class="mod-roll-note">≥ {{ r.min_roll_value }}</span>
+                  <span v-if="r.min_roll_value !== null" class="mod-roll-note">≥ {{ formatMinRoll(familyOf(r.mod_group), r) }}</span>
+                  <span
+                    v-if="hasActiveEssenceEquivalents(familyOf(r.mod_group), r)"
+                    class="tag-pill"
+                    title="Учитывать альтернативные моды Эссенций/Сплавов с тем же статом"
+                  >(+Эсс./Сплав)</span>
                 </span>
                 <button
                   v-if="!docked"
@@ -578,6 +709,9 @@ function kOptionsFor(len: number): number[] {
                 <ModTargetRow
                   :req="r"
                   :family="familyOf(r.mod_group)"
+                  :all-families="families"
+                  :allow-essences="allowEssences"
+                  :allow-alloys="allowAlloys"
                   :mod-lang="modLang"
                   inline
                   @remove="emit('remove-group-mod', gi, r.mod_group)"
@@ -969,5 +1103,33 @@ function kOptionsFor(len: number): number[] {
   font-size: 0.7rem;
   text-align: center;
   opacity: 0.85;
+}
+
+.poe-mod-line--on-base {
+  border-left: 2px solid var(--text-desecrated);
+  background: rgba(88, 196, 134, 0.07);
+}
+
+.goal-status-pill {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 5px;
+  border-radius: 2px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+}
+
+.goal-status-pill--base {
+  color: #8df0b8;
+  background: rgba(54, 152, 98, 0.22);
+  border: 1px solid rgba(94, 212, 146, 0.45);
+}
+
+.goal-status-pill--add {
+  color: var(--text-gold);
+  background: rgba(184, 148, 86, 0.16);
+  border: 1px solid rgba(184, 148, 86, 0.42);
 }
 </style>

@@ -31,8 +31,16 @@ import type {
   WalletScanResponse,
   WandCatalogDto,
   WeightPackDto,
+  WeightsSyncResponse,
   WorkspaceSessionResponse,
 } from './types';
+
+export function makeSolveId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `solve-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -185,6 +193,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(pack),
     }),
+  getWeightsStatus: () => apiFetch<WeightsSyncResponse>('/api/weights/status'),
+  syncWeights: () =>
+    apiFetch<WeightsSyncResponse>('/api/weights/sync', {
+      method: 'POST',
+    }),
   getWallet: () => apiFetch<{ balances: Record<string, number> }>('/api/wallet'),
   putWallet: (balances: Record<string, number>) =>
     apiFetch<{ balances: Record<string, number> }>('/api/wallet', {
@@ -261,9 +274,17 @@ export const api = {
       body: JSON.stringify(req),
       signal,
     }),
-  simulatorTestStrategy: (req: SimStrategyRequest, signal?: AbortSignal) =>
+  stopSampling: (id: string) =>
+    apiFetch<boolean>('/api/sampling/stop', { method: 'POST', headers: { 'X-Solve-Id': id } }),
+  samplingProgress: (id: string) =>
+    apiFetch<{ samples: number; mean_error_pct: number | null } | null>('/api/sampling/progress', {
+      headers: { 'X-Solve-Id': id },
+      cache: 'no-store',
+    }),
+  simulatorTestStrategy: (req: SimStrategyRequest, signal?: AbortSignal, id?: string) =>
     apiFetch<SimStrategyResponse>('/api/simulator/test-strategy', {
       method: 'POST',
+      headers: id ? { 'X-Solve-Id': id } : undefined,
       body: JSON.stringify(req),
       signal,
     }),

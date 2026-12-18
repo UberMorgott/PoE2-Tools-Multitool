@@ -6,6 +6,17 @@ export type RuleProfile = 'Patch05' | 'Patch10';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
 export type TradeStatusOption = 'available' | 'securable' | 'online' | 'any';
 
+export interface WeightsSyncResponse {
+  synced: boolean;
+  source: string;
+  entries_applied: number;
+  community_count: number;
+  manual_count: number;
+  last_sync_unix: number;
+  auto_sync_interval_hours: number;
+  message: string;
+}
+
 export interface LeagueOption {
   id: string;
   name: string;
@@ -118,6 +129,17 @@ export interface ModStatBound {
   max: number;
 }
 
+export interface StatDisplayTransform {
+  stat_id: string;
+  scale_num?: number;
+  scale_den?: number;
+  offset?: number;
+  divisor: number;
+  negated: boolean;
+  unit: string;
+  is_flag: boolean;
+}
+
 export interface WandModTierDto {
   tier: number;
   mod_id: string;
@@ -141,6 +163,9 @@ export interface WandModTierDto {
   primary_roll_max: number;
   primary_stat_label_ru: string;
   primary_stat_label_en: string;
+  stat_text_en?: string;
+  stat_text_ru?: string;
+  stats_display?: StatDisplayTransform[];
   compatible_base_ids?: number[];
 }
 
@@ -196,6 +221,7 @@ export interface SolveModReqInput {
   min_tier: number;
   max_tier: number;
   min_roll_value: number | null;
+  allow_essence_equivalents?: boolean;
 }
 
 export interface SolveGroupReqInput {
@@ -244,6 +270,9 @@ export interface CurrentItemInput {
   has_open_augment_socket?: boolean;
   can_add_augment_socket?: boolean;
   lock_seed?: string | number | null;
+  /** Client-only unresolved import blockers for Constructor (stripped before API solve calls). */
+  unidentified?: boolean;
+  import_unresolved_reasons?: string[];
 }
 
 export interface CustomEntryOfferInput {
@@ -333,6 +362,8 @@ export interface SolveRequest {
   allow_whittling?: boolean;
   allow_fracturing: boolean;
   allow_desecration: boolean;
+  allow_essences?: boolean;
+  allow_alloys?: boolean;
   rule_profile?: RuleProfile;
   allow_hinekora_lock?: boolean;
   allow_catalysing?: boolean;
@@ -359,7 +390,14 @@ export interface CurrencyUsage {
   expected_cost: number;
 }
 
+export interface SamplingReport {
+  status: 'Running' | 'Converged' | 'Stopped' | 'Censored' | 'Memory';
+  mean_error_pct: number | null;
+  budget_error_pp: number | null;
+}
+
 export interface MonteCarloReport {
+  sampling?: SamplingReport | null;
   rollouts_completed: number;
   rollouts_hit_step_limit: number;
   mean: number;
@@ -470,6 +508,7 @@ export interface NeuralGuideStats {
 }
 
 export interface CraftReport {
+  recovery_route?: boolean;
   explored_states: number;
   evaluated_actions: number;
   evaluated_outcomes: number;
@@ -538,6 +577,7 @@ export interface SolveResponse {
   step1_trade_browser_url?: string | null;
   step1_trade_listing?: TradeListingPreview | null;
   step1_offer_previews?: Record<string, OfferTradePreviewDto>;
+  resolved_entry_offers?: CustomEntryOfferInput[];
   divine_to_exalted: number;
   unknown_weight_tiers: number;
   weight_quality?: WeightQualityDto | null;
@@ -648,6 +688,7 @@ export interface ClipboardMatchResponse {
   detected_item_class?: string | null;
   is_craftable_class?: boolean;
   matched_base_id: number | null;
+  matched_base_key?: string | null;
   matched_base_name_en: string | null;
   matched_base_name_ru: string | null;
   matched_affixes: MatchedClipboardAffix[];
@@ -656,6 +697,7 @@ export interface ClipboardMatchResponse {
   can_use_as_start: boolean;
   block_reason: string | null;
   starting_item: CurrentItemInput | null;
+  raw_text?: string | null;
 }
 
 export interface WalletScanItemDto {
@@ -736,6 +778,7 @@ export interface PersistedModRef {
   min_tier_mod_id: string | null;
   max_tier_mod_id: string | null;
   min_roll_value: number | null;
+  allow_essence_equivalents?: boolean;
 }
 
 export interface PersistedGroupRef {
@@ -760,6 +803,8 @@ export interface CraftEditorDraft {
   speed_priority: number;
   allow_desecration: boolean;
   allow_fracturing: boolean;
+  allow_essences?: boolean;
+  allow_alloys?: boolean;
   allow_hinekora_lock: boolean;
   allow_catalysing: boolean;
   allow_whittling: boolean;
@@ -769,6 +814,8 @@ export interface CraftEditorDraft {
   allow_sanctification?: boolean;
   allow_vaal?: boolean;
   keep_base?: boolean;
+  continue_keep_base?: boolean;
+  scratch_keep_base?: boolean;
   use_neural_guide?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
@@ -970,6 +1017,8 @@ export interface SimActionsRequest {
   allow_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
+  allow_essences?: boolean;
+  allow_alloys?: boolean;
   allow_catalysing?: boolean;
   allow_hinekora_lock?: boolean;
   allow_putrefaction?: boolean;
@@ -988,6 +1037,10 @@ export interface SimActionDto {
   icon_files: string[];
   legal: boolean;
   disabled_reason: string | null;
+  effect_ru?: string;
+  effect_en?: string;
+  detail_ru?: string;
+  detail_en?: string;
 }
 
 export interface SimAffixLine {
@@ -1057,6 +1110,8 @@ export interface SimStepRequest {
   allow_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
+  allow_essences?: boolean;
+  allow_alloys?: boolean;
   allow_catalysing?: boolean;
   allow_hinekora_lock?: boolean;
   allow_putrefaction?: boolean;
@@ -1082,7 +1137,7 @@ export interface SimStepResponse {
   divine_to_exalted: number;
 }
 
-export type SimStrategyMode = 'SingleTrace' | { Batch: { runs: number } };
+export type SimStrategyMode = 'SingleTrace' | 'Adaptive' | { Batch: { runs: number } };
 
 export interface SimStrategyRequest {
   solve_request: SolveRequest;
@@ -1092,6 +1147,8 @@ export interface SimStrategyRequest {
   max_steps_per_run?: number | null;
   cached_solve_id?: string | null;
   keep_base?: boolean;
+  allow_essences?: boolean;
+  allow_alloys?: boolean;
   allow_catalysing?: boolean;
   allow_hinekora_lock?: boolean;
   allow_putrefaction?: boolean;
@@ -1137,13 +1194,14 @@ export interface SimSingleTraceSummary {
 }
 
 export interface SimBatchSummary {
+  sampling?: SamplingReport | null;
   total_runs: number;
   completed_runs: number;
   censored_runs: number;
   min_ex: number;
-  p50_ex: number;
+  p50_ex: number | null;
   mean_ex: number;
-  p90_ex: number;
+  p90_ex: number | null;
   max_ex: number;
   avg_steps: number;
   avg_attempts: number;
@@ -1164,9 +1222,9 @@ export interface SimStrategyResponse {
   graph_states_used: number;
   graph_max_states: number;
   graph_truncated: boolean;
-  theoretical_expected_ex: number;
-  theoretical_p50_ex: number;
-  theoretical_p90_ex: number;
+  theoretical_expected_ex: number | null;
+  theoretical_p50_ex: number | null;
+  theoretical_p90_ex: number | null;
   single_trace: SimSingleTraceSummary | null;
   batch: SimBatchSummary | null;
 }

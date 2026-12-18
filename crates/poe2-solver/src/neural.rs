@@ -161,7 +161,9 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
         return NeuralActionFamily::AstridSocket;
     }
 
-    if action_id == "fracturing_orb" {
+    if action_id == "fracturing_orb"
+        || crate::wand_craft::CraftCurrency::parse_forgemark_action_id(action_id).is_some()
+    {
         return NeuralActionFamily::Fracture;
     }
 

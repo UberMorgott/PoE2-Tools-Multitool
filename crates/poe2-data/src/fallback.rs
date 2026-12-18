@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::dat64::{
     BaseItemRecord, CatalogData, CurrencyRecord, EssenceModRecord, EssenceRecord, ItemClassRecord,
@@ -1040,6 +1040,7 @@ pub fn build_fallback_wand_catalog() -> CatalogData {
         essences,
         essence_mods,
         omens,
+        mod_descriptions: BTreeMap::new(),
     }
 }
 

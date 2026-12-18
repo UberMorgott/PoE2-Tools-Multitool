@@ -2,16 +2,27 @@
 import { computed } from 'vue';
 import { formatLabel } from '../api';
 import {
+  findEquivalentEssenceMatches,
+  formatScaledStatValue,
+  formatTierStatText,
+  formatTierStatsRange,
+  formatTiersStatsRange,
+  getPrimaryStatTransform,
   rollBoundsForRange,
+  scaleRawStatValue,
   tierRollMax,
-  tierRollMin,
   tierSatisfiesMinRoll,
+  unscaleDisplayStatValue,
+  type EquivalentEssenceMatch,
 } from '../modSearch';
 import type { ModLangMode, SolveModReqInput, WandModFamilyDto, WandModTierDto } from '../types';
 
 const props = defineProps<{
   req: SolveModReqInput;
   family?: WandModFamilyDto;
+  allFamilies?: WandModFamilyDto[];
+  allowEssences?: boolean;
+  allowAlloys?: boolean;
   modLang: ModLangMode;
   compact?: boolean;
   inline?: boolean;
@@ -27,12 +38,85 @@ const bounds = computed(() =>
   rollBoundsForRange(props.family, props.req.min_tier, props.req.max_tier),
 );
 
+const sampleSelectedTier = computed<WandModTierDto | undefined>(() => {
+  const lo = Math.max(1, Math.min(props.req.min_tier, props.req.max_tier));
+  const hi = Math.max(lo, Math.max(props.req.min_tier, props.req.max_tier));
+  return tiers.value.find((t) => t.tier >= lo && t.tier <= hi) ?? tiers.value[0];
+});
+
+const primaryStatId = computed(
+  () => sampleSelectedTier.value?.stats[0]?.stat_id ?? props.family?.primary_stat_id ?? '',
+);
+
+const primaryTransform = computed(() =>
+  getPrimaryStatTransform(sampleSelectedTier.value, primaryStatId.value),
+);
+
+const primaryUnit = computed(() => {
+  if (primaryTransform.value) return primaryTransform.value.unit || '';
+  const sid = primaryStatId.value;
+  if (sid.includes('permyriad') || sid.endsWith('+%') || sid.endsWith('-%') || sid.endsWith('_%')) {
+    return '%';
+  }
+  return '';
+});
+
+const isScaledPrimary = computed(() => {
+  const tr = primaryTransform.value;
+  if (tr) {
+    const ratioScaled =
+      tr.scale_num !== undefined &&
+      tr.scale_den !== undefined &&
+      tr.scale_den !== 0 &&
+      tr.scale_num !== tr.scale_den;
+    return ratioScaled || tr.divisor !== 1 || Boolean(tr.offset);
+  }
+  return primaryStatId.value.includes('permyriad');
+});
+
+const formattedRangeText = computed(() => {
+  if (props.family) {
+    return formatTierStatsRange(props.family, props.req.min_tier, props.req.max_tier);
+  }
+  const b = bounds.value;
+  if (b.min === 0 && b.max === 0) return '';
+  return b.min === b.max ? String(b.min) : `${b.min}–${b.max}`;
+});
+
+const isFlagPrimary = computed(() => {
+  if (primaryTransform.value?.is_flag) return true;
+  const b = bounds.value;
+  return !formattedRangeText.value && !b.hasRange && b.min === 0 && b.max === 0;
+});
+
+// Solver evaluates `raw >= min_roll`, which is inverted for negative-valued reduction stats.
+const isNegativePrimary = computed(
+  () => bounds.value.max <= 0 && (bounds.value.min < 0 || Boolean(primaryTransform.value?.negated)),
+);
+
+const canUseMinRollSlider = computed(
+  () => !isFlagPrimary.value && !isNegativePrimary.value && bounds.value.max > 0,
+);
+
+const displayBounds = computed(() => {
+  const tr = primaryTransform.value;
+  const sid = primaryStatId.value;
+  const a = scaleRawStatValue(bounds.value.min, tr, sid);
+  const b = scaleRawStatValue(bounds.value.max, tr, sid);
+  return { min: Math.min(a, b), max: Math.max(a, b) };
+});
+
+function formatPrimaryRoll(raw: number | null): string {
+  if (raw === null || !Number.isFinite(raw)) return '';
+  return formatScaledStatValue(raw, primaryTransform.value, primaryStatId.value);
+}
+
 const anyRoll = computed({
   get: () => props.req.min_roll_value === null,
   set: (v: boolean) => {
     if (v) {
       props.req.min_roll_value = null;
-    } else {
+    } else if (canUseMinRollSlider.value) {
       const b = bounds.value;
       props.req.min_roll_value = Math.round((b.min + b.max) / 2);
     }
@@ -54,7 +138,10 @@ const sliderValue = computed<number>({
 });
 
 const rawRollInputValue = computed<string | number>({
-  get: () => (props.req.min_roll_value === null ? '' : props.req.min_roll_value),
+  get: () => {
+    if (props.req.min_roll_value === null) return '';
+    return scaleRawStatValue(props.req.min_roll_value, primaryTransform.value, primaryStatId.value);
+  },
   set: (raw: string | number) => {
     if (raw === '' || raw === null || raw === undefined) {
       props.req.min_roll_value = null;
@@ -63,7 +150,8 @@ const rawRollInputValue = computed<string | number>({
     const n = Number(raw);
     if (!Number.isFinite(n)) return;
     const b = bounds.value;
-    props.req.min_roll_value = Math.max(b.min, Math.min(b.max, Math.round(n)));
+    const unscaled = unscaleDisplayStatValue(n, primaryTransform.value, primaryStatId.value);
+    props.req.min_roll_value = Math.max(b.min, Math.min(b.max, unscaled));
   },
 });
 
@@ -155,18 +243,58 @@ function isInSelectedRange(t: WandModTierDto): boolean {
 function tierPillTitle(t: WandModTierDto): string {
   const inRange = isInSelectedRange(t);
   const okRoll = tierSatisfiesMinRoll(t, props.req.min_roll_value);
-  const base = `T${t.tier}: ${t.roll_summary} · ilvl ${t.ilvl_req}${t.weight > 0 ? ` · вес ${Math.round(t.weight)}` : ''}`;
-  if (inRange && !okRoll) {
-    return `${base} — НЕ подходит под мин. ролл ≥ ${props.req.min_roll_value} (макс. ${tierRollMax(t)})`;
+  const desc = formatTierStatText(t, props.modLang);
+  const ilvlTxt = t.ilvl_req > 1 || (!t.is_desecrated && !t.is_essence_only) ? ` · ilvl ${t.ilvl_req}` : '';
+  const wtTxt = t.weight > 0 ? ` · вес ${Math.round(t.weight)}` : '';
+  const base = `T${t.tier}${desc ? `: ${desc}` : ''}${ilvlTxt}${wtTxt}`;
+  if (inRange && !okRoll && canUseMinRollSlider.value) {
+    return `${base} — НЕ подходит под мин. ролл ≥ ${formatPrimaryRoll(props.req.min_roll_value)} (макс. ${formatPrimaryRoll(tierRollMax(t))})`;
   }
   return `${base}\nКлик: T1–T${t.tier} · Shift+клик: только T${t.tier} · Alt+клик: задать от T${t.tier}`;
 }
 
+const equivalentMatches = computed<EquivalentEssenceMatch[]>(() => {
+  if (!props.family || !props.allFamilies?.length) return [];
+  return findEquivalentEssenceMatches(
+    props.family,
+    props.allFamilies,
+    props.allowEssences ?? true,
+    props.allowAlloys ?? true,
+    props.req,
+  );
+});
+
+const allowEquiv = computed<boolean>({
+  get: () => Boolean(props.req.allow_essence_equivalents),
+  set: (v: boolean) => {
+    props.req.allow_essence_equivalents = v;
+  },
+});
+
+const equivalentTooltip = computed(() => {
+  const lines = equivalentMatches.value.map(({ family: eq, tiers: qTiers }) => {
+    const essTier = qTiers[0] ?? eq.tiers[0];
+    const srcName = essTier
+      ? formatLabel(essTier.essence_name_en ?? '', essTier.essence_name_ru ?? '', props.modLang)
+      : '';
+    const statDesc =
+      formatTierStatText(essTier, props.modLang) ||
+      formatLabel(eq.label_en, eq.label_ru, props.modLang);
+    return srcName ? `• ${srcName}: ${statDesc}` : `• ${statDesc}`;
+  });
+  return `Засчитывать альтернативные моды от Эссенций/Сплавов с тем же статом:\n${lines.join('\n')}`;
+});
+
 function compactRollText(t: WandModTierDto): string {
-  const a = tierRollMin(t);
-  const b = tierRollMax(t);
-  if (a === b) return String(a);
-  return `${a}–${b}`;
+  if (
+    t.stats.length <= 1 ||
+    (t.stats.length === 2 &&
+      t.stats[0].stat_id.includes('minimum') &&
+      t.stats[1].stat_id.includes('maximum'))
+  ) {
+    return formatTiersStatsRange([t]);
+  }
+  return formatTiersStatsRange([{ ...t, stats: t.stats.slice(0, 1) }]);
 }
 </script>
 
@@ -215,7 +343,7 @@ function compactRollText(t: WandModTierDto): string {
         @click="selectTierPill(t.tier, $event)"
       >
         <span class="tp-num">T{{ t.tier }}</span>
-        <span class="tp-roll mono">{{ compactRollText(t) }}</span>
+        <span v-if="compactRollText(t)" class="tp-roll mono">{{ compactRollText(t) }}</span>
       </button>
 
       <div v-if="tiers.length > 1" class="tier-range-selects">
@@ -258,69 +386,92 @@ function compactRollText(t: WandModTierDto): string {
     </div>
 
     <!-- Clamped Numeric Roll Slider -->
-    <div v-if="tiers.length" class="roll-box">
+    <div v-if="tiers.length && (!isFlagPrimary || req.min_roll_value !== null || Boolean(formattedRangeText))" class="roll-box">
       <div class="row-between" style="gap: 8px; flex-wrap: wrap">
         <div class="roll-meta">
           <span class="muted">Диапазон ролла:</span>
           <strong class="mono roll-range-val">
-            {{ bounds.min === bounds.max ? bounds.min : `${bounds.min}–${bounds.max}` }}
+            {{ formattedRangeText || '—' }}
           </strong>
-          <span v-if="hybridStatLabel" class="hybrid-hint">
+          <span v-if="canUseMinRollSlider && hybridStatLabel" class="hybrid-hint">
             · Ползунок для: <strong>{{ hybridStatLabel }}</strong>
           </span>
         </div>
 
-        <label class="any-roll-chip" :class="{ active: anyRoll }">
+        <label v-if="canUseMinRollSlider" class="any-roll-chip" :class="{ active: anyRoll }">
           <input v-model="anyRoll" type="checkbox" />
           <span>Любой ролл</span>
         </label>
       </div>
 
-      <div v-if="bounds.hasRange || req.min_roll_value !== null" class="roll-slider-row">
-        <input
-          v-if="bounds.hasRange"
-          v-model.number="sliderValue"
-          type="range"
-          :min="bounds.min"
-          :max="bounds.max"
-          :step="1"
-          class="roll-range-input"
-          :class="{ 'roll-input--muted': anyRoll }"
-        />
-        <div class="roll-num-wrap">
-          <span class="muted" style="font-size: 0.74rem">≥</span>
+      <template v-if="canUseMinRollSlider">
+        <div v-if="bounds.hasRange || req.min_roll_value !== null" class="roll-slider-row">
           <input
-            v-model="rawRollInputValue"
-            type="number"
-            class="input mono roll-num-input"
-            :class="{
-              'roll-input--muted': anyRoll,
-              'roll-input--invalid': isImpossibleRoll,
-            }"
+            v-if="bounds.hasRange"
+            v-model.number="sliderValue"
+            type="range"
             :min="bounds.min"
             :max="bounds.max"
-            :placeholder="String(bounds.min)"
+            :step="1"
+            class="roll-range-input"
+            :class="{ 'roll-input--muted': anyRoll }"
           />
+          <div class="roll-num-wrap">
+            <span class="muted" style="font-size: 0.74rem">≥</span>
+            <input
+              v-model="rawRollInputValue"
+              type="number"
+              class="input mono roll-num-input"
+              :class="{
+                'roll-input--muted': anyRoll,
+                'roll-input--invalid': isImpossibleRoll,
+              }"
+              :min="displayBounds.min"
+              :max="displayBounds.max"
+              :step="isScaledPrimary ? 'any' : 1"
+              :placeholder="String(displayBounds.min)"
+            />
+            <span v-if="primaryUnit" class="muted roll-unit">{{ primaryUnit }}</span>
+          </div>
         </div>
-      </div>
 
-      <div v-if="isImpossibleRoll" class="roll-error-row">
-        <span>
-          Невозможная цель: порог ≥ {{ req.min_roll_value }} выше максимума диапазона ({{ bounds.max }}).
-        </span>
-        <button type="button" class="tier-quick-btn" @click="clampRollToCurrentBounds">
-          Поджать до {{ bounds.max }}
+        <div v-if="isImpossibleRoll" class="roll-error-row">
+          <span>
+            Невозможная цель: порог ≥ {{ formatPrimaryRoll(req.min_roll_value) }} выше максимума диапазона ({{ formatPrimaryRoll(bounds.max) }}).
+          </span>
+          <button type="button" class="tier-quick-btn" @click="clampRollToCurrentBounds">
+            Поджать до {{ formatPrimaryRoll(bounds.max) }}
+          </button>
+        </div>
+        <div v-else-if="isBelowMinRoll" class="roll-cutoff-note">
+          Порог ≥ {{ formatPrimaryRoll(req.min_roll_value) }} ниже минимума выбранных тиров ({{ formatPrimaryRoll(bounds.min) }}) — любой ролл подходит.
+        </div>
+        <div
+          v-else-if="!anyRoll && req.min_roll_value !== null && eligibleTierCount < req.max_tier - req.min_tier + 1"
+          class="roll-cutoff-note"
+        >
+          Порог ≥ {{ formatPrimaryRoll(req.min_roll_value) }} отсекает часть младших тиров (подходит тиров: {{ eligibleTierCount }}).
+        </div>
+      </template>
+
+      <div v-else-if="isNegativePrimary" class="roll-note-row">
+        <span class="muted">Точный порог для снижающих модов задаётся выбором тира.</span>
+        <button
+          v-if="req.min_roll_value !== null"
+          type="button"
+          class="tier-quick-btn"
+          @click="req.min_roll_value = null"
+        >
+          Сбросить порог
         </button>
       </div>
-      <div v-else-if="isBelowMinRoll" class="roll-cutoff-note">
-        Порог ≥ {{ req.min_roll_value }} ниже минимума выбранных тиров ({{ bounds.min }}) — любой ролл подходит.
-      </div>
-      <div
-        v-else-if="!anyRoll && req.min_roll_value !== null && eligibleTierCount < req.max_tier - req.min_tier + 1"
-        class="roll-cutoff-note"
-      >
-        Порог ≥ {{ req.min_roll_value }} отсекает часть младших тиров (подходит тиров: {{ eligibleTierCount }}).
-      </div>
+    </div>
+
+    <div v-if="equivalentMatches.length" class="equiv-toggle-row">
+      <label class="equiv-chip" :class="{ active: allowEquiv }" :title="equivalentTooltip">
+        <input v-model="allowEquiv" type="checkbox" />
+        <span>+Эссенц./Сплавы ({{ equivalentMatches.length }})</span>
+      </label>
     </div>
   </div>
 </template>
@@ -536,6 +687,19 @@ function compactRollText(t: WandModTierDto): string {
   gap: 4px;
 }
 
+.roll-unit {
+  font-size: 0.74rem;
+}
+
+.roll-note-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.71rem;
+}
+
 .roll-num-input {
   width: 68px;
   padding: 3px 6px;
@@ -565,5 +729,30 @@ function compactRollText(t: WandModTierDto): string {
   gap: 6px;
   font-size: 0.72rem;
   color: #f39997;
+}
+
+.equiv-toggle-row {
+  padding-top: 4px;
+  border-top: 1px solid rgba(90, 70, 44, 0.25);
+  display: flex;
+  align-items: center;
+}
+
+.equiv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 6px;
+  border: 1px solid #3a2e1f;
+  background: #100d0b;
+}
+
+.equiv-chip.active {
+  border-color: rgba(212, 168, 92, 0.65);
+  background: rgba(184, 148, 86, 0.14);
+  color: var(--text-gold);
 }
 </style>
