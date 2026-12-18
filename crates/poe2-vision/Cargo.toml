@@ -7,9 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "bmp"] }
 png = "0.18"
 poe2-core = { workspace = true }
+rayon.workspace = true
 serde.workspace = true
 thiserror = "2"
 

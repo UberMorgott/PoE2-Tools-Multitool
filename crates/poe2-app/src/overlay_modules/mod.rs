@@ -15,8 +15,8 @@ use poe2_vision::NormalizedView;
 use crate::settings::MultitoolSettings;
 
 /// Compact localized Russian legend explaining overlay badge symbols.
-pub const LEGEND_TEXT_RU: &str = "★ топ · ~ мало сделок · ⚠ разброс · ? нет цены";
-/// Compact localized English legend explaining overlay badge symbols.
+pub const LEGEND_TEXT_RU: &str = "★ лучший · ~ мало сделок · ⚠ разброс · ? нет цены";
+/// Legacy English legend constant kept for reference; overlay legend always renders in Russian.
 pub const LEGEND_TEXT_EN: &str = "★ best · ~ low vol · ⚠ spread · ? unknown";
 
 /// Common interface implemented by single-shot overlay analyzer modules (Expedition, Ritual,
@@ -65,13 +65,10 @@ impl OverlayScanConfig {
     }
 }
 
-/// Returns the localized legend pill text for `language`.
+/// Returns the Russian legend pill text regardless of OCR [`GameLanguage`].
 #[must_use]
-pub const fn legend_text(language: GameLanguage) -> &'static str {
-    match language {
-        GameLanguage::Ru => LEGEND_TEXT_RU,
-        _ => LEGEND_TEXT_EN,
-    }
+pub const fn legend_text(_language: GameLanguage) -> &'static str {
+    LEGEND_TEXT_RU
 }
 
 /// Builds a compact neutral legend pill positioned below `anchor_bottom_y` in 1440p coordinates
@@ -415,23 +412,19 @@ pub fn format_suspect_range(
 
 /// Prefixes a formatted price badge with status symbols so confidence/rank colors are
 /// self-explanatory. Enforces the Solid-only `★` guard and hides fabricated midpoints for
-/// `PriceConfidence::Suspect` (displaying `"⚠ разброс"` / `"⚠ spread"` when no explicit range
-/// is available).
+/// `PriceConfidence::Suspect` (displaying `"⚠ разброс"` when no explicit range is available).
 #[must_use]
 pub fn decorate_price_badge(
     price: &str,
     confidence: PriceConfidence,
     highlight_rank: Option<u8>,
-    language: GameLanguage,
+    _language: GameLanguage,
 ) -> String {
     if confidence == PriceConfidence::Unknown {
         return "?".to_owned();
     }
     if confidence == PriceConfidence::Suspect {
-        return match language {
-            GameLanguage::Ru => "⚠ разброс".to_owned(),
-            _ => "⚠ spread".to_owned(),
-        };
+        return "⚠ разброс".to_owned();
     }
     if highlight_rank == Some(1) && confidence == PriceConfidence::Solid {
         return format!("★ {price}");
@@ -475,9 +468,8 @@ mod tests {
     use poe2_core::{DisplayCurrency, GameLanguage, PriceConfidence};
 
     use super::{
-        LEGEND_TEXT_EN, LEGEND_TEXT_RU, OverlayScanConfig, decorate_price_badge,
-        decorate_suspect_or_price_badge, format_price_badge, format_suspect_range, legend_text,
-        select_dynamic_currency,
+        LEGEND_TEXT_RU, OverlayScanConfig, decorate_price_badge, decorate_suspect_or_price_badge,
+        format_price_badge, format_suspect_range, legend_text, select_dynamic_currency,
     };
 
     #[test]
@@ -496,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             decorate_price_badge("501 Ex", PriceConfidence::Suspect, None, GameLanguage::En),
-            "⚠ spread"
+            "⚠ разброс"
         );
         assert_eq!(
             decorate_price_badge(
@@ -682,10 +674,10 @@ mod tests {
     }
 
     #[test]
-    fn legend_text_matches_ru_and_en() {
+    fn legend_text_always_uses_russian_regardless_of_ocr_language() {
         assert_eq!(legend_text(GameLanguage::Ru), LEGEND_TEXT_RU);
-        assert_eq!(legend_text(GameLanguage::En), LEGEND_TEXT_EN);
-        assert_eq!(legend_text(GameLanguage::Auto), LEGEND_TEXT_EN);
+        assert_eq!(legend_text(GameLanguage::En), LEGEND_TEXT_RU);
+        assert_eq!(legend_text(GameLanguage::Auto), LEGEND_TEXT_RU);
     }
 
     #[test]
@@ -779,7 +771,7 @@ mod tests {
                 Some(150.0),
                 Some(3.0),
             ),
-            "⚠ spread"
+            "⚠ разброс"
         );
     }
 

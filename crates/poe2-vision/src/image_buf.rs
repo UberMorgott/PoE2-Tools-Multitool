@@ -129,6 +129,37 @@ impl RgbaImage {
         Self::from_rgba(w, h, rgba)
     }
 
+    /// Decodes PNG, JPEG, WebP, or BMP image bytes into straight-alpha RGBA8.
+    ///
+    /// Tries [`Self::decode_png`] first so standard PNG inputs keep identical behavior, then falls
+    /// back to `image::ImageReader` for JPEG/WebP/BMP clipboard pastes and screenshots.
+    ///
+    /// # Errors
+    /// Returns [`VisionError::PngDecode`] if decoding fails or image dimensions exceed bounds.
+    pub fn decode_any_image(bytes: &[u8]) -> Result<Self> {
+        if let Ok(img) = Self::decode_png(bytes) {
+            return Ok(img);
+        }
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| VisionError::PngDecode(format!("failed to detect image format: {e}")))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        reader.limits(limits);
+        let dyn_img = reader
+            .decode()
+            .map_err(|e| VisionError::PngDecode(format!("unsupported or corrupt image: {e}")))?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+            return Err(VisionError::PngDecode(format!(
+                "image dimensions {w}x{h} outside allowed 1..={MAX_IMAGE_DIM}"
+            )));
+        }
+        Self::from_rgba(w, h, rgba.into_raw())
+    }
+
     /// Encodes this RGBA8 buffer into PNG bytes.
     ///
     /// # Errors

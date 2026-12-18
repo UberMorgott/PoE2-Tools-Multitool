@@ -967,10 +967,18 @@ mod win_tray {
             let flag = Arc::clone(scan_in_progress);
             std::thread::spawn(move || {
                 let _guard = ScanInFlightGuard(flag);
-                if let Ok(captured) = poe2_vision::capture_poe2_window_png()
-                    && let Ok(scan) = s.scan_wallet_png(&captured.png_bytes)
-                {
-                    let _ = s.events_tx.send(SseMessage::WalletScan(scan));
+                match poe2_vision::capture_poe2_window_png() {
+                    Ok(captured) => match s.scan_wallet_png(&captured.png_bytes) {
+                        Ok(scan) => {
+                            let _ = s.events_tx.send(SseMessage::WalletScan(scan));
+                        }
+                        Err(err) => {
+                            eprintln!("[wallet-hotkey] stash scan failed: {err}");
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("[wallet-hotkey] window capture failed: {err}");
+                    }
                 }
             });
         }

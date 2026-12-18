@@ -518,8 +518,8 @@ mod tests {
             "expected Chaos currency conversion for Greater Inspiration Rune (12/4=3 Ch) in {chaos_anns:?}"
         );
         assert!(
-            chaos_anns.iter().any(|a| a.badge_text == LEGEND_TEXT_EN),
-            "expected EN legend pill when show_legend=true in {chaos_anns:?}"
+            chaos_anns.iter().any(|a| a.badge_text == LEGEND_TEXT_RU),
+            "expected RU legend pill when show_legend=true in {chaos_anns:?}"
         );
     }
 

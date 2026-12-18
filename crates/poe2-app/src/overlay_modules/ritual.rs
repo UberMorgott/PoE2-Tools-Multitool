@@ -10,8 +10,9 @@ use poe2_core::{
 };
 use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
 use poe2_vision::ritual::{
-    IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS, VisualConfidence,
-    detect_occupied_slots, locate_ritual_grid, match_slot_icon_in_frame,
+    DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS,
+    RITUAL_GRID_ROWS, VisualConfidence, detect_occupied_slots, locate_ritual_grid,
+    match_slot_icon_in_frame,
 };
 use poe2_vision::win_ocr::{StackRead, read_stack_status};
 
@@ -129,22 +130,110 @@ impl RitualModule {
             best_known: None,
         };
 
-        for slot in &slots {
+        // Pass 1: run direct template matching on every visible slot.
+        let mut slot_matches: Vec<Option<IconMatch>> = vec![None; slots.len()];
+        let mut slot_crops: Vec<Option<FrameSnapshot>> = vec![None; slots.len()];
+        let mut consumed = vec![false; slots.len()];
+
+        for (idx, slot) in slots.iter().enumerate() {
             if slot.occluded {
+                consumed[idx] = true;
                 continue;
             }
-
             let Some(crop) = crop_rgba(&norm, slot.rect) else {
+                consumed[idx] = true;
                 continue;
             };
-            let slot_size = slot.slot_size();
-            let matched = match_slot_icon_in_frame(
+            slot_matches[idx] = match_slot_icon_in_frame(
                 &norm,
                 slot.rect,
-                slot_size,
+                slot.slot_size(),
                 &icon_bank.templates,
                 &self.match_config,
             );
+            slot_crops[idx] = Some(crop);
+        }
+
+        // Pass 2: merge unmatched `2x3` slots with an adjacent unmatched `2x1` strip (either one
+        // `2x1` slot or two adjacent `1x1` slots directly above or below) into a `2x4` candidate
+        // (e.g. tall bows whose thin tip cell separates across a horizontal grid seam).
+        let has_2x4_templates = icon_bank
+            .templates
+            .iter()
+            .any(|t| t.slot_size == ItemSlotSize { cols: 2, rows: 4 });
+        if has_2x4_templates {
+            for (idx, slot) in slots.iter().enumerate() {
+                if consumed[idx] || slot_matches[idx].is_some() || slot.cols != 2 || slot.rows != 3
+                {
+                    continue;
+                }
+                let mut best_merge: Option<(DetectedSlot, [usize; 2], usize, IconMatch)> = None;
+                let candidate_strips = [
+                    slot.row.checked_sub(1).map(|r| (r, r)),
+                    (slot.row.saturating_add(3) < RITUAL_GRID_ROWS)
+                        .then_some((slot.row + 3, slot.row)),
+                ];
+                for (strip_row, merged_row) in candidate_strips.into_iter().flatten() {
+                    let Some((strip_idxs, strip_len)) = find_unmatched_2x1_strip(
+                        &slots,
+                        &slot_matches,
+                        &consumed,
+                        slot.col,
+                        strip_row,
+                    ) else {
+                        continue;
+                    };
+                    let mut merged_rect = slot.rect;
+                    for &c_idx in &strip_idxs[..strip_len] {
+                        merged_rect = rect_union(merged_rect, slots[c_idx].rect);
+                    }
+                    let merged_slot = DetectedSlot {
+                        col: slot.col,
+                        row: merged_row,
+                        cols: 2,
+                        rows: 4,
+                        rect: merged_rect,
+                        occluded: false,
+                    };
+                    if let Some(m) = match_slot_icon_in_frame(
+                        &norm,
+                        merged_slot.rect,
+                        merged_slot.slot_size(),
+                        &icon_bank.templates,
+                        &self.match_config,
+                    ) && best_merge
+                        .as_ref()
+                        .is_none_or(|(_, _, _, prev)| m.score > prev.score)
+                    {
+                        best_merge = Some((merged_slot, strip_idxs, strip_len, m));
+                    }
+                }
+
+                if let Some((merged_slot, strip_idxs, strip_len, m)) = best_merge {
+                    consumed[idx] = true;
+                    for &c_idx in &strip_idxs[..strip_len] {
+                        consumed[c_idx] = true;
+                    }
+                    acc.emit_slot(
+                        view.to_client_rect(merged_slot.rect),
+                        merged_slot.slot_size(),
+                        StackRead::NoDigits,
+                        Some(m),
+                    );
+                }
+            }
+        }
+
+        // Pass 3: emit all remaining unconsumed slots (with 2x1 -> two 1x1 split fallback).
+        for (idx, slot) in slots.iter().enumerate() {
+            if consumed[idx] {
+                continue;
+            }
+            let Some(crop) = slot_crops[idx].as_ref() else {
+                continue;
+            };
+            let slot_size = slot.slot_size();
+            let matched = slot_matches[idx].take();
 
             // When a detected `2x1` slot fails to match any `2x1` template (e.g. two adjacent
             // 1x1 items merged across a shared tint/seam), split into `(col, row)` and
@@ -220,6 +309,65 @@ impl RitualModule {
 
         (annotations, Some(view.to_client_rect(grid.bounds)))
     }
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let y1 =
+        a.y.saturating_add(a.height)
+            .max(b.y.saturating_add(b.height));
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0).max(1),
+        height: y1.saturating_sub(y0).max(1),
+    }
+}
+
+/// Finds unmatched, non-occluded, unconsumed slot indices covering `(col..col+2, strip_row)`:
+/// either a single `2x1` slot or two adjacent `1x1` slots.
+fn find_unmatched_2x1_strip(
+    slots: &[DetectedSlot],
+    matches: &[Option<IconMatch>],
+    consumed: &[bool],
+    col: u8,
+    strip_row: u8,
+) -> Option<([usize; 2], usize)> {
+    if let Some(single) = slots.iter().enumerate().find_map(|(idx, s)| {
+        (!s.occluded
+            && !consumed[idx]
+            && matches[idx].is_none()
+            && s.col == col
+            && s.row == strip_row
+            && s.cols == 2
+            && s.rows == 1)
+            .then_some(idx)
+    }) {
+        return Some(([single, single], 1));
+    }
+    let left = slots.iter().enumerate().find_map(|(idx, s)| {
+        (!s.occluded
+            && !consumed[idx]
+            && matches[idx].is_none()
+            && s.col == col
+            && s.row == strip_row
+            && s.cols == 1
+            && s.rows == 1)
+            .then_some(idx)
+    })?;
+    let right = slots.iter().enumerate().find_map(|(idx, s)| {
+        (!s.occluded
+            && !consumed[idx]
+            && matches[idx].is_none()
+            && s.col == col + 1
+            && s.row == strip_row
+            && s.cols == 1
+            && s.rows == 1)
+            .then_some(idx)
+    })?;
+    Some(([left, right], 2))
 }
 
 struct RitualScanAccumulator<'a> {
@@ -608,7 +756,7 @@ mod tests {
             "legend pill must be suppressed when show_legend=false"
         );
 
-        // Verify EN and RU legend pills when show_legend=true.
+        // Verify Russian legend pill is emitted regardless of EN/RU OCR language when show_legend=true.
         let (en_legend_anns, _) = module.analyze_with_config(
             &frame,
             &fresh_single_source,
@@ -624,7 +772,7 @@ mod tests {
         assert!(
             en_legend_anns
                 .iter()
-                .any(|a| a.badge_text == LEGEND_TEXT_EN)
+                .any(|a| a.badge_text == LEGEND_TEXT_RU)
         );
         assert!(
             !en_legend_anns
@@ -815,7 +963,7 @@ mod tests {
             .expect("matched suspect ritual item");
         assert_eq!(suspect_ann.confidence, PriceConfidence::Suspect);
         assert_eq!(suspect_ann.highlight_rank, None);
-        assert_eq!(suspect_ann.badge_text, "⚠ spread");
+        assert_eq!(suspect_ann.badge_text, "⚠ разброс");
         assert!(!suspect_ann.badge_text.contains("501"));
 
         let solid_ann = annotations
@@ -1463,5 +1611,166 @@ mod tests {
             assert!(match_slot_icon(&crops[0], slot_size, &[prep("b", &crops[1])], &cfg).is_none());
             assert!(match_slot_icon(&crops[1], slot_size, &[prep("a", &crops[0])], &cfg).is_none());
         }
+    }
+
+    #[test]
+    fn ritual_2x3_plus_2x1_above_merges_into_matched_2x4_bow_on_bow_fixture() {
+        let frame = load_image_snapshot(&fixture_path("en/ritual_favours_bow_sample.jpg"));
+        let (view, norm) = normalize_to_1440(&frame);
+        let grid = locate_ritual_grid(&norm).expect("locate ritual grid on bow sample");
+        let slots = detect_occupied_slots(&norm, &grid);
+
+        let (bow_body, top_strip) = slots
+            .iter()
+            .filter(|s| !s.occluded && s.cols == 2 && s.rows == 3 && s.row > 0)
+            .find_map(|body| {
+                let top = slots.iter().find(|s| {
+                    !s.occluded
+                        && s.col == body.col
+                        && s.row == body.row - 1
+                        && s.cols == 2
+                        && s.rows == 1
+                })?;
+                Some((*body, *top))
+            })
+            .unwrap_or_else(|| {
+                panic!("expected 2x3 slot directly below 2x1 slot on bow fixture; slots={slots:?}")
+            });
+
+        let merged_rect = super::rect_union(bow_body.rect, top_strip.rect);
+        let bow_crop = crop_rgba(&norm, merged_rect).expect("crop merged 2x4 bow");
+        let bow_template = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "widowhail".to_owned(),
+            name: "Widowhail".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 4 },
+            image: bow_crop,
+        })
+        .expect("prepare 2x4 bow template");
+
+        let book = build_test_book(
+            &[("widowhail", "Widowhail", 120.0, PriceConfidence::Solid)],
+            265.0,
+        );
+
+        let without_template = RitualModule::default().analyze(&frame, &book);
+        let with_template =
+            RitualModule::with_templates(vec![bow_template], true, 0.0).analyze(&frame, &book);
+
+        assert_eq!(
+            with_template.len() + 1,
+            without_template.len(),
+            "expected 2x1 + 2x3 to merge into 1 2x4 bow annotation: with={with_template:?}"
+        );
+        let bow_ann = with_template
+            .iter()
+            .find(|a| a.tooltip_lines.iter().any(|l| l.contains("Widowhail")))
+            .expect("expected matched 2x4 Widowhail bow annotation");
+        assert_eq!(bow_ann.rect, view.to_client_rect(merged_rect));
+        assert_eq!(bow_ann.badge_text, "★ 120 Ex");
+        assert_eq!(bow_ann.highlight_rank, Some(1));
+        assert_eq!(bow_ann.confidence, PriceConfidence::Solid);
+    }
+
+    #[test]
+    fn ritual_2x3_plus_two_1x1_above_merges_into_matched_2x4_bow() {
+        let frame = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
+        let (_, mut norm) = normalize_to_1440(&frame);
+        let grid = locate_ritual_grid(&norm).expect("locate ritual grid");
+        let orig_slots = detect_occupied_slots(&norm, &grid);
+
+        // Take a real 2x4 slot crop and paint it into an empty 2x4 region `(6..8, 4..8)`, then
+        // draw crisp 1px dark gridlines separating `(6,4)` + `(7,4)` as two `1x1` cells above
+        // the `(6..8, 5..8)` `2x3` body — reproducing the exact bow tip seam split.
+        let src_2x4 = orig_slots
+            .iter()
+            .find(|s| !s.occluded && s.cols == 2 && s.rows == 4)
+            .expect("source 2x4 slot in ritual_favours_sample.jpg");
+        let src_crop = crop_rgba(&norm, src_2x4.rect).expect("crop source 2x4");
+
+        let dst_rect = grid.span_rect(6, 4, 2, 4);
+        let stride = (norm.width as usize) * 4;
+        let copy_w = src_crop.width.min(dst_rect.width) as usize;
+        let copy_h = src_crop.height.min(dst_rect.height) as usize;
+        for row_y in 0..copy_h {
+            for col_x in 0..copy_w {
+                let s_off = (row_y * src_crop.width as usize + col_x) * 4;
+                let d_off =
+                    (dst_rect.y as usize + row_y) * stride + (dst_rect.x as usize + col_x) * 4;
+                norm.rgba[d_off..d_off + 4].copy_from_slice(&src_crop.rgba[s_off..s_off + 4]);
+            }
+        }
+        // Carve horizontal separator below row 4 and vertical separator between col 6 and col 7 in row 4.
+        let top_left = grid.cell_rect(6, 4);
+        let sep_y = top_left.y + top_left.height;
+        for y in sep_y.saturating_sub(1)..=(sep_y + 1) {
+            for x in dst_rect.x..(dst_rect.x + dst_rect.width) {
+                let off = y as usize * stride + x as usize * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[6, 6, 8, 255]);
+            }
+        }
+        let sep_x = top_left.x + top_left.width;
+        for y in top_left.y..(top_left.y + top_left.height) {
+            for x in sep_x.saturating_sub(1)..=(sep_x + 1) {
+                let off = y as usize * stride + x as usize * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[6, 6, 8, 255]);
+            }
+        }
+
+        let detected = detect_occupied_slots(&norm, &grid);
+        assert!(
+            detected.iter().any(|s| !s.occluded
+                && s.col == 6
+                && s.row == 5
+                && s.cols == 2
+                && s.rows == 3)
+                && detected.iter().any(|s| !s.occluded
+                    && s.col == 6
+                    && s.row == 4
+                    && s.cols == 1
+                    && s.rows == 1)
+                && detected.iter().any(|s| !s.occluded
+                    && s.col == 7
+                    && s.row == 4
+                    && s.cols == 1
+                    && s.rows == 1),
+            "expected split 2x3 + two 1x1 above at (6..8, 4..8), got {detected:?}"
+        );
+
+        let bow_template = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "split-bow-2x4".to_owned(),
+            name: "Split Bow 2x4".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 4 },
+            image: crop_rgba(&norm, dst_rect).expect("crop split 2x4"),
+        })
+        .expect("prepare 2x4 bow template");
+        let book = build_test_book(
+            &[(
+                "split-bow-2x4",
+                "Split Bow 2x4",
+                180.0,
+                PriceConfidence::Solid,
+            )],
+            265.0,
+        );
+
+        let without_template = RitualModule::default().analyze(&norm, &book);
+        let with_template =
+            RitualModule::with_templates(vec![bow_template], true, 0.0).analyze(&norm, &book);
+
+        // Consuming 3 constituent slots (2x3 + two 1x1) into 1 merged 2x4 reduces total count by 2.
+        assert_eq!(
+            with_template.len() + 2,
+            without_template.len(),
+            "expected 3 split slots to merge into 1 2x4 bow annotation: with={with_template:?}"
+        );
+        let bow_ann = with_template
+            .iter()
+            .find(|a| {
+                a.rect == dst_rect && a.tooltip_lines.iter().any(|l| l.contains("Split Bow 2x4"))
+            })
+            .expect("expected merged 2x4 bow annotation at dst_rect");
+        assert_eq!(bow_ann.badge_text, "★ 180 Ex");
+        assert_eq!(bow_ann.highlight_rank, Some(1));
+        assert_eq!(bow_ann.confidence, PriceConfidence::Solid);
     }
 }

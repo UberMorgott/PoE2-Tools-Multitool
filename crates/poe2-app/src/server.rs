@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -259,6 +259,7 @@ pub struct AppState {
     pub solved_cache: Mutex<Option<Arc<CachedSolvedBundle>>>,
     cache_gen: AtomicU64,
     solve_price_revisions: Mutex<VecDeque<(String, u64)>>,
+    wallet_icon_lib: Mutex<Option<(String, Arc<IconLibrary>)>>,
     pub(crate) disk_cache: Arc<crate::disk_cache::DiskCacheManager>,
     pub overlay_runtime: Arc<OverlayRuntime>,
     update_status: RwLock<UpdateStatus>,
@@ -431,6 +432,7 @@ impl AppState {
             solved_cache: Mutex::new(None),
             cache_gen: AtomicU64::new(0),
             solve_price_revisions: Mutex::new(VecDeque::new()),
+            wallet_icon_lib: Mutex::new(None),
             disk_cache: Arc::new(crate::disk_cache::DiskCacheManager::new()),
             overlay_runtime,
             update_status: RwLock::new(UpdateStatus::default()),
@@ -480,6 +482,9 @@ impl AppState {
                 if let Ok(mut cache_guard) = self.solved_cache.lock() {
                     *cache_guard = None;
                     self.cache_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Ok(mut icon_guard) = self.wallet_icon_lib.lock() {
+                    *icon_guard = None;
                 }
                 invalidate_disk_gen = Some(self.disk_cache.next_write_gen());
             }
@@ -1414,6 +1419,9 @@ impl AppState {
             .map(|snap| snap.snapshot_meta.id);
         let activity_guard = ActivityGuard::dump(self);
         let import_res = import_from_steam_client(game_path, &self.data_dir, true, force);
+        if let Ok(mut icon_guard) = self.wallet_icon_lib.lock() {
+            *icon_guard = None;
+        }
 
         // Always synchronize in-memory active snapshot with SQLite atomically under `weights_lock`
         // + `publish_runtime_data` so a post-promotion asset error never leaves a stale or torn snapshot.
@@ -2018,21 +2026,58 @@ impl AppState {
         Ok(final_status)
     }
 
-    /// Scans a stash PNG screenshot against `<data_dir>/assets/icons/` and resolves catalog names/icons.
-    ///
-    /// # Errors
-    /// Returns an error if PNG decoding or icon loading fails.
-    pub fn scan_wallet_png(&self, png_bytes: &[u8]) -> Result<WalletScanResponse, AppError> {
+    fn load_or_cache_wallet_icon_lib(
+        &self,
+        catalog_sig: &str,
+        currencies: &[crate::catalog_bridge::CatalogCurrencyDto],
+    ) -> Result<Arc<IconLibrary>, AppError> {
+        if let Ok(guard) = self.wallet_icon_lib.lock()
+            && let Some((sig, lib)) = guard.as_ref()
+            && sig == catalog_sig
+        {
+            return Ok(Arc::clone(lib));
+        }
+
         let icons_dir = self.data_dir.join("assets").join("icons");
-        let icon_lib = if icons_dir.is_dir() {
-            IconLibrary::load_from_dir(&icons_dir)?
+        let lib = if icons_dir.is_dir() {
+            let allowed_stems: HashSet<String> = currencies
+                .iter()
+                .filter_map(|c| c.icon_file.as_deref())
+                .map(|file| {
+                    file.strip_suffix(".png")
+                        .or_else(|| file.strip_suffix(".PNG"))
+                        .unwrap_or(file)
+                        .to_owned()
+                })
+                .collect();
+            if allowed_stems.is_empty() {
+                IconLibrary::load_from_dir(&icons_dir)?
+            } else {
+                IconLibrary::load_filtered_from_dir(&icons_dir, &allowed_stems)?
+            }
         } else {
             IconLibrary::new()
         };
-        let scan = scan_stash_png(png_bytes, &icon_lib)?;
+        let lib = Arc::new(lib);
+        if !lib.is_empty()
+            && let Ok(mut guard) = self.wallet_icon_lib.lock()
+        {
+            *guard = Some((catalog_sig.to_owned(), Arc::clone(&lib)));
+        }
+        Ok(lib)
+    }
+
+    /// Scans a stash screenshot (PNG/JPEG/WebP/BMP) against cached currency/omen/essence icons
+    /// from `<data_dir>/assets/icons/` and resolves catalog names/icons.
+    ///
+    /// # Errors
+    /// Returns an error if image decoding or icon loading fails.
+    pub fn scan_wallet_png(&self, png_bytes: &[u8]) -> Result<WalletScanResponse, AppError> {
         let snap = self.current_data_snapshot()?;
         let dto =
             build_wand_catalog_dto(&snap.catalog, &snap.weights, &snap.prices, &self.data_dir);
+        let icon_lib = self.load_or_cache_wallet_icon_lib(&snap.catalog_sig, &dto.currencies)?;
+        let scan = scan_stash_png(png_bytes, &icon_lib)?;
 
         let items = scan
             .detected

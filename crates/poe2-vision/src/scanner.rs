@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VisionError};
@@ -170,6 +172,24 @@ impl IconLibrary {
     /// # Errors
     /// Returns [`VisionError::Io`] if directory listing fails. Individual unreadable PNG files are skipped.
     pub fn load_from_dir(icons_dir: &Path) -> Result<Self> {
+        Self::load_from_dir_inner(icons_dir, None)
+    }
+
+    /// Loads only `.png` icons whose file stem (or stripped asset ID) is present in `allowed_stems`.
+    ///
+    /// # Errors
+    /// Returns [`VisionError::Io`] if directory listing fails. Individual unreadable PNG files are skipped.
+    pub fn load_filtered_from_dir(
+        icons_dir: &Path,
+        allowed_stems: &HashSet<String>,
+    ) -> Result<Self> {
+        Self::load_from_dir_inner(icons_dir, Some(allowed_stems))
+    }
+
+    fn load_from_dir_inner(
+        icons_dir: &Path,
+        allowed_stems: Option<&HashSet<String>>,
+    ) -> Result<Self> {
         let mut lib = Self::new();
         let read_dir = fs::read_dir(icons_dir).map_err(|source| VisionError::Io {
             path: icons_dir.to_path_buf(),
@@ -192,11 +212,19 @@ impl IconLibrary {
         paths.sort();
 
         for path in paths {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("icon");
+            let clean_id = strip_trailing_asset_hash(stem);
+            if let Some(allowed) = allowed_stems
+                && !allowed.contains(stem)
+                && !allowed.contains(&clean_id)
+                && !allowed.contains(&stem.to_ascii_lowercase())
+                && !allowed.contains(&clean_id.to_ascii_lowercase())
+            {
+                continue;
+            }
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("icon");
-            let clean_id = strip_trailing_asset_hash(stem);
             let display_name = clean_id.replace(['_', '-'], " ");
             let _ = lib.add_icon_from_png(clean_id, display_name, &bytes);
         }
@@ -265,7 +293,7 @@ pub struct ScanConfig {
 impl Default for ScanConfig {
     fn default() -> Self {
         Self {
-            candidate_slot_sizes: vec![48, 56, 64, 72],
+            candidate_slot_sizes: vec![48, 56, 64, 72, 84, 96],
             min_confidence: 0.72,
             min_runner_up_margin: 0.04,
         }
@@ -305,16 +333,16 @@ pub fn scan_stash_png(png_bytes: &[u8], icons: &IconLibrary) -> Result<ScanResul
     scan_stash_png_with_config(png_bytes, icons, &ScanConfig::default())
 }
 
-/// Scans a stash PNG using custom [`ScanConfig`].
+/// Scans a stash screenshot (PNG, JPEG, WebP, or BMP) using custom [`ScanConfig`].
 ///
 /// # Errors
-/// Returns [`VisionError`] if PNG decoding fails.
+/// Returns [`VisionError`] if image decoding fails.
 pub fn scan_stash_png_with_config(
     png_bytes: &[u8],
     icons: &IconLibrary,
     cfg: &ScanConfig,
 ) -> Result<ScanResult> {
-    let img = RgbaImage::decode_png(png_bytes)?;
+    let img = RgbaImage::decode_any_image(png_bytes)?;
     if icons.is_empty() {
         return Ok(ScanResult {
             image_width: img.width,
@@ -323,47 +351,62 @@ pub fn scan_stash_png_with_config(
         });
     }
 
-    let mut candidates: Vec<RawMatch> = Vec::new();
-    let mut patch_buf = [[0.0f32; TMPL_PIXELS]; 4];
-
+    let mut row_jobs: Vec<(u32, u32)> = Vec::new();
     for &slot_sz in &cfg.candidate_slot_sizes {
         if slot_sz < 16 || slot_sz > img.width || slot_sz > img.height {
             continue;
         }
         let coarse_step = (slot_sz / 6).max(4);
         let max_y = img.height - slot_sz;
-        let max_x = img.width - slot_sz;
-
-        let mut y = 0u32;
-        while y <= max_y {
-            let mut x = 0u32;
-            while x <= max_x {
-                if window_is_non_empty(&img, x, y, slot_sz) {
-                    sample_patch(&img, x, y, slot_sz, &mut patch_buf);
-                    if let Some(m) = match_patch(
-                        icons,
-                        &patch_buf,
-                        x,
-                        y,
-                        slot_sz,
-                        cfg.min_confidence - 0.12,
-                        0.0,
-                    ) {
-                        // Local 2px refinement around coarse peak to snap to exact slot origin.
-                        let refined = refine_match(&img, icons, m, cfg, &mut patch_buf);
-                        if let Some(rm) = refined {
-                            candidates.push(rm);
-                        }
-                    }
-                }
-                x = x.saturating_add(coarse_step);
-            }
-            y = y.saturating_add(coarse_step);
+        let mut row_y = 0u32;
+        while row_y <= max_y {
+            row_jobs.push((slot_sz, row_y));
+            row_y = row_y.saturating_add(coarse_step);
         }
     }
 
+    let mut candidates: Vec<RawMatch> = row_jobs
+        .par_iter()
+        .map_init(
+            || [[0.0f32; TMPL_PIXELS]; 4],
+            |patch_buf, &(slot_sz, row_y)| {
+                let coarse_step = (slot_sz / 6).max(4);
+                let max_x = img.width - slot_sz;
+                let mut row_hits = Vec::new();
+                let mut col_x = 0u32;
+                while col_x <= max_x {
+                    if window_is_non_empty(&img, col_x, row_y, slot_sz) {
+                        sample_patch(&img, col_x, row_y, slot_sz, patch_buf);
+                        if let Some(m) = match_patch(
+                            icons,
+                            patch_buf,
+                            col_x,
+                            row_y,
+                            slot_sz,
+                            cfg.min_confidence - 0.12,
+                            0.0,
+                        ) && let Some(rm) = refine_match(&img, icons, m, cfg, patch_buf)
+                        {
+                            row_hits.push(rm);
+                        }
+                    }
+                    col_x = col_x.saturating_add(coarse_step);
+                }
+                row_hits
+            },
+        )
+        .flatten()
+        .collect();
+
     // Non-maximum suppression: keep highest-confidence non-overlapping detections.
-    candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+    candidates.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.size.cmp(&b.size))
+            .then_with(|| a.tmpl_idx.cmp(&b.tmpl_idx))
+    });
     let mut accepted: Vec<RawMatch> = Vec::new();
     for cand in candidates {
         let overlaps = accepted.iter().any(|prev| iou_rect(prev, &cand) > 0.25);
@@ -378,14 +421,21 @@ pub fn scan_stash_png_with_config(
     let mut detected = Vec::with_capacity(accepted.len());
     for m in accepted {
         let tmpl = &icons.templates[m.tmpl_idx];
-        let ocr = read_stack_count(&img, m.x, m.y, m.size, m.size);
+        let crop = crop_slot_rgba(&img, m.x, m.y, m.size, m.size);
+        let fontin = crate::win_ocr::read_stack_count_detailed(&crop, m.size, m.size);
+        let (count, is_approximate, ocr_confidence) = if let Some(n) = fontin.count {
+            (Some(u64::from(n)), fontin.is_approximate, fontin.confidence)
+        } else {
+            let ocr = read_stack_count(&img, m.x, m.y, m.size, m.size);
+            (ocr.count, ocr.is_approximate, ocr.confidence)
+        };
         detected.push(DetectedCurrency {
             currency_id: tmpl.currency_id.clone(),
             name: tmpl.name.clone(),
-            count: ocr.count,
-            is_approximate: ocr.is_approximate,
+            count,
+            is_approximate,
             confidence: m.score,
-            ocr_confidence: ocr.confidence,
+            ocr_confidence,
             x: m.x,
             y: m.y,
             w: m.size,
@@ -398,6 +448,19 @@ pub fn scan_stash_png_with_config(
         image_height: img.height,
         detected,
     })
+}
+
+fn crop_slot_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let src_stride = (img.width as usize) * 4;
+    let dst_stride = (w as usize) * 4;
+    for row_y in 0..(h as usize) {
+        let src_off = (y as usize + row_y) * src_stride + (x as usize) * 4;
+        let dst_off = row_y * dst_stride;
+        out[dst_off..dst_off + dst_stride]
+            .copy_from_slice(&img.data[src_off..src_off + dst_stride]);
+    }
+    out
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -731,5 +794,58 @@ mod tests {
             .unwrap();
         let res = scan_stash_png(&empty, &lib).unwrap();
         assert_eq!(res.detected.len(), 0);
+    }
+
+    #[test]
+    fn filtered_icon_loader_keeps_only_allowed_currency_stems() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_vision_filtered_{}_{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("CurrencyAddModToRare_0123456789ab.png"),
+            synth_icon(0, 64).encode_png().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("TwoHandSword_abcdef012345.png"),
+            synth_icon(1, 64).encode_png().unwrap(),
+        )
+        .unwrap();
+
+        let allowed = HashSet::from(["CurrencyAddModToRare_0123456789ab".to_owned()]);
+        let filtered = IconLibrary::load_filtered_from_dir(&dir, &allowed).unwrap();
+        let all = IconLibrary::load_from_dir(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(all.len(), 2);
+        assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn scan_stash_png_decodes_jpeg_screenshots() {
+        let icon_ex = synth_icon(0, 64);
+        let mut lib = IconLibrary::new();
+        lib.add_icon_from_rgba("exalted", "Exalted Orb", &icon_ex)
+            .unwrap();
+
+        let mut stash = RgbaImage::filled(160, 160, [14, 13, 18, 255]).unwrap();
+        stash.blit_over(&icon_ex, 40, 40);
+
+        let rgb = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(stash.width, stash.height, stash.data).unwrap(),
+        )
+        .to_rgb8();
+        let mut jpeg_bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut jpeg_bytes);
+        rgb.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+
+        let res = scan_stash_png(&jpeg_bytes, &lib).unwrap();
+        assert_eq!(res.detected.len(), 1);
+        assert_eq!(res.detected[0].currency_id, "exalted");
     }
 }
