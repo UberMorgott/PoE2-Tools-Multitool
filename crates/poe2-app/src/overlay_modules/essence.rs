@@ -14,7 +14,7 @@ use poe2_vision::game_view::{normalize_to_1440, resize_region_bilinear};
 use poe2_vision::win_ocr::OcrEngineHandle;
 
 use crate::overlay_modules::{
-    OverlayModule, OverlayScanConfig, build_legend_annotation, decorate_suspect_or_price_badge,
+    OverlayModule, OverlayScanConfig, build_legend_annotation, decorate_quote_badge,
     format_price_badge,
 };
 
@@ -50,6 +50,10 @@ pub struct VaalDecision {
     pub advice: VaalAdvice,
     pub reason_kind: VaalReasonKind,
     pub total_ex: f64,
+    pub total_min_ex: f64,
+    pub total_max_ex: f64,
+    pub has_suspect: bool,
+    pub has_unknown: bool,
     pub max_single_ex: f64,
     pub vaal_orb_ex: f64,
     pub reason_ru: String,
@@ -199,9 +203,10 @@ impl EssenceModule {
                     chaos_rate,
                     false,
                 );
-                let badge_text = decorate_suspect_or_price_badge(
+                let badge_text = decorate_quote_badge(
                     &raw_price,
                     quote.confidence,
+                    quote.diverging_range_ex,
                     quote.note.as_deref(),
                     1,
                     cfg,
@@ -235,29 +240,8 @@ impl EssenceModule {
 
         let (summary_text, summary_conf, summary_rank, summary_tooltip) = if detection.is_corrupted
         {
-            let total_ex = summarize_monolith(&detection.essences, prices).total_ex;
-            let text = if total_ex > 0.0 {
-                let total_str = format_price_badge(
-                    total_ex,
-                    total_ex,
-                    1,
-                    cfg.display_currency,
-                    div_rate,
-                    chaos_rate,
-                    false,
-                );
-                format!("Итого {total_str} | УЖЕ ОСКВЕРНЁН")
-            } else {
-                "УЖЕ ОСКВЕРНЁН".to_owned()
-            };
-            let tooltip = vec![
-                if total_ex > 0.0 {
-                    format!("Монолит: {total_ex:.1} Ex")
-                } else {
-                    "Монолит: ?".to_owned()
-                },
-                "Монолит уже осквернён".to_owned(),
-            ];
+            let summary = summarize_monolith(&detection.essences, prices);
+            let (text, tooltip) = format_corrupted_summary(&summary, cfg, div_rate, chaos_rate);
             (text, PriceConfidence::Unknown, None, tooltip)
         } else {
             let decision = evaluate_vaal_advice(&detection.essences, prices);
@@ -266,19 +250,15 @@ impl EssenceModule {
                 VaalAdvice::Vaal => (PriceConfidence::Solid, Some(1)),
                 VaalAdvice::Risk => (PriceConfidence::LowVol, None),
                 VaalAdvice::Skip => (PriceConfidence::Suspect, None),
-                VaalAdvice::Unknown => (PriceConfidence::Unknown, None),
+                VaalAdvice::Unknown => {
+                    if decision.total_max_ex > 0.0 {
+                        (PriceConfidence::LowVol, None)
+                    } else {
+                        (PriceConfidence::Unknown, None)
+                    }
+                }
             };
-            let tooltip = vec![
-                if decision.vaal_orb_ex > 0.0 {
-                    format!(
-                        "Монолит: {:.1} Ex · Сфера ваал: {:.1} Ex",
-                        decision.total_ex, decision.vaal_orb_ex
-                    )
-                } else {
-                    "Монолит: ? · Сфера ваал: ?".to_owned()
-                },
-                decision.reason_ru,
-            ];
+            let tooltip = format_vaal_tooltip(&decision);
             (text, conf, rank, tooltip)
         };
         let last_bottom = detection
@@ -335,14 +315,73 @@ enum SourcePricing {
     Unreliable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriceSpread {
+    Exact,
+    Suspect,
+    Partial,
+    SuspectPartial,
+}
+
+impl PriceSpread {
+    const fn has_suspect(self) -> bool {
+        matches!(self, Self::Suspect | Self::SuspectPartial)
+    }
+
+    const fn has_unknown(self) -> bool {
+        matches!(self, Self::Partial | Self::SuspectPartial)
+    }
+
+    const fn mark_suspect(&mut self) {
+        *self = match *self {
+            Self::Exact | Self::Suspect => Self::Suspect,
+            Self::Partial | Self::SuspectPartial => Self::SuspectPartial,
+        };
+    }
+
+    const fn mark_unknown(&mut self) {
+        *self = match *self {
+            Self::Exact | Self::Partial => Self::Partial,
+            Self::Suspect | Self::SuspectPartial => Self::SuspectPartial,
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonolithTotals {
+    total_ex: f64,
+    total_min_ex: f64,
+    total_max_ex: f64,
+    max_single_ex: f64,
+    has_suspect: bool,
+    has_unknown: bool,
+}
+
 struct MonolithSummary {
     total_ex: f64,
+    total_min_ex: f64,
+    total_max_ex: f64,
     max_single_ex: f64,
     has_special_or_corrupted: bool,
     has_perfect: bool,
     has_upgradeable: bool,
+    spread: PriceSpread,
+    priced_plus_suspect: usize,
     source_pricing: SourcePricing,
     best_upgrade: Option<(String, f64, PriceConfidence)>,
+}
+
+impl MonolithSummary {
+    const fn totals(&self) -> MonolithTotals {
+        MonolithTotals {
+            total_ex: self.total_ex,
+            total_min_ex: self.total_min_ex,
+            total_max_ex: self.total_max_ex,
+            max_single_ex: self.max_single_ex,
+            has_suspect: self.spread.has_suspect(),
+            has_unknown: self.spread.has_unknown(),
+        }
+    }
 }
 
 fn is_illiquid_trash_quote(quote: &PriceQuote) -> bool {
@@ -356,10 +395,14 @@ fn is_illiquid_trash_quote(quote: &PriceQuote) -> bool {
 fn summarize_monolith(essences: &[ParsedEssenceLine], prices: &dyn PriceBook) -> MonolithSummary {
     let mut out = MonolithSummary {
         total_ex: 0.0,
+        total_min_ex: 0.0,
+        total_max_ex: 0.0,
         max_single_ex: 0.0,
         has_special_or_corrupted: false,
         has_perfect: false,
         has_upgradeable: false,
+        spread: PriceSpread::Exact,
+        priced_plus_suspect: 0,
         source_pricing: if essences.is_empty() {
             SourcePricing::Unreliable
         } else {
@@ -382,15 +425,29 @@ fn summarize_monolith(essences: &[ParsedEssenceLine], prices: &dyn PriceBook) ->
                 // `consensus.rs` only marks items `illiquid` when `consensus_price < 10 Ex`:
                 // treat as negligible-risk cheap trash rather than aborting the whole verdict.
                 priced_or_illiquid += 1;
-            } else if matches!(
-                quote.confidence,
-                PriceConfidence::Unknown | PriceConfidence::Suspect
-            ) || !quote.chaos_or_exalt_value.is_finite()
+            } else if quote.confidence == PriceConfidence::Suspect {
+                if let Some((min_ex, max_ex)) = super::resolve_diverging_range_ex(
+                    quote.diverging_range_ex,
+                    quote.note.as_deref(),
+                ) {
+                    out.spread.mark_suspect();
+                    out.priced_plus_suspect += 1;
+                    priced_or_illiquid += 1;
+                    out.total_min_ex += min_ex;
+                    out.total_max_ex += max_ex;
+                } else {
+                    out.spread.mark_unknown();
+                }
+                out.source_pricing = SourcePricing::Unreliable;
+            } else if quote.confidence == PriceConfidence::Unknown
+                || !quote.chaos_or_exalt_value.is_finite()
                 || quote.chaos_or_exalt_value <= 0.0
             {
+                out.spread.mark_unknown();
                 out.source_pricing = SourcePricing::Unreliable;
             } else {
                 priced_or_illiquid += 1;
+                out.priced_plus_suspect += 1;
                 if quote.confidence != PriceConfidence::Solid
                     && out.source_pricing == SourcePricing::AllSolid
                 {
@@ -398,11 +455,14 @@ fn summarize_monolith(essences: &[ParsedEssenceLine], prices: &dyn PriceBook) ->
                 }
                 let val = quote.chaos_or_exalt_value;
                 out.total_ex += val;
+                out.total_min_ex += val;
+                out.total_max_ex += val;
                 if val > out.max_single_ex {
                     out.max_single_ex = val;
                 }
             }
         } else {
+            out.spread.mark_unknown();
             out.source_pricing = SourcePricing::Unreliable;
         }
         if let Some(next_name) = next_tier_name(essence)
@@ -426,7 +486,7 @@ fn summarize_monolith(essences: &[ParsedEssenceLine], prices: &dyn PriceBook) ->
 }
 
 fn decide_vaal_with_targets(
-    totals: (f64, f64),
+    totals: MonolithTotals,
     vaal_orb_ex: f64,
     fresh_solid_inputs: bool,
     raw_targets: Vec<(String, f64, PriceConfidence)>,
@@ -493,7 +553,7 @@ impl VaalDecision {
     fn build(
         advice: VaalAdvice,
         reason_kind: VaalReasonKind,
-        (total_ex, max_single_ex): (f64, f64),
+        totals: MonolithTotals,
         vaal_orb_ex: f64,
         reason_ru: &str,
         reason_en: &str,
@@ -502,8 +562,12 @@ impl VaalDecision {
         Self {
             advice,
             reason_kind,
-            total_ex,
-            max_single_ex,
+            total_ex: totals.total_ex,
+            total_min_ex: totals.total_min_ex,
+            total_max_ex: totals.total_max_ex,
+            has_suspect: totals.has_suspect,
+            has_unknown: totals.has_unknown,
+            max_single_ex: totals.max_single_ex,
             vaal_orb_ex,
             reason_ru: reason_ru.to_owned(),
             reason_en: reason_en.to_owned(),
@@ -544,7 +608,7 @@ pub fn evaluate_vaal_advice(
     prices: &dyn PriceBook,
 ) -> VaalDecision {
     let summary = summarize_monolith(essences, prices);
-    let totals = (summary.total_ex, summary.max_single_ex);
+    let totals = summary.totals();
     let vaal_quote = lookup_named_quote(prices, "Vaal Orb")
         .or_else(|| lookup_named_quote(prices, "vaal"))
         .or_else(|| lookup_named_quote(prices, "vaal-orb"));
@@ -554,23 +618,31 @@ pub fn evaluate_vaal_advice(
             VaalAdvice::Skip,
             VaalReasonKind::SpecialOrCorrupted,
             totals,
-            vaal_quote.map_or(0.0, |(v, _)| v),
+            vaal_quote
+                .filter(|(_, conf)| *conf != PriceConfidence::Suspect)
+                .map_or(0.0, |(v, _)| v),
             "особая эссенция",
             "special/corrupted",
             Vec::new(),
         );
     }
 
+    let vaal_is_suspect = matches!(vaal_quote, Some((_, PriceConfidence::Suspect)));
     let Some((vaal_orb_ex, vaal_conf)) = vaal_quote
         .filter(|(_, conf)| !matches!(conf, PriceConfidence::Unknown | PriceConfidence::Suspect))
     else {
+        let (reason_ru, reason_en) = if vaal_is_suspect {
+            ("спорная цена Сферы ваал", "disputed Vaal Orb price")
+        } else {
+            ("нет цены Сферы ваал", "no Vaal Orb price")
+        };
         return VaalDecision::build(
             VaalAdvice::Unknown,
             VaalReasonKind::MissingPrices,
             totals,
             0.0,
-            "нет цены Сферы ваал",
-            "no Vaal Orb price",
+            reason_ru,
+            reason_en,
             Vec::new(),
         );
     };
@@ -579,6 +651,17 @@ pub fn evaluate_vaal_advice(
         VaalDecision::build(advice, kind, totals, vaal_orb_ex, ru, en, targets)
     };
     if summary.source_pricing == SourcePricing::Unreliable {
+        if summary.spread.has_suspect()
+            || (summary.spread.has_unknown() && summary.priced_plus_suspect > 0)
+        {
+            return mk(
+                VaalAdvice::Risk,
+                VaalReasonKind::LowConfidencePrices,
+                "спорные цены",
+                "diverging or incomplete prices",
+                Vec::new(),
+            );
+        }
         return mk(
             VaalAdvice::Unknown,
             VaalReasonKind::MissingPrices,
@@ -598,7 +681,7 @@ fn evaluate_vaal_with_prices(
     vaal_orb_ex: f64,
     vaal_fresh_solid: bool,
 ) -> VaalDecision {
-    let totals = (summary.total_ex, summary.max_single_ex);
+    let totals = summary.totals();
     let mk = |advice, kind, ru, en, targets| {
         VaalDecision::build(advice, kind, totals, vaal_orb_ex, ru, en, targets)
     };
@@ -857,6 +940,142 @@ fn summary_pill_rect(
     }
 }
 
+fn format_ex_range(
+    min_ex: f64,
+    max_ex: f64,
+    cfg: OverlayScanConfig,
+    div_rate: Option<f64>,
+    chaos_rate: Option<f64>,
+) -> String {
+    let min_str = format_price_badge(
+        min_ex,
+        min_ex,
+        1,
+        cfg.display_currency,
+        div_rate,
+        chaos_rate,
+        false,
+    );
+    let max_str = format_price_badge(
+        max_ex,
+        max_ex,
+        1,
+        cfg.display_currency,
+        div_rate,
+        chaos_rate,
+        false,
+    );
+    if min_str == max_str {
+        return min_str;
+    }
+    if let (Some((min_num, min_unit)), Some((max_num, max_unit))) =
+        (min_str.rsplit_once(' '), max_str.rsplit_once(' '))
+        && min_unit == max_unit
+    {
+        return format!("{min_num}\u{2013}{max_num} {min_unit}");
+    }
+    format!("{min_str}\u{2013}{max_str}")
+}
+
+fn format_monolith_total_badge(
+    total_min_ex: f64,
+    total_max_ex: f64,
+    has_suspect: bool,
+    has_unknown: bool,
+    cfg: OverlayScanConfig,
+    div_rate: Option<f64>,
+    chaos_rate: Option<f64>,
+) -> Option<String> {
+    if !(total_min_ex.is_finite() && total_max_ex.is_finite() && total_max_ex > 0.0) {
+        return None;
+    }
+    let plus = if has_unknown { "+" } else { "" };
+    if has_suspect {
+        let range = format_ex_range(total_min_ex, total_max_ex, cfg, div_rate, chaos_rate);
+        Some(format!("~{range}{plus}"))
+    } else {
+        let exact = format_price_badge(
+            total_min_ex,
+            total_min_ex,
+            1,
+            cfg.display_currency,
+            div_rate,
+            chaos_rate,
+            false,
+        );
+        Some(format!("{exact}{plus}"))
+    }
+}
+
+fn format_monolith_total_tooltip(
+    total_min_ex: f64,
+    total_max_ex: f64,
+    has_suspect: bool,
+    has_unknown: bool,
+) -> String {
+    if !(total_min_ex.is_finite() && total_max_ex.is_finite() && total_max_ex > 0.0) {
+        return "?".to_owned();
+    }
+    let plus = if has_unknown { "+" } else { "" };
+    let r_min = (total_min_ex * 10.0).round() / 10.0;
+    let r_max = (total_max_ex * 10.0).round() / 10.0;
+    if has_suspect {
+        format!("~{r_min:.1}\u{2013}{r_max:.1} Ex{plus}")
+    } else {
+        format!("{r_min:.1} Ex{plus}")
+    }
+}
+
+fn format_corrupted_summary(
+    summary: &MonolithSummary,
+    cfg: OverlayScanConfig,
+    div_rate: Option<f64>,
+    chaos_rate: Option<f64>,
+) -> (String, Vec<String>) {
+    let text = if let Some(total_str) = format_monolith_total_badge(
+        summary.total_min_ex,
+        summary.total_max_ex,
+        summary.spread.has_suspect(),
+        summary.spread.has_unknown(),
+        cfg,
+        div_rate,
+        chaos_rate,
+    ) {
+        format!("Итого {total_str} | УЖЕ ОСКВЕРНЁН")
+    } else {
+        "УЖЕ ОСКВЕРНЁН".to_owned()
+    };
+    let tooltip_total = format_monolith_total_tooltip(
+        summary.total_min_ex,
+        summary.total_max_ex,
+        summary.spread.has_suspect(),
+        summary.spread.has_unknown(),
+    );
+    let tooltip = vec![
+        format!("Монолит: {tooltip_total}"),
+        "Монолит уже осквернён".to_owned(),
+    ];
+    (text, tooltip)
+}
+
+fn format_vaal_tooltip(decision: &VaalDecision) -> Vec<String> {
+    let monolith = format_monolith_total_tooltip(
+        decision.total_min_ex,
+        decision.total_max_ex,
+        decision.has_suspect,
+        decision.has_unknown,
+    );
+    let header = if decision.vaal_orb_ex > 0.0 {
+        format!(
+            "Монолит: {monolith} · Сфера ваал: {:.1} Ex",
+            decision.vaal_orb_ex
+        )
+    } else {
+        format!("Монолит: {monolith} · Сфера ваал: ?")
+    };
+    vec![header, decision.reason_ru.clone()]
+}
+
 fn format_vaal_summary(
     decision: &VaalDecision,
     cfg: OverlayScanConfig,
@@ -866,11 +1085,16 @@ fn format_vaal_summary(
     let fmt_price = |ex: f64| -> String {
         format_price_badge(ex, ex, 1, cfg.display_currency, div_rate, chaos_rate, false)
     };
-    let total_str = if decision.total_ex > 0.0 {
-        fmt_price(decision.total_ex)
-    } else {
-        "?".to_owned()
-    };
+    let total_opt = format_monolith_total_badge(
+        decision.total_min_ex,
+        decision.total_max_ex,
+        decision.has_suspect,
+        decision.has_unknown,
+        cfg,
+        div_rate,
+        chaos_rate,
+    );
+    let total_str = total_opt.as_deref().unwrap_or("?");
     let vaal_opt = (decision.vaal_orb_ex > 0.0).then(|| fmt_price(decision.vaal_orb_ex));
     let targets_str = format_targets(
         &decision.targets,
@@ -916,7 +1140,13 @@ fn format_vaal_summary(
             }
         }
         VaalAdvice::Unknown => {
-            if let Some(vaal) = vaal_opt {
+            if let Some(known_total) = total_opt {
+                if let Some(vaal) = vaal_opt {
+                    format!("Итого {known_total} | нет цен целей (Ваал {vaal})")
+                } else {
+                    format!("Итого {known_total} | РИСК — нет цены Ваал")
+                }
+            } else if let Some(vaal) = vaal_opt {
                 format!("Нет цен (Ваал {vaal})")
             } else {
                 "Нет цен для расчёта Ваал".to_owned()
@@ -976,6 +1206,7 @@ mod tests {
             confidence: PriceConfidence::Solid,
             sources: vec!["mock".to_owned()],
             note: None,
+            diverging_range_ex: None,
         }
     }
 
@@ -1523,6 +1754,7 @@ mod tests {
                 confidence: PriceConfidence::Unknown,
                 sources: vec!["poe.ninja".to_owned()],
                 note: Some("illiquid market: 3 ex turnover across 1 source(s)".to_owned()),
+                diverging_range_ex: None,
             },
         );
         names.insert(
@@ -1761,6 +1993,386 @@ mod tests {
                 "Greater Essence of the Body",
                 "Greater Essence of Battle",
             ]
+        );
+    }
+
+    fn suspect_quote_with_range(midpoint_ex: f64, min_ex: f64, max_ex: f64) -> PriceQuote {
+        PriceQuote {
+            chaos_or_exalt_value: midpoint_ex,
+            divine_value: Some(midpoint_ex / 265.0),
+            confidence: PriceConfidence::Suspect,
+            sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+            note: Some(format!(
+                "diverging: {min_ex:.1}\u{2013}{max_ex:.1} Ex (source divergence)"
+            )),
+            diverging_range_ex: Some((min_ex, max_ex)),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn suspect_monolith_shows_range_risk_never_no_prices_or_vaal() {
+        let now = now_unix_secs();
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+
+        // 1. Single Suspect Perfect Essence of the Infinite (1.84–4.44 Ex) + Solid Vaal (4.1 Ex)
+        //    + Solid Hysteria/Horror: MUST show range + РИСК (never "Нет цен", never "КИДАЙ ВААЛ").
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert("vaal".to_owned(), mock_quote(4.1, 265.0));
+        names.insert("vaal".to_owned(), "Vaal Orb".to_owned());
+        quotes.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            suspect_quote_with_range(3.15, 1.84, 4.44),
+        );
+        names.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            "Perfect Essence of the Infinite".to_owned(),
+        );
+        quotes.insert("essence-of-hysteria".to_owned(), mock_quote(400.0, 265.0));
+        names.insert(
+            "essence-of-hysteria".to_owned(),
+            "Essence of Hysteria".to_owned(),
+        );
+        quotes.insert("essence-of-horror".to_owned(), mock_quote(105.0, 265.0));
+        names.insert(
+            "essence-of-horror".to_owned(),
+            "Essence of Horror".to_owned(),
+        );
+        // Solid essence with fractional tail (1.04 Ex) to verify summation in Ex before rounding.
+        quotes.insert(
+            "greater-essence-of-sorcery".to_owned(),
+            mock_quote(1.04, 265.0),
+        );
+        names.insert(
+            "greater-essence-of-sorcery".to_owned(),
+            "Greater Essence of Sorcery".to_owned(),
+        );
+        quotes.insert(
+            "perfect-essence-of-sorcery".to_owned(),
+            suspect_quote_with_range(1.54, 1.04, 2.04),
+        );
+        names.insert(
+            "perfect-essence-of-sorcery".to_owned(),
+            "Perfect Essence of Sorcery".to_owned(),
+        );
+        // Very cheap Suspect Perfect Essence (0.20–0.50 Ex) to ensure cheap_lowvol_ok never fires.
+        quotes.insert(
+            "perfect-essence-of-flames".to_owned(),
+            suspect_quote_with_range(0.35, 0.20, 0.50),
+        );
+        names.insert(
+            "perfect-essence-of-flames".to_owned(),
+            "Perfect Essence of Flames".to_owned(),
+        );
+        // Solid 7.0 Ex essence to test mixed-unit Auto range (8.84 Ex – 11.44 Ex / 8 Ex – 1.5 Ch).
+        quotes.insert(
+            "greater-essence-of-battle".to_owned(),
+            mock_quote(10.0, 265.0),
+        );
+        names.insert(
+            "greater-essence-of-battle".to_owned(),
+            "Greater Essence of Battle".to_owned(),
+        );
+        let book = LivePriceBook::new("TestLeague", now, 265.0, quotes, names, Vec::new())
+            .with_scout_available(true);
+
+        let single_inf = vec![mk_parsed(
+            "Perfect Essence of the Infinite",
+            EssenceTier::Perfect,
+            "the Infinite",
+        )];
+        let dec = evaluate_vaal_advice(&single_inf, &book);
+        assert_eq!(dec.advice, VaalAdvice::Risk);
+        assert!(dec.has_suspect);
+        assert!(!dec.has_unknown);
+        let summary = super::format_vaal_summary(&dec, auto_cfg, Some(265.0), Some(14.0));
+        assert_eq!(
+            summary,
+            "Итого ~1.8\u{2013}4.4 Ex | РИСК — спорные цены (Ваал 4.1 Ex)"
+        );
+        assert!(!summary.contains("Нет цен"));
+        assert!(!summary.contains("КИДАЙ ВААЛ"));
+        let tooltip = super::format_vaal_tooltip(&dec);
+        assert_eq!(
+            tooltip[0],
+            "Монолит: ~1.8\u{2013}4.4 Ex · Сфера ваал: 4.1 Ex"
+        );
+
+        // 2. Suspect + Solid sums in Ex BEFORE rounding (1.04 + 1.04 = 2.08 -> 2.1,
+        //    1.04 + 2.04 = 3.08 -> 3.1; rounding first would falsely yield 2–3 Ex).
+        let solid_plus_suspect = vec![
+            mk_parsed(
+                "Greater Essence of Sorcery",
+                EssenceTier::Greater,
+                "Sorcery",
+            ),
+            mk_parsed(
+                "Perfect Essence of Sorcery",
+                EssenceTier::Perfect,
+                "Sorcery",
+            ),
+        ];
+        let dec_combo = evaluate_vaal_advice(&solid_plus_suspect, &book);
+        assert_eq!(dec_combo.advice, VaalAdvice::Risk);
+        assert!((dec_combo.total_min_ex - 2.08).abs() < 1e-9);
+        assert!((dec_combo.total_max_ex - 3.08).abs() < 1e-9);
+        assert_eq!(
+            super::format_vaal_summary(&dec_combo, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого ~2.1\u{2013}3.1 Ex | РИСК — спорные цены (Ваал 4.1 Ex)"
+        );
+
+        // Mixed-unit Auto formatting: Solid 10.0 Ex + Suspect 1.84–4.44 Ex => 11.84 Ex – 14.44 Ex
+        // With chaos_rate = 14.0: min = "12 Ex", max = "1 Ch" -> "~12 Ex–1 Ch".
+        let mixed_units = vec![
+            mk_parsed("Greater Essence of Battle", EssenceTier::Greater, "Battle"),
+            mk_parsed(
+                "Perfect Essence of the Infinite",
+                EssenceTier::Perfect,
+                "the Infinite",
+            ),
+        ];
+        let dec_mixed = evaluate_vaal_advice(&mixed_units, &book);
+        assert_eq!(
+            super::format_vaal_summary(&dec_mixed, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого ~12 Ex\u{2013}1 Ch | РИСК — спорные цены (Ваал 4.1 Ex)"
+        );
+
+        // 3. Suspect + Unknown combination: shows range with '+' and РИСК (never "Нет цен").
+        let suspect_plus_unknown = vec![
+            mk_parsed(
+                "Perfect Essence of the Infinite",
+                EssenceTier::Perfect,
+                "the Infinite",
+            ),
+            mk_parsed(
+                "Greater Essence of Mystery",
+                EssenceTier::Greater,
+                "Mystery",
+            ),
+        ];
+        let dec_partial = evaluate_vaal_advice(&suspect_plus_unknown, &book);
+        assert_eq!(dec_partial.advice, VaalAdvice::Risk);
+        assert!(dec_partial.has_suspect);
+        assert!(dec_partial.has_unknown);
+        let partial_summary =
+            super::format_vaal_summary(&dec_partial, auto_cfg, Some(265.0), Some(14.0));
+        assert_eq!(
+            partial_summary,
+            "Итого ~1.8\u{2013}4.4 Ex+ | РИСК — спорные цены (Ваал 4.1 Ex)"
+        );
+        assert!(!partial_summary.contains("Нет цен"));
+        assert!(!partial_summary.contains("КИДАЙ ВААЛ"));
+
+        // 3b. Solid + Unknown combination: shows known sum with '+' and РИСК (never "Нет цен").
+        let solid_plus_unknown = vec![
+            mk_parsed("Greater Essence of Battle", EssenceTier::Greater, "Battle"),
+            mk_parsed(
+                "Greater Essence of Mystery",
+                EssenceTier::Greater,
+                "Mystery",
+            ),
+        ];
+        let dec_solid_partial = evaluate_vaal_advice(&solid_plus_unknown, &book);
+        assert_eq!(dec_solid_partial.advice, VaalAdvice::Risk);
+        assert!(!dec_solid_partial.has_suspect);
+        assert!(dec_solid_partial.has_unknown);
+        assert_eq!(
+            super::format_vaal_summary(&dec_solid_partial, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого 10 Ex+ | РИСК — спорные цены (Ваал 4.1 Ex)"
+        );
+
+        // 4. Suspect on CORRUPTED monolith -> "Итого ~1.8–4.4 Ex | УЖЕ ОСКВЕРНЁН".
+        let corrupted_summary = super::summarize_monolith(&single_inf, &book);
+        let (corrupted_text, corrupted_tooltip) =
+            super::format_corrupted_summary(&corrupted_summary, auto_cfg, Some(265.0), Some(14.0));
+        assert_eq!(corrupted_text, "Итого ~1.8\u{2013}4.4 Ex | УЖЕ ОСКВЕРНЁН");
+        assert_eq!(corrupted_tooltip[0], "Монолит: ~1.8\u{2013}4.4 Ex");
+
+        // 5. Very cheap Suspect Perfect Essence MUST NOT trigger cheap_lowvol_ok -> КИДАЙ ВААЛ.
+        let cheap_suspect = vec![mk_parsed(
+            "Perfect Essence of Flames",
+            EssenceTier::Perfect,
+            "Flames",
+        )];
+        let dec_cheap = evaluate_vaal_advice(&cheap_suspect, &book);
+        assert_eq!(dec_cheap.advice, VaalAdvice::Risk);
+        let cheap_summary =
+            super::format_vaal_summary(&dec_cheap, auto_cfg, Some(265.0), Some(14.0));
+        assert!(!cheap_summary.contains("КИДАЙ ВААЛ"));
+        assert!(cheap_summary.contains("РИСК — спорные цены"));
+    }
+
+    #[test]
+    fn missing_or_suspect_vaal_orb_preserves_solid_and_suspect_monolith_totals() {
+        let now = now_unix_secs();
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+
+        let solid_monolith = vec![mk_parsed(
+            "Perfect Essence of Sorcery",
+            EssenceTier::Perfect,
+            "Sorcery",
+        )];
+        let suspect_monolith = vec![mk_parsed(
+            "Perfect Essence of the Infinite",
+            EssenceTier::Perfect,
+            "the Infinite",
+        )];
+
+        // 1. Missing Vaal Orb price on Solid (5.1 Ex) and Suspect (1.84–4.44 Ex) monoliths.
+        let mut no_vaal_quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        no_vaal_quotes.insert(
+            "perfect-essence-of-sorcery".to_owned(),
+            mock_quote(5.1, 265.0),
+        );
+        names.insert(
+            "perfect-essence-of-sorcery".to_owned(),
+            "Perfect Essence of Sorcery".to_owned(),
+        );
+        no_vaal_quotes.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            suspect_quote_with_range(3.15, 1.84, 4.44),
+        );
+        names.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            "Perfect Essence of the Infinite".to_owned(),
+        );
+        let no_vaal_book = LivePriceBook::new(
+            "TestLeague",
+            now,
+            265.0,
+            no_vaal_quotes.clone(),
+            names.clone(),
+            Vec::new(),
+        )
+        .with_scout_available(true);
+
+        let dec_solid_no_vaal = evaluate_vaal_advice(&solid_monolith, &no_vaal_book);
+        assert_eq!(dec_solid_no_vaal.advice, VaalAdvice::Unknown);
+        assert_eq!(
+            super::format_vaal_summary(&dec_solid_no_vaal, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого 5.1 Ex | РИСК — нет цены Ваал"
+        );
+        let tip_solid = super::format_vaal_tooltip(&dec_solid_no_vaal);
+        assert_eq!(tip_solid[0], "Монолит: 5.1 Ex · Сфера ваал: ?");
+        assert_eq!(tip_solid[1], "нет цены Сферы ваал");
+
+        let dec_suspect_no_vaal = evaluate_vaal_advice(&suspect_monolith, &no_vaal_book);
+        assert_eq!(dec_suspect_no_vaal.advice, VaalAdvice::Unknown);
+        assert_eq!(
+            super::format_vaal_summary(&dec_suspect_no_vaal, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого ~1.8\u{2013}4.4 Ex | РИСК — нет цены Ваал"
+        );
+
+        // 2. Suspect Vaal Orb price on Solid and Suspect monoliths.
+        let mut suspect_vaal_quotes = no_vaal_quotes;
+        suspect_vaal_quotes.insert("vaal".to_owned(), suspect_quote_with_range(3.5, 2.0, 5.0));
+        let mut suspect_vaal_names = names;
+        suspect_vaal_names.insert("vaal".to_owned(), "Vaal Orb".to_owned());
+        let suspect_vaal_book = LivePriceBook::new(
+            "TestLeague",
+            now,
+            265.0,
+            suspect_vaal_quotes,
+            suspect_vaal_names,
+            Vec::new(),
+        )
+        .with_scout_available(true);
+
+        let dec_solid_suspect_vaal = evaluate_vaal_advice(&solid_monolith, &suspect_vaal_book);
+        assert_eq!(dec_solid_suspect_vaal.advice, VaalAdvice::Unknown);
+        assert_eq!(
+            super::format_vaal_summary(&dec_solid_suspect_vaal, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого 5.1 Ex | РИСК — нет цены Ваал"
+        );
+        let tip_suspect_vaal = super::format_vaal_tooltip(&dec_solid_suspect_vaal);
+        assert_eq!(tip_suspect_vaal[0], "Монолит: 5.1 Ex · Сфера ваал: ?");
+        assert_eq!(tip_suspect_vaal[1], "спорная цена Сферы ваал");
+
+        let dec_suspect_suspect_vaal = evaluate_vaal_advice(&suspect_monolith, &suspect_vaal_book);
+        assert_eq!(dec_suspect_suspect_vaal.advice, VaalAdvice::Unknown);
+        assert_eq!(
+            super::format_vaal_summary(
+                &dec_suspect_suspect_vaal,
+                auto_cfg,
+                Some(265.0),
+                Some(14.0)
+            ),
+            "Итого ~1.8\u{2013}4.4 Ex | РИСК — нет цены Ваал"
+        );
+    }
+
+    #[test]
+    fn unrounded_diverging_range_avoids_note_rounding_sum_drift() {
+        let now = now_unix_secs();
+        let auto_cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Auto,
+            ..OverlayScanConfig::default()
+        };
+
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert("vaal".to_owned(), mock_quote(4.1, 265.0));
+        names.insert("vaal".to_owned(), "Vaal Orb".to_owned());
+        // Rounded note says "1.0–4.0 Ex", exact diverging_range_ex carries (1.04, 4.04).
+        quotes.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            PriceQuote {
+                chaos_or_exalt_value: 2.54,
+                divine_value: Some(2.54 / 265.0),
+                confidence: PriceConfidence::Suspect,
+                sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+                note: Some(
+                    "diverging: 1.0\u{2013}4.0 Ex (source divergence 3.88x; poe.ninja=1.0, poe2scout=4.0)"
+                        .to_owned(),
+                ),
+                diverging_range_ex: Some((1.04, 4.04)),
+            },
+        );
+        names.insert(
+            "perfect-essence-of-the-infinite".to_owned(),
+            "Perfect Essence of the Infinite".to_owned(),
+        );
+        quotes.insert(
+            "greater-essence-of-sorcery".to_owned(),
+            mock_quote(1.04, 265.0),
+        );
+        names.insert(
+            "greater-essence-of-sorcery".to_owned(),
+            "Greater Essence of Sorcery".to_owned(),
+        );
+        let book = LivePriceBook::new("TestLeague", now, 265.0, quotes, names, Vec::new())
+            .with_scout_available(true);
+
+        let monolith = vec![
+            mk_parsed(
+                "Perfect Essence of the Infinite",
+                EssenceTier::Perfect,
+                "the Infinite",
+            ),
+            mk_parsed(
+                "Greater Essence of Sorcery",
+                EssenceTier::Greater,
+                "Sorcery",
+            ),
+        ];
+        let dec = evaluate_vaal_advice(&monolith, &book);
+        assert_eq!(dec.advice, VaalAdvice::Risk);
+        assert!((dec.total_min_ex - 2.08).abs() < 1e-9);
+        assert!((dec.total_max_ex - 5.08).abs() < 1e-9);
+        assert_eq!(
+            super::format_vaal_summary(&dec, auto_cfg, Some(265.0), Some(14.0)),
+            "Итого ~2.1\u{2013}5.1 Ex | РИСК — спорные цены (Ваал 4.1 Ex)"
         );
     }
 }

@@ -55,6 +55,9 @@ pub struct PriceQuote {
     pub confidence: PriceConfidence,
     pub sources: Vec<String>,
     pub note: Option<String>,
+    /// Exact unrounded `(min_ex, max_ex)` source spread when feeds diverge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverging_range_ex: Option<(f64, f64)>,
 }
 
 /// Read-only market lookup keyed by canonical item id or display name.

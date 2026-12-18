@@ -241,6 +241,7 @@ impl LivePriceBook {
         if self.is_quote_stale_at(canonical_id, now_unix) {
             quote.confidence = PriceConfidence::Unknown;
             quote.note = Some(STALE_SNAPSHOT_NOTE.to_owned());
+            quote.diverging_range_ex = None;
         }
         quote
     }

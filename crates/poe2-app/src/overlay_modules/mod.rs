@@ -341,11 +341,25 @@ fn parse_diverging_range_ex(note: &str) -> Option<(f64, f64)> {
     }
 }
 
-/// Formats a compact `<min>–<max> <unit>` range from a `PriceQuote::note` containing
-/// `"diverging: <min>–<max> Ex"`, multiplied by `qty` and converted to `display_currency`.
-#[must_use]
-pub fn format_suspect_range(
+/// Resolves the exact `(min_ex, max_ex)` diverging spread for a quote, preferring the structured
+/// unrounded `diverging_range_ex` field and falling back to parsing `note` for legacy cached JSON.
+pub(crate) fn resolve_diverging_range_ex(
+    diverging_range_ex: Option<(f64, f64)>,
     note: Option<&str>,
+) -> Option<(f64, f64)> {
+    if let Some((min_ex, max_ex)) = diverging_range_ex
+        && min_ex.is_finite()
+        && max_ex.is_finite()
+        && min_ex > 0.0
+        && max_ex >= min_ex
+    {
+        return Some((min_ex, max_ex));
+    }
+    note.and_then(parse_diverging_range_ex)
+}
+
+fn format_suspect_range_bounds(
+    bounds: (f64, f64),
     qty: u32,
     display_currency: DisplayCurrency,
     divine_rate_ex: Option<f64>,
@@ -354,7 +368,7 @@ pub fn format_suspect_range(
     if qty == 0 {
         return None;
     }
-    let (unit_min_ex, unit_max_ex) = parse_diverging_range_ex(note?)?;
+    let (unit_min_ex, unit_max_ex) = bounds;
     let scale = f64::from(qty);
     let min_ex = unit_min_ex * scale;
     let max_ex = unit_max_ex * scale;
@@ -410,6 +424,20 @@ pub fn format_suspect_range(
     Some(formatted)
 }
 
+/// Formats a compact `<min>–<max> <unit>` range from a `PriceQuote::note` containing
+/// `"diverging: <min>–<max> Ex"`, multiplied by `qty` and converted to `display_currency`.
+#[must_use]
+pub fn format_suspect_range(
+    note: Option<&str>,
+    qty: u32,
+    display_currency: DisplayCurrency,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+) -> Option<String> {
+    let bounds = parse_diverging_range_ex(note?)?;
+    format_suspect_range_bounds(bounds, qty, display_currency, divine_rate_ex, chaos_rate_ex)
+}
+
 /// Prefixes a formatted price badge with status symbols so confidence/rank colors are
 /// self-explanatory. Enforces the Solid-only `★` guard and hides fabricated midpoints for
 /// `PriceConfidence::Suspect` (displaying `"⚠ разброс"` when no explicit range is available).
@@ -436,6 +464,34 @@ pub fn decorate_price_badge(
     }
 }
 
+/// Decorates a quote price badge, preferring structured `diverging_range_ex` over `note`
+/// parsing when formatting `PriceConfidence::Suspect` ranges.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decorate_quote_badge(
+    price: &str,
+    confidence: PriceConfidence,
+    diverging_range_ex: Option<(f64, f64)>,
+    note: Option<&str>,
+    qty: u32,
+    cfg: OverlayScanConfig,
+    divine_rate_ex: Option<f64>,
+    chaos_rate_ex: Option<f64>,
+) -> String {
+    if confidence == PriceConfidence::Suspect
+        && let Some(bounds) = resolve_diverging_range_ex(diverging_range_ex, note)
+        && let Some(range) = format_suspect_range_bounds(
+            bounds,
+            qty,
+            cfg.display_currency,
+            divine_rate_ex,
+            chaos_rate_ex,
+        )
+    {
+        return format!("⚠ {range}");
+    }
+    decorate_price_badge(price, confidence, None, cfg.language)
+}
+
 /// Decorates a quote price badge, rendering `"⚠ <min>–<max> <unit>"` for
 /// `PriceConfidence::Suspect` when `note` contains a diverging price range (falling back to
 /// `"⚠ разброс"` / `"⚠ spread"` only when no range is present).
@@ -449,18 +505,16 @@ pub fn decorate_suspect_or_price_badge(
     divine_rate_ex: Option<f64>,
     chaos_rate_ex: Option<f64>,
 ) -> String {
-    if confidence == PriceConfidence::Suspect
-        && let Some(range) = format_suspect_range(
-            note,
-            qty,
-            cfg.display_currency,
-            divine_rate_ex,
-            chaos_rate_ex,
-        )
-    {
-        return format!("⚠ {range}");
-    }
-    decorate_price_badge(price, confidence, None, cfg.language)
+    decorate_quote_badge(
+        price,
+        confidence,
+        None,
+        note,
+        qty,
+        cfg,
+        divine_rate_ex,
+        chaos_rate_ex,
+    )
 }
 
 #[cfg(test)]

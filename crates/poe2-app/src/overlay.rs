@@ -318,11 +318,115 @@ mod win_clipboard {
     }
 }
 
+const TWO_LINE_MIN_FONT_PX: f32 = 5.0;
+const TWO_LINE_MAX_FONT_PX: f32 = 19.5;
+const TWO_LINE_CHAR_WIDTH_RATIO: f32 = 0.55;
+
+fn is_slot_annotation(rh: f32, badge_text: &str, ui_scale: f32) -> bool {
+    let slot_threshold = if badge_text.contains('\n') {
+        (34.0 * ui_scale).max(24.0)
+    } else {
+        (44.0 * ui_scale).max(26.0)
+    };
+    rh > slot_threshold
+}
+
+/// Pure pixel layout for a slot bottom pill (single-line or compact 2-line warning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SlotPillLayout {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    line1_top: f32,
+    line1_bottom: f32,
+    line2_top: f32,
+    line2_bottom: f32,
+    pad_h: f32,
+    two_line_font_size: f32,
+    is_two_line: bool,
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn compute_slot_pill_layout(
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    badge_text: &str,
+    canvas_w: f32,
+    canvas_h: f32,
+    ui_scale: f32,
+) -> SlotPillLayout {
+    if badge_text.contains('\n') {
+        let left = rx.clamp(0.0, canvas_w);
+        let right = (rx + rw).clamp(left, canvas_w);
+        let max_h = rh.max(1.0);
+        let pill_h = (34.0 * ui_scale).clamp(24.0, max_h).min(max_h);
+        let bottom = (ry + rh).clamp(0.0, canvas_h);
+        let top = (bottom - pill_h).max(ry.max(0.0));
+        let mid = top + (bottom - top) * 0.5;
+        let pad_h = if (right - left) < 44.0 { 1.0 } else { 2.0 };
+        let inner_w = (right - left - 2.0 * pad_h).max(1.0);
+        let (line1, line2) = badge_text.split_once('\n').unwrap_or((badge_text, ""));
+        let max_line_chars = line1.chars().count().max(line2.chars().count()).max(1) as f32;
+        let base_font = (11.5 * ui_scale).clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX);
+        let line_h = ((bottom - top) - 2.0).max(1.0) * 0.5;
+        let max_font_h = (line_h * 0.90).max(TWO_LINE_MIN_FONT_PX);
+        let max_font_w = inner_w / (max_line_chars * TWO_LINE_CHAR_WIDTH_RATIO);
+        let two_line_font_size = base_font
+            .min(max_font_h)
+            .min(max_font_w)
+            .clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX);
+        SlotPillLayout {
+            left,
+            top,
+            right,
+            bottom,
+            line1_top: (top + 1.0).min(bottom),
+            line1_bottom: (mid + 0.5).min(bottom),
+            line2_top: (mid - 0.5).max(top),
+            line2_bottom: (bottom - 1.0).max(top),
+            pad_h,
+            two_line_font_size,
+            is_two_line: true,
+        }
+    } else {
+        let pill_h = (25.0 * ui_scale).clamp(18.0, rh.max(18.0));
+        let min_w = if badge_text == "?" {
+            26.0 * ui_scale
+        } else {
+            56.0 * ui_scale
+        };
+        let pill_w = rw.max(min_w).min(canvas_w);
+        let pill_x = rx.min((canvas_w - pill_w).max(0.0));
+        let pill_y = (ry + rh - pill_h).clamp(0.0, (canvas_h - pill_h).max(0.0));
+        SlotPillLayout {
+            left: pill_x,
+            top: pill_y,
+            right: pill_x + pill_w,
+            bottom: pill_y + pill_h,
+            line1_top: pill_y,
+            line1_bottom: pill_y + pill_h,
+            line2_top: pill_y,
+            line2_bottom: pill_y + pill_h,
+            pad_h: 3.0,
+            two_line_font_size: (11.5 * ui_scale).clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX),
+            is_two_line: false,
+        }
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win_overlay {
     use std::ffi::c_void;
     use std::mem::size_of;
+
+    use super::{
+        SlotPillLayout, TWO_LINE_MAX_FONT_PX, TWO_LINE_MIN_FONT_PX, compute_slot_pill_layout,
+        is_slot_annotation,
+    };
 
     use poe2_core::{OverlayAnnotation, PriceConfidence, ScreenRect};
     use windows::Win32::Foundation::{
@@ -601,6 +705,9 @@ mod win_overlay {
                 create_text_format(&self.dwrite_factory, (16.5 * ui_scale).clamp(11.5, 28.0))?;
             let small_font =
                 create_text_format(&self.dwrite_factory, (14.5 * ui_scale).clamp(10.5, 24.0))?;
+            let two_line_base_size =
+                (11.5 * ui_scale).clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX);
+            let two_line_font = create_text_format(&self.dwrite_factory, two_line_base_size)?;
 
             // Paint with automatic Direct2D target recreation on `D2DERR_RECREATE_TARGET` device loss.
             for attempt in 0..2 {
@@ -642,6 +749,8 @@ mod win_overlay {
                                 &self.dwrite_factory,
                                 &badge_font,
                                 &small_font,
+                                &two_line_font,
+                                two_line_base_size,
                                 ann,
                                 client_rect_screen.width as f32,
                                 client_rect_screen.height as f32,
@@ -786,6 +895,64 @@ mod win_overlay {
         Some(metrics.widthIncludingTrailingWhitespace)
     }
 
+    fn fit_two_line_format(
+        dwrite_factory: &IDWriteFactory,
+        base_font: &IDWriteTextFormat,
+        base_size: f32,
+        target_size: f32,
+        wide1: &[u16],
+        wide2: &[u16],
+        inner_w: f32,
+    ) -> Result<Option<IDWriteTextFormat>, String> {
+        let mut owned_fmt: Option<IDWriteTextFormat> = None;
+        let mut cur_size = base_size;
+        if (target_size - base_size).abs() > 0.05 {
+            cur_size = target_size;
+            owned_fmt = Some(create_text_format(dwrite_factory, cur_size)?);
+        }
+        let active_fmt = owned_fmt.as_ref().unwrap_or(base_font);
+        let measured_max = measure_text_width(dwrite_factory, wide1, active_fmt)
+            .unwrap_or(0.0)
+            .max(measure_text_width(dwrite_factory, wide2, active_fmt).unwrap_or(0.0));
+        if measured_max > inner_w && cur_size > TWO_LINE_MIN_FONT_PX {
+            // 0.96 safety factor avoids rounding overhang so one proportional resize fits cleanly.
+            let shrunk = (cur_size * (inner_w / measured_max) * 0.96)
+                .clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX);
+            owned_fmt = Some(create_text_format(dwrite_factory, shrunk)?);
+        }
+        Ok(owned_fmt)
+    }
+
+    #[cfg(test)]
+    pub(super) fn measure_fitted_two_line_width(
+        badge_text: &str,
+        base_size: f32,
+        target_size: f32,
+        inner_w: f32,
+    ) -> Result<f32, String> {
+        // SAFETY: Shared DirectWrite factory used only to measure fitted Segoe UI Bold width.
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .map_err(|e| format!("DWriteCreateFactory: {e}"))?;
+        let base_font = create_text_format(&dwrite_factory, base_size)?;
+        let (line1, line2) = badge_text.split_once('\n').unwrap_or((badge_text, ""));
+        let wide1: Vec<u16> = line1.encode_utf16().collect();
+        let wide2: Vec<u16> = line2.encode_utf16().collect();
+        let owned = fit_two_line_format(
+            &dwrite_factory,
+            &base_font,
+            base_size,
+            target_size,
+            &wide1,
+            &wide2,
+            inner_w,
+        )?;
+        let draw_fmt = owned.as_ref().unwrap_or(&base_font);
+        Ok(measure_text_width(&dwrite_factory, &wide1, draw_fmt)
+            .unwrap_or(0.0)
+            .max(measure_text_width(&dwrite_factory, &wide2, draw_fmt).unwrap_or(0.0)))
+    }
+
     fn border_color(ann: &OverlayAnnotation) -> D2D1_COLOR_F {
         // Always preserve amber-red warning border for Suspect prices regardless of highlight rank.
         if ann.confidence == PriceConfidence::Suspect {
@@ -839,6 +1006,8 @@ mod win_overlay {
         dwrite_factory: &IDWriteFactory,
         badge_font: &IDWriteTextFormat,
         small_font: &IDWriteTextFormat,
+        two_line_font: &IDWriteTextFormat,
+        two_line_base_size: f32,
         ann: &OverlayAnnotation,
         canvas_w: f32,
         canvas_h: f32,
@@ -917,8 +1086,8 @@ mod win_overlay {
         let text_brush = unsafe { rt.CreateSolidColorBrush(&raw const text_col, None) }
             .map_err(|e| format!("CreateSolidColorBrush(text): {e}"))?;
 
-        let slot_threshold = (44.0 * ui_scale).max(36.0);
-        let is_slot = rh > slot_threshold;
+        let is_slot = is_slot_annotation(rh, &ann.badge_text, ui_scale);
+        let mut slot_layout: Option<SlotPillLayout> = None;
         let mut pill_rect = if is_slot {
             // Slot-shaped annotation (Ritual item cell): draw crisp frame + bottom badge pill.
             let frame_col = if highlighted || is_suspect {
@@ -948,20 +1117,22 @@ mod win_overlay {
                 rt.DrawRoundedRectangle(&raw const frame_rr, &frame_brush, frame_stroke, None);
             }
 
-            let pill_h = (25.0 * ui_scale).clamp(18.0, rh.max(18.0));
-            let min_w = if ann.badge_text == "?" {
-                26.0 * ui_scale
-            } else {
-                56.0 * ui_scale
-            };
-            let pill_w = rw.max(min_w).min(canvas_w);
-            let pill_x = rx.min((canvas_w - pill_w).max(0.0));
-            let pill_y = (ry + rh - pill_h).clamp(0.0, (canvas_h - pill_h).max(0.0));
+            let layout = compute_slot_pill_layout(
+                rx,
+                ry,
+                rw,
+                rh,
+                &ann.badge_text,
+                canvas_w,
+                canvas_h,
+                ui_scale,
+            );
+            slot_layout = Some(layout);
             D2D_RECT_F {
-                left: pill_x,
-                top: pill_y,
-                right: pill_x + pill_w,
-                bottom: pill_y + pill_h,
+                left: layout.left,
+                top: layout.top,
+                right: layout.right,
+                bottom: layout.bottom,
             }
         } else {
             // Pill-shaped annotation (Expedition reward badge, header status bar, or legend pill).
@@ -972,6 +1143,72 @@ mod win_overlay {
                 bottom: (ry + rh).clamp(0.0, canvas_h),
             }
         };
+
+        if let Some(layout) = slot_layout
+            && layout.is_two_line
+        {
+            let radius = (5.0 * ui_scale).min((pill_rect.bottom - pill_rect.top) * 0.40);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: pill_rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let stroke = if highlighted || is_suspect { 2.0 } else { 1.3 } * ui_scale;
+            let (line1, line2) = ann
+                .badge_text
+                .split_once('\n')
+                .unwrap_or((&ann.badge_text, ""));
+            let wide1: Vec<u16> = line1.encode_utf16().collect();
+            let wide2: Vec<u16> = line2.encode_utf16().collect();
+            let left = pill_rect.left + layout.pad_h;
+            let right = (pill_rect.right - layout.pad_h).max(left);
+            let inner_w = (right - left).max(1.0);
+            let owned_fmt = fit_two_line_format(
+                dwrite_factory,
+                two_line_font,
+                two_line_base_size,
+                layout.two_line_font_size,
+                &wide1,
+                &wide2,
+                inner_w,
+            )?;
+            let draw_fmt = owned_fmt.as_ref().unwrap_or(two_line_font);
+            let line1_rect = D2D_RECT_F {
+                left,
+                top: layout.line1_top,
+                right,
+                bottom: layout.line1_bottom,
+            };
+            let line2_rect = D2D_RECT_F {
+                left,
+                top: layout.line2_top,
+                right,
+                bottom: layout.line2_bottom,
+            };
+
+            // SAFETY: Valid D2D brushes, UTF-16 slices, and DirectWrite text format inside `BeginDraw`.
+            unsafe {
+                rt.FillRoundedRectangle(&raw const rr, &fill_brush);
+                rt.DrawRoundedRectangle(&raw const rr, &border_brush, stroke, None);
+                rt.DrawText(
+                    &wide1,
+                    draw_fmt,
+                    &raw const line1_rect,
+                    &text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                rt.DrawText(
+                    &wide2,
+                    draw_fmt,
+                    &raw const line2_rect,
+                    &text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return Ok(());
+        }
 
         let wide: Vec<u16> = ann.badge_text.encode_utf16().collect();
         let pad_x = (12.0 * ui_scale).max(8.0);
@@ -1028,7 +1265,10 @@ mod win_overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{composite_bgra_overlay_onto_rgba, rgba_to_cf_dib_bytes};
+    use super::{
+        TWO_LINE_CHAR_WIDTH_RATIO, TWO_LINE_MIN_FONT_PX, composite_bgra_overlay_onto_rgba,
+        compute_slot_pill_layout, is_slot_annotation, rgba_to_cf_dib_bytes,
+    };
 
     #[test]
     fn composite_bgra_overlay_handles_transparent_opaque_semitransparent_and_mismatched() {
@@ -1098,5 +1338,146 @@ mod tests {
         // Invalid dimensions or mismatched lengths safely return empty Vec.
         assert_eq!(rgba_to_cf_dib_bytes(&rgba, 0, 2), Vec::<u8>::new());
         assert_eq!(rgba_to_cf_dib_bytes(&rgba, 3, 2), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn two_line_slot_pill_stays_strictly_inside_1x1_slot_bounds() {
+        // 1440p 1x1 slot (70x70) and 1080p 1x1 slot (52x52).
+        for (rx, ry, rw, rh, cw, ch, scale) in [
+            (
+                410.0f32, 355.0f32, 70.0f32, 70.0f32, 2560.0f32, 1440.0f32, 1.0f32,
+            ),
+            (
+                308.0f32, 266.0f32, 52.0f32, 52.0f32, 1920.0f32, 1080.0f32, 0.75f32,
+            ),
+        ] {
+            let layout = compute_slot_pill_layout(
+                rx,
+                ry,
+                rw,
+                rh,
+                "⚠ 0.6 Ex\n\u{2013}2.8 Div",
+                cw,
+                ch,
+                scale,
+            );
+            assert!(layout.is_two_line);
+            assert!(layout.left >= rx && layout.right <= rx + rw);
+            assert!(layout.top >= ry && layout.bottom <= ry + rh);
+            assert!(layout.bottom - layout.top >= 24.0);
+            assert!(layout.line1_top >= layout.top && layout.line1_bottom <= layout.bottom);
+            assert!(layout.line2_top >= layout.top && layout.line2_bottom <= layout.bottom);
+            assert!(layout.line1_bottom > layout.line1_top);
+            assert!(layout.line2_bottom > layout.line2_top);
+
+            // Single-line pill remains unchanged (25px * scale height).
+            let single = compute_slot_pill_layout(rx, ry, rw, rh, "2.8 Div", cw, ch, scale);
+            assert!(!single.is_two_line);
+            assert!(((single.bottom - single.top) - (25.0 * scale).clamp(18.0, rh)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn two_line_slot_pill_fits_1440p_1080p_and_720p_with_shrunk_font() -> Result<(), String> {
+        let long_uncertain = "⚠ 0.6 Ex\n\u{2013}12.8 Div×?";
+        let compact_range = "⚠ 0.6 Ex\n\u{2013}2.8 Div";
+
+        // 1440p (70x70), 1080p (52x52), and 720p (35x35) MUST all classify as slots and enter 2-line mode.
+        for (rx, ry, rw, rh, cw, ch, scale, label) in [
+            (
+                410.0f32,
+                355.0f32,
+                70.0f32,
+                70.0f32,
+                2560.0f32,
+                1440.0f32,
+                1.0f32,
+                long_uncertain,
+            ),
+            (
+                308.0f32,
+                266.0f32,
+                52.0f32,
+                52.0f32,
+                1920.0f32,
+                1080.0f32,
+                0.75f32,
+                long_uncertain,
+            ),
+            (
+                205.0f32,
+                178.0f32,
+                35.0f32,
+                35.0f32,
+                1280.0f32,
+                720.0f32,
+                0.68f32,
+                compact_range,
+            ),
+            (
+                205.0f32,
+                178.0f32,
+                35.0f32,
+                35.0f32,
+                1280.0f32,
+                720.0f32,
+                0.68f32,
+                long_uncertain,
+            ),
+        ] {
+            assert!(
+                is_slot_annotation(rh, label, scale),
+                "expected slot branch for {rw}x{rh} at scale={scale}"
+            );
+            let layout = compute_slot_pill_layout(rx, ry, rw, rh, label, cw, ch, scale);
+            assert!(layout.is_two_line);
+            assert!(layout.left >= rx && layout.right <= rx + rw);
+            assert!(layout.top >= ry && layout.bottom <= ry + rh);
+            assert!(layout.line1_top >= layout.top && layout.line1_bottom <= layout.bottom);
+            assert!(layout.line2_top >= layout.top && layout.line2_bottom <= layout.bottom);
+            assert!(layout.two_line_font_size >= TWO_LINE_MIN_FONT_PX);
+
+            let inner_w = layout.right - layout.left - 2.0 * layout.pad_h;
+            let (l1, l2) = label.split_once('\n').unwrap_or((label, ""));
+            let max_chars = l1.chars().count().max(l2.chars().count()) as f32;
+            let est_w = max_chars * layout.two_line_font_size * TWO_LINE_CHAR_WIDTH_RATIO;
+            assert!(
+                est_w <= inner_w + 1e-3,
+                "estimated 2-line width {est_w:.2} exceeds inner width {inner_w:.2} for {rw}x{rh} ({label:?}, font={:.2})",
+                layout.two_line_font_size
+            );
+            #[cfg(windows)]
+            {
+                let base_size = (11.5 * scale).clamp(TWO_LINE_MIN_FONT_PX, 19.5);
+                let measured_w = super::win_overlay::measure_fitted_two_line_width(
+                    label,
+                    base_size,
+                    layout.two_line_font_size,
+                    inner_w,
+                )?;
+                assert!(
+                    measured_w <= inner_w + 1e-3,
+                    "DirectWrite measured width {measured_w:.2} exceeds inner width {inner_w:.2} for {rw}x{rh} ({label:?}, font={:.2})",
+                    layout.two_line_font_size
+                );
+            }
+        }
+
+        // Verify DirectWrite shrink path directly even if an oversized initial font (7.5px) enters at 720p.
+        #[cfg(windows)]
+        {
+            let measured_from_7_5 =
+                super::win_overlay::measure_fitted_two_line_width(long_uncertain, 7.5, 7.5, 33.0)?;
+            assert!(
+                measured_from_7_5 <= 33.0 + 1e-3,
+                "DirectWrite shrunk width {measured_from_7_5:.2} exceeds 33.0px"
+            );
+        }
+
+        // Standard non-slot pill heights (Expedition/Essence/Legend) stay outside slot mode even at 720p.
+        assert!(!is_slot_annotation(17.0, "50 Ex", 0.68));
+        assert!(!is_slot_annotation(24.0, "50 Ex", 0.75));
+        assert!(!is_slot_annotation(34.0, "50 Ex", 1.0));
+        Ok(())
     }
 }

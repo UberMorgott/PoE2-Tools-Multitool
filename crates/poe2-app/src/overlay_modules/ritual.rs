@@ -18,7 +18,7 @@ use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_count_detailed
 
 use crate::overlay_modules::{
     OverlayModule, OverlayScanConfig, build_legend_annotation, decorate_price_badge,
-    decorate_suspect_or_price_badge, format_price_badge,
+    decorate_quote_badge, format_price_badge, resolve_diverging_range_ex,
 };
 
 /// Minimum stack-digit OCR confidence required before [`StackRead::Known`] enforces `1x1`-only DP.
@@ -35,11 +35,24 @@ fn gate_stack_reading(reading: &StackOcrReading) -> StackRead {
 }
 
 /// Prepared Ritual icon templates plus sibling-name metadata for shared-art icons.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct RitualIconBank {
     pub templates: Vec<PreparedIcon>,
     /// Maps `canonical_id` -> sorted display names of distinct items sharing identical icon art.
     pub shared_icon_names: HashMap<String, Vec<String>>,
+    /// `true` iff every `1x1` non-unique market `omen-of-*` icon is loaded into `templates`.
+    /// Defaults to `true` for standalone test banks; set explicitly by `overlay_runtime`.
+    pub omens_complete: bool,
+}
+
+impl Default for RitualIconBank {
+    fn default() -> Self {
+        Self {
+            templates: Vec::new(),
+            shared_icon_names: HashMap::new(),
+            omens_complete: true,
+        }
+    }
 }
 
 /// Single-shot Ritual Favours grid detector, icon matcher, stack reader, and pricer.
@@ -90,6 +103,7 @@ impl RitualModule {
             RitualIconBank {
                 templates,
                 shared_icon_names: HashMap::new(),
+                omens_complete: true,
             },
             show_unknown_badges,
             min_display_ex,
@@ -176,6 +190,7 @@ impl RitualModule {
                 tiled.slot.slot_size(),
                 tiled.stack,
                 tiled.icon_match,
+                &tiled.ambiguous_omen_ids,
             );
         }
 
@@ -214,7 +229,177 @@ struct RitualScanAccumulator<'a> {
     best_known: Option<(usize, f64, String, PriceConfidence)>,
 }
 
+/// Minimum high-value Exalted threshold to emit an ambiguous Omen price-range warning badge.
+const AMBIGUOUS_OMEN_WARNING_MIN_EX: f64 = 30.0;
+/// Minimum `max / min` ratio across ambiguous Omen candidates to trigger a spread warning.
+const AMBIGUOUS_OMEN_SPREAD_RATIO: f64 = 3.0;
+
 impl RitualScanAccumulator<'_> {
+    fn format_single_bound(&self, bound_ex: f64) -> String {
+        format_price_badge(
+            bound_ex,
+            bound_ex,
+            1,
+            self.cfg.display_currency,
+            self.div_rate,
+            self.chaos_rate,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn emit_ambiguous_omen_slot(
+        &mut self,
+        client_rect: Rect,
+        stack_read: StackRead,
+        ambiguous_omen_ids: &[String],
+    ) {
+        let stack_uncertain = stack_read == StackRead::Uncertain;
+        let stack_size = match stack_read {
+            StackRead::Known(n) => n,
+            StackRead::NoDigits | StackRead::Uncertain => 1,
+        };
+        let scale = if stack_uncertain {
+            1.0
+        } else {
+            f64::from(stack_size)
+        };
+
+        let mut min_ex = f64::INFINITY;
+        let mut max_ex = 0.0f64;
+        let mut known_count = 0usize;
+        let mut incomplete = false;
+        let mut candidate_names = Vec::with_capacity(ambiguous_omen_ids.len());
+
+        for cid in ambiguous_omen_ids {
+            let display_name = self
+                .icon_bank
+                .templates
+                .iter()
+                .find(|t| t.canonical_id == *cid)
+                .map_or(cid.as_str(), |t| t.name.as_str());
+            candidate_names.push(display_name.to_owned());
+
+            if self.prices.is_icon_ambiguous(cid) {
+                incomplete = true;
+                continue;
+            }
+            let Some(quote) = self
+                .prices
+                .lookup(cid)
+                .or_else(|| self.prices.lookup(display_name))
+            else {
+                incomplete = true;
+                continue;
+            };
+            match quote.confidence {
+                PriceConfidence::Solid | PriceConfidence::LowVol => {
+                    if quote.chaos_or_exalt_value.is_finite() && quote.chaos_or_exalt_value > 0.0 {
+                        let val = quote.chaos_or_exalt_value * scale;
+                        min_ex = min_ex.min(val);
+                        max_ex = max_ex.max(val);
+                        known_count += 1;
+                    } else {
+                        incomplete = true;
+                    }
+                }
+                PriceConfidence::Suspect => {
+                    // Never trust a Suspect midpoint as a solid bound; accept only an explicit
+                    // conservative diverging `[min, max]` range from the quote.
+                    if let Some((lo, hi)) =
+                        resolve_diverging_range_ex(quote.diverging_range_ex, quote.note.as_deref())
+                    {
+                        min_ex = min_ex.min(lo * scale);
+                        max_ex = max_ex.max(hi * scale);
+                        known_count += 1;
+                    } else {
+                        incomplete = true;
+                    }
+                }
+                PriceConfidence::Unknown => {
+                    incomplete = true;
+                }
+            }
+        }
+
+        let suffix = if stack_uncertain { "×?" } else { "" };
+
+        if incomplete {
+            if known_count > 0
+                && max_ex >= AMBIGUOUS_OMEN_WARNING_MIN_EX
+                && max_ex >= self.cfg.min_display_ex
+            {
+                let max_str = self.format_single_bound(max_ex);
+                let badge_text = format!("⚠ ?\n\u{2013}{max_str}{suffix}");
+                let mut tooltip_lines = vec![
+                    format!("Ambiguous Omen: {}", candidate_names.join(" / ")),
+                    format!("Up to {max_str} (incomplete quotes)"),
+                ];
+                if stack_uncertain {
+                    tooltip_lines.push("Stack count unreadable".to_owned());
+                }
+                self.annotations.push(OverlayAnnotation {
+                    rect: client_rect,
+                    badge_text,
+                    highlight_rank: None,
+                    confidence: PriceConfidence::Suspect,
+                    tooltip_lines,
+                });
+                return;
+            }
+        } else if known_count > 0 && min_ex.is_finite() {
+            let wide_spread = max_ex / min_ex.max(0.5) >= AMBIGUOUS_OMEN_SPREAD_RATIO;
+            let expensive_same_tier = min_ex >= AMBIGUOUS_OMEN_WARNING_MIN_EX;
+            if max_ex >= AMBIGUOUS_OMEN_WARNING_MIN_EX
+                && max_ex >= self.cfg.min_display_ex
+                && (wide_spread || expensive_same_tier)
+            {
+                let min_str = self.format_single_bound(min_ex);
+                let max_str = self.format_single_bound(max_ex);
+                let badge_text = format!("⚠ {min_str}\n\u{2013}{max_str}{suffix}");
+                let mut tooltip_lines = vec![
+                    format!("Ambiguous Omen: {}", candidate_names.join(" / ")),
+                    format!("Range: {min_str} \u{2013} {max_str}"),
+                ];
+                if stack_uncertain {
+                    tooltip_lines.push("Stack count unreadable".to_owned());
+                }
+                self.annotations.push(OverlayAnnotation {
+                    rect: client_rect,
+                    badge_text,
+                    highlight_rank: None,
+                    confidence: PriceConfidence::Suspect,
+                    tooltip_lines,
+                });
+                return;
+            }
+        }
+
+        if self.cfg.show_unknown_badges {
+            self.annotations.push(OverlayAnnotation {
+                rect: client_rect,
+                badge_text: "?".to_owned(),
+                highlight_rank: None,
+                confidence: PriceConfidence::Unknown,
+                tooltip_lines: vec![format!("Ambiguous Omen: {}", candidate_names.join(" / "))],
+            });
+        }
+    }
+
+    fn emit_incomplete_omen_cache_warning(&mut self, client_rect: Rect, matched_label: &str) {
+        self.annotations.push(OverlayAnnotation {
+            rect: client_rect,
+            badge_text: "⚠ ?".to_owned(),
+            highlight_rank: None,
+            confidence: PriceConfidence::Suspect,
+            tooltip_lines: vec![
+                format!("Omen candidate ({matched_label})"),
+                "Omen icon cache is still loading — hiding single-Omen price to prevent misidentification"
+                    .to_owned(),
+            ],
+        });
+    }
+
     #[allow(clippy::too_many_lines)]
     fn emit_slot(
         &mut self,
@@ -222,12 +407,40 @@ impl RitualScanAccumulator<'_> {
         slot_size: ItemSlotSize,
         stack_read: StackRead,
         matched: Option<IconMatch>,
+        ambiguous_omen_ids: &[String],
     ) {
+        if !ambiguous_omen_ids.is_empty() {
+            if !self.icon_bank.omens_complete {
+                self.emit_incomplete_omen_cache_warning(
+                    client_rect,
+                    &ambiguous_omen_ids.join(" / "),
+                );
+                return;
+            }
+            self.emit_ambiguous_omen_slot(client_rect, stack_read, ambiguous_omen_ids);
+            return;
+        }
         let stack_uncertain = stack_read == StackRead::Uncertain;
         let stack_size = match stack_read {
             StackRead::Known(n) => n,
             StackRead::NoDigits | StackRead::Uncertain => 1,
         };
+
+        // Guard against partial Omen icon cache: if any market Omen template is not loaded yet,
+        // an unloaded high-value Omen (e.g. Sinistral Erasure) can false-match a cheap loaded Omen.
+        if !self.icon_bank.omens_complete
+            && slot_size == ItemSlotSize::ONE_BY_ONE
+            && let Some(icon) = &matched
+            && icon.canonical_id.starts_with("omen-of-")
+            && !self
+                .icon_bank
+                .templates
+                .iter()
+                .any(|t| t.canonical_id == icon.canonical_id && t.is_unique)
+        {
+            self.emit_incomplete_omen_cache_warning(client_rect, &icon.name);
+            return;
+        }
 
         if let Some(icon) = &matched
             && (icon.icon_ambiguous || self.prices.is_icon_ambiguous(&icon.canonical_id))
@@ -292,9 +505,10 @@ impl RitualScanAccumulator<'_> {
                 self.chaos_rate,
                 !stack_uncertain,
             );
-            let mut badge_text = decorate_suspect_or_price_badge(
+            let mut badge_text = decorate_quote_badge(
                 &raw_price,
                 effective_confidence,
+                quote.diverging_range_ex,
                 quote.note.as_deref(),
                 stack_size,
                 self.cfg,
@@ -399,7 +613,10 @@ pub fn prepare_icons_from_paths(
             continue;
         };
         if let Some(icon) = PreparedIcon::prepare(&template) {
-            prepared.push(icon.with_icon_ambiguous(entry.icon_ambiguous));
+            prepared.push(
+                icon.with_icon_ambiguous(entry.icon_ambiguous)
+                    .with_is_unique(entry.is_unique),
+            );
         }
     }
     prepared
@@ -430,8 +647,8 @@ mod tests {
     use poe2_market::LivePriceBook;
     use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
     use poe2_vision::ritual::{
-        IconMatchConfig, IconTemplate, PreparedIcon, VisualConfidence, analyze_ritual_grid,
-        detect_occupied_slots, locate_ritual_grid, match_slot_icon,
+        IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, VisualConfidence,
+        analyze_ritual_grid, detect_occupied_slots, locate_ritual_grid, match_slot_icon,
         segment_and_match_ritual_slots_with_analysis,
     };
     use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_status};
@@ -484,6 +701,7 @@ mod tests {
             confidence,
             sources: vec!["mock".to_owned()],
             note: None,
+            diverging_range_ex: None,
         }
     }
 
@@ -823,6 +1041,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ritual_uncertain_stack_excluded_from_best() {
         let frame = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
         let (_view, mut norm) = normalize_to_1440(&frame);
@@ -888,6 +1107,7 @@ mod tests {
         let icon_bank = RitualIconBank {
             templates,
             shared_icon_names: std::collections::HashMap::new(),
+            omens_complete: true,
         };
         let (annotations, _) = RitualModule::default().analyze_with_config(
             &norm,
@@ -1116,6 +1336,7 @@ mod tests {
         let icon_bank = RitualIconBank {
             templates,
             shared_icon_names: collect_shared_icon_names(&book),
+            omens_complete: true,
         };
         let annotations = RitualModule::with_icon_bank(icon_bank, true, 0.0).analyze(&frame, &book);
 
@@ -1749,5 +1970,403 @@ mod tests {
                     .is_some_and(|m| m.canonical_id == "waveshaper-2x3")),
             "low-confidence 0.53 Known(1) must downgrade to Uncertain and allow 2x3 match: {tiled:?}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ambiguous_omen_price_range_warning_badges_and_best_exclusion() {
+        use super::RitualScanAccumulator;
+
+        let slot_rect = Rect {
+            x: 410,
+            y: 355,
+            width: 70,
+            height: 70,
+        };
+        let other_rect = Rect {
+            x: 480,
+            y: 355,
+            width: 70,
+            height: 70,
+        };
+        let icon_bank = RitualIconBank::default();
+
+        // 1. Mixed-unit wide spread: 0.6 Ex vs 2.8 Div (div_rate = 100 Ex), show_unknown_badges=false
+        // -> must emit "⚠ 0.6 Ex\n–2.8 Div", Suspect confidence, highlight_rank None, excluded from best_known!
+        let book_mixed = build_test_book(
+            &[
+                (
+                    "omen-of-sinistral-exaltation",
+                    "Omen of Sinistral Exaltation",
+                    0.6,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "omen-of-sinistral-erasure",
+                    "Omen of Sinistral Erasure",
+                    280.0,
+                    PriceConfidence::Solid,
+                ),
+                ("solid-orb", "Solid Orb", 40.0, PriceConfidence::Solid),
+            ],
+            100.0,
+        );
+        let cfg_hide_unknown = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: false,
+            show_legend: false,
+            min_display_ex: 1.0,
+        };
+        let mut acc = RitualScanAccumulator {
+            prices: &book_mixed,
+            icon_bank: &icon_bank,
+            cfg: cfg_hide_unknown,
+            div_rate: book_mixed.divine_rate_ex(),
+            chaos_rate: book_mixed.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        let ambig_ids = vec![
+            "omen-of-sinistral-erasure".to_owned(),
+            "omen-of-sinistral-exaltation".to_owned(),
+        ];
+        acc.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &ambig_ids,
+        );
+        acc.emit_slot(
+            other_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            Some(IconMatch {
+                canonical_id: "solid-orb".to_owned(),
+                name: "Solid Orb".to_owned(),
+                score: 0.92,
+                runner_up_margin: 0.25,
+                effective_margin: 0.25,
+                visual_confidence: VisualConfidence::High,
+                icon_ambiguous: false,
+            }),
+            &[],
+        );
+        assert_eq!(acc.annotations.len(), 2);
+        assert_eq!(acc.annotations[0].badge_text, "⚠ 0.6 Ex\n\u{2013}2.8 Div");
+        assert_eq!(acc.annotations[0].confidence, PriceConfidence::Suspect);
+        assert_eq!(acc.annotations[0].highlight_rank, None);
+        // best_known must be index 1 (Solid Orb, 40 Ex), NEVER the ambiguous 2.8 Div Omen!
+        assert_eq!(acc.best_known.as_ref().map(|b| b.0), Some(1));
+
+        // 2. Same-tier expensive Divine twins (3.2 Div vs 3.3 Div, ratio < 3.0, min_ex >= 30.0)
+        // -> emits "⚠ 3.2 Div\n–3.3 Div" with Suspect confidence, never mislabeled or hidden.
+        let book_same_tier = build_test_book(
+            &[
+                (
+                    "omen-of-sinistral-annulment",
+                    "Omen of Sinistral Annulment",
+                    320.0,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "omen-of-sinistral-erasure",
+                    "Omen of Sinistral Erasure",
+                    330.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            100.0,
+        );
+        let mut acc_same = RitualScanAccumulator {
+            prices: &book_same_tier,
+            icon_bank: &icon_bank,
+            cfg: cfg_hide_unknown,
+            div_rate: book_same_tier.divine_rate_ex(),
+            chaos_rate: book_same_tier.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_same.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &[
+                "omen-of-sinistral-annulment".to_owned(),
+                "omen-of-sinistral-erasure".to_owned(),
+            ],
+        );
+        assert_eq!(acc_same.annotations.len(), 1);
+        assert_eq!(
+            acc_same.annotations[0].badge_text,
+            "⚠ 3.2 Div\n\u{2013}3.3 Div"
+        );
+        assert_eq!(acc_same.annotations[0].confidence, PriceConfidence::Suspect);
+        assert!(acc_same.best_known.is_none());
+
+        // 3. Cheap twins fallback (< 30.0 Ex): emits "?" when show_unknown_badges=true, hides when false.
+        let book_cheap = build_test_book(
+            &[
+                (
+                    "omen-of-cheap-a",
+                    "Omen Cheap A",
+                    1.0,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "omen-of-cheap-b",
+                    "Omen Cheap B",
+                    8.0,
+                    PriceConfidence::Solid,
+                ),
+            ],
+            100.0,
+        );
+        let cfg_show_unknown = OverlayScanConfig {
+            show_unknown_badges: true,
+            ..cfg_hide_unknown
+        };
+        let mut acc_cheap_show = RitualScanAccumulator {
+            prices: &book_cheap,
+            icon_bank: &icon_bank,
+            cfg: cfg_show_unknown,
+            div_rate: book_cheap.divine_rate_ex(),
+            chaos_rate: book_cheap.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_cheap_show.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &["omen-of-cheap-a".to_owned(), "omen-of-cheap-b".to_owned()],
+        );
+        assert_eq!(acc_cheap_show.annotations.len(), 1);
+        assert_eq!(acc_cheap_show.annotations[0].badge_text, "?");
+        assert_eq!(
+            acc_cheap_show.annotations[0].confidence,
+            PriceConfidence::Unknown
+        );
+
+        let mut acc_cheap_hide = RitualScanAccumulator {
+            prices: &book_cheap,
+            icon_bank: &icon_bank,
+            cfg: cfg_hide_unknown,
+            div_rate: book_cheap.divine_rate_ex(),
+            chaos_rate: book_cheap.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_cheap_hide.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &["omen-of-cheap-a".to_owned(), "omen-of-cheap-b".to_owned()],
+        );
+        assert_eq!(acc_cheap_hide.annotations.len(), 0);
+
+        // 4. Incomplete-quote high-value twin (one missing / one Suspect without range + one 2.8 Div Solid)
+        // -> emits "⚠ ?\n–2.8 Div" instead of hiding, and NEVER trusts Suspect midpoint without range!
+        let book_incomplete = build_test_book(
+            &[
+                (
+                    "omen-of-erasure",
+                    "Omen of Erasure",
+                    280.0,
+                    PriceConfidence::Solid,
+                ),
+                (
+                    "omen-of-suspect-no-range",
+                    "Omen Suspect",
+                    500.0,
+                    PriceConfidence::Suspect,
+                ),
+                ("omen-of-cheap", "Omen Cheap", 1.0, PriceConfidence::Solid),
+            ],
+            100.0,
+        );
+        let mut acc_inc = RitualScanAccumulator {
+            prices: &book_incomplete,
+            icon_bank: &icon_bank,
+            cfg: cfg_hide_unknown,
+            div_rate: book_incomplete.divine_rate_ex(),
+            chaos_rate: book_incomplete.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_inc.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::Uncertain,
+            None,
+            &[
+                "omen-of-erasure".to_owned(),
+                "omen-of-missing-quote".to_owned(),
+            ],
+        );
+        assert_eq!(acc_inc.annotations.len(), 1);
+        assert_eq!(acc_inc.annotations[0].badge_text, "⚠ ?\n\u{2013}2.8 Div×?");
+        assert_eq!(acc_inc.annotations[0].confidence, PriceConfidence::Suspect);
+
+        // Suspect quote without a diverging range must NOT trigger a 500 Ex warning via its midpoint.
+        let mut acc_suspect_mid = RitualScanAccumulator {
+            prices: &book_incomplete,
+            icon_bank: &icon_bank,
+            cfg: cfg_show_unknown,
+            div_rate: book_incomplete.divine_rate_ex(),
+            chaos_rate: book_incomplete.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_suspect_mid.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &[
+                "omen-of-cheap".to_owned(),
+                "omen-of-suspect-no-range".to_owned(),
+            ],
+        );
+        assert_eq!(acc_suspect_mid.annotations.len(), 1);
+        assert_eq!(acc_suspect_mid.annotations[0].badge_text, "?");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn partial_omen_cache_guards_single_omen_match_and_allows_when_complete() {
+        use super::RitualScanAccumulator;
+
+        let slot_rect = Rect {
+            x: 410,
+            y: 355,
+            width: 70,
+            height: 70,
+        };
+        let other_rect = Rect {
+            x: 480,
+            y: 355,
+            width: 70,
+            height: 70,
+        };
+        let book = build_test_book(
+            &[
+                (
+                    "omen-of-resurgence",
+                    "Omen of Resurgence",
+                    5.48,
+                    PriceConfidence::Solid,
+                ),
+                ("divine", "Divine Orb", 150.0, PriceConfidence::Solid),
+            ],
+            150.0,
+        );
+        let resurgence_match = IconMatch {
+            canonical_id: "omen-of-resurgence".to_owned(),
+            name: "Omen of Resurgence".to_owned(),
+            score: 0.910,
+            runner_up_margin: 0.104,
+            effective_margin: 0.104,
+            visual_confidence: VisualConfidence::High,
+            icon_ambiguous: false,
+        };
+        let divine_match = IconMatch {
+            canonical_id: "divine".to_owned(),
+            name: "Divine Orb".to_owned(),
+            score: 0.94,
+            runner_up_margin: 0.20,
+            effective_margin: 0.20,
+            visual_confidence: VisualConfidence::High,
+            icon_ambiguous: false,
+        };
+        let cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: false,
+            show_legend: false,
+            min_display_ex: 1.0,
+        };
+
+        // 1. With omens_complete = false: matched omen-of-resurgence MUST emit "⚠ ?" (Suspect),
+        //    never "5.5 Ex", never compete for best_known, even when show_unknown_badges = false.
+        let incomplete_bank = RitualIconBank {
+            omens_complete: false,
+            ..RitualIconBank::default()
+        };
+        let mut acc_incomplete = RitualScanAccumulator {
+            prices: &book,
+            icon_bank: &incomplete_bank,
+            cfg,
+            div_rate: book.divine_rate_ex(),
+            chaos_rate: book.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_incomplete.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            Some(resurgence_match.clone()),
+            &[],
+        );
+        assert_eq!(acc_incomplete.annotations.len(), 1);
+        assert_eq!(acc_incomplete.annotations[0].badge_text, "⚠ ?");
+        assert_eq!(
+            acc_incomplete.annotations[0].confidence,
+            PriceConfidence::Suspect
+        );
+        assert_eq!(acc_incomplete.annotations[0].highlight_rank, None);
+        assert!(
+            acc_incomplete.annotations[0]
+                .tooltip_lines
+                .iter()
+                .any(|l| l.contains("loading"))
+        );
+        assert!(acc_incomplete.best_known.is_none());
+
+        // Non-omen items still price normally and win best_known while Omens are loading.
+        acc_incomplete.emit_slot(
+            other_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            Some(divine_match),
+            &[],
+        );
+        assert_eq!(acc_incomplete.annotations.len(), 2);
+        assert_eq!(acc_incomplete.annotations[1].badge_text, "1 Div");
+        assert_eq!(acc_incomplete.best_known.as_ref().map(|b| b.0), Some(1));
+
+        // 2. With omens_complete = true: matched omen-of-resurgence prices normally and joins best_known.
+        let complete_bank = RitualIconBank {
+            omens_complete: true,
+            ..RitualIconBank::default()
+        };
+        let mut acc_complete = RitualScanAccumulator {
+            prices: &book,
+            icon_bank: &complete_bank,
+            cfg,
+            div_rate: book.divine_rate_ex(),
+            chaos_rate: book.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_complete.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            Some(resurgence_match),
+            &[],
+        );
+        assert_eq!(acc_complete.annotations.len(), 1);
+        assert_eq!(acc_complete.annotations[0].badge_text, "5.5 Ex");
+        assert_eq!(
+            acc_complete.annotations[0].confidence,
+            PriceConfidence::Solid
+        );
+        assert_eq!(acc_complete.best_known.as_ref().map(|b| b.0), Some(0));
     }
 }

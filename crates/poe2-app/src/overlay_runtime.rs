@@ -8,11 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use poe2_core::{CatalogIconEntry, FrameSnapshot, OverlayAnnotation, PriceBook as _, Rect};
+use poe2_core::{
+    CatalogIconEntry, FrameSnapshot, ItemSlotSize, OverlayAnnotation, PriceBook as _, Rect,
+};
 use poe2_market::{
     ConsensusConfig, DEFAULT_CACHE_TTL, IconCache, LivePriceBook, fetch_active_leagues,
     fetch_live_price_book_with_ttl, validate_cdn_image_url,
 };
+use poe2_vision::ritual::PreparedIcon;
 
 use crate::overlay_modules::OverlayScanConfig;
 use crate::overlay_modules::essence::EssenceModule;
@@ -395,6 +398,7 @@ impl OverlayRuntime {
         }
 
         let priority_icons = select_priority_icons(&new_book);
+        let expected_omen_ids = collect_market_omen_ids(&new_book);
         let shared_icon_names = collect_shared_icon_names(&new_book);
         let book_league = new_book.league.clone();
 
@@ -415,9 +419,11 @@ impl OverlayRuntime {
         .await
         .unwrap_or_default();
 
+        let initial_omens_complete = are_omen_ids_complete(&expected_omen_ids, &templates);
         let initial_bank = RitualIconBank {
             templates: templates.clone(),
             shared_icon_names: shared_icon_names.clone(),
+            omens_complete: initial_omens_complete,
         };
         if !self.commit_if_current_for_league(
             expected_epoch,
@@ -464,9 +470,11 @@ impl OverlayRuntime {
                 .unwrap_or_default();
                 if !new_templates.is_empty() {
                     templates.extend(new_templates);
+                    let omens_complete = are_omen_ids_complete(&expected_omen_ids, &templates);
                     let updated_bank = RitualIconBank {
                         templates: templates.clone(),
                         shared_icon_names: shared_icon_names.clone(),
+                        omens_complete,
                     };
                     if !self.commit_icons_if_current_for_league(
                         expected_epoch,
@@ -620,27 +628,82 @@ impl OverlayRuntime {
     }
 }
 
+/// Returns `true` when a catalog entry is a `1x1` non-unique Ritual Omen (`omen-of-*`).
+#[inline]
+fn is_market_omen_icon(entry: &CatalogIconEntry) -> bool {
+    entry.slot_size == ItemSlotSize::ONE_BY_ONE
+        && !entry.is_unique
+        && entry.canonical_id.starts_with("omen-of-")
+}
+
+/// Collects all `1x1` non-unique market Ritual Omen (`omen-of-*`) canonical IDs in `book` BEFORE
+/// icon URL validation/filtering so any market Omen lacking a valid CDN URL still prevents
+/// `omens_complete` from becoming `true`.
+#[must_use]
+pub fn collect_market_omen_ids(book: &LivePriceBook) -> HashSet<String> {
+    let excluded: HashSet<&str> = book
+        .icons
+        .iter()
+        .filter(|entry| entry.is_unique || entry.slot_size != ItemSlotSize::ONE_BY_ONE)
+        .map(|entry| entry.canonical_id.as_str())
+        .collect();
+    let mut expected: HashSet<String> = book
+        .quotes
+        .keys()
+        .filter(|id| id.starts_with("omen-of-") && !excluded.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for entry in &book.icons {
+        if is_market_omen_icon(entry) {
+            expected.insert(entry.canonical_id.clone());
+        }
+    }
+    expected
+}
+
+fn are_omen_ids_complete(expected_omen_ids: &HashSet<String>, templates: &[PreparedIcon]) -> bool {
+    let loaded_omen_ids: HashSet<&str> = templates
+        .iter()
+        .filter(|t| t.is_omen_template())
+        .map(|t| t.canonical_id.as_str())
+        .collect();
+    expected_omen_ids
+        .iter()
+        .all(|id| loaded_omen_ids.contains(id.as_str()))
+}
+
+/// Returns `true` iff every `1x1` non-unique market Ritual Omen (`omen-of-*`) in `book` — checked
+/// across all market quotes/entries BEFORE icon URL filtering — is loaded into `templates`.
+#[must_use]
+pub fn are_omens_complete(book: &LivePriceBook, templates: &[PreparedIcon]) -> bool {
+    let expected = collect_market_omen_ids(book);
+    are_omen_ids_complete(&expected, templates)
+}
+
 /// Priority tier for Ritual icon syncing (lower tier downloads first).
 fn icon_priority_tier(entry: &CatalogIconEntry) -> u8 {
-    if PRIMARY_CORE_CATEGORIES
-        .iter()
-        .any(|cat| entry.category.eq_ignore_ascii_case(cat))
-    {
+    if is_market_omen_icon(entry) {
         0
-    } else if SECONDARY_EXCHANGE_CATEGORIES
+    } else if PRIMARY_CORE_CATEGORIES
         .iter()
         .any(|cat| entry.category.eq_ignore_ascii_case(cat))
     {
         1
-    } else if entry.is_unique || entry.category.starts_with("Unique") {
+    } else if SECONDARY_EXCHANGE_CATEGORIES
+        .iter()
+        .any(|cat| entry.category.eq_ignore_ascii_case(cat))
+    {
         2
-    } else {
+    } else if entry.is_unique || entry.category.starts_with("Unique") {
         3
+    } else {
+        4
     }
 }
 
 /// Selects ALL catalog entries with valid CDN URLs ordered for progressive staged syncing:
-/// 1. `Currency` & `Ritual` first (so all common currencies + omens land in batch 1)
+/// 0. ALL `1x1` non-unique `omen-of-*` Ritual Omens FIRST (so every Omen lands in batch 1)
+/// 1. `Currency` & remaining `Ritual` items (so all common currencies land in batch 1)
 /// 2. Core exchange categories (`Runes`, `Essences`, `Delirium`, `Breach`, `Expedition`,
 ///    `SoulCores`, `Fragments`, `Waystones`, `Tablets`, `PrecursorTablets`, `Abyss`)
 /// 3. `Uniques`
@@ -690,20 +753,25 @@ pub fn collect_shared_icon_names(book: &LivePriceBook) -> HashMap<String, Vec<St
 #[must_use]
 pub fn load_cached_icons_offline(book: &LivePriceBook, cache_dir: &Path) -> RitualIconBank {
     let shared_icon_names = collect_shared_icon_names(book);
+    let priority = select_priority_icons(book);
     let Ok(icon_cache) = IconCache::with_spacing(cache_dir, Duration::ZERO) else {
+        let omens_complete = are_omens_complete(book, &[]);
         return RitualIconBank {
             templates: Vec::new(),
             shared_icon_names,
+            omens_complete,
         };
     };
-    let priority = select_priority_icons(book);
     let existing: Vec<(String, PathBuf)> = icon_cache
         .load_cached_icons_offline(&priority)
         .into_iter()
         .collect();
+    let templates = prepare_icons_from_paths(&priority, &existing);
+    let omens_complete = are_omens_complete(book, &templates);
     RitualIconBank {
-        templates: prepare_icons_from_paths(&priority, &existing),
+        templates,
         shared_icon_names,
+        omens_complete,
     }
 }
 
@@ -717,7 +785,7 @@ mod tests {
     use poe2_core::{CatalogIconEntry, FrameSnapshot, ItemSlotSize, PriceConfidence, PriceQuote};
     use poe2_market::LivePriceBook;
 
-    use super::{MAX_SYNC_ICONS, OverlayRuntime, select_priority_icons};
+    use super::{MAX_SYNC_ICONS, OverlayRuntime, are_omens_complete, select_priority_icons};
     use crate::overlay_modules::ritual::RitualIconBank;
     use crate::settings::MultitoolSettings;
 
@@ -738,6 +806,7 @@ mod tests {
                 confidence: PriceConfidence::Solid,
                 sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
                 note: None,
+                diverging_range_ex: None,
             },
         );
         names.insert("divine".to_owned(), "Divine Orb".to_owned());
@@ -819,6 +888,7 @@ mod tests {
                     confidence: PriceConfidence::Solid,
                     sources: vec!["poe.ninja".to_owned()],
                     note: None,
+                    diverging_range_ex: None,
                 },
             );
             names.insert(id.clone(), format!("Unique {i}"));
@@ -842,6 +912,7 @@ mod tests {
                     confidence: PriceConfidence::Solid,
                     sources: vec!["poe.ninja".to_owned()],
                     note: None,
+                    diverging_range_ex: None,
                 },
             );
             names.insert(id.clone(), format!("Omen {i}"));
@@ -868,6 +939,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn select_priority_icons_keeps_all_valid_categories_and_common_currencies_first() {
         let mut quotes = BTreeMap::new();
         let mut names = BTreeMap::new();
@@ -884,6 +956,7 @@ mod tests {
                     confidence: PriceConfidence::Solid,
                     sources: vec!["poe.ninja".to_owned()],
                     note: None,
+                    diverging_range_ex: None,
                 },
             );
             names.insert(id.clone(), format!("Rune {i}"));
@@ -915,6 +988,7 @@ mod tests {
                     confidence: PriceConfidence::Solid,
                     sources: vec!["poe.ninja".to_owned()],
                     note: None,
+                    diverging_range_ex: None,
                 },
             );
             names.insert(id.to_owned(), name.to_owned());
@@ -1022,5 +1096,202 @@ mod tests {
             8
         );
         assert!(res.annotations.iter().all(|a| a.highlight_rank.is_none()));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn select_priority_icons_puts_all_omens_first_and_tracks_omens_complete() {
+        use poe2_vision::ritual::{IconTemplate, PreparedIcon};
+
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut icons = Vec::new();
+
+        // Expensive Currency (Mirror at 50_000 Ex) must still sort AFTER cheap 0.5 Ex Omens!
+        quotes.insert(
+            "mirror".to_owned(),
+            PriceQuote {
+                chaos_or_exalt_value: 50_000.0,
+                divine_value: Some(200.0),
+                confidence: PriceConfidence::Solid,
+                sources: vec!["poe.ninja".to_owned()],
+                note: None,
+                diverging_range_ex: None,
+            },
+        );
+        names.insert("mirror".to_owned(), "Mirror of Kalandra".to_owned());
+        icons.push(CatalogIconEntry {
+            canonical_id: "mirror".to_owned(),
+            name: "Mirror of Kalandra".to_owned(),
+            category: "Currency".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image_url: "https://web.poecdn.com/gen/image/cur/mirror.png".to_owned(),
+            is_unique: false,
+            icon_ambiguous: false,
+        });
+
+        for (id, name, price) in [
+            ("omen-of-resurgence", "Omen of Resurgence", 5.48),
+            (
+                "omen-of-sinistral-erasure",
+                "Omen of Sinistral Erasure",
+                908.0,
+            ),
+            ("omen-of-cheap-test", "Omen of Cheap Test", 0.2),
+        ] {
+            quotes.insert(
+                id.to_owned(),
+                PriceQuote {
+                    chaos_or_exalt_value: price,
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned()],
+                    note: None,
+                    diverging_range_ex: None,
+                },
+            );
+            names.insert(id.to_owned(), name.to_owned());
+            icons.push(CatalogIconEntry {
+                canonical_id: id.to_owned(),
+                name: name.to_owned(),
+                category: "Ritual".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image_url: format!("https://web.poecdn.com/gen/image/omen/{id}.png"),
+                is_unique: false,
+                icon_ambiguous: false,
+            });
+        }
+
+        let book = LivePriceBook::new("TestLeague", now_unix_secs(), 150.0, quotes, names, icons);
+        let priority = select_priority_icons(&book);
+        let top3: Vec<&str> = priority
+            .iter()
+            .take(3)
+            .map(|e| e.canonical_id.as_str())
+            .collect();
+        assert_eq!(
+            top3,
+            vec![
+                "omen-of-sinistral-erasure",
+                "omen-of-resurgence",
+                "omen-of-cheap-test",
+            ]
+        );
+        assert_eq!(priority[3].canonical_id, "mirror");
+
+        let mk_tmpl = |id: &str| {
+            let mut rgba = vec![0u8; 32 * 32 * 4];
+            for y in 4..28 {
+                for x in 4..28 {
+                    let off = (y * 32 + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[
+                        u8::try_from((x * 7) % 255).unwrap(),
+                        u8::try_from((y * 9) % 255).unwrap(),
+                        180,
+                        255,
+                    ]);
+                }
+            }
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: FrameSnapshot {
+                    width: 32,
+                    height: 32,
+                    rgba,
+                },
+            })
+            .expect("prepare template")
+        };
+
+        // Missing one Omen -> omens_complete = false.
+        let partial = vec![mk_tmpl("omen-of-resurgence"), mk_tmpl("omen-of-cheap-test")];
+        assert!(!are_omens_complete(&book, &partial));
+
+        // All 3 market Omens loaded -> omens_complete = true.
+        let mut full = partial;
+        full.push(mk_tmpl("omen-of-sinistral-erasure"));
+        assert!(are_omens_complete(&book, &full));
+    }
+
+    #[test]
+    fn are_omens_complete_returns_false_when_market_omen_lacks_icon_url() {
+        use poe2_market::{ConsensusConfig, FeedItem, build_live_price_book};
+        use poe2_vision::ritual::{IconTemplate, PreparedIcon};
+
+        let now = now_unix_secs();
+        let items = vec![
+            FeedItem {
+                source: "poe.ninja".to_owned(),
+                canonical_id: "omen-of-resurgence".to_owned(),
+                name: "Omen of Resurgence".to_owned(),
+                category: "Ritual".to_owned(),
+                price_ex: 6.0,
+                volume: 500,
+                image_url: Some("https://web.poecdn.com/gen/image/omen/resurgence.png".to_owned()),
+                slot_cols: 1,
+                slot_rows: 1,
+                is_unique: false,
+                base_item_type_id: None,
+                max_age_secs: None,
+                observed_at_unix: Some(now),
+            },
+            // Present in market quotes WITHOUT an icon URL -> dropped from `book.icons` and
+            // `select_priority_icons(&book)`, yet MUST keep `are_omens_complete` false.
+            FeedItem {
+                source: "poe.ninja".to_owned(),
+                canonical_id: "omen-of-sinistral-erasure".to_owned(),
+                name: "Omen of Sinistral Erasure".to_owned(),
+                category: "Ritual".to_owned(),
+                price_ex: 924.0,
+                volume: 500,
+                image_url: None,
+                slot_cols: 1,
+                slot_rows: 1,
+                is_unique: false,
+                base_item_type_id: None,
+                max_age_secs: None,
+                observed_at_unix: Some(now),
+            },
+        ];
+        let book = build_live_price_book(
+            "TestLeague",
+            now,
+            now,
+            150.0,
+            &items,
+            &ConsensusConfig::default(),
+        );
+        let priority = select_priority_icons(&book);
+        assert_eq!(priority.len(), 1);
+        assert_eq!(priority[0].canonical_id, "omen-of-resurgence");
+        assert!(book.quotes.contains_key("omen-of-sinistral-erasure"));
+
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 4..28 {
+            for x in 4..28 {
+                let off = (y * 32 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[
+                    u8::try_from((x * 7) % 255).unwrap(),
+                    u8::try_from((y * 9) % 255).unwrap(),
+                    180,
+                    255,
+                ]);
+            }
+        }
+        let resurgence_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "omen-of-resurgence".to_owned(),
+            name: "Omen of Resurgence".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: FrameSnapshot {
+                width: 32,
+                height: 32,
+                rgba,
+            },
+        })
+        .expect("prepare resurgence template");
+
+        assert!(!are_omens_complete(&book, &[resurgence_tmpl]));
     }
 }

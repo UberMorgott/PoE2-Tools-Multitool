@@ -169,25 +169,65 @@ pub fn evaluate_consensus(samples: &[SourceSample], config: &ConsensusConfig) ->
                 "illiquid (<min turnover): {effective_turnover_ex:.0} ex turnover across {} source(s)",
                 fresh.len()
             )),
+            diverging_range_ex: None,
         };
     }
 
     let confirming_sources = count_confirming_sources(&fresh, config);
+    let (confidence, note, diverging_range_ex) = classify_consensus_confidence(
+        &fresh,
+        config,
+        min_price,
+        max_price,
+        divergence,
+        diverging,
+        ggg_self_solid,
+        ggg_max_ratio,
+        confirming_sources,
+        effective_volume,
+        effective_turnover_ex,
+    );
 
-    let (confidence, note) = if ggg_self_solid && ggg_max_ratio > 2.5 {
+    PriceQuote {
+        chaos_or_exalt_value: consensus_price,
+        divine_value: to_divine(consensus_price),
+        confidence,
+        sources,
+        note,
+        diverging_range_ex,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_consensus_confidence(
+    fresh: &[&SourceSample],
+    config: &ConsensusConfig,
+    min_price: f64,
+    max_price: f64,
+    divergence: f64,
+    diverging: bool,
+    ggg_self_solid: bool,
+    ggg_max_ratio: f64,
+    confirming_sources: usize,
+    effective_volume: u64,
+    effective_turnover_ex: f64,
+) -> (PriceConfidence, Option<String>, Option<(f64, f64)>) {
+    if ggg_self_solid && ggg_max_ratio > 2.5 {
         (
             PriceConfidence::LowVol,
             Some(format!(
                 "ggg-cx primary; {}",
-                format_diverging_note(&fresh, min_price, max_price, ggg_max_ratio)
+                format_diverging_note(fresh, min_price, max_price, ggg_max_ratio)
             )),
+            Some((min_price, max_price)),
         )
     } else if !ggg_self_solid && diverging {
         (
             PriceConfidence::Suspect,
             Some(format_diverging_note(
-                &fresh, min_price, max_price, divergence,
+                fresh, min_price, max_price, divergence,
             )),
+            Some((min_price, max_price)),
         )
     } else if confirming_sources < config.min_solid_sources
         || effective_volume < u64::from(config.min_solid_volume)
@@ -199,17 +239,10 @@ pub fn evaluate_consensus(samples: &[SourceSample], config: &ConsensusConfig) ->
                 "thin market: {confirming_sources}/{} liquid source(s), volume {effective_volume}, turnover {effective_turnover_ex:.0} ex",
                 fresh.len()
             )),
+            None,
         )
     } else {
-        (PriceConfidence::Solid, None)
-    };
-
-    PriceQuote {
-        chaos_or_exalt_value: consensus_price,
-        divine_value: to_divine(consensus_price),
-        confidence,
-        sources,
-        note,
+        (PriceConfidence::Solid, None, None)
     }
 }
 
@@ -387,6 +420,7 @@ fn unknown_quote(sources: Vec<String>, note: String) -> PriceQuote {
         confidence: PriceConfidence::Unknown,
         sources,
         note: Some(note),
+        diverging_range_ex: None,
     }
 }
 
@@ -634,12 +668,34 @@ mod tests {
         assert_eq!(quote.confidence, PriceConfidence::Suspect);
         // Diverging feeds fall back to unweighted median (65.0) rather than letting one feed win.
         assert!((quote.chaos_or_exalt_value - 65.0).abs() < 1e-9);
+        assert_eq!(quote.diverging_range_ex, Some((40.0, 90.0)));
         assert!(
             quote
                 .note
                 .as_deref()
                 .is_some_and(|n| n.contains("divergence"))
         );
+
+        // Unrounded diverging_range_ex preserves exact fractional bounds even when note rounds to 1 decimal.
+        let fractional = [
+            sample("poe.ninja", 1.04, 150, 90),
+            sample("poe2scout", 4.04, 150, 90),
+        ];
+        let frac_quote = evaluate_consensus(&fractional, &config);
+        assert_eq!(frac_quote.confidence, PriceConfidence::Suspect);
+        assert_eq!(frac_quote.diverging_range_ex, Some((1.04, 4.04)));
+        assert!(
+            frac_quote
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("1.0\u{2013}4.0 Ex"))
+        );
+
+        // Legacy cached JSON without `diverging_range_ex` still deserializes cleanly with `None`.
+        let legacy = r#"{"chaos_or_exalt_value":2.5,"divine_value":null,"confidence":"Suspect","sources":["poe.ninja"],"note":"diverging: 1.0–4.0 Ex"}"#;
+        let parsed: PriceQuote = serde_json::from_str(legacy).expect("legacy JSON");
+        assert_eq!(parsed.confidence, PriceConfidence::Suspect);
+        assert_eq!(parsed.diverging_range_ex, None);
     }
 
     #[test]

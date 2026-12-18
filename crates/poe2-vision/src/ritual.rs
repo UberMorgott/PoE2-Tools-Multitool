@@ -1730,6 +1730,7 @@ pub struct PreparedIcon {
     pub slot_size: ItemSlotSize,
     pub width: u32,
     pub height: u32,
+    pub is_unique: bool,
     pub icon_ambiguous: bool,
     visual_fingerprint: u64,
     mask: Vec<bool>,
@@ -1798,6 +1799,263 @@ struct PatchScore {
     score: f32,
     gray_ncc: f32,
     color_l1: f32,
+    ox: usize,
+    oy: usize,
+}
+
+/// Internal matching outcome distinguishing a clean single winner from Omen chroma doppelgängers.
+#[derive(Debug, Clone, PartialEq)]
+enum SlotMatchOutcome {
+    Unmatched,
+    Matched(IconMatch),
+    AmbiguousOmens(Vec<usize>),
+}
+
+/// Minimum pairwise `gray_ncc` on mask intersection for two `1x1` Omen templates to be recorded
+/// as direct shape doppelgängers (no transitive closure).
+const OMEN_DOPPELGANGER_MIN_GRAY_NCC: f32 = 0.85;
+/// Minimum shared mask pixels between two Omen templates to evaluate doppelgänger similarity.
+const OMEN_MIN_MASK_INTERSECTION: usize = 24;
+/// Minimum chroma (`max(R,G,B) - min(R,G,B)`) on at least one template for a distinguishing pixel.
+const OMEN_DISTINGUISHING_MIN_CHROMA: f32 = 20.0;
+/// Maximum normalized chroma cosine between two templates for a pixel to count as distinguishing.
+const OMEN_DISTINGUISHING_MAX_RGB_COS: f32 = 0.75;
+/// Minimum distinguishing pixels required to attempt Stage-2 Omen chroma tie-breaking.
+const OMEN_MIN_INFORMATIVE_PIXELS: usize = 6;
+/// Soft normalization floor in `(R-G, R-B, G-B)` chroma space to suppress achromatic RGB noise.
+const OMEN_CHROMA_NORM_EPS: f32 = 12.0;
+/// Live-slot mask average saturation strictly below which single-winner color tie-break is forbidden.
+const OMEN_LOW_SAT_FORBID_TIEBREAK: f32 = 15.0;
+/// Live-slot mask average saturation below which low-sat Omen rivals are collected and tie-break is forbidden.
+const OMEN_MODERATE_SAT_MIN: f32 = 22.0;
+/// Maximum `Δgray_ncc` for collecting additional direct Omen rivals on red-tinted or low-sat slots.
+const OMEN_LOW_SAT_MAX_GRAY_DELTA: f32 = 0.04;
+/// Maximum weighted hue distance (`(1 - dot) / 2`) allowed for a confirmed Stage-2 Omen winner.
+const OMEN_STAGE2_MAX_WINNER_DIST: f32 = 0.22;
+/// Minimum weighted hue distance advantage over every direct Omen rival to confirm a Stage-2 winner.
+const OMEN_STAGE2_MIN_MARGIN: f32 = 0.12;
+/// Stronger Stage-2 hue margin required to preserve `VisualConfidence::High` after disambiguation.
+const OMEN_STAGE2_HIGH_MARGIN: f32 = 0.18;
+/// Stronger Stage-2 absolute hue distance required to preserve `VisualConfidence::High`.
+const OMEN_STAGE2_HIGH_MAX_DIST: f32 = 0.15;
+
+#[derive(Debug, Clone, Copy)]
+struct DistinguishingPixel {
+    x: u16,
+    y: u16,
+    h_a: [f32; 3],
+    h_b: [f32; 3],
+    sat_max: f32,
+    distinctness: f32,
+}
+
+#[derive(Debug, Clone)]
+struct OmenDoppelgangerPair {
+    idx_a: usize,
+    pixels: Vec<DistinguishingPixel>,
+}
+
+/// Precomputed direct shape-doppelgänger graph and color-distinguishing pixel lists for `1x1` Omens.
+#[derive(Debug, Clone, Default)]
+struct OmenDoppelgangerIndex {
+    pairs: Vec<OmenDoppelgangerPair>,
+    adj: Vec<Vec<(usize, usize)>>,
+}
+
+#[inline]
+fn rgb_chroma(rgb: [f32; 3]) -> f32 {
+    rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2])
+}
+
+#[inline]
+fn chroma_unit(rgb: [f32; 3]) -> [f32; 3] {
+    let v = [rgb[0] - rgb[1], rgb[0] - rgb[2], rgb[1] - rgb[2]];
+    let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let denom = norm.max(OMEN_CHROMA_NORM_EPS);
+    [v[0] / denom, v[1] / denom, v[2] / denom]
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl OmenDoppelgangerIndex {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    fn build(templates: &[PreparedIcon]) -> Self {
+        let omen_indices: Vec<usize> = templates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tmpl)| tmpl.is_omen_template().then_some(idx))
+            .collect();
+        if omen_indices.len() < 2 {
+            return Self::default();
+        }
+
+        let mut pairs = Vec::new();
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); templates.len()];
+
+        for oi in 0..omen_indices.len() {
+            let idx_a = omen_indices[oi];
+            let tmpl_a = &templates[idx_a];
+            let width = tmpl_a.width as usize;
+            let height = tmpl_a.height as usize;
+
+            for &idx_b in &omen_indices[(oi + 1)..] {
+                let tmpl_b = &templates[idx_b];
+                if tmpl_a.width != tmpl_b.width
+                    || tmpl_a.height != tmpl_b.height
+                    || tmpl_a.has_same_art(tmpl_b)
+                {
+                    continue;
+                }
+
+                let mut inter_count = 0usize;
+                let mut sum_a = 0.0f32;
+                let mut sum_b = 0.0f32;
+                for px_idx in 0..(width * height) {
+                    if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
+                        let ga = 0.299 * tmpl_a.rgb[px_idx][0]
+                            + 0.587 * tmpl_a.rgb[px_idx][1]
+                            + 0.114 * tmpl_a.rgb[px_idx][2];
+                        let gb = 0.299 * tmpl_b.rgb[px_idx][0]
+                            + 0.587 * tmpl_b.rgb[px_idx][1]
+                            + 0.114 * tmpl_b.rgb[px_idx][2];
+                        sum_a += ga;
+                        sum_b += gb;
+                        inter_count += 1;
+                    }
+                }
+                let min_mask = tmpl_a.mask_count.min(tmpl_b.mask_count);
+                if inter_count < OMEN_MIN_MASK_INTERSECTION
+                    || (inter_count as f32) < 0.45 * min_mask
+                {
+                    continue;
+                }
+
+                let count_f = inter_count as f32;
+                let mean_a = sum_a / count_f;
+                let mean_b = sum_b / count_f;
+                let mut var_a = 0.0f32;
+                let mut var_b = 0.0f32;
+                let mut cov = 0.0f32;
+                for px_idx in 0..(width * height) {
+                    if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
+                        let da = (0.299 * tmpl_a.rgb[px_idx][0]
+                            + 0.587 * tmpl_a.rgb[px_idx][1]
+                            + 0.114 * tmpl_a.rgb[px_idx][2])
+                            - mean_a;
+                        let db = (0.299 * tmpl_b.rgb[px_idx][0]
+                            + 0.587 * tmpl_b.rgb[px_idx][1]
+                            + 0.114 * tmpl_b.rgb[px_idx][2])
+                            - mean_b;
+                        var_a += da * da;
+                        var_b += db * db;
+                        cov += da * db;
+                    }
+                }
+                if (var_a / count_f).sqrt() < 4.0 || (var_b / count_f).sqrt() < 4.0 {
+                    continue;
+                }
+                let gray_ncc = (cov / (var_a * var_b).sqrt()).clamp(-1.0, 1.0);
+                if gray_ncc < OMEN_DOPPELGANGER_MIN_GRAY_NCC {
+                    continue;
+                }
+
+                // Precompute distinguishing pixels on shared mask (exclude shared grey/beige arch).
+                let mut pixels = Vec::new();
+                for row_y in 0..height {
+                    for col_x in 0..width {
+                        let px_idx = row_y * width + col_x;
+                        if !(tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx]) {
+                            continue;
+                        }
+                        let ca = rgb_chroma(tmpl_a.rgb[px_idx]);
+                        let cb = rgb_chroma(tmpl_b.rgb[px_idx]);
+                        let sat_max = ca.max(cb);
+                        if sat_max < OMEN_DISTINGUISHING_MIN_CHROMA {
+                            continue;
+                        }
+                        let h_a = chroma_unit(tmpl_a.rgb[px_idx]);
+                        let h_b = chroma_unit(tmpl_b.rgb[px_idx]);
+                        let rgb_cos = dot3(h_a, h_b).clamp(-1.0, 1.0);
+                        if rgb_cos < OMEN_DISTINGUISHING_MAX_RGB_COS {
+                            pixels.push(DistinguishingPixel {
+                                x: col_x as u16,
+                                y: row_y as u16,
+                                h_a,
+                                h_b,
+                                sat_max,
+                                distinctness: ((1.0 - rgb_cos) * 0.5).clamp(0.125, 1.0),
+                            });
+                        }
+                    }
+                }
+
+                let pair_idx = pairs.len();
+                pairs.push(OmenDoppelgangerPair { idx_a, pixels });
+                adj[idx_a].push((idx_b, pair_idx));
+                adj[idx_b].push((idx_a, pair_idx));
+            }
+        }
+
+        Self { pairs, adj }
+    }
+
+    #[inline]
+    fn neighbors_of(&self, template_idx: usize) -> &[(usize, usize)] {
+        self.adj.get(template_idx).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    fn pair(&self, pair_idx: usize) -> &OmenDoppelgangerPair {
+        &self.pairs[pair_idx]
+    }
+}
+
+fn score_omen_pair_chroma(
+    padded_w: usize,
+    padded_rgba: &[[u8; 4]],
+    ox: usize,
+    oy: usize,
+    winner_idx: usize,
+    pair: &OmenDoppelgangerPair,
+) -> (f32, f32, f32) {
+    let winner_is_a = pair.idx_a == winner_idx;
+    let mut sum_w = 0.0f32;
+    let mut sum_dist_w = 0.0f32;
+    let mut sum_dist_r = 0.0f32;
+
+    for dp in &pair.pixels {
+        let pi = (oy + usize::from(dp.y)) * padded_w + (ox + usize::from(dp.x));
+        let p = padded_rgba[pi];
+        let live_rgb = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
+        let live_sat = rgb_chroma(live_rgb);
+        let h_live = chroma_unit(live_rgb);
+        let (h_w, h_r) = if winner_is_a {
+            (dp.h_a, dp.h_b)
+        } else {
+            (dp.h_b, dp.h_a)
+        };
+        let dist_w = (1.0 - dot3(h_live, h_w).clamp(-1.0, 1.0)) * 0.5;
+        let dist_r = (1.0 - dot3(h_live, h_r).clamp(-1.0, 1.0)) * 0.5;
+
+        let w_tmpl = (dp.sat_max / 40.0).clamp(0.40, 1.50);
+        let w_live = (live_sat / 30.0).clamp(0.10, 1.50);
+        let w = w_tmpl * w_live * dp.distinctness;
+        sum_w += w;
+        sum_dist_w += w * dist_w;
+        sum_dist_r += w * dist_r;
+    }
+
+    if sum_w <= 1e-6 {
+        return (1.0, 1.0, 0.0);
+    }
+    (sum_dist_w / sum_w, sum_dist_r / sum_w, sum_w)
 }
 
 fn visual_fingerprint(width: u32, height: u32, rgba: &[u8]) -> u64 {
@@ -2092,6 +2350,7 @@ impl PreparedIcon {
             slot_size: template.slot_size,
             width: tw,
             height: th,
+            is_unique: false,
             icon_ambiguous: false,
             visual_fingerprint: fingerprint,
             mask,
@@ -2102,11 +2361,27 @@ impl PreparedIcon {
         })
     }
 
+    /// Marks whether this template represents a Unique item.
+    #[must_use]
+    pub const fn with_is_unique(mut self, is_unique: bool) -> Self {
+        self.is_unique = is_unique;
+        self
+    }
+
     /// Marks whether this template shares identical art with other distinct catalog items.
     #[must_use]
     pub const fn with_icon_ambiguous(mut self, ambiguous: bool) -> Self {
         self.icon_ambiguous = ambiguous;
         self
+    }
+
+    /// Returns `true` when this template is a `1x1` non-unique Ritual Omen (`omen-of-*`).
+    #[must_use]
+    #[inline]
+    pub fn is_omen_template(&self) -> bool {
+        self.slot_size == ItemSlotSize::ONE_BY_ONE
+            && !self.is_unique
+            && self.canonical_id.starts_with("omen-of-")
     }
 
     fn has_same_art(&self, other: &Self) -> bool {
@@ -2178,6 +2453,8 @@ impl PreparedIcon {
             score,
             gray_ncc,
             color_l1,
+            ox,
+            oy,
         })
     }
 
@@ -2344,18 +2621,43 @@ pub fn match_slot_icon_in_frame(
     templates: &[PreparedIcon],
     config: &IconMatchConfig,
 ) -> Option<IconMatch> {
+    match match_slot_icon_in_frame_outcome(
+        frame,
+        rect,
+        slot_size,
+        templates,
+        config,
+        SlotTint::Unknown,
+        None,
+    ) {
+        SlotMatchOutcome::Matched(m) => Some(m),
+        SlotMatchOutcome::Unmatched | SlotMatchOutcome::AmbiguousOmens(_) => None,
+    }
+}
+
+fn match_slot_icon_in_frame_outcome(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    config: &IconMatchConfig,
+    slot_tint: SlotTint,
+    omen_index: Option<&OmenDoppelgangerIndex>,
+) -> SlotMatchOutcome {
     if !frame.is_valid()
         || frame.width == 0
         || frame.height == 0
         || rect.width == 0
         || rect.height == 0
     {
-        return None;
+        return SlotMatchOutcome::Unmatched;
     }
 
     let (tw, th) = normalized_template_dims(slot_size);
     let padded = resample_padded_from_frame(frame, rect, tw, th, SHIFT_PAD);
-    match_padded_patch(&padded, tw, th, slot_size, templates, config)
+    match_padded_patch_outcome(
+        &padded, tw, th, slot_size, templates, config, slot_tint, omen_index,
+    )
 }
 
 /// Matches a cropped slot patch against `templates` of matching [`ItemSlotSize`] using
@@ -2369,8 +2671,29 @@ pub fn match_slot_icon(
     templates: &[PreparedIcon],
     config: &IconMatchConfig,
 ) -> Option<IconMatch> {
+    match match_slot_icon_outcome(
+        slot_patch,
+        slot_size,
+        templates,
+        config,
+        SlotTint::Unknown,
+        None,
+    ) {
+        SlotMatchOutcome::Matched(m) => Some(m),
+        SlotMatchOutcome::Unmatched | SlotMatchOutcome::AmbiguousOmens(_) => None,
+    }
+}
+
+fn match_slot_icon_outcome(
+    slot_patch: &FrameSnapshot,
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    config: &IconMatchConfig,
+    slot_tint: SlotTint,
+    omen_index: Option<&OmenDoppelgangerIndex>,
+) -> SlotMatchOutcome {
     if !slot_patch.is_valid() || slot_patch.width == 0 || slot_patch.height == 0 {
-        return None;
+        return SlotMatchOutcome::Unmatched;
     }
 
     let (tw, th) = normalized_template_dims(slot_size);
@@ -2396,17 +2719,22 @@ pub fn match_slot_icon(
         )
     };
     let padded = pad_edge_clamped(&resized, SHIFT_PAD);
-    match_padded_patch(&padded, tw, th, slot_size, templates, config)
+    match_padded_patch_outcome(
+        &padded, tw, th, slot_size, templates, config, slot_tint, omen_index,
+    )
 }
 
-fn match_padded_patch(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn match_padded_patch_outcome(
     padded: &FrameSnapshot,
     tw: u32,
     th: u32,
     slot_size: ItemSlotSize,
     templates: &[PreparedIcon],
     config: &IconMatchConfig,
-) -> Option<IconMatch> {
+    slot_tint: SlotTint,
+    omen_index: Option<&OmenDoppelgangerIndex>,
+) -> SlotMatchOutcome {
     let thresholds = if slot_size == ItemSlotSize::ONE_BY_ONE {
         &config.one_by_one
     } else {
@@ -2422,8 +2750,10 @@ fn match_padded_patch(
         score: f32::NEG_INFINITY,
         gray_ncc: f32::NEG_INFINITY,
         color_l1: f32::INFINITY,
+        ox: 0,
+        oy: 0,
     };
-    let mut scored: Vec<(usize, f32)> = Vec::new();
+    let mut scored: Vec<(usize, PatchScore)> = Vec::new();
 
     for (idx, tmpl) in templates.iter().enumerate() {
         if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
@@ -2434,32 +2764,41 @@ fn match_padded_patch(
         else {
             continue;
         };
-        scored.push((idx, ps.score));
+        scored.push((idx, ps));
         if ps.score > best.score {
             best = ps;
             best_idx = Some(idx);
         }
     }
 
-    let idx = best_idx?;
+    let Some(idx) = best_idx else {
+        return SlotMatchOutcome::Unmatched;
+    };
     let winner = &templates[idx];
+
+    if best.score < thresholds.min_score
+        || best.gray_ncc < thresholds.min_gray_ncc
+        || best.color_l1 > thresholds.max_color_l1
+    {
+        return SlotMatchOutcome::Unmatched;
+    }
 
     let mut duplicate_art_tie = false;
     let mut distinct_second_score = f32::NEG_INFINITY;
     let mut overall_second_score = f32::NEG_INFINITY;
 
-    for &(other_idx, other_score) in &scored {
+    for &(other_idx, other_ps) in &scored {
         if other_idx == idx {
             continue;
         }
-        overall_second_score = overall_second_score.max(other_score);
+        overall_second_score = overall_second_score.max(other_ps.score);
         let other = &templates[other_idx];
         if winner.has_same_art(other) {
-            if (best.score - other_score) < 0.01 {
+            if (best.score - other_ps.score) < 0.01 {
                 duplicate_art_tie = true;
             }
         } else {
-            distinct_second_score = distinct_second_score.max(other_score);
+            distinct_second_score = distinct_second_score.max(other_ps.score);
         }
     }
 
@@ -2474,12 +2813,146 @@ fn match_padded_patch(
         1.0
     };
 
-    if best.score < thresholds.min_score
-        || effective_margin < thresholds.min_runner_up_margin
-        || best.gray_ncc < thresholds.min_gray_ncc
-        || best.color_l1 > thresholds.max_color_l1
-    {
-        return None;
+    // Stage-2 Omen hue/chroma discrimination when the Pass-1 winner is a 1x1 Omen with direct
+    // shape doppelgängers (including pairs whose Pass-1 margin fell below `0.08`).
+    let owned_index;
+    let index_ref: Option<&OmenDoppelgangerIndex> =
+        if slot_size == ItemSlotSize::ONE_BY_ONE && winner.is_omen_template() {
+            if let Some(idx_ref) = omen_index {
+                Some(idx_ref)
+            } else {
+                owned_index = OmenDoppelgangerIndex::build(templates);
+                Some(&owned_index)
+            }
+        } else {
+            None
+        };
+    let omen_neighbors = index_ref.map_or(&[][..], |ix| ix.neighbors_of(idx));
+
+    if !omen_neighbors.is_empty() {
+        let Some(ix) = index_ref else {
+            return SlotMatchOutcome::Unmatched;
+        };
+
+        // Any non-doppelgänger (non-Omen or unrelated Omen) competing within normal margin -> `?`.
+        let mut non_doppel_second = f32::NEG_INFINITY;
+        for &(other_idx, other_ps) in &scored {
+            if other_idx == idx {
+                continue;
+            }
+            let other = &templates[other_idx];
+            if winner.has_same_art(other) {
+                continue;
+            }
+            if omen_neighbors
+                .iter()
+                .any(|&(neighbor_idx, _)| neighbor_idx == other_idx)
+            {
+                continue;
+            }
+            non_doppel_second = non_doppel_second.max(other_ps.score);
+        }
+        let non_doppel_margin = if non_doppel_second.is_finite() {
+            best.score - non_doppel_second
+        } else {
+            1.0
+        };
+        if non_doppel_margin < thresholds.min_runner_up_margin {
+            return SlotMatchOutcome::Unmatched;
+        }
+
+        // Measure live mask average saturation at the winning Pass-1 shift.
+        let mut sat_sum = 0.0f32;
+        for ap in &winner.active_pixels {
+            let pi = (best.oy + usize::from(ap.y)) * padded_w + (best.ox + usize::from(ap.x));
+            let p = padded_rgba[pi];
+            let cmax = p[0].max(p[1]).max(p[2]);
+            let cmin = p[0].min(p[1]).min(p[2]);
+            sat_sum += f32::from(cmax - cmin);
+        }
+        let live_mask_avg_sat = sat_sum / winner.mask_count;
+        let low_sat_or_red =
+            slot_tint == SlotTint::Red || live_mask_avg_sat < OMEN_MODERATE_SAT_MIN;
+
+        let mut active_rivals: Vec<(usize, usize)> = Vec::new();
+        for &(rival_idx, pair_idx) in omen_neighbors {
+            let Some(&(_, rival_ps)) = scored.iter().find(|&&(si, _)| si == rival_idx) else {
+                continue;
+            };
+            let close_score = (best.score - rival_ps.score) < thresholds.min_runner_up_margin;
+            let close_low_sat_shape = low_sat_or_red
+                && (best.gray_ncc - rival_ps.gray_ncc) <= OMEN_LOW_SAT_MAX_GRAY_DELTA
+                && rival_ps.gray_ncc >= thresholds.min_gray_ncc;
+            if close_score || close_low_sat_shape {
+                active_rivals.push((rival_idx, pair_idx));
+            }
+        }
+
+        if !active_rivals.is_empty() {
+            let mut ambig_indices = Vec::with_capacity(active_rivals.len() + 1);
+            ambig_indices.push(idx);
+            for &(rival_idx, _) in &active_rivals {
+                if !ambig_indices.contains(&rival_idx) {
+                    ambig_indices.push(rival_idx);
+                }
+            }
+
+            // Red-tinted or low/moderate-saturation slots forbid single-winner color tie-break.
+            if slot_tint == SlotTint::Red
+                || live_mask_avg_sat <= OMEN_LOW_SAT_FORBID_TIEBREAK
+                || live_mask_avg_sat < OMEN_MODERATE_SAT_MIN
+            {
+                return SlotMatchOutcome::AmbiguousOmens(ambig_indices);
+            }
+
+            // Vivid non-red slot (`live_mask_avg_sat >= 22.0`): require >= 6 informative pixels,
+            // good absolute hue match, and clear margin over every active direct Omen rival.
+            let mut min_hue_margin = f32::INFINITY;
+            let mut max_winner_dist = 0.0f32;
+            for &(_rival_idx, pair_idx) in &active_rivals {
+                let pair = ix.pair(pair_idx);
+                if pair.pixels.len() < OMEN_MIN_INFORMATIVE_PIXELS {
+                    return SlotMatchOutcome::AmbiguousOmens(ambig_indices);
+                }
+                let (dist_w, dist_r, weight_sum) =
+                    score_omen_pair_chroma(padded_w, padded_rgba, best.ox, best.oy, idx, pair);
+                let hue_margin = dist_r - dist_w;
+                if weight_sum <= 1e-4
+                    || dist_w > OMEN_STAGE2_MAX_WINNER_DIST
+                    || hue_margin < OMEN_STAGE2_MIN_MARGIN
+                {
+                    return SlotMatchOutcome::AmbiguousOmens(ambig_indices);
+                }
+                min_hue_margin = min_hue_margin.min(hue_margin);
+                max_winner_dist = max_winner_dist.max(dist_w);
+            }
+
+            let icon_ambiguous = winner.icon_ambiguous || duplicate_art_tie;
+            let visual_confidence = if !icon_ambiguous
+                && best.score >= thresholds.high_score
+                && non_doppel_margin >= thresholds.high_runner_up_margin
+                && min_hue_margin >= OMEN_STAGE2_HIGH_MARGIN
+                && max_winner_dist <= OMEN_STAGE2_HIGH_MAX_DIST
+            {
+                VisualConfidence::High
+            } else {
+                VisualConfidence::Medium
+            };
+
+            return SlotMatchOutcome::Matched(IconMatch {
+                canonical_id: winner.canonical_id.clone(),
+                name: winner.name.clone(),
+                score: best.score,
+                runner_up_margin: reported_margin,
+                effective_margin: non_doppel_margin,
+                visual_confidence,
+                icon_ambiguous,
+            });
+        }
+    }
+
+    if effective_margin < thresholds.min_runner_up_margin {
+        return SlotMatchOutcome::Unmatched;
     }
 
     let icon_ambiguous = winner.icon_ambiguous || duplicate_art_tie;
@@ -2492,7 +2965,7 @@ fn match_padded_patch(
         VisualConfidence::Medium
     };
 
-    Some(IconMatch {
+    SlotMatchOutcome::Matched(IconMatch {
         canonical_id: winner.canonical_id.clone(),
         name: winner.name.clone(),
         score: best.score,
@@ -2528,6 +3001,9 @@ const SUSPICIOUS_INTERNAL_SEAM: f32 = 0.40;
 pub struct TiledRitualSlot {
     pub slot: DetectedSlot,
     pub icon_match: Option<IconMatch>,
+    /// Canonical IDs of competing direct Omen shape doppelgängers when Stage-2 chroma check could
+    /// not safely pick a single winner (empty for clean matches and regular unmatched slots).
+    pub ambiguous_omen_ids: Vec<String>,
     pub stack: StackRead,
 }
 
@@ -2550,6 +3026,7 @@ struct DpOption {
     h: u8,
     rect: Rect,
     icon_match: Option<IconMatch>,
+    ambiguous_omen_indices: Vec<usize>,
     weight: f32,
 }
 
@@ -2854,6 +3331,7 @@ fn matched_slot_weight(
 fn solve_profile_dp(
     active: &[[bool; 10]; 12],
     options: &[DpOption],
+    templates: &[PreparedIcon],
     cell_stacks: &[[StackRead; 10]; 12],
 ) -> Vec<TiledRitualSlot> {
     const POS_COUNT: usize = (RITUAL_GRID_COLS as usize) * (RITUAL_GRID_ROWS as usize);
@@ -2958,6 +3436,13 @@ fn solve_profile_dp(
             } else {
                 StackRead::NoDigits
             };
+            let mut ambiguous_omen_ids: Vec<String> = opt
+                .ambiguous_omen_indices
+                .iter()
+                .filter_map(|&ti| templates.get(ti).map(|t| t.canonical_id.clone()))
+                .collect();
+            ambiguous_omen_ids.sort_unstable();
+            ambiguous_omen_ids.dedup();
             tiled.push(TiledRitualSlot {
                 slot: DetectedSlot {
                     col: opt.col,
@@ -2968,6 +3453,7 @@ fn solve_profile_dp(
                     occluded: false,
                 },
                 icon_match: opt.icon_match.clone(),
+                ambiguous_omen_ids,
                 stack,
             });
         }
@@ -3028,11 +3514,19 @@ pub fn segment_and_match_ritual_slots_with_analysis(
         cnt_b.cmp(&cnt_a).then_with(|| idx_a.cmp(&idx_b))
     });
 
-    let matched_results: Vec<(usize, Option<IconMatch>)> = match_jobs
+    // Precompute direct Omen shape-doppelgänger index once for the entire template bank.
+    let omen_index = OmenDoppelgangerIndex::build(templates);
+
+    let matched_results: Vec<(usize, SlotMatchOutcome)> = match_jobs
         .par_iter()
         .map(|&(cand_idx, _)| {
             let cand = &candidates[cand_idx];
-            let m = match_slot_icon_in_frame(
+            let slot_tint = if cand.w == 1 && cand.h == 1 {
+                analysis.tints[usize::from(cand.col)][usize::from(cand.row)]
+            } else {
+                SlotTint::Unknown
+            };
+            let outcome = match_slot_icon_in_frame_outcome(
                 norm_1440,
                 cand.rect,
                 ItemSlotSize {
@@ -3041,31 +3535,43 @@ pub fn segment_and_match_ritual_slots_with_analysis(
                 },
                 templates,
                 match_cfg,
+                slot_tint,
+                Some(&omen_index),
             );
-            (cand_idx, m)
+            (cand_idx, outcome)
         })
         .collect();
 
-    let mut cand_matches: Vec<Option<IconMatch>> = vec![None; candidates.len()];
-    for (cand_idx, m) in matched_results {
-        cand_matches[cand_idx] = m;
+    let mut cand_outcomes: Vec<SlotMatchOutcome> =
+        vec![SlotMatchOutcome::Unmatched; candidates.len()];
+    for (cand_idx, outcome) in matched_results {
+        cand_outcomes[cand_idx] = outcome;
     }
 
     let mut dp_options = Vec::with_capacity(candidates.len() * 2);
     for (idx, cand) in candidates.iter().enumerate() {
         let geom_w = geometric_slot_weight(analysis, cand);
-        if let Some(m) = cand_matches[idx].take() {
-            let matched_w = matched_slot_weight(geom_w, cand.w, cand.h, &m, match_cfg);
-            dp_options.push(DpOption {
-                col: cand.col,
-                row: cand.row,
-                w: cand.w,
-                h: cand.h,
-                rect: cand.rect,
-                icon_match: Some(m),
-                weight: matched_w,
-            });
-        }
+        let ambiguous_omen_indices =
+            match std::mem::replace(&mut cand_outcomes[idx], SlotMatchOutcome::Unmatched) {
+                SlotMatchOutcome::Matched(m) => {
+                    let matched_w = matched_slot_weight(geom_w, cand.w, cand.h, &m, match_cfg);
+                    dp_options.push(DpOption {
+                        col: cand.col,
+                        row: cand.row,
+                        w: cand.w,
+                        h: cand.h,
+                        rect: cand.rect,
+                        icon_match: Some(m),
+                        ambiguous_omen_indices: Vec::new(),
+                        weight: matched_w,
+                    });
+                    Vec::new()
+                }
+                // Route AmbiguousOmens strictly through the geometric Unknown branch (zero
+                // matched_slot_weight bonus) so a 1x1 Omen fragment can never slice a 2x4 item.
+                SlotMatchOutcome::AmbiguousOmens(indices) => indices,
+                SlotMatchOutcome::Unmatched => Vec::new(),
+            };
         dp_options.push(DpOption {
             col: cand.col,
             row: cand.row,
@@ -3073,6 +3579,7 @@ pub fn segment_and_match_ritual_slots_with_analysis(
             h: cand.h,
             rect: cand.rect,
             icon_match: None,
+            ambiguous_omen_indices,
             weight: geom_w,
         });
     }
@@ -3084,7 +3591,7 @@ pub fn segment_and_match_ritual_slots_with_analysis(
         }
     }
 
-    solve_profile_dp(&active, &dp_options, cell_stacks)
+    solve_profile_dp(&active, &dp_options, templates, cell_stacks)
 }
 
 /// Segments and matches all occupied non-occluded Ritual grid slots using template-guided
@@ -4528,6 +5035,7 @@ mod tests {
                 h: 4,
                 rect: cand_2x4.rect,
                 icon_match: Some(real_2x4_match.clone()),
+                ambiguous_omen_indices: Vec::new(),
                 weight: matched_slot_weight(geom_2x4, 2, 4, &real_2x4_match, &cfg),
             },
             DpOption {
@@ -4537,6 +5045,7 @@ mod tests {
                 h: 4,
                 rect: cand_2x4.rect,
                 icon_match: None,
+                ambiguous_omen_indices: Vec::new(),
                 weight: geom_2x4,
             },
         ];
@@ -4559,6 +5068,7 @@ mod tests {
                     h: 1,
                     rect: c1.rect,
                     icon_match: Some(false_1x1_match.clone()),
+                    ambiguous_omen_indices: Vec::new(),
                     weight: matched_slot_weight(g1, 1, 1, &false_1x1_match, &cfg),
                 });
                 opts_matched.push(DpOption {
@@ -4568,11 +5078,12 @@ mod tests {
                     h: 1,
                     rect: c1.rect,
                     icon_match: None,
+                    ambiguous_omen_indices: Vec::new(),
                     weight: g1,
                 });
             }
         }
-        let tiled_matched = solve_profile_dp(&occupied, &opts_matched, &stacks);
+        let tiled_matched = solve_profile_dp(&occupied, &opts_matched, &[], &stacks);
         assert_eq!(tiled_matched.len(), 1);
         assert_eq!(
             (tiled_matched[0].slot.cols, tiled_matched[0].slot.rows),
@@ -4595,6 +5106,7 @@ mod tests {
             h: 4,
             rect: cand_2x4.rect,
             icon_match: None,
+            ambiguous_omen_indices: Vec::new(),
             weight: geom_2x4,
         }];
         for &(c, r, w, h) in &[(0u8, 1u8, 2u8, 3u8), (0, 1, 1, 3), (1, 0, 1, 4)] {
@@ -4614,6 +5126,7 @@ mod tests {
                 h,
                 rect: sub.rect,
                 icon_match: None,
+                ambiguous_omen_indices: Vec::new(),
                 weight: geometric_slot_weight(&analysis, &sub),
             });
         }
@@ -4637,6 +5150,7 @@ mod tests {
                         h: 1,
                         rect: c1.rect,
                         icon_match: Some(false_1x1_match.clone()),
+                        ambiguous_omen_indices: Vec::new(),
                         weight: matched_slot_weight(g1, 1, 1, &false_1x1_match, &cfg),
                     });
                 }
@@ -4647,11 +5161,12 @@ mod tests {
                     h: 1,
                     rect: c1.rect,
                     icon_match: None,
+                    ambiguous_omen_indices: Vec::new(),
                     weight: g1,
                 });
             }
         }
-        let tiled_unmatched = solve_profile_dp(&occupied, &opts_unmatched, &stacks);
+        let tiled_unmatched = solve_profile_dp(&occupied, &opts_unmatched, &[], &stacks);
         assert_eq!(
             tiled_unmatched.len(),
             1,
@@ -4912,6 +5427,7 @@ mod tests {
                     h: 4,
                     rect: staff_cand.rect,
                     icon_match: Some(staff_match.clone()),
+                    ambiguous_omen_indices: Vec::new(),
                     weight: matched_slot_weight(staff_geom, 2, 4, &staff_match, &cfg),
                 },
                 DpOption {
@@ -4921,6 +5437,7 @@ mod tests {
                     h: 4,
                     rect: staff_cand.rect,
                     icon_match: None,
+                    ambiguous_omen_indices: Vec::new(),
                     weight: staff_geom,
                 },
             ];
@@ -4952,6 +5469,7 @@ mod tests {
                             h,
                             rect: sub.rect,
                             icon_match: None,
+                            ambiguous_omen_indices: Vec::new(),
                             weight: sub_geom,
                         });
                         if c == 1 && r == 5 && w == 1 && h == 1 {
@@ -4962,6 +5480,7 @@ mod tests {
                                 h,
                                 rect: sub.rect,
                                 icon_match: Some(false_1x1.clone()),
+                                ambiguous_omen_indices: Vec::new(),
                                 weight: matched_slot_weight(sub_geom, 1, 1, &false_1x1, &cfg),
                             });
                         }
@@ -4969,7 +5488,7 @@ mod tests {
                 }
             }
 
-            let tiled = solve_profile_dp(&active, &opts, &stacks);
+            let tiled = solve_profile_dp(&active, &opts, &[], &stacks);
             assert_eq!(
                 tiled.len(),
                 1,
@@ -4985,5 +5504,351 @@ mod tests {
                 Some("staff_2x4")
             );
         }
+    }
+
+    /// Synthesizes a 70x70 Omen-like 1x1 icon: shared high-contrast bone arch silhouette plus a
+    /// colored glowing core whose hue distinguishes Omen doppelgänger twins while keeping identical
+    /// grayscale luminance (`gray_ncc >= 0.98`).
+    fn synth_omen_twin(rune_rgb: [u8; 3]) -> FrameSnapshot {
+        let width = 70usize;
+        let height = 70usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        for row_y in 0..height {
+            for col_x in 0..width {
+                let off = (row_y * width + col_x) * 4;
+                let dx = col_x as f32 - 35.0;
+                let dy = row_y as f32 - 35.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > 30.0 {
+                    rgba[off..off + 4].copy_from_slice(&[10, 10, 12, 0]);
+                } else if dist < 13.0 {
+                    // Glowing colored rune core with concentric brightness gradient.
+                    let scale = 0.72 + 0.28 * (1.0 - dist / 13.0);
+                    let ch_r = (f32::from(rune_rgb[0]) * scale).clamp(0.0, 255.0) as u8;
+                    let ch_g = (f32::from(rune_rgb[1]) * scale).clamp(0.0, 255.0) as u8;
+                    let ch_b = (f32::from(rune_rgb[2]) * scale).clamp(0.0, 255.0) as u8;
+                    rgba[off..off + 4].copy_from_slice(&[ch_r, ch_g, ch_b, 255]);
+                } else {
+                    // Shared carved beige/grey bone arch with strong edges/texture.
+                    let ring = if ((dist as i32) / 4) % 2 == 0 {
+                        168u8
+                    } else {
+                        78u8
+                    };
+                    let rib = if (col_x + row_y) % 7 < 3 { 16u8 } else { 0u8 };
+                    let base = ring.saturating_add(rib);
+                    rgba[off..off + 4].copy_from_slice(&[
+                        base,
+                        base.saturating_sub(14),
+                        base.saturating_sub(28),
+                        255,
+                    ]);
+                }
+            }
+        }
+        FrameSnapshot {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
+    }
+
+    /// Blends an image toward its own luminance (`sat_keep` in `0.0..=1.0`) to simulate greyed-out
+    /// or low-saturation Ritual slots.
+    fn desaturate_snapshot(src: &FrameSnapshot, sat_keep: f32) -> FrameSnapshot {
+        let mut rgba = src.rgba.clone();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            let l = pixel_luma(*px);
+            px[0] = (l + (f32::from(px[0]) - l) * sat_keep).clamp(0.0, 255.0) as u8;
+            px[1] = (l + (f32::from(px[1]) - l) * sat_keep).clamp(0.0, 255.0) as u8;
+            px[2] = (l + (f32::from(px[2]) - l) * sat_keep).clamp(0.0, 255.0) as u8;
+        }
+        FrameSnapshot {
+            width: src.width,
+            height: src.height,
+            rgba,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn omen_stage2_chroma_discrimination_and_ambiguity_guards() {
+        // Three Omen twins with nearly identical luminance (~145) so Pass-1 gray_ncc is ~1.0 and
+        // Pass-1 score margin is < 0.08, distinguished only by rune chroma.
+        let blue_omen_img = synth_omen_twin([72, 162, 232]); // luma ~ 143
+        let gold_omen_img = synth_omen_twin([228, 128, 56]); // luma ~ 150
+        let violet_omen_img = synth_omen_twin([204, 98, 240]); // luma ~ 146
+
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-sinistral-exaltation".to_owned(),
+                name: "Omen of Sinistral Exaltation".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: blue_omen_img.clone(),
+            })
+            .expect("prepare blue omen"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-sinistral-erasure".to_owned(),
+                name: "Omen of Sinistral Erasure".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: gold_omen_img.clone(),
+            })
+            .expect("prepare gold omen"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-sinistral-annulment".to_owned(),
+                name: "Omen of Sinistral Annulment".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: violet_omen_img.clone(),
+            })
+            .expect("prepare violet omen"),
+        ];
+        let index = OmenDoppelgangerIndex::build(&templates);
+        assert_eq!(index.neighbors_of(0).len(), 2);
+        assert_eq!(index.neighbors_of(1).len(), 2);
+        assert_eq!(index.neighbors_of(2).len(), 2);
+        for &(_, pair_idx) in index.neighbors_of(0) {
+            assert!(
+                index.pair(pair_idx).pixels.len() >= OMEN_MIN_INFORMATIVE_PIXELS,
+                "expected >= 6 distinguishing pixels, got {}",
+                index.pair(pair_idx).pixels.len()
+            );
+        }
+
+        let cfg = IconMatchConfig::default();
+
+        // 1. Vivid colored blue twin -> exact A.
+        let res_blue = match_slot_icon_outcome(
+            &blue_omen_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+            SlotTint::Blue,
+            Some(&index),
+        );
+        assert!(
+            matches!(res_blue, SlotMatchOutcome::Matched(ref m) if m.canonical_id == "omen-of-sinistral-exaltation"),
+            "vivid blue twin must resolve cleanly to A, got {res_blue:?}"
+        );
+
+        // 2. Vivid colored gold twin -> exact B.
+        let res_gold = match_slot_icon_outcome(
+            &gold_omen_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+            SlotTint::Blue,
+            Some(&index),
+        );
+        assert!(
+            matches!(res_gold, SlotMatchOutcome::Matched(ref m) if m.canonical_id == "omen-of-sinistral-erasure"),
+            "vivid gold twin must resolve cleanly to B, got {res_gold:?}"
+        );
+
+        // 3. Vivid 3rd violet twin -> exact C.
+        let res_violet = match_slot_icon_outcome(
+            &violet_omen_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+            SlotTint::Unknown,
+            Some(&index),
+        );
+        assert!(
+            matches!(res_violet, SlotMatchOutcome::Matched(ref m) if m.canonical_id == "omen-of-sinistral-annulment"),
+            "vivid violet twin must resolve cleanly to C, got {res_violet:?}"
+        );
+
+        // 4. Greyed / low-sat twin B -> MUST return AmbiguousOmens containing all 3 cluster members,
+        // NEVER returning twin A or B alone!
+        let grey_gold = desaturate_snapshot(&gold_omen_img, 0.12);
+        let res_grey = match_slot_icon_outcome(
+            &grey_gold,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+            SlotTint::Unknown,
+            Some(&index),
+        );
+        match res_grey {
+            SlotMatchOutcome::AmbiguousOmens(mut indices) => {
+                indices.sort_unstable();
+                assert_eq!(indices, vec![0, 1, 2]);
+            }
+            other => panic!("greyed twin B must return AmbiguousOmens([0,1,2]), got {other:?}"),
+        }
+        // Public Option<IconMatch> API must also return None on AmbiguousOmens.
+        assert!(match_slot_icon(&grey_gold, ItemSlotSize::ONE_BY_ONE, &templates, &cfg).is_none());
+
+        // 5. Red-tinted twin B (SlotTint::Red) -> MUST forbid single-winner tie-break and return
+        // AmbiguousOmens even when saturation is high!
+        let res_red = match_slot_icon_outcome(
+            &gold_omen_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+            SlotTint::Red,
+            Some(&index),
+        );
+        match res_red {
+            SlotMatchOutcome::AmbiguousOmens(mut indices) => {
+                indices.sort_unstable();
+                assert_eq!(indices, vec![0, 1, 2]);
+            }
+            other => panic!("red-tinted twin B must return AmbiguousOmens([0,1,2]), got {other:?}"),
+        }
+
+        // 6. Non-Omen and Unique items with `omen-of-` prefix are NEVER indexed as Omen doppelgängers.
+        let non_omen_templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "idol-of-exaltation".to_owned(),
+                name: "Idol A".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: blue_omen_img,
+            })
+            .expect("idol A"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-unique-relic".to_owned(),
+                name: "Unique Omen Relic".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: gold_omen_img,
+            })
+            .expect("unique omen")
+            .with_is_unique(true),
+        ];
+        let non_omen_index = OmenDoppelgangerIndex::build(&non_omen_templates);
+        assert_eq!(non_omen_index.neighbors_of(0), []);
+        assert_eq!(non_omen_index.neighbors_of(1), []);
+        let res_non_omen = match_slot_icon_outcome(
+            &grey_gold,
+            ItemSlotSize::ONE_BY_ONE,
+            &non_omen_templates,
+            &cfg,
+            SlotTint::Red,
+            Some(&non_omen_index),
+        );
+        assert!(
+            !matches!(res_non_omen, SlotMatchOutcome::AmbiguousOmens(_)),
+            "non-Omen/unique items must never emit AmbiguousOmens, got {res_non_omen:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ambiguous_omen_1x1_fragment_never_slices_unmatched_2x4_item() {
+        let grid = RitualGrid {
+            bounds: Rect {
+                x: 410,
+                y: 355,
+                width: 842,
+                height: 702,
+            },
+            origin_x: 410.0,
+            origin_y: 355.0,
+            cell_w: 70.18,
+            cell_h: 70.18,
+            confidence: 1.0,
+        };
+        let mut occupied = [[false; 10]; 12];
+        for col in occupied.iter_mut().take(2) {
+            for cell in col.iter_mut().take(4) {
+                *cell = true;
+            }
+        }
+        let mut seams = SeamTable {
+            vert: [[1.0; 10]; 11],
+            horiz: [[1.0; 9]; 12],
+        };
+        for seam in seams.vert[0].iter_mut().take(4) {
+            *seam = 0.15;
+        }
+        for col_seams in seams.horiz.iter_mut().take(2) {
+            for seam in col_seams.iter_mut().take(3) {
+                *seam = 0.15;
+            }
+        }
+        let analysis = RitualGridAnalysis {
+            occupied,
+            occluded: [[false; 10]; 12],
+            tints: [[SlotTint::Red; 10]; 12],
+            sprite_free_corner: [[false; 10]; 12],
+            seams,
+            preliminary_slots: vec![DetectedSlot {
+                col: 0,
+                row: 0,
+                cols: 2,
+                rows: 4,
+                rect: grid.span_rect(0, 0, 2, 4),
+                occluded: false,
+            }],
+        };
+
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-a".to_owned(),
+                name: "Omen of A".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_omen_twin([72, 162, 232]),
+            })
+            .expect("omen A"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-b".to_owned(),
+                name: "Omen of B".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_omen_twin([228, 128, 56]),
+            })
+            .expect("omen B"),
+        ];
+
+        let cand_2x4 = SlotCandidate {
+            col: 0,
+            row: 0,
+            w: 2,
+            h: 4,
+            rect: grid.span_rect(0, 0, 2, 4),
+            is_preliminary: true,
+            should_match: true,
+        };
+        let mut opts = vec![DpOption {
+            col: 0,
+            row: 0,
+            w: 2,
+            h: 4,
+            rect: cand_2x4.rect,
+            icon_match: None,
+            ambiguous_omen_indices: Vec::new(),
+            weight: geometric_slot_weight(&analysis, &cand_2x4),
+        }];
+        for c in 0..2u8 {
+            for r in 0..4u8 {
+                let c1 = SlotCandidate {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: grid.cell_rect(c, r),
+                    is_preliminary: false,
+                    should_match: true,
+                };
+                // AmbiguousOmens routes strictly through geometric Unknown weight (no bonus!).
+                opts.push(DpOption {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: c1.rect,
+                    icon_match: None,
+                    ambiguous_omen_indices: vec![0, 1],
+                    weight: geometric_slot_weight(&analysis, &c1),
+                });
+            }
+        }
+        let stacks = [[StackRead::NoDigits; 10]; 12];
+        let tiled = solve_profile_dp(&occupied, &opts, &templates, &stacks);
+        assert_eq!(tiled.len(), 1, "2x4 item must stay intact: {tiled:?}");
+        assert_eq!((tiled[0].slot.cols, tiled[0].slot.rows), (2, 4));
+        assert_eq!(tiled[0].ambiguous_omen_ids, Vec::<String>::new());
     }
 }
