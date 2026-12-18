@@ -116,15 +116,21 @@ fn spawn_background_sync_and_updates(
     let state_for_sync = Arc::clone(state);
     let mut sync_shutdown_rx = state.shutdown_tx.subscribe();
     rt.spawn(async move {
+        let mut first_tick = true;
+        let mut tick: u64 = 0;
         loop {
             let overlay_league = state_for_sync.current_settings().league;
-            state_for_sync.trigger_overlay_market_refresh(overlay_league, false, true);
-            if let Some(league) = state_for_sync.market_needs_startup_sync() {
-                let _ = state_for_sync.sync_market_prices(&league, true).await;
+            state_for_sync.trigger_overlay_market_refresh(overlay_league, !first_tick, true);
+            if tick.is_multiple_of(3) {
+                if let Some(league) = state_for_sync.market_needs_startup_sync() {
+                    let _ = state_for_sync.sync_market_prices(&league, true).await;
+                }
+                let _ = state_for_sync.sync_community_weights(false).await;
             }
-            let _ = state_for_sync.sync_community_weights(false).await;
+            first_tick = false;
+            tick = tick.wrapping_add(1);
             tokio::select! {
-                () = tokio::time::sleep(std::time::Duration::from_secs(30 * 60)) => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(10 * 60)) => {}
                 changed = sync_shutdown_rx.changed() => {
                     if changed.is_err() || *sync_shutdown_rx.borrow() {
                         break;

@@ -47,6 +47,8 @@ pub struct EssenceMonolithDetection {
     pub anchor_rect: Rect,
     /// Parsed Essence lines directly above `anchor_rect`, sorted top-to-bottom.
     pub essences: Vec<ParsedEssenceLine>,
+    /// `true` when the tooltip contains a `"CORRUPTED"` / `"ОСКВЕРНЕНО"` marker above the anchor.
+    pub is_corrupted: bool,
 }
 
 /// Returns the next-tier Essence name when a monolith Essence upgrades via Vaal Orb, or `None`
@@ -96,9 +98,11 @@ pub fn detect_essence_monolith(
     for anchor in anchors {
         let essences = collect_essences_above_anchor(lines, anchor.rect, frame_w, frame_h);
         if !essences.is_empty() {
+            let is_corrupted = has_corrupted_marker_between(lines, &essences, anchor.rect, frame_w);
             return Some(EssenceMonolithDetection {
                 anchor_rect: anchor.rect,
                 essences,
+                is_corrupted,
             });
         }
     }
@@ -168,6 +172,57 @@ fn collect_essences_above_anchor(
     // Return top-to-bottom order.
     kept.sort_by_key(|e| e.bbox.y);
     kept
+}
+
+fn has_corrupted_marker_between(
+    lines: &[OcrLine],
+    essences: &[ParsedEssenceLine],
+    anchor: Rect,
+    frame_w: u32,
+) -> bool {
+    let tooltip_left = essences
+        .iter()
+        .map(|e| e.bbox.x)
+        .min()
+        .unwrap_or(anchor.x)
+        .min(anchor.x);
+    let tooltip_right = essences
+        .iter()
+        .map(|e| e.bbox.x.saturating_add(e.bbox.width))
+        .max()
+        .unwrap_or_else(|| anchor.x.saturating_add(anchor.width))
+        .max(anchor.x.saturating_add(anchor.width));
+    let pad_x = (anchor.width / 4).max(40).min(frame_w / 4);
+    let band_left = tooltip_left.saturating_sub(pad_x);
+    let band_right = tooltip_right.saturating_add(pad_x).min(frame_w);
+
+    // Inspect lines strictly between the last essence line and the anchor line so monster mods
+    // above the essences (e.g. "Corrupted Blood") cannot trigger false positives.
+    let min_center_y = essences
+        .last()
+        .map_or(0, |last| last.bbox.y.saturating_add(last.bbox.height / 2));
+    let max_center_y = anchor.y.saturating_add(4);
+
+    lines.iter().any(|line| {
+        let r = line.rect;
+        if r == anchor {
+            return false;
+        }
+        let cy = r.y.saturating_add(r.height / 2);
+        if cy < min_center_y || cy >= max_center_y {
+            return false;
+        }
+        let cx = r.x.saturating_add(r.width / 2);
+        let right = r.x.saturating_add(r.width);
+        let overlaps_band =
+            (cx >= band_left && cx <= band_right) || (right >= band_left && r.x <= band_right);
+        overlaps_band && is_corrupted_marker_line(&line.text)
+    })
+}
+
+fn is_corrupted_marker_line(raw: &str) -> bool {
+    let norm = normalize_anchor_text(raw);
+    norm.contains("corrupted") || norm.contains("оскверн")
 }
 
 /// Checks whether an OCR line matches the Essence Monolith anchor text
@@ -683,6 +738,7 @@ mod tests {
 
         let det = detect_essence_monolith(&lines, 2560, 1440).expect("monolith detected");
         assert_eq!(det.anchor_rect, mk_rect(400, 480, 400, 22));
+        assert!(!det.is_corrupted);
         let names: Vec<&str> = det
             .essences
             .iter()
@@ -697,5 +753,57 @@ mod tests {
                 "Perfect Essence of Insulation",
             ]
         );
+    }
+
+    #[test]
+    fn detects_corrupted_marker_in_en_and_ru_without_false_positives() {
+        let base_lines = |marker: Option<&str>| {
+            let mut out = vec![
+                OcrLine {
+                    text: "CULTIST ARCHER".to_owned(),
+                    rect: mk_rect(500, 200, 260, 26),
+                },
+                // Monster mod above essences mentioning "Corrupted" must NOT mark monolith corrupted.
+                OcrLine {
+                    text: "Corrupted Blood".to_owned(),
+                    rect: mk_rect(520, 250, 220, 20),
+                },
+                OcrLine {
+                    text: "GREATER ESSENCE OF THE INFINITE".to_owned(),
+                    rect: mk_rect(480, 340, 300, 24),
+                },
+                OcrLine {
+                    text: "GREATER ESSENCE OF ENHANCEMENT".to_owned(),
+                    rect: mk_rect(475, 372, 310, 24),
+                },
+                OcrLine {
+                    text: "THE MONSTER IS IMPRISONED BY POWERFUL ESSENCES.".to_owned(),
+                    rect: mk_rect(420, 455, 420, 22),
+                },
+                // Unrelated quest text outside horizontal band must NOT mark monolith corrupted.
+                OcrLine {
+                    text: "Travel to the Corrupted Nexus".to_owned(),
+                    rect: mk_rect(2100, 412, 320, 22),
+                },
+            ];
+            if let Some(text) = marker {
+                out.push(OcrLine {
+                    text: text.to_owned(),
+                    rect: mk_rect(570, 412, 120, 22),
+                });
+            }
+            out
+        };
+
+        let clean = detect_essence_monolith(&base_lines(None), 2560, 1440).expect("clean monolith");
+        assert!(!clean.is_corrupted);
+
+        let en = detect_essence_monolith(&base_lines(Some("C0RRUPTED")), 2560, 1440)
+            .expect("en corrupted monolith");
+        assert!(en.is_corrupted);
+
+        let ru = detect_essence_monolith(&base_lines(Some("ОСКВЕРНЕНО")), 2560, 1440)
+            .expect("ru corrupted monolith");
+        assert!(ru.is_corrupted);
     }
 }

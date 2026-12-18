@@ -240,8 +240,54 @@ impl EssenceModule {
             }
         }
 
-        let decision = evaluate_vaal_advice(&detection.essences, prices);
-        let summary_text = format_vaal_summary(&decision, cfg, div_rate, chaos_rate);
+        let (summary_text, summary_conf, summary_rank, summary_tooltip) = if detection.is_corrupted
+        {
+            let total_ex = summarize_monolith(&detection.essences, prices).total_ex;
+            let text = if total_ex > 0.0 {
+                let total_str = format_price_badge(
+                    total_ex,
+                    total_ex,
+                    1,
+                    cfg.display_currency,
+                    div_rate,
+                    chaos_rate,
+                    false,
+                );
+                format!("Итого {total_str} | УЖЕ ОСКВЕРНЁН")
+            } else {
+                "УЖЕ ОСКВЕРНЁН".to_owned()
+            };
+            let tooltip = vec![
+                if total_ex > 0.0 {
+                    format!("Монолит: {total_ex:.1} Ex")
+                } else {
+                    "Монолит: ?".to_owned()
+                },
+                "Монолит уже осквернён".to_owned(),
+            ];
+            (text, PriceConfidence::Unknown, None, tooltip)
+        } else {
+            let decision = evaluate_vaal_advice(&detection.essences, prices);
+            let text = format_vaal_summary(&decision, cfg, div_rate, chaos_rate);
+            let (conf, rank) = match decision.advice {
+                VaalAdvice::Vaal => (PriceConfidence::Solid, Some(1)),
+                VaalAdvice::Risk => (PriceConfidence::LowVol, None),
+                VaalAdvice::Skip => (PriceConfidence::Suspect, None),
+                VaalAdvice::Unknown => (PriceConfidence::Unknown, None),
+            };
+            let tooltip = vec![
+                if decision.vaal_orb_ex > 0.0 {
+                    format!(
+                        "Монолит: {:.1} Ex · Сфера ваал: {:.1} Ex",
+                        decision.total_ex, decision.vaal_orb_ex
+                    )
+                } else {
+                    "Монолит: ? · Сфера ваал: ?".to_owned()
+                },
+                decision.reason_ru,
+            ];
+            (text, conf, rank, tooltip)
+        };
         let last_bottom = detection
             .anchor_rect
             .y
@@ -254,23 +300,6 @@ impl EssenceModule {
             norm.width,
             norm.height,
         );
-        let (summary_conf, summary_rank) = match decision.advice {
-            VaalAdvice::Vaal => (PriceConfidence::Solid, Some(1)),
-            VaalAdvice::Risk => (PriceConfidence::LowVol, None),
-            VaalAdvice::Skip => (PriceConfidence::Suspect, None),
-            VaalAdvice::Unknown => (PriceConfidence::Unknown, None),
-        };
-        let summary_tooltip = vec![
-            if decision.vaal_orb_ex > 0.0 {
-                format!(
-                    "Монолит: {:.1} Ex · Сфера ваал: {:.1} Ex",
-                    decision.total_ex, decision.vaal_orb_ex
-                )
-            } else {
-                "Монолит: ? · Сфера ваал: ?".to_owned()
-            },
-            decision.reason_ru,
-        ];
         annotations.push(OverlayAnnotation {
             rect: view.to_client_rect(summary_rect_1440),
             badge_text: summary_text,
@@ -1212,6 +1241,7 @@ mod tests {
         let det = module
             .detect_on_frame(&frame, GameLanguage::En)
             .expect("must detect single Essence monolith on essence_monolith_sample.jpg");
+        assert!(!det.is_corrupted);
         let names: Vec<&str> = det
             .essences
             .iter()
@@ -1302,6 +1332,7 @@ mod tests {
         let det = module
             .detect_on_frame(&frame, GameLanguage::En)
             .expect("must detect multi Essence monolith on essence_monolith_multi_sample.jpg");
+        assert!(!det.is_corrupted);
         let names: Vec<&str> = det
             .essences
             .iter()
@@ -1328,6 +1359,73 @@ mod tests {
             "expected Russian VAAL recommendation for cheap 4-essence monolith with Perfect: {}",
             anns[4].badge_text
         );
+    }
+
+    #[test]
+    fn real_fixture_corrupted_essence_monolith_ocr_and_summary() {
+        if !has_en_ocr() {
+            return;
+        }
+        let frame = load_image_snapshot(&fixture_path("en/essence_monolith_corrupted_sample.jpg"));
+        let book = build_essence_book(&[
+            ("vaal", "Vaal Orb", 2.0),
+            (
+                "greater-essence-of-the-infinite",
+                "Greater Essence of the Infinite",
+                1.2,
+            ),
+            (
+                "greater-essence-of-enhancement",
+                "Greater Essence of Enhancement",
+                1.8,
+            ),
+            (
+                "perfect-essence-of-enhancement",
+                "Perfect Essence of Enhancement",
+                90.0,
+            ),
+        ]);
+
+        let module = EssenceModule::new(GameLanguage::En, true, 0.0);
+        let det = module.detect_on_frame(&frame, GameLanguage::En).expect(
+            "must detect corrupted Essence monolith on essence_monolith_corrupted_sample.jpg",
+        );
+        assert!(
+            det.is_corrupted,
+            "expected CORRUPTED marker to be detected on essence_monolith_corrupted_sample.jpg"
+        );
+        let names: Vec<&str> = det
+            .essences
+            .iter()
+            .map(|e| e.canonical_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Greater Essence of the Infinite",
+                "Greater Essence of Enhancement",
+            ]
+        );
+
+        let anns = module.analyze(&frame, &book);
+        assert_eq!(
+            anns.len(),
+            3,
+            "expected 2 essence pills + 1 already-corrupted summary pill: {anns:?}"
+        );
+        let summary = &anns[2];
+        assert_eq!(summary.badge_text, "Итого 3 Ex | УЖЕ ОСКВЕРНЁН");
+        assert_eq!(summary.confidence, PriceConfidence::Unknown);
+        assert_eq!(summary.highlight_rank, None);
+        assert!(!summary.badge_text.contains('★'));
+        assert!(!summary.badge_text.contains("ВААЛ"));
+
+        let empty_book = build_essence_book(&[]);
+        let empty_anns = module.analyze(&frame, &empty_book);
+        assert_eq!(empty_anns.len(), 3);
+        assert_eq!(empty_anns[2].badge_text, "УЖЕ ОСКВЕРНЁН");
+        assert_eq!(empty_anns[2].confidence, PriceConfidence::Unknown);
+        assert_eq!(empty_anns[2].highlight_rank, None);
     }
 
     #[test]
