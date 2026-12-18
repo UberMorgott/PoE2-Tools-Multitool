@@ -10,16 +10,29 @@ use poe2_core::{
 };
 use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
 use poe2_vision::ritual::{
-    DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS,
-    RITUAL_GRID_ROWS, VisualConfidence, detect_occupied_slots, locate_ritual_grid,
-    match_slot_icon_in_frame,
+    IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS, RITUAL_GRID_ROWS,
+    VisualConfidence, analyze_ritual_grid, locate_ritual_grid,
+    segment_and_match_ritual_slots_with_analysis,
 };
-use poe2_vision::win_ocr::{StackRead, read_stack_status};
+use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_count_detailed};
 
 use crate::overlay_modules::{
     OverlayModule, OverlayScanConfig, build_legend_annotation, decorate_price_badge,
     decorate_suspect_or_price_badge, format_price_badge,
 };
+
+/// Minimum stack-digit OCR confidence required before [`StackRead::Known`] enforces `1x1`-only DP.
+const MIN_STACK_OCR_CONFIDENCE: f32 = 0.72;
+
+#[inline]
+fn gate_stack_reading(reading: &StackOcrReading) -> StackRead {
+    match reading.status {
+        StackRead::Known(_) if reading.confidence < MIN_STACK_OCR_CONFIDENCE => {
+            StackRead::Uncertain
+        }
+        other => other,
+    }
+}
 
 /// Prepared Ritual icon templates plus sibling-name metadata for shared-art icons.
 #[derive(Debug, Default, Clone)]
@@ -115,10 +128,37 @@ impl RitualModule {
             return (Vec::new(), None);
         };
 
-        let slots = detect_occupied_slots(&norm, &grid);
-        if slots.is_empty() {
+        let analysis = analyze_ritual_grid(&norm, &grid);
+        if !analysis.has_occupied_cells() {
             return (Vec::new(), None);
         }
+
+        // Read stack counts only on occupied non-occluded cells so `StackRead::Known(_)`
+        // enforces `1x1` tiling inside the profile DP without wasting OCR on empty cells.
+        let mut cell_stacks =
+            [[StackRead::NoDigits; RITUAL_GRID_ROWS as usize]; RITUAL_GRID_COLS as usize];
+        for r in 0..RITUAL_GRID_ROWS {
+            for c in 0..RITUAL_GRID_COLS {
+                let cu = usize::from(c);
+                let ru = usize::from(r);
+                if analysis.occupied[cu][ru]
+                    && !analysis.occluded[cu][ru]
+                    && let Some(crop) = crop_rgba(&norm, grid.cell_rect(c, r))
+                {
+                    let reading = read_stack_count_detailed(&crop.rgba, crop.width, crop.height);
+                    cell_stacks[cu][ru] = gate_stack_reading(&reading);
+                }
+            }
+        }
+
+        let tiled_slots = segment_and_match_ritual_slots_with_analysis(
+            &norm,
+            &grid,
+            &analysis,
+            &icon_bank.templates,
+            &self.match_config,
+            &cell_stacks,
+        );
 
         let mut acc = RitualScanAccumulator {
             prices,
@@ -126,163 +166,16 @@ impl RitualModule {
             cfg,
             div_rate: prices.divine_rate_ex(),
             chaos_rate: prices.chaos_rate_ex(),
-            annotations: Vec::with_capacity(slots.len() + 1),
+            annotations: Vec::with_capacity(tiled_slots.len() + 1),
             best_known: None,
         };
 
-        // Pass 1: run direct template matching on every visible slot.
-        let mut slot_matches: Vec<Option<IconMatch>> = vec![None; slots.len()];
-        let mut slot_crops: Vec<Option<FrameSnapshot>> = vec![None; slots.len()];
-        let mut consumed = vec![false; slots.len()];
-
-        for (idx, slot) in slots.iter().enumerate() {
-            if slot.occluded {
-                consumed[idx] = true;
-                continue;
-            }
-            let Some(crop) = crop_rgba(&norm, slot.rect) else {
-                consumed[idx] = true;
-                continue;
-            };
-            slot_matches[idx] = match_slot_icon_in_frame(
-                &norm,
-                slot.rect,
-                slot.slot_size(),
-                &icon_bank.templates,
-                &self.match_config,
-            );
-            slot_crops[idx] = Some(crop);
-        }
-
-        // Pass 2: merge unmatched `2x3` slots with an adjacent unmatched `2x1` strip (either one
-        // `2x1` slot or two adjacent `1x1` slots directly above or below) into a `2x4` candidate
-        // (e.g. tall bows whose thin tip cell separates across a horizontal grid seam).
-        let has_2x4_templates = icon_bank
-            .templates
-            .iter()
-            .any(|t| t.slot_size == ItemSlotSize { cols: 2, rows: 4 });
-        if has_2x4_templates {
-            for (idx, slot) in slots.iter().enumerate() {
-                if consumed[idx] || slot_matches[idx].is_some() || slot.cols != 2 || slot.rows != 3
-                {
-                    continue;
-                }
-                let mut best_merge: Option<(DetectedSlot, [usize; 2], usize, IconMatch)> = None;
-                let candidate_strips = [
-                    slot.row.checked_sub(1).map(|r| (r, r)),
-                    (slot.row.saturating_add(3) < RITUAL_GRID_ROWS)
-                        .then_some((slot.row + 3, slot.row)),
-                ];
-                for (strip_row, merged_row) in candidate_strips.into_iter().flatten() {
-                    let Some((strip_idxs, strip_len)) = find_unmatched_2x1_strip(
-                        &slots,
-                        &slot_matches,
-                        &consumed,
-                        slot.col,
-                        strip_row,
-                    ) else {
-                        continue;
-                    };
-                    let mut merged_rect = slot.rect;
-                    for &c_idx in &strip_idxs[..strip_len] {
-                        merged_rect = rect_union(merged_rect, slots[c_idx].rect);
-                    }
-                    let merged_slot = DetectedSlot {
-                        col: slot.col,
-                        row: merged_row,
-                        cols: 2,
-                        rows: 4,
-                        rect: merged_rect,
-                        occluded: false,
-                    };
-                    if let Some(m) = match_slot_icon_in_frame(
-                        &norm,
-                        merged_slot.rect,
-                        merged_slot.slot_size(),
-                        &icon_bank.templates,
-                        &self.match_config,
-                    ) && best_merge
-                        .as_ref()
-                        .is_none_or(|(_, _, _, prev)| m.score > prev.score)
-                    {
-                        best_merge = Some((merged_slot, strip_idxs, strip_len, m));
-                    }
-                }
-
-                if let Some((merged_slot, strip_idxs, strip_len, m)) = best_merge {
-                    consumed[idx] = true;
-                    for &c_idx in &strip_idxs[..strip_len] {
-                        consumed[c_idx] = true;
-                    }
-                    acc.emit_slot(
-                        view.to_client_rect(merged_slot.rect),
-                        merged_slot.slot_size(),
-                        StackRead::NoDigits,
-                        Some(m),
-                    );
-                }
-            }
-        }
-
-        // Pass 3: emit all remaining unconsumed slots (with 2x1 -> two 1x1 split fallback).
-        for (idx, slot) in slots.iter().enumerate() {
-            if consumed[idx] {
-                continue;
-            }
-            let Some(crop) = slot_crops[idx].as_ref() else {
-                continue;
-            };
-            let slot_size = slot.slot_size();
-            let matched = slot_matches[idx].take();
-
-            // When a detected `2x1` slot fails to match any `2x1` template (e.g. two adjacent
-            // 1x1 items merged across a shared tint/seam), split into `(col, row)` and
-            // `(col + 1, row)` and evaluate each `1x1` cell independently.
-            if matched.is_none()
-                && slot.cols == 2
-                && slot.rows == 1
-                && slot.col + 1 < RITUAL_GRID_COLS
-            {
-                let sub_cells = [slot.col, slot.col + 1].map(|sub_col| {
-                    let sub_rect = grid.cell_rect(sub_col, slot.row);
-                    let sub_crop = crop_rgba(&norm, sub_rect);
-                    let sub_match = sub_crop.as_ref().and_then(|_| {
-                        match_slot_icon_in_frame(
-                            &norm,
-                            sub_rect,
-                            ItemSlotSize::ONE_BY_ONE,
-                            &icon_bank.templates,
-                            &self.match_config,
-                        )
-                    });
-                    (sub_rect, sub_crop, sub_match)
-                });
-                if sub_cells.iter().any(|(_, _, m)| m.is_some()) {
-                    for (sub_rect, sub_crop, sub_match) in sub_cells {
-                        let sub_stack = sub_crop.as_ref().map_or(StackRead::NoDigits, |c| {
-                            read_stack_status(&c.rgba, c.width, c.height)
-                        });
-                        acc.emit_slot(
-                            view.to_client_rect(sub_rect),
-                            ItemSlotSize::ONE_BY_ONE,
-                            sub_stack,
-                            sub_match,
-                        );
-                    }
-                    continue;
-                }
-            }
-
-            let stack_read = if slot_size == ItemSlotSize::ONE_BY_ONE {
-                read_stack_status(&crop.rgba, crop.width, crop.height)
-            } else {
-                StackRead::NoDigits
-            };
+        for tiled in tiled_slots {
             acc.emit_slot(
-                view.to_client_rect(slot.rect),
-                slot_size,
-                stack_read,
-                matched,
+                view.to_client_rect(tiled.slot.rect),
+                tiled.slot.slot_size(),
+                tiled.stack,
+                tiled.icon_match,
             );
         }
 
@@ -309,65 +202,6 @@ impl RitualModule {
 
         (annotations, Some(view.to_client_rect(grid.bounds)))
     }
-}
-
-fn rect_union(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
-    let y1 =
-        a.y.saturating_add(a.height)
-            .max(b.y.saturating_add(b.height));
-    Rect {
-        x: x0,
-        y: y0,
-        width: x1.saturating_sub(x0).max(1),
-        height: y1.saturating_sub(y0).max(1),
-    }
-}
-
-/// Finds unmatched, non-occluded, unconsumed slot indices covering `(col..col+2, strip_row)`:
-/// either a single `2x1` slot or two adjacent `1x1` slots.
-fn find_unmatched_2x1_strip(
-    slots: &[DetectedSlot],
-    matches: &[Option<IconMatch>],
-    consumed: &[bool],
-    col: u8,
-    strip_row: u8,
-) -> Option<([usize; 2], usize)> {
-    if let Some(single) = slots.iter().enumerate().find_map(|(idx, s)| {
-        (!s.occluded
-            && !consumed[idx]
-            && matches[idx].is_none()
-            && s.col == col
-            && s.row == strip_row
-            && s.cols == 2
-            && s.rows == 1)
-            .then_some(idx)
-    }) {
-        return Some(([single, single], 1));
-    }
-    let left = slots.iter().enumerate().find_map(|(idx, s)| {
-        (!s.occluded
-            && !consumed[idx]
-            && matches[idx].is_none()
-            && s.col == col
-            && s.row == strip_row
-            && s.cols == 1
-            && s.rows == 1)
-            .then_some(idx)
-    })?;
-    let right = slots.iter().enumerate().find_map(|(idx, s)| {
-        (!s.occluded
-            && !consumed[idx]
-            && matches[idx].is_none()
-            && s.col == col + 1
-            && s.row == strip_row
-            && s.cols == 1
-            && s.rows == 1)
-            .then_some(idx)
-    })?;
-    Some(([left, right], 2))
 }
 
 struct RitualScanAccumulator<'a> {
@@ -542,7 +376,8 @@ impl RitualScanAccumulator<'_> {
     }
 }
 
-/// Decodes cached PNG and WebP icon files into [`PreparedIcon`] templates ready for [`match_slot_icon_in_frame`].
+/// Decodes cached PNG and WebP icon files into [`PreparedIcon`] templates ready for
+/// [`poe2_vision::ritual::segment_and_match_ritual_slots`].
 #[must_use]
 pub fn prepare_icons_from_paths(
     catalog: &[CatalogIconEntry],
@@ -595,12 +430,13 @@ mod tests {
     use poe2_market::LivePriceBook;
     use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
     use poe2_vision::ritual::{
-        IconMatchConfig, IconTemplate, PreparedIcon, VisualConfidence, detect_occupied_slots,
-        locate_ritual_grid, match_slot_icon,
+        IconMatchConfig, IconTemplate, PreparedIcon, VisualConfidence, analyze_ritual_grid,
+        detect_occupied_slots, locate_ritual_grid, match_slot_icon,
+        segment_and_match_ritual_slots_with_analysis,
     };
-    use poe2_vision::win_ocr::{StackRead, read_stack_status};
+    use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_status};
 
-    use super::{RitualIconBank, RitualModule, prepare_icons_from_paths};
+    use super::{RitualIconBank, RitualModule, gate_stack_reading, prepare_icons_from_paths};
     use crate::overlay_modules::{
         LEGEND_TEXT_EN, LEGEND_TEXT_RU, OverlayModule, OverlayScanConfig,
     };
@@ -1620,35 +1456,35 @@ mod tests {
         let grid = locate_ritual_grid(&norm).expect("locate ritual grid on bow sample");
         let slots = detect_occupied_slots(&norm, &grid);
 
-        let (bow_body, top_rect, top_slot_count) = slots
+        let (bow_body, top_slot_count) = slots
             .iter()
             .filter(|s| !s.occluded && s.cols == 2 && s.rows == 3 && s.row > 0)
             .find_map(|body| {
                 let top_row = body.row - 1;
-                if let Some(single) = slots.iter().find(|s| {
+                if slots.iter().any(|s| {
                     !s.occluded
                         && s.col == body.col
                         && s.row == top_row
                         && s.cols == 2
                         && s.rows == 1
                 }) {
-                    return Some((*body, single.rect, 1usize));
+                    return Some((*body, 1usize));
                 }
-                let left = slots.iter().find(|s| {
+                let has_left = slots.iter().any(|s| {
                     !s.occluded
                         && s.col == body.col
                         && s.row == top_row
                         && s.cols == 1
                         && s.rows == 1
-                })?;
-                let right = slots.iter().find(|s| {
+                });
+                let has_right = slots.iter().any(|s| {
                     !s.occluded
                         && s.col == body.col + 1
                         && s.row == top_row
                         && s.cols == 1
                         && s.rows == 1
-                })?;
-                Some((*body, super::rect_union(left.rect, right.rect), 2usize))
+                });
+                (has_left && has_right).then_some((*body, 2usize))
             })
             .unwrap_or_else(|| {
                 panic!(
@@ -1656,7 +1492,7 @@ mod tests {
                 )
             });
 
-        let merged_rect = super::rect_union(bow_body.rect, top_rect);
+        let merged_rect = grid.span_rect(bow_body.col, bow_body.row - 1, 2, 4);
         let bow_crop = crop_rgba(&norm, merged_rect).expect("crop merged 2x4 bow");
         let bow_template = PreparedIcon::prepare(&IconTemplate {
             canonical_id: "widowhail".to_owned(),
@@ -1691,6 +1527,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ritual_2x3_plus_two_1x1_above_merges_into_matched_2x4_bow() {
         let frame = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
         let (_, mut norm) = normalize_to_1440(&frame);
@@ -1788,8 +1625,129 @@ mod tests {
                 a.rect == dst_rect && a.tooltip_lines.iter().any(|l| l.contains("Split Bow 2x4"))
             })
             .expect("expected merged 2x4 bow annotation at dst_rect");
-        assert_eq!(bow_ann.badge_text, "★ 180 Ex");
-        assert_eq!(bow_ann.highlight_rank, Some(1));
+        assert!(
+            bow_ann.badge_text == "180 Ex" || bow_ann.badge_text == "★ 180 Ex",
+            "unexpected merged bow badge: {}",
+            bow_ann.badge_text
+        );
         assert_eq!(bow_ann.confidence, PriceConfidence::Solid);
+        let best_picks: Vec<_> = with_template
+            .iter()
+            .filter(|a| a.highlight_rank == Some(1))
+            .collect();
+        assert_eq!(best_picks.len(), 1);
+        assert_eq!(best_picks[0].badge_text, "★ 180 Ex");
+        assert!(
+            best_picks[0]
+                .tooltip_lines
+                .iter()
+                .any(|l| l.contains("Split Bow 2x4"))
+        );
+    }
+
+    #[test]
+    fn ritual_module_produces_non_overlapping_annotations_across_all_six_fixtures() {
+        let fixtures = [
+            "en/ritual_favours_sample.jpg",
+            "en/ritual_favours_inventory_open_sample.jpg",
+            "en/ritual_favours_full_col0_sample.jpg",
+            "en/ritual_favours_bow_sample.jpg",
+            "en/ritual_favours_blue_adjacent_1.jpg",
+            "en/ritual_favours_blue_adjacent_2.jpg",
+        ];
+        let empty_book = build_test_book(&[], 265.0);
+        let module = RitualModule::default();
+
+        for fixture in fixtures {
+            let frame = load_image_snapshot(&fixture_path(fixture));
+            let (anns, grid_rect) = module.analyze_with_grid(&frame, &empty_book);
+            assert!(grid_rect.is_some(), "{fixture}: expected detected grid");
+            assert!(
+                !anns.is_empty(),
+                "{fixture}: expected non-empty slot annotations"
+            );
+            // Verify zero overlapping slot bounding boxes (ignoring 1px rounding borders).
+            for (i, a) in anns.iter().enumerate() {
+                for b in anns.iter().skip(i + 1) {
+                    let overlap_x = (a.rect.x + a.rect.width)
+                        .min(b.rect.x + b.rect.width)
+                        .saturating_sub(a.rect.x.max(b.rect.x));
+                    let overlap_y = (a.rect.y + a.rect.height)
+                        .min(b.rect.y + b.rect.height)
+                        .saturating_sub(a.rect.y.max(b.rect.y));
+                    assert!(
+                        overlap_x <= 2 || overlap_y <= 2,
+                        "{fixture}: overlapping annotations {:?} and {:?}",
+                        a.rect,
+                        b.rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_confidence_known_stack_downgrades_to_uncertain_and_allows_multi_cell_dp() {
+        let low_conf = StackOcrReading {
+            status: StackRead::Known(1),
+            count: Some(1),
+            raw_text: "1".to_owned(),
+            is_approximate: false,
+            confidence: 0.53,
+        };
+        let high_conf = StackOcrReading {
+            status: StackRead::Known(1),
+            count: Some(1),
+            raw_text: "1".to_owned(),
+            is_approximate: false,
+            confidence: 0.78,
+        };
+        let no_digits = StackOcrReading {
+            status: StackRead::NoDigits,
+            count: None,
+            raw_text: String::new(),
+            is_approximate: false,
+            confidence: 0.0,
+        };
+
+        assert_eq!(gate_stack_reading(&low_conf), StackRead::Uncertain);
+        assert_eq!(gate_stack_reading(&high_conf), StackRead::Known(1));
+        assert_eq!(gate_stack_reading(&no_digits), StackRead::NoDigits);
+
+        // Verify a gated 0.53 Known(1) reading on a 2x3 item's top-left cell does NOT reject the 2x3 match.
+        let frame = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
+        let (_, norm) = normalize_to_1440(&frame);
+        let grid = locate_ritual_grid(&norm).expect("locate ritual grid");
+        let analysis = analyze_ritual_grid(&norm, &grid);
+
+        let armour_rect = grid.span_rect(0, 0, 2, 3);
+        let armour_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "waveshaper-2x3".to_owned(),
+            name: "Waveshaper 2x3".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 3 },
+            image: crop_rgba(&norm, armour_rect).expect("crop 2x3 armour"),
+        })
+        .expect("prepare 2x3 template");
+
+        let mut cell_stacks = [[StackRead::NoDigits; 10]; 12];
+        cell_stacks[0][0] = gate_stack_reading(&low_conf);
+        let tiled = segment_and_match_ritual_slots_with_analysis(
+            &norm,
+            &grid,
+            &analysis,
+            &[armour_tmpl],
+            &IconMatchConfig::default(),
+            &cell_stacks,
+        );
+        assert!(
+            tiled.iter().any(|t| t.slot.col == 0
+                && t.slot.row == 0
+                && t.slot.cols == 2
+                && t.slot.rows == 3
+                && t.icon_match
+                    .as_ref()
+                    .is_some_and(|m| m.canonical_id == "waveshaper-2x3")),
+            "low-confidence 0.53 Known(1) must downgrade to Uncertain and allow 2x3 match: {tiled:?}"
+        );
     }
 }

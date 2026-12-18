@@ -4,9 +4,10 @@
 use std::collections::VecDeque;
 
 use poe2_core::{FrameSnapshot, ItemSlotSize, Rect};
+use rayon::prelude::*;
 
 use crate::game_view::{resize_region_bilinear, resize_region_box_area};
-use crate::win_ocr::{OverlayVisionError, pixel_luma};
+use crate::win_ocr::{OverlayVisionError, StackRead, pixel_luma};
 
 /// Number of columns in the `PoE` 2 Ritual Favours grid.
 pub const RITUAL_GRID_COLS: u8 = 12;
@@ -87,7 +88,7 @@ impl DetectedSlot {
 struct GridMaps {
     w: usize,
     h: usize,
-    /// Column-major prefix sums of vertical gridline ridge response: `v_col[x * (h+1) + y]`.
+    /// Row-major vertical prefix sums of vertical gridline ridge response: `v_col[y * w + x]`.
     v_col: Vec<u32>,
     /// Row-major prefix sums of horizontal gridline ridge response: `h_row[y * (w+1) + x]`.
     h_row: Vec<u32>,
@@ -107,12 +108,13 @@ impl GridMaps {
                     .round() as u8;
         }
 
-        let mut v_col = vec![0u32; width * (height + 1)];
+        let mut v_col = vec![0u32; (height + 1) * width];
         let mut h_row = vec![0u32; height * (width + 1)];
         let mut dark = vec![0u32; (height + 1) * (width + 1)];
 
         for y in 0..height {
             let row_off = y * width;
+            let next_row_off = (y + 1) * width;
             let h_prefix_off = y * (width + 1);
             let mut dark_row_acc = 0u32;
             let mut h_acc = 0u32;
@@ -141,7 +143,7 @@ impl GridMaps {
                 } else {
                     0
                 };
-                v_col[x * (height + 1) + (y + 1)] = v_col[x * (height + 1) + y] + vr;
+                v_col[next_row_off + x] = v_col[row_off + x] + vr;
 
                 // Horizontal gridline ridge: thin 1-2px ridge flanked by darker cell interiors.
                 let hr = if y >= 4 && y + 4 < height && center < 135 {
@@ -175,8 +177,7 @@ impl GridMaps {
 
     #[inline]
     fn v_seg(&self, x: usize, y0: usize, y1: usize) -> u32 {
-        let base = x * (self.h + 1);
-        self.v_col[base + y1] - self.v_col[base + y0]
+        self.v_col[y1 * self.w + x] - self.v_col[y0 * self.w + x]
     }
 
     #[inline]
@@ -657,13 +658,67 @@ const CELL_COUNT: usize = (RITUAL_GRID_COLS as usize) * (RITUAL_GRID_ROWS as usi
 const REF_PATCH_SIDE: usize = 12;
 const REF_PATCH_LEN: usize = REF_PATCH_SIDE * REF_PATCH_SIDE;
 
+/// Dominant dark-background tint of a Ritual grid cell (excluding bright sprite pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotTint {
+    /// Unaffordable Ritual item dark-red background tint.
+    Red,
+    /// Affordable Ritual item dark-blue background tint.
+    Blue,
+    /// Empty, neutral, loot-filter-overridden, or sprite-covered cell with no clear red/blue tint.
+    Unknown,
+}
+
+impl SlotTint {
+    /// Returns `true` when two cell tints can belong to the same multi-cell item.
+    ///
+    /// `Red` and `Blue` are mutually incompatible; `Unknown` is compatible with either.
+    #[must_use]
+    pub const fn is_compatible(self, other: Self) -> bool {
+        !matches!(
+            (self, other),
+            (Self::Red, Self::Blue) | (Self::Blue, Self::Red)
+        )
+    }
+}
+
 #[derive(Clone)]
 struct CellStats {
     mean_luma: f32,
     std_luma: f32,
     mean_chroma: f32,
     edge_energy: f32,
+    dark_bg_luma: f32,
+    tint: SlotTint,
     patch_rgb: [[f32; 3]; REF_PATCH_LEN],
+}
+
+/// Shared per-cell Ritual grid analysis used by both [`detect_occupied_slots`] and
+/// [`segment_and_match_ritual_slots_with_analysis`].
+#[derive(Clone)]
+pub struct RitualGridAnalysis {
+    pub occupied: [[bool; 10]; 12],
+    pub occluded: [[bool; 10]; 12],
+    pub tints: [[SlotTint; 10]; 12],
+    sprite_free_corner: [[bool; 10]; 12],
+    seams: SeamTable,
+    preliminary_slots: Vec<DetectedSlot>,
+}
+
+impl RitualGridAnalysis {
+    /// Returns `true` if at least one cell in the 12×10 grid is occupied.
+    #[must_use]
+    pub fn has_occupied_cells(&self) -> bool {
+        self.occupied
+            .iter()
+            .any(|col| col.iter().any(|&is_occ| is_occ))
+    }
+
+    /// Returns the preliminary geometric slots produced before template-guided DP tiling.
+    #[must_use]
+    pub fn preliminary_slots(&self) -> &[DetectedSlot] {
+        &self.preliminary_slots
+    }
 }
 
 #[inline]
@@ -677,6 +732,37 @@ fn frame_px(frame: &FrameSnapshot, x: u32, y: u32) -> [u8; 4] {
         frame.rgba[off + 2],
         frame.rgba[off + 3],
     ]
+}
+
+const UNIFORM_BG_MAX_GRADIENT: u8 = 4;
+const MIN_UNIFORM_DARK_PIXELS: u32 = 24;
+
+#[inline]
+fn is_locally_uniform_bg_pixel(frame: &FrameSnapshot, x: u32, y: u32, px: [u8; 4]) -> bool {
+    let neighbors = [
+        frame_px(frame, x - 1, y),
+        frame_px(frame, x + 1, y),
+        frame_px(frame, x, y - 1),
+        frame_px(frame, x, y + 1),
+    ];
+    neighbors.iter().all(|nb| {
+        px[0].abs_diff(nb[0]) <= UNIFORM_BG_MAX_GRADIENT
+            && px[1].abs_diff(nb[1]) <= UNIFORM_BG_MAX_GRADIENT
+            && px[2].abs_diff(nb[2]) <= UNIFORM_BG_MAX_GRADIENT
+    })
+}
+
+fn classify_cell_tint(uniform_dark: u32, red_uniform: u32, blue_uniform: u32) -> SlotTint {
+    if uniform_dark < MIN_UNIFORM_DARK_PIXELS {
+        return SlotTint::Unknown;
+    }
+    if red_uniform * 10 >= uniform_dark * 7 && red_uniform > blue_uniform * 3 {
+        SlotTint::Red
+    } else if blue_uniform * 10 >= uniform_dark * 7 && blue_uniform > red_uniform * 3 {
+        SlotTint::Blue
+    } else {
+        SlotTint::Unknown
+    }
 }
 
 #[allow(
@@ -696,6 +782,11 @@ fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
     let mut sum_chroma = 0.0f64;
     let mut sum_edge = 0.0f64;
     let mut count = 0u32;
+    let mut dark_bg_count = 0u32;
+    let mut dark_bg_luma_sum = 0.0f64;
+    let mut uniform_dark_count = 0u32;
+    let mut red_uniform_count = 0u32;
+    let mut blue_uniform_count = 0u32;
 
     for y in y0..y1 {
         for x in x0..x1 {
@@ -706,6 +797,29 @@ fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
             sum_l += l;
             sum_l2 += l * l;
             sum_chroma += f64::from(cmax - cmin);
+
+            if l < 45.0 && cmax < 95 {
+                dark_bg_count += 1;
+                dark_bg_luma_sum += l;
+                // Only locally flat dark background pixels vote on slot tint so dark-blue
+                // textured sprite pixels on a red slot never flip a cell to `SlotTint::Blue`.
+                if x > x0
+                    && x + 1 < x1
+                    && y > y0
+                    && y + 1 < y1
+                    && is_locally_uniform_bg_pixel(frame, x, y, px)
+                {
+                    uniform_dark_count += 1;
+                    let r_ch = i32::from(px[0]);
+                    let g_ch = i32::from(px[1]);
+                    let b_ch = i32::from(px[2]);
+                    if r_ch > b_ch + 12 && r_ch > g_ch + 8 {
+                        red_uniform_count += 1;
+                    } else if b_ch > r_ch + 10 && b_ch >= g_ch {
+                        blue_uniform_count += 1;
+                    }
+                }
+            }
 
             if x > x0 && y > y0 {
                 let lp = f64::from(pixel_luma(frame_px(frame, x - 1, y)));
@@ -719,6 +833,12 @@ fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
     let n = f64::from(count.max(1));
     let mean_l = sum_l / n;
     let var_l = (sum_l2 / n - mean_l * mean_l).max(0.0);
+    let dark_bg_luma = if dark_bg_count >= 16 {
+        (dark_bg_luma_sum / f64::from(dark_bg_count)) as f32
+    } else {
+        mean_l as f32
+    };
+    let tint = classify_cell_tint(uniform_dark_count, red_uniform_count, blue_uniform_count);
 
     // 12x12 sampled interior RGB patch for empty-cell background comparison.
     let mut patch_rgb = [[0.0f32; 3]; REF_PATCH_LEN];
@@ -739,6 +859,8 @@ fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
         std_luma: var_l.sqrt() as f32,
         mean_chroma: (sum_chroma / n) as f32,
         edge_energy: (sum_edge / n) as f32,
+        dark_bg_luma,
+        tint,
         patch_rgb,
     }
 }
@@ -1182,16 +1304,70 @@ fn split_connected_cells(cells: &[(u8, u8)]) -> Vec<Vec<(u8, u8)>> {
 /// Seam score below which adjacent occupied cells are merged into one multi-cell item.
 const SEAM_MERGE_THRESHOLD: f32 = 0.65;
 
-/// Detects occupied slots inside `grid`, merging continuous multi-cell gear (e.g. `2x3` armour,
-/// `2x4` shields/weapons) into single [`DetectedSlot`] footprints and flagging tooltip-occluded
-/// regions.
-///
-/// Resilient to both `apply_item_filter_to_ritual=false` and `true` (colored cell tints/borders).
+fn estimate_tint_dark_luma(
+    stats: &[CellStats],
+    occupied: &[[bool; 10]; 12],
+    tints: &[[SlotTint; 10]; 12],
+    target: SlotTint,
+    fallback: f32,
+) -> f32 {
+    let mut samples = Vec::new();
+    for r in 0..RITUAL_GRID_ROWS {
+        for c in 0..RITUAL_GRID_COLS {
+            let cu = usize::from(c);
+            let ru = usize::from(r);
+            if occupied[cu][ru] && tints[cu][ru] == target {
+                let st = &stats[ru * usize::from(RITUAL_GRID_COLS) + cu];
+                samples.push(st.dark_bg_luma);
+            }
+        }
+    }
+    if samples.is_empty() {
+        return fallback;
+    }
+    samples.sort_unstable_by(f32::total_cmp);
+    if samples.len() >= 4 {
+        percentile_sorted(&samples, 1, 4)
+    } else {
+        percentile_sorted(&samples, 1, 2)
+    }
+}
+
+fn component_tint(cells: &[(u8, u8)], tints: &[[SlotTint; 10]; 12]) -> SlotTint {
+    let mut has_red = false;
+    let mut has_blue = false;
+    for &(c, r) in cells {
+        match tints[usize::from(c)][usize::from(r)] {
+            SlotTint::Red => has_red = true,
+            SlotTint::Blue => has_blue = true,
+            SlotTint::Unknown => {}
+        }
+    }
+    match (has_red, has_blue) {
+        (true, false) => SlotTint::Red,
+        (false, true) => SlotTint::Blue,
+        _ => SlotTint::Unknown,
+    }
+}
+
+/// Computes shared per-cell occupancy, tint, seam strength, occlusion, and preliminary slot
+/// footprints inside `grid`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Vec<DetectedSlot> {
+pub fn analyze_ritual_grid(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> RitualGridAnalysis {
+    let empty_seams = SeamTable {
+        vert: [[1.0; 10]; 11],
+        horiz: [[1.0; 9]; 12],
+    };
     if !norm_1440.is_valid() {
-        return Vec::new();
+        return RitualGridAnalysis {
+            occupied: [[false; 10]; 12],
+            occluded: [[false; 10]; 12],
+            tints: [[SlotTint::Unknown; 10]; 12],
+            sprite_free_corner: [[false; 10]; 12],
+            seams: empty_seams,
+            preliminary_slots: Vec::new(),
+        };
     }
 
     let mut stats = Vec::with_capacity(CELL_COUNT);
@@ -1204,9 +1380,12 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
     let (empty_luma, empty_chroma, empty_patch) = estimate_empty_reference(&stats);
 
     let mut occupied = [[false; 10]; 12];
+    let mut tints = [[SlotTint::Unknown; 10]; 12];
     for r in 0..RITUAL_GRID_ROWS {
         for c in 0..RITUAL_GRID_COLS {
-            let s = &stats[usize::from(r) * usize::from(RITUAL_GRID_COLS) + usize::from(c)];
+            let cu = usize::from(c);
+            let ru = usize::from(r);
+            let s = &stats[ru * usize::from(RITUAL_GRID_COLS) + cu];
             let patch_diff = patch_l1_diff(&s.patch_rgb, &empty_patch);
             let luma_delta = (s.mean_luma - empty_luma).abs();
             let chroma_delta = s.mean_chroma - empty_chroma;
@@ -1217,15 +1396,42 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
                 || luma_delta >= 12.0
                 || chroma_delta >= 10.0
                 || (s.std_luma >= 14.0 && s.edge_energy >= 6.0);
-            occupied[usize::from(c)][usize::from(r)] = is_occ;
+            occupied[cu][ru] = is_occ;
+            if is_occ {
+                tints[cu][ru] = s.tint;
+            }
+        }
+    }
+
+    let red_bg_luma =
+        estimate_tint_dark_luma(&stats, &occupied, &tints, SlotTint::Red, empty_luma + 6.0);
+    let blue_bg_luma =
+        estimate_tint_dark_luma(&stats, &occupied, &tints, SlotTint::Blue, empty_luma + 2.0);
+    let mut sprite_free_corner = [[false; 10]; 12];
+    for r in 0..RITUAL_GRID_ROWS {
+        for c in 0..RITUAL_GRID_COLS {
+            let cu = usize::from(c);
+            let ru = usize::from(r);
+            if !occupied[cu][ru] {
+                continue;
+            }
+            let st = &stats[ru * usize::from(RITUAL_GRID_COLS) + cu];
+            let local_bg = match tints[cu][ru] {
+                SlotTint::Red => red_bg_luma,
+                SlotTint::Blue => blue_bg_luma,
+                SlotTint::Unknown => empty_luma,
+            };
+            // Measure deviation from local dark background of the cell's tint so dark-red
+            // empty corners (`luma ~13..22`) of unaffordable `2x3`/`2x4` gear match blue ones.
+            sprite_free_corner[cu][ru] = st.edge_energy < 2.8
+                && st.std_luma < 8.5
+                && st.mean_luma <= local_bg + 5.5
+                && st.mean_luma <= st.dark_bg_luma + 4.0;
         }
     }
 
     // Measure every internal seam between adjacent occupied cells.
-    let mut seams = SeamTable {
-        vert: [[1.0; 10]; 11],
-        horiz: [[1.0; 9]; 12],
-    };
+    let mut seams = empty_seams;
     for r in 0..RITUAL_GRID_ROWS {
         for c in 0..(RITUAL_GRID_COLS - 1) {
             if occupied[usize::from(c)][usize::from(r)]
@@ -1247,7 +1453,7 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
         }
     }
 
-    // Connected components over occupied cells linked by low-seam (continuous) boundaries.
+    // Connected components over occupied cells linked by low-seam, tint-compatible boundaries.
     let mut visited = [[false; 10]; 12];
     let mut components: Vec<Vec<(u8, u8)>> = Vec::new();
     let mut queue = VecDeque::new();
@@ -1262,47 +1468,74 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
             visited[cu][ru] = true;
             queue.push_back((c, r));
             let mut comp = Vec::new();
+            let mut comp_tint = tints[cu][ru];
 
             while let Some((cc, cr)) = queue.pop_front() {
                 comp.push((cc, cr));
                 let ccu = usize::from(cc);
                 let cru = usize::from(cr);
 
-                // Left neighbor
-                if cc > 0
-                    && occupied[ccu - 1][cru]
-                    && !visited[ccu - 1][cru]
-                    && seams.vert[ccu - 1][cru] < SEAM_MERGE_THRESHOLD
-                {
-                    visited[ccu - 1][cru] = true;
-                    queue.push_back((cc - 1, cr));
+                let try_visit = |nc: u8,
+                                 nr: u8,
+                                 seam: f32,
+                                 visited: &mut [[bool; 10]; 12],
+                                 comp_tint: &mut SlotTint,
+                                 queue: &mut VecDeque<(u8, u8)>| {
+                    let ncu = usize::from(nc);
+                    let nru = usize::from(nr);
+                    let nt = tints[ncu][nru];
+                    if occupied[ncu][nru]
+                        && !visited[ncu][nru]
+                        && seam < SEAM_MERGE_THRESHOLD
+                        && comp_tint.is_compatible(nt)
+                    {
+                        if *comp_tint == SlotTint::Unknown && nt != SlotTint::Unknown {
+                            *comp_tint = nt;
+                        }
+                        visited[ncu][nru] = true;
+                        queue.push_back((nc, nr));
+                    }
+                };
+
+                if cc > 0 {
+                    try_visit(
+                        cc - 1,
+                        cr,
+                        seams.vert[ccu - 1][cru],
+                        &mut visited,
+                        &mut comp_tint,
+                        &mut queue,
+                    );
                 }
-                // Right neighbor
-                if cc + 1 < RITUAL_GRID_COLS
-                    && occupied[ccu + 1][cru]
-                    && !visited[ccu + 1][cru]
-                    && seams.vert[ccu][cru] < SEAM_MERGE_THRESHOLD
-                {
-                    visited[ccu + 1][cru] = true;
-                    queue.push_back((cc + 1, cr));
+                if cc + 1 < RITUAL_GRID_COLS {
+                    try_visit(
+                        cc + 1,
+                        cr,
+                        seams.vert[ccu][cru],
+                        &mut visited,
+                        &mut comp_tint,
+                        &mut queue,
+                    );
                 }
-                // Up neighbor
-                if cr > 0
-                    && occupied[ccu][cru - 1]
-                    && !visited[ccu][cru - 1]
-                    && seams.horiz[ccu][cru - 1] < SEAM_MERGE_THRESHOLD
-                {
-                    visited[ccu][cru - 1] = true;
-                    queue.push_back((cc, cr - 1));
+                if cr > 0 {
+                    try_visit(
+                        cc,
+                        cr - 1,
+                        seams.horiz[ccu][cru - 1],
+                        &mut visited,
+                        &mut comp_tint,
+                        &mut queue,
+                    );
                 }
-                // Down neighbor
-                if cr + 1 < RITUAL_GRID_ROWS
-                    && occupied[ccu][cru + 1]
-                    && !visited[ccu][cru + 1]
-                    && seams.horiz[ccu][cru] < SEAM_MERGE_THRESHOLD
-                {
-                    visited[ccu][cru + 1] = true;
-                    queue.push_back((cc, cr + 1));
+                if cr + 1 < RITUAL_GRID_ROWS {
+                    try_visit(
+                        cc,
+                        cr + 1,
+                        seams.horiz[ccu][cru],
+                        &mut visited,
+                        &mut comp_tint,
+                        &mut queue,
+                    );
                 }
             }
 
@@ -1310,21 +1543,26 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
         }
     }
 
-    // Re-attach an isolated sprite-free corner cell (e.g. empty dark corner of a curved 2x4 bow
-    // or tall weapon) ONLY when it fills the missing hole inside an adjacent valid item bounding
-    // box (`cols <= 2 && rows <= 4`). Never merges two distinct items.
+    // Re-attach an isolated sprite-free corner cell (e.g. empty dark-blue or dark-red corner of a
+    // curved 2x4 bow or tall weapon) ONLY when it has compatible tint and fills the missing hole
+    // inside an adjacent valid item bounding box (`cols <= 2 && rows <= 4`).
     let mut absorbed = vec![false; components.len()];
     for i in 0..components.len() {
         if absorbed[i] || components[i].len() != 1 {
             continue;
         }
         let (cc, cr) = components[i][0];
-        let st = &stats[usize::from(cr) * usize::from(RITUAL_GRID_COLS) + usize::from(cc)];
-        if st.mean_luma >= 16.0 || st.edge_energy >= 2.5 {
+        let ccu = usize::from(cc);
+        let cru = usize::from(cr);
+        if !sprite_free_corner[ccu][cru] {
             continue;
         }
+        let corner_tint = tints[ccu][cru];
         let target = (0..components.len()).find(|&j| {
             if j == i || absorbed[j] || components[j].len() < 2 {
+                return false;
+            }
+            if !corner_tint.is_compatible(component_tint(&components[j], &tints)) {
                 return false;
             }
             let min_c = components[j].iter().map(|&(c, _)| c).min().unwrap_or(0);
@@ -1341,18 +1579,44 @@ pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Ve
         }
     }
 
-    let mut slots = Vec::new();
+    let mut occluded = [[false; 10]; 12];
+    let mut preliminary_slots = Vec::new();
     for (idx, comp) in components.into_iter().enumerate() {
         if absorbed[idx] {
             continue;
         }
-        let occluded = looks_like_tooltip_occluder(norm_1440, grid, &comp);
-        partition_into_valid_rectangles(&comp, &seams, occluded, grid, &mut slots);
+        let is_occluded = looks_like_tooltip_occluder(norm_1440, grid, &comp);
+        if is_occluded {
+            for &(cc, cr) in &comp {
+                occluded[usize::from(cc)][usize::from(cr)] = true;
+            }
+        }
+        partition_into_valid_rectangles(&comp, &seams, is_occluded, grid, &mut preliminary_slots);
     }
 
     // Deterministic reading order (row-major, then column).
-    slots.sort_unstable_by_key(|s| (s.row, s.col));
-    slots
+    preliminary_slots.sort_unstable_by_key(|s| (s.row, s.col));
+    RitualGridAnalysis {
+        occupied,
+        occluded,
+        tints,
+        sprite_free_corner,
+        seams,
+        preliminary_slots,
+    }
+}
+
+/// Detects occupied slots inside `grid`, merging continuous multi-cell gear (e.g. `2x3` armour,
+/// `2x4` shields/weapons) into single [`DetectedSlot`] footprints and flagging tooltip-occluded
+/// regions.
+///
+/// Resilient to both `apply_item_filter_to_ritual=false` and `true` (colored cell tints/borders).
+#[must_use]
+pub fn detect_occupied_slots(norm_1440: &FrameSnapshot, grid: &RitualGrid) -> Vec<DetectedSlot> {
+    if !norm_1440.is_valid() {
+        return Vec::new();
+    }
+    analyze_ritual_grid(norm_1440, grid).preliminary_slots
 }
 
 // ============================================================================
@@ -1523,6 +1787,8 @@ pub struct IconMatch {
     pub name: String,
     pub score: f32,
     pub runner_up_margin: f32,
+    /// Margin over the highest-scoring template with distinct icon art (ignores shared-art twins).
+    pub effective_margin: f32,
     pub visual_confidence: VisualConfidence,
     pub icon_ambiguous: bool,
 }
@@ -2231,9 +2497,618 @@ fn match_padded_patch(
         name: winner.name.clone(),
         score: best.score,
         runner_up_margin: reported_margin,
+        effective_margin,
         visual_confidence,
         icon_ambiguous,
     })
+}
+
+// ============================================================================
+// 4. Template-Guided Slot Tiling with Exact 10-Bit Profile DP
+// ============================================================================
+
+/// The 8 valid `PoE` 2 inventory item slot sizes `(cols, rows)`.
+const VALID_SLOT_SIZES: [(u8, u8); 8] = [
+    (2, 4),
+    (2, 3),
+    (1, 4),
+    (1, 3),
+    (2, 2),
+    (2, 1),
+    (1, 2),
+    (1, 1),
+];
+
+/// Internal seam threshold above which a preliminary multi-cell slot may be sliced into
+/// sub-rectangles during candidate generation.
+const SUSPICIOUS_INTERNAL_SEAM: f32 = 0.40;
+
+/// Finalized Ritual item slot produced by [`segment_and_match_ritual_slots`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TiledRitualSlot {
+    pub slot: DetectedSlot,
+    pub icon_match: Option<IconMatch>,
+    pub stack: StackRead,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SlotCandidate {
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+    rect: Rect,
+    is_preliminary: bool,
+    should_match: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DpOption {
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+    rect: Rect,
+    icon_match: Option<IconMatch>,
+    weight: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DpParent {
+    prev_pos: u8,
+    prev_mask: u16,
+    /// `u16::MAX` when advancing past an empty/already-covered cell; else index into `all_options`.
+    option_idx: u16,
+}
+
+fn slot_size_index(w: u8, h: u8) -> Option<usize> {
+    VALID_SLOT_SIZES
+        .iter()
+        .position(|&(cw, ch)| cw == w && ch == h)
+}
+
+fn candidate_satisfies_hard_constraints(
+    analysis: &RitualGridAnalysis,
+    cell_stacks: &[[StackRead; 10]; 12],
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+) -> bool {
+    if col.saturating_add(w) > RITUAL_GRID_COLS || row.saturating_add(h) > RITUAL_GRID_ROWS {
+        return false;
+    }
+    let multi_cell = usize::from(w) * usize::from(h) > 1;
+    let mut has_red = false;
+    let mut has_blue = false;
+    for dc in 0..w {
+        for dr in 0..h {
+            let cu = usize::from(col + dc);
+            let ru = usize::from(row + dr);
+            if !analysis.occupied[cu][ru] || analysis.occluded[cu][ru] {
+                return false;
+            }
+            if multi_cell && matches!(cell_stacks[cu][ru], StackRead::Known(_)) {
+                return false;
+            }
+            match analysis.tints[cu][ru] {
+                SlotTint::Red => has_red = true,
+                SlotTint::Blue => has_blue = true,
+                SlotTint::Unknown => {}
+            }
+            if has_red && has_blue {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn prelim_has_known_stack(slot: &DetectedSlot, cell_stacks: &[[StackRead; 10]; 12]) -> bool {
+    if usize::from(slot.cols) * usize::from(slot.rows) <= 1 {
+        return false;
+    }
+    for dc in 0..slot.cols {
+        for dr in 0..slot.rows {
+            if matches!(
+                cell_stacks[usize::from(slot.col + dc)][usize::from(slot.row + dr)],
+                StackRead::Known(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mean_vertical_seam(seams: &SeamTable, split_c: u8, row_start: u8, rows: u8) -> f32 {
+    if rows == 0 {
+        return 1.0;
+    }
+    let mut sum = 0.0f32;
+    for dr in 0..rows {
+        sum += seams.vert[usize::from(split_c)][usize::from(row_start + dr)];
+    }
+    sum / f32::from(rows)
+}
+
+fn mean_horizontal_seam(seams: &SeamTable, col_start: u8, cols: u8, split_r: u8) -> f32 {
+    if cols == 0 {
+        return 1.0;
+    }
+    let mut sum = 0.0f32;
+    for dc in 0..cols {
+        sum += seams.horiz[usize::from(col_start + dc)][usize::from(split_r)];
+    }
+    sum / f32::from(cols)
+}
+
+fn can_slice_preliminary_slot(
+    slot: &DetectedSlot,
+    analysis: &RitualGridAnalysis,
+    cell_stacks: &[[StackRead; 10]; 12],
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+) -> bool {
+    let slot_col_end = slot.col + slot.cols;
+    let slot_row_end = slot.row + slot.rows;
+    let cand_col_end = col + w;
+    let cand_row_end = row + h;
+
+    // Disjoint or completely contained inside candidate rectangle.
+    if cand_col_end <= slot.col
+        || slot_col_end <= col
+        || cand_row_end <= slot.row
+        || slot_row_end <= row
+    {
+        return true;
+    }
+    if slot.col >= col
+        && slot_col_end <= cand_col_end
+        && slot.row >= row
+        && slot_row_end <= cand_row_end
+    {
+        return true;
+    }
+
+    // Allow splitting `2x1`/`1x2` strips and stack-violating preliminary slots freely.
+    if (slot.cols == 2 && slot.rows == 1)
+        || (slot.cols == 1 && slot.rows == 2)
+        || prelim_has_known_stack(slot, cell_stacks)
+    {
+        return true;
+    }
+
+    // Otherwise allow slicing only across internal cuts with a suspicious seam (`>= 0.40`).
+    if col > slot.col
+        && mean_vertical_seam(&analysis.seams, col - 1, slot.row, slot.rows)
+            < SUSPICIOUS_INTERNAL_SEAM
+    {
+        return false;
+    }
+    if cand_col_end < slot_col_end
+        && mean_vertical_seam(&analysis.seams, cand_col_end - 1, slot.row, slot.rows)
+            < SUSPICIOUS_INTERNAL_SEAM
+    {
+        return false;
+    }
+    if row > slot.row
+        && mean_horizontal_seam(&analysis.seams, slot.col, slot.cols, row - 1)
+            < SUSPICIOUS_INTERNAL_SEAM
+    {
+        return false;
+    }
+    if cand_row_end < slot_row_end
+        && mean_horizontal_seam(&analysis.seams, slot.col, slot.cols, cand_row_end - 1)
+            < SUSPICIOUS_INTERNAL_SEAM
+    {
+        return false;
+    }
+    true
+}
+
+fn generate_slot_candidates(
+    grid: &RitualGrid,
+    analysis: &RitualGridAnalysis,
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<SlotCandidate> {
+    let prelims: Vec<&DetectedSlot> = analysis
+        .preliminary_slots
+        .iter()
+        .filter(|s| !s.occluded)
+        .collect();
+
+    let mut candidates = Vec::with_capacity(prelims.len().saturating_mul(3).max(16));
+    for c in 0..RITUAL_GRID_COLS {
+        for r in 0..RITUAL_GRID_ROWS {
+            if !analysis.occupied[usize::from(c)][usize::from(r)]
+                || analysis.occluded[usize::from(c)][usize::from(r)]
+            {
+                continue;
+            }
+            for &(w, h) in &VALID_SLOT_SIZES {
+                if !candidate_satisfies_hard_constraints(analysis, cell_stacks, c, r, w, h) {
+                    continue;
+                }
+                let is_preliminary = prelims
+                    .iter()
+                    .any(|s| s.col == c && s.row == r && s.cols == w && s.rows == h);
+                let aligned = is_preliminary
+                    || prelims
+                        .iter()
+                        .all(|s| can_slice_preliminary_slot(s, analysis, cell_stacks, c, r, w, h));
+
+                if w == 1 && h == 1 {
+                    // Every active 1x1 cell is always present in the DP so 100% coverage is guaranteed.
+                    candidates.push(SlotCandidate {
+                        col: c,
+                        row: r,
+                        w,
+                        h,
+                        rect: grid.cell_rect(c, r),
+                        is_preliminary,
+                        should_match: aligned,
+                    });
+                } else if aligned {
+                    candidates.push(SlotCandidate {
+                        col: c,
+                        row: r,
+                        w,
+                        h,
+                        rect: grid.span_rect(c, r, w, h),
+                        is_preliminary,
+                        should_match: true,
+                    });
+                }
+            }
+        }
+    }
+    candidates
+}
+
+#[inline]
+fn internal_edge_weight(seam: f32, is_preliminary: bool, involves_corner: bool) -> f32 {
+    if seam < SEAM_MERGE_THRESHOLD {
+        let continuity = ((SEAM_MERGE_THRESHOLD - seam) / SEAM_MERGE_THRESHOLD).clamp(0.0, 1.0);
+        0.35 * (0.40 + 0.60 * continuity)
+    } else if is_preliminary && involves_corner {
+        // Preliminary slot already absorbed a sprite-free same-tint corner inside its bounding box.
+        0.08
+    } else {
+        let excess = ((seam - SEAM_MERGE_THRESHOLD) / (1.0 - SEAM_MERGE_THRESHOLD)).clamp(0.0, 1.0);
+        -0.45 * (0.50 + 0.50 * excess)
+    }
+}
+
+/// Computes the geometric `Unknown` fallback weight for candidate rectangle `(col, row, w, h)`.
+///
+/// Additive over internal grid edges: rewards continuous sprite edges (`seam < 0.65`) and
+/// penalizes merging across real UI border seams (`seam >= 0.65`), so cutting a continuous
+/// multi-cell item loses its internal continuity bonus while separate items avoid crossing seams.
+fn geometric_slot_weight(analysis: &RitualGridAnalysis, cand: &SlotCandidate) -> f32 {
+    let mut weight = 0.0f32;
+    // Internal vertical edges inside candidate.
+    for dc in 0..cand.w.saturating_sub(1) {
+        for dr in 0..cand.h {
+            let c0 = usize::from(cand.col + dc);
+            let r0 = usize::from(cand.row + dr);
+            let seam = analysis.seams.vert[c0][r0];
+            let involves_corner =
+                analysis.sprite_free_corner[c0][r0] || analysis.sprite_free_corner[c0 + 1][r0];
+            weight += internal_edge_weight(seam, cand.is_preliminary, involves_corner);
+        }
+    }
+    // Internal horizontal edges inside candidate.
+    for dc in 0..cand.w {
+        for dr in 0..cand.h.saturating_sub(1) {
+            let c0 = usize::from(cand.col + dc);
+            let r0 = usize::from(cand.row + dr);
+            let seam = analysis.seams.horiz[c0][r0];
+            let involves_corner =
+                analysis.sprite_free_corner[c0][r0] || analysis.sprite_free_corner[c0][r0 + 1];
+            weight += internal_edge_weight(seam, cand.is_preliminary, involves_corner);
+        }
+    }
+    weight
+}
+
+/// Computes the matched-template DP weight on top of [`geometric_slot_weight`].
+///
+/// Uses `m.effective_margin` (ignoring shared-art twins) so matched templates always beat the
+/// same rectangle as `Unknown`, strong multi-cell matches beat weak `1x1` fragments decisively,
+/// negative internal-seam penalties cannot overwhelm confirmed multi-cell template matches,
+/// and a weak `1x1` false fragment cannot shred a continuous unmatched multi-cell item.
+fn matched_slot_weight(
+    geom_weight: f32,
+    w: u8,
+    h: u8,
+    m: &IconMatch,
+    config: &IconMatchConfig,
+) -> f32 {
+    let thresholds = if w == 1 && h == 1 {
+        &config.one_by_one
+    } else {
+        &config.multi_cell
+    };
+    let denom = (1.0 - thresholds.min_score).max(1e-4);
+    let quality = ((m.score - thresholds.min_score) / denom).clamp(0.0, 1.0);
+    let bonus = (m.effective_margin / 0.20).clamp(0.0, 1.0);
+    let area = f32::from(w) * f32::from(h);
+    let template_reward = area * (0.12 + quality) * (0.90 + 0.10 * bonus);
+    let effective_geom = if usize::from(w) * usize::from(h) > 1 && geom_weight < 0.0 {
+        match m.visual_confidence {
+            VisualConfidence::High => geom_weight.max(-0.15 * template_reward),
+            VisualConfidence::Medium => geom_weight.max(-0.35 * template_reward),
+        }
+    } else {
+        geom_weight
+    };
+    effective_geom + template_reward
+}
+
+/// Solves exact maximum-weight non-overlapping tiling over all active (`occupied && !occluded`)
+/// cells using a 10-bit column-major jump-profile DP (`121 × 1024` states).
+#[allow(clippy::too_many_lines)]
+fn solve_profile_dp(
+    active: &[[bool; 10]; 12],
+    options: &[DpOption],
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<TiledRitualSlot> {
+    const POS_COUNT: usize = (RITUAL_GRID_COLS as usize) * (RITUAL_GRID_ROWS as usize);
+    const MASK_COUNT: usize = 1 << (RITUAL_GRID_ROWS as usize);
+
+    // Group option indices by starting cell `pos = col * 10 + row`.
+    let mut by_pos: [Vec<usize>; POS_COUNT] = std::array::from_fn(|_| Vec::new());
+    for (idx, opt) in options.iter().enumerate() {
+        let pos = usize::from(opt.col) * usize::from(RITUAL_GRID_ROWS) + usize::from(opt.row);
+        by_pos[pos].push(idx);
+    }
+
+    let total_states = (POS_COUNT + 1) * MASK_COUNT;
+    let mut dp = vec![f32::NEG_INFINITY; total_states];
+    let mut parent = vec![
+        DpParent {
+            prev_pos: 0,
+            prev_mask: 0,
+            option_idx: u16::MAX,
+        };
+        total_states
+    ];
+    dp[0] = 0.0;
+
+    for (pos, pos_options) in by_pos.iter().enumerate() {
+        let col = pos / usize::from(RITUAL_GRID_ROWS);
+        let row = pos % usize::from(RITUAL_GRID_ROWS);
+        let row_bit = 1u16 << row;
+        let is_active = active[col][row];
+        let base = pos * MASK_COUNT;
+
+        for mask in 0..MASK_COUNT {
+            let cur_val = dp[base + mask];
+            if !cur_val.is_finite() {
+                continue;
+            }
+            let mask_u16 = mask as u16;
+            if (mask_u16 & row_bit) != 0 {
+                // Cell already covered by a `w = 2` item placed in column `col - 1`.
+                let next_mask = usize::from(mask_u16 & !row_bit);
+                let dst = (pos + 1) * MASK_COUNT + next_mask;
+                if cur_val > dp[dst] {
+                    dp[dst] = cur_val;
+                    parent[dst] = DpParent {
+                        prev_pos: pos as u8,
+                        prev_mask: mask_u16,
+                        option_idx: u16::MAX,
+                    };
+                }
+            } else if !is_active {
+                let dst = (pos + 1) * MASK_COUNT + mask;
+                if cur_val > dp[dst] {
+                    dp[dst] = cur_val;
+                    parent[dst] = DpParent {
+                        prev_pos: pos as u8,
+                        prev_mask: mask_u16,
+                        option_idx: u16::MAX,
+                    };
+                }
+            } else {
+                for &opt_idx in pos_options {
+                    let opt = &options[opt_idx];
+                    let span_bits = ((1u16 << opt.h) - 1) << row;
+                    if (mask_u16 & span_bits) != 0 {
+                        continue;
+                    }
+                    let next_mask = usize::from(if opt.w == 2 {
+                        mask_u16 | span_bits
+                    } else {
+                        mask_u16
+                    });
+                    let next_pos = col * usize::from(RITUAL_GRID_ROWS) + row + usize::from(opt.h);
+                    let dst = next_pos * MASK_COUNT + next_mask;
+                    let cand_val = cur_val + opt.weight;
+                    if cand_val > dp[dst] {
+                        dp[dst] = cand_val;
+                        parent[dst] = DpParent {
+                            prev_pos: pos as u8,
+                            prev_mask: mask_u16,
+                            option_idx: opt_idx as u16,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Reconstruct optimal tiling from terminal state `(pos = 120, mask = 0)`.
+    let mut tiled = Vec::new();
+    let mut cur_pos = POS_COUNT;
+    let mut cur_mask = 0usize;
+    if !dp[cur_pos * MASK_COUNT + cur_mask].is_finite() {
+        return tiled;
+    }
+
+    while cur_pos > 0 {
+        let p = parent[cur_pos * MASK_COUNT + cur_mask];
+        if p.option_idx != u16::MAX {
+            let opt = &options[usize::from(p.option_idx)];
+            let stack = if opt.w == 1 && opt.h == 1 {
+                cell_stacks[usize::from(opt.col)][usize::from(opt.row)]
+            } else {
+                StackRead::NoDigits
+            };
+            tiled.push(TiledRitualSlot {
+                slot: DetectedSlot {
+                    col: opt.col,
+                    row: opt.row,
+                    cols: opt.w,
+                    rows: opt.h,
+                    rect: opt.rect,
+                    occluded: false,
+                },
+                icon_match: opt.icon_match.clone(),
+                stack,
+            });
+        }
+        cur_pos = usize::from(p.prev_pos);
+        cur_mask = usize::from(p.prev_mask);
+    }
+
+    tiled.sort_unstable_by_key(|t| (t.slot.row, t.slot.col));
+    tiled
+}
+
+/// Runs template-guided candidate matching (in one flat Rayon pass) and exact 10-bit profile DP
+/// tiling using a precomputed [`RitualGridAnalysis`].
+///
+/// Guarantees zero overlapping slots, 100% coverage of all occupied non-occluded cells,
+/// tint-boundary preservation (never merging `Red` and `Blue`), and stack-count preservation
+/// (`StackRead::Known(_)` cells always stay `1x1`).
+#[must_use]
+pub fn segment_and_match_ritual_slots_with_analysis(
+    norm_1440: &FrameSnapshot,
+    grid: &RitualGrid,
+    analysis: &RitualGridAnalysis,
+    templates: &[PreparedIcon],
+    match_cfg: &IconMatchConfig,
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<TiledRitualSlot> {
+    if !norm_1440.is_valid() || !analysis.has_occupied_cells() {
+        return Vec::new();
+    }
+
+    let candidates = generate_slot_candidates(grid, analysis, cell_stacks);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Count available templates per valid slot size for Rayon load balancing & skipping empty sizes.
+    let mut tmpl_counts = [0usize; 8];
+    for t in templates {
+        if let Some(si) = slot_size_index(t.slot_size.cols, t.slot_size.rows) {
+            tmpl_counts[si] += 1;
+        }
+    }
+
+    let mut match_jobs: Vec<(usize, usize)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            if !c.should_match {
+                return None;
+            }
+            let si = slot_size_index(c.w, c.h)?;
+            let count = tmpl_counts[si];
+            (count > 0).then_some((idx, count))
+        })
+        .collect();
+    // Sort descending by template count so heaviest candidates start first on Rayon workers.
+    match_jobs.sort_unstable_by(|&(idx_a, cnt_a), &(idx_b, cnt_b)| {
+        cnt_b.cmp(&cnt_a).then_with(|| idx_a.cmp(&idx_b))
+    });
+
+    let matched_results: Vec<(usize, Option<IconMatch>)> = match_jobs
+        .par_iter()
+        .map(|&(cand_idx, _)| {
+            let cand = &candidates[cand_idx];
+            let m = match_slot_icon_in_frame(
+                norm_1440,
+                cand.rect,
+                ItemSlotSize {
+                    cols: cand.w,
+                    rows: cand.h,
+                },
+                templates,
+                match_cfg,
+            );
+            (cand_idx, m)
+        })
+        .collect();
+
+    let mut cand_matches: Vec<Option<IconMatch>> = vec![None; candidates.len()];
+    for (cand_idx, m) in matched_results {
+        cand_matches[cand_idx] = m;
+    }
+
+    let mut dp_options = Vec::with_capacity(candidates.len() * 2);
+    for (idx, cand) in candidates.iter().enumerate() {
+        let geom_w = geometric_slot_weight(analysis, cand);
+        if let Some(m) = cand_matches[idx].take() {
+            let matched_w = matched_slot_weight(geom_w, cand.w, cand.h, &m, match_cfg);
+            dp_options.push(DpOption {
+                col: cand.col,
+                row: cand.row,
+                w: cand.w,
+                h: cand.h,
+                rect: cand.rect,
+                icon_match: Some(m),
+                weight: matched_w,
+            });
+        }
+        dp_options.push(DpOption {
+            col: cand.col,
+            row: cand.row,
+            w: cand.w,
+            h: cand.h,
+            rect: cand.rect,
+            icon_match: None,
+            weight: geom_w,
+        });
+    }
+
+    let mut active = [[false; 10]; 12];
+    for c in 0..usize::from(RITUAL_GRID_COLS) {
+        for r in 0..usize::from(RITUAL_GRID_ROWS) {
+            active[c][r] = analysis.occupied[c][r] && !analysis.occluded[c][r];
+        }
+    }
+
+    solve_profile_dp(&active, &dp_options, cell_stacks)
+}
+
+/// Segments and matches all occupied non-occluded Ritual grid slots using template-guided
+/// candidate evaluation and exact 10-bit profile DP tiling with unified geometric fallback.
+#[must_use]
+pub fn segment_and_match_ritual_slots(
+    norm_1440: &FrameSnapshot,
+    grid: &RitualGrid,
+    templates: &[PreparedIcon],
+    match_cfg: &IconMatchConfig,
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<TiledRitualSlot> {
+    if !norm_1440.is_valid() {
+        return Vec::new();
+    }
+    let analysis = analyze_ritual_grid(norm_1440, grid);
+    segment_and_match_ritual_slots_with_analysis(
+        norm_1440,
+        grid,
+        &analysis,
+        templates,
+        match_cfg,
+        cell_stacks,
+    )
 }
 
 #[cfg(test)]
@@ -3208,6 +4083,906 @@ mod tests {
                     && s.cols == 2
                     && s.rows == 4),
                 "missing non-occluded Shield (2,0) 2x4 on blue_adjacent_2: {slots:?}"
+            );
+        }
+    }
+
+    fn verify_tiling_invariants(
+        fixture: &str,
+        analysis: &RitualGridAnalysis,
+        cell_stacks: &[[StackRead; 10]; 12],
+        tiled: &[TiledRitualSlot],
+    ) {
+        let mut coverage = [[0u8; 10]; 12];
+        for item in tiled {
+            let s = item.slot;
+            assert!(
+                !s.occluded,
+                "{fixture}: tiled slot must not be occluded: {s:?}"
+            );
+            assert!(
+                slot_size_index(s.cols, s.rows).is_some(),
+                "{fixture}: invalid slot size {}x{} at ({},{})",
+                s.cols,
+                s.rows,
+                s.col,
+                s.row
+            );
+            let multi_cell = usize::from(s.cols) * usize::from(s.rows) > 1;
+            let mut has_red = false;
+            let mut has_blue = false;
+            for dc in 0..s.cols {
+                for dr in 0..s.rows {
+                    let cu = usize::from(s.col + dc);
+                    let ru = usize::from(s.row + dr);
+                    assert!(
+                        analysis.occupied[cu][ru] && !analysis.occluded[cu][ru],
+                        "{fixture}: tiled slot covers inactive cell ({cu},{ru}): {s:?}"
+                    );
+                    coverage[cu][ru] += 1;
+                    assert_eq!(
+                        coverage[cu][ru], 1,
+                        "{fixture}: overlapping tiling at cell ({cu},{ru}): {tiled:?}"
+                    );
+                    if multi_cell {
+                        assert!(
+                            !matches!(cell_stacks[cu][ru], StackRead::Known(_)),
+                            "{fixture}: Known stack cell ({cu},{ru}) merged into multi-cell slot {s:?}"
+                        );
+                    }
+                    match analysis.tints[cu][ru] {
+                        SlotTint::Red => has_red = true,
+                        SlotTint::Blue => has_blue = true,
+                        SlotTint::Unknown => {}
+                    }
+                }
+            }
+            assert!(
+                !(has_red && has_blue),
+                "{fixture}: slot {s:?} mixes Red and Blue tints"
+            );
+            if s.cols == 1 && s.rows == 1 {
+                assert_eq!(
+                    item.stack,
+                    cell_stacks[usize::from(s.col)][usize::from(s.row)],
+                    "{fixture}: 1x1 stack mismatch at ({},{})",
+                    s.col,
+                    s.row
+                );
+            } else {
+                assert_eq!(item.stack, StackRead::NoDigits);
+            }
+        }
+
+        for c in 0..usize::from(RITUAL_GRID_COLS) {
+            for r in 0..usize::from(RITUAL_GRID_ROWS) {
+                let expected = u8::from(analysis.occupied[c][r] && !analysis.occluded[c][r]);
+                assert_eq!(
+                    coverage[c][r], expected,
+                    "{fixture}: cell ({c},{r}) expected coverage {expected}, got {} (tiled={tiled:?})",
+                    coverage[c][r]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn profile_dp_invariants_across_all_six_fixtures_with_and_without_templates() {
+        let fixtures = [
+            "en/ritual_favours_sample.jpg",
+            "en/ritual_favours_inventory_open_sample.jpg",
+            "en/ritual_favours_full_col0_sample.jpg",
+            "en/ritual_favours_bow_sample.jpg",
+            "en/ritual_favours_blue_adjacent_1.jpg",
+            "en/ritual_favours_blue_adjacent_2.jpg",
+        ];
+        let cfg = IconMatchConfig::default();
+
+        for fixture in fixtures {
+            let raw = load_fixture_jpg(fixture);
+            let (_, norm) = normalize_to_1440(&raw);
+            let grid = locate_ritual_grid(&norm)
+                .unwrap_or_else(|| panic!("must locate grid on {fixture}"));
+            let analysis = analyze_ritual_grid(&norm, &grid);
+            assert!(
+                analysis.has_occupied_cells(),
+                "{fixture}: expected occupied cells"
+            );
+
+            let mut cell_stacks =
+                [[StackRead::NoDigits; RITUAL_GRID_ROWS as usize]; RITUAL_GRID_COLS as usize];
+            for r in 0..RITUAL_GRID_ROWS {
+                for c in 0..RITUAL_GRID_COLS {
+                    let cu = usize::from(c);
+                    let ru = usize::from(r);
+                    if analysis.occupied[cu][ru]
+                        && !analysis.occluded[cu][ru]
+                        && let Some(crop) = crop_rgba(&norm, grid.cell_rect(c, r))
+                    {
+                        cell_stacks[cu][ru] =
+                            read_stack_status(&crop.rgba, crop.width, crop.height);
+                    }
+                }
+            }
+
+            // 1. Empty template bank run (pure unified geometric fallback).
+            let empty_tiled = segment_and_match_ritual_slots(&norm, &grid, &[], &cfg, &cell_stacks);
+            verify_tiling_invariants(fixture, &analysis, &cell_stacks, &empty_tiled);
+            assert!(
+                empty_tiled.iter().all(|t| t.icon_match.is_none()),
+                "{fixture}: empty template bank must produce zero matches"
+            );
+
+            // 2. Populated template bank run (built from real slots + full 2x4 bow on bow fixture).
+            let mut templates = Vec::new();
+            for (idx, item) in empty_tiled.iter().enumerate() {
+                if fixture.ends_with("ritual_favours_bow_sample.jpg")
+                    && item.slot.col <= 1
+                    && item.slot.row >= 6
+                {
+                    continue;
+                }
+                if let Some(crop) = crop_rgba(&norm, item.slot.rect)
+                    && let Some(prep) = PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: format!("slot_{idx}"),
+                        name: format!("Slot {idx}"),
+                        slot_size: item.slot.slot_size(),
+                        image: crop,
+                    })
+                {
+                    templates.push(prep);
+                }
+            }
+            if fixture.ends_with("ritual_favours_bow_sample.jpg") {
+                let bow_rect = grid.span_rect(0, 6, 2, 4);
+                let bow_crop = crop_rgba(&norm, bow_rect).expect("crop 2x4 red bow");
+                templates.push(
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "red_bow_2x4".to_owned(),
+                        name: "Red Bow 2x4".to_owned(),
+                        slot_size: ItemSlotSize { cols: 2, rows: 4 },
+                        image: bow_crop,
+                    })
+                    .expect("prepare 2x4 red bow"),
+                );
+            }
+
+            let pop_tiled =
+                segment_and_match_ritual_slots(&norm, &grid, &templates, &cfg, &cell_stacks);
+            verify_tiling_invariants(fixture, &analysis, &cell_stacks, &pop_tiled);
+            let matched_count = pop_tiled.iter().filter(|t| t.icon_match.is_some()).count();
+            assert!(
+                matched_count >= 1,
+                "{fixture}: expected >= 1 match with populated template bank"
+            );
+
+            if fixture.ends_with("ritual_favours_bow_sample.jpg") {
+                // Red 2x3 quiver at (2,0) & Blue 2x3 Body Armours at (2,3) and (2,6) stay intact.
+                for (ec, er, ew, eh) in [(2u8, 0u8, 2u8, 3u8), (2, 3, 2, 3), (2, 6, 2, 3)] {
+                    assert!(
+                        empty_tiled.iter().any(|t| t.slot.col == ec
+                            && t.slot.row == er
+                            && t.slot.cols == ew
+                            && t.slot.rows == eh),
+                        "bow fixture empty bank: missing intact {ew}x{eh} at ({ec},{er}): {empty_tiled:?}"
+                    );
+                    assert!(
+                        pop_tiled.iter().any(|t| t.slot.col == ec
+                            && t.slot.row == er
+                            && t.slot.cols == ew
+                            && t.slot.rows == eh),
+                        "bow fixture populated bank: missing intact {ew}x{eh} at ({ec},{er}): {pop_tiled:?}"
+                    );
+                }
+                // Red unaffordable 2x4 Bow at (0,6) merges into ONE intact 2x4 slot!
+                assert!(
+                    pop_tiled.iter().any(|t| t.slot.col == 0
+                        && t.slot.row == 6
+                        && t.slot.cols == 2
+                        && t.slot.rows == 4
+                        && t.icon_match
+                            .as_ref()
+                            .is_some_and(|m| m.canonical_id == "red_bow_2x4")),
+                    "bow fixture populated bank: expected intact 2x4 red bow at (0,6): {pop_tiled:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tint_constraint_never_merges_adjacent_red_and_blue_cells() {
+        let raw = load_fixture_jpg("en/ritual_favours_sample.jpg");
+        let (_, mut norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("grid");
+
+        // Paint an adjacent dark-red cell at (6, 2) and dark-blue cell at (7, 2) with a disrupted
+        // seam between them so seam strength alone would try to merge them into a 2x1 slot.
+        let left = grid.cell_rect(6, 2);
+        let right = grid.cell_rect(7, 2);
+        let stride = (norm.width as usize) * 4;
+        for row_y in left.y..(left.y + left.height) {
+            for col_x in left.x..(left.x + left.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[52, 10, 10, 255]);
+            }
+        }
+        for row_y in right.y..(right.y + right.height) {
+            for col_x in right.x..(right.x + right.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[10, 16, 48, 255]);
+            }
+        }
+        // Add small sprite highlights inside each cell so both look occupied & distinct.
+        for &(rect, px) in &[
+            (left, [170u8, 120, 90, 255]),
+            (right, [110u8, 160, 210, 255]),
+        ] {
+            for dy in 22..44u32 {
+                for dx in 22..44u32 {
+                    let off = ((rect.y + dy) as usize) * stride + ((rect.x + dx) as usize) * 4;
+                    norm.rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        let analysis = analyze_ritual_grid(&norm, &grid);
+        assert_eq!(analysis.tints[6][2], SlotTint::Red);
+        assert_eq!(analysis.tints[7][2], SlotTint::Blue);
+
+        // Even with a 2x1 template matching the combined (6..8, 2) patch, Red+Blue must NEVER merge!
+        let combined_rect = grid.span_rect(6, 2, 2, 1);
+        let combined_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "forbidden_red_blue_2x1".to_owned(),
+            name: "Forbidden Red+Blue".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 1 },
+            image: crop_rgba(&norm, combined_rect).expect("crop 2x1"),
+        })
+        .expect("prepare 2x1");
+
+        let stacks = [[StackRead::NoDigits; 10]; 12];
+        let tiled = segment_and_match_ritual_slots_with_analysis(
+            &norm,
+            &grid,
+            &analysis,
+            &[combined_tmpl],
+            &IconMatchConfig::default(),
+            &stacks,
+        );
+        verify_tiling_invariants("synthetic_red_blue", &analysis, &stacks, &tiled);
+        assert!(
+            !tiled
+                .iter()
+                .any(|t| t.slot.col == 6 && t.slot.row == 2 && t.slot.cols == 2),
+            "Red (6,2) and Blue (7,2) must NEVER merge into a 2x1 slot: {tiled:?}"
+        );
+        assert!(
+            tiled
+                .iter()
+                .any(|t| t.slot.col == 6 && t.slot.row == 2 && t.slot.cols == 1)
+        );
+        assert!(
+            tiled
+                .iter()
+                .any(|t| t.slot.col == 7 && t.slot.row == 2 && t.slot.cols == 1)
+        );
+    }
+
+    #[test]
+    fn stack_constraint_keeps_known_stack_1x1_and_allows_uncertain_in_multi_cell() {
+        let raw = load_fixture_jpg("en/ritual_favours_sample.jpg");
+        let (_, norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("grid");
+        let analysis = analyze_ritual_grid(&norm, &grid);
+
+        // (0,0) is a 2x3 Body Armour in ritual_favours_sample.jpg.
+        let armour_rect = grid.span_rect(0, 0, 2, 3);
+        let armour_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "armour_2x3".to_owned(),
+            name: "Armour 2x3".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 3 },
+            image: crop_rgba(&norm, armour_rect).expect("crop armour"),
+        })
+        .expect("prepare armour");
+        let cfg = IconMatchConfig::default();
+
+        // Case 1: StackRead::Known(1) at (0,0) MUST force (0,0) to stay 1x1 even with a 2x3 match!
+        let mut known_stacks = [[StackRead::NoDigits; 10]; 12];
+        known_stacks[0][0] = StackRead::Known(1);
+        let tiled_known = segment_and_match_ritual_slots_with_analysis(
+            &norm,
+            &grid,
+            &analysis,
+            std::slice::from_ref(&armour_tmpl),
+            &cfg,
+            &known_stacks,
+        );
+        verify_tiling_invariants("stack_known", &analysis, &known_stacks, &tiled_known);
+        assert!(
+            tiled_known.iter().any(|t| t.slot.col == 0
+                && t.slot.row == 0
+                && t.slot.cols == 1
+                && t.slot.rows == 1
+                && t.stack == StackRead::Known(1)),
+            "Known(1) cell (0,0) must ALWAYS stay 1x1: {tiled_known:?}"
+        );
+
+        // Case 2: StackRead::Uncertain at (0,0) must NOT forbid multi-cell 2x3 tiling!
+        let mut uncertain_stacks = [[StackRead::NoDigits; 10]; 12];
+        uncertain_stacks[0][0] = StackRead::Uncertain;
+        let tiled_uncertain = segment_and_match_ritual_slots_with_analysis(
+            &norm,
+            &grid,
+            &analysis,
+            &[armour_tmpl],
+            &cfg,
+            &uncertain_stacks,
+        );
+        verify_tiling_invariants(
+            "stack_uncertain",
+            &analysis,
+            &uncertain_stacks,
+            &tiled_uncertain,
+        );
+        assert!(
+            tiled_uncertain.iter().any(|t| t.slot.col == 0
+                && t.slot.row == 0
+                && t.slot.cols == 2
+                && t.slot.rows == 3
+                && t.icon_match
+                    .as_ref()
+                    .is_some_and(|m| m.canonical_id == "armour_2x3")),
+            "Uncertain stack must NOT forbid multi-cell 2x3 match: {tiled_uncertain:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn false_1x1_fragment_loses_decisively_to_real_2x4_and_cannot_shred_unmatched_2x4() {
+        let cfg = IconMatchConfig::default();
+        let grid = RitualGrid {
+            bounds: Rect {
+                x: 410,
+                y: 355,
+                width: 842,
+                height: 702,
+            },
+            origin_x: 410.0,
+            origin_y: 355.0,
+            cell_w: 70.18,
+            cell_h: 70.18,
+            confidence: 1.0,
+        };
+        let mut occupied = [[false; 10]; 12];
+        for col in occupied.iter_mut().take(2) {
+            for cell in col.iter_mut().take(4) {
+                *cell = true;
+            }
+        }
+        let mut seams = SeamTable {
+            vert: [[1.0; 10]; 11],
+            horiz: [[1.0; 9]; 12],
+        };
+        // Continuous interior of a 2x4 weapon (low internal seams ~0.15).
+        for seam in seams.vert[0].iter_mut().take(4) {
+            *seam = 0.15;
+        }
+        for col_seams in seams.horiz.iter_mut().take(2) {
+            for seam in col_seams.iter_mut().take(3) {
+                *seam = 0.15;
+            }
+        }
+        let analysis = RitualGridAnalysis {
+            occupied,
+            occluded: [[false; 10]; 12],
+            tints: [[SlotTint::Red; 10]; 12],
+            sprite_free_corner: [[false; 10]; 12],
+            seams,
+            preliminary_slots: vec![DetectedSlot {
+                col: 0,
+                row: 0,
+                cols: 2,
+                rows: 4,
+                rect: grid.span_rect(0, 0, 2, 4),
+                occluded: false,
+            }],
+        };
+
+        let cand_2x4 = SlotCandidate {
+            col: 0,
+            row: 0,
+            w: 2,
+            h: 4,
+            rect: grid.span_rect(0, 0, 2, 4),
+            is_preliminary: true,
+            should_match: true,
+        };
+        let geom_2x4 = geometric_slot_weight(&analysis, &cand_2x4);
+        let real_2x4_match = IconMatch {
+            canonical_id: "real_bow".to_owned(),
+            name: "Real Bow".to_owned(),
+            score: 0.88,
+            runner_up_margin: 0.20,
+            effective_margin: 0.20,
+            visual_confidence: VisualConfidence::High,
+            icon_ambiguous: false,
+        };
+        let false_1x1_match = IconMatch {
+            canonical_id: "false_ring".to_owned(),
+            name: "False Ring".to_owned(),
+            score: 0.70,
+            runner_up_margin: 0.08,
+            effective_margin: 0.08,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous: false,
+        };
+
+        let stacks = [[StackRead::NoDigits; 10]; 12];
+
+        // Case 1: Real 2x4 match (0.88) vs eight false 1x1 fragments (0.70) -> 2x4 wins decisively.
+        let mut opts_matched = vec![
+            DpOption {
+                col: 0,
+                row: 0,
+                w: 2,
+                h: 4,
+                rect: cand_2x4.rect,
+                icon_match: Some(real_2x4_match.clone()),
+                weight: matched_slot_weight(geom_2x4, 2, 4, &real_2x4_match, &cfg),
+            },
+            DpOption {
+                col: 0,
+                row: 0,
+                w: 2,
+                h: 4,
+                rect: cand_2x4.rect,
+                icon_match: None,
+                weight: geom_2x4,
+            },
+        ];
+        for c in 0..2u8 {
+            for r in 0..4u8 {
+                let c1 = SlotCandidate {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: grid.cell_rect(c, r),
+                    is_preliminary: false,
+                    should_match: true,
+                };
+                let g1 = geometric_slot_weight(&analysis, &c1);
+                opts_matched.push(DpOption {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: c1.rect,
+                    icon_match: Some(false_1x1_match.clone()),
+                    weight: matched_slot_weight(g1, 1, 1, &false_1x1_match, &cfg),
+                });
+                opts_matched.push(DpOption {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: c1.rect,
+                    icon_match: None,
+                    weight: g1,
+                });
+            }
+        }
+        let tiled_matched = solve_profile_dp(&occupied, &opts_matched, &stacks);
+        assert_eq!(tiled_matched.len(), 1);
+        assert_eq!(
+            (tiled_matched[0].slot.cols, tiled_matched[0].slot.rows),
+            (2, 4)
+        );
+        assert_eq!(
+            tiled_matched[0]
+                .icon_match
+                .as_ref()
+                .map(|m| m.canonical_id.as_str()),
+            Some("real_bow")
+        );
+
+        // Case 2: Unmatched 2x4 Rare Staff vs a single false 1x1 fragment (0.70) at (0,0)
+        // (plus valid 2x3/1x3/1x4 geometric remainders) -> 2x4 stays intact as ONE Unknown slot!
+        let mut opts_unmatched = vec![DpOption {
+            col: 0,
+            row: 0,
+            w: 2,
+            h: 4,
+            rect: cand_2x4.rect,
+            icon_match: None,
+            weight: geom_2x4,
+        }];
+        for &(c, r, w, h) in &[(0u8, 1u8, 2u8, 3u8), (0, 1, 1, 3), (1, 0, 1, 4)] {
+            let sub = SlotCandidate {
+                col: c,
+                row: r,
+                w,
+                h,
+                rect: grid.span_rect(c, r, w, h),
+                is_preliminary: false,
+                should_match: false,
+            };
+            opts_unmatched.push(DpOption {
+                col: c,
+                row: r,
+                w,
+                h,
+                rect: sub.rect,
+                icon_match: None,
+                weight: geometric_slot_weight(&analysis, &sub),
+            });
+        }
+        for c in 0..2u8 {
+            for r in 0..4u8 {
+                let c1 = SlotCandidate {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: grid.cell_rect(c, r),
+                    is_preliminary: false,
+                    should_match: true,
+                };
+                let g1 = geometric_slot_weight(&analysis, &c1);
+                if c == 0 && r == 0 {
+                    opts_unmatched.push(DpOption {
+                        col: c,
+                        row: r,
+                        w: 1,
+                        h: 1,
+                        rect: c1.rect,
+                        icon_match: Some(false_1x1_match.clone()),
+                        weight: matched_slot_weight(g1, 1, 1, &false_1x1_match, &cfg),
+                    });
+                }
+                opts_unmatched.push(DpOption {
+                    col: c,
+                    row: r,
+                    w: 1,
+                    h: 1,
+                    rect: c1.rect,
+                    icon_match: None,
+                    weight: g1,
+                });
+            }
+        }
+        let tiled_unmatched = solve_profile_dp(&occupied, &opts_unmatched, &stacks);
+        assert_eq!(
+            tiled_unmatched.len(),
+            1,
+            "unmatched 2x4 Rare Staff must NOT be shredded by a weak 0.70 1x1 fragment: {tiled_unmatched:?}"
+        );
+        assert_eq!(
+            (tiled_unmatched[0].slot.cols, tiled_unmatched[0].slot.rows),
+            (2, 4)
+        );
+        assert!(tiled_unmatched[0].icon_match.is_none());
+    }
+
+    #[test]
+    fn dark_red_sprite_free_corner_reattaches_into_2x4_red_item() {
+        let raw = load_fixture_jpg("en/ritual_favours_sample.jpg");
+        let (_, mut norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("grid");
+        let stride = (norm.width as usize) * 4;
+
+        // Paint an unaffordable dark-red 2x4 item in empty region (6..8, 2..6):
+        // dark-red background [56, 8, 8] has luma ~22.3 (> old 16.0 cutoff!).
+        let region = grid.span_rect(6, 2, 2, 4);
+        for row_y in region.y..(region.y + region.height) {
+            for col_x in region.x..(region.x + region.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[56, 8, 8, 255]);
+            }
+        }
+        // Leave (6,2) as a sprite-free dark-red corner with crisp gridlines isolating it,
+        // and paint a curved bow sprite across (7,2) and (6..8, 3..6) crossing internal seams.
+        let corner = grid.cell_rect(6, 2);
+        for row_y in corner.y..(corner.y + corner.height) {
+            for col_x in (corner.x + corner.width - 1)..=(corner.x + corner.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[88, 60, 56, 255]);
+            }
+        }
+        for row_y in (corner.y + corner.height - 1)..=(corner.y + corner.height) {
+            for col_x in corner.x..(corner.x + corner.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[88, 60, 56, 255]);
+            }
+        }
+        // Bow shaft + body spanning (7,2) down through (6..8, 3..6).
+        for &(c, r) in &[(7u8, 2u8), (7, 3), (6, 3), (6, 4), (7, 4), (6, 5), (7, 5)] {
+            let cell = grid.cell_rect(c, r);
+            for dy in 0..cell.height {
+                for dx in 14..(cell.width.saturating_sub(14)) {
+                    let shade = if ((dx + dy) / 5) % 2 == 0 {
+                        165u8
+                    } else {
+                        115u8
+                    };
+                    let off = ((cell.y + dy) as usize) * stride + ((cell.x + dx) as usize) * 4;
+                    norm.rgba[off..off + 4].copy_from_slice(&[shade, 95, 70, 255]);
+                }
+            }
+        }
+        // Bridge horizontally across (6,3)-(7,3), (6,4)-(7,4), (6,5)-(7,5).
+        for r in 3..=5u8 {
+            let cell = grid.cell_rect(6, r);
+            let seam_x = cell.x + cell.width;
+            for dy in 16..(cell.height.saturating_sub(16)) {
+                for col_x in seam_x.saturating_sub(12)..=(seam_x + 12) {
+                    let off = ((cell.y + dy) as usize) * stride + (col_x as usize) * 4;
+                    norm.rgba[off..off + 4].copy_from_slice(&[150, 90, 65, 255]);
+                }
+            }
+        }
+
+        let analysis = analyze_ritual_grid(&norm, &grid);
+        assert_eq!(analysis.tints[6][2], SlotTint::Red);
+        assert!(
+            analysis.sprite_free_corner[6][2],
+            "dark-red empty corner (6,2) must be recognized as sprite_free_corner"
+        );
+        assert!(
+            analysis.preliminary_slots.iter().any(|s| !s.occluded
+                && s.col == 6
+                && s.row == 2
+                && s.cols == 2
+                && s.rows == 4),
+            "dark-red empty corner (6,2) must re-attach into single 2x4 slot: {:?}",
+            analysis.preliminary_slots
+        );
+    }
+
+    #[test]
+    fn effective_margin_ignores_shared_art_twins() {
+        let icons = [
+            IconTemplate {
+                canonical_id: "chaos-a".to_owned(),
+                name: "Chaos Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(0, 70, 70),
+            },
+            IconTemplate {
+                canonical_id: "chaos-b".to_owned(),
+                name: "Greater Chaos Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(0, 70, 70),
+            },
+            IconTemplate {
+                canonical_id: "divine".to_owned(),
+                name: "Divine Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_icon(1, 70, 70),
+            },
+        ];
+        let prepared: Vec<PreparedIcon> = icons.iter().filter_map(PreparedIcon::prepare).collect();
+        let m = match_slot_icon(
+            &icons[0].image,
+            ItemSlotSize::ONE_BY_ONE,
+            &prepared,
+            &IconMatchConfig::default(),
+        )
+        .expect("shared-art match");
+        assert!(m.icon_ambiguous);
+        assert!(m.runner_up_margin < 0.01);
+        assert!(
+            m.effective_margin >= 0.25,
+            "effective_margin must reflect non-duplicate runner-up, got {}",
+            m.effective_margin
+        );
+    }
+
+    #[test]
+    fn dark_blue_textured_sprite_on_red_bg_never_classifies_mixed_red_blue() {
+        let raw = load_fixture_jpg("en/ritual_favours_sample.jpg");
+        let (_, mut norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("grid");
+        let stride = (norm.width as usize) * 4;
+
+        // Paint a 2x4 unaffordable red slot background [56, 8, 8] in empty region (6..8, 2..6).
+        let region = grid.span_rect(6, 2, 2, 4);
+        for row_y in region.y..(region.y + region.height) {
+            for col_x in region.x..(region.x + region.width) {
+                let off = (row_y as usize) * stride + (col_x as usize) * 4;
+                norm.rgba[off..off + 4].copy_from_slice(&[56, 8, 8, 255]);
+            }
+        }
+
+        // Paint a heavily dark-blue textured sprite across the interior of (6..8, 2..6).
+        // Middle cells (6,3), (7,3), (6,4), (7,4) are almost completely filled with dark-blue
+        // textured pixels (luma < 45, cmax < 95, b > r + 10); top/bottom cells retain red bg.
+        for c in 6..8u8 {
+            for r in 2..6u8 {
+                let cell = grid.cell_rect(c, r);
+                let pad = if r == 3 || r == 4 { 4u32 } else { 18u32 };
+                for dy in pad..(cell.height.saturating_sub(pad)) {
+                    for dx in pad..(cell.width.saturating_sub(pad)) {
+                        let px = match (dx + dy) % 3 {
+                            0 => [10u8, 16, 48, 255],
+                            1 => [22u8, 28, 72, 255],
+                            _ => [14u8, 20, 60, 255],
+                        };
+                        let off = ((cell.y + dy) as usize) * stride + ((cell.x + dx) as usize) * 4;
+                        norm.rgba[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+        }
+
+        let analysis = analyze_ritual_grid(&norm, &grid);
+        let mut saw_red = false;
+        for c in 6..8usize {
+            for r in 2..6usize {
+                assert!(
+                    analysis.occupied[c][r],
+                    "expected cell ({c},{r}) to be occupied"
+                );
+                let tint = analysis.tints[c][r];
+                assert_ne!(
+                    tint,
+                    SlotTint::Blue,
+                    "dark-blue textured sprite on red bg must NEVER classify cell ({c},{r}) as Blue"
+                );
+                if tint == SlotTint::Red {
+                    saw_red = true;
+                }
+            }
+        }
+        assert!(saw_red, "expected red background cells to classify as Red");
+
+        let stacks = [[StackRead::NoDigits; 10]; 12];
+        assert!(
+            candidate_satisfies_hard_constraints(&analysis, &stacks, 6, 2, 2, 4),
+            "2x4 red slot with dark-blue sprite must NOT be rejected by mixed Red/Blue tint"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn high_staff_match_on_blue_adjacent_1_beats_1x1_unknowns_and_false_fragment() {
+        let raw = load_fixture_jpg("en/ritual_favours_blue_adjacent_1.jpg");
+        let (_, norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("locate grid on blue_adjacent_1");
+        let analysis = analyze_ritual_grid(&norm, &grid);
+
+        let mut active = [[false; 10]; 12];
+        for c in 0..2usize {
+            for r in 5..9usize {
+                assert!(
+                    analysis.occupied[c][r] && !analysis.occluded[c][r],
+                    "expected Staff cell ({c},{r}) occupied and unoccluded on blue_adjacent_1"
+                );
+                active[c][r] = true;
+            }
+        }
+
+        let is_prelim_staff = analysis
+            .preliminary_slots
+            .iter()
+            .any(|s| !s.occluded && s.col == 0 && s.row == 5 && s.cols == 2 && s.rows == 4);
+        let staff_cand = SlotCandidate {
+            col: 0,
+            row: 5,
+            w: 2,
+            h: 4,
+            rect: grid.span_rect(0, 5, 2, 4),
+            is_preliminary: is_prelim_staff,
+            should_match: true,
+        };
+        let staff_geom = geometric_slot_weight(&analysis, &staff_cand);
+        assert!(
+            staff_geom < -1.0,
+            "expected strongly negative raw geometric weight for Staff (0,5) on blue_adjacent_1, got {staff_geom}"
+        );
+
+        let cfg = IconMatchConfig::default();
+        let stacks = [[StackRead::NoDigits; 10]; 12];
+        let false_1x1 = IconMatch {
+            canonical_id: "false_1x1_fragment".to_owned(),
+            name: "False Fragment".to_owned(),
+            score: 0.78,
+            runner_up_margin: 0.15,
+            effective_margin: 0.15,
+            visual_confidence: VisualConfidence::High,
+            icon_ambiguous: false,
+        };
+
+        for staff_score in [0.805f32, 0.867f32] {
+            let staff_match = IconMatch {
+                canonical_id: "staff_2x4".to_owned(),
+                name: "Staff 2x4".to_owned(),
+                score: staff_score,
+                runner_up_margin: 0.18,
+                effective_margin: 0.18,
+                visual_confidence: VisualConfidence::High,
+                icon_ambiguous: false,
+            };
+
+            let mut opts = vec![
+                DpOption {
+                    col: 0,
+                    row: 5,
+                    w: 2,
+                    h: 4,
+                    rect: staff_cand.rect,
+                    icon_match: Some(staff_match.clone()),
+                    weight: matched_slot_weight(staff_geom, 2, 4, &staff_match, &cfg),
+                },
+                DpOption {
+                    col: 0,
+                    row: 5,
+                    w: 2,
+                    h: 4,
+                    rect: staff_cand.rect,
+                    icon_match: None,
+                    weight: staff_geom,
+                },
+            ];
+
+            // Include every valid unknown sub-rectangle inside (0..2, 5..9) plus false 1x1 at (1,5).
+            for c in 0..2u8 {
+                for r in 5..9u8 {
+                    for &(w, h) in &VALID_SLOT_SIZES {
+                        if c + w > 2 || r + h > 9 || (c == 0 && r == 5 && w == 2 && h == 4) {
+                            continue;
+                        }
+                        let is_prelim = analysis.preliminary_slots.iter().any(|s| {
+                            !s.occluded && s.col == c && s.row == r && s.cols == w && s.rows == h
+                        });
+                        let sub = SlotCandidate {
+                            col: c,
+                            row: r,
+                            w,
+                            h,
+                            rect: grid.span_rect(c, r, w, h),
+                            is_preliminary: is_prelim,
+                            should_match: true,
+                        };
+                        let sub_geom = geometric_slot_weight(&analysis, &sub);
+                        opts.push(DpOption {
+                            col: c,
+                            row: r,
+                            w,
+                            h,
+                            rect: sub.rect,
+                            icon_match: None,
+                            weight: sub_geom,
+                        });
+                        if c == 1 && r == 5 && w == 1 && h == 1 {
+                            opts.push(DpOption {
+                                col: c,
+                                row: r,
+                                w,
+                                h,
+                                rect: sub.rect,
+                                icon_match: Some(false_1x1.clone()),
+                                weight: matched_slot_weight(sub_geom, 1, 1, &false_1x1, &cfg),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let tiled = solve_profile_dp(&active, &opts, &stacks);
+            assert_eq!(
+                tiled.len(),
+                1,
+                "High({staff_score}) Staff (0,5) must beat 1x1 unknowns and false fragment at (1,5): {tiled:?}"
+            );
+            assert_eq!((tiled[0].slot.col, tiled[0].slot.row), (0, 5));
+            assert_eq!((tiled[0].slot.cols, tiled[0].slot.rows), (2, 4));
+            assert_eq!(
+                tiled[0]
+                    .icon_match
+                    .as_ref()
+                    .map(|m| m.canonical_id.as_str()),
+                Some("staff_2x4")
             );
         }
     }
