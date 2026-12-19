@@ -14,6 +14,7 @@ use poe2_vision::ritual::{
     RITUAL_GRID_ROWS, VisualConfidence, analyze_ritual_grid, locate_ritual_grid,
     segment_and_match_ritual_slots_with_analysis, segment_and_match_ritual_slots_with_bank,
 };
+use poe2_vision::stash::resolve_tiered_1x1_match;
 use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_count_detailed};
 
 use crate::overlay_modules::{
@@ -190,7 +191,8 @@ impl RitualModule {
             return (Vec::new(), None);
         }
 
-        // Read stack counts only on occupied non-occluded cells so `StackRead::Known(_)`
+        // Read stack counts from the original-resolution frame (avoiding norm_1440 subpixel phase
+        // drops on thin `"1"` digits) only on occupied non-occluded cells so `StackRead::Known(_)`
         // enforces `1x1` tiling inside the profile DP without wasting OCR on empty cells.
         let mut cell_stacks =
             [[StackRead::NoDigits; RITUAL_GRID_ROWS as usize]; RITUAL_GRID_COLS as usize];
@@ -200,7 +202,7 @@ impl RitualModule {
                 let ru = usize::from(r);
                 if analysis.occupied[cu][ru]
                     && !analysis.occluded[cu][ru]
-                    && let Some(crop) = crop_rgba(&norm, grid.cell_rect(c, r))
+                    && let Some(crop) = crop_rgba(frame, view.to_client_rect(grid.cell_rect(c, r)))
                 {
                     let reading = read_stack_count_detailed(&crop.rgba, crop.width, crop.height);
                     cell_stacks[cu][ru] = gate_stack_reading(&reading);
@@ -241,12 +243,41 @@ impl RitualModule {
         };
 
         for tiled in tiled_slots {
-            acc.emit_slot(
-                view.to_client_rect(tiled.slot.rect),
-                tiled.slot.slot_size(),
+            let client_rect = view.to_client_rect(tiled.slot.rect);
+            let slot_size = tiled.slot.slot_size();
+            let mut icon_match = tiled.icon_match;
+            let mut tier_resolved = false;
+            if slot_size == ItemSlotSize::ONE_BY_ONE
+                && tiled.ambiguous_omen_ids.is_empty()
+                && let Some(ref m) = icon_match
+                && (m.icon_ambiguous || prices.is_icon_ambiguous(&m.canonical_id))
+                && let Some(orig_crop) = crop_rgba(frame, client_rect)
+                && let Some(resolved) = resolve_tiered_1x1_match(
+                    &orig_crop,
+                    m,
+                    templates,
+                    self.match_config.one_by_one.high_score,
+                    self.match_config.one_by_one.high_runner_up_margin,
+                )
+            {
+                icon_match = Some(IconMatch {
+                    canonical_id: resolved.canonical_id.clone(),
+                    name: resolved.name.clone(),
+                    score: m.score,
+                    runner_up_margin: m.runner_up_margin,
+                    effective_margin: m.effective_margin,
+                    visual_confidence: VisualConfidence::High,
+                    icon_ambiguous: false,
+                });
+                tier_resolved = true;
+            }
+            acc.emit_slot_with_tier(
+                client_rect,
+                slot_size,
                 tiled.stack,
-                tiled.icon_match,
+                icon_match,
                 &tiled.ambiguous_omen_ids,
+                tier_resolved,
             );
         }
 
@@ -461,7 +492,7 @@ impl RitualScanAccumulator<'_> {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     fn emit_slot(
         &mut self,
         client_rect: Rect,
@@ -469,6 +500,26 @@ impl RitualScanAccumulator<'_> {
         stack_read: StackRead,
         matched: Option<IconMatch>,
         ambiguous_omen_ids: &[String],
+    ) {
+        self.emit_slot_with_tier(
+            client_rect,
+            slot_size,
+            stack_read,
+            matched,
+            ambiguous_omen_ids,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn emit_slot_with_tier(
+        &mut self,
+        client_rect: Rect,
+        slot_size: ItemSlotSize,
+        stack_read: StackRead,
+        matched: Option<IconMatch>,
+        ambiguous_omen_ids: &[String],
+        tier_resolved: bool,
     ) {
         if !ambiguous_omen_ids.is_empty() {
             if !self.omens_complete {
@@ -502,7 +553,8 @@ impl RitualScanAccumulator<'_> {
             return;
         }
 
-        if let Some(icon) = &matched
+        if !tier_resolved
+            && let Some(icon) = &matched
             && (icon.icon_ambiguous || self.prices.is_icon_ambiguous(&icon.canonical_id))
         {
             if self.cfg.show_unknown_badges {

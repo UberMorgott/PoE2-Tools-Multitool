@@ -22,7 +22,7 @@ const MAX_PASS2_STRIPS: usize = 6;
 #[derive(Debug)]
 pub struct ExpeditionModule {
     default_config: OverlayScanConfig,
-    ocr_engine: Mutex<Option<(GameLanguage, OcrEngineHandle)>>,
+    ocr_engines: Mutex<Vec<(GameLanguage, OcrEngineHandle)>>,
 }
 
 impl Default for ExpeditionModule {
@@ -53,7 +53,7 @@ impl ExpeditionModule {
     pub const fn with_config(default_config: OverlayScanConfig) -> Self {
         Self {
             default_config,
-            ocr_engine: Mutex::new(None),
+            ocr_engines: Mutex::new(Vec::new()),
         }
     }
 
@@ -61,18 +61,31 @@ impl ExpeditionModule {
     /// `Auto` if the requested pack is absent).
     fn get_or_init_ocr(&self, language: GameLanguage) -> Option<OcrEngineHandle> {
         let mut guard = self
-            .ocr_engine
+            .ocr_engines
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_lang, handle)) = guard.as_ref()
-            && *cached_lang == language
-        {
+        if let Some((_, handle)) = guard.iter().find(|(lang, _)| *lang == language) {
             return Some(handle.clone());
         }
         let handle = OcrEngineHandle::new(language)
             .or_else(|_| OcrEngineHandle::new(GameLanguage::Auto))
             .ok()?;
-        *guard = Some((language, handle.clone()));
+        guard.push((language, handle.clone()));
+        Some(handle)
+    }
+
+    /// Resolves and caches an exact `WinRT` OCR engine handle for `language` without silently
+    /// substituting `Auto` if the language pack is not installed.
+    fn get_exact_ocr(&self, language: GameLanguage) -> Option<OcrEngineHandle> {
+        let mut guard = self
+            .ocr_engines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, handle)) = guard.iter().find(|(lang, _)| *lang == language) {
+            return Some(handle.clone());
+        }
+        let handle = OcrEngineHandle::new(language).ok()?;
+        guard.push((language, handle.clone()));
         Some(handle)
     }
 
@@ -108,7 +121,7 @@ impl ExpeditionModule {
             return Vec::new();
         };
 
-        let resolved = resolve_runeshape_rows(
+        let mut resolved = resolve_runeshape_rows(
             &panel,
             pass1_lines,
             prices,
@@ -116,6 +129,32 @@ impl ExpeditionModule {
             norm.height,
             |_row_idx, strip_1440| ocr_strip_2x(&engine, frame, &view, strip_1440),
         );
+
+        let primary_priced = count_priced_rows(&resolved, prices);
+        if primary_priced == 0
+            && let Some(fb_lang) = fallback_ocr_language(cfg.language, engine.resolved_tag())
+            && let Some(fb_engine) = self.get_exact_ocr(fb_lang)
+            && !fb_engine
+                .resolved_tag()
+                .eq_ignore_ascii_case(engine.resolved_tag())
+            && let Ok(fb_pass1_lines) = fb_engine.recognize_lines(&norm, panel.text_list_rect)
+        {
+            let fb_resolved = resolve_runeshape_rows(
+                &panel,
+                fb_pass1_lines,
+                prices,
+                norm.width,
+                norm.height,
+                |_row_idx, strip_1440| ocr_strip_2x(&fb_engine, frame, &view, strip_1440),
+            );
+            let fb_priced = count_priced_rows(&fb_resolved, prices);
+            if fb_priced > primary_priced
+                || (fb_priced == 0 && resolved.is_empty() && !fb_resolved.is_empty())
+            {
+                resolved = fb_resolved;
+            }
+        }
+
         build_annotations_from_rows(
             &panel,
             resolved,
@@ -126,6 +165,35 @@ impl ExpeditionModule {
             cfg,
         )
     }
+}
+
+fn fallback_ocr_language(requested: GameLanguage, resolved_tag: &str) -> Option<GameLanguage> {
+    let tag_lower = resolved_tag.to_ascii_lowercase();
+    match requested {
+        GameLanguage::En => Some(GameLanguage::Ru),
+        GameLanguage::Ru => Some(GameLanguage::En),
+        GameLanguage::Auto => {
+            if tag_lower.starts_with("en") {
+                Some(GameLanguage::Ru)
+            } else if tag_lower.starts_with("ru") {
+                Some(GameLanguage::En)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn count_priced_rows(rows: &[ResolvedRow], prices: &dyn PriceBook) -> usize {
+    rows.iter()
+        .filter(|row| match row {
+            ResolvedRow::ExactUnknownQty { .. } => true,
+            ResolvedRow::Parsed { item_name, .. } => prices
+                .lookup_fuzzy(item_name)
+                .is_some_and(|(_, q)| is_valid_quote(&q)),
+        })
+        .count()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1587,5 +1655,125 @@ mod tests {
             &resolved[2],
             ResolvedRow::Parsed { qty: 3, item_name, .. } if item_name == "Chaos Orb"
         ));
+    }
+
+    #[test]
+    fn fallback_ocr_language_swaps_en_and_ru_cleanly() {
+        use super::fallback_ocr_language;
+
+        assert_eq!(
+            fallback_ocr_language(GameLanguage::En, "en-US"),
+            Some(GameLanguage::Ru)
+        );
+        assert_eq!(
+            fallback_ocr_language(GameLanguage::Ru, "ru-RU"),
+            Some(GameLanguage::En)
+        );
+        assert_eq!(
+            fallback_ocr_language(GameLanguage::Auto, "en-US"),
+            Some(GameLanguage::Ru)
+        );
+        assert_eq!(
+            fallback_ocr_language(GameLanguage::Auto, "ru-RU"),
+            Some(GameLanguage::En)
+        );
+        assert_eq!(fallback_ocr_language(GameLanguage::Auto, "de-DE"), None);
+        assert_eq!(fallback_ocr_language(GameLanguage::De, "de-DE"), None);
+    }
+
+    #[test]
+    fn resolves_and_prices_russian_parenthesized_runeshape_rows() {
+        let mk_rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let row_rects = vec![
+            mk_rect(98, 203, 656, 98),
+            mk_rect(98, 311, 656, 52),
+            mk_rect(98, 374, 656, 52),
+            mk_rect(98, 437, 656, 52),
+        ];
+        let panel = RuneshapePanel {
+            panel_rect: mk_rect(77, 101, 706, 868),
+            text_list_rect: mk_rect(98, 171, 664, 322),
+            row_rects,
+        };
+
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (cid, en, price) in [
+            (
+                "countess-seskes-rune-of-archery",
+                "Countess Seske's Rune of Archery",
+                35.4,
+            ),
+            (
+                "perfect-orb-of-transmutation",
+                "Perfect Orb of Transmutation",
+                27.8,
+            ),
+            (
+                "perfect-orb-of-augmentation",
+                "Perfect Orb of Augmentation",
+                58.8,
+            ),
+            ("masterwork-rune", "Masterwork Rune", 113.6),
+        ] {
+            quotes.insert(
+                cid.to_owned(),
+                mock_quote(price, 300.0, PriceConfidence::Solid),
+            );
+            names.insert(cid.to_owned(), en.to_owned());
+        }
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            300.0,
+            quotes,
+            names,
+            Vec::new(),
+        )
+        .with_scout_available(true);
+
+        let pass1_lines: Vec<OcrLine> = [
+            (
+                "Руна меткости графини Сеске (1)",
+                mk_rect(369, 270, 346, 23),
+            ),
+            (
+                "Совершенная сфера превращения (1)",
+                mk_rect(350, 329, 365, 23),
+            ),
+            ("Совершенная сфера усиления (1)", mk_rect(367, 391, 348, 24)),
+            ("Мастерская руна (1)", mk_rect(506, 454, 209, 24)),
+        ]
+        .into_iter()
+        .map(|(text, rect)| OcrLine {
+            text: text.to_owned(),
+            rect,
+        })
+        .collect();
+
+        let resolved = resolve_runeshape_rows(&panel, pass1_lines, &book, 2560, 1440, |_, _| {
+            panic!("all 4 Russian rows must price on Pass 1 without Pass 2")
+        });
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(super::count_priced_rows(&resolved, &book), 4);
+
+        let view = NormalizedView::from_dimensions(2560, 1440);
+        let cfg = OverlayScanConfig {
+            language: GameLanguage::Ru,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: true,
+            show_legend: false,
+            min_display_ex: 0.0,
+        };
+        let anns = build_annotations_from_rows(&panel, resolved, &view, 2560, 1440, &book, cfg);
+        assert_eq!(anns.len(), 4);
+        assert!(anns.iter().all(|a| a.confidence == PriceConfidence::Solid));
+        assert_eq!(anns[3].highlight_rank, Some(1));
+        assert!(anns[3].tooltip_lines[0].contains("masterwork-rune"));
     }
 }

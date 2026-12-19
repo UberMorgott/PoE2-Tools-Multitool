@@ -76,6 +76,18 @@ pub enum StackRead {
     Uncertain,
 }
 
+/// Outcome of pure-Rust Roman tier numeral OCR on a `1x1` item slot's bottom-right corner
+/// (e.g. Greater `II` / Perfect `III` tiered currency orbs and Uncut Support Gems `I`..`V`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierNumeralRead {
+    /// No bright neutral/gold-white Roman numeral strokes in the bottom-right corner (base tier).
+    None,
+    /// Confidently recognized Roman numeral value (`1..=5` for `I`..`V`).
+    Roman(u8),
+    /// Bright strokes were present in the bottom-right corner but were clipped or ambiguous.
+    Uncertain,
+}
+
 /// Result of pure-Rust stack-count OCR on the top-left corner of an item slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackOcrReading {
@@ -196,6 +208,13 @@ const DIGIT_TEMPLATES: &[(char, [&str; GLYPH_H])] = &[
         ],
     ),
     (
+        '0',
+        [
+            "..####..", ".######.", ".#...##.", ".#....#.", "#......#", "#......#", "#......#",
+            "#......#", "##....#.", ".#....#.", ".##..##.", "..####..",
+        ],
+    ),
+    (
         '1',
         [
             "...##...", "..###...", ".####...", "...##...", "...##...", "...##...", "...##...",
@@ -228,6 +247,13 @@ const DIGIT_TEMPLATES: &[(char, [&str; GLYPH_H])] = &[
         [
             "....###.", "...####.", "..##.##.", ".##..##.", "##...##.", "##...##.", "########",
             "########", ".....##.", ".....##.", ".....##.", ".....##.",
+        ],
+    ),
+    (
+        '4',
+        [
+            "....##..", "....##..", "...###..", "...###..", "..#.##..", ".##.##..", "##..##..",
+            "########", "########", "....##..", "....##..", "....##..",
         ],
     ),
     (
@@ -295,19 +321,179 @@ fn template_bitmap(rows: &[&str; GLYPH_H]) -> [f32; GLYPH_W * GLYPH_H] {
     out
 }
 
-/// Checks if a pixel matches `PoE` 2 stack-digit styling (bright white/cream, yellow, or cyan).
+/// Returns the stack-digit ink class (`1 = white`, `2 = yellow`, `3 = cyan`) for a high-brightness
+/// core pixel, or `0` if the pixel is not a strong stack-text core.
 #[inline]
-fn is_stack_digit_pixel(rgba: [u8; 4]) -> bool {
+fn stack_core_ink(rgba: [u8; 4], white_min_thresh: u16) -> u8 {
     let r = u16::from(rgba[0]);
     let g = u16::from(rgba[1]);
     let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
     let luma = pixel_luma(rgba);
 
-    let is_bright_white = luma >= 165.0 && r >= 145 && g >= 145 && b >= 130;
-    let is_bright_yellow = r >= 190 && g >= 165 && b <= 150 && luma >= 155.0;
-    let is_bright_cyan = g >= 175 && b >= 185 && r <= 150 && luma >= 145.0;
+    if cmin >= white_min_thresh && chroma < 45 {
+        return 1;
+    }
+    if r >= 215 && g >= 185 && b <= 145 && luma >= 175.0 {
+        return 2;
+    }
+    if g >= 195 && b >= 205 && r <= 145 && luma >= 165.0 {
+        return 3;
+    }
+    0
+}
 
-    is_bright_white || is_bright_yellow || is_bright_cyan
+/// Checks if an anti-aliased neighbor pixel matches the given stack-digit `ink` class
+/// (`1 = white`, `2 = yellow`, `3 = cyan`).
+#[inline]
+fn is_stack_aa_pixel_for_ink(rgba: [u8; 4], ink: u8) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+    let luma = pixel_luma(rgba);
+
+    match ink {
+        1 => luma >= 180.0 && r >= 165 && g >= 165 && b >= 150 && chroma < 38,
+        2 => r >= 190 && g >= 160 && b <= 145 && luma >= 155.0,
+        3 => g >= 170 && b >= 180 && r <= 145 && luma >= 145.0,
+        _ => false,
+    }
+}
+
+/// Checks if a softened (dimmed) pixel still belongs to the given stack-digit `ink` class
+/// (`1 = white`, `2 = yellow`, `3 = cyan`) for uncounted adjacent-digit detection.
+#[inline]
+fn stack_soft_ink_matches(rgba: [u8; 4], ink: u8) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+    let luma = pixel_luma(rgba);
+
+    match ink {
+        1 => cmin >= 165 && chroma < 45,
+        2 => r >= 175 && g >= 150 && b <= 145 && luma >= 145.0,
+        3 => g >= 160 && b >= 170 && r <= 145 && luma >= 140.0,
+        _ => false,
+    }
+}
+
+/// Checks whether any rejected or soft-ink digit-sized component with dark outline contrast sits
+/// immediately adjacent to the accepted digit sequence (preventing truncated counts like `20 -> 2`).
+#[allow(clippy::too_many_arguments)]
+fn has_adjacent_uncounted_stack_digit(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rw: usize,
+    rh: usize,
+    contrast_radius: usize,
+    upscaled: bool,
+    anchor_ink: u8,
+    core_mask: &[u8],
+    core_labels: &[u16],
+    kept_glyphs: &[ComponentBox],
+    seq_min_x: usize,
+    seq_max_x: usize,
+    seq_min_y: usize,
+    seq_max_y: usize,
+    max_adj_dx: usize,
+    max_glyph_h: usize,
+) -> bool {
+    let mut soft_mask = vec![false; rw * rh];
+    for y in 0..rh {
+        for x in 0..rw {
+            let idx = y * rw + x;
+            let cid = core_labels[idx];
+            if cid != 0 && kept_glyphs.iter().any(|g| g.id == cid) {
+                continue;
+            }
+            if core_mask[idx] == anchor_ink {
+                soft_mask[idx] = true;
+            } else if !upscaled {
+                let px = cell_pixel(eff_rgba, cw, x, y);
+                if stack_soft_ink_matches(px, anchor_ink)
+                    && has_dark_contrast_neighbor(eff_rgba, cw, ch, x, y, contrast_radius)
+                {
+                    soft_mask[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; rw * rh];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    for y in 0..rh {
+        for x in 0..rw {
+            let idx = y * rw + x;
+            if !soft_mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            queue.push_back((x, y));
+
+            let mut min_x = x;
+            let mut max_x = x;
+            let mut min_y = y;
+            let mut max_y = y;
+            let mut area = 0usize;
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(rh - 1);
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(rw - 1);
+                for ny in y_lo..=y_hi {
+                    for nx in x_lo..=x_hi {
+                        let nidx = ny * rw + nx;
+                        if soft_mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            let bw = max_x - min_x + 1;
+            let bh = max_y - min_y + 1;
+            let digit_sized = ((bw >= 3 && bh >= 6) || (bw == 2 && bh >= 7))
+                && bh <= rh.min(34)
+                && bw <= max_glyph_h * 2
+                && area >= 5;
+            if !digit_sized {
+                continue;
+            }
+            let same_band = min_y.abs_diff(seq_min_y) <= 6 && max_y.abs_diff(seq_max_y) <= 6;
+            if !same_band {
+                continue;
+            }
+            let adj_right = max_x > seq_max_x && min_x.saturating_sub(seq_max_x) <= max_adj_dx;
+            let adj_left = min_x < seq_min_x && seq_min_x.saturating_sub(max_x) <= max_adj_dx;
+            let overlaps_kept = kept_glyphs.iter().any(|g| {
+                let ox0 = min_x.max(g.min_x);
+                let ox1 = max_x.min(g.max_x);
+                ox1 >= ox0 && (ox1 - ox0 + 1) * 2 > bw
+            });
+            let in_interior = !overlaps_kept && max_x >= seq_min_x && min_x <= seq_max_x;
+            if adj_right || adj_left || in_interior {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Relaxed stack-digit color check for upscaled small cells (e.g. 24-40px Quad tabs) where
@@ -359,6 +545,15 @@ struct ComponentBox {
     max_y: usize,
     area: usize,
     id: u16,
+    ink: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum StackToken {
+    Digit(char, f32),
+    K(f32),
+    Punct(char),
+    Unreadable,
 }
 
 /// Pure-Rust stack-count status reader operating on an RGBA8 cell crop (`w x h`).
@@ -399,11 +594,14 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    // Upscale small cells (e.g. 24-40px Quad stash cells) cleanly to ~70px using Catmull-Rom
-    // cubic resampling so thin 1px strokes and dark inner hollows stay crisp before thresholding.
+    // Upscale sub-1440p cells (<56px, e.g. 52-55px 1080p/1125p normal cells and 24-40px Quad
+    // stash cells) cleanly to ~70px using Catmull-Rom cubic resampling. Only genuinely tiny Quad
+    // cells (<44px) use the relaxed small-cell luma threshold; 1080p/1125p normal cells keep the
+    // crisp core-ink + soft_fallback pipeline so bright icon art cannot corrupt digits.
     let min_dim = w.min(h);
-    let upscaled = min_dim < 56;
-    let (eff_rgba, eff_w, eff_h): (Cow<'_, [u8]>, u32, u32) = if upscaled {
+    let upscale_to_70 = min_dim < 56;
+    let upscaled = min_dim < 44;
+    let (eff_rgba, eff_w, eff_h): (Cow<'_, [u8]>, u32, u32) = if upscale_to_70 {
         let scale = 70.0 / f64::from(min_dim);
         let up_w = (f64::from(w) * scale).round().max(1.0) as u32;
         let up_h = (f64::from(h) * scale).round().max(1.0) as u32;
@@ -429,6 +627,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
     let rh = (((eff_h as f32) * rh_frac).round() as usize).clamp(8, ch);
     let contrast_radius = if upscaled { 4 } else { 3 };
 
+    // `mask` stores ink class (`0 = background`, `1 = white`, `2 = yellow`, `3 = cyan`, `4 = small-cell`).
     let mut mask = vec![0u8; rw * rh];
     let mut bright_count = 0usize;
     if upscaled {
@@ -451,21 +650,96 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
                     if is_small_cell_digit_pixel(px, min_luma)
                         && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
                     {
-                        mask[y * rw + x] = 1;
+                        mask[y * rw + x] = 4;
                         bright_count += 1;
                     }
                 }
             }
         }
     } else {
+        // Seed strictly from high-brightness text cores with dark-outline contrast, then grow
+        // 1px (8-connected) into immediate anti-aliased fringe pixels of the same ink class.
+        // If heavy 1080p/1125p resampling softened 1px stems below 215 in the top-left anchor
+        // zone (< 12 core pixels), fall back to a 185 core threshold with softer AA fringe.
+        let anchor_col_lim = (cw * 35) / 100;
+        let anchor_row_lim = ((ch * 22) / 100).max(8).min(rh);
+        let mut grow_queue: VecDeque<(usize, usize, u8)> = VecDeque::new();
+        let mut anchor_core_count = 0usize;
         for y in 0..rh {
             for x in 0..rw {
                 let px = cell_pixel(&eff_rgba, cw, x, y);
-                if is_stack_digit_pixel(px)
-                    && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
+                let ink = stack_core_ink(px, 215);
+                if ink != 0 && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
                 {
-                    mask[y * rw + x] = 1;
+                    mask[y * rw + x] = ink;
                     bright_count += 1;
+                    grow_queue.push_back((x, y, ink));
+                    if x <= anchor_col_lim && y <= anchor_row_lim {
+                        anchor_core_count += 1;
+                    }
+                }
+            }
+        }
+        let soft_fallback = anchor_core_count < 12;
+        if soft_fallback {
+            for y in 0..rh {
+                for x in 0..rw {
+                    let idx = y * rw + x;
+                    if mask[idx] != 0 {
+                        continue;
+                    }
+                    let px = cell_pixel(&eff_rgba, cw, x, y);
+                    let ink = stack_core_ink(px, 185);
+                    if ink != 0
+                        && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
+                    {
+                        mask[idx] = ink;
+                        bright_count += 1;
+                        grow_queue.push_back((x, y, ink));
+                    }
+                }
+            }
+        }
+        // On sharp native frames (`!soft_fallback`), grow strictly 1 hop from core pixels so
+        // bright icon speculars cannot chain into digits; on soft 1080p/1125p upscaled frames
+        // (`soft_fallback`), continue 8-connected growth down softened 1px dark-outlined stems.
+        while let Some((cx, cy, ink)) = grow_queue.pop_front() {
+            let y_lo = cy.saturating_sub(1);
+            let y_hi = (cy + 1).min(rh - 1);
+            let x_lo = cx.saturating_sub(1);
+            let x_hi = (cx + 1).min(rw - 1);
+            for ny in y_lo..=y_hi {
+                for nx in x_lo..=x_hi {
+                    let nidx = ny * rw + nx;
+                    if mask[nidx] != 0 {
+                        continue;
+                    }
+                    let npx = cell_pixel(&eff_rgba, cw, nx, ny);
+                    let aa_ok = if soft_fallback && ink == 1 {
+                        let red = u16::from(npx[0]);
+                        let green = u16::from(npx[1]);
+                        let blue = u16::from(npx[2]);
+                        let chroma = red
+                            .max(green)
+                            .max(blue)
+                            .saturating_sub(red.min(green).min(blue));
+                        pixel_luma(npx) >= 165.0
+                            && red >= 145
+                            && green >= 145
+                            && blue >= 130
+                            && chroma < 50
+                    } else {
+                        is_stack_aa_pixel_for_ink(npx, ink)
+                    };
+                    if aa_ok
+                        && has_dark_contrast_neighbor(&eff_rgba, cw, ch, nx, ny, contrast_radius)
+                    {
+                        mask[nidx] = ink;
+                        bright_count += 1;
+                        if soft_fallback {
+                            grow_queue.push_back((nx, ny, ink));
+                        }
+                    }
                 }
             }
         }
@@ -475,7 +749,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    // 8-connected components labeling.
+    // 8-connected components labeling (same ink class per component).
     let mut labels = vec![0u16; rw * rh];
     let mut boxes: Vec<ComponentBox> = Vec::new();
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
@@ -484,7 +758,8 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
     for y in 0..rh {
         for x in 0..rw {
             let idx = y * rw + x;
-            if mask[idx] == 0 || labels[idx] != 0 {
+            let comp_ink = mask[idx];
+            if comp_ink == 0 || labels[idx] != 0 {
                 continue;
             }
             let cid = next_id;
@@ -512,7 +787,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
                 for ny in y_lo..=y_hi {
                     for nx in x_lo..=x_hi {
                         let nidx = ny * rw + nx;
-                        if mask[nidx] != 0 && labels[nidx] == 0 {
+                        if mask[nidx] == comp_ink && labels[nidx] == 0 {
                             labels[nidx] = cid;
                             queue.push_back((nx, ny));
                         }
@@ -527,6 +802,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
                 max_y,
                 area,
                 id: cid,
+                ink: comp_ink,
             });
         }
     }
@@ -553,9 +829,10 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         .filter(|b| {
             let bw = b.max_x - b.min_x + 1;
             let bh = b.max_y - b.min_y + 1;
+            let is_clipped_edge = b.max_x + 1 >= rw && b.area >= 2;
             let is_punct = bw <= punct_max_w && bh <= punct_max_h && b.area >= 2;
             let is_digit_sized = bh * 2 >= max_glyph_h && bw <= max_glyph_h * 2 && b.area >= 5;
-            is_digit_sized || is_punct
+            is_digit_sized || is_punct || is_clipped_edge
         })
         .collect();
 
@@ -571,15 +848,26 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     };
     let anchor = glyphs[anchor_idx];
-    let y_tol = if upscaled { 5 } else { 4 };
+    let anchor_h = anchor.max_y - anchor.min_y + 1;
+    let y_tol = if upscaled { 4 } else { 3 };
+    let max_gap = ((anchor_h as f32) * 0.48).max(5.0).round() as usize;
 
     let mut kept_glyphs = Vec::with_capacity(glyphs.len());
     for g in glyphs.into_iter().skip(anchor_idx) {
+        if g.ink != anchor.ink {
+            continue;
+        }
         let bw = g.max_x - g.min_x + 1;
         let bh = g.max_y - g.min_y + 1;
-        let is_punct = bw <= punct_max_w && bh <= punct_max_h && bh * 2 < max_glyph_h;
-        let aligned = if is_punct {
-            g.min_y >= anchor.min_y && g.max_y <= anchor.max_y + y_tol
+        let is_clipped_edge = g.max_x + 1 >= rw;
+        let is_punct =
+            !is_clipped_edge && bw <= punct_max_w && bh <= punct_max_h && bh * 2 < max_glyph_h;
+        let aligned = if is_clipped_edge {
+            g.min_y <= anchor.max_y + y_tol && g.max_y + y_tol >= anchor.min_y
+        } else if is_punct {
+            g.min_y >= anchor.min_y + anchor_h / 2
+                && g.max_y + baseline_tol >= anchor.max_y
+                && g.max_y <= anchor.max_y + baseline_tol + 1
         } else {
             g.min_y.abs_diff(anchor.min_y) <= y_tol && g.max_y.abs_diff(anchor.max_y) <= y_tol
         };
@@ -589,49 +877,135 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         if let Some(prev) = kept_glyphs.last() {
             let prev: &ComponentBox = prev;
             let gap = g.min_x.saturating_sub(prev.max_x);
-            if gap > max_glyph_h {
+            if gap > max_gap {
                 break;
             }
         }
         kept_glyphs.push(g);
     }
 
+    let mut seq_min_x = usize::MAX;
+    let mut seq_max_x = 0usize;
+    let mut seq_min_y = usize::MAX;
+    let mut seq_max_y = 0usize;
+    for &g in &kept_glyphs {
+        seq_min_x = seq_min_x.min(g.min_x);
+        seq_max_x = seq_max_x.max(g.max_x);
+        let bh = g.max_y - g.min_y + 1;
+        if bh * 2 >= max_glyph_h {
+            seq_min_y = seq_min_y.min(g.min_y);
+            seq_max_y = seq_max_y.max(g.max_y);
+        }
+    }
+    if seq_min_y == usize::MAX {
+        seq_min_y = anchor.min_y;
+        seq_max_y = anchor.max_y;
+    }
+    let max_adj_dx = ((anchor_h as f32) * 0.65).round() as usize;
+    let has_uncounted_neighbor = !kept_glyphs.is_empty()
+        && has_adjacent_uncounted_stack_digit(
+            &eff_rgba,
+            cw,
+            ch,
+            rw,
+            rh,
+            contrast_radius,
+            upscaled,
+            anchor.ink,
+            &mask,
+            &labels,
+            &kept_glyphs,
+            seq_min_x,
+            seq_max_x,
+            seq_min_y,
+            seq_max_y,
+            max_adj_dx,
+            max_glyph_h,
+        );
+
     let baseline_y = kept_glyphs
         .iter()
         .filter(|b| (b.max_y - b.min_y + 1) * 2 >= max_glyph_h)
         .map(|b| b.max_y)
         .max()
-        .unwrap_or(max_glyph_h);
+        .unwrap_or(anchor.max_y);
 
-    let mut raw_text = String::with_capacity(kept_glyphs.len());
-    let mut min_conf = 1.0f32;
-    let mut unreadable = false;
-    let mut non_punct_count = 0usize;
-
+    let mut tokens: Vec<StackToken> = Vec::with_capacity(kept_glyphs.len());
     for g in kept_glyphs {
         let bw = g.max_x - g.min_x + 1;
         let bh = g.max_y - g.min_y + 1;
+        if g.max_x + 1 >= rw {
+            // Digit clipped against the right edge of the ROI -> never fabricate a truncated count.
+            tokens.push(StackToken::Unreadable);
+            continue;
+        }
         if bw <= punct_max_w
             && bh <= punct_max_h
             && bh * 2 < max_glyph_h
             && g.max_y + baseline_tol >= baseline_y
         {
-            raw_text.push(if bh > bw { ',' } else { '.' });
+            tokens.push(StackToken::Punct(if bh > bw { ',' } else { '.' }));
             continue;
         }
-        non_punct_count += 1;
-        if g.max_x + 1 >= rw {
-            // Digit clipped against the right edge of the ROI -> never fabricate a truncated count.
-            unreadable = true;
-            min_conf = 0.0;
-            continue;
+        match classify_glyph(&labels, rw, g, MIN_GLYPH_SCORE) {
+            Some(('k', conf)) => tokens.push(StackToken::K(conf)),
+            Some((ch, conf)) => tokens.push(StackToken::Digit(ch, conf)),
+            None => tokens.push(StackToken::Unreadable),
         }
-        if let Some((ch, conf)) = classify_glyph(&labels, rw, g, MIN_GLYPH_SCORE) {
-            raw_text.push(ch);
-            min_conf = min_conf.min(conf);
-        } else {
-            unreadable = true;
-            min_conf = 0.0;
+    }
+
+    // Discard stray trailing punctuation glints cleanly instead of producing `"1,"` / `"1.."`.
+    while matches!(tokens.last(), Some(StackToken::Punct(_))) {
+        tokens.pop();
+    }
+
+    let mut raw_text = String::with_capacity(tokens.len());
+    let mut min_conf = 1.0f32;
+    let mut unreadable = false;
+    let mut non_punct_count = 0usize;
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        match tok {
+            StackToken::Digit(ch, conf) => {
+                non_punct_count += 1;
+                raw_text.push(ch);
+                min_conf = min_conf.min(conf);
+            }
+            StackToken::K(conf) => {
+                non_punct_count += 1;
+                raw_text.push('k');
+                min_conf = min_conf.min(conf);
+            }
+            StackToken::Punct(ch) => {
+                let tail = &tokens[(idx + 1)..];
+                let followed_by_3_digits = tail.len() >= 3
+                    && tail[..3]
+                        .iter()
+                        .all(|t| matches!(t, StackToken::Digit(_, _)))
+                    && !matches!(tail.get(3), Some(StackToken::Digit(_, _)));
+                let followed_by_short_k = (tail.len() == 2
+                    && matches!(tail[0], StackToken::Digit(_, _))
+                    && matches!(tail[1], StackToken::K(_)))
+                    || (tail.len() == 3
+                        && matches!(tail[0], StackToken::Digit(_, _))
+                        && matches!(tail[1], StackToken::Digit(_, _))
+                        && matches!(tail[2], StackToken::K(_)));
+
+                if followed_by_3_digits {
+                    raw_text.push(',');
+                } else if followed_by_short_k {
+                    raw_text.push(ch);
+                } else {
+                    // Internal punctuation outside valid `,ddd` / `.dk` context -> fail safely.
+                    raw_text.push(ch);
+                    unreadable = true;
+                }
+            }
+            StackToken::Unreadable => {
+                non_punct_count += 1;
+                unreadable = true;
+                min_conf = 0.0;
+            }
         }
     }
 
@@ -639,13 +1013,17 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    if unreadable || raw_text.is_empty() {
+    if has_uncounted_neighbor || unreadable || raw_text.is_empty() {
         return StackOcrReading {
             status: StackRead::Uncertain,
             count: None,
             raw_text,
             is_approximate: false,
-            confidence: min_conf,
+            confidence: if has_uncounted_neighbor {
+                0.0
+            } else {
+                min_conf
+            },
         };
     }
 
@@ -884,6 +1262,583 @@ pub fn parse_stack_text_u32(raw: &str) -> Option<(u32, bool)> {
     let digits_only: String = parts.concat();
     let val = digits_only.parse::<u32>().ok()?;
     (val > 0).then_some((val, false))
+}
+
+// ============================================================================
+// Pure-Rust Bottom-Right Roman Tier Numeral OCR (`I`, `II`, `III`, `IV`, `V`)
+// ============================================================================
+
+const ROMAN_V_TEMPLATES: &[[&str; GLYPH_H]] = &[
+    [
+        "##....##", "##....##", "##....##", ".##..##.", ".##..##.", ".##..##.", "..####..",
+        "..####..", "..####..", "...##...", "...##...", "...##...",
+    ],
+    [
+        "##....##", "##....##", ".##...##", ".##..##.", ".##..##.", "..#..##.", "..##.##.",
+        "..##.#..", "...###..", "...###..", "...##...", "...##...",
+    ],
+];
+
+/// Bright neutral white or gold-white core pixel check for bottom-right `PoE` 2 tier Roman numerals.
+/// Rejects colored overlays such as red Waystone tier numerals (`XV`).
+#[inline]
+fn is_roman_core_pixel(rgba: [u8; 4]) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+
+    let is_neutral_white = cmin >= 210 && chroma < 45;
+    let is_gold_white =
+        r >= 215 && g >= 195 && b >= 145 && r >= b && r.saturating_sub(g) <= 30 && chroma <= 85;
+    is_neutral_white || is_gold_white
+}
+
+#[inline]
+fn is_roman_soft_pixel(rgba: [u8; 4]) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+
+    let is_neutral_white = cmin >= 165 && chroma < 45;
+    let is_gold_white =
+        r >= 170 && g >= 155 && b >= 120 && r >= b && r.saturating_sub(g) <= 30 && chroma <= 85;
+    is_neutral_white || is_gold_white
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_soft_roman_boxes(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    rh: usize,
+    contrast_radius: usize,
+    core_mask: &[u8],
+    excluded_labels: Option<(&[u16], &[ComponentBox])>,
+) -> Vec<ComponentBox> {
+    let mut soft_mask = vec![false; rw * rh];
+    for y in 0..rh {
+        for x in 0..rw {
+            let idx = y * rw + x;
+            if let Some((labels, line)) = excluded_labels {
+                let cid = labels[idx];
+                if cid != 0 && line.iter().any(|g| g.id == cid) {
+                    continue;
+                }
+            }
+            if core_mask[idx] != 0 {
+                soft_mask[idx] = true;
+            } else {
+                let px = cell_pixel(eff_rgba, cw, rx0 + x, ry0 + y);
+                if is_roman_soft_pixel(px)
+                    && has_dark_contrast_neighbor(
+                        eff_rgba,
+                        cw,
+                        ch,
+                        rx0 + x,
+                        ry0 + y,
+                        contrast_radius,
+                    )
+                {
+                    soft_mask[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; rw * rh];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut out = Vec::new();
+    for y in 0..rh {
+        for x in 0..rw {
+            let idx = y * rw + x;
+            if !soft_mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            queue.push_back((x, y));
+
+            let mut min_x = x;
+            let mut max_x = x;
+            let mut min_y = y;
+            let mut max_y = y;
+            let mut area = 0usize;
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(rh - 1);
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(rw - 1);
+                for ny in y_lo..=y_hi {
+                    for nx in x_lo..=x_hi {
+                        let nidx = ny * rw + nx;
+                        if soft_mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            out.push(ComponentBox {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                area,
+                id: 0,
+                ink: 1,
+            });
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_roman_aa_pixel(rgba: [u8; 4]) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+    let luma = pixel_luma(rgba);
+
+    luma >= 150.0 && r >= 135 && g >= 130 && b >= 110 && chroma <= 75 && r.saturating_sub(g) <= 35
+}
+
+fn is_roman_i_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
+    let bw = b.max_x - b.min_x + 1;
+    let bh = b.max_y - b.min_y + 1;
+    if bw < 2 || bh < 8 {
+        return false;
+    }
+    let aspect = (bw as f32) / (bh as f32);
+    let fill = (b.area as f32) / ((bw * bh) as f32);
+    if aspect > 0.48 || fill < 0.48 {
+        return false;
+    }
+
+    let mid_start = bh / 5;
+    let mid_end = ((bh * 4) / 5).max(mid_start + 1);
+    let mut mid_span_sum = 0usize;
+    let mut mid_rows = 0usize;
+    for r in mid_start..mid_end {
+        let y = b.min_y + r;
+        let mut r_min = usize::MAX;
+        let mut r_max = 0usize;
+        for x in b.min_x..=b.max_x {
+            if labels[y * stride + x] == b.id {
+                r_min = r_min.min(x);
+                r_max = r_max.max(x);
+            }
+        }
+        if r_min == usize::MAX {
+            return false;
+        }
+        mid_span_sum += r_max - r_min + 1;
+        mid_rows += 1;
+    }
+    mid_rows > 0 && ((mid_span_sum as f32) / (mid_rows as f32)) <= (bh as f32) * 0.42
+}
+
+fn is_roman_v_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
+    let bw = b.max_x - b.min_x + 1;
+    let bh = b.max_y - b.min_y + 1;
+    if bw < 5 || bh < 8 {
+        return false;
+    }
+    let aspect = (bw as f32) / (bh as f32);
+    let fill = (b.area as f32) / ((bw * bh) as f32);
+    if !(0.46..=1.20).contains(&aspect) || fill >= 0.80 {
+        return false;
+    }
+
+    let top_end = (bh / 3).max(2);
+    let bot_start = (bh * 2) / 3;
+    let mut top_max_span = 0usize;
+    let mut top_has_split = false;
+    let mut bot_min_span = usize::MAX;
+
+    for r in 0..bh {
+        let y = b.min_y + r;
+        let mut r_min = usize::MAX;
+        let mut r_max = 0usize;
+        let mut runs = 0usize;
+        let mut in_run = false;
+        for x in b.min_x..=b.max_x {
+            let on = labels[y * stride + x] == b.id;
+            if on {
+                r_min = r_min.min(x);
+                r_max = r_max.max(x);
+                if !in_run {
+                    runs += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        if r_min == usize::MAX {
+            continue;
+        }
+        let span = r_max - r_min + 1;
+        if r < top_end {
+            top_max_span = top_max_span.max(span);
+            if runs >= 2 {
+                top_has_split = true;
+            }
+        }
+        if r >= bot_start {
+            bot_min_span = bot_min_span.min(span);
+        }
+    }
+
+    if !top_has_split
+        || top_max_span < 5
+        || bot_min_span == usize::MAX
+        || (bot_min_span as f32) > (top_max_span as f32) * 0.65
+    {
+        return false;
+    }
+
+    let sample = resample_glyph(labels, stride, b);
+    let best_v = ROMAN_V_TEMPLATES
+        .iter()
+        .map(|rows| score_bitmap(&sample, &template_bitmap(rows)))
+        .fold(0.0f32, f32::max);
+    best_v >= 0.56
+}
+
+/// Inspects the bottom-right corner (`x >= 52%`, `y >= 54%`) of an original-resolution `1x1` slot
+/// crop for bright neutral/gold-white `PoE` 2 tier Roman numerals (`I`, `II`, `III`, `IV`, `V`).
+///
+/// Returns [`TierNumeralRead::None`] when no bright Roman numeral strokes appear in the corner
+/// (base-tier currency orb), [`TierNumeralRead::Roman`] for a clean `I`..`V` match, or
+/// [`TierNumeralRead::Uncertain`] when bright bottom-right strokes are clipped or ambiguous.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
+    if !slot_crop.is_valid() || slot_crop.width < 16 || slot_crop.height < 16 {
+        return TierNumeralRead::Uncertain;
+    }
+
+    let min_dim = slot_crop.width.min(slot_crop.height);
+    let upscaled = min_dim < 56;
+    let (eff_rgba, eff_w, eff_h): (Cow<'_, [u8]>, u32, u32) = if upscaled {
+        let scale = 70.0 / f64::from(min_dim);
+        let up_w = (f64::from(slot_crop.width) * scale).round().max(1.0) as u32;
+        let up_h = (f64::from(slot_crop.height) * scale).round().max(1.0) as u32;
+        if let Some(src_img) =
+            image::RgbaImage::from_raw(slot_crop.width, slot_crop.height, slot_crop.rgba.clone())
+        {
+            let resized = image::imageops::resize(
+                &src_img,
+                up_w,
+                up_h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            (Cow::Owned(resized.into_raw()), up_w, up_h)
+        } else {
+            return TierNumeralRead::Uncertain;
+        }
+    } else {
+        (
+            Cow::Borrowed(slot_crop.rgba.as_slice()),
+            slot_crop.width,
+            slot_crop.height,
+        )
+    };
+
+    let cw = eff_w as usize;
+    let ch = eff_h as usize;
+    let rx0 = (cw * 52) / 100;
+    let ry0 = (ch * 54) / 100;
+    let rw = cw.saturating_sub(rx0);
+    let rh = ch.saturating_sub(ry0);
+    if rw < 8 || rh < 8 {
+        return TierNumeralRead::Uncertain;
+    }
+    let contrast_radius = if upscaled { 4 } else { 3 };
+
+    let mut mask = vec![0u8; rw * rh];
+    let mut grow_queue: VecDeque<(usize, usize, u8)> = VecDeque::new();
+    let mut core_count = 0usize;
+    for y in 0..rh {
+        for x in 0..rw {
+            let px = cell_pixel(&eff_rgba, cw, rx0 + x, ry0 + y);
+            if is_roman_core_pixel(px)
+                && has_dark_contrast_neighbor(&eff_rgba, cw, ch, rx0 + x, ry0 + y, contrast_radius)
+            {
+                mask[y * rw + x] = 1;
+                core_count += 1;
+                grow_queue.push_back((x, y, 0));
+            }
+        }
+    }
+
+    let min_right_x = (rw * 48) / 100;
+    let min_bottom_y = (rh * 42) / 100;
+
+    if core_count < 8 {
+        let soft_boxes = collect_soft_roman_boxes(
+            &eff_rgba,
+            cw,
+            ch,
+            rx0,
+            ry0,
+            rw,
+            rh,
+            contrast_radius,
+            &mask,
+            None,
+        );
+        let has_soft_corner_stroke = soft_boxes.iter().any(|b| {
+            let bw = b.max_x - b.min_x + 1;
+            let bh = b.max_y - b.min_y + 1;
+            b.max_x >= min_right_x && b.max_y >= min_bottom_y && bw >= 1 && bh >= 6 && b.area >= 6
+        });
+        return if has_soft_corner_stroke {
+            TierNumeralRead::Uncertain
+        } else {
+            TierNumeralRead::None
+        };
+    }
+
+    while let Some((cx, cy, depth)) = grow_queue.pop_front() {
+        if depth >= 2 {
+            continue;
+        }
+        let y_lo = cy.saturating_sub(1);
+        let y_hi = (cy + 1).min(rh - 1);
+        let x_lo = cx.saturating_sub(1);
+        let x_hi = (cx + 1).min(rw - 1);
+        for ny in y_lo..=y_hi {
+            for nx in x_lo..=x_hi {
+                let nidx = ny * rw + nx;
+                if mask[nidx] != 0 {
+                    continue;
+                }
+                let npx = cell_pixel(&eff_rgba, cw, rx0 + nx, ry0 + ny);
+                if is_roman_aa_pixel(npx)
+                    && has_dark_contrast_neighbor(
+                        &eff_rgba,
+                        cw,
+                        ch,
+                        rx0 + nx,
+                        ry0 + ny,
+                        contrast_radius,
+                    )
+                {
+                    mask[nidx] = 1;
+                    grow_queue.push_back((nx, ny, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut labels = vec![0u16; rw * rh];
+    let mut boxes: Vec<ComponentBox> = Vec::new();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut next_id = 1u16;
+
+    for y in 0..rh {
+        for x in 0..rw {
+            let idx = y * rw + x;
+            if mask[idx] == 0 || labels[idx] != 0 {
+                continue;
+            }
+            let cid = next_id;
+            next_id = next_id.saturating_add(1);
+            labels[idx] = cid;
+            queue.push_back((x, y));
+
+            let mut min_x = x;
+            let mut max_x = x;
+            let mut min_y = y;
+            let mut max_y = y;
+            let mut area = 0usize;
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(rh - 1);
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(rw - 1);
+                for ny in y_lo..=y_hi {
+                    for nx in x_lo..=x_hi {
+                        let nidx = ny * rw + nx;
+                        if mask[nidx] != 0 && labels[nidx] == 0 {
+                            labels[nidx] = cid;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            boxes.push(ComponentBox {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                area,
+                id: cid,
+                ink: 1,
+            });
+        }
+    }
+
+    let min_glyph_h = ((ch * 12) / 100).max(8);
+    let max_glyph_h = ((ch * 34) / 100).max(20);
+
+    // Look for right-aligned glyph-sized components in the bottom-right corner.
+    let mut candidates: Vec<ComponentBox> = boxes
+        .iter()
+        .copied()
+        .filter(|b| {
+            let bw = b.max_x - b.min_x + 1;
+            let bh = b.max_y - b.min_y + 1;
+            bh >= min_glyph_h && bh <= max_glyph_h && bw >= 2 && bw <= max_glyph_h && b.area >= 10
+        })
+        .collect();
+
+    candidates.sort_unstable_by_key(|b| (b.max_x, b.min_x));
+    let Some(anchor) = candidates
+        .iter()
+        .rev()
+        .copied()
+        .find(|b| b.max_x >= min_right_x && b.max_y >= min_bottom_y)
+    else {
+        // Distinguish genuinely empty bottom-right corner from clipped/dimmed/1px bright strokes.
+        let soft_boxes = collect_soft_roman_boxes(
+            &eff_rgba,
+            cw,
+            ch,
+            rx0,
+            ry0,
+            rw,
+            rh,
+            contrast_radius,
+            &mask,
+            None,
+        );
+        let has_corner_strokes = soft_boxes.iter().any(|b| {
+            let bw = b.max_x - b.min_x + 1;
+            let bh = b.max_y - b.min_y + 1;
+            b.max_x >= min_right_x && b.max_y >= min_bottom_y && bw >= 1 && bh >= 6 && b.area >= 6
+        });
+        return if has_corner_strokes {
+            TierNumeralRead::Uncertain
+        } else {
+            TierNumeralRead::None
+        };
+    };
+
+    // Clipped against right or bottom edge of the slot crop -> never guess.
+    if anchor.max_x + 1 >= rw || anchor.max_y + 1 >= rh {
+        return TierNumeralRead::Uncertain;
+    }
+
+    let anchor_h = anchor.max_y - anchor.min_y + 1;
+    let y_tol = if upscaled { 4 } else { 3 };
+    let max_gap = ((anchor_h as f32) * 0.55).max(5.0).round() as usize;
+
+    let mut line = vec![anchor];
+    for &b in candidates.iter().rev() {
+        if b.id == anchor.id {
+            continue;
+        }
+        let prev = line[line.len() - 1];
+        if b.max_x >= prev.min_x {
+            continue;
+        }
+        if b.min_y.abs_diff(anchor.min_y) > y_tol || b.max_y.abs_diff(anchor.max_y) > y_tol {
+            continue;
+        }
+        let gap = prev.min_x.saturating_sub(b.max_x);
+        if gap > max_gap {
+            break;
+        }
+        line.push(b);
+        if line.len() > 3 {
+            return TierNumeralRead::Uncertain;
+        }
+    }
+    line.reverse();
+
+    let mut numeral = String::with_capacity(line.len());
+    for &g in &line {
+        if is_roman_i_glyph(&labels, rw, g) {
+            numeral.push('I');
+        } else if is_roman_v_glyph(&labels, rw, g) {
+            numeral.push('V');
+        } else {
+            return TierNumeralRead::Uncertain;
+        }
+    }
+
+    let read = match numeral.as_str() {
+        "I" => TierNumeralRead::Roman(1),
+        "II" => TierNumeralRead::Roman(2),
+        "III" => TierNumeralRead::Roman(3),
+        "IV" => TierNumeralRead::Roman(4),
+        "V" => TierNumeralRead::Roman(5),
+        _ => return TierNumeralRead::Uncertain,
+    };
+
+    // Guard against misreading `III` as `II` when a 1px-thin or softened (>=165) stroke was
+    // dropped by the strict core threshold or `bw >= 2` candidate filter.
+    let line_min_x = line.iter().map(|g| g.min_x).min().unwrap_or(0);
+    let line_max_x = line.iter().map(|g| g.max_x).max().unwrap_or(0);
+    let line_min_y = line.iter().map(|g| g.min_y).min().unwrap_or(0);
+    let line_max_y = line.iter().map(|g| g.max_y).max().unwrap_or(0);
+    let soft_boxes = collect_soft_roman_boxes(
+        &eff_rgba,
+        cw,
+        ch,
+        rx0,
+        ry0,
+        rw,
+        rh,
+        contrast_radius,
+        &mask,
+        Some((&labels, &line)),
+    );
+    let has_adjacent_uncounted_stroke = soft_boxes.iter().any(|b| {
+        let bw = b.max_x - b.min_x + 1;
+        let bh = b.max_y - b.min_y + 1;
+        bw >= 1
+            && bh >= 6
+            && b.area >= 6
+            && b.min_x <= line_max_x + 10
+            && b.max_x + 10 >= line_min_x
+            && b.min_y <= line_max_y
+            && b.max_y >= line_min_y
+    });
+    if has_adjacent_uncounted_stroke {
+        return TierNumeralRead::Uncertain;
+    }
+
+    read
 }
 
 #[cfg(windows)]
@@ -1321,6 +2276,284 @@ mod tests {
                 "expected Known(1) at (2,{row}), got {detailed:?}"
             );
         }
+    }
+
+    fn paint_outlined_bitmap(buf: &mut [u8], x0: usize, y0: usize, rows: &[&str], color: [u8; 4]) {
+        for (ry, row) in rows.iter().enumerate() {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let cx = x0 + rx;
+                    let cy = y0 + ry;
+                    for py in cy.saturating_sub(1)..=(cy + 1).min(69) {
+                        for px in cx.saturating_sub(1)..=(cx + 1).min(69) {
+                            let off = (py * 70 + px) * 4;
+                            buf[off..off + 4].copy_from_slice(&[6, 6, 8, 255]);
+                        }
+                    }
+                }
+            }
+        }
+        for (ry, row) in rows.iter().enumerate() {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let off = ((y0 + ry) * 70 + (x0 + rx)) * 4;
+                    buf[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_ocr_ignores_specular_glints_near_one_and_reads_fontin_40() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [252, 252, 252, 255];
+
+        // 1. Fontin '1' (4x14 real game proportions) with bright specular glint dots right next to
+        // its baseline & mid-stem plus an adjacent bright yellow crystal highlight.
+        let mut one_with_glints = empty.clone();
+        let fontin_one_real = [
+            "..##", "####", "..##", "..##", "..##", "..##", "..##", "..##", "..##", "..##", "..##",
+            "..##", "..##", "..##",
+        ];
+        paint_outlined_bitmap(&mut one_with_glints, 8, 6, &fontin_one_real, white);
+        // Add a soft specular glint (luma ~185) and a bright trailing 2x3 dot right beside '1'.
+        for (gx, gy, col) in [
+            (15usize, 15usize, [190u8, 190, 190, 255]),
+            (16, 15, [195, 195, 195, 255]),
+            (15, 16, [185, 185, 185, 255]),
+            (16, 16, [185, 185, 185, 255]),
+            (15, 18, [240, 240, 240, 255]),
+            (16, 18, [245, 245, 245, 255]),
+            (15, 19, [240, 240, 240, 255]),
+            // Adjacent yellow crystal highlight 3px away must also not merge into white '1'.
+            (15, 8, [250, 225, 90, 255]),
+            (16, 8, [250, 225, 90, 255]),
+            (15, 9, [250, 225, 90, 255]),
+            (16, 9, [250, 225, 90, 255]),
+        ] {
+            let off = (gy * 70 + gx) * 4;
+            one_with_glints[off..off + 4].copy_from_slice(&col);
+        }
+        let one_res = read_stack_count_detailed(&one_with_glints, 70, 70);
+        assert_eq!(
+            one_res.status,
+            StackRead::Known(1),
+            "expected Known(1) ignoring glints, got {one_res:?}"
+        );
+        assert!(
+            one_res.confidence >= 0.75,
+            "expected confidence >= 0.75 for Fontin '1', got {one_res:?}"
+        );
+
+        // 2. Fontin '40' (open/angled triangular top, tall vertical stem, low crossbar + oval '0').
+        let mut forty = empty;
+        let (_, fontin_four) = DIGIT_TEMPLATES
+            .iter()
+            .filter(|(c, _)| *c == '4')
+            .nth(1)
+            .expect("fontin 4");
+        let (_, zero_tmpl) = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == '0')
+            .expect("0 template");
+        paint_outlined_bitmap(&mut forty, 6, 6, fontin_four, white);
+        paint_outlined_bitmap(&mut forty, 17, 6, zero_tmpl, white);
+        let forty_res = read_stack_count_detailed(&forty, 70, 70);
+        assert_eq!(
+            forty_res.status,
+            StackRead::Known(40),
+            "expected Known(40) for Fontin '40', got {forty_res:?}"
+        );
+        assert!(
+            forty_res.confidence >= 0.75,
+            "expected confidence >= 0.75 for Fontin '40', got {forty_res:?}"
+        );
+    }
+
+    #[test]
+    fn tier_numeral_ocr_distinguishes_clean_corner_and_roman_numerals() {
+        let make_slot = || {
+            let mut rgba = vec![0u8; 70 * 70 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [18, 16, 22, 255];
+            }
+            FrameSnapshot {
+                width: 70,
+                height: 70,
+                rgba,
+            }
+        };
+
+        let paint_bar = |frame: &mut FrameSnapshot, x0: usize, y0: usize, color: [u8; 4]| {
+            let bar = ["##"; 13];
+            paint_outlined_bitmap(&mut frame.rgba, x0, y0, &bar, color);
+        };
+
+        let paint_v = |frame: &mut FrameSnapshot, x0: usize, y0: usize, color: [u8; 4]| {
+            paint_outlined_bitmap(&mut frame.rgba, x0, y0, &ROMAN_V_TEMPLATES[0], color);
+        };
+
+        // 1. Clean bottom-right corner -> None (base-tier orb).
+        let clean = make_slot();
+        assert_eq!(read_tier_numeral(&clean), TierNumeralRead::None);
+
+        let white = [252, 252, 250, 255];
+
+        // 2. `II` -> Roman(2) (Greater).
+        let mut two = make_slot();
+        paint_bar(&mut two, 55, 48, white);
+        paint_bar(&mut two, 61, 48, white);
+        assert_eq!(read_tier_numeral(&two), TierNumeralRead::Roman(2));
+
+        // 3. `III` -> Roman(3) (Perfect).
+        let mut three = make_slot();
+        paint_bar(&mut three, 50, 48, white);
+        paint_bar(&mut three, 56, 48, white);
+        paint_bar(&mut three, 62, 48, white);
+        assert_eq!(read_tier_numeral(&three), TierNumeralRead::Roman(3));
+
+        // 4. `V` -> Roman(5) (Uncut Support Gem V).
+        let mut five = make_slot();
+        paint_v(&mut five, 56, 48, white);
+        assert_eq!(read_tier_numeral(&five), TierNumeralRead::Roman(5));
+
+        // 5. `IV` -> Roman(4).
+        let mut four = make_slot();
+        paint_bar(&mut four, 51, 48, white);
+        paint_v(&mut four, 56, 48, white);
+        assert_eq!(read_tier_numeral(&four), TierNumeralRead::Roman(4));
+
+        // 6. Red Waystone tier text must NOT trigger a currency/gem Roman numeral.
+        let mut red_waystone = make_slot();
+        paint_v(&mut red_waystone, 56, 48, [235, 70, 65, 255]);
+        assert_eq!(read_tier_numeral(&red_waystone), TierNumeralRead::None);
+
+        // 7. Regression: `III` with 1st stroke narrowed to 1px must NEVER misread as `Roman(2)`.
+        let mut thin_first = make_slot();
+        let thin_bar = ["#"; 13];
+        paint_outlined_bitmap(&mut thin_first.rgba, 50, 48, &thin_bar, white);
+        paint_bar(&mut thin_first, 56, 48, white);
+        paint_bar(&mut thin_first, 62, 48, white);
+        let thin_res = read_tier_numeral(&thin_first);
+        assert!(
+            matches!(
+                thin_res,
+                TierNumeralRead::Roman(3) | TierNumeralRead::Uncertain
+            ),
+            "1px 1st stroke on `III` must be Roman(3) or Uncertain, never Roman(2); got {thin_res:?}"
+        );
+
+        // 8. Regression: `III` with 1st stroke dimmed to brightness 202 must NEVER misread as `Roman(2)`.
+        let mut dim_first = make_slot();
+        paint_bar(&mut dim_first, 50, 48, [202, 202, 202, 255]);
+        paint_bar(&mut dim_first, 56, 48, white);
+        paint_bar(&mut dim_first, 62, 48, white);
+        let dim_res = read_tier_numeral(&dim_first);
+        assert!(
+            matches!(
+                dim_res,
+                TierNumeralRead::Roman(3) | TierNumeralRead::Uncertain
+            ),
+            "brightness-202 1st stroke on `III` must be Roman(3) or Uncertain, never Roman(2); got {dim_res:?}"
+        );
+    }
+
+    #[test]
+    fn stack_ocr_never_truncates_dimmed_or_shifted_second_digit_on_twenty() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let (_, two_tmpl) = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == '2')
+            .expect("2 template");
+        let (_, zero_tmpl) = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == '0')
+            .expect("0 template");
+
+        // 1. `20` where '2' is 252 and '0' is 205 (below core threshold 215, above soft 165).
+        let mut dim_zero = empty.clone();
+        paint_outlined_bitmap(&mut dim_zero, 6, 6, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut dim_zero, 16, 6, zero_tmpl, [205, 205, 205, 255]);
+        let dim_res = read_stack_count_detailed(&dim_zero, 70, 70);
+        assert!(
+            matches!(dim_res.status, StackRead::Uncertain | StackRead::Known(20)),
+            "`20` with brightness-205 second digit must be Uncertain or Known(20), never Known(2); got {dim_res:?}"
+        );
+
+        // 2. `20` where '0' is shifted down by 4px (beyond baseline y_tol = 3).
+        let mut shifted_zero = empty.clone();
+        paint_outlined_bitmap(&mut shifted_zero, 6, 6, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut shifted_zero, 16, 10, zero_tmpl, [252, 252, 252, 255]);
+        let shifted_res = read_stack_count_detailed(&shifted_zero, 70, 70);
+        assert!(
+            matches!(
+                shifted_res.status,
+                StackRead::Uncertain | StackRead::Known(20)
+            ),
+            "`20` with 4px-downshifted second digit must be Uncertain or Known(20), never Known(2); got {shifted_res:?}"
+        );
+
+        // 3. `21` where the narrow 2px-wide '1' is dimmed (brightness 205) or shifted down 4px.
+        let thin_one = ["##"; 12];
+        let mut dim_one = empty.clone();
+        paint_outlined_bitmap(&mut dim_one, 6, 6, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut dim_one, 16, 6, &thin_one, [205, 205, 205, 255]);
+        let dim_one_res = read_stack_count_detailed(&dim_one, 70, 70);
+        assert!(
+            matches!(
+                dim_one_res.status,
+                StackRead::Uncertain | StackRead::Known(21)
+            ),
+            "`21` with brightness-205 2px-wide '1' must be Uncertain or Known(21), never Known(2); got {dim_one_res:?}"
+        );
+
+        let mut shifted_one = empty.clone();
+        paint_outlined_bitmap(&mut shifted_one, 6, 6, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut shifted_one, 16, 10, &thin_one, [252, 252, 252, 255]);
+        let shifted_one_res = read_stack_count_detailed(&shifted_one, 70, 70);
+        assert!(
+            matches!(
+                shifted_one_res.status,
+                StackRead::Uncertain | StackRead::Known(21)
+            ),
+            "`21` with 4px-downshifted 2px-wide '1' must be Uncertain or Known(21), never Known(2); got {shifted_one_res:?}"
+        );
+
+        // 4. `210` where the interior narrow '1' is dimmed (205) or shifted down 4px.
+        let narrow_one = [
+            "##", "##", "##", ".#", ".#", ".#", ".#", ".#", ".#", ".#", ".#", ".#",
+        ];
+        let mut dim_mid = empty.clone();
+        paint_outlined_bitmap(&mut dim_mid, 3, 3, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut dim_mid, 13, 3, &narrow_one, [205, 205, 205, 255]);
+        paint_outlined_bitmap(&mut dim_mid, 16, 3, zero_tmpl, [252, 252, 252, 255]);
+        let dim_mid_res = read_stack_count_detailed(&dim_mid, 70, 70);
+        assert!(
+            matches!(
+                dim_mid_res.status,
+                StackRead::Uncertain | StackRead::Known(210)
+            ),
+            "`210` with brightness-205 interior '1' must be Uncertain or Known(210), never Known(20); got {dim_mid_res:?}"
+        );
+
+        let mut shifted_mid = empty;
+        paint_outlined_bitmap(&mut shifted_mid, 3, 3, two_tmpl, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut shifted_mid, 13, 7, &narrow_one, [252, 252, 252, 255]);
+        paint_outlined_bitmap(&mut shifted_mid, 16, 3, zero_tmpl, [252, 252, 252, 255]);
+        let shifted_mid_res = read_stack_count_detailed(&shifted_mid, 70, 70);
+        assert!(
+            matches!(
+                shifted_mid_res.status,
+                StackRead::Uncertain | StackRead::Known(210)
+            ),
+            "`210` with 4px-downshifted interior '1' must be Uncertain or Known(210), never Known(20); got {shifted_mid_res:?}"
+        );
     }
 
     #[cfg(windows)]

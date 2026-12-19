@@ -57,6 +57,21 @@ impl StashModule {
         cfg: OverlayScanConfig,
         exclude_rects: &[Rect],
     ) -> (Vec<OverlayAnnotation>, Option<Vec<OverlayAnnotation>>) {
+        self.analyze_with_scan_options(frame, prices, bank, cfg, exclude_rects, false)
+    }
+
+    /// Scans `frame` with explicit `inventory_only` mode (used alongside Ritual so only the
+    /// right-side 12×5 player Inventory is scanned, eliminating phantom map/action-bar panels).
+    #[must_use]
+    pub fn analyze_with_scan_options(
+        &self,
+        frame: &FrameSnapshot,
+        prices: &dyn PriceBook,
+        bank: &PreparedIconBank,
+        cfg: OverlayScanConfig,
+        exclude_rects: &[Rect],
+        inventory_only: bool,
+    ) -> (Vec<OverlayAnnotation>, Option<Vec<OverlayAnnotation>>) {
         if !frame.is_valid() || frame.width < 320 || frame.height < 240 || bank.is_empty() {
             return (Vec::new(), None);
         }
@@ -64,6 +79,7 @@ impl StashModule {
         let scan_cfg = StashScanConfig {
             exclude_rects: exclude_rects.to_vec(),
             match_config: self.match_config,
+            inventory_only,
         };
         let policy = |icon: &PreparedIcon| -> StashItemPolicy { default_stash_item_policy(icon) };
         let scan = scan_stash_frame(frame, bank, policy, &scan_cfg);
@@ -181,8 +197,11 @@ impl StashPricerAcc<'_> {
             return;
         }
 
-        // Suppress shared/ambiguous icon art completely (zero `?` badges in Stash mode).
-        if self.prices.is_icon_ambiguous(cid) || tmpl.is_some_and(|t| t.icon_ambiguous) {
+        // Suppress shared/ambiguous icon art completely (zero `?` badges in Stash mode), unless
+        // tiered Roman numeral OCR already resolved this slot to a unique sibling tier.
+        if !slot.tier_resolved
+            && (self.prices.is_icon_ambiguous(cid) || tmpl.is_some_and(|t| t.icon_ambiguous))
+        {
             return;
         }
 
@@ -537,6 +556,7 @@ mod tests {
             stack,
             score: 0.92,
             runner_up_margin: 0.25,
+            tier_resolved: false,
         }
     }
 
@@ -836,5 +856,71 @@ mod tests {
             StashModule::build_slot_annotations(&single_only, &book, &incomplete_bank, ex_cfg(0.0));
         assert_eq!(unit_one.len(), 1);
         assert!(stack_none.is_none());
+    }
+
+    #[test]
+    fn tier_resolved_bypasses_icon_ambiguous_guard_while_unresolved_stays_suppressed() {
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert(
+            "chaos".to_owned(),
+            mk_quote(10.0, PriceConfidence::Solid, None),
+        );
+        names.insert("chaos".to_owned(), "Chaos Orb".to_owned());
+        quotes.insert(
+            "greater-exalted-orb".to_owned(),
+            mk_quote(15.0, PriceConfidence::Solid, None),
+        );
+        names.insert(
+            "greater-exalted-orb".to_owned(),
+            "Greater Exalted Orb".to_owned(),
+        );
+
+        let book = LivePriceBook::new("Test", now_unix_secs(), 150.0, quotes, names, Vec::new());
+        let bank = PreparedIconBank::new(
+            vec![
+                mk_icon("chaos", "Chaos Orb", false, true),
+                mk_icon("greater-exalted-orb", "Greater Exalted Orb", false, true),
+            ],
+            true,
+        );
+
+        let unresolved = mk_slot(
+            StashMatchKind::Single("chaos".to_owned()),
+            true,
+            false,
+            known_stack(5, false),
+        );
+        let mut resolved_chaos = mk_slot(
+            StashMatchKind::Single("chaos".to_owned()),
+            true,
+            false,
+            known_stack(5, false),
+        );
+        resolved_chaos.tier_resolved = true;
+        let mut resolved_greater = mk_slot(
+            StashMatchKind::Single("greater-exalted-orb".to_owned()),
+            true,
+            false,
+            known_stack(2, false),
+        );
+        resolved_greater.tier_resolved = true;
+
+        let (unit, stack_opt) = StashModule::build_slot_annotations(
+            &[unresolved, resolved_chaos, resolved_greater],
+            &book,
+            &bank,
+            ex_cfg(0.0),
+        );
+        assert_eq!(
+            unit.len(),
+            2,
+            "unresolved ambiguous slot must stay suppressed"
+        );
+        assert_eq!(unit[0].badge_text, "10 Ex");
+        assert_eq!(unit[1].badge_text, "15 Ex");
+        let stack = stack_opt.expect("stack totals differ");
+        assert_eq!(stack[0].badge_text, "50 Ex");
+        assert_eq!(stack[1].badge_text, "30 Ex");
     }
 }

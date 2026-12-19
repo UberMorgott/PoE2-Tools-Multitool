@@ -230,6 +230,11 @@ impl GridMaps {
         if x1 + slack >= self.w || y1 + slack >= self.h || x0 < slack || y0 < slack {
             return None;
         }
+        // Ritual Favours always sits on the left-center pane, never on the right-hand
+        // Inventory + Character side.
+        if x0 + grid_w / 2 >= self.w / 2 {
+            return None;
+        }
 
         let grid_dark = self.dark_frac(x0, y0, x1, y1);
         if grid_dark < 0.30 {
@@ -282,6 +287,13 @@ impl GridMaps {
         }
 
         if !self.has_valid_outer_columns(&best_ly, ox, cell_w, x0, x1, y0, y1, slack) {
+            return None;
+        }
+
+        // Every one of the 10 Ritual rows must exhibit internal vertical gridline support
+        // (real Ritual has 10-11 active internal verticals per row; Inventory+Paperdoll has only
+        // 2-4 in the upper 5 rows).
+        if !self.all_ritual_rows_have_grid_support(ox, oy, cell_w, cell_h, slack.max(1), 3.0) {
             return None;
         }
 
@@ -444,6 +456,48 @@ impl GridMaps {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn all_ritual_rows_have_grid_support(
+        &self,
+        ox: f64,
+        oy: f64,
+        cell_w: f64,
+        cell_h: f64,
+        slack: usize,
+        thresh: f64,
+    ) -> bool {
+        let min_active = ((usize::from(RITUAL_GRID_COLS - 1) * 4).div_ceil(10)).max(2);
+        for r in 0..usize::from(RITUAL_GRID_ROWS) {
+            let ry0 = (oy + (r as f64) * cell_h).round().max(0.0) as usize;
+            let ry1 = (oy + ((r + 1) as f64) * cell_h)
+                .round()
+                .min((self.h - 1) as f64) as usize;
+            if ry1 <= ry0 + 2 {
+                return false;
+            }
+            let band_h = (ry1 - ry0) as f64;
+            let mut active = 0usize;
+            for k in 1..usize::from(RITUAL_GRID_COLS) {
+                let lx = (ox + (k as f64) * cell_w).round() as usize;
+                let mut best = 0u32;
+                for dx in lx.saturating_sub(slack)..=(lx + slack).min(self.w - 1) {
+                    best = best.max(self.v_seg(dx, ry0, ry1));
+                }
+                if f64::from(best) / band_h >= thresh {
+                    active += 1;
+                }
+            }
+            if active < min_active {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
         clippy::cast_precision_loss,
         clippy::too_many_arguments
     )]
@@ -511,7 +565,10 @@ pub fn locate_ritual_grid(norm_1440: &FrameSnapshot) -> Option<RitualGrid> {
     let nom_w = (NOMINAL_CELL_PX_1440 * f64::from(RITUAL_GRID_COLS)).round() as usize;
     let nom_h = (NOMINAL_CELL_PX_1440 * f64::from(RITUAL_GRID_ROWS)).round() as usize;
 
-    let max_x = maps.w.saturating_sub(nom_w + 4);
+    let max_x = maps
+        .w
+        .saturating_sub(nom_w + 4)
+        .min((maps.w / 2).saturating_sub(nom_w / 2 + 1));
     let y_min = 260usize.min(maps.h.saturating_sub(nom_h + 4));
     let y_max = 520usize.min(maps.h.saturating_sub(nom_h + 4));
     if y_min > y_max || max_x < 4 {
@@ -1761,6 +1818,92 @@ struct ActivePixel {
     rgb: [f32; 3],
 }
 
+/// Shared-art tiered currency orb or Uncut Support Gem family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TieredItemFamily {
+    Transmutation,
+    Augmentation,
+    Regal,
+    Exalted,
+    Chaos,
+    UncutSupportGem,
+}
+
+/// Precomputed `(family, tier)` metadata for shared-art tiered `1x1` templates (`0 = base`,
+/// `2 = Greater`, `3 = Perfect`; `1..=5` for Uncut Support Gems).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TieredCurrencyInfo {
+    pub(crate) family: TieredItemFamily,
+    pub(crate) tier: u8,
+}
+
+fn classify_tiered_item(canonical_id: &str, name: &str) -> Option<TieredCurrencyInfo> {
+    let low_name = name.trim().to_ascii_lowercase();
+    let low_id = canonical_id.trim().to_ascii_lowercase();
+
+    if let Some(level) = low_id
+        .strip_prefix("uncut-support-gem-")
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|&n| (1..=5).contains(&n))
+    {
+        return Some(TieredCurrencyInfo {
+            family: TieredItemFamily::UncutSupportGem,
+            tier: level,
+        });
+    }
+    if let Some(rest) = low_name.strip_prefix("uncut support gem")
+        && let Some(digits) = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|s| !s.is_empty())
+        && let Ok(level) = digits.parse::<u8>()
+        && (1..=5).contains(&level)
+    {
+        return Some(TieredCurrencyInfo {
+            family: TieredItemFamily::UncutSupportGem,
+            tier: level,
+        });
+    }
+
+    let family_from_base = |base: &str| match base {
+        "orb of transmutation" | "transmute" | "orb-of-transmutation" => {
+            Some(TieredItemFamily::Transmutation)
+        }
+        "orb of augmentation" | "aug" | "orb-of-augmentation" => {
+            Some(TieredItemFamily::Augmentation)
+        }
+        "regal orb" | "regal" | "regal-orb" => Some(TieredItemFamily::Regal),
+        "exalted orb" | "exalted" | "exalted-orb" => Some(TieredItemFamily::Exalted),
+        "chaos orb" | "chaos" | "chaos-orb" => Some(TieredItemFamily::Chaos),
+        _ => None,
+    };
+
+    if let Some(rest) = low_name.strip_prefix("greater ")
+        && let Some(family) = family_from_base(rest)
+    {
+        return Some(TieredCurrencyInfo { family, tier: 2 });
+    }
+    if let Some(rest) = low_name.strip_prefix("perfect ")
+        && let Some(family) = family_from_base(rest)
+    {
+        return Some(TieredCurrencyInfo { family, tier: 3 });
+    }
+    if let Some(family) = family_from_base(&low_name) {
+        return Some(TieredCurrencyInfo { family, tier: 0 });
+    }
+
+    if let Some(rest) = low_id.strip_prefix("greater-")
+        && let Some(family) = family_from_base(rest)
+    {
+        return Some(TieredCurrencyInfo { family, tier: 2 });
+    }
+    if let Some(rest) = low_id.strip_prefix("perfect-")
+        && let Some(family) = family_from_base(rest)
+    {
+        return Some(TieredCurrencyInfo { family, tier: 3 });
+    }
+    family_from_base(&low_id).map(|family| TieredCurrencyInfo { family, tier: 0 })
+}
+
 /// Preprocessed icon template with strict 1px-eroded interior alpha mask (`alpha >= 200`),
 /// normalized grayscale & Sobel edge descriptors, compact 8x8 coarse prefilter, and reference RGB.
 #[derive(Debug, Clone)]
@@ -1774,6 +1917,7 @@ pub struct PreparedIcon {
     pub is_unique: bool,
     pub is_stackable: bool,
     pub icon_ambiguous: bool,
+    tiered_info: Option<TieredCurrencyInfo>,
     visual_fingerprint: u64,
     mask: Vec<bool>,
     mask_count: f32,
@@ -2183,9 +2327,127 @@ pub(crate) const SHIFT_PAD: usize = 2;
 
 /// Minimum eroded interior pixels for a 1x1 template before falling back to translucent glow mode.
 const MIN_1X1_OPAQUE_ERODED_PIXELS: usize = 60;
+/// Minimum eroded interior pixels for a multi-cell template before falling back to soft-mask mode.
+const MIN_MULTI_CELL_OPAQUE_ERODED_PIXELS: usize = 48;
+/// Minimum active mask pixels required in a covered row/col band of a multi-cell template.
+const MIN_MULTI_CELL_BAND_PIXELS: usize = 4;
 
-/// Dark Ritual slot background RGB used when compositing thin translucent 1x1 icons (e.g. Omens).
+/// Dark Ritual slot background RGB used when compositing thin translucent 1x1/multi-cell icons.
 const RITUAL_SLOT_BG_RGB: [u32; 3] = [12, 10, 10];
+
+/// Resizes `src` into a `(tw, th)` canvas while preserving its aspect ratio relative to the
+/// physical `(cols, rows)` slot geometry (centering narrow/short sprites with `fill_rgba`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn resize_preserving_aspect(
+    src: &FrameSnapshot,
+    slot_size: ItemSlotSize,
+    tw: u32,
+    th: u32,
+    fill_rgba: [u8; 4],
+) -> FrameSnapshot {
+    let src_aspect = f64::from(src.width) / f64::from(src.height.max(1));
+    let slot_aspect = f64::from(slot_size.cols.max(1)) / f64::from(slot_size.rows.max(1));
+
+    let (dst_w, dst_h) = if src_aspect < slot_aspect {
+        let w = ((src_aspect / slot_aspect) * f64::from(tw))
+            .round()
+            .clamp(1.0, f64::from(tw)) as u32;
+        (w, th)
+    } else {
+        let h = ((slot_aspect / src_aspect) * f64::from(th))
+            .round()
+            .clamp(1.0, f64::from(th)) as u32;
+        (tw, h)
+    };
+
+    let scaled = if src.width > dst_w || src.height > dst_h {
+        resize_region_box_area(src, 0, 0, src.width, src.height, dst_w, dst_h)
+    } else {
+        resize_region_bilinear(src, 0, 0, src.width, src.height, dst_w, dst_h)
+    };
+
+    if dst_w == tw && dst_h == th {
+        return scaled;
+    }
+
+    let canvas_w = tw as usize;
+    let canvas_h = th as usize;
+    let scaled_w = dst_w as usize;
+    let scaled_h = dst_h as usize;
+    let x_off = (canvas_w - scaled_w) / 2;
+    let y_off = (canvas_h - scaled_h) / 2;
+    let mut rgba = vec![0u8; canvas_w * canvas_h * 4];
+    if fill_rgba != [0, 0, 0, 0] {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = fill_rgba;
+        }
+    }
+    for y in 0..scaled_h {
+        let src_row = &scaled.rgba[(y * scaled_w * 4)..((y + 1) * scaled_w * 4)];
+        let dst_start = ((y + y_off) * canvas_w + x_off) * 4;
+        rgba[dst_start..(dst_start + scaled_w * 4)].copy_from_slice(src_row);
+    }
+    FrameSnapshot {
+        width: tw,
+        height: th,
+        rgba,
+    }
+}
+
+/// Checks that a multi-cell template's active mask spans at least 2 distinct rows (when
+/// `rows >= 2`) or 2 distinct columns (when `cols >= 2 && rows == 1`).
+fn has_multi_cell_mask_coverage(
+    mask: &[bool],
+    w: usize,
+    h: usize,
+    slot_size: ItemSlotSize,
+) -> bool {
+    if slot_size == ItemSlotSize::ONE_BY_ONE {
+        return true;
+    }
+    let cols = usize::from(slot_size.cols);
+    let rows = usize::from(slot_size.rows);
+    let mut row_counts = [0usize; 4];
+    let mut col_counts = [0usize; 4];
+
+    for y in 0..h {
+        let r = ((y * rows) / h).min(rows - 1).min(3);
+        let row_off = y * w;
+        for x in 0..w {
+            if mask[row_off + x] {
+                let c = ((x * cols) / w).min(cols - 1).min(3);
+                row_counts[r] += 1;
+                col_counts[c] += 1;
+            }
+        }
+    }
+
+    if rows >= 2 {
+        let covered_rows = row_counts
+            .iter()
+            .take(rows)
+            .filter(|&&cnt| cnt >= MIN_MULTI_CELL_BAND_PIXELS)
+            .count();
+        if covered_rows < 2 {
+            return false;
+        }
+    }
+    if cols >= 2 && rows == 1 {
+        let covered_cols = col_counts
+            .iter()
+            .take(cols)
+            .filter(|&&cnt| cnt >= MIN_MULTI_CELL_BAND_PIXELS)
+            .count();
+        if covered_cols < 2 {
+            return false;
+        }
+    }
+    true
+}
 
 #[allow(clippy::cast_possible_truncation)]
 fn pad_edge_clamped(src: &FrameSnapshot, pad: usize) -> FrameSnapshot {
@@ -2230,27 +2492,8 @@ impl PreparedIcon {
         }
 
         let (tw, th) = normalized_template_dims(template.slot_size);
-        let mut resized = if template.image.width > tw || template.image.height > th {
-            resize_region_box_area(
-                &template.image,
-                0,
-                0,
-                template.image.width,
-                template.image.height,
-                tw,
-                th,
-            )
-        } else {
-            resize_region_bilinear(
-                &template.image,
-                0,
-                0,
-                template.image.width,
-                template.image.height,
-                tw,
-                th,
-            )
-        };
+        let mut resized =
+            resize_preserving_aspect(&template.image, template.slot_size, tw, th, [0, 0, 0, 0]);
 
         let w = tw as usize;
         let h = th as usize;
@@ -2304,10 +2547,27 @@ impl PreparedIcon {
 
         let mut mask = erode(true);
         let mut kept = mask.iter().filter(|&&m| m).count();
-        if is_1x1 && kept < MIN_1X1_OPAQUE_ERODED_PIXELS {
-            // Preserve semi-transparent glow/sparkles on thin Omens over dark Ritual slots.
-            // Composite at full template resolution BEFORE downscaling so translucent sparkles are
-            // never double-darkened by averaging with `[0,0,0,0]` neighbors.
+        if !is_1x1
+            && (kept < MIN_MULTI_CELL_OPAQUE_ERODED_PIXELS
+                || !has_multi_cell_mask_coverage(&mask, w, h, template.slot_size))
+        {
+            let eroded_4 = erode(false);
+            let kept_4 = eroded_4.iter().filter(|&&m| m).count();
+            if kept_4 > kept {
+                mask = eroded_4;
+                kept = kept_4;
+            }
+        }
+        let need_soft_mask = if is_1x1 {
+            kept < MIN_1X1_OPAQUE_ERODED_PIXELS
+        } else {
+            kept < MIN_MULTI_CELL_OPAQUE_ERODED_PIXELS
+                || !has_multi_cell_mask_coverage(&mask, w, h, template.slot_size)
+        };
+        if need_soft_mask {
+            // Preserve semi-transparent glow/sparkles on thin Omens and thin multi-cell weapons
+            // over dark Ritual/Stash slots. Composite at full resolution BEFORE downscaling so
+            // translucent strokes are never double-darkened by averaging with `[0,0,0,0]`.
             let mut soft_mask = vec![false; n];
             let (alpha_pixels, _) = resized.rgba.as_chunks::<4>();
             for y in 1..(h - 1) {
@@ -2326,34 +2586,18 @@ impl PreparedIcon {
                 px[2] = ((u32::from(px[2]) * a + RITUAL_SLOT_BG_RGB[2] * inv + 127) / 255) as u8;
                 px[3] = 255;
             }
-            resized = if composited_src.width > tw || composited_src.height > th {
-                resize_region_box_area(
-                    &composited_src,
-                    0,
-                    0,
-                    composited_src.width,
-                    composited_src.height,
-                    tw,
-                    th,
-                )
-            } else {
-                resize_region_bilinear(
-                    &composited_src,
-                    0,
-                    0,
-                    composited_src.width,
-                    composited_src.height,
-                    tw,
-                    th,
-                )
-            };
+            let bg_fill = [
+                RITUAL_SLOT_BG_RGB[0] as u8,
+                RITUAL_SLOT_BG_RGB[1] as u8,
+                RITUAL_SLOT_BG_RGB[2] as u8,
+                255,
+            ];
+            resized =
+                resize_preserving_aspect(&composited_src, template.slot_size, tw, th, bg_fill);
             mask = soft_mask;
             kept = mask.iter().filter(|&&m| m).count();
-        } else if kept < 20 {
-            mask = erode(false);
-            kept = mask.iter().filter(|&&m| m).count();
         }
-        if kept < 12 {
+        if kept < 12 || !has_multi_cell_mask_coverage(&mask, w, h, template.slot_size) {
             return None;
         }
         let mask_count = kept as f32;
@@ -2449,6 +2693,12 @@ impl PreparedIcon {
             rgb_sum[2] / mask_count,
         ];
 
+        let tiered_info = if is_1x1 {
+            classify_tiered_item(&template.canonical_id, &template.name)
+        } else {
+            None
+        };
+
         Some(Self {
             canonical_id: template.canonical_id.clone(),
             name: template.name.clone(),
@@ -2458,6 +2708,7 @@ impl PreparedIcon {
             is_unique: false,
             is_stackable: false,
             icon_ambiguous: false,
+            tiered_info,
             visual_fingerprint: fingerprint,
             mask,
             mask_count,
@@ -2496,6 +2747,11 @@ impl PreparedIcon {
     #[inline]
     pub(crate) const fn visual_fingerprint(&self) -> u64 {
         self.visual_fingerprint
+    }
+
+    #[inline]
+    pub(crate) const fn tiered_info(&self) -> Option<TieredCurrencyInfo> {
+        self.tiered_info
     }
 
     /// Evaluates the fast 8x8 coarse prefilter score against a downsampled candidate patch.
@@ -2554,12 +2810,18 @@ impl PreparedIcon {
             && self.canonical_id.starts_with("omen-of-")
     }
 
-    fn has_same_art(&self, other: &Self) -> bool {
+    pub(crate) fn has_same_art(&self, other: &Self) -> bool {
         self.visual_fingerprint == other.visual_fingerprint
             && self.mask == other.mask
             && self.rgb == other.rgb
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::similar_names
+    )]
     fn score_padded_shift(
         &self,
         padded_w: usize,
@@ -2568,55 +2830,142 @@ impl PreparedIcon {
         padded_rgba: &[[u8; 4]],
         ox: usize,
         oy: usize,
+        dynamic_excl: Option<&[bool]>,
     ) -> Option<PatchScore> {
-        let mut mean_g = 0.0f32;
-        let mut mean_s = 0.0f32;
-        let mut l1_sum = 0.0f32;
-        for ap in &self.active_pixels {
-            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
-            mean_g += padded_gray[pi];
-            if self.sobel_active {
-                mean_s += padded_sobel[pi];
-            }
-            let p = padded_rgba[pi];
-            l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
-                + (f32::from(p[1]) - ap.rgb[1]).abs()
-                + (f32::from(p[2]) - ap.rgb[2]).abs();
-        }
-        mean_g /= self.mask_count;
-        mean_s /= self.mask_count;
+        let (gray_ncc, sobel_ncc, color_l1) = if let Some(excl) = dynamic_excl {
+            let mut count = 0usize;
+            let mut sum_lg = 0.0f32;
+            let mut sum_tg = 0.0f32;
+            let mut sum_ls = 0.0f32;
+            let mut sum_ts = 0.0f32;
+            let mut l1_sum = 0.0f32;
 
-        let mut var_g = 0.0f32;
-        let mut dot_g = 0.0f32;
-        let mut var_s = 0.0f32;
-        let mut dot_s = 0.0f32;
-        for ap in &self.active_pixels {
-            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
-            let dg = padded_gray[pi] - mean_g;
-            var_g += dg * dg;
-            dot_g += dg * ap.gray_norm;
-            if self.sobel_active {
-                let ds = padded_sobel[pi] - mean_s;
-                var_s += ds * ds;
-                dot_s += ds * ap.sobel_norm;
+            for ap in &self.active_pixels {
+                let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+                if excl.get(pi).copied().unwrap_or(false) {
+                    continue;
+                }
+                count += 1;
+                sum_lg += padded_gray[pi];
+                sum_tg += ap.gray_norm;
+                if self.sobel_active {
+                    sum_ls += padded_sobel[pi];
+                    sum_ts += ap.sobel_norm;
+                }
+                let p = padded_rgba[pi];
+                l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
+                    + (f32::from(p[1]) - ap.rgb[1]).abs()
+                    + (f32::from(p[2]) - ap.rgb[2]).abs();
             }
-        }
+            if count < 12 || count * 2 < self.active_pixels.len() {
+                return None;
+            }
+            let cnt_f = count as f32;
+            let mean_lg = sum_lg / cnt_f;
+            let mean_tg = sum_tg / cnt_f;
+            let mean_ls = sum_ls / cnt_f;
+            let mean_ts = sum_ts / cnt_f;
 
-        if (var_g / self.mask_count).sqrt() < 4.0 {
-            return None;
-        }
-        let gray_ncc = (dot_g / var_g.sqrt()).clamp(-1.0, 1.0);
-        let sobel_ncc = if self.sobel_active {
-            if (var_s / self.mask_count).sqrt() < 4.0 {
-                0.0
+            let mut var_lg = 0.0f32;
+            let mut var_tg = 0.0f32;
+            let mut dot_g = 0.0f32;
+            let mut var_ls = 0.0f32;
+            let mut var_ts = 0.0f32;
+            let mut dot_s = 0.0f32;
+
+            for ap in &self.active_pixels {
+                let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+                if excl.get(pi).copied().unwrap_or(false) {
+                    continue;
+                }
+                let dlg = padded_gray[pi] - mean_lg;
+                let dtg = ap.gray_norm - mean_tg;
+                var_lg += dlg * dlg;
+                var_tg += dtg * dtg;
+                dot_g += dlg * dtg;
+                if self.sobel_active {
+                    let dls = padded_sobel[pi] - mean_ls;
+                    let dts = ap.sobel_norm - mean_ts;
+                    var_ls += dls * dls;
+                    var_ts += dts * dts;
+                    dot_s += dls * dts;
+                }
+            }
+
+            if (var_lg / cnt_f).sqrt() < 4.0 || var_tg <= 1e-6 {
+                return None;
+            }
+            let gray_ncc = (dot_g / (var_lg * var_tg).sqrt()).clamp(-1.0, 1.0);
+            let sobel_ncc = if self.sobel_active {
+                if (var_ls / cnt_f).sqrt() < 4.0 || var_ts <= 1e-6 {
+                    0.0
+                } else {
+                    (dot_s / (var_ls * var_ts).sqrt()).clamp(-1.0, 1.0)
+                }
             } else {
-                (dot_s / var_s.sqrt()).clamp(-1.0, 1.0)
-            }
+                gray_ncc
+            };
+            let color_l1 = l1_sum / (cnt_f * 3.0 * 255.0);
+            (gray_ncc, sobel_ncc, color_l1)
         } else {
-            gray_ncc
+            let mut mean_g = 0.0f32;
+            let mut mean_s = 0.0f32;
+            let mut l1_sum = 0.0f32;
+            for ap in &self.active_pixels {
+                let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+                mean_g += padded_gray[pi];
+                if self.sobel_active {
+                    mean_s += padded_sobel[pi];
+                }
+                let p = padded_rgba[pi];
+                l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
+                    + (f32::from(p[1]) - ap.rgb[1]).abs()
+                    + (f32::from(p[2]) - ap.rgb[2]).abs();
+            }
+            mean_g /= self.mask_count;
+            mean_s /= self.mask_count;
+
+            let mut var_g = 0.0f32;
+            let mut dot_g = 0.0f32;
+            let mut var_s = 0.0f32;
+            let mut dot_s = 0.0f32;
+            for ap in &self.active_pixels {
+                let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+                let dg = padded_gray[pi] - mean_g;
+                var_g += dg * dg;
+                dot_g += dg * ap.gray_norm;
+                if self.sobel_active {
+                    let ds = padded_sobel[pi] - mean_s;
+                    var_s += ds * ds;
+                    dot_s += ds * ap.sobel_norm;
+                }
+            }
+
+            if (var_g / self.mask_count).sqrt() < 4.0 {
+                return None;
+            }
+            let gray_ncc = (dot_g / var_g.sqrt()).clamp(-1.0, 1.0);
+            let sobel_ncc = if self.sobel_active {
+                if (var_s / self.mask_count).sqrt() < 4.0 {
+                    0.0
+                } else {
+                    (dot_s / var_s.sqrt()).clamp(-1.0, 1.0)
+                }
+            } else {
+                gray_ncc
+            };
+            let color_l1 = l1_sum / (self.mask_count * 3.0 * 255.0);
+            (gray_ncc, sobel_ncc, color_l1)
         };
 
-        let color_l1 = l1_sum / (self.mask_count * 3.0 * 255.0);
+        // Multi-cell templates must exhibit non-empty live visual support across at least 2
+        // spanned cell bands so a multi-cell weapon can never match a single 1x1 item + empty cells.
+        if self.slot_size != ItemSlotSize::ONE_BY_ONE
+            && !self.has_live_multi_cell_support(padded_w, padded_gray, padded_rgba, ox, oy)
+        {
+            return None;
+        }
+
         let score = 0.70 * gray_ncc + 0.30 * sobel_ncc - 0.45 * color_l1;
 
         Some(PatchScore {
@@ -2628,12 +2977,77 @@ impl PreparedIcon {
         })
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn has_live_multi_cell_support(
+        &self,
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_rgba: &[[u8; 4]],
+        ox: usize,
+        oy: usize,
+    ) -> bool {
+        let rows = usize::from(self.slot_size.rows);
+        let cols = usize::from(self.slot_size.cols);
+        let use_rows = rows >= 2;
+        let band_count = if use_rows { rows } else { cols }.min(4);
+        if band_count < 2 {
+            return true;
+        }
+        let dim = if use_rows {
+            self.height as usize
+        } else {
+            self.width as usize
+        };
+
+        let mut cnt = [0u32; 4];
+        let mut sum_g = [0.0f32; 4];
+        let mut sum_g2 = [0.0f32; 4];
+        let mut max_g = [0.0f32; 4];
+        let mut sum_chroma = [0.0f32; 4];
+
+        for ap in &self.active_pixels {
+            let coord = if use_rows {
+                usize::from(ap.y)
+            } else {
+                usize::from(ap.x)
+            };
+            let b = ((coord * band_count) / dim).min(band_count - 1);
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            let g = padded_gray[pi];
+            let p = padded_rgba[pi];
+            let cmax = p[0].max(p[1]).max(p[2]);
+            let cmin = p[0].min(p[1]).min(p[2]);
+            cnt[b] += 1;
+            sum_g[b] += g;
+            sum_g2[b] += g * g;
+            max_g[b] = max_g[b].max(g);
+            sum_chroma[b] += f32::from(cmax - cmin);
+        }
+
+        let mut supported = 0usize;
+        for b in 0..band_count {
+            if (cnt[b] as usize) < MIN_MULTI_CELL_BAND_PIXELS {
+                continue;
+            }
+            let n = cnt[b] as f32;
+            let mean = sum_g[b] / n;
+            let var = (sum_g2[b] / n - mean * mean).max(0.0);
+            let std = var.sqrt();
+            let mean_chroma = sum_chroma[b] / n;
+            if std >= 4.0 || max_g[b] >= 38.0 || mean_chroma >= 12.0 {
+                supported += 1;
+            }
+        }
+        supported >= 2
+    }
+
     fn best_score_across_shifts(
         &self,
         padded_w: usize,
         padded_gray: &[f32],
         padded_sobel: &[f32],
         padded_rgba: &[[u8; 4]],
+        dynamic_excl: Option<&[bool]>,
     ) -> Option<PatchScore> {
         let mut best: Option<PatchScore> = None;
         for oy in 0..=(SHIFT_PAD * 2) {
@@ -2645,6 +3059,7 @@ impl PreparedIcon {
                     padded_rgba,
                     ox,
                     oy,
+                    dynamic_excl,
                 ) && best.is_none_or(|cur| ps.score > cur.score)
                 {
                     best = Some(ps);
@@ -2776,10 +3191,29 @@ impl PreparedIconBank {
             return Cow::Borrowed(bucket);
         }
 
-        let (patch_luma, patch_rgb) = coarse_patch_from_padded(padded, tw, th, SHIFT_PAD);
+        // Evaluate ±1px shift-tolerant 8x8 coarse patches so thin diagonal 1x1 icons
+        // (e.g. Scroll of Wisdom) never drop out of the top-96 shortlist under 1px misalignment.
+        let mut shifted_patches = [([0.0f32; COARSE_LEN], [[0.0f32; 3]; COARSE_LEN]); 9];
+        let mut p_idx = 0usize;
+        for dy in 0..3usize {
+            let oy = (SHIFT_PAD + dy).saturating_sub(1);
+            for dx in 0..3usize {
+                let ox = (SHIFT_PAD + dx).saturating_sub(1);
+                shifted_patches[p_idx] = coarse_patch_from_padded_offset(padded, tw, th, ox, oy);
+                p_idx += 1;
+            }
+        }
+
         let mut ranked: Vec<(usize, f32)> = bucket
             .iter()
-            .map(|&ti| (ti, self.templates[ti].coarse_score(&patch_luma, &patch_rgb)))
+            .map(|&ti| {
+                let tmpl = &self.templates[ti];
+                let best_coarse = shifted_patches
+                    .iter()
+                    .map(|(pl, pr)| tmpl.coarse_score(pl, pr))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (ti, best_coarse)
+            })
             .collect();
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -2821,15 +3255,21 @@ impl PreparedIconBank {
     }
 }
 
-fn coarse_patch_from_padded(
+fn coarse_patch_from_padded_offset(
     padded: &FrameSnapshot,
     tw: u32,
     th: u32,
-    pad: usize,
+    ox: usize,
+    oy: usize,
 ) -> ([f32; COARSE_LEN], [[f32; 3]; COARSE_LEN]) {
     let pw = padded.width as usize;
+    let ph = padded.height as usize;
     let width = tw as usize;
     let height = th as usize;
+    let max_col_off = pw.saturating_sub(width);
+    let max_row_off = ph.saturating_sub(height);
+    let ox = ox.min(max_col_off);
+    let oy = oy.min(max_row_off);
     let (pixels, _) = padded.rgba.as_chunks::<4>();
     let mut luma_sum = [0.0f32; COARSE_LEN];
     let mut rgb_sum = [[0.0f32; 3]; COARSE_LEN];
@@ -2837,7 +3277,7 @@ fn coarse_patch_from_padded(
 
     for y in 0..height {
         let by = ((y * COARSE_SIDE) / height).min(COARSE_SIDE - 1);
-        let row_off = (y + pad) * pw + pad;
+        let row_off = (y + oy) * pw + ox;
         for x in 0..width {
             let bx = ((x * COARSE_SIDE) / width).min(COARSE_SIDE - 1);
             let bi = by * COARSE_SIDE + bx;
@@ -3108,6 +3548,199 @@ fn match_slot_icon_outcome(
     )
 }
 
+const ONE_BY_ONE_PADDED_DIM: usize = 24 + SHIFT_PAD * 2;
+const ONE_BY_ONE_PADDED_LEN: usize = ONE_BY_ONE_PADDED_DIM * ONE_BY_ONE_PADDED_DIM;
+
+/// Detects bright white/yellow/cyan stack text extending beyond the fixed `x < 13` box in the
+/// top row (`y < 9`) of a `24x24` `1x1` patch (e.g. 4-digit stacks like `4935`), returning a
+/// stack-allocated exclusion mask (+1px outline halo) over `padded` (`28x28`).
+fn detect_long_stack_mask(
+    padded_rgba: &[[u8; 4]],
+    padded_w: usize,
+    padded_h: usize,
+) -> Option<[bool; ONE_BY_ONE_PADDED_LEN]> {
+    if padded_w != ONE_BY_ONE_PADDED_DIM || padded_h != ONE_BY_ONE_PADDED_DIM {
+        return None;
+    }
+
+    let is_stack_px = |px: [u8; 4]| -> bool {
+        let r = u16::from(px[0]);
+        let g = u16::from(px[1]);
+        let b = u16::from(px[2]);
+        let cmin = r.min(g).min(b);
+        let cmax = r.max(g).max(b);
+        let chroma = cmax.saturating_sub(cmin);
+        let luma = pixel_luma(px);
+        let is_white = luma >= 150.0 && cmin >= 120 && chroma <= 55;
+        let is_yellow = r >= 175 && g >= 150 && b <= 140 && luma >= 140.0;
+        let is_cyan = g >= 160 && b >= 170 && r <= 140 && luma >= 135.0;
+        is_white || is_yellow || is_cyan
+    };
+
+    let mut raw_text = [[false; 24]; 9];
+    let mut col_active = [false; 24];
+    for (yl, row_buf) in raw_text.iter_mut().enumerate() {
+        let py = SHIFT_PAD + yl;
+        for (xl, cell) in row_buf.iter_mut().enumerate() {
+            let px = SHIFT_PAD + xl;
+            if is_stack_px(padded_rgba[py * padded_w + px]) {
+                *cell = true;
+                col_active[xl] = true;
+            }
+        }
+    }
+
+    // Require stack text starting in the standard left stack zone (`x < 10`) and continuing
+    // rightward across the `x = 13` boundary with inter-digit gaps <= 2px.
+    let start_col = (0..10).find(|&c| col_active[c])?;
+    let mut max_run_x = start_col;
+    let mut gap = 0usize;
+    for (c, &active) in col_active.iter().enumerate().skip(start_col) {
+        if active {
+            max_run_x = c;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > 2 {
+                break;
+            }
+        }
+    }
+    if max_run_x < 13 {
+        return None;
+    }
+
+    let mut excl = [false; ONE_BY_ONE_PADDED_LEN];
+    let mut any_marked = false;
+    for (yl, row_buf) in raw_text.iter().enumerate() {
+        for (xl, &is_txt) in row_buf.iter().enumerate().take(max_run_x + 1).skip(13) {
+            if !is_txt {
+                continue;
+            }
+            let py = SHIFT_PAD + yl;
+            let px = SHIFT_PAD + xl;
+            let y_lo = py.saturating_sub(1);
+            let y_hi = (py + 1).min(SHIFT_PAD + 9);
+            let x_lo = px.saturating_sub(1);
+            let x_hi = (px + 1).min(padded_w - 1);
+            for ny in y_lo..=y_hi {
+                for nx in x_lo..=x_hi {
+                    excl[ny * padded_w + nx] = true;
+                    any_marked = true;
+                }
+            }
+        }
+    }
+
+    any_marked.then_some(excl)
+}
+
+/// Returns `true` when two `1x1` templates belong to the same visually-similar item family
+/// (Runes, Essences, Flux, or Alloy) where shape silhouettes closely overlap.
+fn same_visual_family(a: &PreparedIcon, b: &PreparedIcon) -> bool {
+    if a.slot_size != ItemSlotSize::ONE_BY_ONE || b.slot_size != ItemSlotSize::ONE_BY_ONE {
+        return false;
+    }
+    let la = a.name.to_ascii_lowercase();
+    let lb = b.name.to_ascii_lowercase();
+    ["rune", "essence", "flux", "alloy"]
+        .iter()
+        .any(|kw| la.contains(kw) && lb.contains(kw))
+}
+
+/// Evaluates foreground RGB-L1 + chroma hue error on color-informative shared mask pixels for a
+/// narrow-margin same-family `1x1` pair. Returns `(err_a, err_b, live_avg_sat, informative_count)`.
+#[allow(clippy::cast_precision_loss)]
+fn score_same_family_color_tiebreak(
+    padded_w: usize,
+    padded_rgba: &[[u8; 4]],
+    ox: usize,
+    oy: usize,
+    first: &PreparedIcon,
+    second: &PreparedIcon,
+    dynamic_excl: Option<&[bool]>,
+) -> (f32, f32, f32, usize) {
+    if first.width != second.width || first.height != second.height {
+        return (1.0, 1.0, 0.0, 0);
+    }
+    let width = first.width as usize;
+    let height = first.height as usize;
+
+    let mut sat_sum = 0.0f32;
+    let mut shared_cnt = 0usize;
+    let mut info_cnt = 0usize;
+    let mut sum_w = 0.0f32;
+    let mut sum_err_a = 0.0f32;
+    let mut sum_err_b = 0.0f32;
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if !(first.mask[idx] && second.mask[idx]) {
+                continue;
+            }
+            let pi = (oy + y) * padded_w + (ox + x);
+            if dynamic_excl
+                .and_then(|ex| ex.get(pi).copied())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let px = padded_rgba[pi];
+            let live_rgb = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
+            let live_sat = rgb_chroma(live_rgb);
+            sat_sum += live_sat;
+            shared_cnt += 1;
+
+            let rgb_a = first.rgb[idx];
+            let rgb_b = second.rgb[idx];
+            let sat_max = rgb_chroma(rgb_a).max(rgb_chroma(rgb_b));
+            let tmpl_l1 = ((rgb_a[0] - rgb_b[0]).abs()
+                + (rgb_a[1] - rgb_b[1]).abs()
+                + (rgb_a[2] - rgb_b[2]).abs())
+                / (3.0 * 255.0);
+            let h_a = chroma_unit(rgb_a);
+            let h_b = chroma_unit(rgb_b);
+            let rgb_cos = dot3(h_a, h_b).clamp(-1.0, 1.0);
+            if sat_max < 20.0 || (rgb_cos >= 0.80 && tmpl_l1 < 0.12) {
+                continue;
+            }
+
+            let h_live = chroma_unit(live_rgb);
+            let l1_a = ((live_rgb[0] - rgb_a[0]).abs()
+                + (live_rgb[1] - rgb_a[1]).abs()
+                + (live_rgb[2] - rgb_a[2]).abs())
+                / (3.0 * 255.0);
+            let l1_b = ((live_rgb[0] - rgb_b[0]).abs()
+                + (live_rgb[1] - rgb_b[1]).abs()
+                + (live_rgb[2] - rgb_b[2]).abs())
+                / (3.0 * 255.0);
+            let hue_a = (1.0 - dot3(h_live, h_a).clamp(-1.0, 1.0)) * 0.5;
+            let hue_b = (1.0 - dot3(h_live, h_b).clamp(-1.0, 1.0)) * 0.5;
+            let err_a = 0.5 * l1_a + 0.5 * hue_a;
+            let err_b = 0.5 * l1_b + 0.5 * hue_b;
+
+            let distinct = ((1.0 - rgb_cos) * 0.5).max(tmpl_l1).clamp(0.12, 1.0);
+            let weight =
+                (sat_max / 40.0).clamp(0.40, 1.50) * (live_sat / 30.0).clamp(0.15, 1.50) * distinct;
+            sum_w += weight;
+            sum_err_a += weight * err_a;
+            sum_err_b += weight * err_b;
+            info_cnt += 1;
+        }
+    }
+
+    let live_avg_sat = if shared_cnt > 0 {
+        sat_sum / (shared_cnt as f32)
+    } else {
+        0.0
+    };
+    if sum_w <= 1e-6 || info_cnt == 0 {
+        return (1.0, 1.0, live_avg_sat, info_cnt);
+    }
+    (sum_err_a / sum_w, sum_err_b / sum_w, live_avg_sat, info_cnt)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn match_padded_patch_outcome(
     padded: &FrameSnapshot,
@@ -3127,8 +3760,15 @@ pub(crate) fn match_padded_patch_outcome(
     };
 
     let padded_w = padded.width as usize;
+    let padded_h = padded.height as usize;
     let (padded_gray, padded_sobel) = compute_gray_and_sobel(padded);
     let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+    let dynamic_excl = if slot_size == ItemSlotSize::ONE_BY_ONE && tw == 24 && th == 24 {
+        detect_long_stack_mask(padded_rgba, padded_w, padded_h)
+    } else {
+        None
+    };
+    let dynamic_excl_slice = dynamic_excl.as_ref().map(AsRef::as_ref);
 
     let mut best_idx = None::<usize>;
     let mut best = PatchScore {
@@ -3144,9 +3784,13 @@ pub(crate) fn match_padded_patch_outcome(
         if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
             return;
         }
-        let Some(ps) =
-            tmpl.best_score_across_shifts(padded_w, &padded_gray, &padded_sobel, padded_rgba)
-        else {
+        let Some(ps) = tmpl.best_score_across_shifts(
+            padded_w,
+            &padded_gray,
+            &padded_sobel,
+            padded_rgba,
+            dynamic_excl_slice,
+        ) else {
             return;
         };
         scored.push((idx, ps));
@@ -3181,7 +3825,15 @@ pub(crate) fn match_padded_patch_outcome(
     }
 
     let mut duplicate_art_tie = false;
-    let mut distinct_second_score = f32::NEG_INFINITY;
+    let mut distinct_second_idx = None::<usize>;
+    let mut distinct_second_ps = PatchScore {
+        score: f32::NEG_INFINITY,
+        gray_ncc: f32::NEG_INFINITY,
+        color_l1: f32::INFINITY,
+        ox: 0,
+        oy: 0,
+    };
+    let mut distinct_third_score = f32::NEG_INFINITY;
     let mut overall_second_score = f32::NEG_INFINITY;
 
     for &(other_idx, other_ps) in &scored {
@@ -3194,10 +3846,20 @@ pub(crate) fn match_padded_patch_outcome(
             if (best.score - other_ps.score) < 0.01 {
                 duplicate_art_tie = true;
             }
-        } else {
-            distinct_second_score = distinct_second_score.max(other_ps.score);
+        } else if other_ps.score > distinct_second_ps.score {
+            if let Some(prev_second_idx) = distinct_second_idx
+                && !templates[prev_second_idx].has_same_art(other)
+            {
+                distinct_third_score = distinct_third_score.max(distinct_second_ps.score);
+            }
+            distinct_second_idx = Some(other_idx);
+            distinct_second_ps = other_ps;
+        } else if distinct_second_idx.is_none_or(|sec_idx| !templates[sec_idx].has_same_art(other))
+        {
+            distinct_third_score = distinct_third_score.max(other_ps.score);
         }
     }
+    let distinct_second_score = distinct_second_ps.score;
 
     let effective_margin = if distinct_second_score.is_finite() {
         best.score - distinct_second_score
@@ -3346,6 +4008,189 @@ pub(crate) fn match_padded_patch_outcome(
                 icon_ambiguous,
             });
         }
+    }
+
+    // Same-family informative-color tie-break for narrow-margin 1x1 visually-similar siblings
+    // (Runes, Essences, Flux, Alloy): promote to High only on a clear foreground RGB-L1/chroma
+    // margin; otherwise remain conservative.
+    if slot_size == ItemSlotSize::ONE_BY_ONE
+        && best.score >= 0.76
+        && distinct_second_score >= 0.76
+        && effective_margin < 0.10
+        && let Some(sec_idx) = distinct_second_idx
+        && same_visual_family(winner, &templates[sec_idx])
+    {
+        let runner_up = &templates[sec_idx];
+        let third_margin = if distinct_third_score.is_finite() {
+            best.score - distinct_third_score
+        } else {
+            1.0
+        };
+        if third_margin >= thresholds.min_runner_up_margin && slot_tint != SlotTint::Red {
+            let (err_w, err_r, live_avg_sat, info_cnt) = score_same_family_color_tiebreak(
+                padded_w,
+                padded_rgba,
+                best.ox,
+                best.oy,
+                winner,
+                runner_up,
+                dynamic_excl_slice,
+            );
+            let color_margin = err_r - err_w;
+            if info_cnt >= OMEN_MIN_INFORMATIVE_PIXELS && live_avg_sat >= 18.0 {
+                // Verify the chosen winner against every distinct 3rd candidate using the NEW
+                // winner's own score and foreground color margin (never the displaced candidate's).
+                let check_other_rivals = |cand_idx: usize,
+                                          cand_ps: PatchScore,
+                                          other_pair_idx: usize,
+                                          base_color_margin: f32,
+                                          base_err: f32,
+                                          init_eff_margin: f32|
+                 -> Option<(f32, bool)> {
+                    let cand = &templates[cand_idx];
+                    let other_pair = &templates[other_pair_idx];
+                    let mut min_eff_margin = init_eff_margin;
+                    let mut allow_high = base_color_margin >= 0.12 && base_err <= 0.16;
+
+                    for &(oi, ops) in &scored {
+                        if oi == cand_idx
+                            || oi == other_pair_idx
+                            || cand.has_same_art(&templates[oi])
+                            || other_pair.has_same_art(&templates[oi])
+                        {
+                            continue;
+                        }
+                        let rival = &templates[oi];
+                        let score_gap = cand_ps.score - ops.score;
+                        if score_gap < 0.10 && same_visual_family(cand, rival) {
+                            let (e_c, e_o, sat_o, info_o) = score_same_family_color_tiebreak(
+                                padded_w,
+                                padded_rgba,
+                                cand_ps.ox,
+                                cand_ps.oy,
+                                cand,
+                                rival,
+                                dynamic_excl_slice,
+                            );
+                            let cm = e_o - e_c;
+                            let beats_med = info_o >= OMEN_MIN_INFORMATIVE_PIXELS
+                                && sat_o >= 18.0
+                                && cm >= 0.08
+                                && e_c <= 0.22;
+                            let beats_high = info_o >= OMEN_MIN_INFORMATIVE_PIXELS
+                                && sat_o >= 18.0
+                                && cm >= 0.12
+                                && e_c <= 0.16;
+                            if score_gap < thresholds.min_runner_up_margin && !beats_med {
+                                return None;
+                            }
+                            if !beats_high {
+                                allow_high = false;
+                            }
+                            let rival_margin = if beats_med {
+                                score_gap.max(cm)
+                            } else {
+                                score_gap
+                            };
+                            min_eff_margin = min_eff_margin.min(rival_margin);
+                        } else {
+                            if score_gap < thresholds.min_runner_up_margin {
+                                return None;
+                            }
+                            if score_gap < thresholds.high_runner_up_margin {
+                                allow_high = false;
+                            }
+                            min_eff_margin = min_eff_margin.min(score_gap);
+                        }
+                    }
+                    Some((min_eff_margin, allow_high))
+                };
+
+                if color_margin >= 0.08
+                    && err_w <= 0.22
+                    && let Some((eff_margin, allow_high)) = check_other_rivals(
+                        idx,
+                        best,
+                        sec_idx,
+                        color_margin,
+                        err_w,
+                        effective_margin.max(color_margin),
+                    )
+                {
+                    let icon_ambiguous = winner.icon_ambiguous || duplicate_art_tie;
+                    let visual_confidence =
+                        if !icon_ambiguous && best.score >= thresholds.high_score && allow_high {
+                            VisualConfidence::High
+                        } else {
+                            VisualConfidence::Medium
+                        };
+                    return SlotMatchOutcome::Matched(IconMatch {
+                        canonical_id: winner.canonical_id.clone(),
+                        name: winner.name.clone(),
+                        score: best.score,
+                        runner_up_margin: reported_margin,
+                        effective_margin: eff_margin,
+                        visual_confidence,
+                        icon_ambiguous,
+                    });
+                }
+                if color_margin <= -0.08 && err_r <= 0.22 {
+                    if distinct_second_ps.score >= thresholds.min_score
+                        && distinct_second_ps.gray_ncc >= thresholds.min_gray_ncc
+                        && distinct_second_ps.color_l1 <= thresholds.max_color_l1
+                        && let Some((eff_margin, allow_high)) = check_other_rivals(
+                            sec_idx,
+                            distinct_second_ps,
+                            idx,
+                            -color_margin,
+                            err_r,
+                            -color_margin,
+                        )
+                    {
+                        let sec_dup_tie = scored.iter().any(|&(oi, ops)| {
+                            oi != sec_idx
+                                && runner_up.has_same_art(&templates[oi])
+                                && (distinct_second_ps.score - ops.score).abs() < 0.01
+                        });
+                        let icon_ambiguous = runner_up.icon_ambiguous || sec_dup_tie;
+                        let visual_confidence = if !icon_ambiguous
+                            && distinct_second_ps.score >= thresholds.high_score
+                            && allow_high
+                        {
+                            VisualConfidence::High
+                        } else {
+                            VisualConfidence::Medium
+                        };
+                        return SlotMatchOutcome::Matched(IconMatch {
+                            canonical_id: runner_up.canonical_id.clone(),
+                            name: runner_up.name.clone(),
+                            score: distinct_second_ps.score,
+                            runner_up_margin: 0.0,
+                            effective_margin: eff_margin,
+                            visual_confidence,
+                            icon_ambiguous,
+                        });
+                    }
+                    // Runner-up clearly beat winner on foreground color (disqualifying winner),
+                    // but cannot cleanly beat another rival or pass thresholds: fail closed.
+                    return SlotMatchOutcome::Unmatched;
+                }
+            }
+        }
+        // Inconclusive color tie-break on narrow same-family pair: stay conservative.
+        if effective_margin < thresholds.min_runner_up_margin {
+            return SlotMatchOutcome::Unmatched;
+        }
+        let icon_ambiguous = winner.icon_ambiguous || duplicate_art_tie;
+        return SlotMatchOutcome::Matched(IconMatch {
+            canonical_id: winner.canonical_id.clone(),
+            name: winner.name.clone(),
+            score: best.score,
+            runner_up_margin: reported_margin,
+            effective_margin,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous,
+        });
     }
 
     if effective_margin < thresholds.min_runner_up_margin {
@@ -6296,5 +7141,560 @@ mod tests {
         assert_eq!(tiled.len(), 1, "2x4 item must stay intact: {tiled:?}");
         assert_eq!((tiled[0].slot.cols, tiled[0].slot.rows), (2, 4));
         assert_eq!(tiled[0].ambiguous_omen_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rejects_right_side_inventory_plus_dark_character_panel_as_ritual_grid() {
+        // Synthesize a 2560x1440 frame with a right-hand 12x5 Inventory grid (`x = 1660..2502`,
+        // `y = 780..1131`) and a dark Character paperdoll panel directly above it (`y = 300..780`),
+        // with a few vertical slot dividers in the paperdoll. `locate_ritual_grid` must NEVER
+        // mistake this right-side panel for a left-center 12x10 Ritual Favours grid.
+        let w = 2560usize;
+        let h = 1440usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [35, 34, 38, 255];
+        }
+
+        let inv_left = 1660usize;
+        let inv_top = 780usize;
+        let cell = 70usize;
+        let inv_w = cell * 12;
+        let inv_h = cell * 5;
+
+        // Dark character paperdoll area above inventory + dark inventory cells.
+        for y in 300..(inv_top + inv_h + 4) {
+            for x in inv_left..(inv_left + inv_w + 4) {
+                let off = (y * w + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[12, 11, 14, 255]);
+            }
+        }
+        // Draw crisp 12x5 Inventory gridlines.
+        for c in 0..=12 {
+            let lx = inv_left + c * cell;
+            for y in inv_top..=(inv_top + inv_h) {
+                let off = (y * w + lx) * 4;
+                rgba[off..off + 4].copy_from_slice(&[54, 50, 44, 255]);
+            }
+        }
+        for r in 0..=5 {
+            let ly = inv_top + r * cell;
+            for x in inv_left..=(inv_left + inv_w) {
+                let off = (ly * w + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[54, 50, 44, 255]);
+            }
+        }
+        // Add 3 sparse vertical lines in the upper paperdoll panel (mimicking equipment slots).
+        for c in [0usize, 5, 12] {
+            let lx = inv_left + c * cell;
+            for y in 430..inv_top {
+                let off = (y * w + lx) * 4;
+                rgba[off..off + 4].copy_from_slice(&[50, 46, 42, 255]);
+            }
+        }
+
+        let frame = FrameSnapshot {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        };
+        assert!(
+            locate_ritual_grid(&frame).is_none(),
+            "right-side 12x5 Inventory + dark Character panel must never match locate_ritual_grid"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preserves_narrow_aspect_ratio_thin_multi_cell_and_enforces_spatial_coverage() {
+        // 1. Narrow 47x189 sprite (like The Blood Thorn) declared as 2x4 must stay centered at
+        // ~12x48 inside the 24x48 normalized canvas instead of being stretched to 24x48.
+        let mut narrow_rgba = vec![0u8; 47 * 189 * 4];
+        for y in 4..185usize {
+            for x in 14..33usize {
+                let off = (y * 47 + x) * 4;
+                let shade = (110 + ((x * 5 + y * 2) % 110)) as u8;
+                narrow_rgba[off..off + 4].copy_from_slice(&[shade, 75, 55, 255]);
+            }
+        }
+        let blood_thorn = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "the-blood-thorn".to_owned(),
+            name: "The Blood Thorn".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 4 },
+            image: FrameSnapshot {
+                width: 47,
+                height: 189,
+                rgba: narrow_rgba,
+            },
+        })
+        .expect("narrow 2x4 sprite must prepare");
+        let min_x = blood_thorn
+            .active_pixels
+            .iter()
+            .map(|ap| ap.x)
+            .min()
+            .unwrap();
+        let max_x = blood_thorn
+            .active_pixels
+            .iter()
+            .map(|ap| ap.x)
+            .max()
+            .unwrap();
+        assert!(
+            min_x >= 5 && max_x <= 18,
+            "narrow 47x189 sprite in 2x4 must be centered horizontally, got x={min_x}..={max_x}"
+        );
+
+        // 2. Very thin 1x4 sword blade (~6px wide in 78x312) must survive via soft-mask fallback
+        // instead of being eroded below 12 pixels and dropped from the bank.
+        let mut thin_sword = vec![0u8; 78 * 312 * 4];
+        for y in 12..300usize {
+            for x in 36..42usize {
+                let off = (y * 78 + x) * 4;
+                let v = (140 + ((y * 3 + x * 11) % 95)) as u8;
+                thin_sword[off..off + 4].copy_from_slice(&[v, v.saturating_sub(20), 210, 220]);
+            }
+        }
+        let sword_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "shiversting".to_owned(),
+            name: "Shiversting".to_owned(),
+            slot_size: ItemSlotSize { cols: 1, rows: 4 },
+            image: FrameSnapshot {
+                width: 78,
+                height: 312,
+                rgba: thin_sword,
+            },
+        })
+        .expect("thin 1x4 sword must be preserved by soft-mask fallback");
+        assert!(sword_tmpl.active_pixels.len() >= 20);
+
+        // 3. Degenerate 1x4 template with mask pixels concentrated only in row 0 (like a broken
+        // eroded staff `[23, 1, 0, 0]`) must be rejected by multi-cell spatial coverage.
+        let mut top_only_staff = vec![0u8; 48 * 192 * 4];
+        for y in 6..44usize {
+            for x in 8..40usize {
+                let off = (y * 48 + x) * 4;
+                top_only_staff[off..off + 4].copy_from_slice(&[
+                    (130 + (x * 3) % 100) as u8,
+                    (100 + (y * 3) % 110) as u8,
+                    60,
+                    255,
+                ]);
+            }
+        }
+        assert!(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "degenerate-staff".to_owned(),
+                name: "Degenerate Staff".to_owned(),
+                slot_size: ItemSlotSize { cols: 1, rows: 4 },
+                image: FrameSnapshot {
+                    width: 48,
+                    height: 192,
+                    rgba: top_only_staff,
+                },
+            })
+            .is_none(),
+            "multi-cell template with active pixels in only 1 row must be rejected"
+        );
+
+        // 4. Valid 1x4 staff must NEVER match a live 1x4 crop containing only a 1x1 item in row 0
+        // and 3 empty dark cells in rows 1..3.
+        let mut live_1x4_with_1x1_only = vec![0u8; 70 * 280 * 4];
+        for px in live_1x4_with_1x1_only.as_chunks_mut::<4>().0 {
+            *px = [12, 11, 13, 255];
+        }
+        // Copy row 0 of `sword_tmpl` into row 0 of the 1x4 live crop, leaving rows 1..3 empty.
+        for y in 4..68usize {
+            for x in 28..42usize {
+                let off = (y * 70 + x) * 4;
+                let v = (140 + ((y * 5 + x * 9) % 95)) as u8;
+                live_1x4_with_1x1_only[off..off + 4].copy_from_slice(&[
+                    v,
+                    v.saturating_sub(20),
+                    210,
+                    255,
+                ]);
+            }
+        }
+        let empty_tail_patch = FrameSnapshot {
+            width: 70,
+            height: 280,
+            rgba: live_1x4_with_1x1_only,
+        };
+        assert!(
+            match_slot_icon(
+                &empty_tail_patch,
+                ItemSlotSize { cols: 1, rows: 4 },
+                &[sword_tmpl],
+                &IconMatchConfig::default(),
+            )
+            .is_none(),
+            "1x4 template must never match a 1x1 item across 3 empty cells"
+        );
+    }
+
+    #[test]
+    fn shortlist_retains_one_px_shifted_thin_diagonal_1x1_template() {
+        // Build a thin diagonal 1x1 template (Scroll of Wisdom silhouette) + 120 distractor 1x1
+        // templates so `shortlist_candidates` runs the coarse prefilter (> 48 templates).
+        let make_diag_scroll = |shift_x: i32, shift_y: i32| -> FrameSnapshot {
+            let mut rgba = vec![0u8; 72 * 72 * 4];
+            for y in 0..72i32 {
+                for x in 0..72i32 {
+                    let sx = x - shift_x;
+                    let sy = y - shift_y;
+                    let diag = (sx - sy).abs();
+                    if (12..=58).contains(&sx) && (12..=58).contains(&sy) && diag <= 5 {
+                        let off = ((y as usize) * 72 + (x as usize)) * 4;
+                        let shade = (195 + ((sx + sy) % 45)) as u8;
+                        rgba[off..off + 4].copy_from_slice(&[shade, shade - 25, 130, 255]);
+                    }
+                }
+            }
+            FrameSnapshot {
+                width: 72,
+                height: 72,
+                rgba,
+            }
+        };
+
+        let mut templates = Vec::with_capacity(121);
+        let scroll = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "scroll-of-wisdom".to_owned(),
+            name: "Scroll of Wisdom".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: make_diag_scroll(0, 0),
+        })
+        .expect("prepare thin diagonal scroll");
+        templates.push(scroll);
+
+        for i in 0..120usize {
+            let mut rgba = vec![0u8; 72 * 72 * 4];
+            let r_base = (80 + (i * 19) % 150) as u8;
+            let g_base = (70 + (i * 29) % 150) as u8;
+            let b_base = (60 + (i * 37) % 150) as u8;
+            for y in 12..60usize {
+                for x in 12..60usize {
+                    let off = (y * 72 + x) * 4;
+                    let pat = (((x * (i % 5 + 1) + y * (i % 7 + 1)) % 70) as u8).saturating_sub(20);
+                    rgba[off..off + 4].copy_from_slice(&[
+                        r_base.saturating_add(pat),
+                        g_base.saturating_add(pat / 2),
+                        b_base.saturating_add(pat / 3),
+                        255,
+                    ]);
+                }
+            }
+            templates.push(
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("distractor-{i}"),
+                    name: format!("Distractor {i}"),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: FrameSnapshot {
+                        width: 72,
+                        height: 72,
+                        rgba,
+                    },
+                })
+                .expect("prepare distractor"),
+            );
+        }
+
+        let bank = PreparedIconBank::new(templates, true);
+        // Shift live crop by +1 normalized pixel (+3px at 72x72) on a dark background.
+        let mut live = make_diag_scroll(3, -3);
+        for px in live.rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                *px = [14, 12, 16, 255];
+            }
+        }
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let resized = resize_region_box_area(&live, 0, 0, live.width, live.height, tw, th);
+        let padded = pad_edge_clamped(&resized, SHIFT_PAD);
+        let kept = bank.shortlist_candidates(&padded, tw, th, ItemSlotSize::ONE_BY_ONE);
+        assert!(
+            kept.contains(&0),
+            "1px-shifted thin diagonal 1x1 template must stay in shortlist"
+        );
+    }
+
+    #[test]
+    fn dynamic_long_stack_mask_recovers_four_digit_stack_without_empty_false_positives() {
+        let orb_img = synth_icon(1, 70, 70);
+        let other_img = synth_icon(0, 70, 70);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "divine".to_owned(),
+                name: "Divine Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: orb_img.clone(),
+            })
+            .expect("divine"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "exalted".to_owned(),
+                name: "Exalted Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: other_img,
+            })
+            .expect("exalted"),
+        ];
+
+        // Paint a bright 4-digit stack bar across the entire top row (`x = 4..62`, `y = 4..18`)
+        // extending well beyond the fixed `x < 13` (in 24x24 -> `x < 38` in 70x70) box.
+        let mut stacked = orb_img;
+        for px in stacked.rgba.as_chunks_mut::<4>().0 {
+            if px[3] < 128 {
+                *px = [14, 12, 16, 255];
+            }
+        }
+        for y in 4..18usize {
+            for x in 4..62usize {
+                let off = (y * 70 + x) * 4;
+                let is_stroke = (x % 14 < 8) && (y % 4 != 2);
+                stacked.rgba[off..off + 4].copy_from_slice(if is_stroke {
+                    &[250, 248, 242, 255]
+                } else {
+                    &[8, 8, 10, 255]
+                });
+            }
+        }
+        let cfg = IconMatchConfig::default();
+        let matched = match_slot_icon(&stacked, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+            .expect("4-digit stacked 1x1 orb must still match via dynamic long-stack mask");
+        assert_eq!(matched.canonical_id, "divine");
+
+        // Empty dark slot must remain strictly unmatched.
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [14, 13, 16, 255];
+        }
+        let empty_snap = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: empty,
+        };
+        assert!(
+            match_slot_icon(&empty_snap, ItemSlotSize::ONE_BY_ONE, &templates, &cfg).is_none(),
+            "empty slot must remain unmatched"
+        );
+    }
+
+    #[test]
+    fn same_family_color_tiebreak_separates_vivid_runes_and_stays_conservative_on_close_colors() {
+        let make_rune = |tint: [u8; 3]| -> FrameSnapshot {
+            let mut rgba = vec![0u8; 70 * 70 * 4];
+            for y in 0..70i32 {
+                for x in 0..70i32 {
+                    let dx = x - 35;
+                    let dy = y - 35;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 26 * 26 {
+                        let off = ((y as usize) * 70 + (x as usize)) * 4;
+                        // Identical carved stone silhouette + colored glowing rune sigil inside.
+                        let in_sigil = dx.abs() <= 4 || dy.abs() <= 4 || (dx - dy).abs() <= 3;
+                        let px = if in_sigil && r2 <= 18 * 18 {
+                            [tint[0], tint[1], tint[2], 255]
+                        } else {
+                            let stone = (90 + ((x * 3 + y * 5) % 65)) as u8;
+                            [stone, stone, stone.saturating_add(6), 255]
+                        };
+                        rgba[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            FrameSnapshot {
+                width: 70,
+                height: 70,
+                rgba,
+            }
+        };
+
+        let glacial_img = make_rune([65, 195, 245]);
+        let desert_img = make_rune([245, 135, 55]);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "glacial-rune".to_owned(),
+                name: "Glacial Rune".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: glacial_img.clone(),
+            })
+            .expect("glacial rune"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "desert-rune".to_owned(),
+                name: "Desert Rune".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: desert_img,
+            })
+            .expect("desert rune"),
+        ];
+
+        let cfg = IconMatchConfig::default();
+        let matched = match_slot_icon(&glacial_img, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+            .expect("vivid glacial rune must beat desert rune via same-family color tie-break");
+        assert_eq!(matched.canonical_id, "glacial-rune");
+        assert_eq!(matched.visual_confidence, VisualConfidence::High);
+
+        // Near-identical pair (two blue runes differing barely in shade) must stay conservative
+        // and never claim High confidence.
+        let near_a = make_rune([75, 185, 240]);
+        let near_b = make_rune([82, 180, 232]);
+        let close_templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "lesser-glacial-rune".to_owned(),
+                name: "Lesser Glacial Rune".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: near_a.clone(),
+            })
+            .expect("near_a"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "greater-glacial-rune".to_owned(),
+                name: "Greater Glacial Rune".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: near_b,
+            })
+            .expect("near_b"),
+        ];
+        let close_res = match_slot_icon(&near_a, ItemSlotSize::ONE_BY_ONE, &close_templates, &cfg);
+        assert!(
+            close_res
+                .as_ref()
+                .is_none_or(|m| m.visual_confidence != VisualConfidence::High),
+            "near-identical same-family runes must stay conservative (None or Medium), got {close_res:?}"
+        );
+    }
+
+    fn synth_textured_rune(tint: [u8; 3], stone_bias: i32) -> FrameSnapshot {
+        let mut rgba = vec![0u8; 70 * 70 * 4];
+        for y in 0..70i32 {
+            for x in 0..70i32 {
+                let (dx, dy) = (x - 35, y - 35);
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 26 * 26 {
+                    let off = ((y as usize) * 70 + (x as usize)) * 4;
+                    let in_sigil = dx.abs() <= 4 || dy.abs() <= 4 || (dx - dy).abs() <= 3;
+                    let px = if in_sigil && r2 <= 18 * 18 {
+                        [tint[0], tint[1], tint[2], 255]
+                    } else {
+                        let base = 70 + ((x * 7 + y * 11) % 110);
+                        let noise = if stone_bias == 0 {
+                            0
+                        } else {
+                            ((((x / 6) * 13 + (y / 6) * 17) % 100) - 50) * stone_bias / 100
+                        };
+                        let s = (base + noise).clamp(25, 220) as u8;
+                        [s, s, s.saturating_add(5), 255]
+                    };
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn same_family_color_tiebreak_flip_does_not_promote_ambiguous_bc_pair_when_a_added() {
+        let prep = |id: &str, name: &str, img: FrameSnapshot| {
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: id.to_owned(),
+                name: name.to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: img,
+            })
+            .expect(id)
+        };
+
+        let live_img = synth_textured_rune([75, 185, 240], 0);
+        let rune_a = prep(
+            "desert-rune-a",
+            "Desert Rune",
+            synth_textured_rune([245, 135, 55], 0),
+        );
+        let rune_b = prep(
+            "glacial-rune-b",
+            "Glacial Rune",
+            synth_textured_rune([75, 185, 240], 87),
+        );
+        let rune_c = prep(
+            "greater-glacial-rune-c",
+            "Greater Glacial Rune",
+            synth_textured_rune([82, 180, 232], 88),
+        );
+
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let resized =
+            resize_region_box_area(&live_img, 0, 0, live_img.width, live_img.height, tw, th);
+        let padded = pad_edge_clamped(&resized, SHIFT_PAD);
+        let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
+        let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+        let score_of = |t: &PreparedIcon| {
+            t.best_score_across_shifts(
+                padded.width as usize,
+                &padded_gray,
+                &padded_sobel,
+                padded_rgba,
+                None,
+            )
+            .expect("score")
+            .score
+        };
+        let (score_a, score_b, score_c) = (score_of(&rune_a), score_of(&rune_b), score_of(&rune_c));
+        assert!(
+            score_a > score_b
+                && score_b > score_c
+                && score_c >= 0.76
+                && (score_a - score_b) >= 0.08
+                && (score_a - score_b) < 0.10
+                && (score_a - score_c) < 0.10
+                && (score_b - score_c) < 0.08,
+            "must reproduce A > B > C flip+disqualification regime; got A={score_a:.5}, B={score_b:.5}, C={score_c:.5}"
+        );
+
+        let cfg = IconMatchConfig::default();
+        let flip_ab = match_slot_icon(
+            &live_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &[rune_a.clone(), rune_b.clone()],
+            &cfg,
+        )
+        .expect("A -> B flip must succeed without C");
+        assert_eq!(
+            (flip_ab.canonical_id.as_str(), flip_ab.visual_confidence),
+            ("glacial-rune-b", VisualConfidence::High)
+        );
+
+        let ac_flip = match_slot_icon(
+            &live_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &[rune_a.clone(), rune_c.clone()],
+            &cfg,
+        )
+        .expect("A -> C flip must succeed without B");
+        assert_eq!(ac_flip.canonical_id.as_str(), "greater-glacial-rune-c");
+
+        let pair_bc = match_slot_icon(
+            &live_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &[rune_b.clone(), rune_c.clone()],
+            &cfg,
+        );
+        assert!(
+            pair_bc.is_none(),
+            "ambiguous B+C pair must return Unmatched, got {pair_bc:?}"
+        );
+
+        let triple_res = match_slot_icon(
+            &live_img,
+            ItemSlotSize::ONE_BY_ONE,
+            &[rune_a, rune_b, rune_c],
+            &cfg,
+        );
+        assert!(
+            triple_res.is_none(),
+            "when B disqualifies A on color but ties C, ABC must fail closed as Unmatched (never return A), got {triple_res:?}"
+        );
     }
 }

@@ -1233,6 +1233,36 @@ mod market_tests {
     }
 
     #[test]
+    fn vaal_alchemy_and_jewellers_orbs_have_distinct_non_shared_art() {
+        for distinct_orb in [
+            "Vaal Orb",
+            "Orb of Alchemy",
+            "Lesser Jeweller's Orb",
+            "Greater Jeweller's Orb",
+            "Perfect Jeweller's Orb",
+        ] {
+            assert!(
+                !is_known_tiered_shared_art(distinct_orb, "Currency"),
+                "expected {distinct_orb} to have distinct non-shared art"
+            );
+        }
+        for shared_orb in [
+            "Orb of Transmutation",
+            "Greater Orb of Transmutation",
+            "Orb of Augmentation",
+            "Regal Orb",
+            "Greater Exalted Orb",
+            "Perfect Chaos Orb",
+            "Uncut Support Gem (Level 5)",
+        ] {
+            assert!(
+                is_known_tiered_shared_art(shared_orb, "Currency"),
+                "expected {shared_orb} to be flagged as tiered shared art"
+            );
+        }
+    }
+
+    #[test]
     fn suspect_divine_rate_disables_divine_conversion_for_all_quotes() {
         let now = current_unix_secs();
 

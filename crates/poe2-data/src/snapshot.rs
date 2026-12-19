@@ -879,6 +879,30 @@ impl CatalogStore {
         Ok(Some((meta, catalog)))
     }
 
+    /// Loads distinct `(name_ru, name_en)` item display-name pairs from the active snapshot's
+    /// `base_items` table for registering localized aliases into a live market price book.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] if the query fails.
+    pub fn load_localized_item_aliases(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT trim(name_ru), trim(name_en)
+             FROM base_items
+             WHERE snapshot_id = (SELECT id FROM snapshots WHERE is_active = 1)
+               AND name_ru IS NOT NULL
+               AND trim(name_ru) != ''
+               AND trim(name_en) != ''
+               AND trim(name_ru) != trim(name_en)
+             ORDER BY trim(name_ru) ASC, trim(name_en) ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Atomically replaces the community weight layer (`manual_override = 0`) with `overlay`
     /// while strictly preserving all user manual overrides (`manual_override = 1`).
     /// Rejects any overlay containing `manual_override = true` entries.
@@ -3098,5 +3122,49 @@ mod tests {
         let mut ro = CatalogStore::open_db_file_readonly(&dir.0.join("poe2-craft.db")).unwrap();
         let (_, loaded_ro) = ro.load_active_catalog().unwrap().unwrap();
         assert!(loaded_ro.mod_descriptions.is_empty());
+    }
+
+    #[test]
+    fn load_localized_item_aliases_returns_active_snapshot_ru_en_pairs() {
+        let dir = TempDirGuard::new("localized_item_aliases");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+        assert_eq!(store.load_localized_item_aliases().unwrap().len(), 0);
+
+        let mut cat = build_fallback_wand_catalog();
+        let class_id = cat.item_classes[0].id.clone();
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/SoulCores/RuneUpgrade".to_owned(),
+            item_class_id: class_id.clone(),
+            name_en: "Masterwork Rune".to_owned(),
+            name_ru: Some("Мастерская руна".to_owned()),
+            inherits_from: String::new(),
+            drop_level: 1,
+            mod_domain: 0,
+            tags: Vec::new(),
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/SoulCores/BlankRu".to_owned(),
+            item_class_id: class_id,
+            name_en: "Unlocalized Item".to_owned(),
+            name_ru: Some("   ".to_owned()),
+            inherits_from: String::new(),
+            drop_level: 1,
+            mod_domain: 0,
+            tags: Vec::new(),
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        store
+            .publish_snapshot("fp-aliases", "test", "0.5", &cat)
+            .unwrap();
+
+        let ro = CatalogStore::open_db_file_readonly(&dir.0.join("poe2-craft.db")).unwrap();
+        let aliases = ro.load_localized_item_aliases().unwrap();
+        assert!(aliases.contains(&("Мастерская руна".to_owned(), "Masterwork Rune".to_owned())));
+        assert!(!aliases.iter().any(|(_, en)| en == "Unlocalized Item"));
     }
 }

@@ -417,7 +417,7 @@ impl OverlayRuntime {
             DEFAULT_CACHE_TTL
         };
 
-        let Ok(new_book) = fetch_live_price_book_with_ttl(
+        let Ok(mut new_book) = fetch_live_price_book_with_ttl(
             &league,
             &self.cache_dir,
             &ConsensusConfig::default(),
@@ -430,6 +430,16 @@ impl OverlayRuntime {
 
         if self.refresh_epoch.load(Ordering::Acquire) != expected_epoch {
             return false;
+        }
+
+        let data_dir_for_aliases = self.data_dir.clone();
+        let localized_aliases = tokio::task::spawn_blocking(move || {
+            load_localized_aliases_from_db(&data_dir_for_aliases)
+        })
+        .await
+        .unwrap_or_default();
+        for (name_ru, name_en) in localized_aliases {
+            new_book.add_alias(&name_ru, &name_en);
         }
 
         let priority_icons = select_priority_icons(&new_book);
@@ -670,9 +680,9 @@ impl OverlayRuntime {
                 let mut stack_annotations = None;
                 if settings.modules.stash_pricer {
                     let exclude: Vec<Rect> = grid_client.into_iter().collect();
-                    let (stash_unit, stash_stack) = self
-                        .stash
-                        .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg, &exclude);
+                    let (stash_unit, stash_stack) = self.stash.analyze_with_scan_options(
+                        frame, book_ref, &icon_bank, scan_cfg, &exclude, true,
+                    );
                     if !stash_unit.is_empty() {
                         if let Some(ss) = stash_stack {
                             let mut merged_stack = anns.clone();
@@ -1014,6 +1024,27 @@ pub fn resolve_local_steam_icon_paths<S: std::hash::BuildHasher>(
     }
 
     resolved
+}
+
+/// Reads `(name_ru, name_en)` item display-name pairs from `<data_dir>/poe2-craft.db` in
+/// read-only mode. Returns an empty vector if the database does not exist yet or cannot be read.
+#[must_use]
+pub fn load_localized_aliases_from_db(data_dir: &Path) -> Vec<(String, String)> {
+    let db_path = data_dir.join("poe2-craft.db");
+    poe2_data::CatalogStore::open_db_file_readonly(&db_path)
+        .and_then(|store| store.load_localized_item_aliases())
+        .unwrap_or_default()
+}
+
+/// Registers localized `(name_ru, name_en)` item aliases from `<data_dir>/poe2-craft.db` into
+/// `book`, returning the number of pairs loaded from the active snapshot.
+pub fn apply_localized_aliases_from_db(data_dir: &Path, book: &mut LivePriceBook) -> usize {
+    let aliases = load_localized_aliases_from_db(data_dir);
+    let count = aliases.len();
+    for (name_ru, name_en) in aliases {
+        book.add_alias(&name_ru, &name_en);
+    }
+    count
 }
 
 /// Loads already-cached priority PNG and WebP icons from `<data_dir>/cache/icons/` (falling back
@@ -1659,6 +1690,97 @@ mod tests {
         assert!(amb.icon_ambiguous);
         assert!(amb.is_stackable);
         assert!(!amb.is_unique);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_localized_aliases_from_db_registers_active_snapshot_ru_names() {
+        use poe2_core::PriceBook as _;
+        use poe2_data::{BaseItemRecord, CatalogStore, build_fallback_wand_catalog};
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_overlay_ru_aliases_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = CatalogStore::open(&dir).unwrap();
+        let mut cat = build_fallback_wand_catalog();
+        let class_id = cat.item_classes[0].id.clone();
+        for (id, en, ru) in [
+            (
+                "Metadata/Items/SoulCores/RuneSpecialTest",
+                "Saqawal's Rune of the Sky",
+                "Руна неба Сакаваля",
+            ),
+            (
+                "Metadata/Items/SoulCores/RuneUpgrade",
+                "Masterwork Rune",
+                "Мастерская руна",
+            ),
+        ] {
+            cat.base_items.push(BaseItemRecord {
+                id: id.to_owned(),
+                item_class_id: class_id.clone(),
+                name_en: en.to_owned(),
+                name_ru: Some(ru.to_owned()),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 0,
+                tags: Vec::new(),
+                dds_icon: None,
+                implicit_mods_en: Vec::new(),
+                implicit_mods_ru: Vec::new(),
+            });
+        }
+        store
+            .publish_snapshot("fp-ru-aliases", "test", "0.5", &cat)
+            .unwrap();
+        drop(store);
+
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (cid, en, price) in [
+            (
+                "saqawals-rune-of-the-sky",
+                "Saqawal's Rune of the Sky",
+                42.0,
+            ),
+            ("masterwork-rune", "Masterwork Rune", 113.5),
+        ] {
+            quotes.insert(
+                cid.to_owned(),
+                PriceQuote {
+                    chaos_or_exalt_value: price,
+                    divine_value: None,
+                    confidence: PriceConfidence::Solid,
+                    sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+                    note: None,
+                    diverging_range_ex: None,
+                },
+            );
+            names.insert(cid.to_owned(), en.to_owned());
+        }
+        let mut book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            quotes,
+            names,
+            Vec::new(),
+        );
+        // Not in BUILTIN_MULTILINGUAL_ALIASES -> unresolved before DB alias load.
+        assert!(book.lookup("Руна неба Сакаваля").is_none());
+
+        let loaded = super::apply_localized_aliases_from_db(&dir, &mut book);
+        assert!(loaded >= 2);
+        let (cid, quote) = book
+            .lookup_fuzzy("Руна неба Сакаваля")
+            .expect("DB alias must resolve Russian rune name");
+        assert_eq!(cid, "saqawals-rune-of-the-sky");
+        assert!((quote.chaos_or_exalt_value - 42.0).abs() < 1e-9);
+        assert!(book.lookup("Мастерская руна").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

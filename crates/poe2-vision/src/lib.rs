@@ -56,10 +56,10 @@ pub use scanner::{
 pub use stash::{
     DetectedPanel, StashItemPolicy, StashMatchKind, StashPanelKind, StashScanConfig,
     StashScanResult, StashSlotMatch, default_stash_item_policy, detect_stash_panels,
-    scan_stash_frame,
+    resolve_tiered_1x1_match, scan_stash_frame,
 };
 pub use win_ocr::{
-    OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, available_ocr_languages,
-    ensure_winrt_mta_alive, parse_stack_text_u32, read_stack_count_detailed, read_stack_count_u32,
-    read_stack_status,
+    OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, TierNumeralRead,
+    available_ocr_languages, ensure_winrt_mta_alive, parse_stack_text_u32,
+    read_stack_count_detailed, read_stack_count_u32, read_stack_status, read_tier_numeral,
 };

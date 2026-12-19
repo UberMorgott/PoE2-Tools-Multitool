@@ -514,6 +514,18 @@ pub fn parse_runeshape_line(text: &str) -> Option<(u32, String)> {
         }
     }
 
+    // Form 3 (parenthesized suffix quantity, e.g. Russian PoE 2 Runeshape):
+    // "<item name> (<qty>)" allowing spaces inside parentheses and OCR digit confusions.
+    let paren_trimmed = trimmed.trim_end_matches(['.', ',', ':', ';', ' ']);
+    if let Some(without_close) = paren_trimmed.strip_suffix(')')
+        && let Some((left, inner)) = without_close.rsplit_once('(')
+        && let Some(qty) = parse_ocr_qty(inner, true)
+        && let Some(name) = clean_item_name(left)
+        && !is_non_market_row(&name)
+    {
+        return Some((qty, name));
+    }
+
     None
 }
 
@@ -583,6 +595,37 @@ mod tests {
             parse_runeshape_line("1,250x Exalted Orb"),
             Some((1250, "Exalted Orb".to_owned()))
         );
+    }
+
+    #[test]
+    fn parses_russian_parenthesized_runeshape_rows() {
+        assert_eq!(
+            parse_runeshape_line("Совершенная сфера превращения (1)"),
+            Some((1, "Совершенная сфера превращения".to_owned()))
+        );
+        assert_eq!(
+            parse_runeshape_line("Руна меткости графини Сеске (2)"),
+            Some((2, "Руна меткости графини Сеске".to_owned()))
+        );
+        assert_eq!(
+            parse_runeshape_line("Мастерская руна (1)"),
+            Some((1, "Мастерская руна".to_owned()))
+        );
+        assert_eq!(
+            parse_runeshape_line("Совершенная сфера усиления ( 1 )"),
+            Some((1, "Совершенная сфера усиления".to_owned()))
+        );
+        assert_eq!(
+            parse_runeshape_line("Мастерская руна (I)"),
+            Some((1, "Мастерская руна".to_owned()))
+        );
+        assert_eq!(
+            parse_runeshape_line("Сфера хаоса (3)"),
+            Some((3, "Сфера хаоса".to_owned()))
+        );
+        assert_eq!(parse_runeshape_line("Мастерская руна (0)"), None);
+        assert_eq!(parse_runeshape_line("Мастерская руна (Rare)"), None);
+        assert_eq!(parse_runeshape_line("(1)"), None);
     }
 
     #[test]
