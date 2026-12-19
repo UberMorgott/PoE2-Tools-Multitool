@@ -60,6 +60,7 @@ pub use stash::{
 };
 pub use win_ocr::{
     OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, TierNumeralRead,
-    available_ocr_languages, ensure_winrt_mta_alive, parse_stack_text_u32,
-    read_stack_count_detailed, read_stack_count_u32, read_stack_status, read_tier_numeral,
+    available_ocr_languages, available_ocr_languages_checked, ensure_winrt_mta_alive,
+    ocr_language_available, parse_stack_text_u32, read_stack_count_detailed, read_stack_count_u32,
+    read_stack_status, read_tier_numeral,
 };

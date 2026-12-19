@@ -100,23 +100,44 @@ impl EssenceModule {
         }
     }
 
-    /// Lazily resolves and caches the `WinRT` OCR engine handle for `language` (falling back to
-    /// `Auto` if the requested pack is absent).
-    fn get_or_init_ocr(&self, language: GameLanguage) -> Option<OcrEngineHandle> {
+    /// Clears any cached `WinRT` OCR engine handle (e.g. after installing a new language pack).
+    pub fn clear_ocr_cache(&self) {
         let mut guard = self
             .ocr_engine
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_lang, handle)) = guard.as_ref()
-            && *cached_lang == language
+        *guard = None;
+    }
+
+    /// Lazily resolves and caches the `WinRT` OCR engine handle for `language`.
+    ///
+    /// Never caches an `Auto` fallback handle under a missing `language` key: if `language` is
+    /// not installed, returns `Auto` transiently so installing the language pack later takes
+    /// effect immediately without poisoning the cache.
+    fn get_or_init_ocr(&self, language: GameLanguage) -> Option<OcrEngineHandle> {
         {
-            return Some(handle.clone());
+            let guard = self
+                .ocr_engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_lang, handle)) = guard.as_ref()
+                && *cached_lang == language
+            {
+                return Some(handle.clone());
+            }
         }
-        let handle = OcrEngineHandle::new(language)
-            .or_else(|_| OcrEngineHandle::new(GameLanguage::Auto))
-            .ok()?;
-        *guard = Some((language, handle.clone()));
-        Some(handle)
+        if let Ok(handle) = OcrEngineHandle::new(language) {
+            let mut guard = self
+                .ocr_engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((language, handle.clone()));
+            return Some(handle);
+        }
+        if language == GameLanguage::Auto {
+            return None;
+        }
+        OcrEngineHandle::new(GameLanguage::Auto).ok()
     }
 
     /// Runs `WinRT` OCR on the playable viewport of a 1440p-normalized frame and detects an
@@ -2377,5 +2398,49 @@ mod tests {
             super::format_vaal_summary(&dec, auto_cfg, Some(265.0), Some(14.0)),
             "Итого ~2.1\u{2013}5.1 Ex | РИСК — спорные цены (Ваал 4.1 Ex)"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ocr_cache_never_poisons_missing_language_and_clears() {
+        let module = EssenceModule::default();
+
+        let auto = module.get_or_init_ocr(GameLanguage::Auto);
+        assert!(auto.is_some());
+        assert!(module.ocr_engine.lock().unwrap().is_some());
+        module.clear_ocr_cache();
+        assert!(module.ocr_engine.lock().unwrap().is_none());
+
+        let installed = poe2_vision::available_ocr_languages();
+        let candidates = [
+            GameLanguage::Th,
+            GameLanguage::Ko,
+            GameLanguage::Ja,
+            GameLanguage::ZhTw,
+            GameLanguage::Pt,
+            GameLanguage::Es,
+            GameLanguage::Fr,
+            GameLanguage::De,
+            GameLanguage::Ru,
+            GameLanguage::En,
+        ];
+        if let Some(&missing) = candidates
+            .iter()
+            .find(|&&lang| !poe2_vision::ocr_language_available(&installed, lang))
+        {
+            let fallback = module.get_or_init_ocr(missing);
+            assert!(fallback.is_some(), "expected Auto fallback for {missing:?}");
+            let cached_lang = module
+                .ocr_engine
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(lang, _)| *lang);
+            assert_ne!(
+                cached_lang,
+                Some(missing),
+                "missing language {missing:?} must not be cached under its own key"
+            );
+        }
     }
 }

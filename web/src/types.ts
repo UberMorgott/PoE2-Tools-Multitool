@@ -198,6 +198,19 @@ export interface UpdateStatus {
   last_error: string | null;
 }
 
+export type OcrPackLang = 'ru' | 'en';
+
+export interface OcrStatusResponse {
+  available_tags: string[];
+  ru_installed: boolean;
+  en_installed: boolean;
+  probe_error: string | null;
+  installing: OcrPackLang | null;
+  error: string | null;
+  restart_required: boolean;
+  app_restart_recommended: boolean;
+}
+
 export interface WandBaseDto {
   id: string;
   base_id: number;

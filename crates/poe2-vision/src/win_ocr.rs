@@ -104,17 +104,41 @@ pub struct StackOcrReading {
     pub confidence: f32,
 }
 
-/// Lists all Windows OCR language tags currently installed on this machine (e.g. `["en-US", "ru-RU"]`).
-#[must_use]
-pub fn available_ocr_languages() -> Vec<String> {
+/// Lists all Windows OCR language tags currently installed on this machine (e.g. `["en-US", "ru-RU"]`),
+/// returning an error if `WinRT` enumeration fails instead of masking it as an empty list.
+///
+/// # Errors
+/// Returns an error description if `WinRT` OCR initialization or language enumeration fails,
+/// or on non-Windows platforms.
+pub fn available_ocr_languages_checked() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
-        win_impl::available_ocr_languages()
+        win_impl::available_ocr_languages_checked()
     }
     #[cfg(not(windows))]
     {
-        Vec::new()
+        Err("Windows OCR is only supported on Windows".to_owned())
     }
+}
+
+/// Lists all Windows OCR language tags currently installed on this machine (e.g. `["en-US", "ru-RU"]`).
+#[must_use]
+pub fn available_ocr_languages() -> Vec<String> {
+    available_ocr_languages_checked().unwrap_or_default()
+}
+
+/// Returns `true` if `tags` contains a recognizer matching `lang` by primary BCP-47 subtag
+/// (e.g. `en-GB` satisfies `GameLanguage::En`, `ru-RU` satisfies `GameLanguage::Ru`).
+#[must_use]
+pub fn ocr_language_available(tags: &[String], lang: GameLanguage) -> bool {
+    let Some(bcp47) = lang.bcp47_tag() else {
+        return !tags.is_empty();
+    };
+    let primary = bcp47.split('-').next().unwrap_or(bcp47);
+    tags.iter().any(|tag| {
+        let sub = tag.split('-').next().unwrap_or(tag);
+        sub.eq_ignore_ascii_case(primary)
+    })
 }
 
 /// Handle to a native `WinRT` `Windows.Media.Ocr.OcrEngine` configured for a [`GameLanguage`].
@@ -1894,20 +1918,31 @@ mod win_impl {
         }
     }
 
-    pub(super) fn available_ocr_languages() -> Vec<String> {
+    pub(super) fn available_ocr_languages_checked() -> Result<Vec<String>, String> {
         with_mta(|| {
             let langs = OcrEngine::AvailableRecognizerLanguages().map_err(|e| {
                 OverlayVisionError::OcrFailed(format!("AvailableRecognizerLanguages: {e}"))
             })?;
-            let mut out = Vec::new();
-            for lang in langs {
-                if let Ok(tag) = lang.LanguageTag() {
-                    out.push(tag.to_string_lossy());
-                }
+            let count = langs.Size().map_err(|e| {
+                OverlayVisionError::OcrFailed(format!("failed to read OCR language count: {e}"))
+            })?;
+            let mut out = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let lang = langs.GetAt(idx).map_err(|e| {
+                    OverlayVisionError::OcrFailed(format!(
+                        "failed to read OCR language at index {idx}: {e}"
+                    ))
+                })?;
+                let tag = lang.LanguageTag().map_err(|e| {
+                    OverlayVisionError::OcrFailed(format!(
+                        "failed to read OCR language tag at index {idx}: {e}"
+                    ))
+                })?;
+                out.push(tag.to_string_lossy());
             }
             Ok(out)
         })
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())
     }
 
     pub(super) fn resolve_language_tag(
@@ -2556,14 +2591,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ocr_language_available_matches_primary_subtag() {
+        let tags = vec!["en-GB".to_owned(), "de-DE".to_owned()];
+        assert!(ocr_language_available(&tags, GameLanguage::En));
+        assert!(!ocr_language_available(&tags, GameLanguage::Ru));
+        assert!(ocr_language_available(&tags, GameLanguage::Auto));
+        assert!(!ocr_language_available(&[], GameLanguage::Auto));
+
+        let with_ru = vec!["en-US".to_owned(), "ru-RU".to_owned()];
+        assert!(ocr_language_available(&with_ru, GameLanguage::En));
+        assert!(ocr_language_available(&with_ru, GameLanguage::Ru));
+    }
+
     #[cfg(windows)]
     #[test]
     fn winrt_ocr_lists_languages_and_initializes_auto_engine() {
-        let langs = available_ocr_languages();
+        let langs = available_ocr_languages_checked().expect("WinRT OCR language enumeration");
         assert!(
             !langs.is_empty(),
             "expected at least one installed Windows OCR language pack"
         );
+        assert_eq!(available_ocr_languages(), langs);
         let engine = OcrEngineHandle::new(GameLanguage::Auto).expect("auto OCR engine");
         assert_ne!(engine.resolved_tag(), "");
     }

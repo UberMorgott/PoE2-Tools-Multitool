@@ -2,6 +2,7 @@ pub mod catalog_bridge;
 pub mod disk_cache;
 pub mod error;
 pub mod hotkey;
+pub mod ocr_install;
 pub mod overlay;
 pub mod overlay_modules;
 pub mod overlay_runtime;

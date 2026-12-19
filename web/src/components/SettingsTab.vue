@@ -6,6 +6,8 @@ import type {
   DisplayCurrency,
   HotkeySlotKey,
   LeagueOption,
+  OcrPackLang,
+  OcrStatusResponse,
   StackModifier,
 } from '../types';
 import { DEFAULT_HOTKEY_BINDINGS, useSettings } from '../useSettings';
@@ -81,6 +83,11 @@ const LANGUAGE_OPTIONS: ReadonlyArray<{ value: AppLanguage; label: string }> = [
   { value: 'en', label: 'English' },
 ];
 
+const OCR_PACK_ROWS: ReadonlyArray<{ lang: OcrPackLang; tag: string; label: string }> = [
+  { lang: 'ru', tag: 'ru-RU', label: 'Русский (ru-RU)' },
+  { lang: 'en', tag: 'en-US', label: 'English (en-US)' },
+];
+
 const STACK_MODIFIER_OPTIONS: ReadonlyArray<{ value: StackModifier; label: string }> = [
   { value: 'shift', label: 'Shift' },
   { value: 'ctrl', label: 'Ctrl' },
@@ -136,9 +143,18 @@ const updateInstalling = ref(false);
 const updateRestarting = ref(false);
 const updateLocalError = ref('');
 
+const ocrStatus = ref<OcrStatusResponse | null>(null);
+const ocrSubmittingLang = ref<OcrPackLang | null>(null);
+const ocrOpeningSettings = ref(false);
+const ocrLocalError = ref('');
+
 let minDisplayCommitInFlight = false;
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
 let updateFetchInFlight = false;
+let ocrPollTimer: ReturnType<typeof setInterval> | null = null;
+let ocrFetchSeq = 0;
+let ocrStatusSeq = 0;
+let ocrDisposed = false;
 
 watch(
   () => settings.value.overlay.min_display_ex,
@@ -811,6 +827,118 @@ async function handleInstallUpdate(): Promise<void> {
   }
 }
 
+const activeOcrInstallLang = computed<OcrPackLang | null>(
+  () => ocrStatus.value?.installing ?? ocrSubmittingLang.value,
+);
+
+const activeOcrInstallTag = computed<string>(() =>
+  activeOcrInstallLang.value === 'ru' ? 'ru-RU' : 'en-US',
+);
+
+const ocrBusy = computed(() => activeOcrInstallLang.value !== null);
+
+function isOcrPackInstalled(lang: OcrPackLang): boolean {
+  if (!ocrStatus.value) return false;
+  return lang === 'ru' ? ocrStatus.value.ru_installed : ocrStatus.value.en_installed;
+}
+
+function stopOcrPolling(): void {
+  if (ocrPollTimer !== null) {
+    clearInterval(ocrPollTimer);
+    ocrPollTimer = null;
+  }
+}
+
+function syncOcrPolling(): void {
+  if (ocrDisposed) {
+    stopOcrPolling();
+    return;
+  }
+  const inProgress = Boolean(ocrStatus.value?.installing);
+  if (inProgress && props.active !== false) {
+    if (ocrPollTimer === null) {
+      ocrPollTimer = setInterval(() => {
+        void refreshOcrStatus();
+      }, 2000);
+    }
+  } else {
+    stopOcrPolling();
+  }
+}
+
+async function refreshOcrStatus(): Promise<void> {
+  if (ocrDisposed || ocrSubmittingLang.value !== null) return;
+  if (ocrFetchSeq !== 0 && ocrFetchSeq === ocrStatusSeq) return;
+  const seq = ++ocrStatusSeq;
+  ocrFetchSeq = seq;
+  const hadStatus = ocrStatus.value !== null;
+  try {
+    const next = await api.getOcrStatus();
+    if (ocrDisposed || seq !== ocrStatusSeq) return;
+    ocrStatus.value = next;
+    if (!hadStatus) {
+      ocrLocalError.value = '';
+    }
+  } catch (err) {
+    if (ocrDisposed || seq !== ocrStatusSeq) return;
+    if (!ocrStatus.value) {
+      ocrLocalError.value = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    if (ocrFetchSeq === seq) {
+      ocrFetchSeq = 0;
+    }
+    if (!ocrDisposed && seq === ocrStatusSeq) {
+      syncOcrPolling();
+    }
+  }
+}
+
+async function handleInstallOcrPack(lang: OcrPackLang): Promise<void> {
+  if (ocrDisposed || ocrBusy.value) return;
+  const seq = ++ocrStatusSeq;
+  ocrSubmittingLang.value = lang;
+  ocrLocalError.value = '';
+  try {
+    const next = await api.installOcrPack(lang);
+    if (ocrDisposed || seq !== ocrStatusSeq) return;
+    ocrStatus.value = next;
+  } catch (err) {
+    if (ocrDisposed || seq !== ocrStatusSeq) return;
+    if (ocrSubmittingLang.value === lang) {
+      ocrSubmittingLang.value = null;
+    }
+    ocrLocalError.value = err instanceof Error ? err.message : String(err);
+    void refreshOcrStatus();
+  } finally {
+    if (ocrSubmittingLang.value === lang) {
+      ocrSubmittingLang.value = null;
+    }
+    if (!ocrDisposed && seq === ocrStatusSeq) {
+      syncOcrPolling();
+    }
+  }
+}
+
+async function handleOpenWindowsLanguageSettings(): Promise<void> {
+  if (ocrOpeningSettings.value) return;
+  ocrOpeningSettings.value = true;
+  ocrLocalError.value = '';
+  try {
+    await api.openWindowsLanguageSettings();
+  } catch (err) {
+    ocrLocalError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    ocrOpeningSettings.value = false;
+  }
+}
+
+function onWindowFocusRefreshOcr(): void {
+  if (props.active !== false) {
+    void refreshOcrStatus();
+  }
+}
+
 watch(
   () => [updateStatus.value.checking, updateStatus.value.installing] as const,
   () => {
@@ -824,21 +952,28 @@ watch(
     if (isActive === false) {
       stopCapture();
       stopUpdatePolling();
+      stopOcrPolling();
     } else {
       void refreshUpdateStatus();
+      void refreshOcrStatus();
     }
   },
 );
 
 onMounted(() => {
+  window.addEventListener('focus', onWindowFocusRefreshOcr);
   if (props.active !== false) {
     void refreshUpdateStatus();
+    void refreshOcrStatus();
   }
 });
 
 onUnmounted(() => {
+  ocrDisposed = true;
+  window.removeEventListener('focus', onWindowFocusRefreshOcr);
   stopCapture();
   stopUpdatePolling();
+  stopOcrPolling();
 });
 </script>
 
@@ -966,6 +1101,82 @@ onUnmounted(() => {
               <p class="settings-hint">
                 Язык клиента Path of Exile 2 для распознавания текста в OCR оверлея (Expedition и Essence).
               </p>
+
+              <div class="ocr-packs-box" aria-label="Языковые пакеты Windows OCR">
+                <div class="ocr-packs-header">
+                  <span class="ocr-packs-title">Пакеты Windows OCR</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    :disabled="ocrOpeningSettings"
+                    @click="handleOpenWindowsLanguageSettings"
+                  >
+                    Параметры языка Windows
+                  </button>
+                </div>
+
+                <div class="ocr-packs-list">
+                  <div v-for="pack in OCR_PACK_ROWS" :key="pack.lang" class="ocr-pack-row">
+                    <span class="ocr-pack-name">{{ pack.label }}</span>
+                    <div class="ocr-pack-actions">
+                      <span
+                        v-if="ocrStatus && isOcrPackInstalled(pack.lang)"
+                        class="badge badge-ok"
+                      >
+                        ✓ Доступен
+                      </span>
+                      <template v-else-if="ocrStatus">
+                        <span class="badge badge-warn">Не установлен</span>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="ocrBusy"
+                          @click="handleInstallOcrPack(pack.lang)"
+                        >
+                          {{
+                            activeOcrInstallLang === pack.lang
+                              ? 'Установка…'
+                              : 'Установить OCR'
+                          }}
+                        </button>
+                      </template>
+                      <span v-else class="badge badge-neutral">Проверка…</span>
+                    </div>
+                  </div>
+                </div>
+
+                <p v-if="ocrBusy" class="hotkey-capture-hint" role="status" aria-live="polite">
+                  Устанавливается {{ activeOcrInstallTag }}… (подтвердите UAC и дождитесь DISM)
+                </p>
+                <p
+                  v-else-if="ocrStatus && (!ocrStatus.ru_installed || !ocrStatus.en_installed)"
+                  class="settings-hint"
+                >
+                  Потребуются права администратора (UAC).
+                </p>
+
+                <p
+                  v-if="ocrStatus?.restart_required"
+                  class="hotkey-capture-hint"
+                  role="status"
+                >
+                  Пакет установлен, требуется перезагрузка Windows.
+                </p>
+                <p
+                  v-if="ocrStatus?.app_restart_recommended"
+                  class="hotkey-capture-hint"
+                  role="status"
+                >
+                  Пакет установлен, но Windows ещё не обновила список OCR в текущем процессе.
+                  Перезапустите приложение.
+                </p>
+                <p v-if="ocrStatus?.probe_error" class="hotkey-error" role="alert">
+                  Ошибка проверки Windows OCR: {{ ocrStatus.probe_error }}
+                </p>
+                <p v-if="ocrStatus?.error || ocrLocalError" class="hotkey-error" role="alert">
+                  {{ ocrStatus?.error || ocrLocalError }}
+                </p>
+              </div>
             </div>
           </div>
         </section>
@@ -1948,6 +2159,56 @@ onUnmounted(() => {
 .settings-repo-input {
   flex: 1;
   min-width: 0;
+}
+
+.ocr-packs-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(107, 84, 53, 0.55);
+  background: rgba(18, 14, 11, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ocr-packs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ocr-packs-title {
+  color: var(--text-gold);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.ocr-packs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ocr-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ocr-pack-name {
+  font-size: 0.82rem;
+  color: #e4d8c4;
+}
+
+.ocr-pack-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {

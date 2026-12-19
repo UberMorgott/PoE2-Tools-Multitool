@@ -2004,7 +2004,7 @@ pub(crate) enum SlotMatchOutcome {
 
 /// Minimum pairwise `gray_ncc` on mask intersection for two `1x1` Omen templates to be recorded
 /// as direct shape doppelgängers (no transitive closure).
-const OMEN_DOPPELGANGER_MIN_GRAY_NCC: f32 = 0.85;
+const OMEN_DOPPELGANGER_MIN_GRAY_NCC: f32 = 0.80;
 /// Minimum shared mask pixels between two Omen templates to evaluate doppelgänger similarity.
 const OMEN_MIN_MASK_INTERSECTION: usize = 24;
 /// Minimum chroma (`max(R,G,B) - min(R,G,B)`) on at least one template for a distinguishing pixel.

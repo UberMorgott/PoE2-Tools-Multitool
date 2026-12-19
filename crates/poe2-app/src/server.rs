@@ -60,6 +60,10 @@ use crate::hotkey::{
     HotkeyBindError, HotkeyBridge, HotkeyCommand, HotkeyRuntime, HotkeyRuntimeMode,
     HotkeySettingsResponse, HotkeySlot, HotkeySpec, PrepareOutcome,
 };
+use crate::ocr_install::{
+    OcrInstallState, OcrPackLang, OcrStatusResponse, build_ocr_status,
+    open_windows_language_settings, start_ocr_install,
+};
 use crate::overlay_runtime::OverlayRuntime;
 use crate::portable::{
     constant_time_eq, detect_steam_poe2_dir, list_extracted_assets, list_extracted_ui_assets,
@@ -266,6 +270,7 @@ pub struct AppState {
     wallet_icon_lib: Mutex<Option<(String, Arc<IconLibrary>)>>,
     pub(crate) disk_cache: Arc<crate::disk_cache::DiskCacheManager>,
     pub overlay_runtime: Arc<OverlayRuntime>,
+    ocr_install_state: Arc<RwLock<OcrInstallState>>,
     update_status: RwLock<UpdateStatus>,
     update_lock: tokio::sync::Mutex<()>,
     update_repo_epoch: AtomicU64,
@@ -435,6 +440,7 @@ impl AppState {
             wallet_icon_lib: Mutex::new(None),
             disk_cache: Arc::new(crate::disk_cache::DiskCacheManager::new()),
             overlay_runtime,
+            ocr_install_state: Arc::new(RwLock::new(OcrInstallState::default())),
             update_status: RwLock::new(UpdateStatus::default()),
             update_lock: tokio::sync::Mutex::new(()),
             update_repo_epoch: AtomicU64::new(0),
@@ -2393,6 +2399,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_get_hotkey).put(handle_put_hotkey),
         )
         .route("/settings/hotkey-capture", post(handle_hotkey_capture))
+        .route("/ocr/status", get(handle_ocr_status))
+        .route("/ocr/install", post(handle_ocr_install))
+        .route("/ocr/open-settings", post(handle_ocr_open_settings))
         .route("/updates/status", get(handle_updates_status))
         .route("/updates/check", post(handle_updates_check))
         .route("/updates/install", post(handle_updates_install))
@@ -2883,6 +2892,44 @@ async fn handle_hotkey_capture(
 ) -> Result<Json<HotkeyCaptureRequest>, AppError> {
     state.set_hotkey_capture_pause(req.active).await?;
     Ok(Json(req))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OcrInstallRequest {
+    language: OcrPackLang,
+}
+
+async fn handle_ocr_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<OcrStatusResponse>, AppError> {
+    let lock = Arc::clone(&state.ocr_install_state);
+    let status = tokio::task::spawn_blocking(move || build_ocr_status(&lock))
+        .await
+        .map_err(|e| AppError::Internal(format!("OCR status task panicked: {e}")))?;
+    Ok(Json(status))
+}
+
+async fn handle_ocr_install(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OcrInstallRequest>,
+) -> Result<(StatusCode, Json<OcrStatusResponse>), AppError> {
+    let lock = Arc::clone(&state.ocr_install_state);
+    let overlay_runtime = Arc::clone(&state.overlay_runtime);
+    let lang = req.language;
+    let status =
+        tokio::task::spawn_blocking(move || start_ocr_install(&lock, overlay_runtime, lang))
+            .await
+            .map_err(|e| AppError::Internal(format!("OCR install starter panicked: {e}")))??;
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn handle_ocr_open_settings() -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    tokio::task::spawn_blocking(open_windows_language_settings)
+        .await
+        .map_err(|e| AppError::Internal(format!("open language settings task panicked: {e}")))?
+        .map_err(AppError::Internal)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "ok": true }))))
 }
 
 async fn handle_updates_status(State(state): State<Arc<AppState>>) -> Json<UpdateStatus> {
@@ -8825,6 +8872,97 @@ mod trade_preview_tests {
         assert!(!running.state.update_status().installing);
 
         drop(held_lock);
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn ocr_routes_enforce_auth_strict_schema_and_concurrency_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_ocr_routes_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let base = format!("http://{}", running.addr);
+        let token = running.token.clone();
+        let client = reqwest::Client::new();
+
+        // 1. Auth middleware guards /api/ocr/status.
+        let unauth = client
+            .get(format!("{base}/api/ocr/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. GET /api/ocr/status returns expected OcrStatusResponse shape.
+        let status_resp: OcrStatusResponse = client
+            .get(format!("{base}/api/ocr/status"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.installing, None);
+        assert!(!status_resp.restart_required);
+        assert!(!status_resp.app_restart_recommended);
+        assert_eq!(status_resp.error, None);
+
+        // 3. POST /api/ocr/install rejects bogus language and unknown fields (422).
+        for bad_body in [
+            serde_json::json!({ "language": "de" }),
+            serde_json::json!({ "language": "ru", "extra": 1 }),
+            serde_json::json!({}),
+        ] {
+            let resp = client
+                .post(format!("{base}/api/ocr/install"))
+                .header("X-Session-Token", &token)
+                .json(&bad_body)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp.status().as_u16(), 400 | 422),
+                "expected 400/422 for {bad_body}, got {}",
+                resp.status()
+            );
+        }
+
+        // 4. Concurrent install guard returns 409 Conflict without spawning DISM.
+        {
+            let mut st = running.state.ocr_install_state.write().unwrap();
+            st.installing = Some(OcrPackLang::Ru);
+        }
+        let conflict = client
+            .post(format!("{base}/api/ocr/install"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "language": "en" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status().as_u16(), 409);
+
+        let status_busy: OcrStatusResponse = client
+            .get(format!("{base}/api/ocr/status"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_busy.installing, Some(OcrPackLang::Ru));
+
         running.state.request_shutdown();
         let _ = running.join_handle.await;
         let _ = std::fs::remove_dir_all(&dir);

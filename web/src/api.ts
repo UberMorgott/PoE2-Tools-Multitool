@@ -13,6 +13,8 @@ import type {
   ItemClassSummaryDto,
   MarketLeaguesResponse,
   ModLangMode,
+  OcrPackLang,
+  OcrStatusResponse,
   PatchHistoryProgressRequest,
   PutSessionRequest,
   SavedGoal,
@@ -237,6 +239,16 @@ export const api = {
     apiFetch<{ active: boolean }>('/api/settings/hotkey-capture', {
       method: 'POST',
       body: JSON.stringify({ active }),
+    }),
+  getOcrStatus: () => apiFetch<OcrStatusResponse>('/api/ocr/status'),
+  installOcrPack: (language: OcrPackLang) =>
+    apiFetch<OcrStatusResponse>('/api/ocr/install', {
+      method: 'POST',
+      body: JSON.stringify({ language }),
+    }),
+  openWindowsLanguageSettings: () =>
+    apiFetch<{ ok: boolean }>('/api/ocr/open-settings', {
+      method: 'POST',
     }),
   getUpdateStatus: () => apiFetch<UpdateStatus>('/api/updates/status'),
   checkUpdates: () =>

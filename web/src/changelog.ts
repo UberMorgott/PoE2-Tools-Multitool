@@ -6,6 +6,15 @@ export interface Release {
 
 export const changelog: readonly Release[] = [
   {
+    version: '0.1.6',
+    date: '2026-12-19',
+    changes: [
+      'Встроенная установка языковых пакетов Windows OCR (ru-RU / en-US) прямо под переключателем языка в Настройках через системный DISM (UAC), со сбросом кэша OCR без перезапуска',
+      'Понижен порог связывания двойников Знамений (Omen) в Ритуале (0.85 → 0.80) для корректного показа диапазонов вместо «?»',
+      'Ускорен релизный CI на GitHub Actions для стабильной публикации портативного Hinekora.exe (strip + UPX)',
+    ],
+  },
+  {
     version: '0.1.5',
     date: '2026-12-19',
     changes: [

@@ -144,6 +144,13 @@ impl OverlayRuntime {
         Arc::clone(&self.icon_bank)
     }
 
+    /// Clears cached `WinRT` OCR handles across overlay modules so newly installed Windows OCR
+    /// language packs take effect immediately.
+    pub fn invalidate_ocr_cache(&self) {
+        self.expedition.clear_ocr_cache();
+        self.essence.clear_ocr_cache();
+    }
+
     /// Enables automatic background network refreshes on startup and `PATCH /api/settings` league
     /// switches (disabled in headless unit tests so tests never perform live HTTP calls).
     pub fn enable_auto_refresh(&self) {
