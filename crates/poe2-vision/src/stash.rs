@@ -1,0 +1,3018 @@
+//! Any-Tab Stash, Quad Stash, Inventory, Merchant/Trade, and Specialty Tab panel detector,
+//! parallel zero-noise icon matcher, and original-resolution stack OCR pipeline.
+
+use poe2_core::{FrameSnapshot, ItemSlotSize, Rect};
+use rayon::prelude::*;
+
+use crate::game_view::{NormalizedView, crop_rgba, normalize_to_1440};
+use crate::ritual::{
+    ALL_SLOT_SIZES, GridMaps, IconMatchConfig, NOMINAL_CELL_PX_1440, PreparedIcon,
+    PreparedIconBank, SHIFT_PAD, SlotMatchOutcome, SlotTint, VisualConfidence, compute_cell_stats,
+    compute_grid_maps, estimate_empty_reference, frame_px, match_padded_patch_outcome,
+    normalized_template_dims, patch_l1_diff, resample_padded_from_frame, score_seam_line,
+};
+use crate::win_ocr::{StackOcrReading, StackRead, pixel_luma, read_stack_count_detailed};
+
+/// Structural panel category detected on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StashPanelKind {
+    /// Standard 12×12 stash tab (~70.18px pitch at 1440p).
+    RegularStash,
+    /// Quad 24×24 stash tab (~35.09px pitch at 1440p).
+    QuadStash,
+    /// Player 12×5 inventory grid on the right side of the screen.
+    Inventory,
+    /// General rectangular trade, merchant, or vendor grid (`5..=24` × `4..=24`).
+    TradeOrMerchant,
+    /// Irregular specialty tab (Currency, Essence, Delirium, Socketables) composed of framed `1x1` slots.
+    SpecialtyTab,
+}
+
+/// Detected stash, inventory, merchant, or specialty panel in client pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectedPanel {
+    pub kind: StashPanelKind,
+    pub rect_client: Rect,
+    /// Grid column count (`0` for irregular [`StashPanelKind::SpecialtyTab`]).
+    pub cols: u8,
+    /// Grid row count (`0` for irregular [`StashPanelKind::SpecialtyTab`]).
+    pub rows: u8,
+    /// Cell width in client pixels.
+    pub cell_w: f64,
+    /// Cell height in client pixels.
+    pub cell_h: f64,
+}
+
+/// Identification outcome for an accepted stash/inventory slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StashMatchKind {
+    /// Confidently identified single canonical item ID.
+    Single(String),
+    /// Multiple direct Omen shape-doppelgänger canonical IDs when color tie-break could not safely pick one.
+    AmbiguousOmens(Vec<String>),
+}
+
+/// Confirmed high-confidence item detected inside a stash, inventory, merchant, or specialty panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StashSlotMatch {
+    /// Bounding rectangle in original client pixel coordinates.
+    pub rect: Rect,
+    pub panel_kind: StashPanelKind,
+    pub match_kind: StashMatchKind,
+    pub is_stackable: bool,
+    pub is_unique: bool,
+    pub stack: StackOcrReading,
+    pub score: f32,
+    pub runner_up_margin: f32,
+}
+
+/// Aggregate result of [`scan_stash_frame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StashScanResult {
+    pub panels: Vec<DetectedPanel>,
+    pub slots: Vec<StashSlotMatch>,
+}
+
+/// Configuration for [`scan_stash_frame`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StashScanConfig {
+    /// Client-coordinate regions to skip (e.g. an already-detected Ritual Favours grid).
+    pub exclude_rects: Vec<Rect>,
+    /// Template matching thresholds (only [`VisualConfidence::High`] matches are emitted).
+    pub match_config: IconMatchConfig,
+}
+
+/// Whitelist classification for a matched template in [`scan_stash_frame`].
+///
+/// Negative base-art competitors can remain in [`PreparedIconBank`] to suppress false positives
+/// on rare/magic items and then be silently rejected via `allowed: false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StashItemPolicy {
+    pub allowed: bool,
+    pub is_stackable: bool,
+    pub is_unique: bool,
+}
+
+impl StashItemPolicy {
+    /// Allows a stackable currency/consumable item (triggers original-resolution stack OCR).
+    #[must_use]
+    pub const fn allow_stackable() -> Self {
+        Self {
+            allowed: true,
+            is_stackable: true,
+            is_unique: false,
+        }
+    }
+
+    /// Allows a Unique item (skips stack OCR).
+    #[must_use]
+    pub const fn allow_unique() -> Self {
+        Self {
+            allowed: true,
+            is_stackable: false,
+            is_unique: true,
+        }
+    }
+
+    /// Silently rejects a negative/base-art competitor or non-whitelisted item.
+    #[must_use]
+    pub const fn reject() -> Self {
+        Self {
+            allowed: false,
+            is_stackable: false,
+            is_unique: false,
+        }
+    }
+}
+
+/// Default whitelist policy derived directly from [`PreparedIcon`] metadata (`is_stackable || is_unique`).
+#[must_use]
+pub const fn default_stash_item_policy(icon: &PreparedIcon) -> StashItemPolicy {
+    StashItemPolicy {
+        allowed: icon.is_stackable || icon.is_unique,
+        is_stackable: icon.is_stackable,
+        is_unique: icon.is_unique,
+    }
+}
+
+// ============================================================================
+// 1. Structural Multi-Panel Detector (12x12, 24x24 Quad, 12x5 Inv, Merchant, Specialty)
+// ============================================================================
+
+const QUAD_CELL_PX_1440: f64 = NOMINAL_CELL_PX_1440 * 0.5;
+const MIN_GENERAL_COLS: u8 = 5;
+const MAX_GENERAL_COLS: u8 = 24;
+const MIN_GENERAL_ROWS: u8 = 4;
+const MAX_GENERAL_ROWS: u8 = 24;
+
+#[derive(Debug, Clone)]
+struct DetectedPanelInternal {
+    panel: DetectedPanel,
+    ref_origin_x: f64,
+    ref_origin_y: f64,
+    ref_cell_w: f64,
+    ref_cell_h: f64,
+    ref_bounds: Rect,
+    /// Individual framed `1x1` slot rectangles (in 1440p coords) for [`StashPanelKind::SpecialtyTab`].
+    irregular_slots: Vec<Rect>,
+}
+
+impl DetectedPanelInternal {
+    #[inline]
+    fn span_ref_rect(&self, col: u8, row: u8, cols: u8, rows: u8) -> Rect {
+        let x0 = (self.ref_origin_x + f64::from(col) * self.ref_cell_w)
+            .round()
+            .max(0.0) as u32;
+        let y0 = (self.ref_origin_y + f64::from(row) * self.ref_cell_h)
+            .round()
+            .max(0.0) as u32;
+        let x1 = (self.ref_origin_x + f64::from(col.saturating_add(cols)) * self.ref_cell_w)
+            .round()
+            .max(0.0) as u32;
+        let y1 = (self.ref_origin_y + f64::from(row.saturating_add(rows)) * self.ref_cell_h)
+            .round()
+            .max(0.0) as u32;
+        Rect {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0).max(1),
+            height: y1.saturating_sub(y0).max(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GridScore {
+    score: f64,
+    contrast_ratio: f64,
+    v_active: usize,
+    h_active: usize,
+}
+
+#[inline]
+fn rect_intersection_area(a: Rect, b: Rect) -> u64 {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
+    let y1 =
+        a.y.saturating_add(a.height)
+            .min(b.y.saturating_add(b.height));
+    if x1 <= x0 || y1 <= y0 {
+        0
+    } else {
+        u64::from(x1 - x0) * u64::from(y1 - y0)
+    }
+}
+
+#[inline]
+fn rects_overlap_significantly(a: Rect, b: Rect) -> bool {
+    let inter = rect_intersection_area(a, b);
+    if inter == 0 {
+        return false;
+    }
+    let area_a = u64::from(a.width) * u64::from(a.height);
+    let area_b = u64::from(b.width) * u64::from(b.height);
+    let min_area = area_a.min(area_b).max(1);
+    inter * 5 >= min_area
+}
+
+#[inline]
+fn overlaps_any(rect: Rect, blocked: &[Rect]) -> bool {
+    blocked
+        .iter()
+        .any(|&b| rects_overlap_significantly(rect, b))
+}
+
+#[inline]
+fn make_ref_rect(ox: f64, oy: f64, cols: u8, rows: u8, cell_w: f64, cell_h: f64) -> Rect {
+    Rect {
+        x: ox.round().max(0.0) as u32,
+        y: oy.round().max(0.0) as u32,
+        width: (cell_w * f64::from(cols)).round().max(1.0) as u32,
+        height: (cell_h * f64::from(rows)).round().max(1.0) as u32,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn score_regular_grid(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    cols: u8,
+    rows: u8,
+    cell_w: f64,
+    cell_h: f64,
+    slack: usize,
+) -> Option<GridScore> {
+    let grid_w = (cell_w * f64::from(cols)).round() as usize;
+    let grid_h = (cell_h * f64::from(rows)).round() as usize;
+    let x0 = ox.round().max(0.0) as usize;
+    let y0 = oy.round().max(0.0) as usize;
+    let x1 = x0 + grid_w;
+    let y1 = y0 + grid_h;
+    if grid_w < 64
+        || grid_h < 64
+        || x1 + slack >= maps.w
+        || y1 + slack >= maps.h
+        || x0 < slack
+        || y0 < slack
+    {
+        return None;
+    }
+
+    let grid_dark = maps.dark_frac(x0, y0, x1, y1);
+    if grid_dark < 0.10 {
+        return None;
+    }
+
+    let active_thresh = if cell_w < 44.0 || cell_h < 44.0 {
+        1.15
+    } else {
+        1.40
+    };
+
+    let mut v_on = 0.0f64;
+    let mut v_active = 0usize;
+    for k in 0..=usize::from(cols) {
+        let lx = (ox + (k as f64) * cell_w).round() as usize;
+        let mut best = 0u32;
+        for dx in lx.saturating_sub(slack)..=(lx + slack).min(maps.w - 1) {
+            best = best.max(maps.v_seg(dx, y0, y1));
+        }
+        let per_px = f64::from(best) / (grid_h as f64);
+        if per_px >= active_thresh {
+            v_active += 1;
+        }
+        let weight = if k == 0 || k == usize::from(cols) {
+            0.75
+        } else {
+            1.0
+        };
+        v_on += per_px * weight;
+    }
+
+    let mut h_on = 0.0f64;
+    let mut h_active = 0usize;
+    let mut best_ly = Vec::with_capacity(usize::from(rows) + 1);
+    for k in 0..=usize::from(rows) {
+        let ly = (oy + (k as f64) * cell_h).round() as usize;
+        let mut best = 0u32;
+        let mut peak_row = ly;
+        for dy in ly.saturating_sub(slack)..=(ly + slack).min(maps.h - 1) {
+            let seg = maps.h_seg(dy, x0, x1);
+            if seg > best {
+                best = seg;
+                peak_row = dy;
+            }
+        }
+        best_ly.push(peak_row);
+        let per_px = f64::from(best) / (grid_w as f64);
+        if per_px >= active_thresh {
+            h_active += 1;
+        }
+        let weight = if k == 0 || k == usize::from(rows) {
+            0.75
+        } else {
+            1.0
+        };
+        h_on += per_px * weight;
+    }
+
+    // Verify outer columns contain actual horizontal gridlines (rejects bezel shift) and outer
+    // rows contain actual vertical gridlines (rejects partial overlap with taller non-grid UI).
+    let col0_x1 = ((ox + cell_w).round() as usize).min(x1);
+    let col_last_x0 = ((ox + f64::from(cols - 1) * cell_w).round() as usize).max(x0);
+    let col0_h = mean_h_across_rows(maps, &best_ly, x0, col0_x1);
+    let col_last_h = mean_h_across_rows(maps, &best_ly, col_last_x0, x1);
+    if col0_h.min(col_last_h) < 1.8 {
+        return None;
+    }
+
+    let row0_y1 = ((oy + cell_h).round() as usize).min(y1);
+    let row_last_y0 = ((oy + f64::from(rows - 1) * cell_h).round() as usize).max(y0);
+    let min_v_row_lines = ((usize::from(cols.saturating_sub(1)) * 4).div_ceil(10)).max(2);
+    let band_slack = slack.max(1);
+    if count_active_v_in_band(
+        maps,
+        ox,
+        cols,
+        cell_w,
+        y0,
+        row0_y1,
+        band_slack,
+        active_thresh,
+    ) < min_v_row_lines
+        || count_active_v_in_band(
+            maps,
+            ox,
+            cols,
+            cell_w,
+            row_last_y0,
+            y1,
+            band_slack,
+            active_thresh,
+        ) < min_v_row_lines
+    {
+        return None;
+    }
+
+    let mut v_off = 0.0f64;
+    for k in 0..usize::from(cols) {
+        let mx = (ox + ((k as f64) + 0.5) * cell_w).round() as usize;
+        v_off += f64::from(maps.v_seg(mx, y0, y1)) / (grid_h as f64);
+    }
+    let mut h_off = 0.0f64;
+    for k in 0..usize::from(rows) {
+        let my = (oy + ((k as f64) + 0.5) * cell_h).round() as usize;
+        h_off += f64::from(maps.h_seg(my, x0, x1)) / (grid_w as f64);
+    }
+
+    let v_weight_sum = f64::from(cols - 1) + 1.5;
+    let h_weight_sum = f64::from(rows - 1) + 1.5;
+    let mean_on = (v_on + h_on) / (v_weight_sum + h_weight_sum);
+    let mean_off = (v_off + h_off) / f64::from(cols + rows);
+    let contrast_ratio = mean_on / (mean_off + 0.55);
+
+    let periodicity =
+        (v_active as f64 / f64::from(cols + 1)) * (h_active as f64 / f64::from(rows + 1));
+    let score = (mean_on - mean_off * 0.80).max(0.0) * periodicity * (0.55 + 0.45 * grid_dark);
+
+    Some(GridScore {
+        score,
+        contrast_ratio,
+        v_active,
+        h_active,
+    })
+}
+
+#[inline]
+fn mean_h_across_rows(maps: &GridMaps, rows_y: &[usize], cx0: usize, cx1: usize) -> f64 {
+    if cx1 <= cx0 || rows_y.is_empty() {
+        return 0.0;
+    }
+    let cw = (cx1 - cx0) as f64;
+    let sum: f64 = rows_y
+        .iter()
+        .map(|&ly| f64::from(maps.h_seg(ly, cx0, cx1)) / cw)
+        .sum();
+    sum / (rows_y.len() as f64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_active_v_in_band(
+    maps: &GridMaps,
+    ox: f64,
+    cols: u8,
+    cell_w: f64,
+    y0: usize,
+    y1: usize,
+    slack: usize,
+    thresh: f64,
+) -> usize {
+    if y1 <= y0 + 2 {
+        return 0;
+    }
+    let band_h = (y1 - y0) as f64;
+    let mut active = 0usize;
+    for k in 1..usize::from(cols) {
+        let lx = (ox + (k as f64) * cell_w).round() as usize;
+        let mut best = 0u32;
+        for dx in lx.saturating_sub(slack)..=(lx + slack).min(maps.w - 1) {
+            best = best.max(maps.v_seg(dx, y0, y1));
+        }
+        if f64::from(best) / band_h >= thresh {
+            active += 1;
+        }
+    }
+    active
+}
+
+/// Verifies that every single row strip of a candidate grid has internal vertical gridline support,
+/// preventing grids from extending into empty floor, title bars, or non-grid UI panels.
+#[allow(clippy::too_many_arguments)]
+fn all_rows_have_grid_support(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    cols: u8,
+    rows: u8,
+    cell_w: f64,
+    cell_h: f64,
+    thresh: f64,
+) -> bool {
+    let min_active = ((usize::from(cols.saturating_sub(1)) * 4).div_ceil(10)).max(2);
+    for r in 0..usize::from(rows) {
+        let ry0 = (oy + (r as f64) * cell_h).round().max(0.0) as usize;
+        let ry1 = (oy + ((r + 1) as f64) * cell_h)
+            .round()
+            .min((maps.h - 1) as f64) as usize;
+        if count_active_v_in_band(maps, ox, cols, cell_w, ry0, ry1, 1, thresh) < min_active {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether another grid row continues immediately above or below `(ox, oy, cols, rows)`.
+#[allow(clippy::too_many_arguments)]
+fn has_continuing_row(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    cols: u8,
+    rows: u8,
+    cell_w: f64,
+    cell_h: f64,
+    below: bool,
+) -> bool {
+    let slack = 2usize;
+    let x0 = ox.round().max(0.0) as usize;
+    let grid_w = (cell_w * f64::from(cols)).round() as usize;
+    let x1 = x0 + grid_w;
+    if x1 + slack >= maps.w {
+        return false;
+    }
+
+    let (y_edge, y_start, y_end) = if below {
+        let y1 = (oy + f64::from(rows) * cell_h).round() as usize;
+        let y_next = (oy + f64::from(rows + 1) * cell_h).round() as usize;
+        if y_next + slack >= maps.h || y_next <= y1 + 4 {
+            return false;
+        }
+        (y_next, y1, y_next)
+    } else {
+        if oy < cell_h + (slack as f64) {
+            return false;
+        }
+        let y0 = oy.round() as usize;
+        let y_prev = (oy - cell_h).round() as usize;
+        if y0 <= y_prev + 4 {
+            return false;
+        }
+        (y_prev, y_prev, y0)
+    };
+
+    if maps.dark_frac(x0, y_start, x1, y_end) < 0.25 {
+        return false;
+    }
+
+    let mut h_best = 0u32;
+    for dy in y_edge.saturating_sub(slack)..=(y_edge + slack).min(maps.h - 1) {
+        h_best = h_best.max(maps.h_seg(dy, x0, x1));
+    }
+    if f64::from(h_best) / (grid_w.max(1) as f64) < 3.5 {
+        return false;
+    }
+
+    let mut v_active = 0usize;
+    for k in 1..usize::from(cols) {
+        let lx = (ox + (k as f64) * cell_w).round() as usize;
+        let mut best = 0u32;
+        for dx in lx.saturating_sub(slack)..=(lx + slack).min(maps.w - 1) {
+            best = best.max(maps.v_seg(dx, y_start, y_end));
+        }
+        if f64::from(best) / cell_h >= 3.5 {
+            v_active += 1;
+        }
+    }
+    v_active * 2 >= usize::from(cols)
+}
+
+/// Checks whether a candidate `~842x842` stash square is a 24×24 Quad Stash vs 12×12 Regular Stash
+/// by comparing internal even-line, odd-line, and quarter-cell ridge periodicity.
+#[allow(clippy::similar_names)]
+fn classify_12_vs_24_periodicity(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    total_w: f64,
+    total_h: f64,
+) -> Option<StashPanelKind> {
+    let x0 = ox.round().max(0.0) as usize;
+    let y0 = oy.round().max(0.0) as usize;
+    let gw = total_w.round() as usize;
+    let gh = total_h.round() as usize;
+    let x1 = x0 + gw;
+    let y1 = y0 + gh;
+    if x0 < 2 || y0 < 2 || x1 + 2 >= maps.w || y1 + 2 >= maps.h {
+        return None;
+    }
+
+    let cw24 = total_w / 24.0;
+    let ch24 = total_h / 24.0;
+    let slack = 1usize;
+
+    let mut even_sum = 0.0f64;
+    let mut odd_sum = 0.0f64;
+    let mut odd_v_active = 0usize;
+    let mut odd_h_active = 0usize;
+
+    for k in 0..=24usize {
+        let lx = (ox + (k as f64) * cw24).round() as usize;
+        let mut best_v = 0u32;
+        for dx in lx.saturating_sub(slack)..=(lx + slack).min(maps.w - 1) {
+            best_v = best_v.max(maps.v_seg(dx, y0, y1));
+        }
+        let v_per_px = f64::from(best_v) / (gh as f64);
+
+        let ly = (oy + (k as f64) * ch24).round() as usize;
+        let mut best_h = 0u32;
+        for dy in ly.saturating_sub(slack)..=(ly + slack).min(maps.h - 1) {
+            best_h = best_h.max(maps.h_seg(dy, x0, x1));
+        }
+        let h_per_px = f64::from(best_h) / (gw as f64);
+
+        if k % 2 == 0 {
+            even_sum += v_per_px + h_per_px;
+        } else {
+            odd_sum += v_per_px + h_per_px;
+            if v_per_px >= 1.15 {
+                odd_v_active += 1;
+            }
+            if h_per_px >= 1.15 {
+                odd_h_active += 1;
+            }
+        }
+    }
+
+    let mut qtr_sum = 0.0f64;
+    for k in 0..24usize {
+        let mx = (ox + ((k as f64) + 0.5) * cw24).round() as usize;
+        let my = (oy + ((k as f64) + 0.5) * ch24).round() as usize;
+        qtr_sum += f64::from(maps.v_seg(mx, y0, y1)) / (gh as f64);
+        qtr_sum += f64::from(maps.h_seg(my, x0, x1)) / (gw as f64);
+    }
+
+    let even_mean = even_sum / 26.0;
+    let odd_mean = odd_sum / 24.0;
+    let qtr_mean = qtr_sum / 48.0;
+
+    if odd_mean >= 0.45 * even_mean
+        && odd_mean >= 1.55 * (qtr_mean + 0.35)
+        && odd_v_active >= 7
+        && odd_h_active >= 7
+    {
+        Some(StashPanelKind::QuadStash)
+    } else if even_mean >= 1.65 * (odd_mean + 0.35) {
+        Some(StashPanelKind::RegularStash)
+    } else {
+        None
+    }
+}
+
+/// Refines origin and cell pitch for a `(cols, rows)` regular grid around coarse seed `(sx, sy)`.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+fn refine_regular_grid(
+    maps: &GridMaps,
+    sx: usize,
+    sy: usize,
+    cols: u8,
+    rows: u8,
+    nom_pitch: f64,
+    x_min: usize,
+    x_max: usize,
+    y_min: usize,
+    y_max: usize,
+) -> Option<(f64, f64, f64, f64, GridScore)> {
+    let mut local_x = sx as f64;
+    let mut local_y = sy as f64;
+    let mut local_best = -1.0f64;
+
+    let x_lo = sx.saturating_sub(8).max(x_min);
+    let x_hi = (sx + 8).min(x_max);
+    let y_lo = sy.saturating_sub(8).max(y_min);
+    let y_hi = (sy + 8).min(y_max);
+
+    for ry in y_lo..=y_hi {
+        for rx in x_lo..=x_hi {
+            if let Some(gs) = score_regular_grid(
+                maps, rx as f64, ry as f64, cols, rows, nom_pitch, nom_pitch, 1,
+            ) && gs.score > local_best
+            {
+                local_best = gs.score;
+                local_x = rx as f64;
+                local_y = ry as f64;
+            }
+        }
+    }
+    if local_best <= 0.0 {
+        return None;
+    }
+
+    // Joint 2D ±2px origin snap at 0px slack so a 1px Stage-1 tie in Y cannot block X refinement
+    // on sharp 1px gridlines (and vice versa).
+    let mut best_gs: Option<GridScore> = None;
+    let mut best_ox = local_x;
+    let mut best_oy = local_y;
+    let mut best_cw = nom_pitch;
+    let mut best_ch = nom_pitch;
+
+    for dy in -2..=2 {
+        let oy = local_y + f64::from(dy);
+        for dx in -2..=2 {
+            let ox = local_x + f64::from(dx);
+            if let Some(gs) = score_regular_grid(maps, ox, oy, cols, rows, nom_pitch, nom_pitch, 0)
+                && best_gs.is_none_or(|cur| gs.score > cur.score)
+            {
+                best_gs = Some(gs);
+                best_ox = ox;
+                best_oy = oy;
+            }
+        }
+    }
+    let snapped_x = best_ox;
+    let snapped_y = best_oy;
+
+    let step = if nom_pitch < 45.0 { 0.1 } else { 0.2 };
+    for ci in -8..=8 {
+        let cw = nom_pitch + f64::from(ci) * step;
+        for oi in -2..=2 {
+            let ox = snapped_x + f64::from(oi);
+            if let Some(gs) = score_regular_grid(maps, ox, best_oy, cols, rows, cw, best_ch, 0)
+                && best_gs.is_none_or(|cur| gs.score > cur.score)
+            {
+                best_gs = Some(gs);
+                best_ox = ox;
+                best_cw = cw;
+            }
+        }
+    }
+    for ci in -8..=8 {
+        let ch = nom_pitch + f64::from(ci) * step;
+        for oi in -2..=2 {
+            let oy = snapped_y + f64::from(oi);
+            if let Some(gs) = score_regular_grid(maps, best_ox, oy, cols, rows, best_cw, ch, 0)
+                && best_gs.is_none_or(|cur| gs.score > cur.score)
+            {
+                best_gs = Some(gs);
+                best_oy = oy;
+                best_ch = ch;
+            }
+        }
+    }
+
+    best_gs.map(|gs| (best_ox, best_oy, best_cw, best_ch, gs))
+}
+
+fn collect_non_overlapping_seeds(
+    mut peaks: Vec<(f64, usize, usize)>,
+    min_dist: usize,
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    peaks.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seeds: Vec<(usize, usize)> = Vec::new();
+    for &(_, px, py) in &peaks {
+        if seeds
+            .iter()
+            .all(|&(sx, sy)| sx.abs_diff(px) > min_dist || sy.abs_diff(py) > min_dist)
+        {
+            seeds.push((px, py));
+            if seeds.len() >= limit {
+                break;
+            }
+        }
+    }
+    seeds
+}
+
+/// Detects canonical 12×12 Regular Stash and 24×24 Quad Stash panels, strictly disambiguated
+/// by internal even/odd/quarter gridline periodicity.
+#[allow(clippy::too_many_lines)]
+fn detect_stash_12_or_24(
+    maps: &GridMaps,
+    view: &NormalizedView,
+    blocked: &[Rect],
+) -> Vec<DetectedPanelInternal> {
+    let nom_box = (NOMINAL_CELL_PX_1440 * 12.0).round() as usize;
+    if maps.w <= nom_box + 8 || maps.h <= nom_box + 8 {
+        return Vec::new();
+    }
+
+    let x_min = 4usize;
+    // PoE 2 Stash / Quad Stash panels sit on the left half of the viewport (never overlapping
+    // the right-side Equipment Paperdoll + Inventory column).
+    let x_max = (maps.w / 2).min(maps.w.saturating_sub(nom_box + 4));
+    let y_min = 60usize.min(maps.h.saturating_sub(nom_box + 4));
+    let y_max = maps.h.saturating_sub(nom_box + 4);
+
+    // Search both 12x12 (~70.18px) and 24x24 (~35.09px) seeds over the ~842x842 outer box.
+    let mut peaks_12 = Vec::new();
+    let mut peaks_24 = Vec::new();
+    let mut y = y_min;
+    while y <= y_max {
+        let mut x = x_min;
+        while x <= x_max {
+            let cand_rect = Rect {
+                x: x as u32,
+                y: y as u32,
+                width: nom_box as u32,
+                height: nom_box as u32,
+            };
+            if !overlaps_any(cand_rect, blocked) {
+                if let Some(gs) = score_regular_grid(
+                    maps,
+                    x as f64,
+                    y as f64,
+                    12,
+                    12,
+                    NOMINAL_CELL_PX_1440,
+                    NOMINAL_CELL_PX_1440,
+                    3,
+                ) && gs.v_active >= 8
+                    && gs.h_active >= 8
+                    && gs.score > 0.6
+                {
+                    peaks_12.push((gs.score, x, y));
+                }
+                if let Some(gs) = score_regular_grid(
+                    maps,
+                    x as f64,
+                    y as f64,
+                    24,
+                    24,
+                    QUAD_CELL_PX_1440,
+                    QUAD_CELL_PX_1440,
+                    3,
+                ) && gs.v_active >= 16
+                    && gs.h_active >= 16
+                    && gs.score > 0.6
+                {
+                    peaks_24.push((gs.score, x, y));
+                }
+            }
+            x += 6;
+        }
+        y += 6;
+    }
+
+    let seeds_24 = collect_non_overlapping_seeds(peaks_24, 60, 3);
+    let seeds_12 = collect_non_overlapping_seeds(peaks_12, 60, 3);
+
+    let mut out: Vec<DetectedPanelInternal> = Vec::new();
+    for (sx, sy) in seeds_24 {
+        if let Some((ox24, oy24, cw24, ch24, gs24)) = refine_regular_grid(
+            maps,
+            sx,
+            sy,
+            24,
+            24,
+            QUAD_CELL_PX_1440,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        ) && gs24.score >= 1.6
+            && gs24.contrast_ratio >= 1.55
+            && gs24.v_active >= 17
+            && gs24.h_active >= 17
+            && all_rows_have_grid_support(maps, ox24, oy24, 24, 24, cw24, ch24, 2.0)
+            && classify_12_vs_24_periodicity(maps, ox24, oy24, cw24 * 24.0, ch24 * 24.0)
+                == Some(StashPanelKind::QuadStash)
+        {
+            let ref_bounds = make_ref_rect(ox24, oy24, 24, 24, cw24, ch24);
+            if !overlaps_any(ref_bounds, blocked)
+                && out
+                    .iter()
+                    .all(|p| !rects_overlap_significantly(p.ref_bounds, ref_bounds))
+            {
+                let rect_client = view.to_client_rect(ref_bounds);
+                out.push(DetectedPanelInternal {
+                    panel: DetectedPanel {
+                        kind: StashPanelKind::QuadStash,
+                        rect_client,
+                        cols: 24,
+                        rows: 24,
+                        cell_w: cw24 * view.scale,
+                        cell_h: ch24 * view.scale,
+                    },
+                    ref_origin_x: ox24,
+                    ref_origin_y: oy24,
+                    ref_cell_w: cw24,
+                    ref_cell_h: ch24,
+                    ref_bounds,
+                    irregular_slots: Vec::new(),
+                });
+            }
+        }
+    }
+
+    for (sx, sy) in seeds_12 {
+        if let Some((ox12, oy12, cw12, ch12, gs12)) = refine_regular_grid(
+            maps,
+            sx,
+            sy,
+            12,
+            12,
+            NOMINAL_CELL_PX_1440,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        ) && gs12.score >= 1.8
+            && gs12.contrast_ratio >= 1.65
+            && gs12.v_active >= 10
+            && gs12.h_active >= 10
+            && all_rows_have_grid_support(maps, ox12, oy12, 12, 12, cw12, ch12, 3.0)
+            && classify_12_vs_24_periodicity(maps, ox12, oy12, cw12 * 12.0, ch12 * 12.0)
+                == Some(StashPanelKind::RegularStash)
+        {
+            let ref_bounds = make_ref_rect(ox12, oy12, 12, 12, cw12, ch12);
+            if !overlaps_any(ref_bounds, blocked)
+                && out
+                    .iter()
+                    .all(|p| !rects_overlap_significantly(p.ref_bounds, ref_bounds))
+            {
+                let rect_client = view.to_client_rect(ref_bounds);
+                out.push(DetectedPanelInternal {
+                    panel: DetectedPanel {
+                        kind: StashPanelKind::RegularStash,
+                        rect_client,
+                        cols: 12,
+                        rows: 12,
+                        cell_w: cw12 * view.scale,
+                        cell_h: ch12 * view.scale,
+                    },
+                    ref_origin_x: ox12,
+                    ref_origin_y: oy12,
+                    ref_cell_w: cw12,
+                    ref_cell_h: ch12,
+                    ref_bounds,
+                    irregular_slots: Vec::new(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Detects the 12×5 player Inventory grid in the right half of a 1440p-normalized frame.
+fn detect_inventory_12x5(
+    maps: &GridMaps,
+    view: &NormalizedView,
+    blocked: &[Rect],
+) -> Option<DetectedPanelInternal> {
+    let nom_w = (NOMINAL_CELL_PX_1440 * 12.0).round() as usize;
+    let nom_h = (NOMINAL_CELL_PX_1440 * 5.0).round() as usize;
+    if maps.w <= nom_w + 8 || maps.h <= nom_h + 8 {
+        return None;
+    }
+
+    let x_min = (maps.w / 2).saturating_sub(140).max(4);
+    let x_max = maps.w.saturating_sub(nom_w + 4);
+    let y_min = 480usize.min(maps.h.saturating_sub(nom_h + 4));
+    let y_max = maps.h.saturating_sub(nom_h + 4);
+    if x_min > x_max || y_min > y_max {
+        return None;
+    }
+
+    let mut peaks = Vec::new();
+    let mut y = y_min;
+    while y <= y_max {
+        let mut x = x_min;
+        while x <= x_max {
+            let cand_rect = Rect {
+                x: x as u32,
+                y: y as u32,
+                width: nom_w as u32,
+                height: nom_h as u32,
+            };
+            if !overlaps_any(cand_rect, blocked)
+                && let Some(gs) = score_regular_grid(
+                    maps,
+                    x as f64,
+                    y as f64,
+                    12,
+                    5,
+                    NOMINAL_CELL_PX_1440,
+                    NOMINAL_CELL_PX_1440,
+                    2,
+                )
+                && gs.v_active >= 7
+                && gs.h_active >= 4
+                && gs.score > 0.5
+            {
+                peaks.push((gs.score, x, y));
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+
+    let seeds = collect_non_overlapping_seeds(peaks, 40, 4);
+    let mut best: Option<(f64, f64, f64, f64, GridScore)> = None;
+    for (sx, sy) in seeds {
+        if let Some((ox, oy, cw, ch, gs)) = refine_regular_grid(
+            maps,
+            sx,
+            sy,
+            12,
+            5,
+            NOMINAL_CELL_PX_1440,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        ) {
+            let ref_bounds = make_ref_rect(ox, oy, 12, 5, cw, ch);
+            if overlaps_any(ref_bounds, blocked)
+                || has_continuing_row(maps, ox, oy, 12, 5, cw, ch, true)
+                || has_continuing_row(maps, ox, oy, 12, 5, cw, ch, false)
+            {
+                continue;
+            }
+            if gs.score >= 1.5
+                && gs.contrast_ratio >= 1.55
+                && gs.v_active >= 7
+                && gs.h_active >= 4
+                && best.is_none_or(|b| gs.score > b.4.score)
+            {
+                best = Some((ox, oy, cw, ch, gs));
+            }
+        }
+    }
+
+    let (ox, oy, cw, ch, _) = best?;
+    let ref_bounds = make_ref_rect(ox, oy, 12, 5, cw, ch);
+    let rect_client = view.to_client_rect(ref_bounds);
+    Some(DetectedPanelInternal {
+        panel: DetectedPanel {
+            kind: StashPanelKind::Inventory,
+            rect_client,
+            cols: 12,
+            rows: 5,
+            cell_w: cw * view.scale,
+            cell_h: ch * view.scale,
+        },
+        ref_origin_x: ox,
+        ref_origin_y: oy,
+        ref_cell_w: cw,
+        ref_cell_h: ch,
+        ref_bounds,
+        irregular_slots: Vec::new(),
+    })
+}
+
+/// Checks whether an additional column strip at `(x0..x1, y0..y1)` belongs to an expanding grid.
+fn can_expand_col(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    new_col_idx: i32,
+    rows: u8,
+    cell_w: f64,
+    cell_h: f64,
+) -> bool {
+    let slack = 2usize;
+    let strip_x0 = (ox + f64::from(new_col_idx) * cell_w).round();
+    let strip_x1 = (ox + f64::from(new_col_idx + 1) * cell_w).round();
+    if strip_x0 < (slack as f64) || strip_x1 + (slack as f64) >= (maps.w as f64) {
+        return false;
+    }
+    let sx0 = strip_x0 as usize;
+    let sx1 = strip_x1 as usize;
+    let y0 = oy.round().max(0.0) as usize;
+    let y1 = (oy + f64::from(rows) * cell_h).round() as usize;
+    if y1 + slack >= maps.h || sx1 <= sx0 + 8 || y1 <= y0 + 8 {
+        return false;
+    }
+    if maps.dark_frac(sx0, y0, sx1, y1) < 0.10 {
+        return false;
+    }
+    let outer_x = if new_col_idx < 0 { sx0 } else { sx1 };
+    let mut v_best = 0u32;
+    for dx in outer_x.saturating_sub(slack)..=(outer_x + slack).min(maps.w - 1) {
+        v_best = v_best.max(maps.v_seg(dx, y0, y1));
+    }
+    let v_per_px = f64::from(v_best) / ((y1 - y0) as f64);
+    let mid_x = sx0.midpoint(sx1);
+    let v_mid = f64::from(maps.v_seg(mid_x, y0, y1)) / ((y1 - y0) as f64);
+    if v_per_px < 1.8 || v_per_px < 1.45 * (v_mid + 0.4) {
+        return false;
+    }
+
+    let mut h_sum = 0.0f64;
+    for r in 0..=usize::from(rows) {
+        let ly = (oy + (r as f64) * cell_h).round() as usize;
+        let mut h_best = 0u32;
+        for dy in ly.saturating_sub(slack)..=(ly + slack).min(maps.h - 1) {
+            h_best = h_best.max(maps.h_seg(dy, sx0, sx1));
+        }
+        h_sum += f64::from(h_best) / ((sx1 - sx0) as f64);
+    }
+    (h_sum / f64::from(rows + 1)) >= 1.6
+}
+
+/// Checks whether an additional row strip belongs to an expanding grid.
+fn can_expand_row(
+    maps: &GridMaps,
+    ox: f64,
+    oy: f64,
+    cols: u8,
+    new_row_idx: i32,
+    cell_w: f64,
+    cell_h: f64,
+) -> bool {
+    let slack = 2usize;
+    let strip_y0 = (oy + f64::from(new_row_idx) * cell_h).round();
+    let strip_y1 = (oy + f64::from(new_row_idx + 1) * cell_h).round();
+    if strip_y0 < (slack as f64) || strip_y1 + (slack as f64) >= (maps.h as f64) {
+        return false;
+    }
+    let sy0 = strip_y0 as usize;
+    let sy1 = strip_y1 as usize;
+    let x0 = ox.round().max(0.0) as usize;
+    let x1 = (ox + f64::from(cols) * cell_w).round() as usize;
+    if x1 + slack >= maps.w || x1 <= x0 + 8 || sy1 <= sy0 + 8 {
+        return false;
+    }
+    if maps.dark_frac(x0, sy0, x1, sy1) < 0.10 {
+        return false;
+    }
+    let outer_y = if new_row_idx < 0 { sy0 } else { sy1 };
+    let mut h_best = 0u32;
+    for dy in outer_y.saturating_sub(slack)..=(outer_y + slack).min(maps.h - 1) {
+        h_best = h_best.max(maps.h_seg(dy, x0, x1));
+    }
+    let h_per_px = f64::from(h_best) / ((x1 - x0) as f64);
+    let mid_y = sy0.midpoint(sy1);
+    let h_mid = f64::from(maps.h_seg(mid_y, x0, x1)) / ((x1 - x0) as f64);
+    if h_per_px < 1.8 || h_per_px < 1.45 * (h_mid + 0.4) {
+        return false;
+    }
+
+    let mut v_sum = 0.0f64;
+    for c in 0..=usize::from(cols) {
+        let lx = (ox + (c as f64) * cell_w).round() as usize;
+        let mut v_best = 0u32;
+        for dx in lx.saturating_sub(slack)..=(lx + slack).min(maps.w - 1) {
+            v_best = v_best.max(maps.v_seg(dx, sy0, sy1));
+        }
+        v_sum += f64::from(v_best) / ((sy1 - sy0) as f64);
+    }
+    (v_sum / f64::from(cols + 1)) >= 1.6
+}
+
+/// Detects general rectangular trade/merchant grids (`5..=24` × `4..=24`) outside `blocked`.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn detect_general_merchant_grids(
+    maps: &GridMaps,
+    view: &NormalizedView,
+    blocked: &[Rect],
+) -> Vec<DetectedPanelInternal> {
+    let seed_w = (NOMINAL_CELL_PX_1440 * f64::from(MIN_GENERAL_COLS)).round() as usize;
+    let seed_h = (NOMINAL_CELL_PX_1440 * f64::from(MIN_GENERAL_ROWS)).round() as usize;
+    if maps.w <= seed_w + 16 || maps.h <= seed_h + 16 {
+        return Vec::new();
+    }
+
+    let x_min = 4usize;
+    let x_max = maps.w.saturating_sub(seed_w + 4);
+    let y_min = 60usize.min(maps.h.saturating_sub(seed_h + 4));
+    let y_max = maps.h.saturating_sub(seed_h + 4);
+
+    let mut peaks = Vec::new();
+    let mut y = y_min;
+    while y <= y_max {
+        let mut x = x_min;
+        while x <= x_max {
+            let seed_rect = Rect {
+                x: x as u32,
+                y: y as u32,
+                width: seed_w as u32,
+                height: seed_h as u32,
+            };
+            if !overlaps_any(seed_rect, blocked)
+                && let Some(gs) = score_regular_grid(
+                    maps,
+                    x as f64,
+                    y as f64,
+                    MIN_GENERAL_COLS,
+                    MIN_GENERAL_ROWS,
+                    NOMINAL_CELL_PX_1440,
+                    NOMINAL_CELL_PX_1440,
+                    4,
+                )
+                && gs.v_active >= usize::from(MIN_GENERAL_COLS)
+                && gs.h_active >= usize::from(MIN_GENERAL_ROWS)
+                && gs.contrast_ratio >= 1.65
+                && gs.score >= 1.8
+            {
+                peaks.push((gs.score, x, y));
+            }
+            x += 8;
+        }
+        y += 8;
+    }
+
+    let seeds = collect_non_overlapping_seeds(peaks, 120, 6);
+    let mut out: Vec<DetectedPanelInternal> = Vec::new();
+    let mut running_blocked: Vec<Rect> = blocked.to_vec();
+
+    for (sx, sy) in seeds {
+        let Some((mut ox, mut oy, cw, ch, _)) = refine_regular_grid(
+            maps,
+            sx,
+            sy,
+            MIN_GENERAL_COLS,
+            MIN_GENERAL_ROWS,
+            NOMINAL_CELL_PX_1440,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        ) else {
+            continue;
+        };
+
+        let mut cols = MIN_GENERAL_COLS;
+        let mut rows = MIN_GENERAL_ROWS;
+
+        // Expand outward greedily while gridlines continue and never intrude into blocked rects.
+        loop {
+            let mut grew = false;
+            if cols < MAX_GENERAL_COLS
+                && can_expand_col(maps, ox, oy, -1, rows, cw, ch)
+                && !overlaps_any(
+                    make_ref_rect(ox - cw, oy, cols + 1, rows, cw, ch),
+                    &running_blocked,
+                )
+            {
+                ox -= cw;
+                cols += 1;
+                grew = true;
+            }
+            if cols < MAX_GENERAL_COLS
+                && can_expand_col(maps, ox, oy, i32::from(cols), rows, cw, ch)
+                && !overlaps_any(
+                    make_ref_rect(ox, oy, cols + 1, rows, cw, ch),
+                    &running_blocked,
+                )
+            {
+                cols += 1;
+                grew = true;
+            }
+            if rows < MAX_GENERAL_ROWS
+                && can_expand_row(maps, ox, oy, cols, -1, cw, ch)
+                && !overlaps_any(
+                    make_ref_rect(ox, oy - ch, cols, rows + 1, cw, ch),
+                    &running_blocked,
+                )
+            {
+                oy -= ch;
+                rows += 1;
+                grew = true;
+            }
+            if rows < MAX_GENERAL_ROWS
+                && can_expand_row(maps, ox, oy, cols, i32::from(rows), cw, ch)
+                && !overlaps_any(
+                    make_ref_rect(ox, oy, cols, rows + 1, cw, ch),
+                    &running_blocked,
+                )
+            {
+                rows += 1;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let max_x_exp = maps
+            .w
+            .saturating_sub((cw * f64::from(cols)).round() as usize + 4);
+        let max_y_exp = maps
+            .h
+            .saturating_sub((ch * f64::from(rows)).round() as usize + 4);
+        let Some((rox, roy, rcw, rch, gs)) = refine_regular_grid(
+            maps,
+            ox.round().max(0.0) as usize,
+            oy.round().max(0.0) as usize,
+            cols,
+            rows,
+            NOMINAL_CELL_PX_1440,
+            4,
+            max_x_exp.max(4),
+            4,
+            max_y_exp.max(4),
+        ) else {
+            continue;
+        };
+
+        let min_v_act = (usize::from(cols + 1) * 8).div_ceil(10);
+        let min_h_act = (usize::from(rows + 1) * 8).div_ceil(10);
+        if gs.score < 3.5
+            || gs.contrast_ratio < 2.2
+            || gs.v_active < min_v_act
+            || gs.h_active < min_h_act
+            || !all_rows_have_grid_support(maps, rox, roy, cols, rows, rcw, rch, 4.5)
+        {
+            continue;
+        }
+
+        let ref_bounds = make_ref_rect(rox, roy, cols, rows, rcw, rch);
+        if overlaps_any(ref_bounds, &running_blocked) {
+            continue;
+        }
+
+        let kind = if cols == 12 && rows == 12 {
+            StashPanelKind::RegularStash
+        } else if cols == 12 && rows == 5 && rox >= (maps.w as f64) * 0.45 {
+            StashPanelKind::Inventory
+        } else {
+            StashPanelKind::TradeOrMerchant
+        };
+
+        running_blocked.push(ref_bounds);
+        out.push(DetectedPanelInternal {
+            panel: DetectedPanel {
+                kind,
+                rect_client: view.to_client_rect(ref_bounds),
+                cols,
+                rows,
+                cell_w: rcw * view.scale,
+                cell_h: rch * view.scale,
+            },
+            ref_origin_x: rox,
+            ref_origin_y: roy,
+            ref_cell_w: rcw,
+            ref_cell_h: rch,
+            ref_bounds,
+            irregular_slots: Vec::new(),
+        });
+    }
+
+    out
+}
+
+/// Checks whether a framed specialty-tab `1x1` box contains a real colored/occupied item rather
+/// than an empty dark interior or a faint monochrome placeholder silhouette.
+fn has_non_empty_specialty_item(frame: &FrameSnapshot, rect: Rect) -> bool {
+    let inset = (rect.width.min(rect.height) / 8).clamp(4, 9);
+    let x0 = rect.x.saturating_add(inset);
+    let y0 = rect.y.saturating_add(inset);
+    let x1 = rect.x.saturating_add(rect.width).saturating_sub(inset);
+    let y1 = rect.y.saturating_add(rect.height).saturating_sub(inset);
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return false;
+    }
+
+    let mut total = 0u32;
+    let mut sum_chroma = 0.0f64;
+    let mut max_chroma = 0u8;
+    let mut saturated_px = 0u32;
+    let mut vivid_bright_px = 0u32;
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = frame_px(frame, x, y);
+            let cmax = px[0].max(px[1]).max(px[2]);
+            let cmin = px[0].min(px[1]).min(px[2]);
+            let chroma = cmax - cmin;
+            let luma = pixel_luma(px);
+            total += 1;
+            sum_chroma += f64::from(chroma);
+            max_chroma = max_chroma.max(chroma);
+            if chroma >= 28 && luma >= 38.0 {
+                saturated_px += 1;
+            }
+            if chroma >= 20 && luma >= 115.0 {
+                vivid_bright_px += 1;
+            }
+        }
+    }
+
+    if total == 0 {
+        return false;
+    }
+    let mean_chroma = sum_chroma / f64::from(total);
+    let sat_frac = f64::from(saturated_px) / f64::from(total);
+
+    mean_chroma >= 9.0 || (max_chroma >= 32 && sat_frac >= 0.03) || vivid_bright_px >= 12
+}
+
+/// Detects irregular specialty-tab framed `1x1` slots (Currency, Essence, Delirium, Socketables)
+/// in the left stash pane when no regular stash grid covers the left panel.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn detect_specialty_tab(
+    norm_1440: &FrameSnapshot,
+    maps: &GridMaps,
+    view: &NormalizedView,
+    blocked: &[Rect],
+) -> Option<DetectedPanelInternal> {
+    let search_x_max = (maps.w / 2).min(1150).saturating_sub(92);
+    let search_y_min = 100usize;
+    let search_y_max = maps.h.saturating_sub(110);
+    if search_x_max <= 12 || search_y_max <= search_y_min + 92 {
+        return None;
+    }
+
+    let mut raw_boxes: Vec<(f64, usize, usize, usize)> = Vec::new();
+    let mut y = search_y_min;
+    while y + 48 < search_y_max {
+        let mut x = 8usize;
+        while x + 48 < search_x_max {
+            // Fast top-left corner ridge prefilter before testing candidate square sizes.
+            let top_probe = maps.h_seg(y, x, x + 42);
+            let left_probe = maps.v_seg(x, y, y + 42);
+            if top_probe < 42 * 2 || left_probe < 42 * 2 {
+                x += 2;
+                continue;
+            }
+
+            let mut best_for_corner: Option<(f64, usize)> = None;
+            let mut s = 50usize;
+            while s <= 86 {
+                if x + s + 2 >= maps.w || y + s + 2 >= maps.h {
+                    break;
+                }
+                let sf = s as f64;
+                let top = f64::from(maps.h_seg(y, x, x + s)) / sf;
+                let bot = f64::from(maps.h_seg(y + s, x, x + s)) / sf;
+                let left = f64::from(maps.v_seg(x, y, y + s)) / sf;
+                let right = f64::from(maps.v_seg(x + s, y, y + s)) / sf;
+
+                let min_side = top.min(bot).min(left).min(right);
+                let mean_side = (top + bot + left + right) * 0.25;
+                if min_side >= 3.5 && mean_side >= 4.8 {
+                    let mid_h =
+                        f64::from(maps.h_seg(y + s / 2, x + 4, x + s - 4)) / ((s - 8) as f64);
+                    let mid_v =
+                        f64::from(maps.v_seg(x + s / 2, y + 4, y + s - 4)) / ((s - 8) as f64);
+                    let mid_mean = f64::midpoint(mid_h, mid_v);
+                    let interior_dark = maps.dark_frac(x + 3, y + 3, x + s - 3, y + s - 3);
+                    if interior_dark >= 0.10 && mean_side >= 1.80 * (mid_mean + 0.5) {
+                        let score = (mean_side - mid_mean * 0.7) * (0.6 + 0.4 * interior_dark);
+                        if best_for_corner.is_none_or(|(bs, _)| score > bs) {
+                            best_for_corner = Some((score, s));
+                        }
+                    }
+                }
+                s += 2;
+            }
+
+            if let Some((mut best_sc, mut best_s)) = best_for_corner {
+                // Fine ±1px refinement around the detected box corner and side length.
+                let mut best_x = x;
+                let mut best_y = y;
+                for dy in -1isize..=1 {
+                    let ry = y.saturating_add_signed(dy).max(2);
+                    for dx in -1isize..=1 {
+                        let rx = x.saturating_add_signed(dx).max(2);
+                        for ds in -1isize..=1 {
+                            let rs = best_s.saturating_add_signed(ds).clamp(50, 86);
+                            if rx + rs + 2 >= maps.w || ry + rs + 2 >= maps.h {
+                                continue;
+                            }
+                            let sf = rs as f64;
+                            let top = f64::from(maps.h_seg(ry, rx, rx + rs)) / sf;
+                            let bot = f64::from(maps.h_seg(ry + rs, rx, rx + rs)) / sf;
+                            let left = f64::from(maps.v_seg(rx, ry, ry + rs)) / sf;
+                            let right = f64::from(maps.v_seg(rx + rs, ry, ry + rs)) / sf;
+                            let min_side = top.min(bot).min(left).min(right);
+                            let mean_side = (top + bot + left + right) * 0.25;
+                            if min_side >= 3.5 && mean_side >= 4.8 {
+                                let mid_h = f64::from(maps.h_seg(ry + rs / 2, rx + 4, rx + rs - 4))
+                                    / ((rs - 8) as f64);
+                                let mid_v = f64::from(maps.v_seg(rx + rs / 2, ry + 4, ry + rs - 4))
+                                    / ((rs - 8) as f64);
+                                let mid_mean = f64::midpoint(mid_h, mid_v);
+                                let interior_dark =
+                                    maps.dark_frac(rx + 3, ry + 3, rx + rs - 3, ry + rs - 3);
+                                let score =
+                                    (mean_side - mid_mean * 0.7) * (0.6 + 0.4 * interior_dark);
+                                if score > best_sc {
+                                    best_sc = score;
+                                    best_x = rx;
+                                    best_y = ry;
+                                    best_s = rs;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let rect = Rect {
+                    x: best_x as u32,
+                    y: best_y as u32,
+                    width: best_s as u32,
+                    height: best_s as u32,
+                };
+                if !overlaps_any(rect, blocked) {
+                    raw_boxes.push((best_sc, best_x, best_y, best_s));
+                }
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+
+    if raw_boxes.len() < 3 {
+        return None;
+    }
+
+    // Non-maximum suppression: keep highest-scoring non-overlapping square boxes.
+    raw_boxes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut kept: Vec<Rect> = Vec::new();
+    for &(_, bx, by, bs) in &raw_boxes {
+        let cand = Rect {
+            x: bx as u32,
+            y: by as u32,
+            width: bs as u32,
+            height: bs as u32,
+        };
+        if kept
+            .iter()
+            .all(|&other| !rects_overlap_significantly(cand, other))
+        {
+            kept.push(cand);
+        }
+    }
+
+    if kept.len() < 3 {
+        return None;
+    }
+
+    // Find the largest cluster of consistent square box sizes (within ±12%).
+    let mut best_cluster: Vec<Rect> = Vec::new();
+    for anchor in &kept {
+        let s0 = f64::from(anchor.width);
+        let tol = (s0 * 0.12).max(4.0);
+        let cluster: Vec<Rect> = kept
+            .iter()
+            .copied()
+            .filter(|r| (f64::from(r.width) - s0).abs() <= tol)
+            .collect();
+        if cluster.len() > best_cluster.len() {
+            best_cluster = cluster;
+        }
+    }
+
+    if best_cluster.len() < 3 {
+        return None;
+    }
+
+    let mut sizes: Vec<u32> = best_cluster.iter().map(|r| r.width).collect();
+    sizes.sort_unstable();
+    let median_side = f64::from(sizes[sizes.len() / 2]);
+
+    let min_x = best_cluster.iter().map(|r| r.x).min().unwrap_or(0);
+    let min_y = best_cluster.iter().map(|r| r.y).min().unwrap_or(0);
+    let max_x = best_cluster
+        .iter()
+        .map(|r| r.x.saturating_add(r.width))
+        .max()
+        .unwrap_or(min_x + 1);
+    let max_y = best_cluster
+        .iter()
+        .map(|r| r.y.saturating_add(r.height))
+        .max()
+        .unwrap_or(min_y + 1);
+    let panel_ref_bounds = Rect {
+        x: min_x,
+        y: min_y,
+        width: max_x.saturating_sub(min_x).max(1),
+        height: max_y.saturating_sub(min_y).max(1),
+    };
+    if overlaps_any(panel_ref_bounds, blocked) {
+        return None;
+    }
+
+    // Keep only framed boxes that contain non-empty saturated item content (rejecting faint grey placeholders).
+    let mut occupied_slots: Vec<Rect> = best_cluster
+        .into_iter()
+        .filter(|&r| has_non_empty_specialty_item(norm_1440, r))
+        .collect();
+    occupied_slots.sort_unstable_by_key(|r| (r.y, r.x));
+
+    Some(DetectedPanelInternal {
+        panel: DetectedPanel {
+            kind: StashPanelKind::SpecialtyTab,
+            rect_client: view.to_client_rect(panel_ref_bounds),
+            cols: 0,
+            rows: 0,
+            cell_w: median_side * view.scale,
+            cell_h: median_side * view.scale,
+        },
+        ref_origin_x: f64::from(min_x),
+        ref_origin_y: f64::from(min_y),
+        ref_cell_w: median_side,
+        ref_cell_h: median_side,
+        ref_bounds: panel_ref_bounds,
+        irregular_slots: occupied_slots,
+    })
+}
+
+fn detect_panels_internal(
+    frame: &FrameSnapshot,
+    exclude_rects: &[Rect],
+) -> Option<(NormalizedView, FrameSnapshot, Vec<DetectedPanelInternal>)> {
+    if !frame.is_valid() || frame.width < 320 || frame.height < 240 {
+        return None;
+    }
+
+    let (view, norm_1440) = normalize_to_1440(frame);
+    if !norm_1440.is_valid() || norm_1440.width < 600 || norm_1440.height < 600 {
+        return None;
+    }
+
+    let maps = compute_grid_maps(&norm_1440);
+    let mut blocked: Vec<Rect> = exclude_rects
+        .iter()
+        .map(|&r| view.to_ref_rect(r))
+        .filter(|r| r.width > 0 && r.height > 0)
+        .collect();
+
+    let mut panels: Vec<DetectedPanelInternal> = Vec::new();
+
+    // 1. Canonical 12x5 Inventory on the right half first so the Equipment Paperdoll above it
+    //    cannot steal the Inventory column as a taller grid.
+    if let Some(inv) = detect_inventory_12x5(&maps, &view, &blocked) {
+        blocked.push(inv.ref_bounds);
+        panels.push(inv);
+    }
+
+    // 2. Canonical 12x12 Regular Stash & 24x24 Quad Stash on the left half (disambiguated by periodicity).
+    for p in detect_stash_12_or_24(&maps, &view, &blocked) {
+        blocked.push(p.ref_bounds);
+        panels.push(p);
+    }
+
+    // 3. General rectangular merchant / trade grids (5..=24 x 4..=24).
+    for p in detect_general_merchant_grids(&maps, &view, &blocked) {
+        blocked.push(p.ref_bounds);
+        panels.push(p);
+    }
+
+    // 4. Irregular specialty tab framed 1x1 slots when no regular stash or large excluded left
+    //    panel (such as Ritual Favours) already occupies the left half.
+    let left_has_panel = panels.iter().any(|p| {
+        matches!(
+            p.panel.kind,
+            StashPanelKind::RegularStash
+                | StashPanelKind::QuadStash
+                | StashPanelKind::TradeOrMerchant
+        ) && (p.ref_bounds.x as usize) < maps.w / 2
+    }) || blocked
+        .iter()
+        .any(|r| (r.x as usize) < maps.w / 2 && r.width >= 350 && r.height >= 350);
+    if !left_has_panel && let Some(spec) = detect_specialty_tab(&norm_1440, &maps, &view, &blocked)
+    {
+        panels.push(spec);
+    }
+
+    panels.sort_unstable_by_key(|p| (p.panel.rect_client.x, p.panel.rect_client.y));
+    Some((view, norm_1440, panels))
+}
+
+/// Structurally detects all open Stash, Quad Stash, Inventory, Merchant/Trade, and Specialty Tab
+/// panels in a captured `PoE` 2 client frame, skipping any region overlapping `exclude_rects`.
+#[must_use]
+pub fn detect_stash_panels(frame: &FrameSnapshot, exclude_rects: &[Rect]) -> Vec<DetectedPanel> {
+    detect_panels_internal(frame, exclude_rects)
+        .map(|(_, _, panels)| panels.into_iter().map(|p| p.panel).collect())
+        .unwrap_or_default()
+}
+
+// ============================================================================
+// 2. Parallel Zero-Noise Slot Matching + Deterministic Overlap Resolution
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RegularMatchCandidate {
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+    ref_rect: Rect,
+}
+
+#[derive(Debug, Clone)]
+struct AcceptedSlot {
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+    ref_rect: Rect,
+    panel_kind: StashPanelKind,
+    match_kind: StashMatchKind,
+    is_stackable: bool,
+    is_unique: bool,
+    score: f32,
+    runner_up_margin: f32,
+    priority: f32,
+}
+
+fn empty_stack_reading() -> StackOcrReading {
+    StackOcrReading {
+        status: StackRead::NoDigits,
+        count: None,
+        raw_text: String::new(),
+        is_approximate: false,
+        confidence: 0.0,
+    }
+}
+
+/// Evaluates a single candidate patch against `bank` using the coarse prefilter + exact matcher,
+/// enforcing zero-noise [`VisualConfidence::High`] filtering, `icon_ambiguous` / shared-art
+/// rejection, `omens_complete` guard, and caller `item_policy`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate_patch<F>(
+    norm_1440: &FrameSnapshot,
+    ref_rect: Rect,
+    slot_size: ItemSlotSize,
+    panel_kind: StashPanelKind,
+    col: u8,
+    row: u8,
+    bank: &PreparedIconBank,
+    match_cfg: &IconMatchConfig,
+    item_policy: &F,
+) -> Option<AcceptedSlot>
+where
+    F: Fn(&PreparedIcon) -> StashItemPolicy + Sync,
+{
+    let bucket = bank.bucket_for(slot_size);
+    if bucket.is_empty() {
+        return None;
+    }
+
+    let (tw, th) = normalized_template_dims(slot_size);
+    let padded = resample_padded_from_frame(norm_1440, ref_rect, tw, th, SHIFT_PAD);
+    let shortlist = bank.shortlist_candidates(&padded, tw, th, slot_size);
+    if shortlist.is_empty() {
+        return None;
+    }
+
+    let outcome = match_padded_patch_outcome(
+        &padded,
+        tw,
+        th,
+        slot_size,
+        bank.templates(),
+        Some(shortlist.as_ref()),
+        match_cfg,
+        SlotTint::Unknown,
+        Some(bank.omen_index()),
+    );
+
+    match outcome {
+        SlotMatchOutcome::Unmatched => None,
+        SlotMatchOutcome::AmbiguousOmens(indices) => {
+            if !bank.omens_complete() || indices.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::with_capacity(indices.len());
+            let mut any_stackable = false;
+            let mut all_unique = true;
+            for ti in indices {
+                let tmpl = bank.templates().get(ti)?;
+                let policy = item_policy(tmpl);
+                if !policy.allowed || tmpl.icon_ambiguous {
+                    return None;
+                }
+                any_stackable |= policy.is_stackable;
+                all_unique &= policy.is_unique;
+                ids.push(tmpl.canonical_id.clone());
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                return None;
+            }
+            Some(AcceptedSlot {
+                col,
+                row,
+                w: slot_size.cols,
+                h: slot_size.rows,
+                ref_rect,
+                panel_kind,
+                match_kind: StashMatchKind::AmbiguousOmens(ids),
+                is_stackable: any_stackable,
+                is_unique: all_unique,
+                score: match_cfg.one_by_one.high_score,
+                runner_up_margin: 0.0,
+                priority: 0.70,
+            })
+        }
+        SlotMatchOutcome::Matched(m) => {
+            // Strict zero-noise gate: High visual confidence & non-ambiguous art only.
+            if m.visual_confidence != VisualConfidence::High || m.icon_ambiguous {
+                return None;
+            }
+            let tmpl = bank
+                .templates()
+                .iter()
+                .find(|t| t.canonical_id == m.canonical_id && t.slot_size == slot_size)?;
+            if !bank.omens_complete() && tmpl.is_omen_template() {
+                return None;
+            }
+            let policy = item_policy(tmpl);
+            if !policy.allowed {
+                return None;
+            }
+            let area = f32::from(slot_size.cols) * f32::from(slot_size.rows);
+            let priority = area * (m.score + 0.50 * m.effective_margin.clamp(0.0, 0.50));
+            Some(AcceptedSlot {
+                col,
+                row,
+                w: slot_size.cols,
+                h: slot_size.rows,
+                ref_rect,
+                panel_kind,
+                match_kind: StashMatchKind::Single(m.canonical_id),
+                is_stackable: policy.is_stackable,
+                is_unique: policy.is_unique,
+                score: m.score,
+                runner_up_margin: m.runner_up_margin,
+                priority,
+            })
+        }
+    }
+}
+
+/// Checks whether a multi-cell candidate crosses an unbroken internal cell separator seam.
+fn crosses_hard_internal_seam(
+    vert_seams: &[f32],
+    horiz_seams: &[f32],
+    cols: usize,
+    col: u8,
+    row: u8,
+    w: u8,
+    h: u8,
+) -> bool {
+    const HARD_SEAM_CUTOFF: f32 = 0.82;
+    let c0 = usize::from(col);
+    let r0 = usize::from(row);
+    let wu = usize::from(w);
+    let hu = usize::from(h);
+
+    for dc in 0..wu.saturating_sub(1) {
+        let mut sum = 0.0f32;
+        for dr in 0..hu {
+            sum += vert_seams[(r0 + dr) * cols + (c0 + dc)];
+        }
+        if sum / (hu as f32) >= HARD_SEAM_CUTOFF {
+            return true;
+        }
+    }
+    for dr in 0..hu.saturating_sub(1) {
+        let mut sum = 0.0f32;
+        for dc in 0..wu {
+            sum += horiz_seams[(r0 + dr) * cols + (c0 + dc)];
+        }
+        if sum / (wu as f32) >= HARD_SEAM_CUTOFF {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans a regular rectangular grid panel (`12x12`, `24x24`, `12x5`, or `TradeOrMerchant`) in
+/// parallel via Rayon and resolves overlapping multi-cell/1x1 matches deterministically.
+#[allow(clippy::too_many_lines)]
+fn scan_regular_panel<F>(
+    norm_1440: &FrameSnapshot,
+    panel: &DetectedPanelInternal,
+    bank: &PreparedIconBank,
+    match_cfg: &IconMatchConfig,
+    item_policy: &F,
+) -> Vec<AcceptedSlot>
+where
+    F: Fn(&PreparedIcon) -> StashItemPolicy + Sync,
+{
+    let cols = usize::from(panel.panel.cols);
+    let rows = usize::from(panel.panel.rows);
+    if cols == 0 || rows == 0 {
+        return Vec::new();
+    }
+
+    let cell_count = cols * rows;
+    let stats: Vec<_> = (0..cell_count)
+        .into_par_iter()
+        .map(|idx| {
+            let r = (idx / cols) as u8;
+            let c = (idx % cols) as u8;
+            compute_cell_stats(norm_1440, panel.span_ref_rect(c, r, 1, 1))
+        })
+        .collect();
+
+    let (empty_luma, empty_chroma, empty_patch) = estimate_empty_reference(&stats);
+    let mut occupied = vec![false; cell_count];
+    let mut any_occupied = false;
+    for idx in 0..cell_count {
+        let s = &stats[idx];
+        let patch_diff = patch_l1_diff(&s.patch_rgb, &empty_patch);
+        let luma_delta = (s.mean_luma - empty_luma).abs();
+        let chroma_delta = s.mean_chroma - empty_chroma;
+        let is_occ = patch_diff >= 9.5
+            || luma_delta >= 12.0
+            || chroma_delta >= 10.0
+            || (s.std_luma >= 14.0 && s.edge_energy >= 6.0);
+        occupied[idx] = is_occ;
+        any_occupied |= is_occ;
+    }
+    if !any_occupied {
+        return Vec::new();
+    }
+
+    // Measure internal seams between adjacent occupied cells (scales margin cleanly for Quad cells).
+    let seam_margin = (panel.ref_cell_w.min(panel.ref_cell_h) / 8.0)
+        .round()
+        .clamp(3.0, 8.0) as u32;
+    let mut vert_seams = vec![1.0f32; cell_count];
+    let mut horiz_seams = vec![1.0f32; cell_count];
+
+    for r in 0..rows {
+        for c in 0..cols.saturating_sub(1) {
+            let i0 = r * cols + c;
+            if occupied[i0] && occupied[i0 + 1] {
+                let bx = (panel.ref_origin_x + ((c + 1) as f64) * panel.ref_cell_w).round() as u32;
+                let cell = panel.span_ref_rect(c as u8, r as u8, 1, 1);
+                let y0 = cell.y.saturating_add(seam_margin);
+                let y1 = cell
+                    .y
+                    .saturating_add(cell.height)
+                    .saturating_sub(seam_margin);
+                if y1 > y0 && bx >= 6 && bx + 6 < norm_1440.width {
+                    vert_seams[i0] = score_seam_line(norm_1440, bx, y0, y1, true);
+                }
+            }
+        }
+    }
+    for r in 0..rows.saturating_sub(1) {
+        for c in 0..cols {
+            let i0 = r * cols + c;
+            if occupied[i0] && occupied[i0 + cols] {
+                let by = (panel.ref_origin_y + ((r + 1) as f64) * panel.ref_cell_h).round() as u32;
+                let cell = panel.span_ref_rect(c as u8, r as u8, 1, 1);
+                let x0 = cell.x.saturating_add(seam_margin);
+                let x1 = cell
+                    .x
+                    .saturating_add(cell.width)
+                    .saturating_sub(seam_margin);
+                if x1 > x0 && by >= 6 && by + 6 < norm_1440.height {
+                    horiz_seams[i0] = score_seam_line(norm_1440, by, x0, x1, false);
+                }
+            }
+        }
+    }
+
+    // Active slot sizes that actually have at least one template in `bank`.
+    let active_sizes: Vec<(u8, u8)> = ALL_SLOT_SIZES
+        .iter()
+        .copied()
+        .filter(|&(w, h)| {
+            !bank
+                .bucket_for(ItemSlotSize { cols: w, rows: h })
+                .is_empty()
+        })
+        .collect();
+    if active_sizes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    for r in 0..panel.panel.rows {
+        for c in 0..panel.panel.cols {
+            if !occupied[usize::from(r) * cols + usize::from(c)] {
+                continue;
+            }
+            for &(w, h) in &active_sizes {
+                if c.saturating_add(w) > panel.panel.cols || r.saturating_add(h) > panel.panel.rows
+                {
+                    continue;
+                }
+                let mut all_occ = true;
+                for dr in 0..h {
+                    for dc in 0..w {
+                        if !occupied[usize::from(r + dr) * cols + usize::from(c + dc)] {
+                            all_occ = false;
+                            break;
+                        }
+                    }
+                    if !all_occ {
+                        break;
+                    }
+                }
+                if !all_occ {
+                    continue;
+                }
+                if usize::from(w) * usize::from(h) > 1
+                    && crosses_hard_internal_seam(&vert_seams, &horiz_seams, cols, c, r, w, h)
+                {
+                    continue;
+                }
+                candidates.push(RegularMatchCandidate {
+                    col: c,
+                    row: r,
+                    w,
+                    h,
+                    ref_rect: panel.span_ref_rect(c, r, w, h),
+                });
+            }
+        }
+    }
+
+    let mut accepted: Vec<AcceptedSlot> = candidates
+        .par_iter()
+        .filter_map(|cand| {
+            evaluate_candidate_patch(
+                norm_1440,
+                cand.ref_rect,
+                ItemSlotSize {
+                    cols: cand.w,
+                    rows: cand.h,
+                },
+                panel.panel.kind,
+                cand.col,
+                cand.row,
+                bank,
+                match_cfg,
+                item_policy,
+            )
+        })
+        .collect();
+
+    // Deterministic overlap resolution: sort by priority (coverage * confidence), then tie-break
+    // deterministically by reading order and canonical ID, and claim grid cells greedily.
+    accepted.sort_unstable_by(|a, b| {
+        b.priority
+            .total_cmp(&a.priority)
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(|| a.col.cmp(&b.col))
+            .then_with(|| b.w.cmp(&a.w))
+            .then_with(|| b.h.cmp(&a.h))
+            .then_with(|| match (&a.match_kind, &b.match_kind) {
+                (StashMatchKind::Single(sa), StashMatchKind::Single(sb)) => sa.cmp(sb),
+                (StashMatchKind::Single(_), StashMatchKind::AmbiguousOmens(_)) => {
+                    std::cmp::Ordering::Less
+                }
+                (StashMatchKind::AmbiguousOmens(_), StashMatchKind::Single(_)) => {
+                    std::cmp::Ordering::Greater
+                }
+                (StashMatchKind::AmbiguousOmens(va), StashMatchKind::AmbiguousOmens(vb)) => {
+                    va.cmp(vb)
+                }
+            })
+    });
+
+    let mut claimed = vec![false; cell_count];
+    let mut resolved = Vec::with_capacity(accepted.len());
+    for slot in accepted {
+        let mut overlaps = false;
+        for dr in 0..slot.h {
+            for dc in 0..slot.w {
+                if claimed[usize::from(slot.row + dr) * cols + usize::from(slot.col + dc)] {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if overlaps {
+                break;
+            }
+        }
+        if overlaps {
+            continue;
+        }
+        for dr in 0..slot.h {
+            for dc in 0..slot.w {
+                claimed[usize::from(slot.row + dr) * cols + usize::from(slot.col + dc)] = true;
+            }
+        }
+        resolved.push(slot);
+    }
+
+    resolved.sort_unstable_by_key(|s| (s.row, s.col));
+    resolved
+}
+
+/// Scans irregular framed `1x1` slots inside a [`StashPanelKind::SpecialtyTab`] in parallel.
+fn scan_specialty_panel<F>(
+    norm_1440: &FrameSnapshot,
+    panel: &DetectedPanelInternal,
+    bank: &PreparedIconBank,
+    match_cfg: &IconMatchConfig,
+    item_policy: &F,
+) -> Vec<AcceptedSlot>
+where
+    F: Fn(&PreparedIcon) -> StashItemPolicy + Sync,
+{
+    if panel.irregular_slots.is_empty() || bank.bucket_for(ItemSlotSize::ONE_BY_ONE).is_empty() {
+        return Vec::new();
+    }
+
+    let mut resolved: Vec<AcceptedSlot> = panel
+        .irregular_slots
+        .par_iter()
+        .filter_map(|&ref_rect| {
+            evaluate_candidate_patch(
+                norm_1440,
+                ref_rect,
+                ItemSlotSize::ONE_BY_ONE,
+                StashPanelKind::SpecialtyTab,
+                0,
+                0,
+                bank,
+                match_cfg,
+                item_policy,
+            )
+        })
+        .collect();
+    resolved.sort_unstable_by_key(|s| (s.ref_rect.y, s.ref_rect.x));
+    resolved
+}
+
+/// Detects all open stash/inventory/merchant/specialty panels in `frame`, matches whitelisted
+/// stackables and uniques at strict [`VisualConfidence::High`] with zero `?` noise, and runs
+/// stack-quantity OCR on original-resolution crops for confirmed stackables.
+#[must_use]
+pub fn scan_stash_frame<F>(
+    frame: &FrameSnapshot,
+    bank: &PreparedIconBank,
+    item_policy: F,
+    config: &StashScanConfig,
+) -> StashScanResult
+where
+    F: Fn(&PreparedIcon) -> StashItemPolicy + Sync,
+{
+    let Some((view, norm_1440, detected)) = detect_panels_internal(frame, &config.exclude_rects)
+    else {
+        return StashScanResult {
+            panels: Vec::new(),
+            slots: Vec::new(),
+        };
+    };
+
+    let panels: Vec<DetectedPanel> = detected.iter().map(|p| p.panel).collect();
+    if bank.is_empty() {
+        return StashScanResult {
+            panels,
+            slots: Vec::new(),
+        };
+    }
+
+    let mut all_accepted: Vec<AcceptedSlot> = Vec::new();
+    for panel in &detected {
+        let matched = if panel.panel.kind == StashPanelKind::SpecialtyTab {
+            scan_specialty_panel(&norm_1440, panel, bank, &config.match_config, &item_policy)
+        } else {
+            scan_regular_panel(&norm_1440, panel, bank, &config.match_config, &item_policy)
+        };
+        all_accepted.extend(matched);
+    }
+
+    // Map matched slots back to client coords and run stack OCR on the original-resolution crop
+    // for confirmed stackables.
+    let slots: Vec<StashSlotMatch> = all_accepted
+        .into_par_iter()
+        .map(|slot| {
+            let client_rect = view.to_client_rect(slot.ref_rect);
+            let stack = if slot.is_stackable {
+                crop_rgba(frame, client_rect).map_or_else(empty_stack_reading, |crop| {
+                    read_stack_count_detailed(&crop.rgba, crop.width, crop.height)
+                })
+            } else {
+                empty_stack_reading()
+            };
+            StashSlotMatch {
+                rect: client_rect,
+                panel_kind: slot.panel_kind,
+                match_kind: slot.match_kind,
+                is_stackable: slot.is_stackable,
+                is_unique: slot.is_unique,
+                stack,
+                score: slot.score,
+                runner_up_margin: slot.runner_up_margin,
+            }
+        })
+        .collect();
+
+    StashScanResult { panels, slots }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap,
+    clippy::similar_names
+)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::ritual::{IconTemplate, locate_ritual_grid};
+
+    fn blank_frame(w: u32, h: u32) -> FrameSnapshot {
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for _ in 0..(w as usize * h as usize) {
+            rgba.extend_from_slice(&[28, 25, 22, 255]);
+        }
+        FrameSnapshot {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    fn draw_grid(frame: &mut FrameSnapshot, ox: u32, oy: u32, cols: u8, rows: u8, cell: f64) {
+        let gw = (cell * f64::from(cols)).round() as u32;
+        let gh = (cell * f64::from(rows)).round() as u32;
+        let stride = (frame.width as usize) * 4;
+
+        // Fill dark cell interiors.
+        for y in oy..(oy + gh).min(frame.height) {
+            for x in ox..(ox + gw).min(frame.width) {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[10, 10, 12, 255]);
+            }
+        }
+        // Draw thin 1px bright gridlines.
+        for c in 0..=u32::from(cols) {
+            let lx = ox + (f64::from(c) * cell).round() as u32;
+            if lx < frame.width {
+                for y in oy..=(oy + gh).min(frame.height - 1) {
+                    let off = (y as usize) * stride + (lx as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[64, 58, 50, 255]);
+                }
+            }
+        }
+        for r in 0..=u32::from(rows) {
+            let ly = oy + (f64::from(r) * cell).round() as u32;
+            if ly < frame.height {
+                for x in ox..=(ox + gw).min(frame.width - 1) {
+                    let off = (ly as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[64, 58, 50, 255]);
+                }
+            }
+        }
+    }
+
+    fn draw_framed_box(frame: &mut FrameSnapshot, x: u32, y: u32, side: u32) {
+        let stride = (frame.width as usize) * 4;
+        for py in y..(y + side).min(frame.height) {
+            for px in x..(x + side).min(frame.width) {
+                let on_border = px == x || px == x + side - 1 || py == y || py == y + side - 1;
+                let color = if on_border {
+                    [72, 64, 54, 255]
+                } else {
+                    [10, 10, 12, 255]
+                };
+                let off = (py as usize) * stride + (px as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn synth_distinct_icon(kind: u8, w: u32, h: u32) -> FrameSnapshot {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let cx = (w as f32) * 0.5;
+        let cy = (h as f32) * 0.5;
+        let rx = (w as f32) * 0.42;
+        let ry = (h as f32) * 0.42;
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = ((x as f32) - cx) / rx;
+                let dy = ((y as f32) - cy) / ry;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 1.0 {
+                    continue;
+                }
+                let t = 1.0 - d;
+                let px = match kind {
+                    0 => {
+                        // Gold Exalted-style orb with vertical ridge
+                        let ridge = if dx.abs() < 0.16 { 60.0 } else { 0.0 };
+                        [
+                            (185.0 * t + 50.0 + ridge).min(255.0) as u8,
+                            (140.0 * t + 35.0 + ridge * 0.6).min(255.0) as u8,
+                            (35.0 * t + 10.0).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                    1 => {
+                        // Blue-silver Divine-style ring
+                        let ring = if (d - 0.52).abs() < 0.16 { 80.0 } else { 0.0 };
+                        [
+                            (60.0 * t + 30.0 + ring).min(255.0) as u8,
+                            (145.0 * t + 45.0 + ring).min(255.0) as u8,
+                            (215.0 * t + 40.0).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                    2 => {
+                        // Crimson-purple diagonal emblem (e.g. Unique armour)
+                        let diag = if (dx - dy).abs() < 0.20 { 85.0 } else { 0.0 };
+                        [
+                            (195.0 * t + 35.0 + diag).min(255.0) as u8,
+                            (45.0 * t + 15.0).min(255.0) as u8,
+                            (155.0 * t + 30.0 + diag * 0.5).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                    3 => {
+                        // Emerald horizontal blade (3x1 unique)
+                        let stripe = if dy.abs() < 0.22 { 85.0 } else { 0.0 };
+                        [
+                            (30.0 * t + 15.0).min(255.0) as u8,
+                            (185.0 * t + 45.0 + stripe).min(255.0) as u8,
+                            (80.0 * t + 20.0 + stripe * 0.4).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                    _ => {
+                        // Unmatched rare/greyish-brown rock pattern
+                        let checker = if ((x / 6) + (y / 6)) % 2 == 0 {
+                            35.0
+                        } else {
+                            0.0
+                        };
+                        [
+                            (95.0 * t + 25.0 + checker).min(255.0) as u8,
+                            (82.0 * t + 22.0 + checker).min(255.0) as u8,
+                            (68.0 * t + 18.0 + checker).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                };
+                let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        FrameSnapshot {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    fn blit_icon(frame: &mut FrameSnapshot, icon: &FrameSnapshot, rect: Rect) {
+        let resized = if icon.width > rect.width || icon.height > rect.height {
+            crate::game_view::resize_region_box_area(
+                icon,
+                0,
+                0,
+                icon.width,
+                icon.height,
+                rect.width,
+                rect.height,
+            )
+        } else {
+            crate::game_view::resize_region_bilinear(
+                icon,
+                0,
+                0,
+                icon.width,
+                icon.height,
+                rect.width,
+                rect.height,
+            )
+        };
+        let stride = (frame.width as usize) * 4;
+        for y in 0..rect.height {
+            let dy = rect.y + y;
+            if dy >= frame.height {
+                continue;
+            }
+            for x in 0..rect.width {
+                let dx = rect.x + x;
+                if dx >= frame.width {
+                    continue;
+                }
+                let soff = ((y as usize) * (resized.width as usize) + (x as usize)) * 4;
+                if resized.rgba[soff + 3] >= 128 {
+                    let doff = (dy as usize) * stride + (dx as usize) * 4;
+                    frame.rgba[doff..doff + 4].copy_from_slice(&resized.rgba[soff..soff + 4]);
+                }
+            }
+        }
+    }
+
+    fn draw_stack_digits(frame: &mut FrameSnapshot, rect: Rect, text: &str) {
+        const GLYPHS: &[(char, [&str; 12])] = &[
+            (
+                '0',
+                [
+                    "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##",
+                    "##....##", "##....##", "##....##", "##....##", ".##..##.", "..####..",
+                ],
+            ),
+            (
+                '1',
+                [
+                    "...##...", "..###...", ".####...", "...##...", "...##...", "...##...",
+                    "...##...", "...##...", "...##...", "...##...", ".######.", ".######.",
+                ],
+            ),
+            (
+                '2',
+                [
+                    ".######.", "##....##", "......##", "......##", ".....##.", "....##..",
+                    "...##...", "..##....", ".##.....", "##......", "########", "########",
+                ],
+            ),
+            (
+                '4',
+                [
+                    "....###.", "...####.", "..##.##.", ".##..##.", "##...##.", "##...##.",
+                    "########", "########", ".....##.", ".....##.", ".....##.", ".....##.",
+                ],
+            ),
+            (
+                '5',
+                [
+                    "########", "########", "##......", "##......", "#######.", "##....##",
+                    "......##", "......##", "......##", "##....##", ".######.", "..####..",
+                ],
+            ),
+        ];
+
+        let paint_digits = |buf: &mut [u8], bw: u32, bh: u32, start_x: u32, start_y: u32| {
+            let mut cx = start_x;
+            for ch in text.chars() {
+                let Some((_, rows)) = GLYPHS.iter().find(|(c, _)| *c == ch) else {
+                    continue;
+                };
+                for (ry, row) in rows.iter().enumerate() {
+                    for (rx, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            for oy in -1i32..=1 {
+                                for ox in -1i32..=1 {
+                                    let px = (cx as i32 + rx as i32 + ox).clamp(0, bw as i32 - 1)
+                                        as usize;
+                                    let py = (start_y as i32 + ry as i32 + oy)
+                                        .clamp(0, bh as i32 - 1)
+                                        as usize;
+                                    let off = (py * (bw as usize) + px) * 4;
+                                    buf[off..off + 4].copy_from_slice(&[6, 6, 8, 255]);
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ry, row) in rows.iter().enumerate() {
+                    for (rx, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            let px = ((cx as usize) + rx).min(bw as usize - 1);
+                            let py = ((start_y as usize) + ry).min(bh as usize - 1);
+                            let off = (py * (bw as usize) + px) * 4;
+                            buf[off..off + 4].copy_from_slice(&[245, 240, 225, 255]);
+                        }
+                    }
+                }
+                cx += 10;
+            }
+        };
+
+        if rect.width >= 56 && rect.height >= 56 {
+            let mut crop = crop_rgba(frame, rect).unwrap();
+            paint_digits(&mut crop.rgba, crop.width, crop.height, 4, 4);
+            blit_icon(frame, &crop, rect);
+        } else {
+            // For small Quad cells (<56px), render at 48x48 over cell art (~8.75px tall on 35px
+            // cells, matching PoE 2's readable Quad stack font) and Triangle-downscale.
+            let existing = crop_rgba(frame, rect).unwrap();
+            let mut cell = crate::game_view::resize_region_bilinear(
+                &existing,
+                0,
+                0,
+                existing.width,
+                existing.height,
+                48,
+                48,
+            );
+            paint_digits(&mut cell.rgba, 48, 48, 3, 3);
+            let img = image::RgbaImage::from_raw(48, 48, cell.rgba).unwrap();
+            let scaled = image::imageops::resize(
+                &img,
+                rect.width,
+                rect.height,
+                image::imageops::FilterType::Triangle,
+            );
+            let snap = FrameSnapshot {
+                width: rect.width,
+                height: rect.height,
+                rgba: scaled.into_raw(),
+            };
+            blit_icon(frame, &snap, rect);
+        }
+    }
+
+    fn build_test_bank() -> PreparedIconBank {
+        let t_ex = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "exalted-orb".to_owned(),
+            name: "Exalted Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: synth_distinct_icon(0, 70, 70),
+        })
+        .unwrap()
+        .with_is_stackable(true);
+
+        let t_div = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "divine-orb".to_owned(),
+            name: "Divine Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: synth_distinct_icon(1, 70, 70),
+        })
+        .unwrap()
+        .with_is_stackable(true);
+
+        let t_unique_2x3 = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "unique-plate".to_owned(),
+            name: "Unique Plate".to_owned(),
+            slot_size: ItemSlotSize { cols: 2, rows: 3 },
+            image: synth_distinct_icon(2, 140, 210),
+        })
+        .unwrap()
+        .with_is_unique(true);
+
+        let t_unique_3x1 = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "unique-belt-3x1".to_owned(),
+            name: "Unique Wide Blade".to_owned(),
+            slot_size: ItemSlotSize { cols: 3, rows: 1 },
+            image: synth_distinct_icon(3, 210, 70),
+        })
+        .unwrap()
+        .with_is_unique(true);
+
+        PreparedIconBank::new(vec![t_ex, t_div, t_unique_2x3, t_unique_3x1], true)
+    }
+
+    #[test]
+    fn detects_12x12_regular_stash_and_matches_stackables_and_multicell_uniques() {
+        let mut frame = blank_frame(2560, 1440);
+        let ox = 40u32;
+        let oy = 210u32;
+        let cell = NOMINAL_CELL_PX_1440;
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+
+        // Place 1x1 Divine Orb with stack 24 at (1, 1)
+        let div_rect = Rect {
+            x: ox + cell.round() as u32,
+            y: oy + cell.round() as u32,
+            width: cell.round() as u32,
+            height: cell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(1, 70, 70), div_rect);
+        draw_stack_digits(&mut frame, div_rect, "24");
+
+        // Place 2x3 Unique Plate at (4, 2)
+        let plate_rect = Rect {
+            x: ox + (4.0 * cell).round() as u32,
+            y: oy + (2.0 * cell).round() as u32,
+            width: (2.0 * cell).round() as u32,
+            height: (3.0 * cell).round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(2, 140, 210), plate_rect);
+
+        // Place 3x1 Unique Wide Blade at (6, 8)
+        let wide_rect = Rect {
+            x: ox + (6.0 * cell).round() as u32,
+            y: oy + (8.0 * cell).round() as u32,
+            width: (3.0 * cell).round() as u32,
+            height: cell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(3, 210, 70), wide_rect);
+
+        // Place unmatched rare item at (10, 10) -> must produce ZERO false positives!
+        let rare_rect = Rect {
+            x: ox + (10.0 * cell).round() as u32,
+            y: oy + (10.0 * cell).round() as u32,
+            width: cell.round() as u32,
+            height: cell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(99, 70, 70), rare_rect);
+
+        let bank = build_test_bank();
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+
+        assert_eq!(
+            res.panels.len(),
+            1,
+            "expected 1 panel, got {:?}",
+            res.panels
+        );
+        assert_eq!(res.panels[0].kind, StashPanelKind::RegularStash);
+        assert_eq!((res.panels[0].cols, res.panels[0].rows), (12, 12));
+
+        assert_eq!(
+            res.slots.len(),
+            3,
+            "expected 3 matched slots, got {:?}",
+            res.slots
+        );
+        let div = res
+            .slots
+            .iter()
+            .find(|s| s.match_kind == StashMatchKind::Single("divine-orb".to_owned()))
+            .expect("divine orb");
+        assert!(div.is_stackable);
+        assert!(!div.is_unique);
+        assert_eq!(div.stack.status, StackRead::Known(24));
+
+        let plate = res
+            .slots
+            .iter()
+            .find(|s| s.match_kind == StashMatchKind::Single("unique-plate".to_owned()))
+            .expect("unique plate");
+        assert!(plate.is_unique);
+        assert!(!plate.is_stackable);
+        assert_eq!(plate.stack.status, StackRead::NoDigits);
+
+        let wide = res
+            .slots
+            .iter()
+            .find(|s| s.match_kind == StashMatchKind::Single("unique-belt-3x1".to_owned()))
+            .expect("3x1 unique");
+        assert!(wide.is_unique);
+    }
+
+    #[test]
+    fn detects_24x24_quad_stash_without_misclassifying_as_12x12() {
+        let mut frame = blank_frame(2560, 1440);
+        let ox = 40u32;
+        let oy = 210u32;
+        let qcell = QUAD_CELL_PX_1440;
+        draw_grid(&mut frame, ox, oy, 24, 24, qcell);
+
+        // Place Exalted Orb with stack 15 at Quad cell (5, 7)
+        let ex_rect = Rect {
+            x: ox + (5.0 * qcell).round() as u32,
+            y: oy + (7.0 * qcell).round() as u32,
+            width: qcell.round() as u32,
+            height: qcell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(0, 70, 70), ex_rect);
+        draw_stack_digits(&mut frame, ex_rect, "15");
+
+        let bank = build_test_bank();
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+
+        assert_eq!(
+            res.panels.len(),
+            1,
+            "expected 1 Quad panel, got {:?}",
+            res.panels
+        );
+        assert_eq!(
+            res.panels[0].kind,
+            StashPanelKind::QuadStash,
+            "24x24 Quad tab MUST NOT be misclassified as 12x12 RegularStash"
+        );
+        assert_eq!((res.panels[0].cols, res.panels[0].rows), (24, 24));
+        assert_eq!(
+            res.slots.len(),
+            1,
+            "expected 1 matched Quad slot, got {:?}",
+            res.slots
+        );
+        assert_eq!(
+            res.slots[0].match_kind,
+            StashMatchKind::Single("exalted-orb".to_owned())
+        );
+        assert_eq!(res.slots[0].panel_kind, StashPanelKind::QuadStash);
+        assert_eq!(res.slots[0].stack.status, StackRead::Known(15));
+    }
+
+    #[test]
+    fn detects_dual_stash_and_inventory_simultaneously() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        draw_grid(&mut frame, 38, 210, 12, 12, cell);
+        draw_grid(&mut frame, 1665, 765, 12, 5, cell);
+
+        // One Exalted Orb in Stash, one Divine Orb in Inventory
+        let stash_slot = Rect {
+            x: 38 + (2.0 * cell).round() as u32,
+            y: 210 + (3.0 * cell).round() as u32,
+            width: cell.round() as u32,
+            height: cell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(0, 70, 70), stash_slot);
+
+        let inv_slot = Rect {
+            x: 1665 + (4.0 * cell).round() as u32,
+            y: 765 + (2.0 * cell).round() as u32,
+            width: cell.round() as u32,
+            height: cell.round() as u32,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(1, 70, 70), inv_slot);
+
+        let bank = build_test_bank();
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+
+        assert_eq!(
+            res.panels.len(),
+            2,
+            "expected Stash + Inventory, got {:?}",
+            res.panels
+        );
+        assert!(
+            res.panels
+                .iter()
+                .any(|p| p.kind == StashPanelKind::RegularStash)
+        );
+        assert!(
+            res.panels
+                .iter()
+                .any(|p| p.kind == StashPanelKind::Inventory)
+        );
+        assert_eq!(
+            res.slots.len(),
+            2,
+            "expected 2 slots across both panels, got {:?}",
+            res.slots
+        );
+        assert!(res.slots.iter().any(|s| {
+            s.panel_kind == StashPanelKind::RegularStash
+                && s.match_kind == StashMatchKind::Single("exalted-orb".to_owned())
+        }));
+        assert!(res.slots.iter().any(|s| {
+            s.panel_kind == StashPanelKind::Inventory
+                && s.match_kind == StashMatchKind::Single("divine-orb".to_owned())
+        }));
+    }
+
+    #[test]
+    fn detects_specialty_tab_irregular_slots_and_rejects_faint_grey_placeholders() {
+        let mut frame = blank_frame(2560, 1440);
+        // Irregular Currency-like layout: 5 framed 68x68 boxes in scattered positions.
+        let boxes = [
+            (120u32, 260u32),
+            (240, 260),
+            (410, 260),
+            (180, 410),
+            (350, 410),
+        ];
+        for &(bx, by) in &boxes {
+            draw_framed_box(&mut frame, bx, by, 68);
+        }
+
+        // Box 0: occupied Exalted Orb with stack 50
+        let r0 = Rect {
+            x: 120,
+            y: 260,
+            width: 68,
+            height: 68,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(0, 70, 70), r0);
+        draw_stack_digits(&mut frame, r0, "50");
+
+        // Box 1: occupied Divine Orb with stack 10
+        let r1 = Rect {
+            x: 240,
+            y: 260,
+            width: 68,
+            height: 68,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(1, 70, 70), r1);
+        draw_stack_digits(&mut frame, r1, "10");
+
+        // Box 2: faint greyscale placeholder silhouette of Divine Orb (must be REJECTED!)
+        let mut grey_placeholder = synth_distinct_icon(1, 70, 70);
+        for px in grey_placeholder.rgba.as_chunks_mut::<4>().0 {
+            if px[3] >= 128 {
+                let l = (0.299 * f32::from(px[0])
+                    + 0.587 * f32::from(px[1])
+                    + 0.114 * f32::from(px[2]))
+                    * 0.35;
+                let g = l as u8;
+                *px = [g, g, g, 255];
+            }
+        }
+        blit_icon(
+            &mut frame,
+            &grey_placeholder,
+            Rect {
+                x: 410,
+                y: 260,
+                width: 68,
+                height: 68,
+            },
+        );
+
+        // Box 3: unmatched rare item (must be REJECTED!)
+        blit_icon(
+            &mut frame,
+            &synth_distinct_icon(99, 70, 70),
+            Rect {
+                x: 180,
+                y: 410,
+                width: 68,
+                height: 68,
+            },
+        );
+        // Box 4: empty dark slot (must be REJECTED!)
+
+        let bank = build_test_bank();
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+
+        assert_eq!(
+            res.panels.len(),
+            1,
+            "expected 1 SpecialtyTab, got {:?}",
+            res.panels
+        );
+        assert_eq!(res.panels[0].kind, StashPanelKind::SpecialtyTab);
+        assert_eq!(
+            res.slots.len(),
+            2,
+            "only the 2 occupied currencies should match: {:?}",
+            res.slots
+        );
+        assert!(
+            res.slots.iter().any(|s| {
+                s.match_kind == StashMatchKind::Single("exalted-orb".to_owned())
+                    && s.stack.status == StackRead::Known(50)
+            }),
+            "expected exalted-orb Known(50), got slots: {:?}",
+            res.slots
+        );
+        assert!(res.slots.iter().any(|s| {
+            s.match_kind == StashMatchKind::Single("divine-orb".to_owned())
+                && s.stack.status == StackRead::Known(10)
+        }));
+    }
+
+    #[test]
+    fn negative_base_art_competitor_suppresses_false_positive_silently() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        draw_grid(&mut frame, 40, 210, 12, 12, cell);
+
+        // Put a negative base-art item in (0, 0).
+        let slot_rect = Rect {
+            x: 40,
+            y: 210,
+            width: cell.round() as u32,
+            height: cell.round() as u32,
+        };
+        let rare_art = synth_distinct_icon(99, 70, 70);
+        blit_icon(&mut frame, &rare_art, slot_rect);
+
+        // Include the base art in the bank as a non-whitelisted negative competitor (`allowed: false`).
+        let mut templates = build_test_bank().templates().to_vec();
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "base-rare-ring".to_owned(),
+                name: "Iron Ring".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: rare_art,
+            })
+            .unwrap(),
+        );
+        let bank = PreparedIconBank::new(templates, true);
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res.panels.len(), 1);
+        assert!(
+            res.slots.is_empty(),
+            "negative base-art competitor must be rejected silently with 0 false positives: {:?}",
+            res.slots
+        );
+    }
+
+    #[test]
+    fn real_fixture_ritual_inventory_open_detects_right_inventory_with_ritual_excluded() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("en")
+            .join("ritual_favours_inventory_open_sample.jpg");
+        let img = image::open(&path)
+            .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()))
+            .to_rgba8();
+        let raw = FrameSnapshot {
+            width: img.width(),
+            height: img.height(),
+            rgba: img.into_raw(),
+        };
+
+        let (view, norm) = normalize_to_1440(&raw);
+        let ritual_grid = locate_ritual_grid(&norm).expect("must locate Ritual grid");
+        let ritual_client = view.to_client_rect(ritual_grid.bounds);
+
+        let panels = detect_stash_panels(&raw, &[ritual_client]);
+        let inv = panels
+            .iter()
+            .find(|p| p.kind == StashPanelKind::Inventory)
+            .unwrap_or_else(|| {
+                panic!("expected right-side 12x5 Inventory panel, got panels: {panels:?}")
+            });
+
+        assert_eq!((inv.cols, inv.rows), (12, 5));
+        assert!(
+            inv.rect_client.x > raw.width / 2,
+            "Inventory must be on the right half: {inv:?}"
+        );
+        // Ritual rect must NOT be re-detected as another panel.
+        assert!(
+            panels
+                .iter()
+                .all(|p| !rects_overlap_significantly(p.rect_client, ritual_client)),
+            "excluded Ritual rect must not be re-detected: {panels:?}"
+        );
+    }
+
+    #[test]
+    fn coarse_prefilter_large_bank_and_omens_complete_and_ambiguous_guards() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        draw_grid(&mut frame, 40, 210, 12, 12, cell);
+
+        let ex_icon = synth_distinct_icon(0, 70, 70);
+        let div_icon = synth_distinct_icon(1, 70, 70);
+        let omen_icon = synth_distinct_icon(2, 70, 70);
+
+        // Place Exalted Orb at (0,0), Divine Orb (shared-art twin) at (1,0), Omen at (2,0).
+        for (col, icon) in [(0u32, &ex_icon), (1, &div_icon), (2, &omen_icon)] {
+            let rect = Rect {
+                x: 40 + (f64::from(col) * cell).round() as u32,
+                y: 210,
+                width: cell.round() as u32,
+                height: cell.round() as u32,
+            };
+            blit_icon(&mut frame, icon, rect);
+        }
+
+        // Build a 64-template 1x1 bank (>48 -> exercises coarse 8x8 prefilter).
+        let mut templates = Vec::with_capacity(64);
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "exalted-orb".to_owned(),
+                name: "Exalted Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: ex_icon,
+            })
+            .unwrap()
+            .with_is_stackable(true),
+        );
+        // Two templates with identical Divine art -> shared-art tie must be rejected silently!
+        for twin_id in ["divine-twin-a", "divine-twin-b"] {
+            templates.push(
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: twin_id.to_owned(),
+                    name: twin_id.to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: div_icon.clone(),
+                })
+                .unwrap()
+                .with_is_stackable(true),
+            );
+        }
+        // Omen template.
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-whittling".to_owned(),
+                name: "Omen of Whittling".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: omen_icon,
+            })
+            .unwrap()
+            .with_is_stackable(true),
+        );
+        // 60 distinct synthetic distractors to exceed SHORTLIST_BYPASS_THRESHOLD (48).
+        for k in 0u32..60 {
+            let mut img = FrameSnapshot {
+                width: 70,
+                height: 70,
+                rgba: vec![0u8; 70 * 70 * 4],
+            };
+            let r_base = ((k * 37 + 40) % 180) as u8;
+            let g_base = ((k * 73 + 60) % 180) as u8;
+            let b_base = ((k * 109 + 80) % 180) as u8;
+            for y in 10..60usize {
+                for x in 10..60usize {
+                    let wave =
+                        if ((x + (k as usize * 3)) % 9 < 4) ^ ((y + (k as usize * 5)) % 9 < 4) {
+                            55u8
+                        } else {
+                            0u8
+                        };
+                    let off = (y * 70 + x) * 4;
+                    img.rgba[off..off + 4].copy_from_slice(&[
+                        r_base.saturating_add(wave),
+                        g_base.saturating_add(wave),
+                        b_base.saturating_add(wave),
+                        255,
+                    ]);
+                }
+            }
+            templates.push(
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("distractor-{k}"),
+                    name: format!("Distractor {k}"),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img,
+                })
+                .unwrap()
+                .with_is_stackable(true),
+            );
+        }
+
+        // With `omens_complete = false`, Omen must be suppressed and shared-art Divine rejected,
+        // leaving ONLY Exalted Orb found through the coarse prefilter!
+        let bank_incomplete = PreparedIconBank::new(templates.clone(), false);
+        assert!(bank_incomplete.bucket_for(ItemSlotSize::ONE_BY_ONE).len() > 48);
+        let res_inc = scan_stash_frame(
+            &frame,
+            &bank_incomplete,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res_inc.slots.len(), 1, "got {:?}", res_inc.slots);
+        assert_eq!(
+            res_inc.slots[0].match_kind,
+            StashMatchKind::Single("exalted-orb".to_owned())
+        );
+
+        // With `omens_complete = true`, Omen is now allowed too (shared-art Divine still rejected).
+        let bank_complete = PreparedIconBank::new(templates, true);
+        let res_comp = scan_stash_frame(
+            &frame,
+            &bank_complete,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res_comp.slots.len(), 2, "got {:?}", res_comp.slots);
+        assert!(
+            res_comp
+                .slots
+                .iter()
+                .any(|s| s.match_kind == StashMatchKind::Single("omen-of-whittling".to_owned()))
+        );
+    }
+}

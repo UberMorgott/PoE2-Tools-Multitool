@@ -355,9 +355,11 @@ const undoStack = ref<SandboxUndoSnapshot[]>([]);
 const sandboxDivRate = ref<number | null>(null);
 const sandboxLoading = ref(false);
 const sandboxStepping = ref(false);
+const sandboxBusy = computed(() => sandboxStepping.value || sandboxLoading.value);
 const sandboxError = ref<string | null>(null);
 const actionSearch = ref('');
 const onlyLegalActions = ref(true);
+const actionsStale = ref(false);
 
 let nextLogId = 1;
 let actionsAbort: AbortController | null = null;
@@ -521,6 +523,7 @@ async function refreshSandboxActions(preserveError = false): Promise<void> {
   if (actionsAbort) actionsAbort.abort();
   const controller = new AbortController();
   actionsAbort = controller;
+  actionsStale.value = true;
   sandboxLoading.value = true;
   try {
     const req: SimActionsRequest = buildSandboxCommonPayload();
@@ -529,10 +532,13 @@ async function refreshSandboxActions(preserveError = false): Promise<void> {
     sandboxActions.value = resp.actions;
     affixLines.value = resp.affix_lines;
     sandboxGoalAchieved.value = resp.goal_achieved;
+    actionsStale.value = false;
     if (resp.divine_to_exalted > 0) sandboxDivRate.value = resp.divine_to_exalted;
     if (!preserveError) sandboxError.value = null;
   } catch (err) {
     if (isAbortError(err)) return;
+    sandboxActions.value = [];
+    actionsStale.value = true;
     sandboxError.value = errorText(err, 'Не удалось загрузить действия симулятора.');
   } finally {
     if (actionsAbort === controller) {
@@ -549,7 +555,10 @@ async function executeSandboxStep(
     unveilChoiceIndex?: number | null;
   },
 ): Promise<void> {
-  if (sandboxStepping.value) return;
+  const isUnveilAction =
+    options?.unveilOffer != null ||
+    (options?.unveilChoiceIndex !== null && options?.unveilChoiceIndex !== undefined);
+  if (sandboxBusy.value || (!isUnveilAction && actionsStale.value)) return;
   if (stepAbort) stepAbort.abort();
   const controller = new AbortController();
   stepAbort = controller;
@@ -1074,7 +1083,17 @@ onBeforeUnmount(() => {
           :class="{ active: subMode === 'sandbox' }"
           @click="subMode = 'sandbox'"
         >
-          🧪 Ручная песочница
+          <svg class="sim-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
+            />
+          </svg>
+          Ручная песочница
         </button>
         <button
           type="button"
@@ -1082,7 +1101,17 @@ onBeforeUnmount(() => {
           :class="{ active: subMode === 'strategy' }"
           @click="subMode = 'strategy'"
         >
-          ⚡ Тест стратегии решателя
+          <svg class="sim-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+            />
+          </svg>
+          Тест стратегии решателя
         </button>
       </div>
 
@@ -1199,7 +1228,7 @@ onBeforeUnmount(() => {
               <select
                 v-model.number="selectedBaseId"
                 class="select sim-select-full"
-                :disabled="sandboxStepping"
+                :disabled="sandboxBusy"
                 @change="handleBaseOrIlvlChange"
               >
                 <option v-for="b in catalog.bases" :key="b.base_id" :value="b.base_id">
@@ -1216,7 +1245,7 @@ onBeforeUnmount(() => {
                 max="100"
                 class="input mono"
                 style="width: 100%"
-                :disabled="sandboxStepping"
+                :disabled="sandboxBusy"
                 @change="handleBaseOrIlvlChange"
               />
             </label>
@@ -1226,7 +1255,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-sm"
-              :disabled="sandboxStepping"
+              :disabled="sandboxBusy"
               @click="handleResetWhiteBase"
             >
               ↺ Новая белая база
@@ -1234,7 +1263,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-sm btn-ghost"
-              :disabled="!undoStack.length || sandboxStepping"
+              :disabled="!undoStack.length || sandboxBusy"
               @click="handleUndoStep"
             >
               ↩ Шаг назад ({{ undoStack.length }})
@@ -1243,7 +1272,7 @@ onBeforeUnmount(() => {
               type="button"
               class="btn btn-sm"
               style="grid-column: 1 / -1"
-              :disabled="!solveRequest || sandboxStepping"
+              :disabled="!solveRequest || sandboxBusy"
               :title="
                 solveRequest
                   ? 'Загрузить стартовый предмет цели или чистую целевую базу и ilvl'
@@ -1307,7 +1336,24 @@ onBeforeUnmount(() => {
       <section class="sim-right-col">
         <div v-if="sandboxError" class="alert alert-error row-between">
           <span>{{ sandboxError }}</span>
-          <button type="button" class="btn btn-sm btn-ghost" @click="sandboxError = null">×</button>
+          <div class="row-wrap" style="gap: 6px">
+            <button
+              v-if="actionsStale && !sandboxLoading"
+              type="button"
+              class="btn btn-sm"
+              @click="refreshSandboxActions()"
+            >
+              Повторить
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              aria-label="Закрыть сообщение об ошибке"
+              @click="sandboxError = null"
+            >
+              ×
+            </button>
+          </div>
         </div>
 
         <!-- Interactive Well of Souls Panel -->
@@ -1325,7 +1371,7 @@ onBeforeUnmount(() => {
                 v-if="pendingUnveil.can_echo_reroll && !pendingUnveil.used_echo"
                 type="button"
                 class="btn btn-sm sim-echo-btn"
-                :disabled="sandboxStepping"
+                :disabled="sandboxBusy"
                 @click="handleEchoReroll"
               >
                 Предзнаменование эха Бездны (переролл)
@@ -1333,7 +1379,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                :disabled="sandboxStepping"
+                :disabled="sandboxBusy"
                 title="Закрыть текущее предложение Колодца душ и разблокировать действия"
                 @click="handleDismissUnveil"
               >
@@ -1349,7 +1395,7 @@ onBeforeUnmount(() => {
               type="button"
               class="sim-unveil-card"
               :class="{ 'sim-unveil-card--goal': choice.matches_goal }"
-              :disabled="sandboxStepping"
+              :disabled="sandboxBusy"
               @click="handlePickUnveilChoice(idx)"
             >
               <div class="row-between" style="width: 100%">
@@ -1395,7 +1441,10 @@ onBeforeUnmount(() => {
 
         <!-- Categorized Action Grid -->
         <div class="sim-actions-scroll">
-          <div v-if="!filteredActionGroups.length && !sandboxLoading" class="panel muted" style="text-align: center">
+          <div v-if="actionsStale && !sandboxLoading" class="panel muted" style="text-align: center">
+            Список действий не обновлён из-за ошибки загрузки. Нажмите «Повторить» для обновления.
+          </div>
+          <div v-else-if="!filteredActionGroups.length && !sandboxLoading" class="panel muted" style="text-align: center">
             Нет действий по текущему фильтру. Отключите «Только доступные сейчас», чтобы увидеть причины блокировки.
           </div>
 
@@ -1414,8 +1463,8 @@ onBeforeUnmount(() => {
                 :key="act.action_id"
                 type="button"
                 class="sim-action-btn"
-                :class="{ 'sim-action-btn--disabled': !act.legal || pendingUnveil !== null }"
-                :disabled="!act.legal || sandboxStepping || pendingUnveil !== null"
+                :class="{ 'sim-action-btn--disabled': !act.legal || sandboxBusy || actionsStale || pendingUnveil !== null }"
+                :disabled="!act.legal || sandboxBusy || actionsStale || pendingUnveil !== null"
                 :title="actionTooltip(act)"
                 @click="executeSandboxStep(act.action_id)"
               >
@@ -1559,7 +1608,14 @@ onBeforeUnmount(() => {
 
       <div v-if="strategyError" class="alert alert-error row-between">
         <span>{{ strategyError }}</span>
-        <button type="button" class="btn btn-sm btn-ghost" @click="strategyError = null">×</button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Закрыть сообщение об ошибке"
+          @click="strategyError = null"
+        >
+          ×
+        </button>
       </div>
 
       <!-- Empty state before first run -->
@@ -1592,7 +1648,25 @@ onBeforeUnmount(() => {
                 "
                 @click="togglePlayback"
               >
-                {{ isPlaying ? '⏸ Пауза' : '▶ Проиграть шаги' }}
+                <svg v-if="isPlaying" class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    d="M8 5v14M16 5v14"
+                  />
+                </svg>
+                <svg v-else class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon
+                    points="7,5 19,12 7,19"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span>{{ isPlaying ? 'Пауза' : 'Проиграть шаги' }}</span>
               </button>
               <div class="sim-speed-group">
                 <button
@@ -1626,7 +1700,23 @@ onBeforeUnmount(() => {
                 :disabled="playIndex >= maxPlayIndex"
                 @click="stepPlaybackOnce"
               >
-                ⏭ 1 шаг
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon
+                    points="5,6 14,12 5,18"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    d="M18 6v12"
+                  />
+                </svg>
+                <span>1 шаг</span>
               </button>
               <button
                 type="button"
@@ -1643,7 +1733,17 @@ onBeforeUnmount(() => {
                 title="Запустить новый случайный прогон стратегии"
                 @click="seedInput = ''; runStrategyTest('SingleTrace')"
               >
-                🎲 Новый крафт
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M20 11a8 8 0 1 0 2 5.3M20 4v7h-7"
+                  />
+                </svg>
+                <span>Новый крафт</span>
               </button>
             </div>
 
@@ -2202,6 +2302,9 @@ onBeforeUnmount(() => {
 }
 
 .sim-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 7px 14px;
   border: 1px solid #483825;
   background: linear-gradient(180deg, #1b1612, #120f0c);
@@ -2211,6 +2314,13 @@ onBeforeUnmount(() => {
   letter-spacing: 0.03em;
   cursor: pointer;
   transition: all 0.14s ease;
+}
+
+.sim-inline-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--text-gold);
 }
 
 .sim-mode-btn:hover {

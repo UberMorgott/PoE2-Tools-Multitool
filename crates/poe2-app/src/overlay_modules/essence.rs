@@ -226,6 +226,7 @@ impl EssenceModule {
                     highlight_rank: None,
                     confidence: quote.confidence,
                     tooltip_lines,
+                    is_slot: false,
                 });
             } else if cfg.show_unknown_badges {
                 annotations.push(OverlayAnnotation {
@@ -234,6 +235,7 @@ impl EssenceModule {
                     highlight_rank: None,
                     confidence: PriceConfidence::Unknown,
                     tooltip_lines: vec![format!("{} (unpriced)", essence.canonical_name)],
+                    is_slot: false,
                 });
             }
         }
@@ -279,6 +281,7 @@ impl EssenceModule {
             highlight_rank: summary_rank,
             confidence: summary_conf,
             tooltip_lines: summary_tooltip,
+            is_slot: false,
         });
 
         if cfg.show_legend {

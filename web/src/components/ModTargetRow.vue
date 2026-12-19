@@ -323,7 +323,13 @@ function compactRollText(t: WandModTierDto): string {
           <span class="muted">из {{ tiers.length }}</span>
         </span>
       </div>
-      <button type="button" class="btn btn-sm btn-crimson mod-rm-btn" title="Убрать мод из цели" @click="emit('remove')">
+      <button
+        type="button"
+        class="btn btn-sm btn-crimson mod-rm-btn"
+        title="Убрать мод из цели"
+        aria-label="Убрать мод из цели"
+        @click="emit('remove')"
+      >
         ✕
       </button>
     </div>
@@ -351,6 +357,7 @@ function compactRollText(t: WandModTierDto): string {
           :value="req.min_tier"
           class="select tier-bound-select mono"
           title="Верхняя граница (лучший тир, например T2)"
+          aria-label="Верхняя граница тира"
           @change="updateMinTier(Number(($event.target as HTMLSelectElement).value))"
         >
           <option v-for="t in tiers" :key="`lo-${t.tier}`" :value="t.tier">от T{{ t.tier }}</option>
@@ -360,6 +367,7 @@ function compactRollText(t: WandModTierDto): string {
           :value="req.max_tier"
           class="select tier-bound-select mono"
           title="Нижняя граница (худший допустимый тир, например T3)"
+          aria-label="Нижняя граница тира"
           @change="updateMaxTier(Number(($event.target as HTMLSelectElement).value))"
         >
           <option v-for="t in tiers" :key="`hi-${t.tier}`" :value="t.tier">до T{{ t.tier }}</option>
@@ -413,6 +421,7 @@ function compactRollText(t: WandModTierDto): string {
             :min="bounds.min"
             :max="bounds.max"
             :step="1"
+            aria-label="Минимальный порог ролла"
             class="roll-range-input"
             :class="{ 'roll-input--muted': anyRoll }"
           />
@@ -421,6 +430,7 @@ function compactRollText(t: WandModTierDto): string {
             <input
               v-model="rawRollInputValue"
               type="number"
+              aria-label="Минимальное значение ролла"
               class="input mono roll-num-input"
               :class="{
                 'roll-input--muted': anyRoll,
@@ -568,7 +578,7 @@ function compactRollText(t: WandModTierDto): string {
   padding: 3px 6px;
   border: 1px solid #3c3021;
   background: #100d0b;
-  color: var(--text-dim);
+  color: var(--text-muted);
   cursor: pointer;
   font-size: 0.72rem;
   transition: all 0.12s ease;

@@ -1,8 +1,11 @@
-//! Async overlay market + Ritual icon runtime backed by `<data_dir>/cache/`
-//! (`poe2_market::live_feeds` + `poe2_market::icons::IconCache`), monotonic league/refresh epoch
-//! guarding, and clean single-shot module dispatch (`Expedition` -> `Ritual` -> Stage 5 `Essence`).
+//! Async overlay market + icon runtime backed by `<data_dir>/cache/`
+//! (`poe2_market::live_feeds` + `poe2_market::icons::IconCache`) with local Steam PNG fallback
+//! (`<data_dir>/assets/icons/`), monotonic league/refresh epoch guarding, `Arc` snapshot sharing,
+//! and single-shot module dispatch (`Expedition` -> `Ritual` (+ right-side `Stash`) -> `Essence`
+//! -> `Stash`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -11,16 +14,18 @@ use std::time::Duration;
 use poe2_core::{
     CatalogIconEntry, FrameSnapshot, ItemSlotSize, OverlayAnnotation, PriceBook as _, Rect,
 };
+use poe2_data::dds_path_to_png_filename;
 use poe2_market::{
     ConsensusConfig, DEFAULT_CACHE_TTL, IconCache, LivePriceBook, fetch_active_leagues,
     fetch_live_price_book_with_ttl, validate_cdn_image_url,
 };
-use poe2_vision::ritual::PreparedIcon;
+use poe2_vision::ritual::{PreparedIcon, PreparedIconBank};
 
 use crate::overlay_modules::OverlayScanConfig;
 use crate::overlay_modules::essence::EssenceModule;
 use crate::overlay_modules::expedition::ExpeditionModule;
-use crate::overlay_modules::ritual::{RitualIconBank, RitualModule, prepare_icons_from_paths};
+use crate::overlay_modules::ritual::{RitualModule, prepare_icons_from_paths};
+use crate::overlay_modules::stash::StashModule;
 use crate::settings::MultitoolSettings;
 
 /// Default fallback league name if `fetch_active_leagues` fails while league is set to Auto.
@@ -56,6 +61,7 @@ const ICON_SYNC_BATCH_SIZE: usize = 150;
 pub struct OverlayScanResult {
     pub module_id: &'static str,
     pub annotations: Vec<OverlayAnnotation>,
+    pub stack_annotations: Option<Vec<OverlayAnnotation>>,
     pub ritual_grid_client: Option<Rect>,
 }
 
@@ -63,11 +69,15 @@ struct TargetLeagueState {
     desired_league: String,
 }
 
-/// Shared overlay price book, Ritual icon bank, monotonic refresh epoch, and analyzer modules.
+type SharedIconNamesMap = HashMap<String, Vec<String>>;
+
+/// Shared overlay price book, pre-indexed icon bank, monotonic refresh epoch, and analyzer modules.
 pub struct OverlayRuntime {
+    data_dir: PathBuf,
     cache_dir: PathBuf,
-    price_book: Arc<RwLock<Option<LivePriceBook>>>,
-    ritual_icons: Arc<RwLock<RitualIconBank>>,
+    price_book: Arc<RwLock<Option<Arc<LivePriceBook>>>>,
+    icon_bank: Arc<RwLock<Arc<PreparedIconBank>>>,
+    shared_icon_names: Arc<RwLock<Arc<SharedIconNamesMap>>>,
     commit_state: Mutex<TargetLeagueState>,
     refresh_epoch: Arc<AtomicU64>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -75,6 +85,7 @@ pub struct OverlayRuntime {
     expedition: ExpeditionModule,
     ritual: RitualModule,
     essence: EssenceModule,
+    stash: StashModule,
 }
 
 struct InFlightGuard(Arc<AtomicBool>);
@@ -97,9 +108,11 @@ impl OverlayRuntime {
     #[must_use]
     pub fn with_initial_league(data_dir: &Path, initial_league: &str) -> Self {
         Self {
+            data_dir: data_dir.to_path_buf(),
             cache_dir: data_dir.join("cache"),
             price_book: Arc::new(RwLock::new(None)),
-            ritual_icons: Arc::new(RwLock::new(RitualIconBank::default())),
+            icon_bank: Arc::new(RwLock::new(Arc::new(PreparedIconBank::default()))),
+            shared_icon_names: Arc::new(RwLock::new(Arc::new(HashMap::new()))),
             commit_state: Mutex::new(TargetLeagueState {
                 desired_league: initial_league.trim().to_owned(),
             }),
@@ -109,6 +122,7 @@ impl OverlayRuntime {
             expedition: ExpeditionModule::default(),
             ritual: RitualModule::default(),
             essence: EssenceModule::default(),
+            stash: StashModule::default(),
         }
     }
 
@@ -118,16 +132,16 @@ impl OverlayRuntime {
         &self.cache_dir
     }
 
-    /// Returns a handle to the shared live overlay [`LivePriceBook`].
+    /// Returns a handle to the shared live overlay [`LivePriceBook`] snapshot.
     #[must_use]
-    pub fn price_book_handle(&self) -> Arc<RwLock<Option<LivePriceBook>>> {
+    pub fn price_book_handle(&self) -> Arc<RwLock<Option<Arc<LivePriceBook>>>> {
         Arc::clone(&self.price_book)
     }
 
-    /// Returns a handle to the shared [`RitualIconBank`].
+    /// Returns a handle to the shared pre-indexed [`PreparedIconBank`] snapshot.
     #[must_use]
-    pub fn ritual_icons_handle(&self) -> Arc<RwLock<RitualIconBank>> {
-        Arc::clone(&self.ritual_icons)
+    pub fn icon_bank_handle(&self) -> Arc<RwLock<Arc<PreparedIconBank>>> {
+        Arc::clone(&self.icon_bank)
     }
 
     /// Enables automatic background network refreshes on startup and `PATCH /api/settings` league
@@ -155,7 +169,7 @@ impl OverlayRuntime {
             .price_book
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().is_none_or(LivePriceBook::is_stale)
+        guard.as_deref().is_none_or(LivePriceBook::is_stale)
     }
 
     /// Advances the monotonic refresh epoch, updates the desired target league, and invalidates
@@ -185,10 +199,15 @@ impl OverlayRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *book_guard = None;
             let mut icon_guard = self
-                .ritual_icons
+                .icon_bank
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *icon_guard = RitualIconBank::default();
+            *icon_guard = Arc::new(PreparedIconBank::default());
+            let mut shared_guard = self
+                .shared_icon_names
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *shared_guard = Arc::new(HashMap::new());
         }
         next_epoch
     }
@@ -221,15 +240,16 @@ impl OverlayRuntime {
         Some(self.refresh_epoch.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
-    /// Atomically publishes `(book, icons)` ONLY if `expected_epoch` is still the current
+    /// Atomically publishes `(book, bank)` ONLY if `expected_epoch` is still the current
     /// monotonic epoch AND `book.league` is compatible with the current desired target league.
     /// Returns `false` and discards stale-league/stale-epoch results otherwise.
     pub fn commit_if_current(
         &self,
         expected_epoch: u64,
         book: LivePriceBook,
-        icons: RitualIconBank,
+        bank: PreparedIconBank,
     ) -> bool {
+        let shared = Arc::new(collect_shared_icon_names(&book));
         let commit_guard = self
             .commit_state
             .lock()
@@ -249,14 +269,21 @@ impl OverlayRuntime {
                 .price_book
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *book_guard = Some(book);
+            *book_guard = Some(Arc::new(book));
         }
         {
             let mut icon_guard = self
-                .ritual_icons
+                .icon_bank
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *icon_guard = icons;
+            *icon_guard = Arc::new(bank);
+        }
+        {
+            let mut shared_guard = self
+                .shared_icon_names
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *shared_guard = shared;
         }
         true
     }
@@ -267,8 +294,9 @@ impl OverlayRuntime {
         &self,
         expected_epoch: u64,
         requested_league: &str,
-        book: LivePriceBook,
-        icons: RitualIconBank,
+        book: Arc<LivePriceBook>,
+        bank: Arc<PreparedIconBank>,
+        shared_names: Arc<HashMap<String, Vec<String>>>,
     ) -> bool {
         let commit_guard = self
             .commit_state
@@ -299,22 +327,29 @@ impl OverlayRuntime {
         }
         {
             let mut icon_guard = self
-                .ritual_icons
+                .icon_bank
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *icon_guard = icons;
+            *icon_guard = bank;
+        }
+        {
+            let mut shared_guard = self
+                .shared_icon_names
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *shared_guard = shared_names;
         }
         true
     }
 
-    /// Atomically updates ONLY [`RitualIconBank`] when `expected_epoch`, `requested_league`, and
+    /// Atomically updates ONLY [`PreparedIconBank`] when `expected_epoch`, `requested_league`, and
     /// `book_league` are still current (used for progressive staged icon batch publishes).
     fn commit_icons_if_current_for_league(
         &self,
         expected_epoch: u64,
         requested_league: &str,
         book_league: &str,
-        icons: RitualIconBank,
+        bank: Arc<PreparedIconBank>,
     ) -> bool {
         let commit_guard = self
             .commit_state
@@ -335,10 +370,10 @@ impl OverlayRuntime {
             return false;
         }
         let mut icon_guard = self
-            .ritual_icons
+            .icon_bank
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *icon_guard = icons;
+        *icon_guard = bank;
         true
     }
 
@@ -398,38 +433,50 @@ impl OverlayRuntime {
         }
 
         let priority_icons = select_priority_icons(&new_book);
+        let all_catalog_icons = new_book.icons.clone();
         let expected_omen_ids = collect_market_omen_ids(&new_book);
-        let shared_icon_names = collect_shared_icon_names(&new_book);
+        let shared_icon_names = Arc::new(collect_shared_icon_names(&new_book));
         let book_league = new_book.league.clone();
 
         // Fast staged publish: immediately commit LivePriceBook + all already-cached disk icons
-        // so Expedition and cached Ritual items are ready in ~2s before CDN icon sync completes.
+        // (with local Steam PNG fallback from `<data_dir>/assets/icons/` when CDN icon is missing)
+        // so Expedition, Ritual, and Stash are ready in ~2s before CDN icon sync completes.
         let offline_priority = priority_icons.clone();
         let cache_for_offline = self.cache_dir.clone();
-        let (mut loaded_ids, mut templates) = tokio::task::spawn_blocking(move || {
-            let Ok(icon_cache) = IconCache::with_spacing(&cache_for_offline, Duration::ZERO) else {
-                return (HashSet::new(), Vec::new());
-            };
-            let cached_map = icon_cache.load_cached_icons_offline(&offline_priority);
-            let loaded_ids: HashSet<String> = cached_map.keys().cloned().collect();
+        let local_icons_dir = self.data_dir.join("assets").join("icons");
+        let (mut cdn_loaded_ids, mut templates) = tokio::task::spawn_blocking(move || {
+            let mut cached_map = IconCache::with_spacing(&cache_for_offline, Duration::ZERO)
+                .map_or_else(
+                    |_| HashMap::new(),
+                    |icon_cache| icon_cache.load_cached_icons_offline(&offline_priority),
+                );
+            let cdn_loaded_ids: HashSet<String> = cached_map.keys().cloned().collect();
+            let fallback_paths = resolve_local_steam_icon_paths(
+                &all_catalog_icons,
+                &cdn_loaded_ids,
+                &local_icons_dir,
+            );
+            for (cid, path) in fallback_paths {
+                cached_map.entry(cid).or_insert(path);
+            }
             let cached_paths: Vec<(String, PathBuf)> = cached_map.into_iter().collect();
-            let templates = prepare_icons_from_paths(&offline_priority, &cached_paths);
-            (loaded_ids, templates)
+            let templates = prepare_icons_from_paths(&all_catalog_icons, &cached_paths);
+            (cdn_loaded_ids, templates)
         })
         .await
         .unwrap_or_default();
 
         let initial_omens_complete = are_omen_ids_complete(&expected_omen_ids, &templates);
-        let initial_bank = RitualIconBank {
-            templates: templates.clone(),
-            shared_icon_names: shared_icon_names.clone(),
-            omens_complete: initial_omens_complete,
-        };
+        let initial_bank = Arc::new(PreparedIconBank::new(
+            templates.clone(),
+            initial_omens_complete,
+        ));
         if !self.commit_if_current_for_league(
             expected_epoch,
             &requested_league,
-            new_book,
+            Arc::new(new_book),
             initial_bank,
+            shared_icon_names,
         ) {
             return false;
         }
@@ -445,7 +492,7 @@ impl OverlayRuntime {
             }
             let missing: Vec<CatalogIconEntry> = chunk
                 .iter()
-                .filter(|entry| !loaded_ids.contains(&entry.canonical_id))
+                .filter(|entry| !cdn_loaded_ids.contains(&entry.canonical_id))
                 .cloned()
                 .collect();
             if missing.is_empty() {
@@ -460,7 +507,7 @@ impl OverlayRuntime {
             let newly_cached: Vec<(String, PathBuf)> = report
                 .cached
                 .into_iter()
-                .filter(|(id, _)| loaded_ids.insert(id.clone()))
+                .filter(|(id, _)| cdn_loaded_ids.insert(id.clone()))
                 .collect();
             if !newly_cached.is_empty() {
                 let new_templates = tokio::task::spawn_blocking(move || {
@@ -469,13 +516,10 @@ impl OverlayRuntime {
                 .await
                 .unwrap_or_default();
                 if !new_templates.is_empty() {
-                    templates.extend(new_templates);
+                    merge_prepared_templates(&mut templates, new_templates);
                     let omens_complete = are_omen_ids_complete(&expected_omen_ids, &templates);
-                    let updated_bank = RitualIconBank {
-                        templates: templates.clone(),
-                        shared_icon_names: shared_icon_names.clone(),
-                        omens_complete,
-                    };
+                    let updated_bank =
+                        Arc::new(PreparedIconBank::new(templates.clone(), omens_complete));
                     if !self.commit_icons_if_current_for_league(
                         expected_epoch,
                         &requested_league,
@@ -540,11 +584,15 @@ impl OverlayRuntime {
 
     /// Runs the single-shot module dispatch chain on a captured RAM frame off the Win32 thread:
     /// 1. `ExpeditionModule` (when `settings.modules.expedition`)
-    /// 2. `RitualModule` (when `settings.modules.ritual`)
+    /// 2. `RitualModule` (when `settings.modules.ritual`), optionally merging right-side inventory
+    ///    annotations from `StashModule` (excluding `ritual_grid_client`) when `stash_pricer` is
+    ///    also enabled
     /// 3. `EssenceModule` (when `settings.modules.essence_vaal`)
+    /// 4. `StashModule` (when `settings.modules.stash_pricer`)
     ///
     /// Strictly never leaks `default_fallback_prices`: when no live price book is loaded yet,
     /// uses an empty [`LivePriceBook`] so panels/grids still detect and render `?` / status pills.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn analyze_frame(
         &self,
@@ -554,11 +602,12 @@ impl OverlayRuntime {
         if !settings.modules.expedition
             && !settings.modules.ritual
             && !settings.modules.essence_vaal
+            && !settings.modules.stash_pricer
         {
             return None;
         }
 
-        let (book_opt, icon_bank) = {
+        let (book_opt, icon_bank, shared_names) = {
             let _commit_guard = self
                 .commit_state
                 .lock()
@@ -567,18 +616,26 @@ impl OverlayRuntime {
                 .price_book
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let icons = self
-                .ritual_icons
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            (book, icons)
+                .as_ref()
+                .map(Arc::clone);
+            let icons = Arc::clone(
+                &self
+                    .icon_bank
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let shared = Arc::clone(
+                &self
+                    .shared_icon_names
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            (book, icons, shared)
         };
 
         let empty_book;
         let book_ref: &LivePriceBook = if let Some(b) = &book_opt {
-            b
+            b.as_ref()
         } else {
             empty_book =
                 LivePriceBook::new("", 0, 0.0, BTreeMap::new(), BTreeMap::new(), Vec::new());
@@ -595,19 +652,40 @@ impl OverlayRuntime {
                 return Some(OverlayScanResult {
                     module_id: "expedition",
                     annotations: anns,
+                    stack_annotations: None,
                     ritual_grid_client: None,
                 });
             }
         }
 
         if settings.modules.ritual {
-            let (anns, grid_client) = self
-                .ritual
-                .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg);
+            let (mut anns, grid_client) = self.ritual.analyze_with_prepared_bank(
+                frame,
+                book_ref,
+                &icon_bank,
+                &shared_names,
+                scan_cfg,
+            );
             if !anns.is_empty() {
+                let mut stack_annotations = None;
+                if settings.modules.stash_pricer {
+                    let exclude: Vec<Rect> = grid_client.into_iter().collect();
+                    let (stash_unit, stash_stack) = self
+                        .stash
+                        .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg, &exclude);
+                    if !stash_unit.is_empty() {
+                        if let Some(ss) = stash_stack {
+                            let mut merged_stack = anns.clone();
+                            merged_stack.extend(ss);
+                            stack_annotations = Some(merged_stack);
+                        }
+                        anns.extend(stash_unit);
+                    }
+                }
                 return Some(OverlayScanResult {
                     module_id: "ritual",
                     annotations: anns,
+                    stack_annotations,
                     ritual_grid_client: grid_client,
                 });
             }
@@ -619,6 +697,21 @@ impl OverlayRuntime {
                 return Some(OverlayScanResult {
                     module_id: "essence",
                     annotations: anns,
+                    stack_annotations: None,
+                    ritual_grid_client: None,
+                });
+            }
+        }
+
+        if settings.modules.stash_pricer {
+            let (unit_anns, stack_anns) =
+                self.stash
+                    .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg, &[]);
+            if !unit_anns.is_empty() {
+                return Some(OverlayScanResult {
+                    module_id: "stash",
+                    annotations: unit_anns,
+                    stack_annotations: stack_anns,
                     ritual_grid_client: None,
                 });
             }
@@ -748,31 +841,204 @@ pub fn collect_shared_icon_names(book: &LivePriceBook) -> HashMap<String, Vec<St
     map
 }
 
-/// Loads already-cached priority PNG and WebP icons from `<data_dir>/cache/icons/` without
-/// performing any network requests.
-#[must_use]
-pub fn load_cached_icons_offline(book: &LivePriceBook, cache_dir: &Path) -> RitualIconBank {
-    let shared_icon_names = collect_shared_icon_names(book);
-    let priority = select_priority_icons(book);
-    let Ok(icon_cache) = IconCache::with_spacing(cache_dir, Duration::ZERO) else {
-        let omens_complete = are_omens_complete(book, &[]);
-        return RitualIconBank {
-            templates: Vec::new(),
-            shared_icon_names,
-            omens_complete,
-        };
-    };
-    let existing: Vec<(String, PathBuf)> = icon_cache
-        .load_cached_icons_offline(&priority)
-        .into_iter()
+fn merge_prepared_templates(existing: &mut Vec<PreparedIcon>, incoming: Vec<PreparedIcon>) {
+    let mut idx_by_id: HashMap<String, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.canonical_id.clone(), i))
         .collect();
-    let templates = prepare_icons_from_paths(&priority, &existing);
-    let omens_complete = are_omens_complete(book, &templates);
-    RitualIconBank {
-        templates,
-        shared_icon_names,
-        omens_complete,
+    for icon in incoming {
+        if let Some(&idx) = idx_by_id.get(&icon.canonical_id) {
+            existing[idx] = icon;
+        } else {
+            idx_by_id.insert(icon.canonical_id.clone(), existing.len());
+            existing.push(icon);
+        }
     }
+}
+
+fn decode_base64_permissive(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|&b| b != b'=')
+        .map(|b| match b {
+            b'-' => b'+',
+            b'_' => b'/',
+            other => other,
+        })
+        .collect();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0_u8; 4];
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if chunk.len() > 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+fn extract_art_path_from_json(val: &serde_json::Value) -> Option<&str> {
+    if let Some(obj) = val.as_object()
+        && let Some(f) = obj.get("f").and_then(serde_json::Value::as_str)
+        && !f.trim().is_empty()
+    {
+        return Some(f.trim());
+    }
+    if let Some(arr) = val.as_array() {
+        for elem in arr {
+            if let Some(f) = extract_art_path_from_json(elem) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+fn strip_trailing_hex_hash(stem: &str) -> &str {
+    if let Some((prefix, suffix)) = stem.rsplit_once('_')
+        && !prefix.is_empty()
+        && (8..=16).contains(&suffix.len())
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return prefix;
+    }
+    stem
+}
+
+/// Resolves fallback local Steam PNG files under `<data_dir>/assets/icons/` for catalog entries not
+/// present in the CDN cache. Preserves `CatalogIconEntry` metadata (including `icon_ambiguous`,
+/// `is_unique`, and `(3, 1)`/`(4, 1)` slot sizes) when passed to `prepare_icons_from_paths`.
+#[must_use]
+pub fn resolve_local_steam_icon_paths<S: std::hash::BuildHasher>(
+    catalog: &[CatalogIconEntry],
+    already_loaded_ids: &HashSet<String, S>,
+    local_icons_dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    if !local_icons_dir.is_dir() {
+        return Vec::new();
+    }
+
+    // Index `<data_dir>/assets/icons/*.png` by lowercased stripped stem (keeping only unambiguous
+    // stems so two unrelated items sharing a basename across folders never collide).
+    let mut unique_stem_map: HashMap<String, Option<PathBuf>> = HashMap::new();
+    if let Ok(read_dir) = fs::read_dir(local_icons_dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let key = strip_trailing_hex_hash(stem).to_ascii_lowercase();
+                unique_stem_map
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(path));
+            }
+        }
+    }
+
+    let mut resolved = Vec::new();
+    for entry in catalog {
+        if already_loaded_ids.contains(&entry.canonical_id) {
+            continue;
+        }
+        // 1. Exact deterministic match via GGG `/gen/image/<b64>/` `"f"` virtual DDS path.
+        if let Some(pos) = entry.image_url.find("/gen/image/") {
+            let rest = &entry.image_url[pos + "/gen/image/".len()..];
+            let b64 = rest.split('/').next().unwrap_or("");
+            if let Some(decoded) = decode_base64_permissive(b64)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded)
+                && let Some(art_path) = extract_art_path_from_json(&val)
+            {
+                let dds_path = if art_path
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("art/"))
+                {
+                    format!("{art_path}.dds")
+                } else {
+                    format!("Art/{art_path}.dds")
+                };
+                let candidate = local_icons_dir.join(dds_path_to_png_filename(&dds_path));
+                if candidate.is_file() {
+                    resolved.push((entry.canonical_id.clone(), candidate));
+                    continue;
+                }
+            }
+        }
+
+        // 2. Direct `<canonical_id>.png` match (guard against path separators).
+        if !entry.canonical_id.is_empty()
+            && !entry.canonical_id.contains(['/', '\\', ':', '\0'])
+            && !entry.canonical_id.contains("..")
+        {
+            let direct = local_icons_dir.join(format!("{}.png", entry.canonical_id));
+            if direct.is_file() {
+                resolved.push((entry.canonical_id.clone(), direct));
+                continue;
+            }
+        }
+
+        // 3. Unique basename stem match from URL filename (e.g. `SanctumJewel.png`).
+        let url_no_query = entry
+            .image_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&entry.image_url);
+        if let Some(file_name) = url_no_query.rsplit('/').next()
+            && let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str())
+            && !stem.is_empty()
+            && let Some(Some(path)) = unique_stem_map.get(&stem.to_ascii_lowercase())
+        {
+            resolved.push((entry.canonical_id.clone(), path.clone()));
+        }
+    }
+
+    resolved
+}
+
+/// Loads already-cached priority PNG and WebP icons from `<data_dir>/cache/icons/` (falling back
+/// to local Steam PNG files in `<data_dir>/assets/icons/` when available) without performing any
+/// network requests.
+#[must_use]
+pub fn load_cached_icons_offline(book: &LivePriceBook, cache_dir: &Path) -> PreparedIconBank {
+    let priority = select_priority_icons(book);
+    let mut cached_map = IconCache::with_spacing(cache_dir, Duration::ZERO).map_or_else(
+        |_| HashMap::new(),
+        |icon_cache| icon_cache.load_cached_icons_offline(&priority),
+    );
+    if let Some(data_dir) = cache_dir.parent() {
+        let local_icons_dir = data_dir.join("assets").join("icons");
+        let loaded_ids: HashSet<String> = cached_map.keys().cloned().collect();
+        for (cid, path) in
+            resolve_local_steam_icon_paths(&book.icons, &loaded_ids, &local_icons_dir)
+        {
+            cached_map.entry(cid).or_insert(path);
+        }
+    }
+    let existing: Vec<(String, PathBuf)> = cached_map.into_iter().collect();
+    let templates = prepare_icons_from_paths(&book.icons, &existing);
+    let omens_complete = are_omens_complete(book, &templates);
+    PreparedIconBank::new(templates, omens_complete)
 }
 
 #[cfg(test)]
@@ -785,8 +1051,12 @@ mod tests {
     use poe2_core::{CatalogIconEntry, FrameSnapshot, ItemSlotSize, PriceConfidence, PriceQuote};
     use poe2_market::LivePriceBook;
 
-    use super::{MAX_SYNC_ICONS, OverlayRuntime, are_omens_complete, select_priority_icons};
-    use crate::overlay_modules::ritual::RitualIconBank;
+    use poe2_vision::ritual::PreparedIconBank;
+
+    use super::{
+        MAX_SYNC_ICONS, OverlayRuntime, are_omens_complete, load_cached_icons_offline,
+        select_priority_icons,
+    };
     use crate::settings::MultitoolSettings;
 
     fn now_unix_secs() -> u64 {
@@ -826,7 +1096,7 @@ mod tests {
         assert!(rt.commit_if_current(
             epoch1,
             test_book("Conquerors of Wraeclast", 150.0),
-            RitualIconBank::default(),
+            PreparedIconBank::default(),
         ));
         assert!(!rt.needs_refresh());
 
@@ -840,7 +1110,7 @@ mod tests {
         assert!(!rt.commit_if_current(
             epoch1,
             test_book("Conquerors of Wraeclast", 155.0),
-            RitualIconBank::default(),
+            PreparedIconBank::default(),
         ));
         assert!(rt.price_book_handle().read().unwrap().is_none());
 
@@ -848,7 +1118,7 @@ mod tests {
         assert!(rt.commit_if_current(
             epoch2,
             test_book("Standard", 220.0),
-            RitualIconBank::default(),
+            PreparedIconBank::default(),
         ));
         let committed = rt.price_book_handle().read().unwrap().clone().unwrap();
         assert_eq!(committed.league, "Standard");
@@ -867,7 +1137,7 @@ mod tests {
         assert!(!rt.commit_if_current(
             epoch3,
             test_book("Conquerors of Wraeclast", 155.0),
-            RitualIconBank::default(),
+            PreparedIconBank::default(),
         ));
         let still_standard = rt.price_book_handle().read().unwrap().clone().unwrap();
         assert_eq!(still_standard.league, "Standard");
@@ -1077,6 +1347,8 @@ mod tests {
         let mut disabled = MultitoolSettings::default();
         disabled.modules.expedition = false;
         disabled.modules.ritual = false;
+        disabled.modules.essence_vaal = false;
+        disabled.modules.stash_pricer = false;
         assert!(rt.analyze_frame(&frame, &disabled).is_none());
 
         // Enabled Ritual with no LivePriceBook loaded detects grid and emits `?` badges, NEVER fallback prices.
@@ -1293,5 +1565,101 @@ mod tests {
         .expect("prepare resurgence template");
 
         assert!(!are_omens_complete(&book, &[resurgence_tmpl]));
+    }
+
+    #[test]
+    fn offline_icon_bank_includes_3x1_4x1_uniques_and_steam_png_fallback_preserving_ambiguity() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_overlay_steam_fb_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        let cache_dir = dir.join("cache");
+        let local_icons = dir.join("assets").join("icons");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&local_icons).unwrap();
+
+        let write_png = |path: &std::path::Path, w: u32, h: u32| {
+            let mut img = image::RgbaImage::new(w, h);
+            for y in 2..(h - 2) {
+                for x in 2..(w - 2) {
+                    img.put_pixel(
+                        x,
+                        y,
+                        image::Rgba([
+                            u8::try_from((x * 11) % 255).unwrap(),
+                            u8::try_from((y * 13) % 255).unwrap(),
+                            180,
+                            255,
+                        ]),
+                    );
+                }
+            }
+            img.save(path).unwrap();
+        };
+
+        // Create local Steam PNG files for a 3x1 unique, 4x1 unique, and an ambiguous 1x1 currency.
+        let p_3x1 = local_icons.join("wide-unique-3x1.png");
+        let p_4x1 = local_icons.join("wide-unique-4x1.png");
+        let p_amb = local_icons.join(poe2_data::dds_path_to_png_filename(
+            "Art/2DItems/Currency/CurrencyRerollRare.dds",
+        ));
+        write_png(&p_3x1, 48, 16);
+        write_png(&p_4x1, 64, 16);
+        write_png(&p_amb, 32, 32);
+
+        // Encode `{"f":"2DItems/Currency/CurrencyRerollRare"}` into GGG `/gen/image/<b64>/`.
+        let b64_f = "eyJmIjoiMkRJdGVtcy9DdXJyZW5jeS9DdXJyZW5jeVJlcm9sbFJhcmUifQ";
+        let icons = vec![
+            CatalogIconEntry {
+                canonical_id: "wide-unique-3x1".to_owned(),
+                name: "Wide Unique 3x1".to_owned(),
+                category: "UniqueWeapons".to_owned(),
+                slot_size: ItemSlotSize { cols: 3, rows: 1 },
+                image_url: "https://web.poecdn.com/gen/image/test/wide3x1.png".to_owned(),
+                is_unique: true,
+                icon_ambiguous: false,
+            },
+            CatalogIconEntry {
+                canonical_id: "wide-unique-4x1".to_owned(),
+                name: "Wide Unique 4x1".to_owned(),
+                category: "UniqueWeapons".to_owned(),
+                slot_size: ItemSlotSize { cols: 4, rows: 1 },
+                image_url: "https://web.poecdn.com/gen/image/test/wide4x1.png".to_owned(),
+                is_unique: true,
+                icon_ambiguous: false,
+            },
+            CatalogIconEntry {
+                canonical_id: "chaos-shared".to_owned(),
+                name: "Chaos Orb".to_owned(),
+                category: "Currency".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image_url: format!("https://web.poecdn.com/gen/image/{b64_f}/hash/Chaos.png"),
+                is_unique: false,
+                icon_ambiguous: true,
+            },
+        ];
+
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            icons,
+        );
+        let bank = load_cached_icons_offline(&book, &cache_dir);
+        assert_eq!(bank.len(), 3);
+        assert_eq!(bank.bucket_for(ItemSlotSize { cols: 3, rows: 1 }).len(), 1);
+        assert_eq!(bank.bucket_for(ItemSlotSize { cols: 4, rows: 1 }).len(), 1);
+        let amb = bank
+            .templates()
+            .iter()
+            .find(|t| t.canonical_id == "chaos-shared")
+            .expect("fallback loaded via GGG /gen/image/ art path");
+        assert!(amb.icon_ambiguous);
+        assert!(amb.is_stackable);
+        assert!(!amb.is_unique);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

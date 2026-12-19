@@ -7,6 +7,7 @@ import type {
   MultitoolSettings,
   SettingsPatch,
   SettingsResponse,
+  UpdateStatus,
 } from './types';
 
 export const DEFAULT_HOTKEY_BINDINGS = {
@@ -30,11 +31,13 @@ function makeDefaultSettings(): MultitoolSettings {
       hide_on_focus_loss: true,
       copy_overlay_screenshot: false,
       min_display_ex: 0,
+      stack_modifier: 'shift',
     },
     modules: {
       expedition: true,
       ritual: true,
       essence_vaal: true,
+      stash_pricer: true,
     },
     updates: {
       auto_check: true,
@@ -60,7 +63,16 @@ export interface NativeHotkeyCaptureRecord {
 const settings = ref<MultitoolSettings>(makeDefaultSettings());
 const hotkeyStatus = ref<HotkeyStatusMap>(makeDefaultHotkeyStatus());
 const lastNativeHotkeyCapture = ref<NativeHotkeyCaptureRecord | null>(null);
-const currentVersion = ref<string>('0.1.0');
+const currentVersion = ref<string>('');
+const updateStatus = ref<UpdateStatus>({
+  current_version: '',
+  latest_version: null,
+  update_available: false,
+  checking: false,
+  installing: false,
+  release_url: null,
+  last_error: null,
+});
 const loading = ref(false);
 const saving = ref(false);
 const error = ref('');
@@ -70,15 +82,25 @@ let appliedVersion = 0;
 let nativeHotkeyCaptureSeq = 0;
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
-function triggerSavedFlash(): void {
-  savedFlash.value = true;
+function clearSavedFlash(): void {
+  savedFlash.value = false;
   if (flashTimer !== null) {
     clearTimeout(flashTimer);
+    flashTimer = null;
   }
+}
+
+function triggerSavedFlash(): void {
+  clearSavedFlash();
+  savedFlash.value = true;
   flashTimer = setTimeout(() => {
     savedFlash.value = false;
     flashTimer = null;
   }, 1800);
+}
+
+export function clearError(): void {
+  error.value = '';
 }
 
 function applyResponse(resp: SettingsResponse): boolean {
@@ -104,6 +126,9 @@ function applyResponse(resp: SettingsResponse): boolean {
   }
   if (typeof resp.current_version === 'string' && resp.current_version.trim()) {
     currentVersion.value = resp.current_version;
+    if (!updateStatus.value.current_version) {
+      updateStatus.value = { ...updateStatus.value, current_version: resp.current_version };
+    }
   }
   return true;
 }
@@ -124,6 +149,7 @@ export async function loadSettings(): Promise<SettingsResponse | null> {
 }
 
 export async function patchSettings(patch: SettingsPatch): Promise<SettingsResponse | null> {
+  clearSavedFlash();
   saving.value = true;
   error.value = '';
   try {
@@ -132,6 +158,7 @@ export async function patchSettings(patch: SettingsPatch): Promise<SettingsRespo
     triggerSavedFlash();
     return resp;
   } catch (err) {
+    clearSavedFlash();
     error.value = err instanceof Error ? err.message : String(err);
     return null;
   } finally {
@@ -149,6 +176,14 @@ export function applySseHotkeyCaptured(ev: HotkeyCapturedEvent): void {
     seq: nativeHotkeyCaptureSeq,
     event: ev,
   };
+}
+
+export function applySseUpdateStatus(st: UpdateStatus): void {
+  if (!st || typeof st !== 'object') return;
+  updateStatus.value = { ...st };
+  if (!currentVersion.value && typeof st.current_version === 'string' && st.current_version.trim()) {
+    currentVersion.value = st.current_version;
+  }
 }
 
 export interface CurrencyRates {
@@ -243,14 +278,17 @@ export function useSettings() {
     hotkeyStatus,
     lastNativeHotkeyCapture,
     currentVersion,
+    updateStatus,
     loading,
     saving,
     error,
     savedFlash,
     loadSettings,
     patchSettings,
+    clearError,
     applySseSettings,
     applySseHotkeyCaptured,
+    applySseUpdateStatus,
     formatDisplayPrice,
   };
 }

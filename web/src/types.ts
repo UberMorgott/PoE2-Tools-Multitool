@@ -118,6 +118,7 @@ export interface HotkeyCapturedEvent {
 export type DisplayCurrency = 'Auto' | 'Exalted' | 'Chaos' | 'Divine';
 export type AppLanguage = 'ru' | 'en';
 export type HotkeySlotKey = 'wallet_scan' | 'overlay_scan' | 'overlay_hide';
+export type StackModifier = 'shift' | 'ctrl' | 'alt';
 
 export interface HotkeyBindings {
   wallet_scan: string;
@@ -131,12 +132,14 @@ export interface OverlaySettings {
   hide_on_focus_loss: boolean;
   copy_overlay_screenshot: boolean;
   min_display_ex: number;
+  stack_modifier: StackModifier;
 }
 
 export interface ModuleSettings {
   expedition: boolean;
   ritual: boolean;
   essence_vaal: boolean;
+  stash_pricer: boolean;
 }
 
 export interface UpdateSettings {
@@ -375,6 +378,7 @@ export interface CustomEntryOfferInput {
   astrid_socketed?: boolean;
   has_open_augment_socket?: boolean;
   can_add_augment_socket?: boolean;
+  league?: string;
 }
 
 export interface TradeStatFilter {
@@ -798,6 +802,16 @@ export interface WalletScanItemDto {
   bbox: [number, number, number, number];
 }
 
+export interface WalletResponse {
+  balances: Record<string, number>;
+  revision?: number;
+}
+
+export interface WalletPutRequest {
+  balances: Record<string, number>;
+  expected_revision?: number;
+}
+
 export interface WalletScanResponse {
   image_width: number;
   image_height: number;
@@ -918,7 +932,7 @@ export interface TradeFilterDraft {
   rarity: string;
   fractured_mod: string;
   fractured_min_value: number | null;
-  min_ilvl: number;
+  min_ilvl: number | null;
   fractured_only: boolean;
   max_price_div: number | null;
   override_trade_category: string | null;

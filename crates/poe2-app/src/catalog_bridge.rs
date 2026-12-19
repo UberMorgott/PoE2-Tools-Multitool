@@ -2324,8 +2324,23 @@ fn is_mod_allowed_on_base(
     base_tags: &[String],
     weights: &[WeightEntry],
 ) -> bool {
-    if !m.is_essence_only && resolve_item_mod_weight(m, base_tags, weights).is_eligible() {
-        return true;
+    if !m.is_essence_only {
+        let resolved = resolve_item_mod_weight(m, base_tags, weights);
+        if resolved.is_eligible() {
+            return true;
+        }
+        // Keep mods zeroed via explicit manual override visible in the catalog/weights UI so the
+        // user can still inspect or reset them (solver pools still exclude weight == 0.0).
+        if matches!(
+            resolved,
+            ResolvedWeight::Known {
+                manual_override: true,
+                ..
+            }
+        ) && resolve_effective_weight(m, base_tags, &[]).is_eligible()
+        {
+            return true;
+        }
     }
     if direct_essence_mod_ids.contains(m.id.as_str())
         && !is_essence_mod_banned_on_base(m, base_tags, false)

@@ -46,7 +46,24 @@ impl OverlayWindow {
         client_rect_screen: ScreenRect,
         annotations: &[OverlayAnnotation],
     ) -> Result<(), String> {
-        let _ = self.update_and_capture_bgra(client_rect_screen, annotations, false)?;
+        let _ = self.update_dual_and_capture_bgra(client_rect_screen, annotations, None, false)?;
+        Ok(())
+    }
+
+    /// Renders `primary` (per-unit) and optional `alternate` (stack-total) surfaces once on scan,
+    /// presenting `primary` immediately. Subsequent [`Self::present_stack_mode`] calls toggle
+    /// between the pre-rendered surfaces with zero re-rendering and zero heap allocations.
+    ///
+    /// # Errors
+    /// Returns an error if offscreen DIB allocation, Direct2D rendering, or `UpdateLayeredWindow`
+    /// fails.
+    pub fn update_dual(
+        &mut self,
+        client_rect_screen: ScreenRect,
+        primary: &[OverlayAnnotation],
+        alternate: Option<&[OverlayAnnotation]>,
+    ) -> Result<(), String> {
+        let _ = self.update_dual_and_capture_bgra(client_rect_screen, primary, alternate, false)?;
         Ok(())
     }
 
@@ -63,16 +80,50 @@ impl OverlayWindow {
         annotations: &[OverlayAnnotation],
         capture_bgra: bool,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.update_dual_and_capture_bgra(client_rect_screen, annotations, None, capture_bgra)
+    }
+
+    /// Renders `primary` and optional `alternate` overlay surfaces once, presents `primary`, and
+    /// optionally copies the rendered `primary` premultiplied BGRA pixels for clipboard export.
+    ///
+    /// # Errors
+    /// Returns an error if offscreen DIB allocation, Direct2D rendering, or `UpdateLayeredWindow`
+    /// fails.
+    pub fn update_dual_and_capture_bgra(
+        &mut self,
+        client_rect_screen: ScreenRect,
+        primary: &[OverlayAnnotation],
+        alternate: Option<&[OverlayAnnotation]>,
+        capture_bgra: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
             self.inner
-                .update(client_rect_screen, annotations, capture_bgra)
+                .update_dual(client_rect_screen, primary, alternate, capture_bgra)
         }
         #[cfg(not(windows))]
         {
-            let _ = (client_rect_screen, capture_bgra);
-            self.visible = !annotations.is_empty();
+            let _ = (client_rect_screen, alternate, capture_bgra);
+            self.visible = !primary.is_empty();
             Ok(None)
+        }
+    }
+
+    /// Switches the visible layered window between the pre-rendered primary (unit) and alternate
+    /// (stack-total) surfaces via `UpdateLayeredWindow` with zero re-rendering and zero heap
+    /// allocations.
+    ///
+    /// # Errors
+    /// Returns an error if `UpdateLayeredWindow` fails.
+    pub fn present_stack_mode(&mut self, show_stack_total: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.inner.present_stack_mode(show_stack_total)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = show_stack_total;
+            Ok(())
         }
     }
 
@@ -321,15 +372,7 @@ mod win_clipboard {
 const TWO_LINE_MIN_FONT_PX: f32 = 5.0;
 const TWO_LINE_MAX_FONT_PX: f32 = 19.5;
 const TWO_LINE_CHAR_WIDTH_RATIO: f32 = 0.55;
-
-fn is_slot_annotation(rh: f32, badge_text: &str, ui_scale: f32) -> bool {
-    let slot_threshold = if badge_text.contains('\n') {
-        (34.0 * ui_scale).max(24.0)
-    } else {
-        (44.0 * ui_scale).max(26.0)
-    };
-    rh > slot_threshold
-}
+const SINGLE_LINE_SLOT_MIN_FONT_PX: f32 = 6.0;
 
 /// Pure pixel layout for a slot bottom pill (single-line or compact 2-line warning).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -358,13 +401,16 @@ fn compute_slot_pill_layout(
     canvas_h: f32,
     ui_scale: f32,
 ) -> SlotPillLayout {
+    let canvas_w = canvas_w.max(0.0);
+    let canvas_h = canvas_h.max(0.0);
+    let ui_scale = ui_scale.max(0.0);
+    let max_h = rh.max(1.0);
     if badge_text.contains('\n') {
         let left = rx.clamp(0.0, canvas_w);
         let right = (rx + rw).clamp(left, canvas_w);
-        let max_h = rh.max(1.0);
-        let pill_h = (34.0 * ui_scale).clamp(24.0, max_h).min(max_h);
+        let pill_h = (34.0 * ui_scale).max(24.0).min(max_h);
         let bottom = (ry + rh).clamp(0.0, canvas_h);
-        let top = (bottom - pill_h).max(ry.max(0.0));
+        let top = (bottom - pill_h).max(ry.max(0.0)).min(bottom);
         let mid = top + (bottom - top) * 0.5;
         let pad_h = if (right - left) < 44.0 { 1.0 } else { 2.0 };
         let inner_w = (right - left - 2.0 * pad_h).max(1.0);
@@ -392,15 +438,26 @@ fn compute_slot_pill_layout(
             is_two_line: true,
         }
     } else {
-        let pill_h = (25.0 * ui_scale).clamp(18.0, rh.max(18.0));
-        let min_w = if badge_text == "?" {
-            26.0 * ui_scale
+        let is_compact_slot = rw < 50.0 * ui_scale || rh < 44.0 * ui_scale;
+        let pill_h = if is_compact_slot {
+            let hi = (25.0 * ui_scale).min(max_h);
+            (rh * 0.56).max(13.0).min(hi)
         } else {
-            56.0 * ui_scale
+            (25.0 * ui_scale).max(18.0).min(max_h)
         };
-        let pill_w = rw.max(min_w).min(canvas_w);
-        let pill_x = rx.min((canvas_w - pill_w).max(0.0));
+        let pill_w = if is_compact_slot {
+            rw.max(0.0).min(canvas_w)
+        } else {
+            let min_w = if badge_text == "?" {
+                26.0 * ui_scale
+            } else {
+                56.0 * ui_scale
+            };
+            rw.max(min_w).min(canvas_w)
+        };
+        let pill_x = rx.clamp(0.0, (canvas_w - pill_w).max(0.0));
         let pill_y = (ry + rh - pill_h).clamp(0.0, (canvas_h - pill_h).max(0.0));
+        let pad_h = if is_compact_slot { 1.0 } else { 3.0 };
         SlotPillLayout {
             left: pill_x,
             top: pill_y,
@@ -410,7 +467,7 @@ fn compute_slot_pill_layout(
             line1_bottom: pill_y + pill_h,
             line2_top: pill_y,
             line2_bottom: pill_y + pill_h,
-            pad_h: 3.0,
+            pad_h,
             two_line_font_size: (11.5 * ui_scale).clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX),
             is_two_line: false,
         }
@@ -424,8 +481,8 @@ mod win_overlay {
     use std::mem::size_of;
 
     use super::{
-        SlotPillLayout, TWO_LINE_MAX_FONT_PX, TWO_LINE_MIN_FONT_PX, compute_slot_pill_layout,
-        is_slot_annotation,
+        SINGLE_LINE_SLOT_MIN_FONT_PX, SlotPillLayout, TWO_LINE_MAX_FONT_PX, TWO_LINE_MIN_FONT_PX,
+        compute_slot_pill_layout,
     };
 
     use poe2_core::{OverlayAnnotation, PriceConfidence, ScreenRect};
@@ -465,43 +522,30 @@ mod win_overlay {
 
     const OVERLAY_CLASS_NAME: PCWSTR = w!("Poe2CraftOverlayWindow");
 
-    struct MemDcGuard(HDC);
+    /// Owned offscreen 32bpp premultiplied BGRA `DIBSection` selected into a compatible memory DC.
+    /// Guarantees reverse-order GDI teardown (`SelectObject` -> `DeleteObject` -> `DeleteDC`).
+    struct RenderedSurface {
+        mem_dc: HDC,
+        dib: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits_ptr: *mut c_void,
+        byte_len: usize,
+        width: i32,
+        height: i32,
+    }
 
-    impl Drop for MemDcGuard {
+    impl Drop for RenderedSurface {
         fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: `self.0` was created by `CreateCompatibleDC` and is deleted once.
-                unsafe {
-                    let _ = DeleteDC(self.0);
+            // SAFETY: Restores prior GDI object before deleting DIB and compatible DC.
+            unsafe {
+                if !self.mem_dc.is_invalid() && !self.prev_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.prev_obj);
                 }
-            }
-        }
-    }
-
-    struct DibGuard(HBITMAP);
-
-    impl Drop for DibGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: `self.0` was created by `CreateDIBSection` and deselected before drop.
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(self.0.0));
+                if !self.dib.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.dib.0));
                 }
-            }
-        }
-    }
-
-    struct SelectGuard {
-        hdc: HDC,
-        prev: HGDIOBJ,
-    }
-
-    impl Drop for SelectGuard {
-        fn drop(&mut self) {
-            if !self.hdc.is_invalid() && !self.prev.is_invalid() {
-                // SAFETY: Restores prior GDI object before DIB/DC destruction.
-                unsafe {
-                    let _ = SelectObject(self.hdc, self.prev);
+                if !self.mem_dc.is_invalid() {
+                    let _ = DeleteDC(self.mem_dc);
                 }
             }
         }
@@ -523,6 +567,10 @@ mod win_overlay {
         dc_target: Option<ID2D1DCRenderTarget>,
         dwrite_factory: IDWriteFactory,
         visible: bool,
+        current_rect: Option<ScreenRect>,
+        primary_surface: Option<RenderedSurface>,
+        alternate_surface: Option<RenderedSurface>,
+        showing_alternate: bool,
     }
 
     fn create_dc_render_target(factory: &ID2D1Factory) -> Result<ID2D1DCRenderTarget, String> {
@@ -582,7 +630,7 @@ mod win_overlay {
                 CreateWindowExW(
                     ex_style,
                     OVERLAY_CLASS_NAME,
-                    w!("PoE 2 Craft Overlay"),
+                    w!("Hinekora Overlay"),
                     WS_POPUP,
                     0,
                     0,
@@ -602,11 +650,22 @@ mod win_overlay {
                 dc_target: Some(dc_target),
                 dwrite_factory,
                 visible: false,
+                current_rect: None,
+                primary_surface: None,
+                alternate_surface: None,
+                showing_alternate: false,
             })
         }
 
         pub(super) const fn is_visible(&self) -> bool {
             self.visible
+        }
+
+        fn clear_surfaces(&mut self) {
+            self.primary_surface = None;
+            self.alternate_surface = None;
+            self.current_rect = None;
+            self.showing_alternate = false;
         }
 
         pub(super) fn hide(&mut self) {
@@ -617,26 +676,19 @@ mod win_overlay {
                 }
             }
             self.visible = false;
+            self.clear_surfaces();
         }
 
         #[allow(clippy::too_many_lines, clippy::cast_possible_wrap)]
-        pub(super) fn update(
+        fn render_surface(
             &mut self,
-            client_rect_screen: ScreenRect,
+            width_u32: u32,
+            height_u32: u32,
             annotations: &[OverlayAnnotation],
-            capture_bgra: bool,
-        ) -> Result<Option<Vec<u8>>, String> {
-            if annotations.is_empty()
-                || client_rect_screen.width == 0
-                || client_rect_screen.height == 0
-            {
-                self.hide();
-                return Ok(None);
-            }
-
-            let w = i32::try_from(client_rect_screen.width)
+        ) -> Result<RenderedSurface, String> {
+            let w = i32::try_from(width_u32)
                 .map_err(|_| "overlay width exceeds i32::MAX".to_owned())?;
-            let h = i32::try_from(client_rect_screen.height)
+            let h = i32::try_from(height_u32)
                 .map_err(|_| "overlay height exceeds i32::MAX".to_owned())?;
 
             // SAFETY: Creates an offscreen memory DC compatible with the screen.
@@ -644,7 +696,6 @@ mod win_overlay {
             if mem_dc.is_invalid() {
                 return Err("CreateCompatibleDC failed".to_owned());
             }
-            let _dc_guard = MemDcGuard(mem_dc);
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -660,7 +711,7 @@ mod win_overlay {
             };
             let mut bits_ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: Allocates a 32bpp top-down DIBSection matching `w x h`.
-            let dib = unsafe {
+            let dib = match unsafe {
                 CreateDIBSection(
                     Some(mem_dc),
                     &raw const bmi,
@@ -669,29 +720,51 @@ mod win_overlay {
                     None,
                     0,
                 )
-            }
-            .map_err(|e| format!("CreateDIBSection: {e}"))?;
-            if dib.is_invalid() || bits_ptr.is_null() {
-                return Err("CreateDIBSection returned null bitmap".to_owned());
-            }
-            let _dib_guard = DibGuard(dib);
+            } {
+                Ok(b) if !b.is_invalid() && !bits_ptr.is_null() => b,
+                Ok(_) => {
+                    // SAFETY: Frees `mem_dc` before returning error.
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                    return Err("CreateDIBSection returned null bitmap".to_owned());
+                }
+                Err(e) => {
+                    // SAFETY: Frees `mem_dc` before returning error.
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                    return Err(format!("CreateDIBSection: {e}"));
+                }
+            };
 
-            let byte_len = (client_rect_screen.width as usize)
-                .saturating_mul(client_rect_screen.height as usize)
+            let byte_len = (width_u32 as usize)
+                .saturating_mul(height_u32 as usize)
                 .saturating_mul(4);
             // SAFETY: `bits_ptr` points to `byte_len` freshly allocated writable bytes owned by `dib`.
             unsafe {
                 std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0, byte_len);
             }
 
-            // SAFETY: Selects the DIB into `mem_dc`; restored before drop by `_sel_guard`.
+            // SAFETY: Selects the DIB into `mem_dc`; owned and unwound by `RenderedSurface::drop`.
             let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
             if prev_obj.is_invalid() {
+                // SAFETY: Frees un-selected `dib` and `mem_dc` before returning error.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(dib.0));
+                    let _ = DeleteDC(mem_dc);
+                }
                 return Err("SelectObject(DIB) failed".to_owned());
             }
-            let _sel_guard = SelectGuard {
-                hdc: mem_dc,
-                prev: prev_obj,
+
+            let surface = RenderedSurface {
+                mem_dc,
+                dib,
+                prev_obj,
+                bits_ptr,
+                byte_len,
+                width: w,
+                height: h,
             };
 
             let bind_rc = RECT {
@@ -700,11 +773,11 @@ mod win_overlay {
                 right: w,
                 bottom: h,
             };
-            let ui_scale = (client_rect_screen.height as f32 / 1440.0).clamp(0.68, 1.75);
+            let ui_scale = (height_u32 as f32 / 1440.0).clamp(0.68, 1.75);
             let badge_font =
                 create_text_format(&self.dwrite_factory, (16.5 * ui_scale).clamp(11.5, 28.0))?;
-            let small_font =
-                create_text_format(&self.dwrite_factory, (14.5 * ui_scale).clamp(10.5, 24.0))?;
+            let small_font_size = (14.5 * ui_scale).clamp(10.5, 24.0);
+            let small_font = create_text_format(&self.dwrite_factory, small_font_size)?;
             let two_line_base_size =
                 (11.5 * ui_scale).clamp(TWO_LINE_MIN_FONT_PX, TWO_LINE_MAX_FONT_PX);
             let two_line_font = create_text_format(&self.dwrite_factory, two_line_base_size)?;
@@ -718,8 +791,8 @@ mod win_overlay {
                     return Err("Direct2D render target unavailable".to_owned());
                 };
 
-                // SAFETY: `mem_dc` has a valid `w x h` 32bpp DIB selected for `BindDC`..`EndDraw`.
-                if let Err(err) = unsafe { dc_target.BindDC(mem_dc, &raw const bind_rc) } {
+                // SAFETY: `surface.mem_dc` has a valid `w x h` 32bpp DIB selected for `BindDC`..`EndDraw`.
+                if let Err(err) = unsafe { dc_target.BindDC(surface.mem_dc, &raw const bind_rc) } {
                     if err.code() == D2DERR_RECREATE_TARGET {
                         self.dc_target = None;
                         if attempt == 0 {
@@ -749,11 +822,12 @@ mod win_overlay {
                                 &self.dwrite_factory,
                                 &badge_font,
                                 &small_font,
+                                small_font_size,
                                 &two_line_font,
                                 two_line_base_size,
                                 ann,
-                                client_rect_screen.width as f32,
-                                client_rect_screen.height as f32,
+                                width_u32 as f32,
+                                height_u32 as f32,
                                 ui_scale,
                             )?;
                         }
@@ -783,11 +857,23 @@ mod win_overlay {
                 }
             }
 
+            Ok(surface)
+        }
+
+        fn present_surface_layered(
+            hwnd: HWND,
+            rect: ScreenRect,
+            surface: &RenderedSurface,
+            ensure_shown: bool,
+        ) -> Result<(), String> {
             let dst_pt = POINT {
-                x: client_rect_screen.x,
-                y: client_rect_screen.y,
+                x: rect.x,
+                y: rect.y,
             };
-            let size = SIZE { cx: w, cy: h };
+            let size = SIZE {
+                cx: surface.width,
+                cy: surface.height,
+            };
             let src_pt = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -799,11 +885,11 @@ mod win_overlay {
             // SAFETY: Presents the premultiplied BGRA DIB onto our click-through layered HWND.
             unsafe {
                 UpdateLayeredWindow(
-                    self.hwnd,
+                    hwnd,
                     None,
                     Some(&raw const dst_pt),
                     Some(&raw const size),
-                    Some(mem_dc),
+                    Some(surface.mem_dc),
                     Some(&raw const src_pt),
                     COLORREF(0),
                     Some(&raw const blend),
@@ -811,41 +897,102 @@ mod win_overlay {
                 )
                 .map_err(|e| format!("UpdateLayeredWindow: {e}"))?;
 
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                if ensure_shown {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn update_dual(
+            &mut self,
+            client_rect_screen: ScreenRect,
+            primary: &[OverlayAnnotation],
+            alternate: Option<&[OverlayAnnotation]>,
+            capture_bgra: bool,
+        ) -> Result<Option<Vec<u8>>, String> {
+            self.clear_surfaces();
+            if primary.is_empty() || client_rect_screen.width == 0 || client_rect_screen.height == 0
+            {
+                self.hide();
+                return Ok(None);
             }
 
-            self.visible = true;
+            let primary_surf =
+                self.render_surface(client_rect_screen.width, client_rect_screen.height, primary)?;
+            let alt_surf = match alternate {
+                Some(alt) if !alt.is_empty() => Some(self.render_surface(
+                    client_rect_screen.width,
+                    client_rect_screen.height,
+                    alt,
+                )?),
+                _ => None,
+            };
+
+            Self::present_surface_layered(self.hwnd, client_rect_screen, &primary_surf, true)?;
+
             let dib_copy = if capture_bgra {
-                let mut out = vec![0u8; byte_len];
-                // SAFETY: `bits_ptr` points to `byte_len` readable bytes of the top-down 32bpp
-                // premultiplied BGRA DIBSection just rendered by Direct2D `EndDraw` and owned by
-                // `dib` until `_dib_guard` drops at the end of this function.
+                let mut out = vec![0u8; primary_surf.byte_len];
+                // SAFETY: `primary_surf.bits_ptr` points to `byte_len` readable bytes of the
+                // top-down 32bpp premultiplied BGRA DIBSection just rendered by Direct2D `EndDraw`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        bits_ptr.cast::<u8>(),
+                        primary_surf.bits_ptr.cast::<u8>(),
                         out.as_mut_ptr(),
-                        byte_len,
+                        primary_surf.byte_len,
                     );
                 }
                 Some(out)
             } else {
                 None
             };
+
+            self.primary_surface = Some(primary_surf);
+            self.alternate_surface = alt_surf;
+            self.current_rect = Some(client_rect_screen);
+            self.showing_alternate = false;
+            self.visible = true;
             Ok(dib_copy)
+        }
+
+        /// Zero-allocation, zero-re-render switch between pre-rendered `primary` and `alternate`
+        /// `DIBSection` surfaces via `UpdateLayeredWindow`.
+        pub(super) fn present_stack_mode(&mut self, show_stack_total: bool) -> Result<(), String> {
+            if !self.visible {
+                return Ok(());
+            }
+            let want_alt = show_stack_total && self.alternate_surface.is_some();
+            if want_alt == self.showing_alternate {
+                return Ok(());
+            }
+            let Some(rect) = self.current_rect else {
+                return Ok(());
+            };
+            let surface = if want_alt {
+                self.alternate_surface.as_ref()
+            } else {
+                self.primary_surface.as_ref()
+            };
+            if let Some(surf) = surface {
+                Self::present_surface_layered(self.hwnd, rect, surf, false)?;
+                self.showing_alternate = want_alt;
+            }
+            Ok(())
         }
     }
 
     impl Drop for WinOverlay {
         fn drop(&mut self) {
+            self.clear_surfaces();
             if !self.hwnd.is_invalid() {
                 // SAFETY: Destroys our owned overlay HWND once on shutdown.
                 unsafe {
@@ -1006,6 +1153,7 @@ mod win_overlay {
         dwrite_factory: &IDWriteFactory,
         badge_font: &IDWriteTextFormat,
         small_font: &IDWriteTextFormat,
+        small_font_size: f32,
         two_line_font: &IDWriteTextFormat,
         two_line_base_size: f32,
         ann: &OverlayAnnotation,
@@ -1086,7 +1234,7 @@ mod win_overlay {
         let text_brush = unsafe { rt.CreateSolidColorBrush(&raw const text_col, None) }
             .map_err(|e| format!("CreateSolidColorBrush(text): {e}"))?;
 
-        let is_slot = is_slot_annotation(rh, &ann.badge_text, ui_scale);
+        let is_slot = ann.is_slot;
         let mut slot_layout: Option<SlotPillLayout> = None;
         let mut pill_rect = if is_slot {
             // Slot-shaped annotation (Ritual item cell): draw crisp frame + bottom badge pill.
@@ -1211,17 +1359,32 @@ mod win_overlay {
         }
 
         let wide: Vec<u16> = ann.badge_text.encode_utf16().collect();
-        let pad_x = (12.0 * ui_scale).max(8.0);
+        let pad_h = slot_layout.map_or(3.0, |l| l.pad_h);
+        let pad_x = if is_slot {
+            pad_h * 2.0
+        } else {
+            (12.0 * ui_scale).max(8.0)
+        };
         let pill_w = pill_rect.right - pill_rect.left;
         let prefer_small =
             pill_w < 72.0 * ui_scale || (!is_slot && ann.badge_text.chars().count() > 20);
         let mut text_fmt = if prefer_small { small_font } else { badge_font };
+        let mut owned_single_fmt: Option<IDWriteTextFormat> = None;
         if let Some(measured) = measure_text_width(dwrite_factory, &wide, text_fmt)
             && measured + pad_x > pill_w
         {
             text_fmt = small_font;
-            if !is_slot
-                && let Some(small_w) = measure_text_width(dwrite_factory, &wide, small_font)
+            if is_slot {
+                let inner_w = (pill_w - pad_x).max(1.0);
+                if let Some(small_w) = measure_text_width(dwrite_factory, &wide, small_font)
+                    && small_w > inner_w
+                    && small_font_size > SINGLE_LINE_SLOT_MIN_FONT_PX
+                {
+                    let shrunk = (small_font_size * (inner_w / small_w) * 0.95)
+                        .clamp(SINGLE_LINE_SLOT_MIN_FONT_PX, small_font_size);
+                    owned_single_fmt = Some(create_text_format(dwrite_factory, shrunk)?);
+                }
+            } else if let Some(small_w) = measure_text_width(dwrite_factory, &wide, small_font)
                 && small_w + pad_x > pill_w
             {
                 let target_w = (small_w + pad_x).min(canvas_w);
@@ -1230,6 +1393,7 @@ mod win_overlay {
                 pill_rect.right = (left + target_w).min(canvas_w);
             }
         }
+        let draw_fmt = owned_single_fmt.as_ref().unwrap_or(text_fmt);
 
         let radius = (6.0 * ui_scale).min((pill_rect.bottom - pill_rect.top) * 0.45);
         let rr = D2D1_ROUNDED_RECT {
@@ -1239,9 +1403,9 @@ mod win_overlay {
         };
         let stroke = if highlighted || is_suspect { 2.2 } else { 1.3 } * ui_scale;
         let text_rect = D2D_RECT_F {
-            left: pill_rect.left + 3.0,
+            left: pill_rect.left + pad_h,
             top: pill_rect.top,
-            right: (pill_rect.right - 3.0).max(pill_rect.left + 3.0),
+            right: (pill_rect.right - pad_h).max(pill_rect.left + pad_h),
             bottom: pill_rect.bottom,
         };
 
@@ -1251,7 +1415,7 @@ mod win_overlay {
             rt.DrawRoundedRectangle(&raw const rr, &border_brush, stroke, None);
             rt.DrawText(
                 &wide,
-                text_fmt,
+                draw_fmt,
                 &raw const text_rect,
                 &text_brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1267,7 +1431,7 @@ mod win_overlay {
 mod tests {
     use super::{
         TWO_LINE_CHAR_WIDTH_RATIO, TWO_LINE_MIN_FONT_PX, composite_bgra_overlay_onto_rgba,
-        compute_slot_pill_layout, is_slot_annotation, rgba_to_cf_dib_bytes,
+        compute_slot_pill_layout, rgba_to_cf_dib_bytes,
     };
 
     #[test]
@@ -1425,10 +1589,6 @@ mod tests {
                 long_uncertain,
             ),
         ] {
-            assert!(
-                is_slot_annotation(rh, label, scale),
-                "expected slot branch for {rw}x{rh} at scale={scale}"
-            );
             let layout = compute_slot_pill_layout(rx, ry, rw, rh, label, cw, ch, scale);
             assert!(layout.is_two_line);
             assert!(layout.left >= rx && layout.right <= rx + rw);
@@ -1474,10 +1634,53 @@ mod tests {
             );
         }
 
-        // Standard non-slot pill heights (Expedition/Essence/Legend) stay outside slot mode even at 720p.
-        assert!(!is_slot_annotation(17.0, "50 Ex", 0.68));
-        assert!(!is_slot_annotation(24.0, "50 Ex", 0.75));
-        assert!(!is_slot_annotation(34.0, "50 Ex", 1.0));
+        // 35px Quad tab slots render single-line pills strictly inside slot bounds without overflowing.
+        let quad_1440 =
+            compute_slot_pill_layout(100.0, 200.0, 35.0, 35.0, "20 Ex", 2560.0, 1440.0, 1.0);
+        assert!(!quad_1440.is_two_line);
+        assert!(quad_1440.left >= 100.0 && quad_1440.right <= 135.0);
+        assert!(quad_1440.top >= 200.0 && quad_1440.bottom <= 235.0);
+        assert!(quad_1440.bottom - quad_1440.top <= 20.5);
+
+        let quad_1080 =
+            compute_slot_pill_layout(100.0, 200.0, 26.0, 26.0, "20 Ex", 1920.0, 1080.0, 0.75);
+        assert!(!quad_1080.is_two_line);
+        assert!(quad_1080.left >= 100.0 && quad_1080.right <= 126.0);
+        assert!(quad_1080.top >= 200.0 && quad_1080.bottom <= 226.0);
         Ok(())
+    }
+
+    #[test]
+    fn tiny_quad_slots_never_panic_and_stay_inside_slot_for_1_line_and_2_line_badges() {
+        for (rx, ry, rw, rh, cw, ch, scale) in [
+            // 720p Quad cell (18x18 px): previously panicked on `.clamp(24.0, 18.0)`.
+            (
+                100.0f32, 200.0f32, 18.0f32, 18.0f32, 1280.0f32, 720.0f32, 0.68f32,
+            ),
+            // Ultra-compact 12x12 px cell (both normal 720p scale and sub-0.52 scale where 25*scale < 13).
+            (
+                100.0f32, 200.0f32, 12.0f32, 12.0f32, 1280.0f32, 720.0f32, 0.68f32,
+            ),
+            (
+                100.0f32, 200.0f32, 12.0f32, 12.0f32, 1280.0f32, 720.0f32, 0.40f32,
+            ),
+        ] {
+            for (badge, expected_two_line) in
+                [("20 Ex", false), ("⚠ 0.6 Ex\n\u{2013}2.8 Div", true)]
+            {
+                let layout = compute_slot_pill_layout(rx, ry, rw, rh, badge, cw, ch, scale);
+                assert_eq!(layout.is_two_line, expected_two_line);
+                assert!(
+                    layout.left >= rx && layout.right <= rx + rw && layout.left <= layout.right,
+                    "horizontal bounds out of slot for {rw}x{rh} ({badge:?}): {layout:?}"
+                );
+                assert!(
+                    layout.top >= ry && layout.bottom <= ry + rh && layout.top <= layout.bottom,
+                    "vertical bounds out of slot for {rw}x{rh} ({badge:?}): {layout:?}"
+                );
+                assert!(layout.line1_top >= layout.top && layout.line1_bottom <= layout.bottom);
+                assert!(layout.line2_top >= layout.top && layout.line2_bottom <= layout.bottom);
+            }
+        }
     }
 }

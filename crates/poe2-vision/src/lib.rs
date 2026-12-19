@@ -16,6 +16,8 @@ pub mod overlay_capture;
 pub mod ritual;
 #[forbid(unsafe_code)]
 pub mod scanner;
+#[forbid(unsafe_code)]
+pub mod stash;
 pub mod win_ocr;
 
 pub use capture::{
@@ -40,15 +42,21 @@ pub use overlay_capture::{
     WindowsSingleShotCapture, capture_hwnd_once, foreground_poe2_window, select_capture_method,
 };
 pub use ritual::{
-    DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, NOMINAL_CELL_PX_1440, PreparedIcon,
-    RITUAL_GRID_COLS, RITUAL_GRID_ROWS, RitualGrid, RitualGridAnalysis, SlotMatchThresholds,
-    SlotTint, TiledRitualSlot, VisualConfidence, analyze_ritual_grid, detect_occupied_slots,
-    locate_ritual_grid, match_slot_icon, match_slot_icon_in_frame, normalized_template_dims,
-    segment_and_match_ritual_slots, segment_and_match_ritual_slots_with_analysis,
+    ALL_SLOT_SIZES, DetectedSlot, IconMatch, IconMatchConfig, IconTemplate, NOMINAL_CELL_PX_1440,
+    PreparedIcon, PreparedIconBank, RITUAL_GRID_COLS, RITUAL_GRID_ROWS, RitualGrid,
+    RitualGridAnalysis, SlotMatchThresholds, SlotTint, TiledRitualSlot, VisualConfidence,
+    analyze_ritual_grid, detect_occupied_slots, locate_ritual_grid, match_slot_icon,
+    match_slot_icon_in_frame, normalized_template_dims, segment_and_match_ritual_slots,
+    segment_and_match_ritual_slots_with_analysis, segment_and_match_ritual_slots_with_bank,
 };
 pub use scanner::{
     DetectedCurrency, IconLibrary, ScanConfig, ScanResult, scan_stash_png,
     scan_stash_png_with_config,
+};
+pub use stash::{
+    DetectedPanel, StashItemPolicy, StashMatchKind, StashPanelKind, StashScanConfig,
+    StashScanResult, StashSlotMatch, default_stash_item_policy, detect_stash_panels,
+    scan_stash_frame,
 };
 pub use win_ocr::{
     OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, available_ocr_languages,

@@ -29,5 +29,5 @@ pub use server::{
 };
 pub use settings::{
     HotkeyBindings, HotkeySlotStatus, HotkeyStatusMap, ModuleSettings, MultitoolSettings,
-    OverlaySettings, SettingsPatch, SettingsResponse, UpdateSettings,
+    OverlaySettings, SettingsPatch, SettingsResponse, StackModifier, UpdateSettings,
 };

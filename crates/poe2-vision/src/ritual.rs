@@ -1,9 +1,11 @@
 //! Adaptive structural 12x10 Ritual Favours grid locator, multi-cell slot partitioner,
 //! and loot-filter-hardened icon template matcher.
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 
-use poe2_core::{FrameSnapshot, ItemSlotSize, Rect};
+use poe2_core::{CatalogIconEntry, FrameSnapshot, ItemSlotSize, Rect};
 use rayon::prelude::*;
 
 use crate::game_view::{resize_region_bilinear, resize_region_box_area};
@@ -85,20 +87,26 @@ impl DetectedSlot {
 // 1. Structural 12x10 Ritual Grid Locator (language- & layout-independent)
 // ============================================================================
 
-struct GridMaps {
-    w: usize,
-    h: usize,
+pub(crate) struct GridMaps {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
     /// Row-major vertical prefix sums of vertical gridline ridge response: `v_col[y * w + x]`.
-    v_col: Vec<u32>,
+    pub(crate) v_col: Vec<u32>,
     /// Row-major prefix sums of horizontal gridline ridge response: `h_row[y * (w+1) + x]`.
-    h_row: Vec<u32>,
+    pub(crate) h_row: Vec<u32>,
     /// 2D prefix sum of dark pixels (`luma < 36`): `dark[(y+1) * (w+1) + (x+1)]`.
-    dark: Vec<u32>,
+    pub(crate) dark: Vec<u32>,
+}
+
+/// Builds reusable gridline ridge and dark-pixel integral maps for a 1440p-normalized frame.
+#[must_use]
+pub(crate) fn compute_grid_maps(frame: &FrameSnapshot) -> GridMaps {
+    GridMaps::build(frame)
 }
 
 impl GridMaps {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn build(frame: &FrameSnapshot) -> Self {
+    pub(crate) fn build(frame: &FrameSnapshot) -> Self {
         let width = frame.width as usize;
         let height = frame.height as usize;
         let mut luma = vec![0u8; width * height];
@@ -176,19 +184,19 @@ impl GridMaps {
     }
 
     #[inline]
-    fn v_seg(&self, x: usize, y0: usize, y1: usize) -> u32 {
+    pub(crate) fn v_seg(&self, x: usize, y0: usize, y1: usize) -> u32 {
         self.v_col[y1 * self.w + x] - self.v_col[y0 * self.w + x]
     }
 
     #[inline]
-    fn h_seg(&self, y: usize, x0: usize, x1: usize) -> u32 {
+    pub(crate) fn h_seg(&self, y: usize, x0: usize, x1: usize) -> u32 {
         let base = y * (self.w + 1);
         self.h_row[base + x1] - self.h_row[base + x0]
     }
 
     #[inline]
     #[allow(clippy::cast_precision_loss)]
-    fn dark_frac(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
+    pub(crate) fn dark_frac(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
         if x1 <= x0 || y1 <= y0 {
             return 0.0;
         }
@@ -656,7 +664,7 @@ pub fn locate_ritual_grid(norm_1440: &FrameSnapshot) -> Option<RitualGrid> {
 
 const CELL_COUNT: usize = (RITUAL_GRID_COLS as usize) * (RITUAL_GRID_ROWS as usize);
 const REF_PATCH_SIDE: usize = 12;
-const REF_PATCH_LEN: usize = REF_PATCH_SIDE * REF_PATCH_SIDE;
+pub(crate) const REF_PATCH_LEN: usize = REF_PATCH_SIDE * REF_PATCH_SIDE;
 
 /// Dominant dark-background tint of a Ritual grid cell (excluding bright sprite pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -683,14 +691,14 @@ impl SlotTint {
 }
 
 #[derive(Clone)]
-struct CellStats {
-    mean_luma: f32,
-    std_luma: f32,
-    mean_chroma: f32,
-    edge_energy: f32,
-    dark_bg_luma: f32,
-    tint: SlotTint,
-    patch_rgb: [[f32; 3]; REF_PATCH_LEN],
+pub(crate) struct CellStats {
+    pub(crate) mean_luma: f32,
+    pub(crate) std_luma: f32,
+    pub(crate) mean_chroma: f32,
+    pub(crate) edge_energy: f32,
+    pub(crate) dark_bg_luma: f32,
+    pub(crate) tint: SlotTint,
+    pub(crate) patch_rgb: [[f32; 3]; REF_PATCH_LEN],
 }
 
 /// Shared per-cell Ritual grid analysis used by both [`detect_occupied_slots`] and
@@ -722,7 +730,7 @@ impl RitualGridAnalysis {
 }
 
 #[inline]
-fn frame_px(frame: &FrameSnapshot, x: u32, y: u32) -> [u8; 4] {
+pub(crate) fn frame_px(frame: &FrameSnapshot, x: u32, y: u32) -> [u8; 4] {
     let cx = x.min(frame.width.saturating_sub(1)) as usize;
     let cy = y.min(frame.height.saturating_sub(1)) as usize;
     let off = (cy * (frame.width as usize) + cx) * 4;
@@ -770,7 +778,7 @@ fn classify_cell_tint(uniform_dark: u32, red_uniform: u32, blue_uniform: u32) ->
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
+pub(crate) fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
     let inset = (rect.width.min(rect.height) / 9).clamp(4, 9);
     let x0 = rect.x.saturating_add(inset);
     let y0 = rect.y.saturating_add(inset);
@@ -867,7 +875,9 @@ fn compute_cell_stats(frame: &FrameSnapshot, rect: Rect) -> CellStats {
 
 /// Estimates the empty-cell reference patch from the darkest low-chroma cells in the grid.
 #[allow(clippy::cast_precision_loss)]
-fn estimate_empty_reference(stats: &[CellStats]) -> (f32, f32, [[f32; 3]; REF_PATCH_LEN]) {
+pub(crate) fn estimate_empty_reference(
+    stats: &[CellStats],
+) -> (f32, f32, [[f32; 3]; REF_PATCH_LEN]) {
     let mut order: Vec<(usize, f32)> = stats
         .iter()
         .enumerate()
@@ -911,7 +921,7 @@ fn estimate_empty_reference(stats: &[CellStats]) -> (f32, f32, [[f32; 3]; REF_PA
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn patch_l1_diff(a: &[[f32; 3]; REF_PATCH_LEN], b: &[[f32; 3]; REF_PATCH_LEN]) -> f32 {
+pub(crate) fn patch_l1_diff(a: &[[f32; 3]; REF_PATCH_LEN], b: &[[f32; 3]; REF_PATCH_LEN]) -> f32 {
     let mut sum = 0.0f32;
     for i in 0..REF_PATCH_LEN {
         sum += (a[i][0] - b[i][0]).abs() + (a[i][1] - b[i][1]).abs() + (a[i][2] - b[i][2]).abs();
@@ -962,7 +972,7 @@ fn measure_seam_strength(
 }
 
 #[inline]
-fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
+pub(crate) fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -982,7 +992,7 @@ fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap
 )]
-fn score_seam_line(
+pub(crate) fn score_seam_line(
     frame: &FrameSnapshot,
     coord: u32,
     start: u32,
@@ -1302,7 +1312,7 @@ fn split_connected_cells(cells: &[(u8, u8)]) -> Vec<Vec<(u8, u8)>> {
 }
 
 /// Seam score below which adjacent occupied cells are merged into one multi-cell item.
-const SEAM_MERGE_THRESHOLD: f32 = 0.65;
+pub(crate) const SEAM_MERGE_THRESHOLD: f32 = 0.65;
 
 fn estimate_tint_dark_luma(
     stats: &[CellStats],
@@ -1701,9 +1711,39 @@ pub const fn normalized_template_dims(slot_size: ItemSlotSize) -> (u32, u32) {
         (1, 1) | (2, 2) => (24, 24),
         (2, 1) => (48, 24),
         (2, 3) => (24, 36),
+        (3, 1) => (48, 16),
+        (4, 1) => (64, 16),
         _ => (24, 48),
     }
 }
+
+/// All 10 supported `PoE` 2 grid item slot footprints `(cols, rows)` across Ritual, Stash, and Inventory.
+pub const ALL_SLOT_SIZES: [(u8, u8); 10] = [
+    (2, 4),
+    (2, 3),
+    (1, 4),
+    (1, 3),
+    (2, 2),
+    (2, 1),
+    (1, 2),
+    (1, 1),
+    (3, 1),
+    (4, 1),
+];
+
+#[inline]
+pub(crate) fn all_slot_size_index(w: u8, h: u8) -> Option<usize> {
+    ALL_SLOT_SIZES
+        .iter()
+        .position(|&(cw, ch)| cw == w && ch == h)
+}
+
+const COARSE_SIDE: usize = 8;
+const COARSE_LEN: usize = COARSE_SIDE * COARSE_SIDE;
+const SHORTLIST_BYPASS_THRESHOLD: usize = 48;
+const SHORTLIST_TOP_K: usize = 32;
+const SHORTLIST_MAX_KEEP: usize = 96;
+const SHORTLIST_TIE_WINDOW: f32 = 0.18;
 
 /// Visual match confidence tier for [`IconMatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1722,8 +1762,9 @@ struct ActivePixel {
 }
 
 /// Preprocessed icon template with strict 1px-eroded interior alpha mask (`alpha >= 200`),
-/// normalized grayscale & Sobel edge descriptors, and reference RGB values.
+/// normalized grayscale & Sobel edge descriptors, compact 8x8 coarse prefilter, and reference RGB.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PreparedIcon {
     pub canonical_id: String,
     pub name: String,
@@ -1731,6 +1772,7 @@ pub struct PreparedIcon {
     pub width: u32,
     pub height: u32,
     pub is_unique: bool,
+    pub is_stackable: bool,
     pub icon_ambiguous: bool,
     visual_fingerprint: u64,
     mask: Vec<bool>,
@@ -1738,6 +1780,11 @@ pub struct PreparedIcon {
     sobel_active: bool,
     rgb: Vec<[f32; 3]>,
     active_pixels: Vec<ActivePixel>,
+    coarse_luma: [f32; COARSE_LEN],
+    coarse_mask: [bool; COARSE_LEN],
+    coarse_mask_count: f32,
+    coarse_luma_active: bool,
+    coarse_mean_rgb: [f32; 3],
 }
 
 /// Thresholds for a single slot-size class (1x1 vs multi-cell) in [`IconMatchConfig`].
@@ -1805,7 +1852,7 @@ struct PatchScore {
 
 /// Internal matching outcome distinguishing a clean single winner from Omen chroma doppelgängers.
 #[derive(Debug, Clone, PartialEq)]
-enum SlotMatchOutcome {
+pub(crate) enum SlotMatchOutcome {
     Unmatched,
     Matched(IconMatch),
     AmbiguousOmens(Vec<usize>),
@@ -1857,7 +1904,7 @@ struct OmenDoppelgangerPair {
 
 /// Precomputed direct shape-doppelgänger graph and color-distinguishing pixel lists for `1x1` Omens.
 #[derive(Debug, Clone, Default)]
-struct OmenDoppelgangerIndex {
+pub(crate) struct OmenDoppelgangerIndex {
     pairs: Vec<OmenDoppelgangerPair>,
     adj: Vec<Vec<(usize, usize)>>,
 }
@@ -1886,7 +1933,7 @@ impl OmenDoppelgangerIndex {
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    fn build(templates: &[PreparedIcon]) -> Self {
+    pub(crate) fn build(templates: &[PreparedIcon]) -> Self {
         let omen_indices: Vec<usize> = templates
             .iter()
             .enumerate()
@@ -2007,7 +2054,7 @@ impl OmenDoppelgangerIndex {
     }
 
     #[inline]
-    fn neighbors_of(&self, template_idx: usize) -> &[(usize, usize)] {
+    pub(crate) fn neighbors_of(&self, template_idx: usize) -> &[(usize, usize)] {
         self.adj.get(template_idx).map_or(&[], Vec::as_slice)
     }
 
@@ -2132,7 +2179,7 @@ fn normalize_masked(values: &[f32], mask: &[bool], mask_count: f32) -> Option<Ve
 }
 
 /// Maximum shift radius (in normalized template pixels) checked during shift-invariant matching.
-const SHIFT_PAD: usize = 2;
+pub(crate) const SHIFT_PAD: usize = 2;
 
 /// Minimum eroded interior pixels for a 1x1 template before falling back to translucent glow mode.
 const MIN_1X1_OPAQUE_ERODED_PIXELS: usize = 60;
@@ -2344,6 +2391,64 @@ impl PreparedIcon {
 
         let fingerprint = visual_fingerprint(tw, th, &resized.rgba);
 
+        // Build compact 8x8 coarse luma + mean RGB prefilter over active mask pixels.
+        let mut bin_luma_sum = [0.0f32; COARSE_LEN];
+        let mut bin_counts = [0u32; COARSE_LEN];
+        let mut rgb_sum = [0.0f32; 3];
+        for ap in &active_pixels {
+            let bx = ((usize::from(ap.x) * COARSE_SIDE) / w).min(COARSE_SIDE - 1);
+            let by = ((usize::from(ap.y) * COARSE_SIDE) / h).min(COARSE_SIDE - 1);
+            let bidx = by * COARSE_SIDE + bx;
+            bin_luma_sum[bidx] += 0.299 * ap.rgb[0] + 0.587 * ap.rgb[1] + 0.114 * ap.rgb[2];
+            bin_counts[bidx] += 1;
+            rgb_sum[0] += ap.rgb[0];
+            rgb_sum[1] += ap.rgb[1];
+            rgb_sum[2] += ap.rgb[2];
+        }
+        let mut coarse_mask = [false; COARSE_LEN];
+        let mut coarse_raw = [0.0f32; COARSE_LEN];
+        let mut coarse_kept = 0usize;
+        for bi in 0..COARSE_LEN {
+            if bin_counts[bi] > 0 {
+                coarse_mask[bi] = true;
+                coarse_raw[bi] = bin_luma_sum[bi] / (bin_counts[bi] as f32);
+                coarse_kept += 1;
+            }
+        }
+        let coarse_mask_count = coarse_kept as f32;
+        let mut coarse_luma = [0.0f32; COARSE_LEN];
+        let mut coarse_luma_active = false;
+        if coarse_kept >= 4 {
+            let mut mean = 0.0f32;
+            for bi in 0..COARSE_LEN {
+                if coarse_mask[bi] {
+                    mean += coarse_raw[bi];
+                }
+            }
+            mean /= coarse_mask_count;
+            let mut var = 0.0f32;
+            for bi in 0..COARSE_LEN {
+                if coarse_mask[bi] {
+                    let d = coarse_raw[bi] - mean;
+                    var += d * d;
+                }
+            }
+            if (var / coarse_mask_count).sqrt() >= 3.0 {
+                let inv_norm = 1.0 / var.sqrt();
+                for bi in 0..COARSE_LEN {
+                    if coarse_mask[bi] {
+                        coarse_luma[bi] = (coarse_raw[bi] - mean) * inv_norm;
+                    }
+                }
+                coarse_luma_active = true;
+            }
+        }
+        let coarse_mean_rgb = [
+            rgb_sum[0] / mask_count,
+            rgb_sum[1] / mask_count,
+            rgb_sum[2] / mask_count,
+        ];
+
         Some(Self {
             canonical_id: template.canonical_id.clone(),
             name: template.name.clone(),
@@ -2351,6 +2456,7 @@ impl PreparedIcon {
             width: tw,
             height: th,
             is_unique: false,
+            is_stackable: false,
             icon_ambiguous: false,
             visual_fingerprint: fingerprint,
             mask,
@@ -2358,6 +2464,11 @@ impl PreparedIcon {
             sobel_active,
             rgb,
             active_pixels,
+            coarse_luma,
+            coarse_mask,
+            coarse_mask_count,
+            coarse_luma_active,
+            coarse_mean_rgb,
         })
     }
 
@@ -2368,11 +2479,70 @@ impl PreparedIcon {
         self
     }
 
+    /// Marks whether this template represents a stackable currency/consumable item.
+    #[must_use]
+    pub const fn with_is_stackable(mut self, is_stackable: bool) -> Self {
+        self.is_stackable = is_stackable;
+        self
+    }
+
     /// Marks whether this template shares identical art with other distinct catalog items.
     #[must_use]
     pub const fn with_icon_ambiguous(mut self, ambiguous: bool) -> Self {
         self.icon_ambiguous = ambiguous;
         self
+    }
+
+    #[inline]
+    pub(crate) const fn visual_fingerprint(&self) -> u64 {
+        self.visual_fingerprint
+    }
+
+    /// Evaluates the fast 8x8 coarse prefilter score against a downsampled candidate patch.
+    #[inline]
+    pub(crate) fn coarse_score(
+        &self,
+        patch_luma: &[f32; COARSE_LEN],
+        patch_rgb: &[[f32; 3]; COARSE_LEN],
+    ) -> f32 {
+        if self.coarse_mask_count < 1.0 {
+            return f32::NEG_INFINITY;
+        }
+        let mut p_rgb = [0.0f32; 3];
+        let mut p_mean_l = 0.0f32;
+        for bi in 0..COARSE_LEN {
+            if self.coarse_mask[bi] {
+                p_mean_l += patch_luma[bi];
+                p_rgb[0] += patch_rgb[bi][0];
+                p_rgb[1] += patch_rgb[bi][1];
+                p_rgb[2] += patch_rgb[bi][2];
+            }
+        }
+        p_mean_l /= self.coarse_mask_count;
+        let color_l1 = ((p_rgb[0] / self.coarse_mask_count - self.coarse_mean_rgb[0]).abs()
+            + (p_rgb[1] / self.coarse_mask_count - self.coarse_mean_rgb[1]).abs()
+            + (p_rgb[2] / self.coarse_mask_count - self.coarse_mean_rgb[2]).abs())
+            / (3.0 * 255.0);
+
+        let ncc = if self.coarse_luma_active {
+            let mut var = 0.0f32;
+            let mut dot = 0.0f32;
+            for bi in 0..COARSE_LEN {
+                if self.coarse_mask[bi] {
+                    let d = patch_luma[bi] - p_mean_l;
+                    var += d * d;
+                    dot += d * self.coarse_luma[bi];
+                }
+            }
+            if (var / self.coarse_mask_count).sqrt() < 2.0 {
+                0.0
+            } else {
+                (dot / var.sqrt()).clamp(-1.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+        ncc - 0.35 * color_l1
     }
 
     /// Returns `true` when this template is a `1x1` non-unique Ritual Omen (`omen-of-*`).
@@ -2485,6 +2655,220 @@ impl PreparedIcon {
     }
 }
 
+/// Pre-indexed bank of [`PreparedIcon`] templates caching `(cols, rows)` buckets and the
+/// `OmenDoppelgangerIndex` once on construction for zero-rebuild scanning across Ritual and Stash.
+#[derive(Debug, Clone)]
+pub struct PreparedIconBank {
+    templates: Vec<PreparedIcon>,
+    omens_complete: bool,
+    omen_index: OmenDoppelgangerIndex,
+    buckets: [Vec<usize>; ALL_SLOT_SIZES.len()],
+}
+
+impl Default for PreparedIconBank {
+    fn default() -> Self {
+        Self::new(Vec::new(), true)
+    }
+}
+
+impl PreparedIconBank {
+    /// Constructs a [`PreparedIconBank`] from prepared templates, building `(cols, rows)` buckets
+    /// and the `OmenDoppelgangerIndex` once.
+    #[must_use]
+    pub fn new(templates: Vec<PreparedIcon>, omens_complete: bool) -> Self {
+        let omen_index = OmenDoppelgangerIndex::build(&templates);
+        let mut buckets: [Vec<usize>; ALL_SLOT_SIZES.len()] = std::array::from_fn(|_| Vec::new());
+        for (idx, tmpl) in templates.iter().enumerate() {
+            if let Some(bi) = all_slot_size_index(tmpl.slot_size.cols, tmpl.slot_size.rows) {
+                buckets[bi].push(idx);
+            }
+        }
+        Self {
+            templates,
+            omens_complete,
+            omen_index,
+            buckets,
+        }
+    }
+
+    /// Loads and prepares icon files from disk against `catalog`, caching buckets and
+    /// `OmenDoppelgangerIndex` once on construction.
+    #[must_use]
+    pub fn from_paths(
+        catalog: &[CatalogIconEntry],
+        cached_paths: &[(String, PathBuf)],
+        omens_complete: bool,
+    ) -> Self {
+        let by_id: HashMap<&str, &CatalogIconEntry> = catalog
+            .iter()
+            .map(|entry| (entry.canonical_id.as_str(), entry))
+            .collect();
+        let mut templates = Vec::with_capacity(cached_paths.len());
+        for (canonical_id, path) in cached_paths {
+            let Some(entry) = by_id.get(canonical_id.as_str()) else {
+                continue;
+            };
+            let Ok(template) =
+                IconTemplate::from_path(&entry.canonical_id, &entry.name, entry.slot_size, path)
+            else {
+                continue;
+            };
+            if let Some(icon) = PreparedIcon::prepare(&template) {
+                let is_stackable = !entry.is_unique && entry.slot_size == ItemSlotSize::ONE_BY_ONE;
+                templates.push(
+                    icon.with_icon_ambiguous(entry.icon_ambiguous)
+                        .with_is_unique(entry.is_unique)
+                        .with_is_stackable(is_stackable),
+                );
+            }
+        }
+        Self::new(templates, omens_complete)
+    }
+
+    /// Returns all prepared templates in this bank.
+    #[must_use]
+    pub fn templates(&self) -> &[PreparedIcon] {
+        &self.templates
+    }
+
+    /// Returns `true` iff every expected `1x1` non-unique Omen icon is loaded in this bank.
+    #[must_use]
+    pub const fn omens_complete(&self) -> bool {
+        self.omens_complete
+    }
+
+    /// Returns the number of prepared templates in this bank.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.templates.len()
+    }
+
+    /// Returns `true` if this bank contains no templates.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
+    }
+
+    /// Returns the global template indices in the bucket for `slot_size`.
+    #[must_use]
+    pub fn bucket_for(&self, slot_size: ItemSlotSize) -> &[usize] {
+        all_slot_size_index(slot_size.cols, slot_size.rows)
+            .map_or(&[], |bi| self.buckets[bi].as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn omen_index(&self) -> &OmenDoppelgangerIndex {
+        &self.omen_index
+    }
+
+    /// Shortlists candidate global template indices for `slot_size` using the compact `8x8`
+    /// coarse descriptor, preserving all close ties, shared-art twins, and direct Omen rivals.
+    #[must_use]
+    pub(crate) fn shortlist_candidates(
+        &self,
+        padded: &FrameSnapshot,
+        tw: u32,
+        th: u32,
+        slot_size: ItemSlotSize,
+    ) -> Cow<'_, [usize]> {
+        let bucket = self.bucket_for(slot_size);
+        if bucket.len() <= SHORTLIST_BYPASS_THRESHOLD {
+            return Cow::Borrowed(bucket);
+        }
+
+        let (patch_luma, patch_rgb) = coarse_patch_from_padded(padded, tw, th, SHIFT_PAD);
+        let mut ranked: Vec<(usize, f32)> = bucket
+            .iter()
+            .map(|&ti| (ti, self.templates[ti].coarse_score(&patch_luma, &patch_rgb)))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let cutoff_idx = SHORTLIST_TOP_K.min(ranked.len()) - 1;
+        let cutoff_score = ranked[cutoff_idx].1 - SHORTLIST_TIE_WINDOW;
+
+        let mut keep: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .take_while(|&(rank, &(_, sc))| {
+                rank < SHORTLIST_TOP_K || (rank < SHORTLIST_MAX_KEEP && sc >= cutoff_score)
+            })
+            .map(|(_, &(ti, _))| ti)
+            .collect();
+
+        // Preserve exact Stage-2 Omen rivals and shared-art twins for every shortlisted template.
+        let initial_len = keep.len();
+        let mut fps = Vec::with_capacity(initial_len);
+        for i in 0..initial_len {
+            let ti = keep[i];
+            fps.push(self.templates[ti].visual_fingerprint());
+            for &(rival_idx, _) in self.omen_index.neighbors_of(ti) {
+                keep.push(rival_idx);
+            }
+        }
+        fps.sort_unstable();
+        fps.dedup();
+        for &ti in bucket {
+            if fps
+                .binary_search(&self.templates[ti].visual_fingerprint())
+                .is_ok()
+            {
+                keep.push(ti);
+            }
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        Cow::Owned(keep)
+    }
+}
+
+fn coarse_patch_from_padded(
+    padded: &FrameSnapshot,
+    tw: u32,
+    th: u32,
+    pad: usize,
+) -> ([f32; COARSE_LEN], [[f32; 3]; COARSE_LEN]) {
+    let pw = padded.width as usize;
+    let width = tw as usize;
+    let height = th as usize;
+    let (pixels, _) = padded.rgba.as_chunks::<4>();
+    let mut luma_sum = [0.0f32; COARSE_LEN];
+    let mut rgb_sum = [[0.0f32; 3]; COARSE_LEN];
+    let mut counts = [0u32; COARSE_LEN];
+
+    for y in 0..height {
+        let by = ((y * COARSE_SIDE) / height).min(COARSE_SIDE - 1);
+        let row_off = (y + pad) * pw + pad;
+        for x in 0..width {
+            let bx = ((x * COARSE_SIDE) / width).min(COARSE_SIDE - 1);
+            let bi = by * COARSE_SIDE + bx;
+            let px = pixels[row_off + x];
+            let red = f32::from(px[0]);
+            let green = f32::from(px[1]);
+            let blue = f32::from(px[2]);
+            luma_sum[bi] += 0.299 * red + 0.587 * green + 0.114 * blue;
+            rgb_sum[bi][0] += red;
+            rgb_sum[bi][1] += green;
+            rgb_sum[bi][2] += blue;
+            counts[bi] += 1;
+        }
+    }
+
+    let mut patch_luma = [0.0f32; COARSE_LEN];
+    let mut patch_rgb = [[0.0f32; 3]; COARSE_LEN];
+    for bi in 0..COARSE_LEN {
+        if counts[bi] > 0 {
+            let inv = 1.0 / (counts[bi] as f32);
+            patch_luma[bi] = luma_sum[bi] * inv;
+            patch_rgb[bi] = [
+                rgb_sum[bi][0] * inv,
+                rgb_sum[bi][1] * inv,
+                rgb_sum[bi][2] * inv,
+            ];
+        }
+    }
+    (patch_luma, patch_rgb)
+}
+
 /// Resamples `rect` inside `frame` into a `(tw + 2*pad) x (th + 2*pad)` padded patch at exact
 /// `(rect.width / tw, rect.height / th)` pixel scale, using box-area averaging when downscaling
 /// and pulling real surrounding pixels from `frame` for the border ring.
@@ -2493,7 +2877,7 @@ impl PreparedIcon {
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn resample_padded_from_frame(
+pub(crate) fn resample_padded_from_frame(
     frame: &FrameSnapshot,
     rect: Rect,
     tw: u32,
@@ -2656,7 +3040,7 @@ fn match_slot_icon_in_frame_outcome(
     let (tw, th) = normalized_template_dims(slot_size);
     let padded = resample_padded_from_frame(frame, rect, tw, th, SHIFT_PAD);
     match_padded_patch_outcome(
-        &padded, tw, th, slot_size, templates, config, slot_tint, omen_index,
+        &padded, tw, th, slot_size, templates, None, config, slot_tint, omen_index,
     )
 }
 
@@ -2720,17 +3104,18 @@ fn match_slot_icon_outcome(
     };
     let padded = pad_edge_clamped(&resized, SHIFT_PAD);
     match_padded_patch_outcome(
-        &padded, tw, th, slot_size, templates, config, slot_tint, omen_index,
+        &padded, tw, th, slot_size, templates, None, config, slot_tint, omen_index,
     )
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn match_padded_patch_outcome(
+pub(crate) fn match_padded_patch_outcome(
     padded: &FrameSnapshot,
     tw: u32,
     th: u32,
     slot_size: ItemSlotSize,
     templates: &[PreparedIcon],
+    candidate_indices: Option<&[usize]>,
     config: &IconMatchConfig,
     slot_tint: SlotTint,
     omen_index: Option<&OmenDoppelgangerIndex>,
@@ -2755,19 +3140,31 @@ fn match_padded_patch_outcome(
     };
     let mut scored: Vec<(usize, PatchScore)> = Vec::new();
 
-    for (idx, tmpl) in templates.iter().enumerate() {
+    let mut eval_template = |idx: usize, tmpl: &PreparedIcon| {
         if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
-            continue;
+            return;
         }
         let Some(ps) =
             tmpl.best_score_across_shifts(padded_w, &padded_gray, &padded_sobel, padded_rgba)
         else {
-            continue;
+            return;
         };
         scored.push((idx, ps));
         if ps.score > best.score {
             best = ps;
             best_idx = Some(idx);
+        }
+    };
+
+    if let Some(indices) = candidate_indices {
+        for &idx in indices {
+            if let Some(tmpl) = templates.get(idx) {
+                eval_template(idx, tmpl);
+            }
+        }
+    } else {
+        for (idx, tmpl) in templates.iter().enumerate() {
+            eval_template(idx, tmpl);
         }
     }
 
@@ -3465,6 +3862,28 @@ fn solve_profile_dp(
     tiled
 }
 
+/// Runs template-guided candidate matching and exact 10-bit profile DP tiling using a pre-indexed
+/// [`PreparedIconBank`] so the `OmenDoppelgangerIndex` is never rebuilt per scan.
+#[must_use]
+pub fn segment_and_match_ritual_slots_with_bank(
+    norm_1440: &FrameSnapshot,
+    grid: &RitualGrid,
+    analysis: &RitualGridAnalysis,
+    bank: &PreparedIconBank,
+    match_cfg: &IconMatchConfig,
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<TiledRitualSlot> {
+    segment_and_match_ritual_slots_impl(
+        norm_1440,
+        grid,
+        analysis,
+        bank.templates(),
+        Some(bank.omen_index()),
+        match_cfg,
+        cell_stacks,
+    )
+}
+
 /// Runs template-guided candidate matching (in one flat Rayon pass) and exact 10-bit profile DP
 /// tiling using a precomputed [`RitualGridAnalysis`].
 ///
@@ -3477,6 +3896,27 @@ pub fn segment_and_match_ritual_slots_with_analysis(
     grid: &RitualGrid,
     analysis: &RitualGridAnalysis,
     templates: &[PreparedIcon],
+    match_cfg: &IconMatchConfig,
+    cell_stacks: &[[StackRead; 10]; 12],
+) -> Vec<TiledRitualSlot> {
+    segment_and_match_ritual_slots_impl(
+        norm_1440,
+        grid,
+        analysis,
+        templates,
+        None,
+        match_cfg,
+        cell_stacks,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn segment_and_match_ritual_slots_impl(
+    norm_1440: &FrameSnapshot,
+    grid: &RitualGrid,
+    analysis: &RitualGridAnalysis,
+    templates: &[PreparedIcon],
+    precomputed_omen_index: Option<&OmenDoppelgangerIndex>,
     match_cfg: &IconMatchConfig,
     cell_stacks: &[[StackRead; 10]; 12],
 ) -> Vec<TiledRitualSlot> {
@@ -3514,8 +3954,14 @@ pub fn segment_and_match_ritual_slots_with_analysis(
         cnt_b.cmp(&cnt_a).then_with(|| idx_a.cmp(&idx_b))
     });
 
-    // Precompute direct Omen shape-doppelgänger index once for the entire template bank.
-    let omen_index = OmenDoppelgangerIndex::build(templates);
+    // Reuse cached Omen doppelgänger index when available; otherwise build once for this scan.
+    let owned_omen_index;
+    let omen_index = if let Some(ix) = precomputed_omen_index {
+        ix
+    } else {
+        owned_omen_index = OmenDoppelgangerIndex::build(templates);
+        &owned_omen_index
+    };
 
     let matched_results: Vec<(usize, SlotMatchOutcome)> = match_jobs
         .par_iter()
@@ -3536,7 +3982,7 @@ pub fn segment_and_match_ritual_slots_with_analysis(
                 templates,
                 match_cfg,
                 slot_tint,
-                Some(&omen_index),
+                Some(omen_index),
             );
             (cand_idx, outcome)
         })

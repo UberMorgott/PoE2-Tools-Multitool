@@ -19,6 +19,7 @@ import {
   computeCatalogSig,
   computeDesecFormSig,
   computeLiveItemSig,
+  computeWeightsSig,
   defaultDesecSlots,
   deriveHistoryStatus,
   findEntryOfferById,
@@ -59,26 +60,33 @@ import type {
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
-const props = defineProps<{
-  solveRequest: SolveRequest;
-  solveResponse: SolveResponse;
-  solveRunId: number;
-  activeStrategyKind: StrategyKind;
-  catalog: WandCatalogDto;
-  modLang: ModLangMode;
-  mode: 'scratch' | 'continue';
-  continueSource?: 'clipboard' | 'manual';
-  liveClipboard: ClipboardMatchResponse | null;
-  clipboardCaptureSeq: number;
-  solving?: boolean;
-  restoredProgress?: CraftHistoryProgressPayload | null;
-  restoredHistoryId?: string | null;
-  restoreSeq?: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    solveRequest: SolveRequest;
+    solveResponse: SolveResponse;
+    solveRunId: number;
+    activeStrategyKind: StrategyKind;
+    catalog: WandCatalogDto;
+    modLang: ModLangMode;
+    mode: 'scratch' | 'continue';
+    continueSource?: 'clipboard' | 'manual';
+    liveClipboard: ClipboardMatchResponse | null;
+    clipboardCaptureSeq: number;
+    solving?: boolean;
+    active?: boolean;
+    restoredProgress?: CraftHistoryProgressPayload | null;
+    restoredHistoryId?: string | null;
+    restoreSeq?: number;
+  }>(),
+  {
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'clipboard-updated', parsed: ClipboardMatchResponse): void;
   (e: 'progress-changed', progress: CraftHistoryProgressPayload, status: CraftHistoryStatus): void;
+  (e: 'new-session'): void;
 }>();
 
 type HistoryEntry = WizardUndoEntry;
@@ -153,9 +161,12 @@ resetClipboardBaseline();
 let lastAppliedRestoreSeq = -1;
 let lastHandledStrategyKind: StrategyKind = props.activeStrategyKind;
 let hasRestoredSession = false;
+let hasCompletedInitialHydration = false;
+let explicitSessionReset = false;
 let restoreDepth = 0;
 let progressDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionCatalogSig = computeCatalogSig(props.catalog);
+let sessionWeightsSig = computeWeightsSig(props.catalog);
 
 function cloneSolveRequest(req: SolveRequest): SolveRequest {
   return {
@@ -911,23 +922,39 @@ function buildProgressSnapshot(): CraftHistoryProgressPayload {
   };
 }
 
+function isHydrating(): boolean {
+  return restoreDepth > 0 || !hasCompletedInitialHydration;
+}
+
+function wouldOverwritePriorProgressWithEmpty(): boolean {
+  // Guard strictly during initial mount/hydration so explicit post-hydration user actions
+  // (e.g. Undo of step 1 back to 0 steps / 0 Ex) always persist cleanly to SQLite.
+  if (explicitSessionReset || !isHydrating()) return false;
+  const restored = props.restoredProgress;
+  if (!restored) return false;
+  const restoredHasSteps =
+    restored.step_count > 0 || restored.history.length > 0 || restored.phase === 'done';
+  return restoredHasSteps && stepCount.value === 0 && history.value.length === 0 && phase.value !== 'done';
+}
+
 function flushPendingProgress(): void {
   if (progressDebounceTimer === null) return;
   clearTimeout(progressDebounceTimer);
   progressDebounceTimer = null;
-  if (restoreDepth > 0) return;
+  if (restoreDepth > 0 || wouldOverwritePriorProgressWithEmpty()) return;
   const snap = buildProgressSnapshot();
   const status = deriveHistoryStatus(snap.phase, snap.step_count);
   emit('progress-changed', snap, status);
 }
 
 function emitProgressChanged(debounced = false): void {
-  if (restoreDepth > 0) return;
+  if (restoreDepth > 0 || wouldOverwritePriorProgressWithEmpty()) return;
   if (progressDebounceTimer !== null) {
     clearTimeout(progressDebounceTimer);
     progressDebounceTimer = null;
   }
   const dispatch = () => {
+    if (wouldOverwritePriorProgressWithEmpty()) return;
     const snap = buildProgressSnapshot();
     const status = deriveHistoryStatus(snap.phase, snap.step_count);
     emit('progress-changed', snap, status);
@@ -949,6 +976,9 @@ function beginRestoreGuard(): void {
 function releaseRestoreGuardOnNextTick(): void {
   void nextTick().then(() => {
     restoreDepth = Math.max(0, restoreDepth - 1);
+    if (restoreDepth === 0) {
+      hasCompletedInitialHydration = true;
+    }
   });
 }
 
@@ -961,6 +991,7 @@ function cancelPendingStepFetch(): void {
 
 function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
   cancelPendingStepFetch();
+  explicitSessionReset = false;
   if (progressDebounceTimer !== null) {
     clearTimeout(progressDebounceTimer);
     progressDebounceTimer = null;
@@ -969,6 +1000,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
   pasteSeq += 1;
   activePasteId.value = 0;
   sessionCatalogSig = computeCatalogSig(props.catalog);
+  sessionWeightsSig = computeWeightsSig(props.catalog);
   lastHandledStrategyKind = props.activeStrategyKind;
 
   beginRestoreGuard();
@@ -1068,9 +1100,12 @@ function setLiveItemAndBump(next: CurrentItemInput | null): void {
 
 async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<void> {
   if (props.solving || !liveItem.value) return;
-  if (computeCatalogSig(props.catalog) !== sessionCatalogSig) {
+  if (
+    computeCatalogSig(props.catalog) !== sessionCatalogSig ||
+    computeWeightsSig(props.catalog) !== sessionWeightsSig
+  ) {
     errorMsg.value =
-      'Каталог игры обновился (ID баз или модов изменились). Пересчитайте оптимальный крафт перед продолжением.';
+      'Каталог игры или веса модов обновились. Пересчитайте оптимальный крафт перед продолжением.';
     return;
   }
   activeController?.abort();
@@ -1150,7 +1185,12 @@ function initSession(emitChange = false): void {
   lastInitializedRunId = props.solveRunId;
   lastHandledStrategyKind = props.activeStrategyKind;
   hasRestoredSession = false;
+  if (emitChange) {
+    explicitSessionReset = true;
+    hasCompletedInitialHydration = true;
+  }
   sessionCatalogSig = computeCatalogSig(props.catalog);
+  sessionWeightsSig = computeWeightsSig(props.catalog);
 
   // Guard watcher emissions (e.g. `forceShowDesecration`) when initializing without emitChange.
   if (!emitChange) beginRestoreGuard();
@@ -1202,6 +1242,14 @@ function initSession(emitChange = false): void {
   } finally {
     if (!emitChange) releaseRestoreGuardOnNextTick();
   }
+}
+
+function startNewCraftSession(): void {
+  if (isBusy.value) return;
+  flushPendingProgress();
+  explicitSessionReset = true;
+  emit('new-session');
+  initSession(false);
 }
 
 function switchToWhiteBaseRestart(): void {
@@ -1445,6 +1493,7 @@ function undoStep(): void {
   if (props.solving) return;
   const prev = history.value.pop();
   if (!prev) return;
+  hasCompletedInitialHydration = true;
   phase.value = prev.phase;
   isRestartBuy.value = prev.isRestartBuy;
   spentEx.value = prev.spentEx;
@@ -1656,7 +1705,7 @@ watch(
   () => [props.solveResponse, props.solveRunId, props.restoreSeq] as const,
   ([, runId, restoreSeq]) => {
     const seqNum = restoreSeq ?? 0;
-    if (props.restoredProgress && seqNum !== lastAppliedRestoreSeq) {
+    if (props.restoredProgress && (seqNum !== lastAppliedRestoreSeq || !hasRestoredSession)) {
       lastAppliedRestoreSeq = seqNum;
       lastInitializedRunId = runId;
       hasRestoredSession = true;
@@ -1667,6 +1716,7 @@ watch(
     const hasActiveProgress =
       stepCount.value > 0 || history.value.length > 0 || hasRestoredSession;
     if (isExplicitRun || !hasActiveProgress) {
+      explicitSessionReset = false;
       initSession(false);
     } else {
       // Preserve active in-progress or restored craft across background market refreshes.
@@ -1753,6 +1803,8 @@ watch(
   (nextSeq) => {
     if (nextSeq <= 0 || nextSeq <= lastObservedCaptureSeq) return;
     lastObservedCaptureSeq = nextSeq;
+    // Hidden wizard kept alive via v-show must never consume Ctrl+C while user is in Editor or another sub-tab.
+    if (!props.active) return;
     const nextClip = props.liveClipboard;
     if (!nextClip) return;
     const rawNext = toRaw(nextClip);
@@ -1787,6 +1839,11 @@ defineExpose({
     cancelPendingStepFetch();
   },
   flushPendingProgress,
+  hasProtectedSession: () =>
+    !autoSyncClipboard.value ||
+    stepCount.value > 0 ||
+    history.value.length > 0 ||
+    phase.value === 'done',
 });
 </script>
 
@@ -1871,9 +1928,22 @@ defineExpose({
       <span>
         Обнаружен предмет из <strong>Ctrl+C</strong>: <strong>{{ pendingClipboardNotice }}</strong>
       </span>
-      <button class="btn btn-sm" :disabled="isBusy" @click="applyPendingClipboardItem">
-        Применить состояние
-      </button>
+      <div class="row-wrap" style="gap: 6px">
+        <button class="btn btn-sm" :disabled="isBusy" @click="applyPendingClipboardItem">
+          Применить состояние
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Скрыть уведомление о буфере"
+          @click="
+            pendingClipboardNotice = '';
+            pendingClipboardItem = null;
+          "
+        >
+          ✕
+        </button>
+      </div>
     </div>
 
     <div v-if="errorMsg" class="alert alert-error row-between" style="flex-wrap: wrap; gap: 8px">
@@ -1965,6 +2035,7 @@ defineExpose({
                 v-if="showManualOverride"
                 class="tiny-x-btn"
                 title="Удалить мод"
+                aria-label="Удалить мод"
                 :disabled="isBusy"
                 @click="removeAffixFromLiveItem(idx)"
               >
@@ -2135,7 +2206,7 @@ defineExpose({
             Всего потрачено: <strong class="mono" style="color: var(--text-gold)">{{ formatCost(spentEx, divRate) }}</strong>
           </div>
           <div class="row-wrap" style="margin-top: 12px">
-            <button class="btn" :disabled="isBusy" @click="initSession(true)">
+            <button class="btn" :disabled="isBusy" @click="startNewCraftSession">
               Начать новую сессию крафта
             </button>
           </div>

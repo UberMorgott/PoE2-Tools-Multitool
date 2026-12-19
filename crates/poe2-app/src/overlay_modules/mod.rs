@@ -5,6 +5,8 @@
 pub mod essence;
 pub mod expedition;
 pub mod ritual;
+#[forbid(unsafe_code)]
+pub mod stash;
 
 use poe2_core::{
     DisplayCurrency, FrameSnapshot, GameLanguage, OverlayAnnotation, PriceBook, PriceConfidence,
@@ -106,6 +108,7 @@ pub fn build_legend_annotation(
         highlight_rank: None,
         confidence: PriceConfidence::Unknown,
         tooltip_lines: vec!["Overlay legend".to_owned()],
+        is_slot: false,
     }
 }
 

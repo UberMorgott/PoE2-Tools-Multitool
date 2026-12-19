@@ -436,7 +436,17 @@ function isFamilyPickDisabled(modGroup: number): boolean {
                     class="mini-tag mini-tag--base-warn"
                     :title="selectedBaseWarnOf(fam.mod_group)"
                   >
-                    ⚠ Недоступно на базе
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" style="width: 11px; height: 11px; margin-right: 2px">
+                      <path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        d="M12 3 2.5 20h19L12 3Zm0 7v4m0 3.5h.01"
+                      />
+                    </svg>
+                    Недоступно на базе
                   </span>
                   <span
                     v-else-if="blockInfoOf(fam.mod_group)?.kind === 'base'"

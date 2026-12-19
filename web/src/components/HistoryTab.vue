@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { formatCost, formatDivShort, formatLabel } from '../api';
 import type {
   CraftHistoryStatus,
@@ -8,7 +8,7 @@ import type {
   ModLangMode,
 } from '../types';
 
-type HistoryFilter = 'all' | 'in_progress' | 'completed' | 'planned';
+type HistoryFilter = 'all' | 'in_progress' | 'completed' | 'planned' | 'abandoned';
 
 const props = defineProps<{
   entries: CraftHistorySummary[];
@@ -31,21 +31,52 @@ const emit = defineEmits<{
 const filterStatus = ref<HistoryFilter>('all');
 const searchQuery = ref('');
 const confirmClear = ref(false);
+const confirmDeleteId = ref<string | null>(null);
+const deletingIds = ref<Set<string>>(new Set());
+
+watch(
+  () => props.entries,
+  (list) => {
+    const existing = new Set(list.map((e) => e.id));
+    if (deletingIds.value.size > 0) {
+      const next = new Set<string>();
+      for (const id of deletingIds.value) {
+        if (existing.has(id)) next.add(id);
+      }
+      deletingIds.value = next;
+    }
+    if (confirmDeleteId.value && !existing.has(confirmDeleteId.value)) {
+      confirmDeleteId.value = null;
+    }
+  },
+);
+
+watch(
+  () => props.errorMsg,
+  (err) => {
+    if (err && deletingIds.value.size > 0) {
+      deletingIds.value = new Set();
+    }
+  },
+);
 
 const counts = computed(() => {
   let inProgress = 0;
   let completed = 0;
   let planned = 0;
+  let abandoned = 0;
   for (const e of props.entries) {
     if (e.status === 'in_progress') inProgress += 1;
     else if (e.status === 'completed') completed += 1;
     else if (e.status === 'planned') planned += 1;
+    else if (e.status === 'abandoned') abandoned += 1;
   }
   return {
     all: props.entries.length,
     in_progress: inProgress,
     completed,
     planned,
+    abandoned,
   };
 });
 
@@ -122,7 +153,17 @@ function formatTimestamp(unixSecs: number): string {
 
 function handleConfirmClear(): void {
   confirmClear.value = false;
+  confirmDeleteId.value = null;
   emit('clear-all');
+}
+
+function handleConfirmDelete(id: string): void {
+  if (deletingIds.value.has(id)) return;
+  confirmDeleteId.value = null;
+  const next = new Set(deletingIds.value);
+  next.add(id);
+  deletingIds.value = next;
+  emit('delete', id);
 }
 </script>
 
@@ -133,7 +174,7 @@ function handleConfirmClear(): void {
         <div>
           <h2>История крафтов</h2>
           <div class="muted" style="font-size: 0.8rem; margin-top: 2px">
-            Все расчёты и шаги Мастера автоматически сохраняются в локальную SQLite (портативно)
+            Все расчёты и шаги Мастера автоматически сохраняются локально
           </div>
         </div>
 
@@ -144,7 +185,7 @@ function handleConfirmClear(): void {
             :disabled="loading"
             @click="emit('refresh')"
           >
-            ↻ Обновить
+            {{ loading ? 'Обновление…' : '↻ Обновить' }}
           </button>
 
           <template v-if="entries.length > 0">
@@ -173,6 +214,8 @@ function handleConfirmClear(): void {
         <div class="filter-pills" role="tablist" aria-label="Фильтр статуса крафтов">
           <button
             type="button"
+            role="tab"
+            :aria-selected="filterStatus === 'all'"
             class="filter-pill"
             :class="{ active: filterStatus === 'all' }"
             @click="filterStatus = 'all'"
@@ -181,6 +224,8 @@ function handleConfirmClear(): void {
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="filterStatus === 'in_progress'"
             class="filter-pill"
             :class="{ active: filterStatus === 'in_progress' }"
             @click="filterStatus = 'in_progress'"
@@ -189,6 +234,8 @@ function handleConfirmClear(): void {
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="filterStatus === 'completed'"
             class="filter-pill"
             :class="{ active: filterStatus === 'completed' }"
             @click="filterStatus = 'completed'"
@@ -197,11 +244,23 @@ function handleConfirmClear(): void {
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="filterStatus === 'planned'"
             class="filter-pill"
             :class="{ active: filterStatus === 'planned' }"
             @click="filterStatus = 'planned'"
           >
             Планы <span class="mono">({{ counts.planned }})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="filterStatus === 'abandoned'"
+            class="filter-pill"
+            :class="{ active: filterStatus === 'abandoned' }"
+            @click="filterStatus = 'abandoned'"
+          >
+            Отменённые <span class="mono">({{ counts.abandoned }})</span>
           </button>
         </div>
 
@@ -210,23 +269,36 @@ function handleConfirmClear(): void {
           type="search"
           class="input history-search"
           placeholder="Поиск по модам, базе или классу…"
+          aria-label="Поиск по истории крафтов"
         />
       </div>
 
-      <div v-if="errorMsg" class="alert alert-error" style="margin-top: 10px">
+      <div v-if="errorMsg" class="alert alert-error" style="margin-top: 10px" role="alert">
         {{ errorMsg }}
       </div>
     </section>
 
-    <section v-if="!entries.length && !loading" class="panel history-empty">
+    <section
+      v-if="loading && !entries.length"
+      class="panel history-empty"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="history-empty-title">Загрузка истории крафтов…</div>
+      <div class="muted" style="font-size: 0.84rem; margin-top: 6px">
+        Загружаем сохранённые планы и прогресс.
+      </div>
+    </section>
+
+    <section v-else-if="!entries.length" class="panel history-empty">
       <div class="history-empty-title">История крафтов пока пуста</div>
       <div class="muted" style="font-size: 0.86rem; margin-top: 6px">
-        Выполните расчёт на вкладке «Кузница и Решатель» — план и каждый шаг Мастера сохранятся
+        Выполните расчёт на вкладке «Кузница» — план и каждый шаг Мастера сохранятся
         сюда автоматически.
       </div>
     </section>
 
-    <section v-else-if="!filteredEntries.length && !loading" class="panel history-empty">
+    <section v-else-if="!filteredEntries.length" class="panel history-empty">
       <div class="history-empty-title">По фильтру ничего не найдено</div>
       <div class="muted" style="font-size: 0.84rem; margin-top: 6px">
         Измените статус фильтра или очистите строку поиска.
@@ -286,19 +358,39 @@ function handleConfirmClear(): void {
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="resumingId !== null"
+            :disabled="resumingId !== null || deletingIds.has(entry.id)"
             @click="emit('resume', entry)"
           >
             {{ resumingId === entry.id ? 'Открываем…' : 'Продолжить / Открыть' }}
           </button>
+          <div v-if="confirmDeleteId === entry.id" class="confirm-inline history-del-confirm">
+            <span class="confirm-text">Удалить?</span>
+            <button
+              type="button"
+              class="btn btn-sm btn-crimson"
+              :disabled="deletingIds.has(entry.id)"
+              @click="handleConfirmDelete(entry.id)"
+            >
+              Да
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              :disabled="deletingIds.has(entry.id)"
+              @click="confirmDeleteId = null"
+            >
+              Нет
+            </button>
+          </div>
           <button
+            v-else
             type="button"
             class="btn btn-sm btn-ghost history-del-btn"
-            :disabled="resumingId === entry.id"
+            :disabled="resumingId === entry.id || deletingIds.has(entry.id)"
             title="Удалить запись из истории"
-            @click="emit('delete', entry.id)"
+            @click="confirmDeleteId = entry.id"
           >
-            Удалить
+            {{ deletingIds.has(entry.id) ? 'Удаление…' : 'Удалить' }}
           </button>
         </div>
       </article>
@@ -465,6 +557,10 @@ function handleConfirmClear(): void {
 .history-del-btn:hover {
   border-color: rgba(217, 83, 79, 0.65);
   color: #f3a19e;
+}
+
+.history-del-confirm {
+  justify-content: space-between;
 }
 
 .badge-active-craft {

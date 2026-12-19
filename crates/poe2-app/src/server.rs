@@ -151,6 +151,10 @@ pub enum SseMessage {
         cancelled: bool,
         error: Option<String>,
     },
+    #[serde(rename = "update_status_changed")]
+    UpdateStatusChanged(UpdateStatus),
+    #[serde(rename = "error")]
+    Error { source: String, message: String },
 }
 
 /// Immutable atomic snapshot of runtime catalog metadata, catalog data, weights, and market
@@ -264,6 +268,8 @@ pub struct AppState {
     pub overlay_runtime: Arc<OverlayRuntime>,
     update_status: RwLock<UpdateStatus>,
     update_lock: tokio::sync::Mutex<()>,
+    update_repo_epoch: AtomicU64,
+    market_league_epoch: AtomicU64,
     runtime_handle: Option<tokio::runtime::Handle>,
 }
 
@@ -359,15 +365,9 @@ impl AppState {
         let store = CatalogStore::open(&data_dir)?;
 
         let (initial_settings, initial_hotkey_specs) = load_multitool_settings(&store);
-        let league_manual = load_setting_string(&store, "league_manual").is_some();
         let saved_league = if initial_settings.league.is_empty() {
             match load_setting_string(&store, "league") {
-                Some(l)
-                    if !l.trim().is_empty()
-                        && (league_manual || !l.eq_ignore_ascii_case("Standard")) =>
-                {
-                    l
-                }
+                Some(l) if !l.trim().is_empty() && !l.eq_ignore_ascii_case("Standard") => l,
                 _ => DEFAULT_LEAGUE.to_owned(),
             }
         } else {
@@ -437,6 +437,8 @@ impl AppState {
             overlay_runtime,
             update_status: RwLock::new(UpdateStatus::default()),
             update_lock: tokio::sync::Mutex::new(()),
+            update_repo_epoch: AtomicU64::new(0),
+            market_league_epoch: AtomicU64::new(0),
             runtime_handle,
         }))
     }
@@ -775,6 +777,14 @@ impl AppState {
         });
     }
 
+    /// Broadcasts a non-fatal background error notification over SSE (`error`).
+    pub fn emit_error(&self, source: &str, message: impl Into<String>) {
+        let _ = self.events_tx.send(SseMessage::Error {
+            source: source.to_owned(),
+            message: message.into(),
+        });
+    }
+
     /// Temporarily pauses (`active: true`) or resumes (`active: false`) Win32 global hotkeys while
     /// the user captures a new hotkey combination in the Settings UI.
     ///
@@ -856,23 +866,32 @@ impl AppState {
         }
     }
 
+    fn reset_update_status_for_repo_change_locked(&self) {
+        let mut st = self
+            .update_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.latest_version = None;
+        st.checked_repo = None;
+        st.update_available = false;
+        st.checking = false;
+        st.release_url = None;
+        st.last_error = None;
+        let _ = self
+            .events_tx
+            .send(SseMessage::UpdateStatusChanged(st.clone()));
+    }
+
     fn after_settings_persisted(
         self: &Arc<Self>,
         prev_league: &str,
         league_patched: bool,
-        prev_repo: &str,
         resp: &SettingsResponse,
     ) {
-        if prev_repo != resp.settings.updates.repo {
-            self.set_update_status(|st| {
-                st.latest_version = None;
-                st.checked_repo = None;
-                st.update_available = false;
-                st.release_url = None;
-                st.last_error = None;
-            });
-        }
-        if league_patched || !prev_league.eq_ignore_ascii_case(&resp.settings.league) {
+        let league_changed = !prev_league.eq_ignore_ascii_case(&resp.settings.league)
+            || (league_patched && resp.settings.league.is_empty());
+        if league_changed {
+            let league_epoch = self.market_league_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             self.notify_hide_overlay();
             let _ = self
                 .overlay_runtime
@@ -884,7 +903,9 @@ impl AppState {
                 let target = resp.settings.league.clone();
                 let is_auto = target.trim().is_empty();
                 handle.spawn(async move {
-                    let _ = state.sync_market_prices(&target, is_auto).await;
+                    let _ = state
+                        .sync_market_prices_for_epoch(&target, is_auto, Some(league_epoch))
+                        .await;
                 });
             }
         }
@@ -1174,6 +1195,10 @@ impl AppState {
                 .hotkey_runtime
                 .write()
                 .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+            let repo_changed = cur_settings.updates.repo != next_settings.updates.repo;
+            if repo_changed {
+                self.update_repo_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             *settings_guard = next_settings.clone();
             for slot in HotkeySlot::ALL {
                 let idx = slot.index();
@@ -1185,13 +1210,11 @@ impl AppState {
             }
             let resp = SettingsResponse::new(next_settings, &rt);
             drop(rt);
+            if repo_changed {
+                self.reset_update_status_for_repo_change_locked();
+            }
             drop(settings_guard);
-            self.after_settings_persisted(
-                &cur_settings.league,
-                league_patched,
-                &cur_settings.updates.repo,
-                &resp,
-            );
+            self.after_settings_persisted(&cur_settings.league, league_patched, &resp);
             return Ok(resp);
         }
 
@@ -1212,6 +1235,10 @@ impl AppState {
             .hotkey_runtime
             .write()
             .map_err(|_| AppError::Internal("hotkey lock poisoned".to_owned()))?;
+        let repo_changed = cur_settings.updates.repo != next_settings.updates.repo;
+        if repo_changed {
+            self.update_repo_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         *settings_guard = next_settings.clone();
         for slot in &slots_to_rebind {
             let idx = slot.index();
@@ -1221,13 +1248,11 @@ impl AppState {
         }
         let resp = SettingsResponse::new(next_settings, &rt);
         drop(rt);
+        if repo_changed {
+            self.reset_update_status_for_repo_change_locked();
+        }
         drop(settings_guard);
-        self.after_settings_persisted(
-            &cur_settings.league,
-            league_patched,
-            &cur_settings.updates.repo,
-            &resp,
-        );
+        self.after_settings_persisted(&cur_settings.league, league_patched, &resp);
         Ok(resp)
     }
 
@@ -1780,23 +1805,43 @@ impl AppState {
         requested_league: &str,
         startup_auto: bool,
     ) -> Result<MarketPrices, AppError> {
+        self.sync_market_prices_for_epoch(requested_league, startup_auto, None)
+            .await
+    }
+
+    async fn sync_market_prices_for_epoch(
+        &self,
+        requested_league: &str,
+        startup_auto: bool,
+        expected_epoch: Option<u64>,
+    ) -> Result<MarketPrices, AppError> {
+        // Capture epoch BEFORE awaiting `market_sync_lock` so a queued older request cannot
+        // adopt a newer league change's epoch after waiting on the mutex.
+        let my_epoch =
+            expected_epoch.unwrap_or_else(|| self.market_league_epoch.load(Ordering::Acquire));
+
         let _sync_guard = self.market_sync_lock.lock().await;
 
-        let league = if startup_auto {
+        if self.market_league_epoch.load(Ordering::Acquire) != my_epoch {
+            return Ok((*self.current_data_snapshot()?.prices).clone());
+        }
+
+        let league = if startup_auto || requested_league.trim().is_empty() {
             let current = (*self.current_data_snapshot()?.prices).clone();
-            let league_manual = CatalogStore::open(&self.data_dir)
-                .ok()
-                .and_then(|s| load_setting_string(&s, "league_manual"))
-                .is_some();
-            let target_league = if league_manual {
-                current.league.clone()
-            } else {
+            let configured_league = self.current_settings().league.trim().to_owned();
+            let target_league = if configured_league.is_empty() {
                 let leagues = self.get_active_leagues().await;
+                if self.market_league_epoch.load(Ordering::Acquire) != my_epoch {
+                    return Ok((*self.current_data_snapshot()?.prices).clone());
+                }
                 leagues
                     .first()
                     .map_or_else(|| current.league.clone(), |l| l.id.clone())
+            } else {
+                configured_league
             };
-            if target_league == current.league
+            if startup_auto
+                && target_league == current.league
                 && !market_snapshot_needs_sync(&current, unix_now_u64())
             {
                 return Ok(current);
@@ -1816,10 +1861,13 @@ impl AppState {
             .fetch_league_prices_or_fallback(&league)
             .await;
 
-        let mut store = CatalogStore::open(&self.data_dir)?;
-        if !startup_auto {
-            let _ = store.set_app_setting("league_manual", "\"true\"");
+        // Discard stale response if the user switched league while the HTTP request was in flight.
+        if self.market_league_epoch.load(Ordering::Acquire) != my_epoch {
+            drop(activity_guard);
+            return Ok((*self.current_data_snapshot()?.prices).clone());
         }
+
+        let mut store = CatalogStore::open(&self.data_dir)?;
         let applied = if is_live_non_empty_prices(&fetched) {
             store.set_app_setting("league", &serde_json::to_string(&league)?)?;
             store.put_market_cache(&league, "economy_prices", &serde_json::to_string(&fetched)?)?;
@@ -1880,62 +1928,201 @@ impl AppState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mutate(&mut guard);
-        guard.clone()
+        let updated = guard.clone();
+        let _ = self
+            .events_tx
+            .send(SseMessage::UpdateStatusChanged(updated.clone()));
+        updated
     }
 
     /// Checks `https://github.com/{repo}/releases/latest` via HTTP redirect (zero GitHub REST
     /// API calls) and updates cached [`UpdateStatus`].
     pub async fn check_for_updates(&self) -> UpdateStatus {
         let _guard = self.update_lock.lock().await;
-        self.check_for_updates_locked().await
+        self.check_for_updates_locked_with_base(self_update::GITHUB_ORIGIN)
+            .await
     }
 
-    async fn check_for_updates_locked(&self) -> UpdateStatus {
-        let repo = self.current_settings().updates.repo;
-        self.set_update_status(|st| {
+    async fn check_for_updates_locked_with_base(&self, base_url: &str) -> UpdateStatus {
+        // Lock order `settings -> update_status` matches `patch_settings_owned`, and SSE broadcast
+        // happens under both locks so event order strictly matches state transition order.
+        let (repo_epoch, repo) = {
+            let settings_guard = self
+                .settings
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let repo_epoch = self.update_repo_epoch.load(Ordering::Acquire);
+            let repo = settings_guard.updates.repo.clone();
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.checking = true;
             st.last_error = None;
-        });
+            let _ = self
+                .events_tx
+                .send(SseMessage::UpdateStatusChanged(st.clone()));
+            (repo_epoch, repo)
+        };
 
         let result = match self_update::build_check_client() {
-            Ok(client) => self_update::check_latest_tag(&client, &repo).await,
+            Ok(client) => self_update::check_latest_tag_with_base(&client, base_url, &repo).await,
             Err(err) => Err(err),
         };
 
-        match result {
-            Ok(tag) => {
-                let release_url =
-                    format!("{}/{repo}/releases/tag/{tag}", self_update::GITHUB_ORIGIN);
-                self.set_update_status(|st| {
+        // Synchronize publication with `settings.read()` -> `update_status.write()`. If the repo
+        // changed mid-check, only clear `checking` without clobbering the new repo's state.
+        let settings_guard = self
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale = self.update_repo_epoch.load(Ordering::Acquire) != repo_epoch
+            || settings_guard.updates.repo != repo;
+        let mut st = self
+            .update_status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = if stale {
+            let was_checking = st.checking;
+            st.checking = false;
+            was_checking
+        } else {
+            match result {
+                Ok(tag) => {
+                    let release_url = format!(
+                        "{}/{repo}/releases/tag/{tag}",
+                        base_url.trim_end_matches('/')
+                    );
                     st.checking = false;
                     st.checked_repo = Some(repo);
                     st.update_available = self_update::is_newer_version(&st.current_version, &tag);
                     st.latest_version = Some(tag);
                     st.release_url = Some(release_url);
                     st.last_error = None;
-                })
+                }
+                Err(err) => {
+                    st.checking = false;
+                    st.latest_version = None;
+                    st.checked_repo = None;
+                    st.update_available = false;
+                    st.release_url = None;
+                    st.last_error = Some(err);
+                }
             }
-            Err(err) => self.set_update_status(|st| {
-                st.checking = false;
-                st.latest_version = None;
-                st.checked_repo = None;
-                st.update_available = false;
-                st.release_url = None;
-                st.last_error = Some(err);
-            }),
+            true
+        };
+        let final_status = st.clone();
+        if changed {
+            let _ = self
+                .events_tx
+                .send(SseMessage::UpdateStatusChanged(final_status.clone()));
         }
+        drop(st);
+        drop(settings_guard);
+        final_status
     }
 
     /// Downloads, SHA-256 verifies, and atomically installs the latest GitHub release binary.
-    /// When `respawn` is `true`, launches the new binary with `--after-update=<pid>` and initiates
-    /// graceful shutdown of the current process after a short flush delay.
+    /// When `respawn` is `true`, launches the new binary with `--after-update=<pid>`,
+    /// `--after-update-backup=<filename>`, and `--after-update-sha256=<sha256>`, and initiates
+    /// graceful shutdown of the current process.
     ///
     /// # Errors
     /// Returns [`AppError::Conflict`] if no newer version is available or `updates.repo` changed
-    /// since the last check, or [`AppError::Internal`] if download, checksum verification, atomic
-    /// swap, or respawn fails.
+    /// before or during download, or [`AppError::Internal`] if download, checksum verification,
+    /// atomic swap, or respawn fails.
     pub async fn install_latest_update(
         self: &Arc<Self>,
+        respawn: bool,
+    ) -> Result<UpdateStatus, AppError> {
+        let current_exe = std::env::current_exe().map_err(|e| {
+            let msg = format!("не удалось определить путь текущего бинарника: {e}");
+            self.set_update_status(|s| {
+                s.installing = false;
+                s.last_error = Some(msg.clone());
+            });
+            AppError::Internal(msg)
+        })?;
+        self.install_latest_update_with_base(self_update::GITHUB_ORIGIN, &current_exe, respawn)
+            .await
+    }
+
+    fn fail_update_install(&self, err: String) -> AppError {
+        self.set_update_status(|s| {
+            s.installing = false;
+            s.last_error = Some(err.clone());
+        });
+        AppError::Internal(err)
+    }
+
+    fn swap_staged_update_if_repo_unchanged(
+        &self,
+        staged: self_update::StagedUpdate,
+        repo_epoch: u64,
+        repo: &str,
+    ) -> Result<self_update::InstalledUpdate, AppError> {
+        let settings_guard = self.settings.read().map_err(|_| {
+            let _ = std::fs::remove_file(&staged.new_path);
+            self.fail_update_install("settings lock poisoned".to_owned())
+        })?;
+        if self.update_repo_epoch.load(Ordering::Acquire) != repo_epoch
+            || settings_guard.updates.repo != repo
+        {
+            {
+                let mut s = self
+                    .update_status
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.installing = false;
+                s.last_error = None;
+                let _ = self
+                    .events_tx
+                    .send(SseMessage::UpdateStatusChanged(s.clone()));
+            }
+            drop(settings_guard);
+            let _ = std::fs::remove_file(&staged.new_path);
+            return Err(AppError::Conflict(
+                "Репозиторий обновлений изменился во время загрузки — установка отменена."
+                    .to_owned(),
+            ));
+        }
+        match self_update::swap_executable_files(&staged.exe_path, &staged.new_path) {
+            Ok(backup_path) => Ok(self_update::InstalledUpdate {
+                tag: staged.tag,
+                asset_name: staged.asset_name,
+                sha256_hex: staged.sha256_hex,
+                exe_path: staged.exe_path,
+                backup_path,
+            }),
+            Err(err) => {
+                drop(settings_guard);
+                let _ = std::fs::remove_file(&staged.new_path);
+                Err(self.fail_update_install(err))
+            }
+        }
+    }
+
+    fn validate_update_ready(st: &UpdateStatus, repo: &str) -> Result<String, AppError> {
+        if st.checked_repo.as_deref() != Some(repo) {
+            return Err(AppError::Conflict(
+                "Репозиторий обновлений изменился — выполните проверку обновлений повторно."
+                    .to_owned(),
+            ));
+        }
+        st.latest_version
+            .clone()
+            .filter(|_| st.update_available)
+            .ok_or_else(|| {
+                AppError::Conflict(
+                    "Обновление не требуется: установлена актуальная версия.".to_owned(),
+                )
+            })
+    }
+
+    async fn install_latest_update_with_base(
+        self: &Arc<Self>,
+        base_url: &str,
+        current_exe: &std::path::Path,
         respawn: bool,
     ) -> Result<UpdateStatus, AppError> {
         let _guard = self.update_lock.lock().await;
@@ -1951,71 +2138,75 @@ impl AppState {
             ));
         }
         if !st.update_available || st.latest_version.is_none() || st.checked_repo.is_none() {
-            st = self.check_for_updates_locked().await;
+            st = self.check_for_updates_locked_with_base(base_url).await;
         }
-        let repo = self.current_settings().updates.repo;
-        if st.checked_repo.as_deref() != Some(repo.as_str()) {
-            return Err(AppError::Conflict(
-                "Репозиторий обновлений изменился — выполните проверку обновлений повторно."
-                    .to_owned(),
-            ));
+        {
+            let g = self
+                .settings
+                .read()
+                .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?;
+            let _ = Self::validate_update_ready(&st, &g.updates.repo)?;
         }
-        let Some(tag) = st.latest_version.clone().filter(|_| st.update_available) else {
-            return Err(AppError::Conflict(
-                "Обновление не требуется: установлена актуальная версия.".to_owned(),
-            ));
+
+        // Cross-process exclusive lock keyed to `current_exe`, held across download -> swap -> spawn/rollback.
+        let exe_lock =
+            self_update::UpdateExeLock::acquire(current_exe).map_err(|err| match err {
+                self_update::UpdateLockError::Busy(msg) => AppError::Conflict(msg),
+                self_update::UpdateLockError::Io(msg) => AppError::Internal(msg),
+            })?;
+
+        let (repo_epoch, repo, tag) = {
+            let g = self
+                .settings
+                .read()
+                .map_err(|_| AppError::Internal("settings lock poisoned".to_owned()))?;
+            let repo_epoch = self.update_repo_epoch.load(Ordering::Acquire);
+            let repo = g.updates.repo.clone();
+            let mut st_guard = self
+                .update_status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tag = Self::validate_update_ready(&st_guard, &repo)?;
+            st_guard.installing = true;
+            st_guard.last_error = None;
+            let _ = self
+                .events_tx
+                .send(SseMessage::UpdateStatusChanged(st_guard.clone()));
+            (repo_epoch, repo, tag)
         };
 
-        self.set_update_status(|s| {
-            s.installing = true;
-            s.last_error = None;
-        });
-
-        let current_exe = std::env::current_exe().map_err(|e| {
-            let msg = format!("не удалось определить путь текущего бинарника: {e}");
-            self.set_update_status(|s| {
-                s.installing = false;
-                s.last_error = Some(msg.clone());
-            });
-            AppError::Internal(msg)
-        })?;
-
-        let client = match self_update::build_download_client() {
-            Ok(c) => c,
-            Err(err) => {
-                self.set_update_status(|s| {
-                    s.installing = false;
-                    s.last_error = Some(err.clone());
-                });
-                return Err(AppError::Internal(err));
-            }
-        };
-
-        let installed =
-            match self_update::download_and_install(&client, &repo, &tag, &current_exe).await {
-                Ok(ok) => ok,
-                Err(err) => {
-                    self.set_update_status(|s| {
-                        s.installing = false;
-                        s.last_error = Some(err.clone());
-                    });
-                    return Err(AppError::Internal(err));
-                }
-            };
+        let client = self_update::build_download_client_for_base(base_url)
+            .map_err(|err| self.fail_update_install(err))?;
+        let staged =
+            self_update::download_and_verify_with_base(&client, base_url, &repo, &tag, current_exe)
+                .await
+                .map_err(|err| self.fail_update_install(err))?;
+        let installed = self.swap_staged_update_if_repo_unchanged(staged, repo_epoch, &repo)?;
 
         if respawn {
-            if let Err(err) = self_update::spawn_updated_process(&installed.exe_path) {
-                self.set_update_status(|s| {
-                    s.installing = false;
-                    s.last_error = Some(err.clone());
-                });
-                return Err(AppError::Internal(err));
+            if let Err(err) = self_update::spawn_updated_process(
+                &installed.exe_path,
+                &installed.backup_path,
+                Some(installed.sha256_hex.as_str()),
+            ) {
+                let full_err =
+                    match self_update::rollback_swap(&installed.exe_path, &installed.backup_path) {
+                        Ok(_) => format!("{err} (выполнен откат к предыдущей версии)."),
+                        Err(rb_err) => {
+                            format!("{err}; автоматический откат не удался: {rb_err}")
+                        }
+                    };
+                drop(exe_lock);
+                return Err(self.fail_update_install(full_err));
             }
+            drop(exe_lock);
             let state_for_shutdown = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 state_for_shutdown.request_shutdown();
             });
+        } else {
+            drop(exe_lock);
         }
 
         let final_status = self.set_update_status(|s| {
@@ -2270,6 +2461,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/game/ui/{name}", get(handle_game_ui))
         .route("/assets/{*path}", get(handle_embedded_asset))
         .route("/favicon.svg", get(handle_favicon))
+        .route("/brand-icon.png", get(serve_brand_icon))
         .nest("/api", api_routes)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -2499,6 +2691,23 @@ async fn handle_favicon() -> Response {
         let mut resp = (
             StatusCode::OK,
             [(CONTENT_TYPE, "image/svg+xml")],
+            file.data.into_owned(),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+        return resp;
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn serve_brand_icon() -> Response {
+    if let Some(file) = WebAssets::get("brand-icon.png") {
+        let mut resp = (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "image/png")],
             file.data.into_owned(),
         )
             .into_response();
@@ -2765,7 +2974,8 @@ struct WeightOverrideRequest {
     mod_id: String,
     #[serde(default = "default_wand_tag")]
     base_tag: String,
-    weight: Option<f64>,
+    #[serde(default)]
+    weight: Option<serde_json::Value>,
 }
 
 fn default_wand_tag() -> String {
@@ -2788,15 +2998,31 @@ async fn handle_weight_override(
     let base_tag = req.base_tag.trim();
     if mod_id.is_empty() || base_tag.is_empty() {
         return Err(AppError::BadRequest(
-            "mod_id and base_tag must not be empty".to_owned(),
+            "Идентификатор мода и тег базы не могут быть пустыми.".to_owned(),
         ));
     }
+    let parsed_weight: Option<f64> = match req.weight {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => {
+            let Some(w) = raw.as_f64() else {
+                return Err(AppError::BadRequest(
+                    "Вес мода должен быть конечным неотрицательным числом (≥ 0).".to_owned(),
+                ));
+            };
+            if !w.is_finite() || w < 0.0 {
+                return Err(AppError::BadRequest(
+                    "Вес мода должен быть конечным неотрицательным числом (≥ 0).".to_owned(),
+                ));
+            }
+            Some(w)
+        }
+    };
     let _weights_guard = state
         .weights_lock
         .lock()
         .map_err(|_| AppError::Internal("weights lock poisoned".to_owned()))?;
     let mut store = CatalogStore::open(&state.data_dir)?;
-    if let Some(w) = req.weight {
+    if let Some(w) = parsed_weight {
         let patch = state.current_data_snapshot().map_or_else(
             |_| "manual".to_owned(),
             |s| s.snapshot_meta.patch_hint.clone(),
@@ -2955,27 +3181,87 @@ async fn handle_weights_import(
     }))
 }
 
+const MAX_WALLET_INTEGER_AMOUNT: u64 = 9_007_199_254_740_991; // 2^53 - 1 (exact in f64 & JS Number)
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WalletPayload {
     balances: BTreeMap<String, f64>,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WalletConflictBody {
+    error: String,
+    revision: u64,
+    balances: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct WalletPutPayload {
+    balances: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+fn parse_wallet_integer_amount(raw_val: &serde_json::Value) -> Option<f64> {
+    if let Some(n) = raw_val.as_u64() {
+        return (n <= MAX_WALLET_INTEGER_AMOUNT).then_some(n as f64);
+    }
+    let v = raw_val.as_f64()?;
+    if !v.is_finite() || v < 0.0 || v.fract() != 0.0 || v > MAX_WALLET_INTEGER_AMOUNT as f64 {
+        return None;
+    }
+    Some(if v == 0.0 { 0.0 } else { v })
 }
 
 async fn handle_get_wallet(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WalletPayload>, AppError> {
-    let store = CatalogStore::open(&state.data_dir)?;
-    let balances = store.load_wallet()?;
-    Ok(Json(WalletPayload { balances }))
+    let mut store = CatalogStore::open(&state.data_dir)?;
+    let snap = store.load_wallet_snapshot()?;
+    Ok(Json(WalletPayload {
+        balances: snap.balances,
+        revision: snap.revision,
+    }))
 }
 
 async fn handle_put_wallet(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<WalletPayload>,
-) -> Result<Json<WalletPayload>, AppError> {
+    Json(payload): Json<WalletPutPayload>,
+) -> Result<Response, AppError> {
+    let mut clean: BTreeMap<String, f64> = BTreeMap::new();
+    for (currency_id, raw_val) in payload.balances {
+        let trimmed_id = currency_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(AppError::BadRequest(
+                "Идентификатор валюты не может быть пустым.".to_owned(),
+            ));
+        }
+        let Some(amount) = parse_wallet_integer_amount(&raw_val) else {
+            return Err(AppError::BadRequest(format!(
+                "Некорректное количество валюты «{trimmed_id}»: значение должно быть целым неотрицательным числом."
+            )));
+        };
+        clean.insert(trimmed_id.to_owned(), amount);
+    }
     let mut store = CatalogStore::open(&state.data_dir)?;
-    store.replace_wallet(&payload.balances)?;
-    let balances = store.load_wallet()?;
-    Ok(Json(WalletPayload { balances }))
+    match store.replace_wallet_checked(&clean, payload.expected_revision)? {
+        poe2_data::snapshot::WalletSaveOutcome::Saved(snap) => Ok(Json(WalletPayload {
+            balances: snap.balances,
+            revision: snap.revision,
+        })
+        .into_response()),
+        poe2_data::snapshot::WalletSaveOutcome::Conflict(snap) => Ok((
+            StatusCode::CONFLICT,
+            Json(WalletConflictBody {
+                error: "Кошелёк был изменён в другой вкладке. Обновите данные перед сохранением."
+                    .to_owned(),
+                revision: snap.revision,
+                balances: snap.balances,
+            }),
+        )
+            .into_response()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3069,7 +3355,7 @@ async fn handle_market_leagues(
 
 #[derive(Deserialize)]
 struct MarketSyncRequest {
-    #[serde(default = "default_league")]
+    #[serde(default)]
     league: String,
 }
 
@@ -3081,9 +3367,18 @@ async fn handle_market_sync(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MarketSyncRequest>,
 ) -> Result<Json<MarketPrices>, AppError> {
-    let trimmed = req.league.trim();
+    // Capture epoch before reading settings so a concurrent PATCH /api/settings invalidates
+    // this sync cleanly. POST /api/market/sync never mutates MultitoolSettings.league;
+    // PATCH /api/settings is the sole mutator.
+    let expected_epoch = state.market_league_epoch.load(Ordering::Acquire);
+    let configured = state.current_settings().league.trim().to_owned();
+    let target_league = if configured.is_empty() {
+        req.league.trim().to_owned()
+    } else {
+        configured
+    };
     let prices = state
-        .sync_market_prices(trimmed, trimmed.is_empty())
+        .sync_market_prices_for_epoch(&target_league, false, Some(expected_epoch))
         .await?;
     Ok(Json(prices))
 }
@@ -3102,7 +3397,7 @@ struct TradePreviewRequest {
     fractured_mod: Option<String>,
     #[serde(default)]
     fractured_min_value: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "only_fractured")]
     fractured_only: Option<bool>,
     #[serde(default)]
     stat_filters: Vec<TradeStatFilter>,
@@ -3287,6 +3582,18 @@ fn finalize_trade_preview_err(
     }
 }
 
+fn resolve_trade_preview_fractured(
+    fractured_only: Option<bool>,
+    fractured_mod: Option<&str>,
+) -> Option<bool> {
+    let has_fractured_mod = fractured_mod.is_some_and(|s| !s.trim().is_empty());
+    if fractured_only.unwrap_or(false) || has_fractured_mod {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_trade_preview(
     State(state): State<Arc<AppState>>,
@@ -3339,9 +3646,8 @@ async fn handle_trade_preview(
         })
         .unwrap_or_else(|| "weapon.wand".to_owned());
 
-    let fractured = req
-        .fractured_only
-        .or_else(|| req.fractured_mod.as_ref().map(|s| !s.trim().is_empty()));
+    let fractured =
+        resolve_trade_preview_fractured(req.fractured_only, req.fractured_mod.as_deref());
     let require_uncorrupted = req.require_uncorrupted.unwrap_or(false);
     let shape = TradeLotShapeFilter {
         exact_rarity: req
@@ -6057,6 +6363,8 @@ async fn handle_sse_events(
                 SseMessage::SettingsChanged(_) => "settings_changed",
                 SseMessage::OverlayAction(_) => "overlay_action",
                 SseMessage::HotkeyCaptured { .. } => "hotkey_captured",
+                SseMessage::UpdateStatusChanged(_) => "update_status_changed",
+                SseMessage::Error { .. } => "error",
             };
             let Ok(data) = serde_json::to_string(&ev) else {
                 continue;
@@ -7187,9 +7495,14 @@ mod trade_preview_tests {
         assert!(initial.settings.overlay.hide_on_focus_loss);
         assert!(!initial.settings.overlay.copy_overlay_screenshot);
         assert!((initial.settings.overlay.min_display_ex - 0.0).abs() < f64::EPSILON);
+        assert_eq!(
+            initial.settings.overlay.stack_modifier,
+            crate::settings::StackModifier::Shift
+        );
         assert!(initial.settings.modules.expedition);
         assert!(initial.settings.modules.ritual);
         assert!(initial.settings.modules.essence_vaal);
+        assert!(initial.settings.modules.stash_pricer);
         assert_eq!(initial.current_version, env!("CARGO_PKG_VERSION"));
 
         // 2. PATCH /api/settings updates currency, overlay, modules, updates, and all 3 hotkeys.
@@ -7210,12 +7523,14 @@ mod trade_preview_tests {
                     "show_legend": true,
                     "hide_on_focus_loss": false,
                     "copy_overlay_screenshot": true,
-                    "min_display_ex": 2.5
+                    "min_display_ex": 2.5,
+                    "stack_modifier": "alt"
                 },
                 "modules": {
                     "expedition": false,
                     "ritual": true,
-                    "essence_vaal": false
+                    "essence_vaal": false,
+                    "stash_pricer": false
                 },
                 "updates": {
                     "auto_check": false,
@@ -7245,11 +7560,34 @@ mod trade_preview_tests {
         assert!(!patched.settings.overlay.hide_on_focus_loss);
         assert!(patched.settings.overlay.copy_overlay_screenshot);
         assert!((patched.settings.overlay.min_display_ex - 2.5).abs() < f64::EPSILON);
+        assert_eq!(
+            patched.settings.overlay.stack_modifier,
+            crate::settings::StackModifier::Alt
+        );
         assert!(!patched.settings.modules.expedition);
         assert!(patched.settings.modules.ritual);
         assert!(!patched.settings.modules.essence_vaal);
+        assert!(!patched.settings.modules.stash_pricer);
         assert!(!patched.settings.updates.auto_check);
         assert!(patched.settings.updates.auto_install);
+
+        // Verify GET /api/settings returns persisted stack_modifier & stash_pricer.
+        let reloaded: SettingsResponse = client
+            .get(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded.settings.overlay.stack_modifier,
+            crate::settings::StackModifier::Alt
+        );
+        assert!(!reloaded.settings.modules.stash_pricer);
 
         // SSE `settings_changed` was broadcast with version 2.
         let ev = sse_rx.try_recv().unwrap();
@@ -7620,6 +7958,875 @@ mod trade_preview_tests {
 
         reloaded.state.request_shutdown();
         let _ = reloaded.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+    async fn audit_backend_fixes_wallet_weights_trade_updates_and_league() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_audit_fixes_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let base = format!("http://{}", running.addr);
+        let token = running.token.clone();
+        let client = reqwest::Client::new();
+
+        // 1. Wallet validation guard: reject fractional / negative / null(NaN/Inf) / non-number
+        // with 400 without wiping existing saved balances, and enforce transactional revision.
+        let ok_wallet: serde_json::Value = client
+            .put(format!("{base}/api/wallet"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "balances": { "exalted": 42.0 } }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_wallet["balances"]["exalted"], 42.0);
+        let rev_after_first = ok_wallet["revision"].as_u64().expect("wallet revision");
+        assert_eq!(rev_after_first, 1);
+
+        for bad_body in [
+            serde_json::json!({ "balances": { "exalted": 1.5 } }),
+            serde_json::json!({ "balances": { "exalted": -5.0 } }),
+            serde_json::json!({ "balances": { "exalted": null } }),
+            serde_json::json!({ "balances": { "exalted": "NaN" } }),
+        ] {
+            let resp = client
+                .put(format!("{base}/api/wallet"))
+                .header("X-Session-Token", &token)
+                .json(&bad_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400);
+            let err_json: serde_json::Value = resp.json().await.unwrap();
+            assert!(
+                err_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Некорректное количество валюты"),
+                "expected Russian error, got: {err_json}"
+            );
+        }
+        let preserved_wallet: serde_json::Value = client
+            .get(format!("{base}/api/wallet"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preserved_wallet["balances"]["exalted"], 42.0);
+        assert_eq!(preserved_wallet["revision"].as_u64(), Some(rev_after_first));
+
+        // Concurrent writers racing on the same expected_revision: one wins (200, rev=2),
+        // the other gets 409 Conflict carrying the winner's revision & balances without clobber.
+        let put_a = client
+            .put(format!("{base}/api/wallet"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "balances": { "exalted": 100 },
+                "expected_revision": rev_after_first
+            }))
+            .send();
+        let put_b = client
+            .put(format!("{base}/api/wallet"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "balances": { "exalted": 200 },
+                "expected_revision": rev_after_first
+            }))
+            .send();
+        let (res_a, res_b) = tokio::join!(put_a, put_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+        let st_a = res_a.status().as_u16();
+        let st_b = res_b.status().as_u16();
+        let body_a: serde_json::Value = res_a.json().await.unwrap();
+        let body_b: serde_json::Value = res_b.json().await.unwrap();
+        let (winner, loser) = match (st_a, st_b) {
+            (200, 409) => (body_a, body_b),
+            (409, 200) => (body_b, body_a),
+            other => panic!("expected one 200 and one 409, got {other:?}: a={body_a}, b={body_b}"),
+        };
+        assert_eq!(winner["revision"].as_u64(), Some(rev_after_first + 1));
+        assert_eq!(loser["revision"].as_u64(), Some(rev_after_first + 1));
+        assert_eq!(loser["balances"], winner["balances"]);
+        assert!(
+            loser["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Кошелёк был изменён"),
+            "unexpected conflict body: {loser}"
+        );
+        let final_wallet: serde_json::Value = client
+            .get(format!("{base}/api/wallet"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(final_wallet["balances"], winner["balances"]);
+        assert_eq!(final_wallet["revision"].as_u64(), Some(rev_after_first + 1));
+
+        // 2. DataWeights manual override = 0 stays visible in catalog DTO with manual_override=true
+        // while solver pool gets weight == 0.0, and negative manual weight is rejected with 400.
+        let cat_before: WandCatalogDto = client
+            .get(format!("{base}/api/catalog/items?class=Wand"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let target_tier = cat_before
+            .families
+            .iter()
+            .flat_map(|f| f.tiers.iter())
+            .find(|t| !t.is_essence_only && t.weight > 0.0)
+            .expect("eligible non-essence wand tier")
+            .clone();
+
+        let neg_weight_resp = client
+            .post(format!("{base}/api/weights/override"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "mod_id": target_tier.mod_id,
+                "base_tag": target_tier.primary_base_tag,
+                "weight": -1.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(neg_weight_resp.status().as_u16(), 400);
+
+        let zero_resp = client
+            .post(format!("{base}/api/weights/override"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "mod_id": target_tier.mod_id,
+                "base_tag": target_tier.primary_base_tag,
+                "weight": 0.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(zero_resp.status().as_u16(), 200);
+
+        let cat_after_zero: WandCatalogDto = client
+            .get(format!("{base}/api/catalog/items?class=Wand"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let found_zero = cat_after_zero
+            .families
+            .iter()
+            .flat_map(|f| f.tiers.iter())
+            .find(|t| t.mod_id == target_tier.mod_id)
+            .expect("zeroed manual override mod must remain visible in catalog UI");
+        assert!(found_zero.manual_override);
+        assert!((found_zero.weight - 0.0).abs() < f64::EPSILON);
+
+        // Verify solver spawn pool still excludes the manually zeroed tier (weight == 0.0).
+        {
+            let snap = running.state.current_data_snapshot().unwrap();
+            let base_id = cat_after_zero.bases[0].base_id;
+            let fam_mg = cat_after_zero
+                .families
+                .iter()
+                .find(|f| f.tiers.iter().any(|t| t.mod_id == target_tier.mod_id))
+                .unwrap()
+                .mod_group;
+            let other_mg = cat_after_zero
+                .families
+                .iter()
+                .find(|f| f.mod_group != fam_mg && f.tiers.iter().any(|t| t.weight > 0.0))
+                .unwrap()
+                .mod_group;
+            let req: SolveRequest = serde_json::from_value(serde_json::json!({
+                "required": [{ "mod_group": other_mg, "min_tier": 1, "max_tier": 1 }]
+            }))
+            .unwrap();
+            let (pool, _) = build_solve_inputs_for_base_at_ilvl(
+                &req,
+                base_id,
+                Some(84),
+                &snap.catalog,
+                &snap.weights,
+                &snap.prices,
+                &cat_after_zero,
+            )
+            .expect("build solve inputs");
+            let stier = pool
+                .families
+                .iter()
+                .find(|f| f.mod_group == fam_mg)
+                .unwrap()
+                .tiers
+                .iter()
+                .find(|t| t.tier == found_zero.tier)
+                .unwrap();
+            assert!((stier.weight - 0.0).abs() < f64::EPSILON);
+            assert!((stier.desecration_weight - 0.0).abs() < f64::EPSILON);
+        }
+
+        // Reset override via weight: null restores visibility & clears manual_override.
+        let _ = client
+            .post(format!("{base}/api/weights/override"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "mod_id": target_tier.mod_id,
+                "base_tag": target_tier.primary_base_tag,
+                "weight": null
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let cat_reset: WandCatalogDto = client
+            .get(format!("{base}/api/catalog/items?class=Wand"))
+            .header("X-Session-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let restored = cat_reset
+            .families
+            .iter()
+            .flat_map(|f| f.tiers.iter())
+            .find(|t| t.mod_id == target_tier.mod_id)
+            .expect("restored mod present");
+        assert!(!restored.manual_override);
+        assert!(restored.weight > 0.0);
+
+        // 3. Trade2 fractured_only=false/None must NOT emit fractured_item:"false".
+        assert_eq!(resolve_trade_preview_fractured(None, None), None);
+        assert_eq!(resolve_trade_preview_fractured(Some(false), None), None);
+        assert_eq!(resolve_trade_preview_fractured(Some(false), Some("")), None);
+        assert_eq!(
+            resolve_trade_preview_fractured(Some(true), None),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_trade_preview_fractured(None, Some("fractured.stat_1")),
+            Some(true)
+        );
+        let q_unrestricted = build_item_trade_query(
+            "weapon.wand",
+            &WandTradeFilter {
+                fractured: resolve_trade_preview_fractured(Some(false), None),
+                ..Default::default()
+            },
+        );
+        assert!(
+            q_unrestricted
+                .payload
+                .pointer("/query/filters/misc_filters/filters/fractured_item")
+                .is_none(),
+            "fractured_only=false must not emit fractured_item filter: {}",
+            q_unrestricted.payload
+        );
+        let q_only = build_item_trade_query(
+            "weapon.wand",
+            &WandTradeFilter {
+                fractured: resolve_trade_preview_fractured(Some(true), None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            q_only
+                .payload
+                .pointer("/query/filters/misc_filters/filters/fractured_item/option")
+                .and_then(serde_json::Value::as_str),
+            Some("true")
+        );
+
+        // 4. Self-update SSE broadcast + stale in-flight repo change discard.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let gate_srv = Arc::clone(&gate);
+        let arrived_srv = Arc::clone(&arrived);
+        let mock_gh = Router::new().route(
+            "/owner/slow-repo/releases/latest",
+            get(move || {
+                let g = Arc::clone(&gate_srv);
+                let a = Arc::clone(&arrived_srv);
+                async move {
+                    a.notify_one();
+                    g.notified().await;
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::LOCATION,
+                        "https://github.com/owner/slow-repo/releases/tag/v9.9.9"
+                            .parse()
+                            .unwrap(),
+                    );
+                    (StatusCode::FOUND, headers)
+                }
+            }),
+        );
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_task = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, mock_gh).await;
+        });
+        let gh_base = format!("http://{gh_addr}");
+
+        let _ = running
+            .state
+            .patch_settings(SettingsPatch {
+                updates: Some(crate::settings::UpdateSettingsPatch {
+                    repo: Some("owner/slow-repo".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut sse_rx = running.state.events_tx.subscribe();
+        let st_for_check = Arc::clone(&running.state);
+        let gh_base_clone = gh_base.clone();
+        let check_task = tokio::spawn(async move {
+            let _g = st_for_check.update_lock.lock().await;
+            st_for_check
+                .check_for_updates_locked_with_base(&gh_base_clone)
+                .await
+        });
+        arrived.notified().await;
+
+        // Verify start SSE event had checking=true.
+        let mut saw_checking_true = false;
+        while let Ok(msg) = sse_rx.try_recv() {
+            if let SseMessage::UpdateStatusChanged(u) = msg
+                && u.checking
+            {
+                saw_checking_true = true;
+            }
+        }
+        assert!(
+            saw_checking_true,
+            "expected update_status_changed(checking=true)"
+        );
+
+        // Switch repo while check is in-flight -> stale v9.9.9 result must be discarded!
+        let _ = running
+            .state
+            .patch_settings(SettingsPatch {
+                updates: Some(crate::settings::UpdateSettingsPatch {
+                    repo: Some("owner/new-repo".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        gate.notify_one();
+        let _ = check_task.await.unwrap();
+        let final_upd = running.state.update_status();
+        assert!(!final_upd.checking);
+        assert_eq!(final_upd.latest_version, None);
+        assert_eq!(final_upd.checked_repo, None);
+        assert!(!final_upd.update_available);
+        gh_task.abort();
+
+        // 5. Backend forces auto_install = false when updates.repo changes via PATCH /api/settings.
+        let _ = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({
+                "updates": {
+                    "repo": crate::settings::DEFAULT_UPDATE_REPO,
+                    "auto_install": true
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let enabled_auto: SettingsResponse = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "updates": { "auto_install": true } }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(enabled_auto.settings.updates.auto_install);
+
+        let switched_repo: SettingsResponse = client
+            .patch(format!("{base}/api/settings"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "updates": { "repo": "other/repo" } }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(switched_repo.settings.updates.repo, "other/repo");
+        assert!(!switched_repo.settings.updates.auto_install);
+        {
+            let store = CatalogStore::open(&dir).unwrap();
+            let (persisted, _) = crate::settings::load_multitool_settings(&store);
+            assert_eq!(persisted.updates.repo, "other/repo");
+            assert!(!persisted.updates.auto_install);
+        }
+
+        // 6. Auto league preservation: POST /api/market/sync never mutates settings.league == "",
+        // and sync_market_prices captures market_league_epoch BEFORE awaiting market_sync_lock.
+        assert_eq!(running.state.current_settings().league, "");
+        let sync_resp = client
+            .post(format!("{base}/api/market/sync"))
+            .header("X-Session-Token", &token)
+            .json(&serde_json::json!({ "league": "Conquerors of Wraeclast" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(sync_resp.status().as_u16(), 200);
+        assert_eq!(running.state.current_settings().league, "");
+        {
+            let store = CatalogStore::open(&dir).unwrap();
+            let (persisted, _) = crate::settings::load_multitool_settings(&store);
+            assert_eq!(persisted.league, "");
+        }
+
+        // Mutex epoch race: a sync queued behind market_sync_lock captures the pre-wait epoch
+        // and bails out after a concurrent PATCH /api/settings switches league.
+        let ep_before = running.state.overlay_runtime.current_epoch();
+        let hold_lock = running.state.market_sync_lock.lock().await;
+        let st_queued = Arc::clone(&running.state);
+        let queued_sync =
+            tokio::spawn(async move { st_queued.sync_market_prices("Standard", false).await });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = running
+            .state
+            .patch_settings(SettingsPatch {
+                league: Some("Hardcore".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(running.state.current_settings().league, "Hardcore");
+        assert!(running.state.overlay_runtime.current_epoch() > ep_before);
+        {
+            let store = CatalogStore::open(&dir).unwrap();
+            assert_eq!(store.get_app_setting("league_manual").unwrap(), None);
+        }
+        drop(hold_lock);
+        let stale_res = queued_sync.await.unwrap().unwrap();
+        assert_ne!(stale_res.league, "Standard");
+
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn serve_brand_icon_returns_embedded_png() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_brand_icon_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let base = format!("http://{}", running.addr);
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/brand-icon.png"))
+            .send()
+            .await
+            .expect("GET /brand-icon.png");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let bytes = resp.bytes().await.expect("read body");
+        assert!(
+            bytes.starts_with(b"\x89PNG"),
+            "expected PNG magic header, got {} bytes",
+            bytes.len()
+        );
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_sha256_sums_for_app(payload: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(64);
+        for b in Sha256::digest(payload) {
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("{hex}  Hinekora.exe\n")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn install_latest_update_aborts_with_409_and_cleans_new_when_repo_changes_mid_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_upd_mid_dl_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("Hinekora.exe");
+        std::fs::write(&fake_exe, b"original-v1").unwrap();
+
+        let payload = b"MZ-verified-payload-v9.9.9".to_vec();
+        let sums = test_sha256_sums_for_app(&payload);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (a_srv, g_srv, body_srv) = (Arc::clone(&arrived), Arc::clone(&gate), payload.clone());
+
+        let mock_gh = Router::new()
+            .route(
+                "/owner/repo-a/releases/latest",
+                get(|| async {
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        axum::http::header::LOCATION,
+                        "https://github.com/owner/repo-a/releases/tag/v9.9.9"
+                            .parse()
+                            .unwrap(),
+                    );
+                    (StatusCode::FOUND, h)
+                }),
+            )
+            .route(
+                "/owner/repo-a/releases/download/v9.9.9/SHA256SUMS.txt",
+                get(move || {
+                    let s = sums.clone();
+                    async move { (StatusCode::OK, s) }
+                }),
+            )
+            .route(
+                "/owner/repo-a/releases/download/v9.9.9/Hinekora.exe",
+                get(move || {
+                    let (a, g, b) = (Arc::clone(&a_srv), Arc::clone(&g_srv), body_srv.clone());
+                    async move {
+                        a.notify_one();
+                        g.notified().await;
+                        (StatusCode::OK, b)
+                    }
+                }),
+            );
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_base = format!("http://{}", gh_listener.local_addr().unwrap());
+        let gh_task = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, mock_gh).await;
+        });
+
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let set_repo = |r: &str| SettingsPatch {
+            updates: Some(crate::settings::UpdateSettingsPatch {
+                repo: Some(r.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let _ = running
+            .state
+            .patch_settings(set_repo("owner/repo-a"))
+            .await
+            .unwrap();
+
+        let (st, base_clone, exe_clone) = (
+            Arc::clone(&running.state),
+            gh_base.clone(),
+            fake_exe.clone(),
+        );
+        let install_task = tokio::spawn(async move {
+            st.install_latest_update_with_base(&base_clone, &exe_clone, false)
+                .await
+        });
+
+        arrived.notified().await;
+        let _ = running
+            .state
+            .patch_settings(set_repo("owner/repo-b"))
+            .await
+            .unwrap();
+        gate.notify_one();
+
+        let err = install_task
+            .await
+            .unwrap()
+            .expect_err("mid-download repo switch must abort");
+        assert!(
+            matches!(err, AppError::Conflict(_)),
+            "expected 409 Conflict, got: {err:?}"
+        );
+        assert_eq!(std::fs::read(&fake_exe).unwrap(), b"original-v1");
+        assert!(
+            !dir.join(".Hinekora.exe.new").exists()
+                && !dir
+                    .join(format!(".Hinekora.exe.new.{}", std::process::id()))
+                    .exists(),
+            ".new.<pid> must be deleted"
+        );
+        assert!(!running.state.update_status().installing);
+
+        gh_task.abort();
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn install_latest_update_rolls_back_immediately_when_respawn_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_upd_respawn_rb_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("Hinekora.exe");
+        std::fs::write(&fake_exe, b"original-working-v1").unwrap();
+
+        let bad_pe_payload = b"not-a-valid-windows-pe-executable".to_vec();
+        let sums = test_sha256_sums_for_app(&bad_pe_payload);
+        let payload_srv = bad_pe_payload.clone();
+
+        let mock_gh = Router::new()
+            .route(
+                "/owner/repo-rb/releases/latest",
+                get(|| async {
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        axum::http::header::LOCATION,
+                        "https://github.com/owner/repo-rb/releases/tag/v9.9.9"
+                            .parse()
+                            .unwrap(),
+                    );
+                    (StatusCode::FOUND, h)
+                }),
+            )
+            .route(
+                "/owner/repo-rb/releases/download/v9.9.9/SHA256SUMS.txt",
+                get(move || {
+                    let s = sums.clone();
+                    async move { (StatusCode::OK, s) }
+                }),
+            )
+            .route(
+                "/owner/repo-rb/releases/download/v9.9.9/Hinekora.exe",
+                get(move || {
+                    let body = payload_srv.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_task = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, mock_gh).await;
+        });
+        let gh_base = format!("http://{gh_addr}");
+
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let _ = running
+            .state
+            .patch_settings(SettingsPatch {
+                updates: Some(crate::settings::UpdateSettingsPatch {
+                    repo: Some("owner/repo-rb".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let err = running
+            .state
+            .install_latest_update_with_base(&gh_base, &fake_exe, true)
+            .await
+            .expect_err("invalid PE respawn must fail and trigger rollback");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("выполнен откат"),
+            "expected rollback message in error, got: {msg}"
+        );
+        assert_eq!(std::fs::read(&fake_exe).unwrap(), b"original-working-v1");
+        assert!(!running.state.update_status().installing);
+
+        gh_task.abort();
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn check_for_updates_stale_completion_clears_checking_without_clobbering_new_repo() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_upd_stale_chk_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (a_srv, g_srv) = (Arc::clone(&arrived), Arc::clone(&gate));
+        let mock_gh = Router::new().route(
+            "/owner/stale-repo/releases/latest",
+            get(move || {
+                let (a, g) = (Arc::clone(&a_srv), Arc::clone(&g_srv));
+                async move {
+                    a.notify_one();
+                    g.notified().await;
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        axum::http::header::LOCATION,
+                        "https://github.com/owner/stale-repo/releases/tag/v9.9.9"
+                            .parse()
+                            .unwrap(),
+                    );
+                    (StatusCode::FOUND, h)
+                }
+            }),
+        );
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_base = format!("http://{}", gh_listener.local_addr().unwrap());
+        let gh_task = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, mock_gh).await;
+        });
+
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let set_repo = |r: &str| SettingsPatch {
+            updates: Some(crate::settings::UpdateSettingsPatch {
+                repo: Some(r.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let _ = running
+            .state
+            .patch_settings(set_repo("owner/stale-repo"))
+            .await
+            .unwrap();
+
+        let st_clone = Arc::clone(&running.state);
+        let base_clone = gh_base.clone();
+        let check_task = tokio::spawn(async move {
+            let _g = st_clone.update_lock.lock().await;
+            st_clone
+                .check_for_updates_locked_with_base(&base_clone)
+                .await
+        });
+        arrived.notified().await;
+
+        // Change repo mid-check, then also simulate `checking == true` + fresh state for the new
+        // repo so we verify the stale completion ONLY clears `checking` and never clobbers fields.
+        let _ = running
+            .state
+            .patch_settings(set_repo("owner/fresh-repo"))
+            .await
+            .unwrap();
+        running.state.set_update_status(|st| {
+            st.checking = true;
+            st.checked_repo = Some("owner/fresh-repo".to_owned());
+            st.latest_version = Some("v1.2.3".to_owned());
+            st.update_available = true;
+        });
+
+        gate.notify_one();
+        let returned = check_task.await.unwrap();
+        assert!(!returned.checking, "stale check must clear checking=false");
+        assert_eq!(returned.checked_repo.as_deref(), Some("owner/fresh-repo"));
+        assert_eq!(returned.latest_version.as_deref(), Some("v1.2.3"));
+        assert!(returned.update_available);
+
+        let cur = running.state.update_status();
+        assert!(!cur.checking);
+        assert_eq!(cur.checked_repo.as_deref(), Some("owner/fresh-repo"));
+        assert_eq!(cur.latest_version.as_deref(), Some("v1.2.3"));
+
+        gh_task.abort();
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn install_latest_update_returns_409_when_exe_update_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_upd_exe_lock_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("Hinekora.exe");
+        std::fs::write(&fake_exe, b"original-v1").unwrap();
+
+        let running = start_server(dir.clone(), None).await.expect("start server");
+        let repo = running.state.current_settings().updates.repo;
+        running.state.set_update_status(|st| {
+            st.checked_repo = Some(repo);
+            st.latest_version = Some("v9.9.9".to_owned());
+            st.update_available = true;
+        });
+
+        // Hold cross-process EXE lock from a simulated peer process sharing the same binary.
+        let held_lock = self_update::UpdateExeLock::acquire(&fake_exe).expect("acquire peer lock");
+
+        let err = running
+            .state
+            .install_latest_update_with_base("http://127.0.0.1:1", &fake_exe, false)
+            .await
+            .expect_err("install must fail with 409 when exe update lock is held");
+        assert!(
+            matches!(err, AppError::Conflict(_)),
+            "expected 409 Conflict, got: {err:?}"
+        );
+        assert!(!running.state.update_status().installing);
+
+        drop(held_lock);
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

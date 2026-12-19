@@ -59,6 +59,7 @@ mod win_tray {
     };
     use crate::portable::detect_steam_poe2_dir;
     use crate::server::{AppState, OverlayActionDto, SseMessage};
+    use crate::settings::StackModifier;
     use crate::win_hooks::open_url_in_browser;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -86,8 +87,8 @@ mod win_tray {
     const CMD_EXIT: usize = 1003;
     const CMD_HIDE_OVERLAY: usize = 1004;
     const CMD_REFRESH_OVERLAY_PRICES: usize = 1005;
-    // Strictly exceeds SQLite's 5s busy_timeout so an in-flight Commit/Abort can finish cleanly.
-    const SHUTDOWN_STAGE_WAIT: Duration = Duration::from_secs(7);
+    // Bounded drain for any in-flight hotkey Commit/Abort so total shutdown stays well under 5s.
+    const SHUTDOWN_STAGE_WAIT: Duration = Duration::from_secs(2);
 
     // Minimum fallback debounce floor when querying Windows' `GetDoubleClickTime()`.
     const MIN_OPEN_DEBOUNCE_MS: u64 = 500;
@@ -97,6 +98,8 @@ mod win_tray {
         target_hwnd: isize,
         client_rect_screen: ScreenRect,
         annotations: Vec<OverlayAnnotation>,
+        stack_annotations: Option<Vec<OverlayAnnotation>>,
+        stack_modifier: StackModifier,
         captured_frame: Option<FrameSnapshot>,
     }
 
@@ -119,6 +122,7 @@ mod win_tray {
         last_overlay_rect: Option<ScreenRect>,
         last_overlay_hwnd: Option<isize>,
         dismiss_key_down: [bool; 6],
+        stack_mod_state: super::StackModifierState,
         menu_open: bool,
         last_open_at: Option<Instant>,
         suppress_next_lbutton_up: bool,
@@ -256,6 +260,14 @@ mod win_tray {
                     st.dismiss_key_down = now_down;
                     if rising {
                         hide_overlay_on_thread(hwnd, st);
+                    } else if st.stack_mod_state.has_alternate() {
+                        let is_down = is_stack_modifier_down(st.stack_mod_state.modifier());
+                        if let Some(show_stack) = st.stack_mod_state.poll(is_down)
+                            && let Some(ov) = st.overlay.as_mut()
+                            && let Err(err) = ov.present_stack_mode(show_stack)
+                        {
+                            eprintln!("[poe2-craft] overlay stack-mode switch failed: {err}");
+                        }
                     }
                 }
             }
@@ -326,6 +338,15 @@ mod win_tray {
         // SAFETY: Passive read of current key/button state; never injects input or installs hooks.
         let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
         (state as u16 & 0x8000) != 0
+    }
+
+    fn is_stack_modifier_down(modifier: StackModifier) -> bool {
+        let vk = match modifier {
+            StackModifier::Shift => VK_SHIFT,
+            StackModifier::Ctrl => VK_CONTROL,
+            StackModifier::Alt => VK_MENU,
+        };
+        is_vk_down(vk)
     }
 
     fn snapshot_dismiss_keys() -> [bool; 6] {
@@ -755,7 +776,7 @@ mod win_tray {
             if menu.is_null() {
                 return 0;
             }
-            let open_lbl = to_wide_null("Открыть крафтер");
+            let open_lbl = to_wide_null("Открыть Hinekora");
             let hide_overlay_lbl = to_wide_null("Скрыть оверлей");
             let refresh_overlay_lbl = to_wide_null("Обновить цены оверлея");
             let dump_lbl = to_wide_null("Обновить дамп PoE 2");
@@ -813,6 +834,7 @@ mod win_tray {
         st.last_overlay_rect = None;
         st.last_overlay_hwnd = None;
         st.dismiss_key_down = [false; 6];
+        st.stack_mod_state = super::StackModifierState::inactive();
         if !hwnd.is_null() {
             // SAFETY: Stops the optional focus-watch timer owned by `hwnd`.
             unsafe {
@@ -837,10 +859,15 @@ mod win_tray {
             return;
         }
         let capture_bgra = payload.captured_frame.is_some();
+        let has_alternate = payload
+            .stack_annotations
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
         let (updated_visible, overlay_bgra) = match st.overlay.as_mut() {
-            Some(ov) => match ov.update_and_capture_bgra(
+            Some(ov) => match ov.update_dual_and_capture_bgra(
                 payload.client_rect_screen,
                 &payload.annotations,
+                payload.stack_annotations.as_deref(),
                 capture_bgra,
             ) {
                 Ok(bgra) => (ov.is_visible(), bgra),
@@ -874,6 +901,12 @@ mod win_tray {
                 st.last_overlay_rect = Some(payload.client_rect_screen);
                 st.last_overlay_hwnd = Some(payload.target_hwnd);
                 st.dismiss_key_down = snapshot_dismiss_keys();
+                let mod_down = is_stack_modifier_down(payload.stack_modifier);
+                st.stack_mod_state = super::StackModifierState::on_show(
+                    payload.stack_modifier,
+                    has_alternate,
+                    mod_down,
+                );
             } else {
                 eprintln!(
                     "[poe2-craft] failed to arm TIMER_FOCUS_WATCH; hiding overlay to avoid orphaned topmost window"
@@ -905,6 +938,7 @@ mod win_tray {
             if !settings.modules.expedition
                 && !settings.modules.ritual
                 && !settings.modules.essence_vaal
+                && !settings.modules.stash_pricer
             {
                 return;
             }
@@ -942,6 +976,8 @@ mod win_tray {
                     target_hwnd: current_win.hwnd_isize,
                     client_rect_screen: current_win.client_rect_screen,
                     annotations: scan.annotations,
+                    stack_annotations: scan.stack_annotations,
+                    stack_modifier: settings.overlay.stack_modifier,
                     captured_frame,
                 })
                 .is_ok()
@@ -1049,7 +1085,27 @@ mod win_tray {
                             .and_then(|st| st.game_path.map(PathBuf::from))
                             .or_else(detect_steam_poe2_dir);
                         if let Some(p) = path {
-                            let _ = state.run_steam_import(&p, false);
+                            if let Err(err) = state.run_steam_import(&p, false) {
+                                eprintln!(
+                                    "[tray-dump] failed to refresh game dump from {}: {err}",
+                                    p.display()
+                                );
+                                state.emit_error(
+                                    "tray_dump",
+                                    format!(
+                                        "Не удалось обновить дамп игры из {}: {err}",
+                                        p.display()
+                                    ),
+                                );
+                            }
+                        } else {
+                            eprintln!(
+                                "[tray-dump] failed to refresh game dump: PoE 2 game path not found"
+                            );
+                            state.emit_error(
+                                "tray_dump",
+                                "Не удалось обновить дамп игры: папка Path of Exile 2 не найдена. Укажите путь на вкладке «Данные и веса».",
+                            );
                         }
                     });
                 }
@@ -1162,7 +1218,10 @@ mod win_tray {
                     if wparam == TIMER_CAPTURE_RESUME
                         && let Ok(mut st) = cell.try_borrow_mut()
                     {
-                        resume_hotkeys_from_capture_pause(hwnd, &mut st);
+                        if st.capture_paused {
+                            resume_hotkeys_from_capture_pause(hwnd, &mut st);
+                            st.state.emit_hotkey_captured(None, true, None);
+                        }
                         return 0;
                     }
                     if wparam == TIMER_CAPTURE_POLL
@@ -1262,7 +1321,7 @@ mod win_tray {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAYICON;
                 nid.hIcon = hicon;
-                let tip = to_wide_null("PoE 2 Craft Optimizer");
+                let tip = to_wide_null("Hinekora — PoE 2");
                 let copy_len = tip.len().min(nid.szTip.len());
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
                 added = Shell_NotifyIconW(NIM_ADD, &raw const nid) != 0;
@@ -1291,6 +1350,7 @@ mod win_tray {
             last_overlay_rect: None,
             last_overlay_hwnd: None,
             dismiss_key_down: [false; 6],
+            stack_mod_state: super::StackModifierState::inactive(),
             menu_open: false,
             last_open_at: None,
             suppress_next_lbutton_up: false,
@@ -1381,7 +1441,7 @@ mod win_tray {
         }
 
         // Stop accepting new Prepare requests, detach AppState's Sender, and let any already-staged
-        // Commit/Abort complete cleanly (up to SHUTDOWN_STAGE_WAIT > SQLite busy_timeout).
+        // Commit/Abort drain cleanly within the bounded SHUTDOWN_STAGE_WAIT window.
         {
             let mut st = wnd_state.borrow_mut();
             st.shutting_down = true;
@@ -1585,12 +1645,115 @@ pub(crate) fn is_snipping_tool_foreground(
     window_title.is_some_and(is_snipping_tool_title)
 }
 
+/// Pure edge-triggered hold-modifier state machine for switching overlay unit <-> stack-total mode.
+///
+/// If the modifier key was already held when the overlay appeared (e.g. `Alt+C` scan with `Alt`
+/// configured as stack modifier), waits for the first release to arm before toggling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct StackModifierState {
+    modifier: crate::settings::StackModifier,
+    has_alternate: bool,
+    armed: bool,
+    showing_stack: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl StackModifierState {
+    pub(crate) const fn inactive() -> Self {
+        Self {
+            modifier: crate::settings::StackModifier::Shift,
+            has_alternate: false,
+            armed: false,
+            showing_stack: false,
+        }
+    }
+
+    pub(crate) const fn on_show(
+        modifier: crate::settings::StackModifier,
+        has_alternate: bool,
+        modifier_currently_down: bool,
+    ) -> Self {
+        Self {
+            modifier,
+            has_alternate,
+            armed: !modifier_currently_down,
+            showing_stack: false,
+        }
+    }
+
+    pub(crate) const fn modifier(self) -> crate::settings::StackModifier {
+        self.modifier
+    }
+
+    pub(crate) const fn has_alternate(self) -> bool {
+        self.has_alternate
+    }
+
+    /// Advances the state machine with the current modifier key state.
+    /// Returns `Some(show_stack_total)` ONLY on a state edge.
+    pub(crate) fn poll(&mut self, is_down: bool) -> Option<bool> {
+        if !self.has_alternate {
+            return None;
+        }
+        if !self.armed {
+            if !is_down {
+                self.armed = true;
+            }
+            return None;
+        }
+        if self.showing_stack == is_down {
+            return None;
+        }
+        self.showing_stack = is_down;
+        Some(is_down)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::settings::StackModifier;
+
     use super::{
-        CAPTURE_PRIMARY_VKS, build_captured_combo, is_snipping_tool_exe_name,
+        CAPTURE_PRIMARY_VKS, StackModifierState, build_captured_combo, is_snipping_tool_exe_name,
         is_snipping_tool_foreground, is_snipping_tool_title, vk_to_hotkey_name,
     };
+
+    #[test]
+    fn stack_modifier_state_arms_after_release_and_emits_edges_only() {
+        // 1. Appears while Alt is already held (e.g. Alt+C scan with Alt modifier):
+        // must wait for first release before arming.
+        let mut st = StackModifierState::on_show(StackModifier::Alt, true, true);
+        assert_eq!(st.modifier(), StackModifier::Alt);
+        assert!(st.has_alternate());
+        assert_eq!(st.poll(true), None);
+        assert_eq!(st.poll(true), None);
+        // First release arms without emitting a mode switch.
+        assert_eq!(st.poll(false), None);
+        assert_eq!(st.poll(false), None);
+        // Next press emits edge to stack mode; holding stays quiet; release emits edge back.
+        assert_eq!(st.poll(true), Some(true));
+        assert_eq!(st.poll(true), None);
+        assert_eq!(st.poll(false), Some(false));
+        assert_eq!(st.poll(false), None);
+
+        // 2. Appears while Shift is NOT held: immediately armed.
+        let mut armed = StackModifierState::on_show(StackModifier::Shift, true, false);
+        assert_eq!(armed.poll(false), None);
+        assert_eq!(armed.poll(true), Some(true));
+        assert_eq!(armed.poll(true), None);
+        assert_eq!(armed.poll(false), Some(false));
+
+        // 3. No alternate surface: never emits edges.
+        let mut no_alt = StackModifierState::on_show(StackModifier::Ctrl, false, false);
+        assert!(!no_alt.has_alternate());
+        assert_eq!(no_alt.poll(true), None);
+        assert_eq!(no_alt.poll(false), None);
+
+        // 4. Inactive state never emits edges.
+        let mut inactive = StackModifierState::inactive();
+        assert_eq!(inactive.poll(true), None);
+    }
 
     #[test]
     fn snipping_tool_exe_and_title_helpers_match_only_snipping_tool() {

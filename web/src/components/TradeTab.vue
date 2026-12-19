@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import {
   api,
   formatBreakEvenCeiling,
   formatDivShort,
   formatLabel,
 } from '../api';
+import { useSettings } from '../useSettings';
 import type {
   CustomEntryOfferInput,
   EntryBreakEven,
@@ -29,6 +30,7 @@ const props = defineProps<{
   itemClasses: ItemClassSummaryDto[];
   selectedClassId: string;
   league: string;
+  activeLeague?: string;
   lastSolve: SolveResponse | null;
   modLang: ModLangMode;
   sessionReady: boolean;
@@ -43,6 +45,8 @@ const emit = defineEmits<{
   (e: 'filter-draft-changed', draft: TradeFilterDraft): void;
 }>();
 
+const { settings, patchSettings, error: settingsError } = useSettings();
+
 const VALID_STATUS_OPTIONS: readonly TradeStatusOption[] = [
   'available',
   'securable',
@@ -54,37 +58,49 @@ const CUSTOM_LEAGUE_SENTINEL = '__custom__';
 
 const availableLeagues = ref<LeagueOption[]>([]);
 const leaguesLoading = ref(false);
-const leagueInput = ref(props.league || '');
+const leagueInput = ref(settings.value.league.trim());
 const customLeagueMode = ref(false);
+// Always resolve the actual active league (never raw "" Auto string) for preview & offer guards.
+const activeResolvedLeague = computed(() => {
+  const explicit = (props.activeLeague ?? '').trim();
+  if (explicit) return explicit;
+  const configured = settings.value.league.trim();
+  if (configured) return configured;
+  return props.league.trim();
+});
 const leagueOptionsForSelect = computed<LeagueOption[]>(() => {
   if (availableLeagues.value.length > 0) {
     return availableLeagues.value;
   }
-  const cur = leagueInput.value.trim();
-  if (cur) {
-    return [{ id: cur, name: cur, hardcore: false, indexed: true }];
+  const configured = settings.value.league.trim();
+  if (configured) {
+    return [{ id: configured, name: configured, hardcore: false, indexed: true }];
   }
   return [];
+});
+const autoLeagueOptionLabel = computed(() => {
+  const resolved = (props.activeLeague ?? '').trim() || props.league.trim();
+  return resolved ? `Авто (сейчас: ${resolved})` : 'Авто (актуальная лига)';
 });
 const selectedLeagueOption = computed<string>({
   get() {
     if (customLeagueMode.value) return CUSTOM_LEAGUE_SENTINEL;
-    const cur = leagueInput.value.trim().toLowerCase();
-    const match = leagueOptionsForSelect.value.find((l) => l.id.toLowerCase() === cur);
+    const configured = settings.value.league.trim();
+    if (!configured) return '';
+    const match = leagueOptionsForSelect.value.find(
+      (l) => l.id.toLowerCase() === configured.toLowerCase(),
+    );
     return match ? match.id : CUSTOM_LEAGUE_SENTINEL;
   },
   set(val: string) {
     if (val === CUSTOM_LEAGUE_SENTINEL) {
       customLeagueMode.value = true;
+      leagueInput.value = settings.value.league.trim();
       return;
     }
     customLeagueMode.value = false;
     leagueInput.value = val;
-    tradePreviewSeq += 1;
-    searching.value = false;
-    preview.value = null;
-    tradeError.value = '';
-    void syncMarket();
+    void switchLeague(val);
   },
 });
 
@@ -94,13 +110,10 @@ async function loadAvailableLeagues(): Promise<void> {
     const res = await api.getMarketLeagues();
     if (res.leagues.length > 0) {
       availableLeagues.value = res.leagues;
-      if (!leagueInput.value.trim()) {
-        leagueInput.value = res.current_league || res.default_league || res.leagues[0]!.id;
-      }
-      const inList = res.leagues.some(
-        (l) => l.id.toLowerCase() === leagueInput.value.trim().toLowerCase(),
-      );
-      if (inList) {
+      const configured = settings.value.league.trim();
+      if (!configured) {
+        customLeagueMode.value = false;
+      } else if (res.leagues.some((l) => l.id.toLowerCase() === configured.toLowerCase())) {
         customLeagueMode.value = false;
       }
     }
@@ -118,9 +131,11 @@ const baseName = ref('');
 const rarityFilter = ref('');
 const fracturedModHint = ref('');
 const fracturedMinValue = ref<number | null>(null);
-const minIlvl = ref(82);
+const minIlvl = ref<number | null>(82);
+const minIlvlInput = ref('82');
 const fracturedOnly = ref(true);
 const maxPriceDiv = ref<number | null>(null);
+const maxPriceDivInput = ref('');
 const overrideTradeCategory = ref<string | null>(null);
 const statusOption = ref<TradeStatusOption>('available');
 const activeStatFilters = ref<TradeStatFilter[]>([]);
@@ -143,29 +158,64 @@ const canShowDirectTradeUrl = computed(
 
 const syncing = ref(false);
 const syncMsg = ref('');
+const syncError = ref('');
 const searching = ref(false);
 const preview = ref<TradePreviewResponse | null>(null);
+const previewLeague = ref('');
 const tradeError = ref('');
 let tradePreviewSeq = 0;
 let hydratedFilters = false;
-let hydratingFilters = false;
+let hydrateFilterDepth = 0;
+let lastAppliedFilterJson = '';
+
+function endHydrateFiltersOnNextTick(): void {
+  void nextTick(() => {
+    hydrateFilterDepth = Math.max(0, hydrateFilterDepth - 1);
+  });
+}
+
+function invalidatePreview(): void {
+  tradePreviewSeq += 1;
+  searching.value = false;
+  preview.value = null;
+  previewLeague.value = '';
+  tradeError.value = '';
+}
+
+function parseMinIlvlInput(): { valid: boolean; value: number | null } {
+  const s = minIlvlInput.value.trim();
+  if (s === '') return { valid: true, value: null };
+  const n = Number(s);
+  if (!Number.isFinite(n)) return { valid: false, value: null };
+  return { valid: true, value: Math.max(1, Math.min(100, Math.round(n))) };
+}
+
+function parseMaxPriceDivInput(): { valid: boolean; value: number | undefined } {
+  const s = maxPriceDivInput.value.trim().replace(',', '.');
+  if (s === '') return { valid: true, value: undefined };
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0) return { valid: false, value: undefined };
+  return { valid: true, value: n };
+}
 
 function buildFilterDraft(): TradeFilterDraft {
+  const parsedIlvl = parseMinIlvlInput();
+  const parsedMaxDiv = parseMaxPriceDivInput();
   return {
     base_name: baseName.value,
     rarity: rarityFilter.value,
     fractured_mod: fracturedModHint.value,
     fractured_min_value: fracturedMinValue.value,
-    min_ilvl: minIlvl.value,
+    min_ilvl: parsedIlvl.valid ? parsedIlvl.value : minIlvl.value,
     fractured_only: fracturedOnly.value,
-    max_price_div: maxPriceDiv.value,
+    max_price_div: parsedMaxDiv.valid && parsedMaxDiv.value !== undefined ? parsedMaxDiv.value : null,
     override_trade_category: overrideTradeCategory.value,
     status_option: statusOption.value,
   };
 }
 
 function applyFilterDraft(d: TradeFilterDraft | null): void {
-  hydratingFilters = true;
+  hydrateFilterDepth += 1;
   try {
     baseName.value = d && typeof d.base_name === 'string' ? d.base_name : '';
     rarityFilter.value = d && typeof d.rarity === 'string' ? d.rarity : '';
@@ -174,15 +224,23 @@ function applyFilterDraft(d: TradeFilterDraft | null): void {
       d && typeof d.fractured_min_value === 'number' && Number.isFinite(d.fractured_min_value)
         ? d.fractured_min_value
         : null;
-    minIlvl.value =
-      d && typeof d.min_ilvl === 'number' && Number.isFinite(d.min_ilvl)
-        ? Math.max(1, Math.min(100, Math.round(d.min_ilvl)))
-        : 82;
+    let nextIlvl: number | null;
+    if (d && d.min_ilvl === null) {
+      nextIlvl = null;
+    } else if (d && typeof d.min_ilvl === 'number' && Number.isFinite(d.min_ilvl)) {
+      nextIlvl = Math.max(1, Math.min(100, Math.round(d.min_ilvl)));
+    } else {
+      nextIlvl = 82;
+    }
+    minIlvl.value = nextIlvl;
+    minIlvlInput.value = nextIlvl !== null ? String(nextIlvl) : '';
     fracturedOnly.value = d && typeof d.fractured_only === 'boolean' ? d.fractured_only : true;
-    maxPriceDiv.value =
-      d && typeof d.max_price_div === 'number' && Number.isFinite(d.max_price_div)
+    const nextMaxPrice =
+      d && typeof d.max_price_div === 'number' && Number.isFinite(d.max_price_div) && d.max_price_div > 0
         ? d.max_price_div
         : null;
+    maxPriceDiv.value = nextMaxPrice;
+    maxPriceDivInput.value = nextMaxPrice !== null ? String(nextMaxPrice) : '';
     overrideTradeCategory.value =
       d && typeof d.override_trade_category === 'string' ? d.override_trade_category : null;
     statusOption.value =
@@ -190,7 +248,8 @@ function applyFilterDraft(d: TradeFilterDraft | null): void {
         ? d.status_option
         : 'available';
   } finally {
-    hydratingFilters = false;
+    lastAppliedFilterJson = JSON.stringify(buildFilterDraft());
+    endHydrateFiltersOnNextTick();
   }
 }
 
@@ -200,7 +259,10 @@ watch(
     if (!ready || hydratedFilters) return;
     hydratedFilters = true;
     const d = props.initialFilterDraft;
-    if (!d) return;
+    if (!d) {
+      lastAppliedFilterJson = JSON.stringify(buildFilterDraft());
+      return;
+    }
     applyFilterDraft(d);
   },
   { immediate: true },
@@ -212,15 +274,23 @@ watch(
     rarityFilter,
     fracturedModHint,
     fracturedMinValue,
-    minIlvl,
+    minIlvlInput,
     fracturedOnly,
-    maxPriceDiv,
+    maxPriceDivInput,
     overrideTradeCategory,
     statusOption,
   ],
   () => {
-    if (!props.sessionReady || !hydratedFilters || hydratingFilters) return;
-    emit('filter-draft-changed', buildFilterDraft());
+    const parsedIlvl = parseMinIlvlInput();
+    if (parsedIlvl.valid) {
+      minIlvl.value = parsedIlvl.value;
+    }
+    if (!props.sessionReady || !hydratedFilters || hydrateFilterDepth > 0) return;
+    const nextDraft = buildFilterDraft();
+    const nextJson = JSON.stringify(nextDraft);
+    if (nextJson === lastAppliedFilterJson) return;
+    lastAppliedFilterJson = nextJson;
+    emit('filter-draft-changed', nextDraft);
   },
 );
 
@@ -243,8 +313,7 @@ watch(
       overrideTradeCategory.value = null;
     }
     clearStarterShapeConstraints();
-    preview.value = null;
-    tradeError.value = '';
+    invalidatePreview();
   },
 );
 
@@ -262,10 +331,7 @@ function clearActiveBreakEvenAndInvalidate(): void {
   overrideTradeCategory.value = null;
   rarityFilter.value = '';
   fracturedMinValue.value = null;
-  tradePreviewSeq += 1;
-  searching.value = false;
-  preview.value = null;
-  tradeError.value = '';
+  invalidatePreview();
 }
 
 function onClassSelectChange(classId: string): void {
@@ -299,19 +365,20 @@ interface AtomicBreakEvenInput {
 }
 
 function applyBreakEvenFilterAtomic(next: AtomicBreakEvenInput): void {
-  hydratingFilters = true;
+  hydrateFilterDepth += 1;
   try {
-    tradePreviewSeq += 1;
-    preview.value = null;
-    tradeError.value = '';
+    invalidatePreview();
     overrideTradeCategory.value = next.tradeCategory;
     baseName.value = next.baseName;
     rarityFilter.value = next.rarity;
-    minIlvl.value = next.minIlvl;
+    const clampedIlvl = Math.max(1, Math.min(100, Math.round(next.minIlvl)));
+    minIlvl.value = clampedIlvl;
+    minIlvlInput.value = String(clampedIlvl);
     fracturedOnly.value = next.fracturedOnly;
     fracturedModHint.value = next.fracturedMod;
     fracturedMinValue.value = next.fracturedMinValue;
     maxPriceDiv.value = next.maxPriceDiv;
+    maxPriceDivInput.value = next.maxPriceDiv !== null ? String(next.maxPriceDiv) : '';
     activeStatFilters.value = [...next.statFilters];
     activeExpectedAffixes.value = [...next.expectedAffixes];
     activeRequireUncorrupted.value = next.requireUncorrupted;
@@ -320,10 +387,12 @@ function applyBreakEvenFilterAtomic(next: AtomicBreakEvenInput): void {
     activeDirectUrlSupported.value =
       next.directTradeUrlSupported && next.expectedAffixes.length === 0;
   } finally {
-    hydratingFilters = false;
+    endHydrateFiltersOnNextTick();
   }
   if (props.sessionReady && hydratedFilters) {
-    emit('filter-draft-changed', buildFilterDraft());
+    const nextDraft = buildFilterDraft();
+    lastAppliedFilterJson = JSON.stringify(nextDraft);
+    emit('filter-draft-changed', nextDraft);
   }
   void runTradePreview();
 }
@@ -337,19 +406,73 @@ defineExpose({
   applyFilterDraft,
 });
 
+type SolveResponseWithLeague = SolveResponse & { solved_league?: string };
+
+function extractSolveLeague(solve: SolveResponse | null): string {
+  if (!solve) return '';
+  const explicit = (solve as SolveResponseWithLeague).solved_league;
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+  const extractUrlLeague = (url: string | null | undefined): string => {
+    if (typeof url !== 'string' || !url) return '';
+    const m = url.match(/\/trade2\/search\/poe2\/([^/?#]+)/i);
+    if (!m?.[1]) return '';
+    try {
+      return decodeURIComponent(m[1]).trim();
+    } catch {
+      return m[1].trim();
+    }
+  };
+  const fromStep1 = extractUrlLeague(solve.step1_trade_browser_url);
+  if (fromStep1) return fromStep1;
+  for (const chk of solve.trade_market_checks ?? []) {
+    const fromChk = extractUrlLeague(chk.browser_url);
+    if (fromChk) return fromChk;
+  }
+  for (const strategy of solve.report?.strategies ?? []) {
+    for (const step of strategy.plan_steps ?? []) {
+      const fromStep = extractUrlLeague(step.trade_browser_url);
+      if (fromStep) return fromStep;
+    }
+  }
+  return '';
+}
+
+const lastSolveLeague = ref('');
+
 watch(
-  () => props.league,
-  (val) => {
-    if (val) leagueInput.value = val;
+  () => props.lastSolve,
+  (solve) => {
+    lastSolveLeague.value = solve ? extractSolveLeague(solve) : '';
   },
+  { immediate: true },
 );
 
-watch(leagueInput, () => {
-  tradePreviewSeq += 1;
-  searching.value = false;
-  preview.value = null;
-  tradeError.value = '';
+const isLastSolveFromActiveLeague = computed(() => {
+  if (!props.lastSolve) return false;
+  const active = activeResolvedLeague.value.trim().toLowerCase();
+  const solveLg = lastSolveLeague.value.trim().toLowerCase();
+  return Boolean(active && solveLg && active === solveLg);
 });
+
+watch(activeResolvedLeague, (val, oldVal) => {
+  if (oldVal !== undefined && val.toLowerCase() !== oldVal.toLowerCase()) {
+    invalidatePreview();
+  } else if (previewLeague.value && val && previewLeague.value.toLowerCase() !== val.toLowerCase()) {
+    invalidatePreview();
+  }
+});
+
+watch(
+  () => settings.value.league,
+  (val, oldVal) => {
+    if (!customLeagueMode.value) {
+      leagueInput.value = val;
+    }
+    if (oldVal !== undefined && val.toLowerCase() !== oldVal.toLowerCase()) {
+      invalidatePreview();
+    }
+  },
+);
 
 watch(
   () => props.pendingSearch,
@@ -380,6 +503,11 @@ watch(
 );
 
 function applyBreakEvenSearch(be: EntryBreakEven): void {
+  if (!isLastSolveFromActiveLeague.value) {
+    invalidatePreview();
+    tradeError.value = 'Расчёт выполнен для другой лиги — пересчитайте крафт для текущей лиги.';
+    return;
+  }
   const f = props.lastSolve?.break_even_trade_filters?.[be.offer_id];
   if (!f) {
     return;
@@ -411,39 +539,86 @@ function runManualTradePreview(): void {
   void runTradePreview();
 }
 
-async function syncMarket(): Promise<void> {
+async function switchLeague(nextLeague: string): Promise<void> {
+  if (syncing.value) return;
+  const trimmed = nextLeague.trim();
   syncing.value = true;
   syncMsg.value = '';
-  tradePreviewSeq += 1;
-  searching.value = false;
-  preview.value = null;
-  tradeError.value = '';
+  syncError.value = '';
+  invalidatePreview();
   try {
-    const fallbackLeague = availableLeagues.value[0]?.id ?? props.league;
-    const targetLeague = leagueInput.value.trim() || fallbackLeague;
-    if (!targetLeague) {
-      syncMsg.value = 'Укажите лигу для синхронизации';
+    const patched = await patchSettings({ league: trimmed });
+    if (!patched) {
+      syncError.value = settingsError.value || 'Не удалось переключить лигу.';
+      leagueInput.value = settings.value.league.trim();
       return;
     }
-    const res = await api.syncMarket(targetLeague);
+    customLeagueMode.value = false;
+    leagueInput.value = patched.settings.league;
+    syncMsg.value = patched.settings.league
+      ? `Лига переключена на ${patched.settings.league} — цены синхронизируются…`
+      : 'Включён автовыбор актуальной лиги — цены синхронизируются…';
+  } catch (err) {
+    syncError.value = err instanceof Error ? err.message : String(err);
+    leagueInput.value = settings.value.league.trim();
+  } finally {
+    syncing.value = false;
+  }
+}
+
+async function applyCustomLeague(): Promise<void> {
+  const trimmed = leagueInput.value.trim();
+  if (!trimmed) {
+    syncError.value = 'Укажите название приватной лиги.';
+    return;
+  }
+  await switchLeague(trimmed);
+}
+
+async function refreshPrices(): Promise<void> {
+  if (syncing.value) return;
+  syncing.value = true;
+  syncMsg.value = '';
+  syncError.value = '';
+  invalidatePreview();
+  try {
+    // Refresh prices without overriding settings.league so Auto mode ("") stays intact.
+    const res = await api.syncMarket();
     syncMsg.value = `Цены обновлены (${res.source}): 1 Divine = ${res.divine_to_exalted.toFixed(1)} Exalted`;
     emit('league-synced');
   } catch (err) {
-    syncMsg.value = err instanceof Error ? err.message : String(err);
+    syncError.value = err instanceof Error ? err.message : String(err);
   } finally {
     syncing.value = false;
   }
 }
 
 async function runTradePreview(): Promise<void> {
-  const seq = ++tradePreviewSeq;
-  const reqClass = props.selectedClassId || 'Wand';
-  const targetLeague =
-    leagueInput.value.trim() || availableLeagues.value[0]?.id || props.league || '';
+  const targetLeague = activeResolvedLeague.value || availableLeagues.value[0]?.id || '';
   if (!targetLeague) {
     tradeError.value = 'Укажите лигу для поиска заготовок';
     return;
   }
+  const parsedIlvl = parseMinIlvlInput();
+  if (!parsedIlvl.valid) {
+    tradeError.value = 'Минимальный ilvl должен быть числом от 1 до 100 (или пустым).';
+    return;
+  }
+  if (parsedIlvl.value !== null) {
+    minIlvl.value = parsedIlvl.value;
+    minIlvlInput.value = String(parsedIlvl.value);
+  } else {
+    minIlvl.value = null;
+  }
+  const parsedMaxDiv = parseMaxPriceDivInput();
+  if (!parsedMaxDiv.valid) {
+    tradeError.value = 'Максимальная цена в Divine должна быть числом больше 0 (или пустой).';
+    return;
+  }
+  maxPriceDiv.value = parsedMaxDiv.value ?? null;
+
+  const seq = ++tradePreviewSeq;
+  const reqClass = props.selectedClassId || 'Wand';
   searching.value = true;
   tradeError.value = '';
   try {
@@ -455,7 +630,7 @@ async function runTradePreview(): Promise<void> {
       rarity: rarityFilter.value || undefined,
       fractured_mod: fracturedModHint.value.trim() || undefined,
       fractured_min_value: fracturedMinValue.value ?? undefined,
-      fractured_only: fracturedOnly.value,
+      fractured_only: fracturedOnly.value ? true : undefined,
       stat_filters: activeStatFilters.value.length ? activeStatFilters.value : undefined,
       expected_affixes: activeExpectedAffixes.value.length
         ? activeExpectedAffixes.value
@@ -464,15 +639,23 @@ async function runTradePreview(): Promise<void> {
       max_explicit_mods: activeMaxExplicitMods.value,
       exact_rarity: activeExactRarity.value,
       direct_trade_url_supported: activeDirectUrlSupported.value,
-      min_ilvl: minIlvl.value,
-      max_price_divine:
-        maxPriceDiv.value !== null && maxPriceDiv.value > 0 ? maxPriceDiv.value : undefined,
+      min_ilvl: parsedIlvl.value ?? undefined,
+      max_price_divine: parsedMaxDiv.value,
       max_lots: 8,
       online_only: statusOption.value !== 'any',
       status_option: statusOption.value,
     });
-    if (seq !== tradePreviewSeq || (props.selectedClassId || 'Wand') !== reqClass) return;
+    const currentLeague = activeResolvedLeague.value;
+    if (
+      seq !== tradePreviewSeq ||
+      (props.selectedClassId || 'Wand') !== reqClass ||
+      !currentLeague ||
+      currentLeague.toLowerCase() !== targetLeague.toLowerCase()
+    ) {
+      return;
+    }
     preview.value = res;
+    previewLeague.value = targetLeague;
   } catch (err) {
     if (seq !== tradePreviewSeq || (props.selectedClassId || 'Wand') !== reqClass) return;
     tradeError.value = err instanceof Error ? err.message : String(err);
@@ -562,6 +745,17 @@ function listingSocketFields(lot: TradeListingPreview, classId: string) {
 
 async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
   tradeError.value = '';
+  const offerLeague = previewLeague.value.trim();
+  const activeLeagueNow = activeResolvedLeague.value.trim();
+  if (
+    !offerLeague ||
+    !activeLeagueNow ||
+    offerLeague.toLowerCase() !== activeLeagueNow.toLowerCase()
+  ) {
+    invalidatePreview();
+    tradeError.value = 'Лига изменилась — обновите список лотов перед подстановкой в решатель.';
+    return;
+  }
   if (!lot.identified) {
     tradeError.value = 'Неопознанный лот нельзя подставить в решатель.';
     return;
@@ -645,6 +839,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       affixes: [],
       price_ex: priceEx,
       repeatable: false,
+      league: offerLeague,
       ...listingSocketFields(lot, fallbackClassId),
     });
     return;
@@ -664,6 +859,16 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
 
   try {
     const parsed = await api.parseClipboard(synthetic);
+    const leagueAfterParse = activeResolvedLeague.value.trim();
+    if (
+      !leagueAfterParse ||
+      previewLeague.value.trim().toLowerCase() !== offerLeague.toLowerCase() ||
+      leagueAfterParse.toLowerCase() !== offerLeague.toLowerCase()
+    ) {
+      invalidatePreview();
+      tradeError.value = 'Лига изменилась — обновите список лотов перед подстановкой в решатель.';
+      return;
+    }
     if (!parsed.can_use_as_start || !parsed.starting_item) {
       tradeError.value = `Лот нельзя подставить в решатель: ${parsed.block_reason ?? 'не все моды распознаны'}`;
       return;
@@ -686,6 +891,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
       })),
       price_ex: priceEx,
       repeatable: false,
+      league: offerLeague,
       ...listingSocketFields(lot, parsed.detected_item_class || fallbackClassId),
     });
   } catch (err) {
@@ -699,7 +905,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
     <!-- Economy Sync Bar -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Экономика лиги и Поиск заготовок (Trade2 Read-Only)</h2>
+        <h2>Экономика лиги и поиск заготовок Trade2</h2>
         <span class="badge badge-ok">Без POESESSID · Без авто-шепотов</span>
       </div>
       <div class="row-wrap">
@@ -711,6 +917,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           style="min-width: 230px"
           :disabled="syncing"
         >
+          <option value="">{{ autoLeagueOptionLabel }}</option>
           <option
             v-for="(lg, idx) in leagueOptionsForSelect"
             :key="lg.id"
@@ -718,7 +925,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           >
             {{ lg.name }}{{ idx === 0 && availableLeagues.length > 0 ? ' (текущая)' : '' }}
           </option>
-          <option v-if="leaguesLoading && leagueOptionsForSelect.length === 0" disabled value="">
+          <option v-if="leaguesLoading && leagueOptionsForSelect.length === 0" disabled value="__loading__">
             Загрузка лиг…
           </option>
           <option :value="CUSTOM_LEAGUE_SENTINEL">Другая лига…</option>
@@ -729,17 +936,42 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           class="input"
           style="width: 200px"
           placeholder="Название приватной лиги..."
-          @keyup.enter="syncMarket"
+          aria-label="Название приватной лиги"
+          :disabled="syncing"
+          @keyup.enter="applyCustomLeague"
         />
-        <button class="btn" :disabled="syncing" @click="syncMarket">
-          {{ syncing ? 'Загружаем poe.ninja...' : 'Синхронизировать цены (poe.ninja)' }}
+        <button
+          v-if="customLeagueMode || selectedLeagueOption === CUSTOM_LEAGUE_SENTINEL"
+          type="button"
+          class="btn btn-sm"
+          :disabled="syncing || !leagueInput.trim()"
+          @click="applyCustomLeague"
+        >
+          Применить лигу
         </button>
-        <span v-if="syncMsg" class="muted" style="font-size: 0.84rem">{{ syncMsg }}</span>
+        <button type="button" class="btn" :disabled="syncing" @click="refreshPrices">
+          {{ syncing ? 'Обновляем цены...' : 'Обновить цены (poe.ninja)' }}
+        </button>
+        <span v-if="syncMsg" class="muted" style="font-size: 0.84rem" role="status">{{ syncMsg }}</span>
+      </div>
+      <div v-if="syncError" class="alert alert-error" style="margin-top: 10px" role="alert">
+        {{ syncError }}
       </div>
     </section>
 
     <!-- Break-Even Candidates from Last Solve -->
-    <section v-if="lastSolve?.report.entry_break_evens.length" class="panel">
+    <section
+      v-if="lastSolve && !isLastSolveFromActiveLeague && lastSolve.report.entry_break_evens.length"
+      class="panel"
+    >
+      <div class="alert alert-warn" role="status">
+        Пороги покупки заготовок из сохранённого расчёта принадлежат
+        {{ lastSolveLeague ? `лиге «${lastSolveLeague}»` : 'другой лиге' }} и скрыты.
+        Пересчитайте крафт в текущей лиге ({{ activeResolvedLeague || 'активной' }}), чтобы использовать актуальные пороги Trade2.
+      </div>
+    </section>
+
+    <section v-if="isLastSolveFromActiveLeague && lastSolve?.report.entry_break_evens.length" class="panel">
       <div class="panel-header">
         <h3>Кандидаты заготовок из последнего расчёта</h3>
       </div>
@@ -800,13 +1032,19 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           v-if="itemClasses.length"
           :value="selectedClassId"
           class="select"
+          aria-label="Класс предметов"
           @change="onClassSelectChange(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
             {{ formatLabel(cls.name_en, cls.name_ru, modLang) }}
           </option>
         </select>
-        <select v-model="baseName" class="select" @change="clearActiveBreakEvenAndInvalidate">
+        <select
+          v-model="baseName"
+          class="select"
+          aria-label="База предмета"
+          @change="clearActiveBreakEvenAndInvalidate"
+        >
           <option value="">Любая база ({{ catalog?.item_class_name_ru || 'Жезлы' }})</option>
           <option
             v-if="baseName && !(catalog?.bases ?? []).some((b) => b.name_en === baseName)"
@@ -821,11 +1059,11 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         <label class="muted">
           Мин. ilvl:
           <input
-            v-model.number="minIlvl"
-            class="input"
-            type="number"
-            min="1"
-            max="100"
+            v-model="minIlvlInput"
+            class="input mono"
+            type="text"
+            inputmode="numeric"
+            placeholder="любой"
             style="width: 68px"
             @input="clearActiveBreakEvenAndInvalidate"
           />
@@ -833,19 +1071,13 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         <label class="muted">
           Макс. Div:
           <input
-            :value="maxPriceDiv ?? ''"
-            class="input"
-            type="number"
-            min="1"
+            v-model="maxPriceDivInput"
+            class="input mono"
+            type="text"
+            inputmode="decimal"
             placeholder="любая"
             style="width: 78px"
-            @input="
-              (ev) => {
-                const v = (ev.target as HTMLInputElement).value.trim();
-                maxPriceDiv = v === '' ? null : Number(v);
-                clearActiveBreakEvenAndInvalidate();
-              }
-            "
+            @input="clearActiveBreakEvenAndInvalidate"
           />
         </label>
         <label class="row-wrap" style="cursor: pointer">
@@ -860,6 +1092,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           v-model="statusOption"
           class="select"
           title="Статус продавцов на PoE2 Trade"
+          aria-label="Статус продавцов на PoE2 Trade"
           @change="clearActiveBreakEvenAndInvalidate"
         >
           <option value="available">Мгновенный выкуп + Онлайн</option>
@@ -872,10 +1105,11 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
           class="input"
           style="width: 220px"
           placeholder="Fractured-мод (напр. Lightning Spell)..."
+          aria-label="Фильтр по Fractured-моду"
           @input="clearActiveBreakEvenAndInvalidate"
         />
-        <button class="btn btn-primary" :disabled="searching" @click="runManualTradePreview">
-          {{ searching ? 'Запрос к Trade2...' : 'Проверить реальные лоты (Read-Only)' }}
+        <button type="button" class="btn btn-primary" :disabled="searching" @click="runManualTradePreview">
+          {{ searching ? 'Запрос к Trade2…' : 'Проверить лоты на Trade2' }}
         </button>
       </div>
 
@@ -894,7 +1128,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
         >
           {{ preview.status_message }}
           <span v-if="preview.total_matches"> · Найдено лотов: <strong>{{ preview.total_matches }}</strong></span>
-          <span v-if="preview.cached" class="muted"> (из локального кэша SQLite)</span>
+          <span v-if="preview.cached" class="muted"> (из кэша)</span>
         </div>
 
         <div v-if="!preview.listings.length" class="trade-empty-panel">
@@ -913,7 +1147,7 @@ async function useListingInSolver(lot: TradeListingPreview): Promise<void> {
             {{
               preview.ok && preview.total_matches > 0
                 ? canShowDirectTradeUrl
-                  ? 'Карточки лотов могли временно исчезнуть или быть ограничены API PoE2 Trade. Откройте отфильтрованный поиск напрямую на Trade2.'
+                  ? 'Карточки лотов могли временно исчезнуть или быть ограничены сервером PoE2 Trade. Откройте отфильтрованный поиск напрямую на Trade2.'
                   : 'Ни один из проверенных лотов не соответствует точной форме заготовки (числу модов, тиру/роллу, расколу или редкости). Прямая ссылка Trade2 скрыта, чтобы избежать неверной покупки.'
                 : canShowDirectTradeUrl
                   ? 'Попробуйте расширить статус до всех продавцов (включая оффлайн), снять фильтр конкретной базы или открыть этот запрос напрямую на Trade2.'

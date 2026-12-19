@@ -36,6 +36,8 @@ struct CliArgs {
     print_url: bool,
     after_update: bool,
     after_update_pid: Option<u32>,
+    after_update_backup: Option<String>,
+    after_update_sha256: Option<String>,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
@@ -50,6 +52,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         print_url: false,
         after_update: false,
         after_update_pid: None,
+        after_update_backup: None,
+        after_update_sha256: None,
     };
     while let Some(arg) = args.next() {
         if let Some(pid_raw) = arg.strip_prefix(self_update::AFTER_UPDATE_PREFIX) {
@@ -58,6 +62,20 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 .map_err(|_| format!("invalid parent pid in {arg}"))?;
             out.after_update = true;
             out.after_update_pid = Some(pid);
+            continue;
+        }
+        if let Some(backup_raw) = arg.strip_prefix(self_update::AFTER_UPDATE_BACKUP_PREFIX) {
+            let valid = self_update::validate_backup_filename(backup_raw)
+                .map_err(|e| format!("invalid backup filename in {arg}: {e}"))?;
+            out.after_update = true;
+            out.after_update_backup = Some(valid.to_owned());
+            continue;
+        }
+        if let Some(sha_raw) = arg.strip_prefix(self_update::AFTER_UPDATE_SHA256_PREFIX) {
+            let valid = self_update::validate_sha256_hex(sha_raw)
+                .map_err(|e| format!("invalid sha256 in {arg}: {e}"))?;
+            out.after_update = true;
+            out.after_update_sha256 = Some(valid.to_ascii_lowercase());
             continue;
         }
         match arg.as_str() {
@@ -81,7 +99,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--after-update" => out.after_update = true,
             "--help" | "-h" => {
                 println!(
-                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--no-auto-dump] [--no-auto-sync] [--print-url] [--after-update[=<pid>]]"
+                    "poe2-app [--data-dir <path>] [--game-dir <path>] [--no-tray] [--no-browser] [--no-auto-dump] [--no-auto-sync] [--print-url] [--after-update[=<pid>]] [--after-update-backup=<filename>] [--after-update-sha256=<sha256>]"
                 );
                 std::process::exit(0);
             }
@@ -152,13 +170,50 @@ fn spawn_background_sync_and_updates(
     }
 }
 
-fn attempt_post_update_rollback(after_update: bool) {
+const PARENT_EXIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SERVER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn attempt_post_update_rollback(
+    after_update: bool,
+    backup_filename: Option<&str>,
+    expected_sha256: Option<&str>,
+) {
     if after_update
         && let Ok(current_exe) = env::current_exe()
-        && let Err(rb_err) = self_update::rollback_after_failed_update(&current_exe)
+        && let Err(rb_err) = self_update::rollback_after_failed_update_with_backup(
+            &current_exe,
+            backup_filename,
+            expected_sha256,
+        )
     {
         eprintln!("failed to roll back update: {rb_err}");
     }
+}
+
+fn shutdown_server_with_timeout(
+    rt: tokio::runtime::Runtime,
+    running: poe2_app::RunningServer,
+    timeout: std::time::Duration,
+) {
+    running.state.request_shutdown();
+    let mut join_handle = running.join_handle;
+    if rt
+        .block_on(async { tokio::time::timeout(timeout, &mut join_handle).await })
+        .is_err()
+    {
+        join_handle.abort();
+        eprintln!(
+            "[shutdown] HTTP server did not drain within {}s; forcing exit",
+            timeout.as_secs()
+        );
+    }
+    drop(running.state);
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+}
+
+fn shutdown_server_bounded(rt: tokio::runtime::Runtime, running: poe2_app::RunningServer) {
+    shutdown_server_with_timeout(rt, running, SERVER_SHUTDOWN_TIMEOUT);
 }
 
 fn main() -> ExitCode {
@@ -173,8 +228,13 @@ fn main() -> ExitCode {
     };
 
     // Wait for the previous process to finish exiting BEFORE acquiring InstanceLock.
-    if let Some(parent_pid) = cli.after_update_pid {
-        let _ = win_hooks::wait_for_pid_exit(parent_pid, std::time::Duration::from_secs(10));
+    if let Some(parent_pid) = cli.after_update_pid
+        && !win_hooks::wait_for_pid_exit(parent_pid, PARENT_EXIT_WAIT_TIMEOUT)
+    {
+        eprintln!(
+            "[self-update] previous process (PID {parent_pid}) did not exit within {}s; continuing to InstanceLock retry",
+            PARENT_EXIT_WAIT_TIMEOUT.as_secs()
+        );
     }
 
     let data_dir = match resolve_data_dir(cli.data_dir.as_deref()) {
@@ -201,7 +261,11 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("failed to start tokio runtime: {e}");
-            attempt_post_update_rollback(cli.after_update);
+            attempt_post_update_rollback(
+                cli.after_update,
+                cli.after_update_backup.as_deref(),
+                cli.after_update_sha256.as_deref(),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -210,7 +274,11 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("failed to start local server: {e}");
-            attempt_post_update_rollback(cli.after_update);
+            attempt_post_update_rollback(
+                cli.after_update,
+                cli.after_update_backup.as_deref(),
+                cli.after_update_sha256.as_deref(),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -267,7 +335,62 @@ fn main() -> ExitCode {
         tray::run_tray_and_hooks(&running.state, &launch_url);
     }
 
-    running.state.request_shutdown();
-    let _ = rt.block_on(running.join_handle);
+    shutdown_server_bounded(rt, running);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{shutdown_server_bounded, shutdown_server_with_timeout};
+
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_main_shutdown_{tag}_{}",
+            poe2_app::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn shutdown_server_bounded_runs_timeout_inside_tokio_reactor() {
+        let dir = temp_data_dir("normal");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let running = rt
+            .block_on(poe2_app::start_server(dir.clone(), None))
+            .expect("start server");
+
+        // Must not panic with "there is no reactor running" when invoked outside Tokio context.
+        shutdown_server_bounded(rt, running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_server_with_timeout_aborts_hung_server_without_panicking() {
+        let dir = temp_data_dir("timeout");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut running = rt
+            .block_on(poe2_app::start_server(dir.clone(), None))
+            .expect("start server");
+        let real_handle = std::mem::replace(
+            &mut running.join_handle,
+            rt.spawn(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        );
+        real_handle.abort();
+
+        shutdown_server_with_timeout(rt, running, Duration::from_millis(40));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

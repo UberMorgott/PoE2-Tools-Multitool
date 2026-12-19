@@ -10,9 +10,9 @@ use poe2_core::{
 };
 use poe2_vision::game_view::{crop_rgba, normalize_to_1440};
 use poe2_vision::ritual::{
-    IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, RITUAL_GRID_COLS, RITUAL_GRID_ROWS,
-    VisualConfidence, analyze_ritual_grid, locate_ritual_grid,
-    segment_and_match_ritual_slots_with_analysis,
+    IconMatch, IconMatchConfig, IconTemplate, PreparedIcon, PreparedIconBank, RITUAL_GRID_COLS,
+    RITUAL_GRID_ROWS, VisualConfidence, analyze_ritual_grid, locate_ritual_grid,
+    segment_and_match_ritual_slots_with_analysis, segment_and_match_ritual_slots_with_bank,
 };
 use poe2_vision::win_ocr::{StackOcrReading, StackRead, read_stack_count_detailed};
 
@@ -124,13 +124,56 @@ impl RitualModule {
     /// Analyzes a single-shot frame against an atomically paired `(prices, icon_bank)` snapshot and
     /// per-scan [`OverlayScanConfig`], returning annotations and the detected 12×10 Ritual grid
     /// rect in client coordinates.
-    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn analyze_with_config(
         &self,
         frame: &FrameSnapshot,
         prices: &dyn PriceBook,
         icon_bank: &RitualIconBank,
+        cfg: OverlayScanConfig,
+    ) -> (Vec<OverlayAnnotation>, Option<Rect>) {
+        self.analyze_impl(
+            frame,
+            prices,
+            &icon_bank.templates,
+            None,
+            &icon_bank.shared_icon_names,
+            icon_bank.omens_complete,
+            cfg,
+        )
+    }
+
+    /// Analyzes a single-shot frame against a pre-indexed [`PreparedIconBank`] snapshot so the
+    /// Omen doppelgänger index is never rebuilt per scan.
+    #[must_use]
+    pub fn analyze_with_prepared_bank(
+        &self,
+        frame: &FrameSnapshot,
+        prices: &dyn PriceBook,
+        bank: &PreparedIconBank,
+        shared_icon_names: &HashMap<String, Vec<String>>,
+        cfg: OverlayScanConfig,
+    ) -> (Vec<OverlayAnnotation>, Option<Rect>) {
+        self.analyze_impl(
+            frame,
+            prices,
+            bank.templates(),
+            Some(bank),
+            shared_icon_names,
+            bank.omens_complete(),
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn analyze_impl(
+        &self,
+        frame: &FrameSnapshot,
+        prices: &dyn PriceBook,
+        templates: &[PreparedIcon],
+        preindexed_bank: Option<&PreparedIconBank>,
+        shared_icon_names: &HashMap<String, Vec<String>>,
+        omens_complete: bool,
         cfg: OverlayScanConfig,
     ) -> (Vec<OverlayAnnotation>, Option<Rect>) {
         if !frame.is_valid() || frame.width < 320 || frame.height < 240 {
@@ -165,18 +208,31 @@ impl RitualModule {
             }
         }
 
-        let tiled_slots = segment_and_match_ritual_slots_with_analysis(
-            &norm,
-            &grid,
-            &analysis,
-            &icon_bank.templates,
-            &self.match_config,
-            &cell_stacks,
-        );
+        let tiled_slots = if let Some(bank) = preindexed_bank {
+            segment_and_match_ritual_slots_with_bank(
+                &norm,
+                &grid,
+                &analysis,
+                bank,
+                &self.match_config,
+                &cell_stacks,
+            )
+        } else {
+            segment_and_match_ritual_slots_with_analysis(
+                &norm,
+                &grid,
+                &analysis,
+                templates,
+                &self.match_config,
+                &cell_stacks,
+            )
+        };
 
         let mut acc = RitualScanAccumulator {
             prices,
-            icon_bank,
+            templates,
+            shared_icon_names,
+            omens_complete,
             cfg,
             div_rate: prices.divine_rate_ex(),
             chaos_rate: prices.chaos_rate_ex(),
@@ -221,7 +277,9 @@ impl RitualModule {
 
 struct RitualScanAccumulator<'a> {
     prices: &'a dyn PriceBook,
-    icon_bank: &'a RitualIconBank,
+    templates: &'a [PreparedIcon],
+    shared_icon_names: &'a HashMap<String, Vec<String>>,
+    omens_complete: bool,
     cfg: OverlayScanConfig,
     div_rate: Option<f64>,
     chaos_rate: Option<f64>,
@@ -273,7 +331,6 @@ impl RitualScanAccumulator<'_> {
 
         for cid in ambiguous_omen_ids {
             let display_name = self
-                .icon_bank
                 .templates
                 .iter()
                 .find(|t| t.canonical_id == *cid)
@@ -344,6 +401,7 @@ impl RitualScanAccumulator<'_> {
                     highlight_rank: None,
                     confidence: PriceConfidence::Suspect,
                     tooltip_lines,
+                    is_slot: true,
                 });
                 return;
             }
@@ -370,6 +428,7 @@ impl RitualScanAccumulator<'_> {
                     highlight_rank: None,
                     confidence: PriceConfidence::Suspect,
                     tooltip_lines,
+                    is_slot: true,
                 });
                 return;
             }
@@ -382,6 +441,7 @@ impl RitualScanAccumulator<'_> {
                 highlight_rank: None,
                 confidence: PriceConfidence::Unknown,
                 tooltip_lines: vec![format!("Ambiguous Omen: {}", candidate_names.join(" / "))],
+                is_slot: true,
             });
         }
     }
@@ -397,6 +457,7 @@ impl RitualScanAccumulator<'_> {
                 "Omen icon cache is still loading — hiding single-Omen price to prevent misidentification"
                     .to_owned(),
             ],
+            is_slot: true,
         });
     }
 
@@ -410,7 +471,7 @@ impl RitualScanAccumulator<'_> {
         ambiguous_omen_ids: &[String],
     ) {
         if !ambiguous_omen_ids.is_empty() {
-            if !self.icon_bank.omens_complete {
+            if !self.omens_complete {
                 self.emit_incomplete_omen_cache_warning(
                     client_rect,
                     &ambiguous_omen_ids.join(" / "),
@@ -428,12 +489,11 @@ impl RitualScanAccumulator<'_> {
 
         // Guard against partial Omen icon cache: if any market Omen template is not loaded yet,
         // an unloaded high-value Omen (e.g. Sinistral Erasure) can false-match a cheap loaded Omen.
-        if !self.icon_bank.omens_complete
+        if !self.omens_complete
             && slot_size == ItemSlotSize::ONE_BY_ONE
             && let Some(icon) = &matched
             && icon.canonical_id.starts_with("omen-of-")
             && !self
-                .icon_bank
                 .templates
                 .iter()
                 .any(|t| t.canonical_id == icon.canonical_id && t.is_unique)
@@ -447,7 +507,6 @@ impl RitualScanAccumulator<'_> {
         {
             if self.cfg.show_unknown_badges {
                 let detail = self
-                    .icon_bank
                     .shared_icon_names
                     .get(&icon.canonical_id)
                     .filter(|names| !names.is_empty())
@@ -461,6 +520,7 @@ impl RitualScanAccumulator<'_> {
                     highlight_rank: None,
                     confidence: PriceConfidence::Unknown,
                     tooltip_lines: vec![detail],
+                    is_slot: true,
                 });
             }
             return;
@@ -556,6 +616,7 @@ impl RitualScanAccumulator<'_> {
                 highlight_rank: None,
                 confidence: effective_confidence,
                 tooltip_lines,
+                is_slot: true,
             });
 
             // Only high-confidence non-ambiguous visual matches with Solid quotes and known
@@ -585,6 +646,7 @@ impl RitualScanAccumulator<'_> {
                 highlight_rank: None,
                 confidence: PriceConfidence::Unknown,
                 tooltip_lines: vec![reason],
+                is_slot: true,
             });
         }
     }
@@ -613,9 +675,11 @@ pub fn prepare_icons_from_paths(
             continue;
         };
         if let Some(icon) = PreparedIcon::prepare(&template) {
+            let is_stackable = !entry.is_unique && entry.slot_size == ItemSlotSize::ONE_BY_ONE;
             prepared.push(
                 icon.with_icon_ambiguous(entry.icon_ambiguous)
-                    .with_is_unique(entry.is_unique),
+                    .with_is_unique(entry.is_unique)
+                    .with_is_stackable(is_stackable),
             );
         }
     }
@@ -2020,7 +2084,9 @@ mod tests {
         };
         let mut acc = RitualScanAccumulator {
             prices: &book_mixed,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_hide_unknown,
             div_rate: book_mixed.divine_rate_ex(),
             chaos_rate: book_mixed.chaos_rate_ex(),
@@ -2081,7 +2147,9 @@ mod tests {
         );
         let mut acc_same = RitualScanAccumulator {
             prices: &book_same_tier,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_hide_unknown,
             div_rate: book_same_tier.divine_rate_ex(),
             chaos_rate: book_same_tier.chaos_rate_ex(),
@@ -2130,7 +2198,9 @@ mod tests {
         };
         let mut acc_cheap_show = RitualScanAccumulator {
             prices: &book_cheap,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_show_unknown,
             div_rate: book_cheap.divine_rate_ex(),
             chaos_rate: book_cheap.chaos_rate_ex(),
@@ -2153,7 +2223,9 @@ mod tests {
 
         let mut acc_cheap_hide = RitualScanAccumulator {
             prices: &book_cheap,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_hide_unknown,
             div_rate: book_cheap.divine_rate_ex(),
             chaos_rate: book_cheap.chaos_rate_ex(),
@@ -2191,7 +2263,9 @@ mod tests {
         );
         let mut acc_inc = RitualScanAccumulator {
             prices: &book_incomplete,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_hide_unknown,
             div_rate: book_incomplete.divine_rate_ex(),
             chaos_rate: book_incomplete.chaos_rate_ex(),
@@ -2215,7 +2289,9 @@ mod tests {
         // Suspect quote without a diverging range must NOT trigger a 500 Ex warning via its midpoint.
         let mut acc_suspect_mid = RitualScanAccumulator {
             prices: &book_incomplete,
-            icon_bank: &icon_bank,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
             cfg: cfg_show_unknown,
             div_rate: book_incomplete.divine_rate_ex(),
             chaos_rate: book_incomplete.chaos_rate_ex(),
@@ -2299,7 +2375,9 @@ mod tests {
         };
         let mut acc_incomplete = RitualScanAccumulator {
             prices: &book,
-            icon_bank: &incomplete_bank,
+            templates: &incomplete_bank.templates,
+            shared_icon_names: &incomplete_bank.shared_icon_names,
+            omens_complete: incomplete_bank.omens_complete,
             cfg,
             div_rate: book.divine_rate_ex(),
             chaos_rate: book.chaos_rate_ex(),
@@ -2347,7 +2425,9 @@ mod tests {
         };
         let mut acc_complete = RitualScanAccumulator {
             prices: &book,
-            icon_bank: &complete_bank,
+            templates: &complete_bank.templates,
+            shared_icon_names: &complete_bank.shared_icon_names,
+            omens_complete: complete_bank.omens_complete,
             cfg,
             div_rate: book.divine_rate_ex(),
             chaos_rate: book.chaos_rate_ex(),

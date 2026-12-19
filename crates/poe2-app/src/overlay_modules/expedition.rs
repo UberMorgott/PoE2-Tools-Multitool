@@ -528,6 +528,7 @@ fn build_annotations_from_rows(
                         highlight_rank: None,
                         confidence: quote.confidence,
                         tooltip_lines,
+                        is_slot: false,
                     });
 
                     // Only Solid quotes may win `*BEST*` (`LowVol`/`Suspect`/`Unknown` never win `★`).
@@ -545,6 +546,7 @@ fn build_annotations_from_rows(
                         highlight_rank: None,
                         confidence: PriceConfidence::Unknown,
                         tooltip_lines: vec![format!("{qty}x {item_name} (unpriced)")],
+                        is_slot: false,
                     });
                 }
             }
@@ -596,6 +598,7 @@ fn build_annotations_from_rows(
                     highlight_rank: None,
                     confidence: quote.confidence,
                     tooltip_lines,
+                    is_slot: false,
                 });
             }
         }

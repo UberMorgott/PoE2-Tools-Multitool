@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
+  ApiError,
   api,
   formatLabel,
   getSessionToken,
@@ -8,6 +9,7 @@ import {
   injectGameFonts,
   injectGameUiAssets,
 } from './api';
+import AppVersion from './components/AppVersion.vue';
 import CraftLabTab from './components/CraftLabTab.vue';
 import DataWeightsTab from './components/DataWeightsTab.vue';
 import HistoryTab from './components/HistoryTab.vue';
@@ -15,6 +17,7 @@ import SettingsTab from './components/SettingsTab.vue';
 import TradeTab from './components/TradeTab.vue';
 import WalletTab from './components/WalletTab.vue';
 import {
+  type ResolvedLocalWorkspace,
   WORKSPACE_STATE_VERSION,
   WorkspaceSyncController,
   replayPendingSyncOpOnBoot,
@@ -45,6 +48,7 @@ import type {
   StatusResponse,
   TabId,
   TradeFilterDraft,
+  UpdateStatus,
   WalletScanResponse,
   WandCatalogDto,
   WorkspaceSessionResponse,
@@ -54,7 +58,14 @@ import type {
 const VALID_TABS: readonly TabId[] = ['craft', 'history', 'trade', 'wallet', 'data', 'settings'];
 const VALID_LANGS: readonly ModLangMode[] = ['ru', 'en', 'both'];
 
-const { loadSettings, applySseSettings, applySseHotkeyCaptured } = useSettings();
+const {
+  currentVersion,
+  updateStatus,
+  loadSettings,
+  applySseSettings,
+  applySseHotkeyCaptured,
+  applySseUpdateStatus,
+} = useSettings();
 const marketLeagues = ref<LeagueOption[]>([]);
 
 const activeTab = ref<TabId>('craft');
@@ -63,6 +74,56 @@ const bootError = ref('');
 const walletLoadError = ref('');
 const sessionLoadError = ref('');
 const sessionNotice = ref('');
+const sseErrorBanner = ref<{ source: string; message: string } | null>(null);
+const reconnecting = ref(false);
+const syncStateTick = ref(0);
+const mainTabBtnRefs = ref<Array<HTMLButtonElement | null>>([]);
+
+function setMainTabBtnRef(idx: number, el: unknown): void {
+  mainTabBtnRefs.value[idx] = el instanceof HTMLButtonElement ? el : null;
+}
+
+function onMainTabKeyDown(ev: KeyboardEvent, idx: number): void {
+  let nextIdx: number | null = null;
+  if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % VALID_TABS.length;
+  else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + VALID_TABS.length) % VALID_TABS.length;
+  else if (ev.key === 'Home') nextIdx = 0;
+  else if (ev.key === 'End') nextIdx = VALID_TABS.length - 1;
+  if (nextIdx === null) return;
+  ev.preventDefault();
+  setActiveTab(VALID_TABS[nextIdx]);
+  mainTabBtnRefs.value[nextIdx]?.focus();
+}
+
+type RecoveryErrorKind = 'auth' | 'network' | 'other';
+
+function classifyErrorKind(errOrMsg: unknown): RecoveryErrorKind {
+  if (errOrMsg instanceof ApiError && errOrMsg.status === 401) return 'auth';
+  const msg = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg ?? '');
+  if (/сессия завершена|401|unauthorized|invalid session token|missing session token/i.test(msg)) {
+    return 'auth';
+  }
+  if (
+    errOrMsg instanceof TypeError ||
+    /связь с мультитулом|failed to fetch|networkerror|load failed|err_connection_refused|network request failed|fetch failed/i.test(
+      msg,
+    )
+  ) {
+    return 'network';
+  }
+  return 'other';
+}
+
+function formatErrorForState(err: unknown): string {
+  const kind = classifyErrorKind(err);
+  if (kind === 'auth') {
+    return 'Сессия завершена. Откройте мультитул заново через значок в системном трее.';
+  }
+  if (kind === 'network') {
+    return 'Связь с мультитулом потеряна.';
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 const status = ref<StatusResponse | null>(null);
 const itemClasses = ref<ItemClassSummaryDto[]>([]);
@@ -82,6 +143,7 @@ const clipboardCaptureSeq = ref(0);
 const pendingClipboardSwitch = ref<{
   payload: ClipboardMatchResponse;
   targetClassId: string;
+  reason: 'wizard' | 'manual';
 } | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
@@ -113,9 +175,12 @@ const resolvingConflict = ref(false);
 
 const craftLabRef = ref<{
   prepareHistoryResume: () => void;
+  clearHistoryResumeSuppression: () => void;
   applyPreparedHistoryResume: (entry: CraftHistoryEntryDto) => void;
   applyServerSession: (state: InitialCraftRestoreState) => void;
   hasProtectedManualStartItem: () => boolean;
+  hasProtectedCraftSession: () => boolean;
+  getClipboardProtectionReason: () => 'wizard' | 'manual' | null;
   openClipboardSource: () => void;
   handlePassiveClipboardItem: (payload: ClipboardMatchResponse) => void;
   getCurrentDraft: () => CraftEditorDraft;
@@ -141,6 +206,32 @@ let catalogSeq = 0;
 let hotkeySeq = 0;
 let resumeSeq = 0;
 let lastMarketSig: string | null = null;
+let lastMarketLeague: string | null = null;
+const marketCurrentLeague = ref('');
+
+function resolveActiveLeague(st: StatusResponse | null = status.value): string {
+  const fromStatus = (st?.league ?? '').trim();
+  if (fromStatus) return fromStatus;
+  return marketCurrentLeague.value.trim();
+}
+
+const resolvedActiveLeague = computed(() => resolveActiveLeague());
+
+function filterOffersForLeague(
+  offers: readonly CustomEntryOfferInput[],
+  league: string,
+  strict = false,
+): CustomEntryOfferInput[] {
+  const active = league.trim().toLowerCase();
+  if (!active) return [...offers];
+  return offers.filter((o) => {
+    const offerLeague = typeof o.league === 'string' ? o.league.trim().toLowerCase() : '';
+    if (strict) {
+      return offerLeague === active;
+    }
+    return !offerLeague || offerLeague === active;
+  });
+}
 
 function buildWorkspaceState(): WorkspaceStatePayload {
   const liveDraft = craftLabRef.value?.getCurrentDraft?.() ?? latestCraftDraft.value;
@@ -157,29 +248,255 @@ function buildWorkspaceState(): WorkspaceStatePayload {
   };
 }
 
+let hydratingDepth = 0;
+let localUiApplySeq = 0;
+let pendingLocalUiApply: Promise<void> = Promise.resolve();
+
+function beginHydrating(): void {
+  hydratingDepth += 1;
+  syncCtrl.setHydrating(true);
+}
+
+async function endHydrating(): Promise<void> {
+  await nextTick();
+  await nextTick();
+  hydratingDepth = Math.max(0, hydratingDepth - 1);
+  if (hydratingDepth === 0) {
+    syncCtrl.setHydrating(false);
+  }
+}
+
+function resolveClassIdWithShieldMigration(
+  rawClassId: string | undefined,
+  baseKeys: readonly string[] | undefined,
+  classes: readonly ItemClassSummaryDto[],
+): string | undefined {
+  if (!rawClassId || !classes.length) return undefined;
+  if (classes.some((c) => c.id === rawClassId)) return rawClassId;
+  if (rawClassId === 'Shield') {
+    for (const key of baseKeys ?? []) {
+      const low = key.toLowerCase();
+      if (low.includes('shieldstrdex') || low.includes('targe')) {
+        const c = classes.find((x) => x.id === 'Targe');
+        if (c) return c.id;
+      } else if (low.includes('shieldstrint') || low.includes('crest')) {
+        const c = classes.find((x) => x.id === 'CrestShield');
+        if (c) return c.id;
+      } else if (low.includes('shielddex') || low.includes('buckler')) {
+        const c = classes.find((x) => x.id === 'Buckler');
+        if (c) return c.id;
+      } else if (low.includes('shieldstr') || low.includes('tower')) {
+        const c = classes.find((x) => x.id === 'TowerShield');
+        if (c) return c.id;
+      }
+    }
+    return classes.find((x) => x.id === 'TowerShield')?.id;
+  }
+  return undefined;
+}
+
+function applyLocalWorkspaceToUi(ws: ResolvedLocalWorkspace): Promise<void> {
+  const mySeq = ++localUiApplySeq;
+  const run = async (): Promise<void> => {
+    if (mySeq !== localUiApplySeq) return;
+    const currentWs = buildWorkspaceState();
+    if (
+      activeHistoryId.value === ws.activeHistoryId &&
+      JSON.stringify(currentWs) === JSON.stringify(ws.state)
+    ) {
+      return;
+    }
+    beginHydrating();
+    let applied = false;
+    try {
+      craftLabRef.value?.prepareHistoryResume();
+      const s = ws.state;
+      if (VALID_TABS.includes(s.active_tab)) {
+        activeTab.value = s.active_tab;
+      }
+      if (VALID_LANGS.includes(s.mod_lang)) {
+        modLang.value = s.mod_lang;
+      }
+      const nextClass =
+        resolveClassIdWithShieldMigration(
+          s.selected_class_id,
+          s.craft?.selected_base_keys,
+          itemClasses.value,
+        ) ?? selectedClassId.value;
+      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
+        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
+        : [];
+      latestCraftDraft.value = s.craft ?? null;
+      tradeFilterDraft.value = s.trade_filter ?? null;
+
+      if (nextClass !== selectedClassId.value) {
+        const prevClass = selectedClassId.value;
+        selectedClassId.value = nextClass;
+        try {
+          await refreshCatalogOnly(true);
+        } catch (err) {
+          selectedClassId.value = prevClass;
+          throw err;
+        }
+        if (mySeq !== localUiApplySeq) return;
+        lastSolve.value = null;
+        pendingTradeSearch.value = null;
+      }
+      liveClipboard.value = await reconcileRestoredClipboard(
+        s.live_clipboard ?? null,
+        catalog.value,
+      );
+      if (mySeq !== localUiApplySeq) return;
+
+      let activeHistory: CraftHistoryEntryDto | null = syncCtrl.getLocalHistoryEntryFallback(
+        ws.activeHistoryId,
+      );
+      if (!activeHistory && ws.activeHistoryId) {
+        try {
+          const fetched = await api.getHistory(ws.activeHistoryId);
+          if (mySeq !== localUiApplySeq) return;
+          syncCtrl.recordHistoryEntry(fetched);
+          const localOverride = syncCtrl.getLocalProgressOverride(fetched.id);
+          activeHistory = localOverride
+            ? {
+                ...fetched,
+                status: localOverride.status,
+                spent_ex: localOverride.spent_ex,
+                steps_completed: localOverride.steps_completed,
+                progress: localOverride.progress,
+              }
+            : fetched;
+        } catch {
+          // Non-fatal: restore craft draft even if history entry is unavailable.
+        }
+      }
+      if (mySeq !== localUiApplySeq) return;
+
+      activeHistoryId.value = ws.activeHistoryId;
+      tradeTabRef.value?.applyFilterDraft(tradeFilterDraft.value);
+      const nextCraftState: InitialCraftRestoreState = {
+        draft: s.craft ?? null,
+        activeHistory,
+        activeHistoryId: ws.activeHistoryId,
+      };
+      initialCraftState.value = nextCraftState;
+      craftLabRef.value?.applyServerSession(nextCraftState);
+      applied = true;
+    } catch (err) {
+      sessionNotice.value = formatErrorForState(err);
+    } finally {
+      if (!applied) {
+        craftLabRef.value?.clearHistoryResumeSuppression();
+      }
+      await endHydrating();
+    }
+  };
+  pendingLocalUiApply = pendingLocalUiApply.then(run, run);
+  return pendingLocalUiApply;
+}
+
 const syncCtrl = new WorkspaceSyncController({
   getWorkspaceState: buildWorkspaceState,
   onConflictDetected: (latest, message) => {
     conflictBanner.value = { latest, message };
+    syncStateTick.value += 1;
+    if (!syncCtrl.isHydrating) {
+      const conflictWs = syncCtrl.getRestoredConflictWorkspace();
+      if (conflictWs) {
+        void applyLocalWorkspaceToUi(conflictWs);
+      }
+    }
   },
   onConflictCleared: () => {
     conflictBanner.value = null;
+    syncStateTick.value += 1;
+  },
+  onLocalWorkspaceApplied: (ws) => {
+    syncStateTick.value += 1;
+    void applyLocalWorkspaceToUi(ws);
   },
   onErrorNotice: (msg) => {
-    sessionNotice.value = msg;
+    sessionNotice.value = formatErrorForState(msg);
+    syncStateTick.value += 1;
   },
   onActiveHistoryChanged: (id) => {
     activeHistoryId.value = id;
+    syncStateTick.value += 1;
   },
   onHistorySummaryUpserted: (summary) => {
     craftHistory.value = [summary, ...craftHistory.value.filter((h) => h.id !== summary.id)];
+    syncStateTick.value += 1;
   },
   onHistoryRemoved: (id) => {
     craftHistory.value = craftHistory.value.filter((h) => h.id !== id);
+    syncStateTick.value += 1;
   },
   onHistoryCleared: () => {
     craftHistory.value = [];
+    syncStateTick.value += 1;
   },
+});
+
+const hasLocalDraftForRecovery = computed(() => {
+  void syncStateTick.value;
+  return Boolean(
+    conflictBanner.value ||
+      syncCtrl.hasPendingLocalDraft ||
+      (sessionReady.value && latestCraftDraft.value !== null),
+  );
+});
+
+const recoveryBanner = computed<{
+  kind: RecoveryErrorKind;
+  message: string;
+  canRetry: boolean;
+} | null>(() => {
+  const candidates = [
+    bootError.value,
+    sessionLoadError.value,
+    walletLoadError.value,
+    sessionNotice.value,
+  ].filter((m) => m.trim().length > 0);
+  if (!candidates.length) return null;
+
+  if (candidates.some((m) => classifyErrorKind(m) === 'auth')) {
+    return {
+      kind: 'auth',
+      message: 'Сессия завершена. Откройте мультитул заново через значок в системном трее.',
+      canRetry: false,
+    };
+  }
+  if (candidates.some((m) => classifyErrorKind(m) === 'network')) {
+    return {
+      kind: 'network',
+      message: hasLocalDraftForRecovery.value
+        ? 'Связь с мультитулом потеряна. Локальный черновик сохранён — нажмите «Повторить подключение» после перезапуска приложения.'
+        : 'Связь с мультитулом потеряна. Проверьте, что приложение запущено в системном трее, и нажмите «Повторить подключение».',
+      canRetry: true,
+    };
+  }
+
+  const nonNoticeErrors = Array.from(
+    new Set(
+      [bootError.value, sessionLoadError.value, walletLoadError.value].filter(
+        (m) => m.trim().length > 0,
+      ),
+    ),
+  );
+  if (!nonNoticeErrors.length) return null;
+  return {
+    kind: 'other',
+    message: `Ошибка локального сервера: ${nonNoticeErrors.join(' · ')}`,
+    canRetry: true,
+  };
+});
+
+const visibleSessionNotice = computed(() => {
+  const msg = sessionNotice.value.trim();
+  if (!msg) return '';
+  const kind = classifyErrorKind(msg);
+  if (kind === 'auth' || kind === 'network') return '';
+  return msg;
 });
 
 function marketSignature(st: StatusResponse): string {
@@ -191,6 +508,15 @@ function applyStatus(st: StatusResponse): void {
   const marketChanged = lastMarketSig !== null && lastMarketSig !== nextSig;
   lastMarketSig = nextSig;
 
+  const nextLeague = (st.league ?? '').trim();
+  const leagueChanged =
+    lastMarketLeague !== null &&
+    nextLeague !== '' &&
+    lastMarketLeague.toLowerCase() !== nextLeague.toLowerCase();
+  if (nextLeague) {
+    lastMarketLeague = nextLeague;
+  }
+
   status.value = st;
   // Once SSE watch stream is connected, it is the strictly ordered source of truth for background flags.
   if (!sseConnected.value || !sseBgSynced.value) {
@@ -201,6 +527,27 @@ function applyStatus(st: StatusResponse): void {
   }
   injectGameFonts(st.font_files);
   injectGameUiAssets(st.ui_assets, `${st.snapshot_id}-${st.counts.ui_textures}`);
+
+  if (leagueChanged) {
+    lastSolve.value = null;
+    pendingTradeSearch.value = null;
+    const filtered = filterOffersForLeague(customEntryOffers.value, nextLeague, true);
+    if (filtered.length !== customEntryOffers.value.length) {
+      customEntryOffers.value = filtered;
+      if (syncCtrl.isLoaded && !syncCtrl.isConflictPaused) {
+        syncCtrl.scheduleWorkspaceSave(true);
+      }
+    }
+  } else if (nextLeague) {
+    const filtered = filterOffersForLeague(customEntryOffers.value, nextLeague, false);
+    if (filtered.length !== customEntryOffers.value.length) {
+      customEntryOffers.value = filtered;
+      if (syncCtrl.isLoaded && !syncCtrl.isConflictPaused) {
+        syncCtrl.scheduleWorkspaceSave(true);
+      }
+    }
+  }
+
   if (marketChanged) {
     marketRevision.value += 1;
   }
@@ -213,7 +560,7 @@ async function loadWallet(): Promise<void> {
     walletLoaded.value = true;
     walletLoadError.value = '';
   } catch (err) {
-    walletLoadError.value = err instanceof Error ? err.message : String(err);
+    walletLoadError.value = formatErrorForState(err);
   }
 }
 
@@ -242,6 +589,10 @@ async function loadMarketLeagues(): Promise<void> {
   try {
     const res = await api.getMarketLeagues();
     marketLeagues.value = res.leagues;
+    const resolved = (res.current_league || res.default_league || '').trim();
+    if (resolved) {
+      marketCurrentLeague.value = resolved;
+    }
   } catch {
     // Non-fatal: SettingsTab still supports "Auto" and saved league value.
   }
@@ -267,190 +618,160 @@ async function reconcileRestoredClipboard(
 async function bootApp(): Promise<void> {
   bootError.value = '';
   sessionLoadError.value = '';
+  beginHydrating();
+  try {
+    // Replay any compact unacknowledged op captured right before F5 before reading session.
+    const replay = await replayPendingSyncOpOnBoot();
+    if (replay.warning) {
+      sessionNotice.value = replay.warning;
+    }
 
-  // Replay any compact unacknowledged op captured right before F5 before reading session.
-  const replay = await replayPendingSyncOpOnBoot();
-  if (replay.warning) {
-    sessionNotice.value = replay.warning;
-  }
+    const [sessionResult, statusResult, classesResult] = await Promise.allSettled([
+      api.getSession(),
+      api.getStatus(),
+      api.getItemClasses(),
+    ]);
 
-  const [sessionResult, statusResult, classesResult] = await Promise.allSettled([
-    api.getSession(),
-    api.getStatus(),
-    api.getItemClasses(),
-  ]);
+    if (classesResult.status === 'fulfilled') {
+      itemClasses.value = classesResult.value;
+    } else {
+      bootError.value = formatErrorForState(classesResult.reason);
+    }
 
-  if (classesResult.status === 'fulfilled') {
-    itemClasses.value = classesResult.value;
-  } else {
-    bootError.value =
-      classesResult.reason instanceof Error
-        ? classesResult.reason.message
-        : String(classesResult.reason);
-  }
+    if (statusResult.status !== 'fulfilled' && !bootError.value) {
+      bootError.value = formatErrorForState(statusResult.reason);
+    }
 
-  if (statusResult.status !== 'fulfilled' && !bootError.value) {
-    bootError.value =
-      statusResult.reason instanceof Error
-        ? statusResult.reason.message
-        : String(statusResult.reason);
-  }
+    let restoredClipboard: ClipboardMatchResponse | null = null;
 
-  function resolveClassIdWithShieldMigration(
-    rawClassId: string | undefined,
-    baseKeys: readonly string[] | undefined,
-    classes: readonly ItemClassSummaryDto[],
-  ): string | undefined {
-    if (!rawClassId || !classes.length) return undefined;
-    if (classes.some((c) => c.id === rawClassId)) return rawClassId;
-    if (rawClassId === 'Shield') {
-      for (const key of baseKeys ?? []) {
-        const low = key.toLowerCase();
-        if (low.includes('shieldstrdex') || low.includes('targe')) {
-          const c = classes.find((x) => x.id === 'Targe');
-          if (c) return c.id;
-        } else if (low.includes('shieldstrint') || low.includes('crest')) {
-          const c = classes.find((x) => x.id === 'CrestShield');
-          if (c) return c.id;
-        } else if (low.includes('shielddex') || low.includes('buckler')) {
-          const c = classes.find((x) => x.id === 'Buckler');
-          if (c) return c.id;
-        } else if (low.includes('shieldstr') || low.includes('tower')) {
-          const c = classes.find((x) => x.id === 'TowerShield');
-          if (c) return c.id;
+    if (sessionResult.status === 'fulfilled') {
+      const session = sessionResult.value;
+      syncCtrl.hydrateFromServer(session, !replay.failedTransient, replay);
+      const conflictWs = syncCtrl.getRestoredConflictWorkspace();
+      const effectiveState = conflictWs?.state ?? (session.exists ? session.state : null);
+      const effectiveActiveHistoryId = conflictWs
+        ? conflictWs.activeHistoryId
+        : (session.active_history_id ?? null);
+
+      let effectiveActiveHistory: CraftHistoryEntryDto | null =
+        session.active_history && session.active_history.id === effectiveActiveHistoryId
+          ? session.active_history
+          : syncCtrl.getLocalHistoryEntryFallback(effectiveActiveHistoryId);
+      if (effectiveActiveHistory) {
+        const localOverride = syncCtrl.getLocalProgressOverride(effectiveActiveHistory.id);
+        if (localOverride) {
+          effectiveActiveHistory = {
+            ...effectiveActiveHistory,
+            status: localOverride.status,
+            spent_ex: localOverride.spent_ex,
+            steps_completed: localOverride.steps_completed,
+            progress: localOverride.progress,
+          };
         }
       }
-      return classes.find((x) => x.id === 'TowerShield')?.id;
-    }
-    return undefined;
-  }
 
-  let restoredClipboard: ClipboardMatchResponse | null = null;
-
-  if (sessionResult.status === 'fulfilled') {
-    const session = sessionResult.value;
-    syncCtrl.hydrateFromServer(session, !replay.failedTransient);
-    const conflictWs = syncCtrl.getRestoredConflictWorkspace();
-    const effectiveState = conflictWs?.state ?? (session.exists ? session.state : null);
-    const effectiveActiveHistoryId = conflictWs
-      ? conflictWs.activeHistoryId
-      : (session.active_history_id ?? null);
-
-    let effectiveActiveHistory: CraftHistoryEntryDto | null =
-      session.active_history && session.active_history.id === effectiveActiveHistoryId
-        ? session.active_history
-        : syncCtrl.getLocalHistoryEntryFallback(effectiveActiveHistoryId);
-    if (effectiveActiveHistory) {
-      const localOverride = syncCtrl.getLocalProgressOverride(effectiveActiveHistory.id);
-      if (localOverride) {
-        effectiveActiveHistory = {
-          ...effectiveActiveHistory,
-          status: localOverride.status,
-          spent_ex: localOverride.spent_ex,
-          steps_completed: localOverride.steps_completed,
-          progress: localOverride.progress,
-        };
-      }
-    }
-
-    if (effectiveState) {
-      const s = effectiveState;
-      if (VALID_TABS.includes(s.active_tab)) {
-        activeTab.value = s.active_tab;
-      }
-      if (VALID_LANGS.includes(s.mod_lang)) {
-        modLang.value = s.mod_lang;
-      }
-      const resolvedSavedClass = resolveClassIdWithShieldMigration(
-        s.selected_class_id,
-        s.craft?.selected_base_keys,
-        itemClasses.value,
-      );
-      if (resolvedSavedClass) {
-        selectedClassId.value = resolvedSavedClass;
-      }
-      if (Array.isArray(s.custom_entry_offers)) {
-        customEntryOffers.value = s.custom_entry_offers;
-      }
-      if (s.trade_filter) {
-        tradeFilterDraft.value = s.trade_filter;
-      }
-      if (s.live_clipboard) {
-        restoredClipboard = s.live_clipboard;
-      }
-      latestCraftDraft.value = s.craft ?? null;
-      if (s.craft || effectiveActiveHistory) {
+      if (effectiveState) {
+        const s = effectiveState;
+        if (VALID_TABS.includes(s.active_tab)) {
+          activeTab.value = s.active_tab;
+        }
+        if (VALID_LANGS.includes(s.mod_lang)) {
+          modLang.value = s.mod_lang;
+        }
+        const resolvedSavedClass = resolveClassIdWithShieldMigration(
+          s.selected_class_id,
+          s.craft?.selected_base_keys,
+          itemClasses.value,
+        );
+        if (resolvedSavedClass) {
+          selectedClassId.value = resolvedSavedClass;
+        }
+        if (Array.isArray(s.custom_entry_offers)) {
+          const bootLeague =
+            statusResult.status === 'fulfilled'
+              ? (statusResult.value.league ?? '').trim()
+              : resolveActiveLeague();
+          customEntryOffers.value = filterOffersForLeague(s.custom_entry_offers, bootLeague, false);
+        }
+        if (s.trade_filter) {
+          tradeFilterDraft.value = s.trade_filter;
+        }
+        if (s.live_clipboard) {
+          restoredClipboard = s.live_clipboard;
+        }
+        latestCraftDraft.value = s.craft ?? null;
+        if (s.craft || effectiveActiveHistory) {
+          initialCraftState.value = {
+            draft: s.craft ?? null,
+            activeHistory: effectiveActiveHistory,
+            activeHistoryId: effectiveActiveHistoryId,
+          };
+        }
+      } else if (effectiveActiveHistory) {
         initialCraftState.value = {
-          draft: s.craft ?? null,
+          draft: effectiveActiveHistory.plan?.goal_draft ?? null,
           activeHistory: effectiveActiveHistory,
           activeHistoryId: effectiveActiveHistoryId,
         };
       }
-    } else if (effectiveActiveHistory) {
-      initialCraftState.value = {
-        draft: effectiveActiveHistory.plan?.goal_draft ?? null,
-        activeHistory: effectiveActiveHistory,
-        activeHistoryId: effectiveActiveHistoryId,
-      };
-    }
-  } else {
-    syncCtrl.markLoadFailed();
-    sessionLoadError.value =
-      sessionResult.reason instanceof Error
-        ? sessionResult.reason.message
-        : String(sessionResult.reason);
-  }
-
-  if (
-    itemClasses.value.length &&
-    !itemClasses.value.some((c) => c.id === selectedClassId.value)
-  ) {
-    const migratedShield = resolveClassIdWithShieldMigration(
-      selectedClassId.value,
-      initialCraftState.value?.draft?.selected_base_keys ?? latestCraftDraft.value?.selected_base_keys,
-      itemClasses.value,
-    );
-    selectedClassId.value = migratedShield ?? itemClasses.value[0].id;
-  }
-
-  const seq = ++catalogSeq;
-  const [catResult] = await Promise.allSettled([
-    api.getItemCatalog(selectedClassId.value),
-    loadWallet(),
-    loadGoals(),
-    loadHistory(),
-    loadSettings(),
-    loadMarketLeagues(),
-  ]);
-
-  if (seq === catalogSeq) {
-    if (catResult.status === 'fulfilled') {
-      catalog.value = catResult.value;
-      if (restoredClipboard) {
-        liveClipboard.value = await reconcileRestoredClipboard(restoredClipboard, catResult.value);
-      }
     } else {
-      if (restoredClipboard) {
-        liveClipboard.value = {
-          ...restoredClipboard,
-          can_use_as_start: false,
-          block_reason:
-            restoredClipboard.block_reason ||
-            'Каталог не загружен — невозможно проверить сохранённый предмет из буфера.',
-        };
-      }
-      if (!bootError.value) {
-        bootError.value =
-          catResult.reason instanceof Error ? catResult.reason.message : String(catResult.reason);
-      }
+      syncCtrl.markLoadFailed();
+      sessionLoadError.value = formatErrorForState(sessionResult.reason);
     }
-    if (statusResult.status === 'fulfilled') {
-      applyStatus(statusResult.value);
-    }
-  }
 
-  sessionReady.value = true;
-  connectEvents();
+    if (
+      itemClasses.value.length &&
+      !itemClasses.value.some((c) => c.id === selectedClassId.value)
+    ) {
+      const migratedShield = resolveClassIdWithShieldMigration(
+        selectedClassId.value,
+        initialCraftState.value?.draft?.selected_base_keys ?? latestCraftDraft.value?.selected_base_keys,
+        itemClasses.value,
+      );
+      selectedClassId.value = migratedShield ?? itemClasses.value[0].id;
+    }
+
+    const seq = ++catalogSeq;
+    const [catResult] = await Promise.allSettled([
+      api.getItemCatalog(selectedClassId.value),
+      loadWallet(),
+      loadGoals(),
+      loadHistory(),
+      loadSettings(),
+      loadMarketLeagues(),
+    ]);
+
+    if (seq === catalogSeq) {
+      if (catResult.status === 'fulfilled') {
+        catalog.value = catResult.value;
+        if (restoredClipboard) {
+          liveClipboard.value = await reconcileRestoredClipboard(restoredClipboard, catResult.value);
+        }
+      } else {
+        if (restoredClipboard) {
+          liveClipboard.value = {
+            ...restoredClipboard,
+            can_use_as_start: false,
+            block_reason:
+              restoredClipboard.block_reason ||
+              'Каталог не загружен — невозможно проверить сохранённый предмет из буфера.',
+          };
+        }
+        if (!bootError.value) {
+          bootError.value = formatErrorForState(catResult.reason);
+        }
+      }
+      if (statusResult.status === 'fulfilled') {
+        applyStatus(statusResult.value);
+      }
+    }
+
+    sessionReady.value = true;
+    connectEvents();
+  } finally {
+    // Allow child `watch(sessionReady)` and downstream filter/draft watchers to flush before unlocking dirty tracking.
+    await endHydrating();
+  }
 }
 
 async function refreshCatalogOnly(propagateError = false): Promise<void> {
@@ -530,13 +851,63 @@ const pendingClipboardSwitchLabel = computed(() => {
   return itemName ? `${className}: ${itemName}` : className;
 });
 
+async function retryConnection(): Promise<void> {
+  if (reconnecting.value) return;
+  reconnecting.value = true;
+  try {
+    if (!syncCtrl.isLoaded || !status.value || !catalog.value) {
+      await bootApp();
+      if (!bootError.value && !sessionLoadError.value && !walletLoadError.value) {
+        if (classifyErrorKind(sessionNotice.value) === 'network') {
+          sessionNotice.value = '';
+        }
+      }
+      return;
+    }
+
+    const protectCatalogReload = syncCtrl.isConflictPaused || syncCtrl.hasPendingLocalDraft;
+    if (protectCatalogReload) {
+      beginHydrating();
+    }
+    try {
+      await refreshCatalogOnly(true);
+    } finally {
+      if (protectCatalogReload) {
+        await endHydrating();
+      }
+    }
+    bootError.value = '';
+    if (classifyErrorKind(sessionNotice.value) === 'network') {
+      sessionNotice.value = '';
+    }
+    const tasks: Array<Promise<unknown>> = [
+      loadSettings(),
+      syncCtrl.retryPendingSync().then(() => loadHistory()),
+    ];
+    if (!walletLoaded.value || walletLoadError.value) {
+      tasks.push(loadWallet());
+    }
+    if (!marketLeagues.value.length) {
+      tasks.push(loadMarketLeagues());
+    }
+    await Promise.allSettled(tasks);
+    if (!sseConnected.value) {
+      connectEvents();
+    }
+  } catch (err) {
+    bootError.value = formatErrorForState(err);
+  } finally {
+    reconnecting.value = false;
+    syncStateTick.value += 1;
+  }
+}
+
 async function confirmPendingClipboardSwitch(): Promise<void> {
   const pending = pendingClipboardSwitch.value;
   if (!pending) return;
   pendingClipboardSwitch.value = null;
-  liveClipboard.value = pending.payload;
-  clipboardCaptureSeq.value += 1;
-  await handleSelectClass(pending.targetClassId, true);
+  const switched = await handleSelectClass(pending.targetClassId, true, pending.payload);
+  if (!switched) return;
   await nextTick();
   craftLabRef.value?.openClipboardSource?.();
   setActiveTab('craft');
@@ -546,18 +917,45 @@ function dismissPendingClipboardSwitch(): void {
   pendingClipboardSwitch.value = null;
 }
 
-async function handleSelectClass(classId: string, preserveClipboard = false): Promise<void> {
-  if (!classId || classId === selectedClassId.value) return;
-  pendingClipboardSwitch.value = null;
-  selectedClassId.value = classId;
-  lastSolve.value = null;
-  customEntryOffers.value = [];
-  pendingTradeSearch.value = null;
-  if (!preserveClipboard) {
-    liveClipboard.value = null;
+async function handleSelectClass(
+  classId: string,
+  preserveClipboard = false,
+  incomingClipboard?: ClipboardMatchResponse | null,
+): Promise<boolean> {
+  if (!classId || classId === selectedClassId.value) return true;
+  const seq = ++catalogSeq;
+  try {
+    const cat = await api.getItemCatalog(classId);
+    if (seq !== catalogSeq) return false;
+    pendingClipboardSwitch.value = null;
+    selectedClassId.value = classId;
+    catalog.value = cat;
+    lastSolve.value = null;
+    customEntryOffers.value = [];
+    pendingTradeSearch.value = null;
+    if (incomingClipboard !== undefined) {
+      liveClipboard.value = incomingClipboard
+        ? revalidatePersistedClipboard(incomingClipboard, cat)
+        : null;
+      if (incomingClipboard) {
+        clipboardCaptureSeq.value += 1;
+      }
+    } else if (!preserveClipboard) {
+      liveClipboard.value = null;
+    } else if (liveClipboard.value) {
+      liveClipboard.value = revalidatePersistedClipboard(liveClipboard.value, cat);
+    }
+    bootError.value = '';
+    if (classifyErrorKind(sessionNotice.value) === 'network') {
+      sessionNotice.value = '';
+    }
+    syncCtrl.detachActiveHistory(true);
+    return true;
+  } catch (err) {
+    if (seq !== catalogSeq) return false;
+    sessionNotice.value = formatErrorForState(err);
+    return false;
   }
-  syncCtrl.detachActiveHistory(true);
-  await refreshCatalogOnly();
 }
 
 async function refreshGoals(): Promise<void> {
@@ -573,14 +971,43 @@ function connectEvents(): void {
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
   es.onopen = () => {
     sseConnected.value = true;
-    // Reconcile status/catalog/settings on reconnects so no background event is missed while disconnected.
+    // Reconcile status/catalog/settings/leagues/sync on reconnects so no event or write is lost.
     if (sseOpenedOnce) {
-      void refreshCatalogOnly();
+      const protectCatalogReload = syncCtrl.isConflictPaused || syncCtrl.hasPendingLocalDraft;
+      if (protectCatalogReload) {
+        beginHydrating();
+      }
+      void refreshCatalogOnly(true)
+        .then(() => {
+          bootError.value = '';
+          if (classifyErrorKind(sessionNotice.value) === 'network') {
+            sessionNotice.value = '';
+          }
+        })
+        .catch(() => {
+          // Next retry or reconnect will recover.
+        })
+        .finally(async () => {
+          if (protectCatalogReload) {
+            await endHydrating();
+          }
+          if (syncCtrl.isLoaded) {
+            void syncCtrl.retryPendingSync();
+          }
+        });
       void loadSettings();
+      if (!marketLeagues.value.length) {
+        void loadMarketLeagues();
+      }
+      if (!walletLoaded.value || walletLoadError.value) {
+        void loadWallet();
+      }
     }
     sseOpenedOnce = true;
   };
-  es.onerror = () => {
+  es.onerror = (ev) => {
+    // Named server-sent `event: error` frames also dispatch on `onerror` as MessageEvent with `.data`.
+    if (typeof (ev as MessageEvent).data === 'string') return;
     sseConnected.value = false;
     sseBgSynced.value = false;
   };
@@ -590,14 +1017,19 @@ function connectEvents(): void {
       if (msg.payload) {
         const det = msg.payload.detected_item_class;
         if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
-          if (craftLabRef.value?.hasProtectedManualStartItem()) {
-            // Protect manual starting-base builder from passive cross-class Ctrl+C wipe.
-            pendingClipboardSwitch.value = { payload: msg.payload, targetClassId: det };
+          const protectReason =
+            craftLabRef.value?.getClipboardProtectionReason?.() ??
+            (craftLabRef.value?.hasProtectedManualStartItem?.() ? 'manual' : null);
+          if (protectReason) {
+            // Protect active Craft Master session or manual starting-base builder from passive cross-class Ctrl+C wipe.
+            pendingClipboardSwitch.value = {
+              payload: msg.payload,
+              targetClassId: det,
+              reason: protectReason,
+            };
           } else {
             pendingClipboardSwitch.value = null;
-            liveClipboard.value = msg.payload;
-            clipboardCaptureSeq.value += 1;
-            void handleSelectClass(det, true);
+            void handleSelectClass(det, true, msg.payload);
           }
         } else {
           pendingClipboardSwitch.value = null;
@@ -637,6 +1069,9 @@ function connectEvents(): void {
     }
   });
   es.addEventListener('dump_updated', () => {
+    if (sseErrorBanner.value?.source === 'tray_dump') {
+      sseErrorBanner.value = null;
+    }
     void refreshCatalogOnly();
   });
   es.addEventListener('market_updated', () => {
@@ -672,6 +1107,40 @@ function connectEvents(): void {
       // ignore malformed SSE frame
     }
   });
+  es.addEventListener('update_status_changed', (ev) => {
+    try {
+      const raw = JSON.parse((ev as MessageEvent).data) as
+        | { payload?: UpdateStatus }
+        | UpdateStatus;
+      const payload =
+        raw && typeof raw === 'object' && 'payload' in raw && raw.payload
+          ? raw.payload
+          : (raw as UpdateStatus);
+      if (payload && typeof payload.current_version === 'string') {
+        applySseUpdateStatus(payload);
+      }
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
+  es.addEventListener('error', (ev) => {
+    const data = (ev as MessageEvent).data;
+    if (typeof data !== 'string' || !data.trim()) return;
+    try {
+      const raw = JSON.parse(data) as {
+        payload?: { source?: string; message?: string };
+        source?: string;
+        message?: string;
+      };
+      const payload = raw && typeof raw === 'object' && raw.payload ? raw.payload : raw;
+      const message = typeof payload?.message === 'string' ? payload.message.trim() : '';
+      if (!message) return;
+      const source = typeof payload?.source === 'string' ? payload.source : '';
+      sseErrorBanner.value = { source, message };
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
   es.addEventListener('solve_progress', (ev) => {
     try {
       const raw = JSON.parse((ev as MessageEvent).data) as
@@ -699,14 +1168,24 @@ async function handleLeagueSynced(): Promise<void> {
   await refreshCatalogOnly();
 }
 
-async function handleSettingsLeagueChanged(league: string): Promise<void> {
-  const trimmed = league.trim();
-  if (trimmed && trimmed === status.value?.league) return;
-  try {
-    await api.syncMarket(trimmed);
-    await refreshCatalogOnly();
-  } catch {
-    // Non-fatal: league preference is already persisted in SQLite.
+function handleSettingsLeagueChanged(nextLeague?: string): void {
+  const explicitNext = (nextLeague ?? '').trim();
+  const current = resolveActiveLeague();
+  if (explicitNext && current && explicitNext.toLowerCase() !== current.toLowerCase()) {
+    lastSolve.value = null;
+    pendingTradeSearch.value = null;
+    const filtered = filterOffersForLeague(customEntryOffers.value, explicitNext, true);
+    if (filtered.length !== customEntryOffers.value.length) {
+      customEntryOffers.value = filtered;
+      if (syncCtrl.isLoaded && !syncCtrl.isConflictPaused) {
+        syncCtrl.scheduleWorkspaceSave(true);
+      }
+    }
+  }
+  // Backend `after_settings_persisted` runs market sync and broadcasts SSE `market_updated` once;
+  // only refresh status/catalog directly if SSE is currently disconnected.
+  if (!sseConnected.value) {
+    void refreshCatalogOnly();
   }
 }
 
@@ -730,20 +1209,30 @@ function handleCatalogResetState(persist = true): void {
 
 function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
   pendingClipboardSwitch.value = null;
-  liveClipboard.value = parsed;
-  clipboardCaptureSeq.value += 1;
   const det = parsed.detected_item_class;
   if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
-    void handleSelectClass(det, true);
+    void handleSelectClass(det, true, parsed);
   } else {
+    liveClipboard.value = parsed;
+    clipboardCaptureSeq.value += 1;
     syncCtrl.scheduleWorkspaceSave(true);
   }
 }
 
 function handleApplyOfferPrice(offer: CustomEntryOfferInput): void {
+  const activeLeague = resolveActiveLeague();
+  const offerLeague = typeof offer.league === 'string' ? offer.league.trim() : '';
+  if (activeLeague && offerLeague && offerLeague.toLowerCase() !== activeLeague.toLowerCase()) {
+    sessionNotice.value = `Лот из лиги «${offerLeague}» не подходит для активной лиги «${activeLeague}». Переключите лигу в Настройках или выберите лот из «${activeLeague}».`;
+    return;
+  }
+  const normalizedOffer: CustomEntryOfferInput =
+    !offerLeague && activeLeague ? { ...offer, league: activeLeague } : offer;
   customEntryOffers.value = [
-    ...customEntryOffers.value.filter((o) => o.id !== offer.id),
-    offer,
+    ...filterOffersForLeague(customEntryOffers.value, activeLeague, false).filter(
+      (o) => o.id !== normalizedOffer.id,
+    ),
+    normalizedOffer,
   ];
   customOffersVersion.value += 1;
   setActiveTab('craft');
@@ -774,11 +1263,13 @@ function handleHotkeyUpdated(res: HotkeySettingsResponse): void {
 
 function handleCraftDraftChanged(draft: CraftEditorDraft, immediate = false): void {
   latestCraftDraft.value = draft;
+  if (!sessionReady.value || syncCtrl.isHydrating) return;
   syncCtrl.scheduleWorkspaceSave(immediate);
 }
 
 function handleTradeFilterDraftChanged(draft: TradeFilterDraft): void {
   tradeFilterDraft.value = draft;
+  if (!sessionReady.value || syncCtrl.isHydrating) return;
   syncCtrl.scheduleWorkspaceSave(false);
 }
 
@@ -810,6 +1301,9 @@ function handleHistoryResumed(historyId: string | null, draft: CraftEditorDraft)
 async function handleConflictReloadFromServer(): Promise<void> {
   if (resolvingConflict.value) return;
   resolvingConflict.value = true;
+  localUiApplySeq += 1;
+  beginHydrating();
+  let appliedSession = false;
   try {
     const session = await api.getSession();
     craftLabRef.value?.prepareHistoryResume();
@@ -825,42 +1319,29 @@ async function handleConflictReloadFromServer(): Promise<void> {
       if (VALID_LANGS.includes(s.mod_lang)) {
         modLang.value = s.mod_lang;
       }
-      const resolveRestoredShield = (): string | undefined => {
-        if (!s.selected_class_id) return undefined;
-        if (itemClasses.value.some((c) => c.id === s.selected_class_id)) {
-          return s.selected_class_id;
-        }
-        if (s.selected_class_id === 'Shield') {
-          for (const key of s.craft?.selected_base_keys ?? []) {
-            const low = key.toLowerCase();
-            if (low.includes('shieldstrdex') || low.includes('targe')) {
-              const c = itemClasses.value.find((x) => x.id === 'Targe');
-              if (c) return c.id;
-            } else if (low.includes('shieldstrint') || low.includes('crest')) {
-              const c = itemClasses.value.find((x) => x.id === 'CrestShield');
-              if (c) return c.id;
-            } else if (low.includes('shielddex') || low.includes('buckler')) {
-              const c = itemClasses.value.find((x) => x.id === 'Buckler');
-              if (c) return c.id;
-            } else if (low.includes('shieldstr') || low.includes('tower')) {
-              const c = itemClasses.value.find((x) => x.id === 'TowerShield');
-              if (c) return c.id;
-            }
-          }
-          return itemClasses.value.find((x) => x.id === 'TowerShield')?.id;
-        }
-        return undefined;
-      };
-      const nextClass = resolveRestoredShield() ?? selectedClassId.value;
-      customEntryOffers.value = Array.isArray(s.custom_entry_offers) ? s.custom_entry_offers : [];
+      const nextClass =
+        resolveClassIdWithShieldMigration(
+          s.selected_class_id,
+          s.craft?.selected_base_keys,
+          itemClasses.value,
+        ) ?? selectedClassId.value;
+      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
+        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
+        : [];
       latestCraftDraft.value = s.craft ?? null;
       tradeFilterDraft.value = s.trade_filter ?? null;
 
       if (nextClass !== selectedClassId.value) {
+        const prevClass = selectedClassId.value;
         selectedClassId.value = nextClass;
+        try {
+          await refreshCatalogOnly(true);
+        } catch (err) {
+          selectedClassId.value = prevClass;
+          throw err;
+        }
         lastSolve.value = null;
         pendingTradeSearch.value = null;
-        await refreshCatalogOnly(true);
       }
       liveClipboard.value = await reconcileRestoredClipboard(
         s.live_clipboard ?? null,
@@ -875,6 +1356,7 @@ async function handleConflictReloadFromServer(): Promise<void> {
       };
       initialCraftState.value = nextCraftState;
       craftLabRef.value?.applyServerSession(nextCraftState);
+      appliedSession = true;
     } else {
       lastSolve.value = null;
       customEntryOffers.value = [];
@@ -887,6 +1369,7 @@ async function handleConflictReloadFromServer(): Promise<void> {
         activeHistory: null,
         activeHistoryId: null,
       });
+      appliedSession = true;
     }
 
     void loadHistory();
@@ -894,6 +1377,10 @@ async function handleConflictReloadFromServer(): Promise<void> {
     craftLabRef.value?.cancelInFlight();
     sessionNotice.value = err instanceof Error ? err.message : String(err);
   } finally {
+    if (!appliedSession) {
+      craftLabRef.value?.clearHistoryResumeSuppression();
+    }
+    await endHydrating();
     resolvingConflict.value = false;
   }
 }
@@ -902,7 +1389,11 @@ async function handleConflictKeepLocal(): Promise<void> {
   if (resolvingConflict.value) return;
   resolvingConflict.value = true;
   try {
-    await syncCtrl.resolveConflictKeepLocal();
+    await pendingLocalUiApply;
+    const saved = await syncCtrl.resolveConflictKeepLocal();
+    if (saved) {
+      await pendingLocalUiApply;
+    }
   } finally {
     resolvingConflict.value = false;
   }
@@ -912,6 +1403,7 @@ async function handleResumeHistory(summary: CraftHistorySummary): Promise<void> 
   const mySeq = ++resumeSeq;
   historyError.value = '';
   resumingHistoryId.value = summary.id;
+  let appliedResume = false;
   try {
     craftLabRef.value?.flushPendingProgress();
     await syncCtrl.flushHistory(summary.id);
@@ -939,20 +1431,30 @@ async function handleResumeHistory(summary: CraftHistorySummary): Promise<void> 
         ? entry.item_class
         : selectedClassId.value;
     if (targetClass !== selectedClassId.value) {
+      const prevClass = selectedClassId.value;
       selectedClassId.value = targetClass;
+      try {
+        await refreshCatalogOnly(true);
+      } catch (err) {
+        selectedClassId.value = prevClass;
+        throw err;
+      }
+      if (mySeq !== resumeSeq) return;
       lastSolve.value = null;
       pendingTradeSearch.value = null;
-      await refreshCatalogOnly(true);
-      if (mySeq !== resumeSeq) return;
     }
 
     craftLabRef.value?.applyPreparedHistoryResume(entry);
+    appliedResume = true;
     activeTab.value = 'craft';
   } catch (err) {
     if (mySeq !== resumeSeq) return;
     historyError.value = err instanceof Error ? err.message : String(err);
   } finally {
     if (mySeq === resumeSeq) {
+      if (!appliedResume) {
+        craftLabRef.value?.clearHistoryResumeSuppression();
+      }
       resumingHistoryId.value = null;
     }
   }
@@ -971,6 +1473,11 @@ async function handleClearHistory(): Promise<void> {
 function handlePageHide(): void {
   craftLabRef.value?.flushPendingProgress();
   syncCtrl.flushOnPageHide();
+}
+
+function sseErrorSourceLabel(source: string): string {
+  if (source === 'tray_dump') return 'Ошибка обновления базы игры';
+  return 'Ошибка фоновой операции';
 }
 
 function fmtInt(n: number): string {
@@ -999,61 +1506,92 @@ onUnmounted(() => {
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <svg class="brand-crest" viewBox="0 0 32 32" aria-hidden="true">
-          <polygon points="16,2 30,16 16,30 2,16" fill="#14110e" stroke="#e4c580" stroke-width="2" />
-          <polygon points="16,6 26,16 16,26 6,16" fill="none" stroke="#785c36" stroke-width="1.2" />
-          <circle cx="16" cy="16" r="5" fill="#9c2c2c" stroke="#e4c580" stroke-width="1.2" />
-        </svg>
-        <h1>POE 2 CRAFT</h1>
+        <img class="brand-crest" src="/brand-icon.png" alt="" aria-hidden="true" />
+        <h1>HINEKORA</h1>
+        <AppVersion
+          :version="currentVersion"
+          :update-available="updateStatus.update_available"
+          :latest-version="updateStatus.latest_version"
+        />
       </div>
 
       <nav class="topbar-nav" role="tablist" aria-label="Разделы приложения">
         <button
+          :ref="(el) => setMainTabBtnRef(0, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'craft'"
+          :tabindex="activeTab === 'craft' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'craft' }"
           @click="setActiveTab('craft')"
+          @keydown="onMainTabKeyDown($event, 0)"
         >
           Кузница
         </button>
         <button
+          :ref="(el) => setMainTabBtnRef(1, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'history'"
+          :tabindex="activeTab === 'history' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'history' }"
           @click="setActiveTab('history')"
+          @keydown="onMainTabKeyDown($event, 1)"
         >
           История
           <span v-if="craftHistory.length" class="tab-count-pill mono">{{ craftHistory.length }}</span>
         </button>
         <button
+          :ref="(el) => setMainTabBtnRef(2, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'trade'"
+          :tabindex="activeTab === 'trade' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'trade' }"
           @click="setActiveTab('trade')"
+          @keydown="onMainTabKeyDown($event, 2)"
         >
-          Рынок (Trade2)
+          Рынок
         </button>
         <button
+          :ref="(el) => setMainTabBtnRef(3, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'wallet'"
+          :tabindex="activeTab === 'wallet' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'wallet' }"
           @click="setActiveTab('wallet')"
+          @keydown="onMainTabKeyDown($event, 3)"
         >
           Кошелёк
         </button>
         <button
+          :ref="(el) => setMainTabBtnRef(4, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'data'"
+          :tabindex="activeTab === 'data' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'data' }"
           @click="setActiveTab('data')"
+          @keydown="onMainTabKeyDown($event, 4)"
         >
           База и Веса
         </button>
         <button
+          :ref="(el) => setMainTabBtnRef(5, el)"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === 'settings'"
+          :tabindex="activeTab === 'settings' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'settings' }"
           @click="setActiveTab('settings')"
+          @keydown="onMainTabKeyDown($event, 5)"
         >
           Настройки
         </button>
@@ -1067,9 +1605,18 @@ onUnmounted(() => {
         <span
           class="pill"
           :class="{ live: sseConnected }"
-          :title="sseConnected ? 'Копайлот активен (SSE)' : 'Ожидание подключения SSE'"
+          :title="
+            sseConnected
+              ? 'Связь с мультитулом активна (автообновление и перехват Ctrl+C)'
+              : 'Нет связи с локальным сервером — ожидание переподключения'
+          "
         >
-          {{ sseConnected ? '● Копайлот' : '○ SSE' }}
+          <span
+            class="status-dot"
+            :class="sseConnected ? 'status-dot--ok' : 'status-dot--warn'"
+            aria-hidden="true"
+          />
+          {{ sseConnected ? 'Онлайн' : 'Офлайн' }}
         </span>
         <span v-if="status" class="pill">
           <strong>{{ status.league }}</strong> · 1 Div =
@@ -1078,14 +1625,14 @@ onUnmounted(() => {
         <span
           v-if="status"
           class="pill"
-          :title="status.source === 'steam_bundles2' ? 'Активный Steam-дамп Bundles2' : 'Встроенный fallback-каталог'"
+          :title="status.source === 'steam_bundles2' ? 'Активный Steam-дамп Bundles2' : 'Встроенный резервный каталог и цены'"
         >
           <span
             class="status-dot"
             :class="status.source === 'steam_bundles2' ? 'status-dot--ok' : 'status-dot--warn'"
             aria-hidden="true"
           />
-          <strong>{{ status.source === 'steam_bundles2' ? 'Steam Live' : 'Fallback' }}</strong>
+          <strong>{{ status.source === 'steam_bundles2' ? 'База Steam' : 'Резервная база' }}</strong>
         </span>
         <div class="lang-toggle" title="Язык названий модов и валюты">
           <button type="button" :class="{ active: modLang === 'ru' }" @click="setModLang('ru')">RU</button>
@@ -1097,25 +1644,49 @@ onUnmounted(() => {
 
     <div
       v-if="
-        bootError ||
-        sessionLoadError ||
-        walletLoadError ||
+        recoveryBanner ||
+        sseErrorBanner ||
         conflictBanner ||
         pendingClipboardSwitch ||
-        sessionNotice
+        visibleSessionNotice
       "
       class="app-alerts-strip"
     >
-      <div v-if="bootError" class="alert alert-error">
-        Ошибка подключения к локальному серверу: {{ bootError }}
+      <div
+        v-if="recoveryBanner"
+        class="alert alert-error row-between"
+        role="alert"
+        style="gap: 10px; flex-wrap: wrap"
+      >
+        <span>{{ recoveryBanner.message }}</span>
+        <button
+          v-if="recoveryBanner.canRetry"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="reconnecting"
+          @click="retryConnection"
+        >
+          {{ reconnecting ? 'Подключаемся…' : 'Повторить подключение' }}
+        </button>
       </div>
-      <div v-if="sessionLoadError" class="alert alert-error">
-        Не удалось загрузить сессию из SQLite (автосохранение заблокировано для защиты данных):
-        {{ sessionLoadError }}
-      </div>
-      <div v-if="walletLoadError" class="alert alert-error">
-        Не удалось загрузить кошелёк из SQLite (сохранение заблокировано для защиты данных):
-        {{ walletLoadError }}
+      <div
+        v-if="sseErrorBanner"
+        class="alert alert-error row-between"
+        role="alert"
+        style="gap: 8px; flex-wrap: wrap"
+      >
+        <span>
+          <strong>{{ sseErrorSourceLabel(sseErrorBanner.source) }}:</strong>
+          {{ sseErrorBanner.message }}
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Закрыть ошибку"
+          @click="sseErrorBanner = null"
+        >
+          ✕
+        </button>
       </div>
       <div
         v-if="conflictBanner"
@@ -1154,7 +1725,12 @@ onUnmounted(() => {
       >
         <span>
           <strong>В буфере предмет другого класса ({{ pendingClipboardSwitchLabel }})</strong> —
-          переключить класс и импортировать? Текущая база в «Конструкторе базы» сохранена.
+          переключить класс и импортировать?
+          {{
+            pendingClipboardSwitch.reason === 'wizard'
+              ? 'Текущая сессия Пошагового мастера сохранена.'
+              : 'Текущая база в «Конструкторе базы» сохранена.'
+          }}
         </span>
         <div class="row-wrap" style="gap: 8px">
           <button
@@ -1173,9 +1749,16 @@ onUnmounted(() => {
           </button>
         </div>
       </div>
-      <div v-if="sessionNotice" class="alert alert-warn row-between" style="gap: 10px">
-        <span>{{ sessionNotice }}</span>
-        <button type="button" class="btn btn-sm btn-ghost" @click="sessionNotice = ''">✕</button>
+      <div v-if="visibleSessionNotice" class="alert alert-warn row-between" style="gap: 10px">
+        <span>{{ visibleSessionNotice }}</span>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Закрыть уведомление"
+          @click="sessionNotice = ''"
+        >
+          ✕
+        </button>
       </div>
     </div>
 
@@ -1183,6 +1766,7 @@ onUnmounted(() => {
       <CraftLabTab
         ref="craftLabRef"
         v-show="activeTab === 'craft'"
+        :active="activeTab === 'craft'"
         :catalog="catalog"
         :item-classes="itemClasses"
         :selected-class-id="selectedClassId"
@@ -1191,7 +1775,7 @@ onUnmounted(() => {
         :live-clipboard="liveClipboard"
         :clipboard-capture-seq="clipboardCaptureSeq"
         :mod-lang="modLang"
-        :league="status?.league ?? 'Standard'"
+        :league="resolvedActiveLeague"
         :custom-entry-offers="customEntryOffers"
         :custom-offers-version="customOffersVersion"
         :market-revision="marketRevision"
@@ -1237,7 +1821,7 @@ onUnmounted(() => {
         :catalog="catalog"
         :item-classes="itemClasses"
         :selected-class-id="selectedClassId"
-        :league="status?.league ?? 'Standard'"
+        :league="resolvedActiveLeague"
         :last-solve="lastSolve"
         :mod-lang="modLang"
         :session-ready="sessionReady"
@@ -1251,6 +1835,7 @@ onUnmounted(() => {
 
       <WalletTab
         v-show="activeTab === 'wallet'"
+        :active="activeTab === 'wallet'"
         :catalog="catalog"
         :wallet="wallet"
         :wallet-loaded="walletLoaded"
@@ -1261,6 +1846,7 @@ onUnmounted(() => {
         :mod-lang="modLang"
         @wallet-saved="(b) => (wallet = b)"
         @hotkey-updated="handleHotkeyUpdated"
+        @open-settings="setActiveTab('settings')"
       />
 
       <DataWeightsTab
@@ -1277,8 +1863,9 @@ onUnmounted(() => {
 
       <SettingsTab
         v-show="activeTab === 'settings'"
+        :active="activeTab === 'settings'"
         :leagues="marketLeagues"
-        :active-league="status?.league ?? ''"
+        :active-league="resolvedActiveLeague"
         @league-changed="handleSettingsLeagueChanged"
       />
     </main>

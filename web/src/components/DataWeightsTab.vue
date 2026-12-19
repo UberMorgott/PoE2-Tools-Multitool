@@ -24,15 +24,19 @@ const emit = defineEmits<{
   (e: 'weights-updated'): void;
 }>();
 
-const gamePath = ref('D:\\Steam\\steamapps\\common\\Path of Exile 2');
+const gamePath = ref('');
+const gamePathDirty = ref(false);
 const forceRebuild = ref(false);
 const importing = ref(false);
 const importMsg = ref('');
 const importErr = ref('');
 
+const PAGE_SIZE = 150;
 const weightSearch = ref('');
+const visibleLimit = ref(PAGE_SIZE);
 const editingWeights = reactive<Record<string, string>>({});
-const savingModId = ref<string | null>(null);
+const savingRowKey = ref<string | null>(null);
+const weightErr = ref('');
 const packBusy = ref(false);
 const packMsg = ref('');
 const packErr = ref('');
@@ -70,11 +74,23 @@ async function syncWeightsOnline(): Promise<void> {
 watch(() => props.catalog, loadWeightsStatus, { immediate: true });
 
 watch(
-  () => props.status?.game_path,
+  () => props.status?.game_path || props.status?.steam_detected_path || '',
   (p) => {
-    if (p) gamePath.value = p;
+    if (p && !gamePathDirty.value) gamePath.value = p;
   },
   { immediate: true },
+);
+
+watch([weightSearch, () => props.selectedClassId], () => {
+  visibleLimit.value = PAGE_SIZE;
+});
+
+watch(
+  () => [props.selectedClassId, props.catalog?.item_class_id] as const,
+  () => {
+    weightErr.value = '';
+    packErr.value = '';
+  },
 );
 
 async function runDumpImport(): Promise<void> {
@@ -141,27 +157,88 @@ const flatRows = computed<FlatWeightRow[]>(() => {
   return rows;
 });
 
+const visibleRows = computed(() => flatRows.value.slice(0, visibleLimit.value));
+
+function formatWeightConfidence(confidence: string): string {
+  const key = confidence.trim().toLowerCase();
+  if (key === 'exact') return 'Точный';
+  if (key === 'community') return 'Сообщество';
+  if (key === 'manual') return 'Ручной';
+  if (key === 'estimated' || key === 'heuristic' || key === 'unknown') return 'Оценка';
+  return confidence || 'Оценка';
+}
+
+function formatWeightSource(source: string): string {
+  const raw = source.trim();
+  const key = raw.toLowerCase();
+  if (!key) return 'Неизвестный источник';
+  if (key === 'exact' || key === 'steam_bundles2' || key === 'datc64' || key === 'game_dump') {
+    return 'Дамп клиента игры';
+  }
+  if (key === 'manual' || key === 'manual_override') return 'Ручная правка';
+  if (key === 'community') return 'Веса сообщества';
+  if (key.includes('craftofexile') && key.includes('poe2db')) {
+    return 'Сообщество (Craft of Exile + PoE2DB)';
+  }
+  if (key.includes('craftofexile')) return 'Сообщество (Craft of Exile)';
+  if (key.includes('poe2db')) return 'Сообщество (PoE2DB)';
+  if (key === 'fallback' || key === 'builtin' || key === 'builtin_fallback') {
+    return 'Встроенный каталог';
+  }
+  return raw;
+}
+
+function draftKey(row: Pick<FlatWeightRow, 'baseTag' | 'modId'>): string {
+  return `${row.baseTag}:${row.modId}`;
+}
+
 async function saveManualWeight(row: FlatWeightRow): Promise<void> {
-  const raw = editingWeights[row.modId];
-  const val = raw !== undefined ? Number(raw) : row.weight;
-  if (!Number.isFinite(val) || val < 0) return;
-  savingModId.value = row.modId;
+  weightErr.value = '';
+  const key = draftKey(row);
+  const raw = editingWeights[key];
+  let val: number;
+  if (raw !== undefined) {
+    const trimmed = raw.trim().replace(',', '.');
+    if (trimmed === '') {
+      weightErr.value = `Поле веса для «${row.familyLabel}» пустое. Введите число ≥ 0 (например, 0) или нажмите «Сбросить».`;
+      return;
+    }
+    val = Number(trimmed);
+  } else {
+    val = row.weight;
+  }
+  if (!Number.isFinite(val) || val < 0) {
+    weightErr.value = `Некорректный вес для «${row.familyLabel}»: введите неотрицательное число (≥ 0).`;
+    return;
+  }
+  savingRowKey.value = key;
   try {
     await api.overrideWeight(row.modId, row.baseTag, val);
+    delete editingWeights[key];
     emit('weights-updated');
+  } catch (err) {
+    weightErr.value = err instanceof Error ? err.message : String(err);
   } finally {
-    savingModId.value = null;
+    if (savingRowKey.value === key) {
+      savingRowKey.value = null;
+    }
   }
 }
 
 async function resetManualWeight(row: FlatWeightRow): Promise<void> {
-  savingModId.value = row.modId;
+  weightErr.value = '';
+  const key = draftKey(row);
+  savingRowKey.value = key;
   try {
     await api.overrideWeight(row.modId, row.baseTag, null);
-    delete editingWeights[row.modId];
+    delete editingWeights[key];
     emit('weights-updated');
+  } catch (err) {
+    weightErr.value = err instanceof Error ? err.message : String(err);
   } finally {
-    savingModId.value = null;
+    if (savingRowKey.value === key) {
+      savingRowKey.value = null;
+    }
   }
 }
 
@@ -181,7 +258,7 @@ async function exportWeightPack(): Promise<void> {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    packMsg.value = `Экспортировано весов в JSON: ${pack.entries.length} записей (патч: ${pack.patch}).`;
+    packMsg.value = `Веса экспортированы: ${pack.entries.length} записей (патч: ${pack.patch}).`;
   } catch (err) {
     packErr.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -223,9 +300,9 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
     <!-- Steam Bundles2 Dump Panel -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Локальный дамп клиента Path of Exile 2 (Steam Bundles2)</h2>
+        <h2>База данных клиента Path of Exile 2</h2>
         <span class="badge" :class="status?.source === 'steam_bundles2' ? 'badge-ok' : 'badge-warn'">
-          {{ status?.source === 'steam_bundles2' ? 'Живой Steam-дамп' : 'Встроенный стартовый каталог' }}
+          {{ status?.source === 'steam_bundles2' ? 'Актуальная база Steam' : 'Встроенный стартовый каталог' }}
         </span>
       </div>
 
@@ -234,14 +311,16 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
           v-model="gamePath"
           class="input mono"
           style="flex: 1; min-width: 320px"
-          placeholder="D:\Steam\steamapps\common\Path of Exile 2"
+          placeholder="Укажите путь к папке установки Path of Exile 2"
+          aria-label="Путь к папке Path of Exile 2"
+          @input="gamePathDirty = true"
         />
         <label class="row-wrap muted" style="font-size: 0.82rem; cursor: pointer">
           <input v-model="forceRebuild" type="checkbox" />
           <span>Принудительно пересобрать</span>
         </label>
         <button class="btn btn-primary" :disabled="importing || !gamePath.trim()" @click="runDumpImport">
-          {{ importing ? 'Читаем Bundles2 (.datc64 + шрифты + иконки)...' : 'Создать / Обновить дамп из клиента PoE 2' }}
+          {{ importing ? 'Читаем файлы клиента PoE 2…' : 'Обновить базу из клиента PoE 2' }}
         </button>
       </div>
 
@@ -251,7 +330,7 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
       <div v-if="status" class="stats-grid">
         <div class="stat-box"><div class="k">Базы предметов</div><div class="v">{{ status.counts.bases }}</div></div>
         <div class="stat-box"><div class="k">Базы жезлов</div><div class="v">{{ status.counts.wands }}</div></div>
-        <div class="stat-box"><div class="k">Моды (.datc64)</div><div class="v">{{ status.counts.mods }}</div></div>
+        <div class="stat-box"><div class="k">Моды предметов</div><div class="v">{{ status.counts.mods }}</div></div>
         <div class="stat-box"><div class="k">Валюта / Омены</div><div class="v">{{ status.counts.currencies }}</div></div>
         <div class="stat-box"><div class="k">Шрифты игры</div><div class="v">{{ status.counts.fonts }}</div></div>
         <div class="stat-box"><div class="k">Иконки PNG</div><div class="v">{{ status.counts.icons }}</div></div>
@@ -275,6 +354,7 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
             v-if="itemClasses.length"
             :value="selectedClassId"
             class="select"
+            aria-label="Класс предметов"
             @change="emit('select-class', ($event.target as HTMLSelectElement).value)"
           >
             <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
@@ -286,8 +366,10 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
             class="input"
             style="width: 220px"
             placeholder="Фильтр по моду или ID..."
+            aria-label="Фильтр по моду или ID"
           />
           <button
+            type="button"
             class="btn btn-primary btn-sm"
             :disabled="packBusy"
             title="Скачать актуальные веса сообщества из Craft of Exile и PoE2DB (также обновляются автоматически раз в 24ч). Ручные правки сохраняются."
@@ -295,11 +377,11 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
           >
             {{ packBusy ? 'Обновляем веса...' : '↻ Обновить веса (онлайн)' }}
           </button>
-          <button class="btn btn-sm" :disabled="packBusy" @click="exportWeightPack">
-            Экспорт весов (JSON)
+          <button type="button" class="btn btn-sm" :disabled="packBusy" @click="exportWeightPack">
+            Экспорт весов
           </button>
-          <button class="btn btn-sm btn-primary" :disabled="packBusy" @click="triggerImportWeightPack">
-            Импорт пакета весов (JSON)
+          <button type="button" class="btn btn-sm" :disabled="packBusy" @click="triggerImportWeightPack">
+            Импорт пакета весов
           </button>
           <input
             ref="fileInputEl"
@@ -311,15 +393,27 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
         </div>
       </div>
 
-      <p v-if="weightsStatus" class="muted">
-        Веса сообщества — {{ weightsStatus.community_count }}, ручные правки — {{ weightsStatus.manual_count }}.
-        <template v-if="weightsStatus.last_sync_unix">
-          Последнее обновление — {{ new Date(weightsStatus.last_sync_unix * 1000).toLocaleString('ru-RU') }}
-          ({{ weightsStatus.source }}).
-        </template>
-      </p>
-      <div v-if="packMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ packMsg }}</div>
-      <div v-if="packErr" class="alert alert-error" style="margin-bottom: 10px">{{ packErr }}</div>
+      <div class="row-between" style="margin-bottom: 8px; flex-wrap: wrap">
+        <p v-if="weightsStatus" class="muted" style="margin: 0">
+          Веса сообщества — {{ weightsStatus.community_count }}, ручные правки — {{ weightsStatus.manual_count }}.
+          <template v-if="weightsStatus.last_sync_unix">
+            Последнее обновление — {{ new Date(weightsStatus.last_sync_unix * 1000).toLocaleString('ru-RU') }}
+            ({{ formatWeightSource(weightsStatus.source) }}).
+          </template>
+        </p>
+        <span class="muted mono" style="font-size: 0.78rem">
+          Показано {{ visibleRows.length }} из {{ flatRows.length }}
+        </span>
+      </div>
+      <div v-if="packMsg" class="alert alert-ok" style="margin-bottom: 10px" role="status">
+        {{ packMsg }}
+      </div>
+      <div v-if="packErr" class="alert alert-error" style="margin-bottom: 10px" role="alert">
+        {{ packErr }}
+      </div>
+      <div v-if="weightErr" class="alert alert-error" style="margin-bottom: 10px" role="alert">
+        {{ weightErr }}
+      </div>
 
       <div style="max-height: 520px; overflow-y: auto">
         <table class="gothic-table">
@@ -334,7 +428,7 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in flatRows.slice(0, 150)" :key="row.modId">
+            <tr v-for="row in visibleRows" :key="draftKey(row)">
               <td>
                 <span class="badge" :class="row.slot === 'Prefix' ? 'badge-prefix' : 'badge-suffix'">
                   {{ row.slot === 'Prefix' ? 'П' : 'С' }}
@@ -355,43 +449,70 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
                         : 'badge-ok'
                   "
                 >
-                  {{ row.manualOverride ? 'Ручной вес' : row.isUnknown ? 'Калибровка' : row.confidence }}
+                  {{
+                    row.manualOverride
+                      ? 'Ручной вес'
+                      : row.isUnknown
+                        ? 'Калибровка'
+                        : formatWeightConfidence(row.confidence)
+                  }}
                 </span>
-                <div class="muted" style="font-size: 0.74rem">{{ row.source }}</div>
+                <div class="muted" style="font-size: 0.74rem">{{ formatWeightSource(row.source) }}</div>
               </td>
               <td>
                 <input
-                  :value="editingWeights[row.modId] ?? String(row.weight)"
+                  :value="editingWeights[draftKey(row)] ?? String(row.weight)"
                   class="input mono"
-                  type="number"
-                  min="0"
-                  step="10"
+                  type="text"
+                  inputmode="decimal"
+                  :aria-label="`Вес мода ${row.familyLabel} T${row.tier}`"
                   style="width: 92px"
-                  @input="(ev) => (editingWeights[row.modId] = (ev.target as HTMLInputElement).value)"
+                  @input="
+                    (ev) => {
+                      editingWeights[draftKey(row)] = (ev.target as HTMLInputElement).value;
+                      weightErr = '';
+                    }
+                  "
+                  @keydown.enter.prevent="saveManualWeight(row)"
                 />
               </td>
               <td>
                 <div class="row-wrap" style="gap: 5px">
                   <button
+                    type="button"
                     class="btn btn-sm"
-                    :disabled="savingModId === row.modId"
+                    :disabled="savingRowKey === draftKey(row)"
                     @click="saveManualWeight(row)"
                   >
                     Сохранить
                   </button>
                   <button
                     v-if="row.manualOverride"
+                    type="button"
                     class="btn btn-sm btn-ghost"
-                    :disabled="savingModId === row.modId"
+                    :disabled="savingRowKey === draftKey(row)"
                     @click="resetManualWeight(row)"
                   >
-                    Сброс
+                    Сбросить
                   </button>
                 </div>
               </td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="visibleRows.length < flatRows.length" class="weights-pagination">
+        <span class="muted mono" style="font-size: 0.8rem">
+          Показано {{ visibleRows.length }} из {{ flatRows.length }}
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          @click="visibleLimit += PAGE_SIZE"
+        >
+          Показать ещё (+{{ Math.min(PAGE_SIZE, flatRows.length - visibleRows.length) }})
+        </button>
       </div>
     </section>
   </div>
@@ -421,5 +542,15 @@ async function onWeightPackFileSelected(ev: Event): Promise<void> {
   font-size: 1.25rem;
   color: var(--text-gold);
   margin-top: 2px;
+}
+
+.weights-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(90, 70, 44, 0.35);
 }
 </style>

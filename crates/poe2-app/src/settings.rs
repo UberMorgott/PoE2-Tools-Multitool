@@ -63,6 +63,16 @@ impl Default for HotkeyBindings {
     }
 }
 
+/// Hold-modifier key toggling Stash/Inventory overlay badges from per-unit prices to stack totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackModifier {
+    #[default]
+    Shift,
+    Ctrl,
+    Alt,
+}
+
 /// Overlay display & visibility preferences.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -77,6 +87,8 @@ pub struct OverlaySettings {
     pub copy_overlay_screenshot: bool,
     #[serde(default)]
     pub min_display_ex: f64,
+    #[serde(default)]
+    pub stack_modifier: StackModifier,
 }
 
 impl Default for OverlaySettings {
@@ -87,6 +99,7 @@ impl Default for OverlaySettings {
             hide_on_focus_loss: true,
             copy_overlay_screenshot: false,
             min_display_ex: 0.0,
+            stack_modifier: StackModifier::default(),
         }
     }
 }
@@ -101,6 +114,8 @@ pub struct ModuleSettings {
     pub ritual: bool,
     #[serde(default = "default_true")]
     pub essence_vaal: bool,
+    #[serde(default = "default_true")]
+    pub stash_pricer: bool,
 }
 
 impl Default for ModuleSettings {
@@ -109,6 +124,7 @@ impl Default for ModuleSettings {
             expedition: true,
             ritual: true,
             essence_vaal: true,
+            stash_pricer: true,
         }
     }
 }
@@ -186,6 +202,7 @@ pub struct OverlaySettingsPatch {
     pub hide_on_focus_loss: Option<bool>,
     pub copy_overlay_screenshot: Option<bool>,
     pub min_display_ex: Option<f64>,
+    pub stack_modifier: Option<StackModifier>,
 }
 
 /// Partial patch for `modules`.
@@ -194,6 +211,7 @@ pub struct ModuleSettingsPatch {
     pub expedition: Option<bool>,
     pub ritual: Option<bool>,
     pub essence_vaal: Option<bool>,
+    pub stash_pricer: Option<bool>,
 }
 
 /// Partial patch for `updates`.
@@ -338,6 +356,9 @@ impl SettingsPatch {
                 }
                 next.overlay.min_display_ex = min_ex;
             }
+            if let Some(modifier) = ov.stack_modifier {
+                next.overlay.stack_modifier = modifier;
+            }
         }
 
         if let Some(ref mods) = self.modules {
@@ -349,6 +370,9 @@ impl SettingsPatch {
             }
             if let Some(v) = mods.essence_vaal {
                 next.modules.essence_vaal = v;
+            }
+            if let Some(v) = mods.stash_pricer {
+                next.modules.stash_pricer = v;
             }
         }
 
@@ -364,6 +388,9 @@ impl SettingsPatch {
                     "Репозиторий обновлений должен быть в формате «owner/repo» (только латиница, цифры, '-', '_', '.')."
                         .to_owned()
                 })?;
+                if valid != current.updates.repo.trim() {
+                    next.updates.auto_install = false;
+                }
                 valid.clone_into(&mut next.updates.repo);
             }
         }
@@ -604,9 +631,11 @@ mod tests {
         assert!(def.overlay.hide_on_focus_loss);
         assert!(!def.overlay.copy_overlay_screenshot);
         assert!((def.overlay.min_display_ex - 0.0).abs() < f64::EPSILON);
+        assert_eq!(def.overlay.stack_modifier, StackModifier::Shift);
         assert!(def.modules.expedition);
         assert!(def.modules.ritual);
         assert!(def.modules.essence_vaal);
+        assert!(def.modules.stash_pricer);
         assert!(def.updates.auto_check);
         assert!(!def.updates.auto_install);
         assert_eq!(def.updates.repo, DEFAULT_UPDATE_REPO);
@@ -618,6 +647,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn patch_validates_fields_and_rejects_duplicate_hotkeys() {
         let base = MultitoolSettings::default();
 
@@ -719,6 +749,38 @@ mod tests {
         let legacy: OverlaySettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.show_legend);
         assert!(!legacy.copy_overlay_screenshot);
+        assert_eq!(legacy.stack_modifier, StackModifier::Shift);
+
+        let legacy_mods: ModuleSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy_mods.stash_pricer);
+
+        for (variant, expected) in [
+            (StackModifier::Shift, "\"shift\""),
+            (StackModifier::Ctrl, "\"ctrl\""),
+            (StackModifier::Alt, "\"alt\""),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<StackModifier>(expected).unwrap(),
+                variant
+            );
+        }
+
+        let (patched_stash, _) = SettingsPatch {
+            overlay: Some(OverlaySettingsPatch {
+                stack_modifier: Some(StackModifier::Alt),
+                ..Default::default()
+            }),
+            modules: Some(ModuleSettingsPatch {
+                stash_pricer: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&base)
+        .unwrap();
+        assert_eq!(patched_stash.overlay.stack_modifier, StackModifier::Alt);
+        assert!(!patched_stash.modules.stash_pricer);
 
         for (variant, expected) in [
             (DisplayCurrency::Auto, "\"Auto\""),
@@ -751,6 +813,49 @@ mod tests {
         assert_ne!(specs[0], specs[1]);
         assert_ne!(specs[0], specs[2]);
         assert_ne!(specs[1], specs[2]);
+
+        // Switching updates.repo MUST always force auto_install = false (even if auto_install was
+        // previously true and omitted or explicitly true in the same patch).
+        let mut with_auto_install = MultitoolSettings::default();
+        with_auto_install.updates.auto_install = true;
+        let (switched_omit, _) = SettingsPatch {
+            updates: Some(UpdateSettingsPatch {
+                repo: Some("other/repo".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&with_auto_install)
+        .unwrap();
+        assert_eq!(switched_omit.updates.repo, "other/repo");
+        assert!(!switched_omit.updates.auto_install);
+
+        let (switched_true, _) = SettingsPatch {
+            updates: Some(UpdateSettingsPatch {
+                repo: Some("  other/repo  ".to_owned()),
+                auto_install: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&with_auto_install)
+        .unwrap();
+        assert_eq!(switched_true.updates.repo, "other/repo");
+        assert!(!switched_true.updates.auto_install);
+
+        // Sending the unchanged repo slug preserves auto_install = true.
+        let (same_repo, _) = SettingsPatch {
+            updates: Some(UpdateSettingsPatch {
+                repo: Some(format!(" {DEFAULT_UPDATE_REPO} ")),
+                auto_install: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&with_auto_install)
+        .unwrap();
+        assert_eq!(same_repo.updates.repo, DEFAULT_UPDATE_REPO);
+        assert!(same_repo.updates.auto_install);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

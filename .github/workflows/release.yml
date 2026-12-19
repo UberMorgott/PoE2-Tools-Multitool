@@ -1,0 +1,209 @@
+name: Release
+
+# Build a portable, stripped, statically-linked CRT, UPX-compressed Windows
+# binary in CI and publish it + SHA256SUMS.txt to GitHub Releases with
+# build-provenance attestation.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write     # create the Release + upload assets
+  id-token: write     # OIDC token for provenance attestation
+  attestations: write # write the attestation to the repo
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith('v')) {
+            throw "Expected v-prefixed tag, got: $tag"
+          }
+          $tagVersion = $tag.Substring(1)
+          $cargoToml = Get-Content -Raw -Path Cargo.toml
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Could not parse [workspace.package].version from Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $tagVersion) {
+            throw "Tag version ($tagVersion) != Cargo.toml version ($cargoVersion)"
+          }
+          Write-Output "Verified release version: $cargoVersion"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
+      - name: Build Vue 3 SPA (embedded by rust-embed)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm --prefix web ci
+          npm --prefix web run type-check
+          npm --prefix web run build
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Verification gates (fmt, clippy, workspace tests)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Build portable stripped release binary (+crt-static)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p poe2-app
+          $bin = "target/x86_64-pc-windows-msvc/release/poe2-app.exe"
+          if (-not (Test-Path $bin)) { throw "Missing built binary: $bin" }
+
+          # Verify zero dynamic VC++ runtime dependency before UPX packing.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Filter dumpbin.exe -Recurse |
+            Where-Object { $_.FullName -like '*Hostx64\x64\dumpbin.exe' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          $imports = & $dumpbin /imports $bin | Out-String
+          if ($imports -match '(?i)vcruntime\d+|msvcp\d+|ucrtbase') {
+            throw "Release binary dynamically imports MSVC/UCRT DLL:`n$imports"
+          }
+          $headers = & $dumpbin /headers $bin | Out-String
+          if ($headers -match '(?i)\bcv\b|\.pdb\b|RSDS') {
+            throw "Release binary still contains CodeView/PDB debug info"
+          }
+          Write-Output "Verified static CRT & stripped PE (size: $((Get-Item $bin).Length) bytes)"
+
+      - name: Pack binary with pinned UPX 5.3.1 (--best --lzma)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $upxUrl = "https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip"
+          $expectedSha = "9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "upx-5.3.1"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $zipPath = Join-Path $tmpDir "upx-5.3.1-win64.zip"
+
+          Invoke-WebRequest -Uri $upxUrl -OutFile $zipPath
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "UPX archive SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+          $upxExe = Get-ChildItem -Path $tmpDir -Filter upx.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $upxExe) { throw "upx.exe not found after extraction" }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $srcBin = "target/x86_64-pc-windows-msvc/release/poe2-app.exe"
+          $distBin = "dist/Hinekora.exe"
+          Copy-Item -Path $srcBin -Destination $distBin -Force
+          $beforeSize = (Get-Item $distBin).Length
+
+          & $upxExe --best --lzma $distBin
+          if ($LASTEXITCODE -ne 0) { throw "UPX compression failed (exit $LASTEXITCODE)" }
+          & $upxExe -t $distBin
+          if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed (exit $LASTEXITCODE)" }
+
+          $afterSize = (Get-Item $distBin).Length
+          Write-Output "UPX packed Hinekora.exe: $beforeSize -> $afterSize bytes"
+
+      - name: Smoke-test UPX-packed portable binary (SPA + API)
+        run: |
+          $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+          $smokeDir = Join-Path $env:RUNNER_TEMP "poe2-smoke"
+          $dataDir = Join-Path $smokeDir "data"
+          $stdoutLog = Join-Path $smokeDir "stdout.log"
+          $stderrLog = Join-Path $smokeDir "stderr.log"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+
+          $proc = Start-Process -FilePath (Resolve-Path "dist/Hinekora.exe") `
+            -ArgumentList @("--data-dir", $dataDir, "--no-tray", "--no-browser", "--no-auto-dump", "--no-auto-sync", "--print-url") `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog `
+            -PassThru
+          try {
+            $readyUrl = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($proc.HasExited) {
+                $err = if (Test-Path $stderrLog) { Get-Content -Raw $stderrLog } else { "" }
+                throw "Packed binary exited early ($($proc.ExitCode)): $err"
+              }
+              if (Test-Path $stdoutLog) {
+                $line = Get-Content -Path $stdoutLog -ErrorAction SilentlyContinue |
+                  Where-Object { $_ -like 'READY http://127.0.0.1:*' } |
+                  Select-Object -First 1
+                if ($line) {
+                  $readyUrl = $line.Substring(6).Trim()
+                  break
+                }
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $readyUrl) { throw "Timed out waiting for READY URL from packed binary" }
+
+            $uri = [Uri]$readyUrl
+            $baseUrl = "$($uri.Scheme)://$($uri.Authority)"
+            $token = ($uri.Query.TrimStart('?') -split '&' | Where-Object { $_ -like 'token=*' } | Select-Object -First 1).Substring(6)
+
+            $html = (Invoke-WebRequest -Uri $readyUrl -UseBasicParsing).Content
+            if ($html -notmatch 'Hinekora') { throw "Embedded SPA HTML check failed" }
+
+            $settings = Invoke-RestMethod -Uri "$baseUrl/api/settings" -Headers @{ "X-Session-Token" = $token }
+            if ($settings.current_version -ne $tagVersion) {
+              throw "Expected current_version=$tagVersion, got $($settings.current_version)"
+            }
+            if (-not (Test-Path (Join-Path $dataDir "poe2-craft.db"))) {
+              throw "Expected portable SQLite DB inside $dataDir"
+            }
+            Write-Output "Smoke-test PASS: SPA + /api/settings (v$($settings.current_version)) + portable DB verified"
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+            Remove-Item -Recurse -Force -Path $smokeDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate post-UPX SHA256SUMS.txt (UTF-8 no BOM)
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/Hinekora.exe").Hash.ToLowerInvariant()
+          $line = "$hash  Hinekora.exe`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\SHA256SUMS.txt"), $line, $utf8NoBom)
+          Write-Output "SHA256SUMS.txt: $line"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: 'dist/Hinekora.exe'
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create "$env:GITHUB_REF_NAME" `
+            dist/Hinekora.exe dist/SHA256SUMS.txt `
+            --verify-tag `
+            --title "Hinekora $env:GITHUB_REF_NAME" `
+            --generate-notes

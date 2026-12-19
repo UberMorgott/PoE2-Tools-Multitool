@@ -31,6 +31,8 @@ import type {
   TradeStatFilter,
   TradeStatusOption,
   UpdateStatus,
+  WalletPutRequest,
+  WalletResponse,
   WalletScanResponse,
   WandCatalogDto,
   WeightPackDto,
@@ -45,14 +47,38 @@ export function makeSolveId(): string {
   return `solve-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export type ApiErrorKind = 'network' | 'auth' | 'http';
+
 export class ApiError extends Error {
   readonly status: number;
+  readonly kind: ApiErrorKind;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, kind?: ApiErrorKind) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.kind = kind ?? (status === 401 || status === 403 ? 'auth' : 'http');
   }
+}
+
+export class ApiConnectionError extends ApiError {
+  constructor(message = 'Связь с мультитулом потеряна. Повторите подключение.') {
+    super(message, 0, 'network');
+    this.name = 'ApiConnectionError';
+  }
+}
+
+export function isNetworkError(err: unknown): boolean {
+  if (err instanceof ApiConnectionError) return true;
+  if (err instanceof ApiError) return err.kind === 'network';
+  return err instanceof TypeError;
+}
+
+export function isAuthError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.kind === 'auth' || err.status === 401 || err.status === 403)
+  );
 }
 
 export class SessionConflictError extends ApiError {
@@ -73,6 +99,11 @@ export class SessionConflictError extends ApiError {
 
 const SESSION_KEY = 'poe2_craft_session_token';
 let inMemoryToken = '';
+let lastWalletRevision: number | undefined;
+
+export function getLastWalletRevision(): number | undefined {
+  return lastWalletRevision;
+}
 
 /**
  * Extracts `?token=` on initial launch, keeps it in memory + tab-scoped `sessionStorage`
@@ -117,11 +148,27 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
 
-  const resp = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  let resp: Response;
+  try {
+    resp = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiConnectionError();
+  }
   if (resp.status === 204) {
     return undefined as unknown as T;
   }
-  const text = await resp.text();
+  let text: string;
+  try {
+    text = await resp.text();
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiConnectionError();
+  }
   let parsed: unknown = null;
   if (text) {
     try {
@@ -131,6 +178,13 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
   if (!resp.ok) {
+    if (resp.status === 401 || resp.status === 403) {
+      throw new ApiError(
+        'Сессия завершена. Откройте мультитул заново через значок в системном трее.',
+        resp.status,
+        'auth',
+      );
+    }
     if (resp.status === 413) {
       throw new ApiError(
         'Снимок сессии или истории слишком велик (лимит сервера 8 МБ). Очистите старые шаги или историю и попробуйте снова.',
@@ -221,12 +275,27 @@ export const api = {
     apiFetch<WeightsSyncResponse>('/api/weights/sync', {
       method: 'POST',
     }),
-  getWallet: () => apiFetch<{ balances: Record<string, number> }>('/api/wallet'),
-  putWallet: (balances: Record<string, number>) =>
-    apiFetch<{ balances: Record<string, number> }>('/api/wallet', {
+  getWallet: async () => {
+    const res = await apiFetch<WalletResponse>('/api/wallet');
+    if (typeof res.revision === 'number' && Number.isFinite(res.revision)) {
+      lastWalletRevision = res.revision;
+    }
+    return res;
+  },
+  putWallet: async (balances: Record<string, number>, expectedRevision?: number) => {
+    const body: WalletPutRequest =
+      expectedRevision !== undefined
+        ? { balances, expected_revision: expectedRevision }
+        : { balances };
+    const res = await apiFetch<WalletResponse>('/api/wallet', {
       method: 'PUT',
-      body: JSON.stringify({ balances }),
-    }),
+      body: JSON.stringify(body),
+    });
+    if (typeof res.revision === 'number' && Number.isFinite(res.revision)) {
+      lastWalletRevision = res.revision;
+    }
+    return res;
+  },
   scanScreenshotPng: (bytes: Uint8Array) =>
     apiFetch<WalletScanResponse>('/api/wallet/scan-screenshot', {
       method: 'POST',
@@ -239,12 +308,12 @@ export const api = {
       body: JSON.stringify({ text }),
     }),
   getMarketLeagues: () => apiFetch<MarketLeaguesResponse>('/api/market/leagues'),
-  syncMarket: (league: string) =>
+  syncMarket: (league?: string) =>
     apiFetch<{ league: string; divine_to_exalted: number; source: string; fetched_unix_secs: number }>(
       '/api/market/sync',
       {
         method: 'POST',
-        body: JSON.stringify({ league }),
+        body: JSON.stringify(league !== undefined ? { league } : {}),
       },
     ),
   tradePreview: (payload: {

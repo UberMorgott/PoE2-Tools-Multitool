@@ -34,11 +34,17 @@ import {
   buildInitialWizardProgress,
   cloneCurrentItem,
   computeCatalogSig,
+  computeCatalogStructureSig,
+  computeWeightsSig,
   deriveHistoryStatus,
   encodePersistedModRef,
   encodePersistedStartItem,
+  extractEmbeddedWeightsSig,
+  extractHistorySolvedLeague,
+  getDraftWeightsSig,
   isPendingDesecrateSpecial,
   isSpecialAffix,
+  normalizeCatalogSig,
   pendingDesecrateBone,
   remapPersistedGoal,
   sanitizePersistedStartItem,
@@ -46,6 +52,8 @@ import {
   strategyStartsWithMarketPurchase,
   stripStartItemMetadata,
   validateStartItem as validateStartItemState,
+  withDraftSolvedLeague,
+  withDraftWeightsSig,
   type SanitizedStartItemResult,
   type StartItemValidation,
 } from '../sessionPersistence';
@@ -93,24 +101,30 @@ import ModFamilyColumn from './ModFamilyColumn.vue';
 
 const CraftSimulatorTab = defineAsyncComponent(() => import('./CraftSimulatorTab.vue'));
 
-const props = defineProps<{
-  catalog: WandCatalogDto | null;
-  itemClasses: ItemClassSummaryDto[];
-  selectedClassId: string;
-  wallet: Record<string, number>;
-  savedGoals: SavedGoal[];
-  liveClipboard: ClipboardMatchResponse | null;
-  clipboardCaptureSeq: number;
-  modLang: ModLangMode;
-  league: string;
-  customEntryOffers: CustomEntryOfferInput[];
-  customOffersVersion: number;
-  marketRevision: number;
-  sessionReady: boolean;
-  initialCraftState: InitialCraftRestoreState | null;
-  activeHistoryId: string | null;
-  solveProgress?: SolveProgressDto | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    catalog: WandCatalogDto | null;
+    itemClasses: ItemClassSummaryDto[];
+    selectedClassId: string;
+    wallet: Record<string, number>;
+    savedGoals: SavedGoal[];
+    liveClipboard: ClipboardMatchResponse | null;
+    clipboardCaptureSeq: number;
+    modLang: ModLangMode;
+    league: string;
+    customEntryOffers: CustomEntryOfferInput[];
+    customOffersVersion: number;
+    marketRevision: number;
+    sessionReady: boolean;
+    initialCraftState: InitialCraftRestoreState | null;
+    activeHistoryId: string | null;
+    solveProgress?: SolveProgressDto | null;
+    active?: boolean;
+  }>(),
+  {
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   'select-class': [classId: string];
@@ -159,6 +173,29 @@ const selectedBaseIds = computed<number[]>(() => {
 });
 const ilvl = ref(82);
 
+function normalizeIlvl(val: unknown, fallback = 82): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(1, Math.min(100, Math.round(num)));
+}
+
+function onManualIlvlInput(ev: Event): void {
+  const raw = (ev.target as HTMLInputElement).value.trim();
+  if (raw === '') return;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed)) {
+    ilvl.value = Math.max(1, Math.min(100, Math.round(parsed)));
+  }
+}
+
+function onManualIlvlBlur(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const raw = input.value.trim();
+  const normalized = raw === '' ? normalizeIlvl(ilvl.value) : normalizeIlvl(raw, normalizeIlvl(ilvl.value));
+  ilvl.value = normalized;
+  input.value = String(normalized);
+}
+
 // Target mods & OR groups ("+ либо")
 const required = ref<SolveModReqInput[]>([]);
 const groups = ref<SolveGroupReqInput[]>([]);
@@ -168,6 +205,8 @@ const orPickingTarget = ref<OrPickingTarget>(null);
 const selectedPresetId = ref('');
 const showSavePresetInput = ref(false);
 const presetName = ref('');
+const savingPreset = ref(false);
+const presetError = ref('');
 
 // Solver controls
 const checkTradeBases = ref(false);
@@ -317,9 +356,42 @@ const manualAffixError = ref('');
 const solving = ref(false);
 const solveError = ref('');
 const marketPricesStaleBanner = ref(false);
+const weightsStaleBanner = ref(false);
 const solveResult = ref<SolveResponse | null>(null);
 const lastSolvedRequest = ref<SolveRequest | null>(null);
+const lastSolvedDraft = ref<CraftEditorDraft | null>(null);
+const lastSolvedMode = ref<'scratch' | 'continue'>('scratch');
+const lastSolvedWeightsSig = ref('');
+const lastSolvedLeague = ref('');
 const solveRunId = ref(0);
+
+type SolveResponseWithLeague = SolveResponse & { solved_league?: string };
+
+function tagSolveWithLeague(resp: SolveResponse, league: string): SolveResponse {
+  const trimmed = league.trim();
+  if (!trimmed) return resp;
+  return { ...resp, solved_league: trimmed } as SolveResponseWithLeague;
+}
+
+const isSolveLeagueStale = computed(() => {
+  if (!solveResult.value) return false;
+  const active = props.league.trim().toLowerCase();
+  if (!active) return false;
+  const solved = lastSolvedLeague.value.trim().toLowerCase();
+  return !solved || solved !== active;
+});
+
+const isSolveWeightsStale = computed(() => {
+  if (!solveResult.value) return false;
+  if (weightsStaleBanner.value) return true;
+  const current = computeWeightsSig(props.catalog);
+  const saved = lastSolvedWeightsSig.value;
+  return Boolean(saved && current && saved !== current);
+});
+
+const areTradeThresholdsStale = computed(
+  () => isSolveLeagueStale.value || isSolveWeightsStale.value,
+);
 const activeSolveId = ref<string | null>(null);
 const stoppingSamples = ref(false);
 const selectedStrategyKind = ref<StrategyKind>('Cheapest');
@@ -331,6 +403,36 @@ const restoredWizardProgress = ref<CraftHistoryProgressPayload | null>(null);
 const restoredWizardHistoryId = ref<string | null>(null);
 const wizardRestoreSeq = ref(0);
 const wizardRef = ref<InstanceType<typeof CraftMasterWizard> | null>(null);
+const simulatorEverOpened = ref(false);
+
+const RESULTS_TABS: readonly ResultsSubTab[] = ['wizard', 'plan', 'graph', 'simulator'];
+const resultsTabBtnRefs = ref<Array<HTMLButtonElement | null>>([]);
+
+function setResultsTabBtnRef(idx: number, el: unknown): void {
+  resultsTabBtnRefs.value[idx] = el instanceof HTMLButtonElement ? el : null;
+}
+
+function onResultsTabKeyDown(ev: KeyboardEvent, idx: number): void {
+  let nextIdx: number | null = null;
+  if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % RESULTS_TABS.length;
+  else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + RESULTS_TABS.length) % RESULTS_TABS.length;
+  else if (ev.key === 'Home') nextIdx = 0;
+  else if (ev.key === 'End') nextIdx = RESULTS_TABS.length - 1;
+  if (nextIdx === null) return;
+  ev.preventDefault();
+  resultsTab.value = RESULTS_TABS[nextIdx];
+  resultsTabBtnRefs.value[nextIdx]?.focus();
+}
+
+watch(
+  resultsTab,
+  (tab) => {
+    if (tab === 'simulator') {
+      simulatorEverOpened.value = true;
+    }
+  },
+  { immediate: true },
+);
 
 // Floating Base hover/focus tooltip state
 const hoveredBase = ref<WandBaseDto | null>(null);
@@ -899,7 +1001,17 @@ function switchContinueSource(src: 'clipboard' | 'manual'): void {
 }
 
 function onManualBuilderClassChange(ev: Event): void {
-  const nextClass = (ev.target as HTMLSelectElement).value;
+  const selectEl = ev.target as HTMLSelectElement;
+  const nextClass = selectEl.value;
+  selectEl.value = props.selectedClassId;
+  pendingPresetToLoad.value = null;
+  emit('select-class', nextClass);
+}
+
+function onStripClassChange(ev: Event): void {
+  const selectEl = ev.target as HTMLSelectElement;
+  const nextClass = selectEl.value;
+  selectEl.value = props.selectedClassId;
   pendingPresetToLoad.value = null;
   emit('select-class', nextClass);
 }
@@ -1070,7 +1182,7 @@ function handlePassiveClipboardItem(payload: ClipboardMatchResponse): void {
     !payload.detected_item_class || payload.detected_item_class === activeClassId.value;
   if (!sameClass) return;
 
-  if (continueSource.value === 'manual') {
+  if (continueSource.value === 'manual' || hasProtectedCraftSession()) {
     pendingSameClassClipboard.value = payload;
     return;
   }
@@ -1630,8 +1742,12 @@ function resetSolveState(clearActiveHistory = true): void {
   setActiveSolveId(null);
   solveError.value = '';
   marketPricesStaleBanner.value = false;
+  weightsStaleBanner.value = false;
   solveResult.value = null;
   lastSolvedRequest.value = null;
+  lastSolvedDraft.value = null;
+  lastSolvedWeightsSig.value = '';
+  lastSolvedLeague.value = '';
   restoredWizardProgress.value = null;
   restoredWizardHistoryId.value = null;
   cachedTradeUrls.clear();
@@ -1672,6 +1788,10 @@ function resetCraftLab(): void {
   manualClipboardText.value = '';
   clipboardError.value = '';
   persistenceNotice.value = '';
+  presetError.value = '';
+  if (resultsTab.value !== 'simulator') {
+    simulatorEverOpened.value = false;
+  }
   workbenchView.value = 'editor';
   resetSolveState();
 }
@@ -1950,14 +2070,14 @@ function joinNotices(...parts: Array<string | null | undefined>): string {
 }
 
 function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEditorDraft {
-  return {
+  const draft: CraftEditorDraft = {
     item_class: cat?.item_class_id || activeClassId.value,
     catalog_sig: computeCatalogSig(cat),
     craft_mode: craftMode.value,
     auto_base: autoBase.value,
     auto_ilvl: autoIlvl.value,
     selected_base_keys: [...selectedBaseKeys.value],
-    ilvl: ilvl.value,
+    ilvl: normalizeIlvl(ilvl.value),
     required: required.value.map((r) => encodePersistedModRef(r, cat)),
     groups: groups.value.map((g) => ({
       required_count: g.required_count,
@@ -1995,6 +2115,7 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
       : encodePersistedStartItem(manualStartItem.value, cat),
     white_base_price_ex: normalizeWhiteBasePrice(whiteBasePriceEx.value),
   };
+  return withDraftWeightsSig(draft, computeWeightsSig(cat));
 }
 
 function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
@@ -2103,11 +2224,13 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
     persistenceNotice.value = '';
     const remapped = applyEditorDraft(draft, cat);
     const currentSig = computeCatalogSig(cat);
+    const currentWeightsSig = computeWeightsSig(cat);
     const hist = state.activeHistory;
+    const histStructSig = normalizeCatalogSig(hist?.catalog_sig);
 
     if (
       hist &&
-      hist.catalog_sig === currentSig &&
+      histStructSig === currentSig &&
       hist.item_class === loadedClass &&
       hist.plan?.solve_response &&
       hist.plan?.solve_request
@@ -2119,6 +2242,25 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
         'Cheapest';
       solveResult.value = hist.plan.solve_response;
       lastSolvedRequest.value = hist.plan.solve_request;
+      lastSolvedDraft.value = hist.plan.goal_draft ?? buildEditorDraft(cat);
+      lastSolvedMode.value = hist.progress?.session_mode ?? craftMode.value;
+      const savedWeightsSig =
+        getDraftWeightsSig(hist.plan.goal_draft) || extractEmbeddedWeightsSig(hist.catalog_sig);
+      const weightsStale =
+        Boolean(savedWeightsSig) &&
+        Boolean(currentWeightsSig) &&
+        savedWeightsSig !== currentWeightsSig;
+      lastSolvedWeightsSig.value = savedWeightsSig || currentWeightsSig;
+      weightsStaleBanner.value = weightsStale;
+      const savedLeague = extractHistorySolvedLeague(hist);
+      const activeLeague = props.league.trim();
+      const leagueStale =
+        Boolean(activeLeague) &&
+        (!savedLeague || savedLeague.toLowerCase() !== activeLeague.toLowerCase());
+      lastSolvedLeague.value = savedLeague;
+      if (leagueStale) {
+        marketPricesStaleBanner.value = true;
+      }
       restoredWizardProgress.value = hist.progress ?? null;
       restoredWizardHistoryId.value = hist.id;
       wizardRestoreSeq.value += 1;
@@ -2127,12 +2269,17 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
       if (remapped.manualStartWarning) {
         persistenceNotice.value = remapped.manualStartWarning;
       }
-      emit('solve-updated', solveResult.value);
+      emit(
+        'solve-updated',
+        weightsStale || leagueStale
+          ? null
+          : tagSolveWithLeague(solveResult.value, savedLeague || activeLeague),
+      );
     } else if (!remapped.exactMatch) {
       workbenchView.value = 'editor';
       persistenceNotice.value = joinNotices(remapped.notice, remapped.manualStartWarning);
       resetSolveState(Boolean(state.activeHistoryId));
-    } else if (hist && hist.catalog_sig !== currentSig) {
+    } else if (hist && histStructSig !== currentSig) {
       workbenchView.value = 'editor';
       persistenceNotice.value = joinNotices(
         'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».',
@@ -2178,11 +2325,13 @@ function applyServerSession(state: InitialCraftRestoreState): void {
     persistenceNotice.value = '';
     const remapped = applyEditorDraft(draft, cat);
     const currentSig = computeCatalogSig(cat);
+    const currentWeightsSig = computeWeightsSig(cat);
     const hist = state.activeHistory;
+    const histStructSig = normalizeCatalogSig(hist?.catalog_sig);
 
     if (
       hist &&
-      hist.catalog_sig === currentSig &&
+      histStructSig === currentSig &&
       hist.item_class === loadedClass &&
       hist.plan?.solve_response &&
       hist.plan?.solve_request
@@ -2194,6 +2343,25 @@ function applyServerSession(state: InitialCraftRestoreState): void {
         'Cheapest';
       solveResult.value = hist.plan.solve_response;
       lastSolvedRequest.value = hist.plan.solve_request;
+      lastSolvedDraft.value = hist.plan.goal_draft ?? buildEditorDraft(cat);
+      lastSolvedMode.value = hist.progress?.session_mode ?? craftMode.value;
+      const savedWeightsSig =
+        getDraftWeightsSig(hist.plan.goal_draft) || extractEmbeddedWeightsSig(hist.catalog_sig);
+      const weightsStale =
+        Boolean(savedWeightsSig) &&
+        Boolean(currentWeightsSig) &&
+        savedWeightsSig !== currentWeightsSig;
+      lastSolvedWeightsSig.value = savedWeightsSig || currentWeightsSig;
+      weightsStaleBanner.value = weightsStale;
+      const savedLeague = extractHistorySolvedLeague(hist);
+      const activeLeague = props.league.trim();
+      const leagueStale =
+        Boolean(activeLeague) &&
+        (!savedLeague || savedLeague.toLowerCase() !== activeLeague.toLowerCase());
+      lastSolvedLeague.value = savedLeague;
+      if (leagueStale) {
+        marketPricesStaleBanner.value = true;
+      }
       restoredWizardProgress.value = hist.progress ?? null;
       restoredWizardHistoryId.value = hist.id;
       wizardRestoreSeq.value += 1;
@@ -2202,13 +2370,18 @@ function applyServerSession(state: InitialCraftRestoreState): void {
       if (remapped.manualStartWarning) {
         persistenceNotice.value = remapped.manualStartWarning;
       }
-      emit('solve-updated', solveResult.value);
+      emit(
+        'solve-updated',
+        weightsStale || leagueStale
+          ? null
+          : tagSolveWithLeague(solveResult.value, savedLeague || activeLeague),
+      );
     } else {
       workbenchView.value = 'editor';
       resetSolveState(false);
       if (!remapped.exactMatch) {
         persistenceNotice.value = joinNotices(remapped.notice, remapped.manualStartWarning);
-      } else if (hist && hist.catalog_sig !== currentSig) {
+      } else if (hist && histStructSig !== currentSig) {
         persistenceNotice.value = joinNotices(
           'Сохранённый расчёт и шаги Мастера принадлежат другой версии каталога — кэш расчёта сброшен (запись в истории сохранена). Нажмите «Рассчитать оптимальный крафт».',
           remapped.manualStartWarning,
@@ -2236,10 +2409,12 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
     const draft = entry.plan?.goal_draft;
     const remapped = draft ? applyEditorDraft(draft, cat) : null;
     const currentSig = computeCatalogSig(cat);
+    const currentWeightsSig = computeWeightsSig(cat);
+    const entryStructSig = normalizeCatalogSig(entry.catalog_sig);
 
     if (
       remapped?.exactMatch &&
-      entry.catalog_sig === currentSig &&
+      entryStructSig === currentSig &&
       entry.item_class === loadedClass &&
       entry.plan?.solve_response &&
       entry.plan?.solve_request
@@ -2251,6 +2426,25 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
         'Cheapest';
       solveResult.value = entry.plan.solve_response;
       lastSolvedRequest.value = entry.plan.solve_request;
+      lastSolvedDraft.value = entry.plan.goal_draft ?? buildEditorDraft(cat);
+      lastSolvedMode.value = entry.progress?.session_mode ?? craftMode.value;
+      const savedWeightsSig =
+        getDraftWeightsSig(entry.plan.goal_draft) || extractEmbeddedWeightsSig(entry.catalog_sig);
+      const weightsStale =
+        Boolean(savedWeightsSig) &&
+        Boolean(currentWeightsSig) &&
+        savedWeightsSig !== currentWeightsSig;
+      lastSolvedWeightsSig.value = savedWeightsSig || currentWeightsSig;
+      weightsStaleBanner.value = weightsStale;
+      const savedLeague = extractHistorySolvedLeague(entry);
+      const activeLeague = props.league.trim();
+      const leagueStale =
+        Boolean(activeLeague) &&
+        (!savedLeague || savedLeague.toLowerCase() !== activeLeague.toLowerCase());
+      lastSolvedLeague.value = savedLeague;
+      if (leagueStale) {
+        marketPricesStaleBanner.value = true;
+      }
       restoredWizardProgress.value = entry.progress ?? null;
       restoredWizardHistoryId.value = entry.id;
       wizardRestoreSeq.value += 1;
@@ -2260,7 +2454,12 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
       if (remapped.manualStartWarning) {
         persistenceNotice.value = remapped.manualStartWarning;
       }
-      emit('solve-updated', solveResult.value);
+      emit(
+        'solve-updated',
+        weightsStale || leagueStale
+          ? null
+          : tagSolveWithLeague(solveResult.value, savedLeague || activeLeague),
+      );
       resumedId = entry.id;
     } else {
       workbenchView.value = 'editor';
@@ -2364,21 +2563,31 @@ watch(
       return;
     }
 
-    const catalogSigChanged =
+    const structureSigChanged =
       oldCat !== null &&
       oldCat !== undefined &&
-      computeCatalogSig(oldCat) !== computeCatalogSig(cat);
+      computeCatalogStructureSig(oldCat) !== computeCatalogStructureSig(cat);
+    const weightsSigChanged =
+      oldCat !== null &&
+      oldCat !== undefined &&
+      computeWeightsSig(oldCat) !== computeWeightsSig(cat);
 
+    const sameStringArray = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((v, i) => v === b[i]);
     const valid = selectedBaseKeys.value.filter((k) => cat.bases.some((b) => b.id === k));
     if (valid.length) {
-      selectedBaseKeys.value = valid;
+      if (!sameStringArray(selectedBaseKeys.value, valid)) {
+        selectedBaseKeys.value = valid;
+      }
     } else if (cat.bases.length) {
       const neutral =
         cat.bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? cat.bases[0];
-      selectedBaseKeys.value = [neutral.id];
+      if (!sameStringArray(selectedBaseKeys.value, [neutral.id])) {
+        selectedBaseKeys.value = [neutral.id];
+      }
     }
 
-    if (catalogSigChanged) {
+    if (structureSigChanged) {
       hydrateDepth += 1;
       try {
         const hadActivePlan = solveResult.value !== null || lastSolvedRequest.value !== null;
@@ -2493,6 +2702,16 @@ watch(
       } finally {
         endHydrateOnNextTick();
       }
+    } else if (weightsSigChanged) {
+      // Weights changed (e.g. edited in DataWeightsTab): preserve the filled form verbatim,
+      // visibly mark existing plans stale, and clear stale Trade2 break-even thresholds.
+      if (solveResult.value !== null || lastSolvedRequest.value !== null) {
+        weightsStaleBanner.value = true;
+        emit('solve-updated', null);
+      }
+      if (props.sessionReady && initializedDefaults.value && hydrateDepth === 0) {
+        emit('craft-draft-changed', buildEditorDraft(cat), false);
+      }
     }
 
     snapshotCatalogIndex(cat);
@@ -2588,6 +2807,25 @@ watch(
   (rev) => {
     if (rev > 0 && initializedDefaults.value && solveResult.value !== null) {
       marketPricesStaleBanner.value = true;
+    }
+  },
+);
+
+watch(
+  () => props.league,
+  (nextLeague, prevLeague) => {
+    const next = (nextLeague ?? '').trim().toLowerCase();
+    const prev = (prevLeague ?? '').trim().toLowerCase();
+    if (!next || next === prev) return;
+    if (prev) {
+      cachedTradeUrls.clear();
+    }
+    if (initializedDefaults.value && solveResult.value !== null) {
+      const solvedLg = lastSolvedLeague.value.trim().toLowerCase();
+      if (!solvedLg || solvedLg !== next) {
+        marketPricesStaleBanner.value = true;
+        emit('solve-updated', null);
+      }
     }
   },
 );
@@ -2889,36 +3127,45 @@ function familyByGroup(mg: number): WandModFamilyDto | undefined {
 }
 
 async function saveCurrentPreset(): Promise<void> {
+  if (savingPreset.value) return;
   const name = presetName.value.trim();
   if (!name) return;
-  const mapReqWithKey = (r: SolveModReqInput) => {
-    const fam = familyByGroup(r.mod_group);
-    const minTierObj = fam?.tiers.find((t) => t.tier === r.min_tier);
-    const maxTierObj = fam?.tiers.find((t) => t.tier === r.max_tier);
-    return {
-      ...r,
-      family_key: fam?.family_key ?? null,
-      min_tier_mod_id: minTierObj?.mod_id ?? null,
-      max_tier_mod_id: maxTierObj?.mod_id ?? null,
+  savingPreset.value = true;
+  presetError.value = '';
+  try {
+    const mapReqWithKey = (r: SolveModReqInput) => {
+      const fam = familyByGroup(r.mod_group);
+      const minTierObj = fam?.tiers.find((t) => t.tier === r.min_tier);
+      const maxTierObj = fam?.tiers.find((t) => t.tier === r.max_tier);
+      return {
+        ...r,
+        family_key: fam?.family_key ?? null,
+        min_tier_mod_id: minTierObj?.mod_id ?? null,
+        max_tier_mod_id: maxTierObj?.mod_id ?? null,
+      };
     };
-  };
-  await api.saveGoal(name, {
-    item_class: activeClassId.value,
-    base_keys: [...selectedBaseKeys.value],
-    auto_base: autoBase.value,
-    auto_ilvl: autoIlvl.value,
-    ilvl: ilvl.value,
-    required: required.value.map(mapReqWithKey),
-    groups: groups.value.map((g) => ({
-      required_count: g.required_count,
-      requirements: g.requirements.map(mapReqWithKey),
-    })),
-    budget: normalizeBudget(budget.value),
-    budget_unit: budgetUnit.value,
-  });
-  presetName.value = '';
-  showSavePresetInput.value = false;
-  emit('goals-changed');
+    await api.saveGoal(name, {
+      item_class: activeClassId.value,
+      base_keys: [...selectedBaseKeys.value],
+      auto_base: autoBase.value,
+      auto_ilvl: autoIlvl.value,
+      ilvl: normalizeIlvl(ilvl.value),
+      required: required.value.map(mapReqWithKey),
+      groups: groups.value.map((g) => ({
+        required_count: g.required_count,
+        requirements: g.requirements.map(mapReqWithKey),
+      })),
+      budget: normalizeBudget(budget.value),
+      budget_unit: budgetUnit.value,
+    });
+    presetName.value = '';
+    showSavePresetInput.value = false;
+    emit('goals-changed');
+  } catch (err) {
+    presetError.value = err instanceof Error ? err.message : 'Не удалось сохранить пресет.';
+  } finally {
+    savingPreset.value = false;
+  }
 }
 
 function handlePresetSelectChange(ev: Event): void {
@@ -3044,7 +3291,7 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
       };
     };
 
-    if (parsed.ilvl) ilvl.value = parsed.ilvl;
+    if (parsed.ilvl != null) ilvl.value = normalizeIlvl(parsed.ilvl);
     let unresolved = 0;
     if (parsed.required) {
       const next: SolveModReqInput[] = [];
@@ -3081,10 +3328,18 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
 }
 
 async function removeSelectedPreset(): Promise<void> {
-  if (!selectedPresetId.value) return;
-  await api.deleteGoal(selectedPresetId.value);
-  selectedPresetId.value = '';
-  emit('goals-changed');
+  if (!selectedPresetId.value || savingPreset.value) return;
+  savingPreset.value = true;
+  presetError.value = '';
+  try {
+    await api.deleteGoal(selectedPresetId.value);
+    selectedPresetId.value = '';
+    emit('goals-changed');
+  } catch (err) {
+    presetError.value = err instanceof Error ? err.message : 'Не удалось удалить пресет.';
+  } finally {
+    savingPreset.value = false;
+  }
 }
 
 async function parseManualClipboard(): Promise<void> {
@@ -3109,16 +3364,31 @@ async function parseManualClipboard(): Promise<void> {
   }
 }
 
+function filterEntryOffersForActiveLeague(
+  offers: readonly CustomEntryOfferInput[],
+): CustomEntryOfferInput[] {
+  const active = (props.league ?? '').trim().toLowerCase();
+  if (!active) return [...offers];
+  return offers.filter((o) => {
+    const offerLeague = typeof o.league === 'string' ? o.league.trim().toLowerCase() : '';
+    return !offerLeague || offerLeague === active;
+  });
+}
+
 function buildSolveRequest(): SolveRequest {
   const isContinue = continueModeItemValid.value;
   const startItem =
     isContinue && activeStartItem.value ? stripStartItemMetadata(activeStartItem.value) : null;
+  const safeIlvl = normalizeIlvl(ilvl.value);
   const effectiveIlvl = isContinue
-    ? (startItem?.ilvl ??
-      (continueSource.value === 'clipboard'
-        ? (props.liveClipboard?.parsed.item_level ?? ilvl.value)
-        : ilvl.value))
-    : ilvl.value;
+    ? normalizeIlvl(
+        startItem?.ilvl ??
+          (continueSource.value === 'clipboard'
+            ? (props.liveClipboard?.parsed.item_level ?? safeIlvl)
+            : safeIlvl),
+        safeIlvl,
+      )
+    : safeIlvl;
 
   const matchedStartBase =
     isContinue && startItem?.base_id != null
@@ -3156,7 +3426,7 @@ function buildSolveRequest(): SolveRequest {
       })),
     })),
     current_item: startItem,
-    entry_offers: props.customEntryOffers,
+    entry_offers: filterEntryOffersForActiveLeague(props.customEntryOffers),
     budget: normalizeBudget(budget.value),
     budget_unit: budgetUnit.value,
     salvage_good_miss_ex:
@@ -3254,6 +3524,10 @@ async function runSolve(
   _legacyScroll = false,
   isBackgroundRefresh = false,
   explicitRequest?: SolveRequest,
+  explicitSnapshot?: {
+    draft: CraftEditorDraft | null;
+    mode: 'scratch' | 'continue';
+  },
 ): Promise<void> {
   if (!explicitRequest && !required.value.length && !groups.value.length) {
     resetSolveState();
@@ -3279,22 +3553,63 @@ async function runSolve(
   solving.value = true;
   solveError.value = '';
   marketPricesStaleBanner.value = false;
+  weightsStaleBanner.value = false;
+
+  // Snapshot request, editor draft, mode, and catalog/weights revision BEFORE awaiting solve so
+  // concurrent edits or background catalog refreshes cannot attach a plan to the wrong item.
+  const solveCatalog = props.catalog;
+  const solveClassId = solveCatalog?.item_class_id || activeClassId.value;
+  const solveCatalogSig = computeCatalogSig(solveCatalog);
+  const solveWeightsSig = computeWeightsSig(solveCatalog);
+  const solveLeague = props.league.trim();
+  const solveMode = explicitSnapshot ? explicitSnapshot.mode : craftMode.value;
+  const clonedExplicitDraft = explicitSnapshot?.draft
+    ? withDraftSolvedLeague(
+        withDraftWeightsSig(
+          {
+            ...(JSON.parse(JSON.stringify(explicitSnapshot.draft)) as CraftEditorDraft),
+            catalog_sig: solveCatalogSig,
+          },
+          solveWeightsSig,
+        ),
+        solveLeague,
+      )
+    : null;
+  const solveDraft = explicitSnapshot
+    ? clonedExplicitDraft
+    : solveCatalog
+      ? withDraftSolvedLeague(buildEditorDraft(solveCatalog), solveLeague)
+      : null;
+  const solveSpeedPriority =
+    explicitSnapshot?.draft && Number.isFinite(explicitSnapshot.draft.speed_priority)
+      ? explicitSnapshot.draft.speed_priority
+      : speedPriority.value;
+  const solveRuleProfile =
+    explicitSnapshot?.draft?.rule_profile ?? explicitRequest?.rule_profile ?? ruleProfile.value;
+
   try {
     const req = JSON.parse(
       JSON.stringify(explicitRequest ?? buildSolveRequest()),
     ) as SolveRequest;
+    req.entry_offers = filterEntryOffersForActiveLeague(req.entry_offers ?? []);
     const res = await api.solve(req, controller.signal, solveId);
     if (reqId !== solveRequestId) return;
+    if ((props.catalog?.item_class_id || activeClassId.value) !== solveClassId) {
+      return;
+    }
     solveError.value = '';
     cachedTradeUrls.clear();
     lastSolvedRequest.value = req;
+    lastSolvedMode.value = solveMode;
+    lastSolvedWeightsSig.value = solveWeightsSig;
+    lastSolvedLeague.value = solveLeague;
 
     const kinds = res.report.strategies.map((s) => s.kind);
     const deduped = deduplicateStrategies(res.report.strategies);
     let preferredKind: StrategyKind = selectedStrategyKind.value;
-    if (speedPriority.value <= 25 && kinds.includes('Cheapest')) {
+    if (solveSpeedPriority <= 25 && kinds.includes('Cheapest')) {
       preferredKind = 'Cheapest';
-    } else if (speedPriority.value >= 75 && kinds.includes('Fastest')) {
+    } else if (solveSpeedPriority >= 75 && kinds.includes('Fastest')) {
       preferredKind = 'Fastest';
     } else if (kinds.includes('Balanced')) {
       preferredKind = 'Balanced';
@@ -3303,6 +3618,20 @@ async function runSolve(
     }
     selectedStrategyKind.value = resolvePrimaryStrategyKind(preferredKind, deduped);
 
+    if (solveDraft) {
+      solveDraft.selected_strategy_kind = selectedStrategyKind.value;
+    }
+    lastSolvedDraft.value = solveDraft;
+
+    const weightsChangedDuringSolve =
+      props.catalog !== null &&
+      solveCatalog !== null &&
+      computeWeightsSig(props.catalog) !== solveWeightsSig;
+    const activeLeagueAfterSolve = props.league.trim();
+    const leagueChangedDuringSolve =
+      Boolean(activeLeagueAfterSolve) &&
+      (!solveLeague || activeLeagueAfterSolve.toLowerCase() !== solveLeague.toLowerCase());
+
     if (!isBackgroundRefresh) {
       restoredWizardProgress.value = null;
       restoredWizardHistoryId.value = null;
@@ -3310,15 +3639,26 @@ async function runSolve(
       solveRunId.value += 1;
     }
     solveResult.value = res;
-    emit('solve-updated', res);
+    if (weightsChangedDuringSolve) {
+      weightsStaleBanner.value = true;
+    } else {
+      weightsStaleBanner.value = false;
+    }
+    if (leagueChangedDuringSolve) {
+      marketPricesStaleBanner.value = true;
+    }
+    if (weightsChangedDuringSolve || leagueChangedDuringSolve) {
+      emit('solve-updated', null);
+    } else {
+      emit('solve-updated', tagSolveWithLeague(res, solveLeague || activeLeagueAfterSolve));
+    }
 
-    if (!isBackgroundRefresh && props.catalog) {
-      const goalDraft = buildEditorDraft(props.catalog);
+    if (!isBackgroundRefresh && solveCatalog && solveDraft) {
       const initialProgress = buildInitialWizardProgress(
         req,
         res,
-        craftMode.value,
-        props.catalog,
+        solveMode,
+        solveCatalog,
         selectedStrategyKind.value,
       );
       const cheapest =
@@ -3328,20 +3668,20 @@ async function runSolve(
         : 0;
       const rate = res.divine_to_exalted > 0 ? res.divine_to_exalted : 120;
       emit('history-create', {
-        title: buildHistoryTitle(req.required, req.groups, res, props.catalog, props.modLang),
-        item_class: activeClassId.value,
+        title: buildHistoryTitle(req.required, req.groups, res, solveCatalog, props.modLang),
+        item_class: solveClassId,
         base_name_ru: res.best_base_name_ru || res.best_base_name_en,
         base_name_en: res.best_base_name_en,
         ilvl: res.auto_ilvl_chosen ?? req.ilvl,
-        rule_profile: req.rule_profile ?? ruleProfile.value,
+        rule_profile: req.rule_profile ?? solveRuleProfile,
         status: deriveHistoryStatus(initialProgress.phase, initialProgress.step_count),
         expected_cost_ex: expectedEx,
         expected_cost_div: expectedEx / rate,
         spent_ex: 0,
         steps_completed: 0,
-        catalog_sig: computeCatalogSig(props.catalog),
+        catalog_sig: solveCatalogSig,
         plan: {
-          goal_draft: goalDraft,
+          goal_draft: solveDraft,
           solve_request: req,
           solve_response: res,
         },
@@ -3376,14 +3716,105 @@ onUnmounted(() => {
   hoveredBase.value = null;
 });
 
-defineExpose({
-  prepareHistoryResume,
-  applyPreparedHistoryResume,
-  applyServerSession,
-  hasProtectedManualStartItem: () =>
+function handleWizardProgressChanged(
+  prog: CraftHistoryProgressPayload,
+  st: CraftHistoryStatus,
+): void {
+  const targetId = restoredWizardHistoryId.value ?? props.activeHistoryId;
+  restoredWizardProgress.value = prog;
+  if (targetId && !restoredWizardHistoryId.value) {
+    restoredWizardHistoryId.value = targetId;
+  }
+  emit('wizard-progress-changed', prog, st, targetId);
+}
+
+function handleWizardNewSession(): void {
+  const req = lastSolvedRequest.value ?? publishedSolveRequest.value;
+  const res = solveResult.value;
+  const cat = props.catalog;
+  restoredWizardProgress.value = null;
+  restoredWizardHistoryId.value = null;
+  emit('active-history-cleared');
+  if (!req || !res || !cat) return;
+
+  const baseGoalDraft: CraftEditorDraft = lastSolvedDraft.value
+    ? { ...lastSolvedDraft.value, selected_strategy_kind: selectedStrategyKind.value }
+    : buildEditorDraft(cat);
+  const goalDraft: CraftEditorDraft = lastSolvedLeague.value
+    ? withDraftSolvedLeague(baseGoalDraft, lastSolvedLeague.value)
+    : baseGoalDraft;
+  const initialProgress = buildInitialWizardProgress(
+    req,
+    res,
+    lastSolvedMode.value,
+    cat,
+    selectedStrategyKind.value,
+  );
+  const cheapest =
+    res.report.strategies.find((s) => s.kind === 'Cheapest') ?? res.report.strategies[0];
+  const expectedEx = Number.isFinite(cheapest?.expected_cost)
+    ? Math.max(0, cheapest!.expected_cost)
+    : 0;
+  const rate = res.divine_to_exalted > 0 ? res.divine_to_exalted : 120;
+  emit('history-create', {
+    title: buildHistoryTitle(req.required, req.groups, res, cat, props.modLang),
+    item_class: req.item_class ?? cat.item_class_id ?? activeClassId.value,
+    base_name_ru: res.best_base_name_ru || res.best_base_name_en,
+    base_name_en: res.best_base_name_en,
+    ilvl: res.auto_ilvl_chosen ?? req.ilvl,
+    rule_profile: req.rule_profile ?? ruleProfile.value,
+    status: deriveHistoryStatus(initialProgress.phase, initialProgress.step_count),
+    expected_cost_ex: expectedEx,
+    expected_cost_div: expectedEx / rate,
+    spent_ex: 0,
+    steps_completed: 0,
+    catalog_sig: computeCatalogSig(cat),
+    plan: {
+      goal_draft: goalDraft,
+      solve_request: req,
+      solve_response: res,
+    },
+    progress: initialProgress,
+  });
+}
+
+function hasProtectedCraftSession(): boolean {
+  if (solveResult.value === null) return false;
+  if (wizardRef.value?.hasProtectedSession()) return true;
+  const prog = restoredWizardProgress.value;
+  return Boolean(
+    prog &&
+      (prog.step_count > 0 ||
+        prog.history.length > 0 ||
+        prog.phase === 'done' ||
+        prog.auto_sync_clipboard === false),
+  );
+}
+
+function hasProtectedManualStartItem(): boolean {
+  return (
     craftMode.value === 'continue' &&
     continueSource.value === 'manual' &&
-    manualStartItem.value !== null,
+    manualStartItem.value !== null
+  );
+}
+
+function getClipboardProtectionReason(): 'wizard' | 'manual' | null {
+  if (hasProtectedCraftSession()) return 'wizard';
+  if (hasProtectedManualStartItem()) return 'manual';
+  return null;
+}
+
+defineExpose({
+  prepareHistoryResume,
+  clearHistoryResumeSuppression: () => {
+    suppressNextClassPreset = false;
+  },
+  applyPreparedHistoryResume,
+  applyServerSession,
+  hasProtectedManualStartItem,
+  hasProtectedCraftSession,
+  getClipboardProtectionReason,
   openClipboardSource: () => {
     pendingSameClassClipboard.value = null;
     craftMode.value = 'continue';
@@ -4248,11 +4679,23 @@ function formatOutwardBound(ex: number, divToEx: number, mode: 'floor' | 'ceil')
 }
 
 function deepenAndResolve(targetDepth: number): void {
-  maxStatesDepth.value = targetDepth;
   const baseReq = lastSolvedRequest.value;
-  const nextReq: SolveRequest = baseReq
-    ? { ...baseReq, max_states: targetDepth }
-    : { ...buildSolveRequest(), max_states: targetDepth };
+  if (baseReq) {
+    const baseDraft = lastSolvedDraft.value
+      ? ({
+          ...(JSON.parse(JSON.stringify(lastSolvedDraft.value)) as CraftEditorDraft),
+          max_states_depth: targetDepth,
+        } as CraftEditorDraft)
+      : null;
+    const nextReq: SolveRequest = { ...baseReq, max_states: targetDepth };
+    void runSolve(false, false, nextReq, {
+      draft: baseDraft,
+      mode: lastSolvedMode.value,
+    });
+    return;
+  }
+  maxStatesDepth.value = targetDepth;
+  const nextReq: SolveRequest = { ...buildSolveRequest(), max_states: targetDepth };
   void runSolve(false, false, nextReq);
 }
 
@@ -4293,12 +4736,14 @@ function breakEvenTradeParams(be: EntryBreakEven): PendingTradeSearch | null {
 }
 
 function checkBreakEvenLots(be: EntryBreakEven): void {
+  if (areTradeThresholdsStale.value) return;
   const params = breakEvenTradeParams(be);
   if (!params) return;
   emit('check-trade', params);
 }
 
 async function openBreakEvenTrade2(be: EntryBreakEven): Promise<void> {
+  if (areTradeThresholdsStale.value) return;
   const params = breakEvenTradeParams(be);
   if (!params) return;
   if (params.directTradeUrlSupported === false || (params.expectedAffixes?.length ?? 0) > 0) {
@@ -4405,13 +4850,57 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         <button type="button" class="btn btn-sm btn-primary" @click="activateReceivedClipboardItem">
           Использовать полученный предмет
         </button>
-        <button type="button" class="btn btn-sm btn-ghost" @click="pendingSameClassClipboard = null">
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Скрыть уведомление о предмете из буфера"
+          @click="pendingSameClassClipboard = null"
+        >
           ✕
         </button>
       </div>
     </div>
 
-    <div v-if="marketPricesStaleBanner && solveResult" class="alert alert-warn row-between notice-strip">
+    <div v-if="weightsStaleBanner && solveResult" class="alert alert-warn row-between notice-strip">
+      <span>Веса модов изменились — прежний план и пороги Trade2 устарели. Нажмите «Пересчитать» для расчёта по новым весам</span>
+      <div class="row-wrap" style="gap: 6px">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="solving"
+          @click="runSolve(false)"
+        >
+          ↻ Пересчитать
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Скрыть уведомление об изменении весов"
+          @click="weightsStaleBanner = false"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+
+    <div v-if="isSolveLeagueStale && solveResult" class="alert alert-warn row-between notice-strip">
+      <span>
+        Расчёт выполнен для {{ lastSolvedLeague ? `лиги «${lastSolvedLeague}»` : 'другой лиги' }},
+        а активна «{{ league }}» — пороги и поиск Trade2 отключены до пересчёта в текущей лиге.
+      </span>
+      <div class="row-wrap" style="gap: 6px">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="solving"
+          @click="runSolve(false)"
+        >
+          ↻ Пересчитать
+        </button>
+      </div>
+    </div>
+
+    <div v-else-if="marketPricesStaleBanner && solveResult" class="alert alert-warn row-between notice-strip">
       <span>Цены рынка обновились — нажмите «Пересчитать» для расчёта по новым ценам</span>
       <div class="row-wrap" style="gap: 6px">
         <button
@@ -4422,10 +4911,27 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         >
           ↻ Пересчитать
         </button>
-        <button type="button" class="btn btn-sm btn-ghost" @click="marketPricesStaleBanner = false">
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          aria-label="Скрыть уведомление об обновлении цен"
+          @click="marketPricesStaleBanner = false"
+        >
           ✕
         </button>
       </div>
+    </div>
+
+    <div v-if="presetError" class="alert alert-error row-between notice-strip">
+      <span>{{ presetError }}</span>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        aria-label="Закрыть ошибку пресета"
+        @click="presetError = ''"
+      >
+        ✕
+      </button>
     </div>
 
     <!-- 1. COMPACT CONSTRUCTOR SUB-TOOLBAR (~38px, only in Editor Mode) -->
@@ -4434,6 +4940,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         <div class="segmented-mode" role="tablist" aria-label="Режим крафта">
           <button
             type="button"
+            role="tab"
+            :aria-selected="craftMode === 'scratch'"
             class="seg-btn"
             :class="{ active: craftMode === 'scratch' }"
             @click="craftMode = 'scratch'"
@@ -4442,6 +4950,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </button>
           <button
             type="button"
+            role="tab"
+            :aria-selected="craftMode === 'continue'"
             class="seg-btn"
             :class="{ active: craftMode === 'continue' }"
             @click="openContinueTab"
@@ -4467,12 +4977,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           :value="selectedClassId"
           class="select class-select strip-class-select"
           title="Класс предмета PoE 2"
-          @change="
-            (ev) => {
-              pendingPresetToLoad = null;
-              emit('select-class', (ev.target as HTMLSelectElement).value);
-            }
-          "
+          @change="onStripClassChange"
         >
           <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
             {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.base_count }} б. · {{ cls.mod_count }} м.)
@@ -4513,6 +5018,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             type="button"
             class="btn btn-sm btn-crimson"
             title="Удалить выбранный пресет"
+            aria-label="Удалить выбранный пресет"
+            :disabled="savingPreset"
             @click="removeSelectedPreset"
           >
             ✕
@@ -4522,7 +5029,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             type="button"
             class="btn btn-sm"
             title="Сохранить текущую цель в SQLite"
-            @click="showSavePresetInput = true"
+            @click="
+              presetError = '';
+              showSavePresetInput = true;
+            "
           >
             Сохранить
           </button>
@@ -4531,12 +5041,29 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               v-model="presetName"
               class="input preset-name-input"
               placeholder="Имя пресета..."
-              @keydown.enter="saveCurrentPreset"
+              :disabled="savingPreset"
+              @keydown.enter.prevent="saveCurrentPreset"
             />
-            <button type="button" class="btn btn-sm" :disabled="!presetName.trim()" @click="saveCurrentPreset">
-              OK
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="savingPreset || !presetName.trim()"
+              @click="saveCurrentPreset"
+            >
+              {{ savingPreset ? '…' : 'OK' }}
             </button>
-            <button type="button" class="btn btn-sm btn-ghost" @click="showSavePresetInput = false">✕</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              aria-label="Отменить сохранение пресета"
+              :disabled="savingPreset"
+              @click="
+                showSavePresetInput = false;
+                presetError = '';
+              "
+            >
+              ✕
+            </button>
           </template>
         </div>
 
@@ -4547,7 +5074,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           title="Перейти к рассчитанным результатам и мастеру"
           @click="switchWorkbenchView('results')"
         >
-          Результаты →
+          Результаты
         </button>
       </div>
     </section>
@@ -4592,6 +5119,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <div class="segmented-mode segmented-mode--compact" role="tablist" aria-label="Источник стартового предмета">
               <button
                 type="button"
+                role="tab"
+                :aria-selected="continueSource === 'clipboard'"
                 class="seg-btn seg-btn--sm"
                 :class="{ active: continueSource === 'clipboard' }"
                 @click="switchContinueSource('clipboard')"
@@ -4600,6 +5129,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </button>
               <button
                 type="button"
+                role="tab"
+                :aria-selected="continueSource === 'manual'"
                 class="seg-btn seg-btn--sm"
                 :class="{ active: continueSource === 'manual' }"
                 @click="switchContinueSource('manual')"
@@ -4662,11 +5193,21 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <button
                     v-if="liveClipboard.can_use_as_start && !clipboardBlockReason"
                     type="button"
-                    class="btn btn-sm mb-copy-btn"
+                    class="btn btn-sm mb-copy-btn lab-icon-btn"
                     title="Скопировать предмет в «Конструктор базы» для правок и экспериментов"
                     @click="openClipboardInManualBuilder"
                   >
-                    ✎ Редактировать в конструкторе
+                    <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"
+                      />
+                    </svg>
+                    <span>Редактировать в конструкторе</span>
                   </button>
                 </div>
               </div>
@@ -4762,10 +5303,20 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </div>
               <button
                 type="button"
-                class="btn btn-sm mb-manual-entry-btn"
+                class="btn btn-sm mb-manual-entry-btn lab-icon-btn"
                 @click="switchContinueSource('manual')"
               >
-                ✎ Нарисовать предмет вручную (Конструктор базы)
+                <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"
+                  />
+                </svg>
+                <span>Собрать предмет вручную (Конструктор базы)</span>
               </button>
             </div>
 
@@ -4804,6 +5355,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost"
+                  aria-label="Скрыть уведомление о предмете из буфера"
                   @click="pendingSameClassClipboard = null"
                 >
                   ✕
@@ -4953,7 +5505,19 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             <!-- 1-Click Quick-Start Strip from Goal -->
             <div v-if="quickStartGoalMods.length || manualStartItem.affixes.length" class="mb-quickstart">
               <div class="row-between" style="gap: 6px; margin-bottom: 4px">
-                <span class="mb-qs-title">⚡ Быстрый старт из цели</span>
+                <span class="mb-qs-title lab-icon-label">
+                  <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                    />
+                  </svg>
+                  Быстрый старт из цели
+                </span>
                 <button
                   v-if="manualStartItem.affixes.length"
                   type="button"
@@ -5368,14 +5932,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               <label class="muted" style="font-size: 0.8rem; white-space: nowrap">
                 ilvl: <strong class="mono" style="color: var(--text-gold)">{{ ilvl }}</strong>
               </label>
-              <input v-model.number="ilvl" type="range" min="1" max="85" style="flex: 1" />
+              <input v-model.number="ilvl" type="range" min="1" max="100" style="flex: 1" />
               <input
-                v-model.number="ilvl"
+                :value="ilvl"
                 class="input mono"
                 type="number"
                 min="1"
                 max="100"
                 style="width: 62px; padding: 3px 6px"
+                @input="onManualIlvlInput"
+                @blur="onManualIlvlBlur"
               />
             </div>
 
@@ -5467,8 +6033,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               :aria-expanded="paramsExpanded"
               @click="paramsExpanded = !paramsExpanded"
             >
-              <span>
-                {{ paramsExpanded ? '▾' : '▸' }} ⚙ Параметры расчёта
+              <span class="lab-icon-label">
+                <span>{{ paramsExpanded ? '▾' : '▸' }}</span>
+                <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M4 7h16M4 12h16M4 17h16"
+                  />
+                  <circle cx="9" cy="7" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+                  <circle cx="15" cy="12" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+                  <circle cx="11" cy="17" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+                </svg>
+                <span>Параметры расчёта</span>
               </span>
               <span class="muted mono" style="font-size: 0.72rem">
                 {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} ·
@@ -5634,20 +6214,40 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           <div class="editor-cta-bar">
             <button
               type="button"
-              class="btn btn-primary solve-cta-btn"
+              class="btn btn-primary solve-cta-btn lab-icon-btn"
               :disabled="solving || solveBlockedByContinueItem"
               :title="solveBlockedTitle"
               @click="handleStartSolve"
             >
-              ⚡ {{ solving ? 'РАСЧЁТ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                />
+              </svg>
+              <span>{{ solving ? 'РАСЧЁТ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}</span>
             </button>
             <button
               type="button"
-              class="btn sim-cta-btn"
+              class="btn sim-cta-btn lab-icon-btn"
               title="Открыть интерактивный симулятор и авто-тестер стратегий"
               @click="handleOpenSimulator"
             >
-              🧪 Симулятор
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
+                />
+              </svg>
+              <span>Симулятор</span>
             </button>
           </div>
 
@@ -5661,10 +6261,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           <div class="docked-actions-row">
             <button
               type="button"
-              class="btn btn-primary docked-edit-btn"
+              class="btn btn-primary docked-edit-btn lab-icon-btn"
+              :disabled="solving"
+              :title="solving ? 'Дождитесь завершения расчёта или нажмите «Отмена»' : 'Вернуться к редактированию предмета и цели'"
               @click="switchWorkbenchView('editor')"
             >
-              ✎ Изменить предмет
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"
+                />
+              </svg>
+              <span>Изменить предмет</span>
             </button>
             <button
               type="button"
@@ -5832,7 +6444,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               class="fallback-price-pill"
               :title="`Нет живой котировки poe.ninja — использованы резервные цены для: ${solveResult.fallback_price_currencies.join(', ')}`"
             >
-              <span class="fp-icon" aria-hidden="true">⚠</span>
+              <svg class="ui-icon fp-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3 2.5 20h19L12 3Zm0 7v4m0 3.5h.01"
+                />
+              </svg>
               <span class="fp-text">
                 Резервные цены ({{ solveResult.fallback_price_currencies.length }}):
                 <strong>{{ solveResult.fallback_price_currencies.slice(0, 4).join(', ') }}<template v-if="solveResult.fallback_price_currencies.length > 4"> +{{ solveResult.fallback_price_currencies.length - 4 }}</template></strong>
@@ -5873,38 +6494,58 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         @pick-or-mod="pickOrAlternative"
       />
 
-      <!-- RIGHT FULL-HEIGHT 4-TAB WORKBENCH PANE (Results Mode only) -->
-      <section v-if="workbenchView === 'results'" class="stage-results-pane">
+      <!-- RIGHT FULL-HEIGHT 4-TAB WORKBENCH PANE (v-show preserves CraftMasterWizard & Simulator state!) -->
+      <section v-show="workbenchView === 'results'" class="stage-results-pane">
         <div class="results-tabs-bar" role="tablist" aria-label="Режимы результатов крафта">
           <button
+            :ref="(el) => setResultsTabBtnRef(0, el)"
             type="button"
+            role="tab"
+            :aria-selected="resultsTab === 'wizard'"
+            :tabindex="resultsTab === 'wizard' ? 0 : -1"
             class="res-tab-btn"
             :class="{ active: resultsTab === 'wizard' }"
             @click="resultsTab = 'wizard'"
+            @keydown="onResultsTabKeyDown($event, 0)"
           >
             Пошаговый мастер
           </button>
           <button
+            :ref="(el) => setResultsTabBtnRef(1, el)"
             type="button"
+            role="tab"
+            :aria-selected="resultsTab === 'plan'"
+            :tabindex="resultsTab === 'plan' ? 0 : -1"
             class="res-tab-btn"
             :class="{ active: resultsTab === 'plan' }"
             @click="resultsTab = 'plan'"
+            @keydown="onResultsTabKeyDown($event, 1)"
           >
             Полный план и Валюта
           </button>
           <button
+            :ref="(el) => setResultsTabBtnRef(2, el)"
             type="button"
+            role="tab"
+            :aria-selected="resultsTab === 'graph'"
+            :tabindex="resultsTab === 'graph' ? 0 : -1"
             class="res-tab-btn"
             :class="{ active: resultsTab === 'graph' }"
             @click="resultsTab = 'graph'"
+            @keydown="onResultsTabKeyDown($event, 2)"
           >
             Граф крафта
           </button>
           <button
+            :ref="(el) => setResultsTabBtnRef(3, el)"
             type="button"
+            role="tab"
+            :aria-selected="resultsTab === 'simulator'"
+            :tabindex="resultsTab === 'simulator' ? 0 : -1"
             class="res-tab-btn"
             :class="{ active: resultsTab === 'simulator' }"
             @click="resultsTab = 'simulator'"
+            @keydown="onResultsTabKeyDown($event, 3)"
           >
             Симулятор крафта
           </button>
@@ -5920,11 +6561,28 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 · {{ annotateText(formatLabel(focusedWizardStep.state_summary_en, focusedWizardStep.state_summary_ru, modLang)) }}
               </span>
             </span>
-            <button type="button" class="btn btn-sm btn-ghost" @click="focusedWizardStep = null">✕</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              aria-label="Скрыть баннер шага из графа"
+              @click="focusedWizardStep = null"
+            >
+              ✕
+            </button>
           </div>
 
           <div v-if="activeStrategyAbandonsBase" class="alert alert-warn base-abandon-banner">
-            <strong>⚠ Ваша база не используется — выбрана покупка / старт с нуля</strong>
+            <svg class="ui-icon fp-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M12 3 2.5 20h19L12 3Zm0 7v4m0 3.5h.01"
+              />
+            </svg>
+            <strong>Ваша база не используется — выгоднее купить заготовку или начать с нуля</strong>
           </div>
 
           <section v-if="solveResult && publishedSolveRequest && catalog" class="panel">
@@ -5936,18 +6594,18 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               :active-strategy-kind="selectedStrategyKind"
               :catalog="catalog"
               :mod-lang="modLang"
-              :mode="craftMode"
+              :mode="lastSolvedMode"
               :continue-source="continueSource"
               :live-clipboard="liveClipboard"
               :clipboard-capture-seq="clipboardCaptureSeq"
               :solving="solving"
+              :active="props.active && workbenchView === 'results' && resultsTab === 'wizard'"
               :restored-progress="restoredWizardProgress"
               :restored-history-id="restoredWizardHistoryId ?? activeHistoryId"
               :restore-seq="wizardRestoreSeq"
               @clipboard-updated="(p) => emit('clipboard-updated', p)"
-              @progress-changed="
-                (prog, st) => emit('wizard-progress-changed', prog, st, restoredWizardHistoryId)
-              "
+              @progress-changed="handleWizardProgressChanged"
+              @new-session="handleWizardNewSession"
             />
           </section>
 
@@ -5958,12 +6616,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </p>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn btn-primary lab-icon-btn"
               :disabled="solving || solveBlockedByContinueItem"
               :title="solveBlockedTitle"
               @click="handleStartSolve"
             >
-              ⚡ Рассчитать оптимальный крафт
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                />
+              </svg>
+              <span>Рассчитать оптимальный крафт</span>
             </button>
           </section>
         </div>
@@ -5977,12 +6645,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </p>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn btn-primary lab-icon-btn"
               :disabled="solving || solveBlockedByContinueItem"
               :title="solveBlockedTitle"
               @click="handleStartSolve"
             >
-              ⚡ Рассчитать оптимальный крафт
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                />
+              </svg>
+              <span>Рассчитать оптимальный крафт</span>
             </button>
           </section>
 
@@ -5998,7 +6676,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               kind="wand"
             />
             <div>
-              <div class="verdict-kicker">Вердикт оптимизатора</div>
               <div class="verdict-headline">
                 Лучшая база:
                 <strong>
@@ -6039,7 +6716,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               class="badge badge-ok badge-lao-cert"
               title="Доказанный глобальный оптимум внутри заданной модели вероятностей и цен (Cheapest, λ=0: V_lower == V_upper). Не учитывает погрешность самих оценочных весов."
             >
-              ✓ Оптимум в модели (LAO*)
+              ✓ Оптимум в модели
             </span>
             <template v-else-if="solveResult.report.lower_bound_cost != null">
               <span
@@ -6083,7 +6760,16 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               class="badge badge-warn"
               :title="`Качество исходных весов для этой базы/ilvl: оценочных тиров ${solveResult.weight_quality.estimated_tiers}, из сообщества ${solveResult.weight_quality.community_tiers}, ручных ${solveResult.weight_quality.manual_tiers}, точных ${solveResult.weight_quality.exact_tiers}${solveResult.weight_quality.modeled_desecration ? '; обычные моды в Desecration смоделированы с коэффициентом 0.25x' : ''}. Фактическая стоимость крафта может отличаться.`"
             >
-              ⚠
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" style="margin-right: 4px">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3 2.5 20h19L12 3Zm0 7v4m0 3.5h.01"
+                />
+              </svg>
               <template v-if="solveResult.weight_quality.estimated_tiers > 0">
                 Веса {{ solveResult.weight_quality.estimated_tiers }} тиров оценочные
               </template>
@@ -6280,7 +6966,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </div>
               </div>
 
-              <div v-if="chk.browser_url" style="margin-top: 8px">
+              <div v-if="chk.browser_url && !areTradeThresholdsStale" style="margin-top: 8px">
                 <a
                   :href="chk.browser_url"
                   target="_blank"
@@ -6360,12 +7046,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               class="btn btn-primary btn-sm"
               @click="resultsTab = 'wizard'"
             >
-              Перейти к пошаговому мастеру →
+              Перейти к пошаговому мастеру
             </button>
           </div>
 
           <div v-if="activeStrategyAbandonsBase" class="alert alert-warn base-abandon-banner">
-            <strong>⚠ Ваша база не используется — выбрана покупка / старт с нуля</strong>
+            <svg class="ui-icon fp-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M12 3 2.5 20h19L12 3Zm0 7v4m0 3.5h.01"
+              />
+            </svg>
+            <strong>Ваша база не используется — выгоднее купить заготовку или начать с нуля</strong>
           </div>
 
           <div class="plan-list">
@@ -6419,7 +7115,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </div>
                 <div class="row-wrap" style="gap: 8px">
                   <a
-                    v-if="card.step.trade_browser_url"
+                    v-if="card.step.trade_browser_url && !areTradeThresholdsStale"
                     :href="card.step.trade_browser_url"
                     target="_blank"
                     rel="noopener noreferrer"
@@ -6478,7 +7174,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
                 <div v-if="card.misses.length" class="branch-group branch-group--miss">
                   <div class="branch-group-title branch-group-title--miss">
-                    ✗ Если промах — что делать
+                    × Если промах — что делать
                   </div>
                   <div
                     v-for="(item, bi) in card.misses"
@@ -6808,6 +7504,18 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <h3>Пороги покупки заготовок (Break-Even Top-3)</h3>
                 <span class="muted" style="font-size: 0.78rem">Потолок выгодной покупки</span>
               </div>
+              <div
+                v-if="areTradeThresholdsStale"
+                class="alert alert-warn"
+                style="margin-bottom: 8px; font-size: 0.82rem"
+                role="status"
+              >
+                {{
+                  isSolveLeagueStale
+                    ? `Пороги покупки рассчитаны для ${lastSolvedLeague ? `лиги «${lastSolvedLeague}»` : 'другой лиги'} — пересчитайте крафт для текущей лиги перед поиском на Trade2.`
+                    : 'Веса модов изменились — пересчитайте крафт перед поиском заготовок на Trade2.'
+                }}
+              </div>
               <div class="stack-v" style="gap: 8px">
                 <div v-for="be in topBreakEvens" :key="be.offer_id" class="be-row">
                   <div>
@@ -6834,6 +7542,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     <button
                       v-if="hasBreakEvenTradeFilter(be)"
                       class="btn btn-sm"
+                      :disabled="areTradeThresholdsStale"
+                      :title="areTradeThresholdsStale ? 'Пересчитайте крафт для актуальной лиги и весов' : undefined"
                       @click="checkBreakEvenLots(be)"
                     >
                       Лоты
@@ -6841,7 +7551,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                     <button
                       v-if="canOpenDirectBreakEvenTrade2(be)"
                       class="btn btn-sm btn-ghost"
-                      :disabled="openingTradeOfferId === be.offer_id"
+                      :disabled="areTradeThresholdsStale || openingTradeOfferId === be.offer_id"
+                      :title="areTradeThresholdsStale ? 'Пересчитайте крафт для актуальной лиги и весов' : undefined"
                       @click="openBreakEvenTrade2(be)"
                     >
                       {{ openingTradeOfferId === be.offer_id ? 'Поиск...' : 'Trade2 ↗' }}
@@ -6920,20 +7631,30 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </p>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn btn-primary lab-icon-btn"
               :disabled="solving || solveBlockedByContinueItem"
               :title="solveBlockedTitle"
               @click="handleStartSolve"
             >
-              ⚡ Рассчитать оптимальный крафт
+              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                />
+              </svg>
+              <span>Рассчитать оптимальный крафт</span>
             </button>
           </section>
         </div>
 
-        <!-- TAB 4: INTERACTIVE CRAFT SIMULATOR & STRATEGY TESTER -->
-        <div v-if="resultsTab === 'simulator'" class="results-pane-canvas">
+        <!-- TAB 4: INTERACTIVE CRAFT SIMULATOR & STRATEGY TESTER (v-show keeps Undo & sandbox state alive!) -->
+        <div v-show="resultsTab === 'simulator'" class="results-pane-canvas">
           <CraftSimulatorTab
-            v-if="catalog"
+            v-if="catalog && (simulatorEverOpened || resultsTab === 'simulator')"
             :catalog="catalog"
             :solve-request="publishedSolveRequest"
             :solve-result="solveResult"
@@ -7032,6 +7753,21 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   gap: 10px;
   padding: 6px 10px;
   font-size: 0.79rem;
+}
+
+.lab-icon-label,
+.lab-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.lab-inline-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-gold);
 }
 
 /* 1. Compact Constructor Sub-Toolbar (~38px) */
@@ -7924,6 +8660,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 }
 
 .base-abandon-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 10px;
   padding: 8px 11px;
   font-size: 0.83rem;
@@ -8382,13 +9121,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-}
-
-.verdict-kicker {
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--text-muted);
 }
 
 .verdict-headline {

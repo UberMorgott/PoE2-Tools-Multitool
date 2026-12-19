@@ -310,6 +310,23 @@ pub enum WorkspaceSaveOutcome {
     Conflict(WorkspaceState),
 }
 
+const WALLET_REVISION_SETTING_KEY: &str = "wallet_revision";
+
+/// Snapshot of the portable currency wallet plus its monotonically increasing revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WalletSnapshot {
+    pub balances: std::collections::BTreeMap<String, f64>,
+    pub revision: u64,
+}
+
+/// Outcome of an optimistic-concurrency wallet replacement via
+/// [`CatalogStore::replace_wallet_checked`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum WalletSaveOutcome {
+    Saved(WalletSnapshot),
+    Conflict(WalletSnapshot),
+}
+
 /// Lightweight summary row for the craft history list (excludes large `plan_json` / `progress_json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CraftHistorySummary {
@@ -1067,19 +1084,25 @@ impl CatalogStore {
     /// # Errors
     /// Returns [`DataError::Sqlite`] if the query fails.
     pub fn load_wallet(&self) -> Result<std::collections::BTreeMap<String, f64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT currency_id, amount FROM wallet ORDER BY currency_id ASC")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
-        let mut out = std::collections::BTreeMap::new();
-        for row in rows {
-            let (id, amount) = row?;
-            out.insert(id, amount);
-        }
-        Ok(out)
+        load_wallet_balances_conn(&self.conn)
     }
 
-    /// Atomically replaces the entire portable `wallet` table with `balances`.
+    /// Loads wallet balances and the current `wallet_revision` atomically inside one read
+    /// transaction.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] if the query fails.
+    pub fn load_wallet_snapshot(&mut self) -> Result<WalletSnapshot> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let balances = load_wallet_balances_conn(&tx)?;
+        let revision = load_wallet_revision_conn(&tx)?;
+        Ok(WalletSnapshot { balances, revision })
+    }
+
+    /// Atomically replaces the entire portable `wallet` table with `balances` and bumps
+    /// `wallet_revision`.
     ///
     /// # Errors
     /// Returns an error if any amount is invalid or SQLite fails.
@@ -1087,6 +1110,21 @@ impl CatalogStore {
         &mut self,
         balances: &std::collections::BTreeMap<String, f64>,
     ) -> Result<()> {
+        let _ = self.replace_wallet_checked(balances, None)?;
+        Ok(())
+    }
+
+    /// Atomically replaces the entire portable `wallet` table inside a `BEGIN IMMEDIATE`
+    /// transaction, enforcing `expected_revision` when provided and incrementing `wallet_revision`
+    /// in `app_settings` within the same transaction.
+    ///
+    /// # Errors
+    /// Returns an error if any amount is invalid or SQLite fails.
+    pub fn replace_wallet_checked(
+        &mut self,
+        balances: &std::collections::BTreeMap<String, f64>,
+        expected_revision: Option<u64>,
+    ) -> Result<WalletSaveOutcome> {
         for (currency_id, &amount) in balances {
             if currency_id.trim().is_empty() || !amount.is_finite() || amount < 0.0 {
                 return Err(DataError::Validation(format!(
@@ -1098,6 +1136,16 @@ impl CatalogStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_revision = load_wallet_revision_conn(&tx)?;
+        if let Some(expected) = expected_revision
+            && expected != current_revision
+        {
+            let current_balances = load_wallet_balances_conn(&tx)?;
+            return Ok(WalletSaveOutcome::Conflict(WalletSnapshot {
+                balances: current_balances,
+                revision: current_revision,
+            }));
+        }
         tx.execute("DELETE FROM wallet", [])?;
         {
             let mut stmt = tx.prepare(
@@ -1109,8 +1157,14 @@ impl CatalogStore {
                 }
             }
         }
+        let next_revision = current_revision.saturating_add(1);
+        upsert_setting(&tx, WALLET_REVISION_SETTING_KEY, &next_revision.to_string())?;
+        let saved_balances = load_wallet_balances_conn(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(WalletSaveOutcome::Saved(WalletSnapshot {
+            balances: saved_balances,
+            revision: next_revision,
+        }))
     }
 
     /// Upserts a saved crafting goal JSON payload.
@@ -1975,6 +2029,29 @@ fn upsert_setting(conn: &Connection, key: &str, json: &str) -> Result<()> {
         params![key, json, unix_timestamp_secs()],
     )?;
     Ok(())
+}
+
+fn load_wallet_revision_conn(conn: &Connection) -> Result<u64> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            params![WALLET_REVISION_SETTING_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
+}
+
+fn load_wallet_balances_conn(conn: &Connection) -> Result<std::collections::BTreeMap<String, f64>> {
+    let mut stmt =
+        conn.prepare("SELECT currency_id, amount FROM wallet ORDER BY currency_id ASC")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in rows {
+        let (id, amount) = row?;
+        out.insert(id, amount);
+    }
+    Ok(out)
 }
 
 fn replace_community_weights_in_tx(tx: &Transaction<'_>, overlay: &WeightOverlay) -> Result<usize> {

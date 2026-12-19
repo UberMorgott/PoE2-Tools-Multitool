@@ -2666,6 +2666,19 @@ function onNodeClick(node: LayoutNode): void {
   selectedNodeId.value = node.id;
 }
 
+function onNodeKeyDown(e: KeyboardEvent, node: LayoutNode): void {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopPropagation();
+    selectedNodeId.value = node.id;
+  }
+}
+
+function nodeAriaLabel(node: LayoutNode): string {
+  return `${nodeBadgeText(node)}: ${node.actionTitle}`;
+}
+
 function onBranchPillClick(fromNodeId: string, pill: CardBranchPill): void {
   if (!pill.targetId) return;
   flyToNode(pill.targetId, { pushHistory: true, fromId: fromNodeId });
@@ -3170,6 +3183,10 @@ onBeforeUnmount(() => {
         v-for="node in layout.nodes"
         :key="node.id"
         :data-node-id="node.id"
+        tabindex="0"
+        role="button"
+        :aria-label="nodeAriaLabel(node)"
+        :aria-pressed="selectedNodeId === node.id"
         class="cfg-node"
         :class="[
           `cfg-node--${node.kind}`,
@@ -3189,6 +3206,7 @@ onBeforeUnmount(() => {
           minHeight: node.kind !== 'step' ? `${TERM_CARD_H}px` : undefined,
         }"
         @click.stop="onNodeClick(node)"
+        @keydown="onNodeKeyDown($event, node)"
       >
         <!-- Terminal Card (GOAL / RESTART) -->
         <template v-if="node.kind !== 'step'">
@@ -3349,6 +3367,7 @@ onBeforeUnmount(() => {
           type="button"
           class="cfg-insp-close"
           title="Закрыть панель (Esc)"
+          aria-label="Закрыть детали узла"
           @click="selectedNodeId = null"
         >
           ×
@@ -3392,7 +3411,7 @@ onBeforeUnmount(() => {
             class="btn btn-primary btn-sm"
             @click="emit('jump-to-wizard', selectedNode.step)"
           >
-            Открыть в мастере →
+            Открыть в мастере
           </button>
           <a
             v-if="selectedNode.step.trade_browser_url"
@@ -3742,6 +3761,22 @@ onBeforeUnmount(() => {
   z-index: 8;
   border-color: var(--border-bright);
   box-shadow: 0 0 0 1px var(--border-bright), 0 0 22px rgba(228, 197, 128, 0.34);
+}
+
+.cfg-node:focus-visible {
+  z-index: 9;
+  outline: 2px solid var(--border-bright);
+  outline-offset: 2px;
+  border-color: var(--border-bright);
+  box-shadow: 0 0 0 2px rgba(228, 197, 128, 0.42), 0 0 22px rgba(228, 197, 128, 0.34);
+}
+
+.cfg-tool-btn:focus-visible,
+.cfg-edge-pill:focus-visible,
+.cfg-branch-pill:focus-visible,
+.cfg-insp-close:focus-visible {
+  outline: 2px solid var(--border-bright);
+  outline-offset: 1px;
 }
 
 .cfg-node.is-pulsing {

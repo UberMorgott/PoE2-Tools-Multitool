@@ -1,13 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { api } from '../api';
-import type { AppLanguage, DisplayCurrency, HotkeySlotKey, LeagueOption, UpdateStatus } from '../types';
+import type {
+  AppLanguage,
+  DisplayCurrency,
+  HotkeySlotKey,
+  LeagueOption,
+  StackModifier,
+} from '../types';
 import { DEFAULT_HOTKEY_BINDINGS, useSettings } from '../useSettings';
 
-const props = defineProps<{
-  leagues: LeagueOption[];
-  activeLeague?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    leagues: LeagueOption[];
+    activeLeague?: string;
+    active?: boolean;
+  }>(),
+  {
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'league-changed', league: string): void;
@@ -18,11 +30,13 @@ const {
   hotkeyStatus,
   lastNativeHotkeyCapture,
   currentVersion,
+  updateStatus,
   loading,
   saving,
   error,
   savedFlash,
   patchSettings,
+  clearError,
 } = useSettings();
 
 const HOTKEY_SLOTS: ReadonlyArray<{
@@ -67,6 +81,12 @@ const LANGUAGE_OPTIONS: ReadonlyArray<{ value: AppLanguage; label: string }> = [
   { value: 'en', label: 'English' },
 ];
 
+const STACK_MODIFIER_OPTIONS: ReadonlyArray<{ value: StackModifier; label: string }> = [
+  { value: 'shift', label: 'Shift' },
+  { value: 'ctrl', label: 'Ctrl' },
+  { value: 'alt', label: 'Alt' },
+];
+
 const capturingSlot = ref<HotkeySlotKey | null>(null);
 const heldModifiers = ref<string[]>([]);
 const manualHotkeys = ref<Record<HotkeySlotKey, string>>({
@@ -74,7 +94,17 @@ const manualHotkeys = ref<Record<HotkeySlotKey, string>>({
   overlay_scan: settings.value.hotkeys.overlay_scan,
   overlay_hide: settings.value.hotkeys.overlay_hide,
 });
+const dirtyHotkeys = ref<Record<HotkeySlotKey, boolean>>({
+  wallet_scan: false,
+  overlay_scan: false,
+  overlay_hide: false,
+});
 const slotLocalErrors = ref<Record<HotkeySlotKey, string>>({
+  wallet_scan: '',
+  overlay_scan: '',
+  overlay_hide: '',
+});
+const slotCaptureHints = ref<Record<HotkeySlotKey, string>>({
   wallet_scan: '',
   overlay_scan: '',
   overlay_hide: '',
@@ -83,48 +113,53 @@ const slotLocalErrors = ref<Record<HotkeySlotKey, string>>({
 watch(
   () => settings.value.hotkeys,
   (next) => {
-    manualHotkeys.value = {
-      wallet_scan: next.wallet_scan,
-      overlay_scan: next.overlay_scan,
-      overlay_hide: next.overlay_hide,
-    };
+    const slots: HotkeySlotKey[] = ['wallet_scan', 'overlay_scan', 'overlay_hide'];
+    for (const key of slots) {
+      if (!dirtyHotkeys.value[key]) {
+        manualHotkeys.value[key] = next[key];
+      }
+    }
   },
   { deep: true },
 );
 
 const minDisplayDraft = ref<string>(String(settings.value.overlay.min_display_ex));
+const minDisplayDirty = ref(false);
 const minDisplayError = ref('');
 const repoDraft = ref<string>(settings.value.updates.repo);
+const repoDirty = ref(false);
 const repoError = ref('');
+const repoNotice = ref('');
 
-const updateStatus = ref<UpdateStatus>({
-  current_version: currentVersion.value,
-  latest_version: null,
-  update_available: false,
-  checking: false,
-  installing: false,
-  release_url: null,
-  last_error: null,
-});
 const updateBusy = ref(false);
 const updateInstalling = ref(false);
 const updateRestarting = ref(false);
 const updateLocalError = ref('');
 
+let minDisplayCommitInFlight = false;
+let updatePollTimer: ReturnType<typeof setInterval> | null = null;
+let updateFetchInFlight = false;
+
 watch(
   () => settings.value.overlay.min_display_ex,
   (val) => {
-    minDisplayDraft.value = String(val);
-    minDisplayError.value = '';
+    if (!minDisplayDirty.value) {
+      minDisplayDraft.value = String(val);
+      minDisplayError.value = '';
+    }
   },
 );
 
 watch(
   () => settings.value.updates.repo,
-  (val) => {
-    repoDraft.value = val;
-    repoError.value = '';
-    void refreshUpdateStatus();
+  (val, oldVal) => {
+    if (!repoDirty.value) {
+      repoDraft.value = val;
+      repoError.value = '';
+    }
+    if (oldVal !== undefined && val !== oldVal) {
+      void refreshUpdateStatus();
+    }
   },
 );
 
@@ -146,7 +181,10 @@ const hotkeysAreDefault = computed(
   () =>
     settings.value.hotkeys.wallet_scan === DEFAULT_HOTKEY_BINDINGS.wallet_scan &&
     settings.value.hotkeys.overlay_scan === DEFAULT_HOTKEY_BINDINGS.overlay_scan &&
-    settings.value.hotkeys.overlay_hide === DEFAULT_HOTKEY_BINDINGS.overlay_hide,
+    settings.value.hotkeys.overlay_hide === DEFAULT_HOTKEY_BINDINGS.overlay_hide &&
+    hotkeyStatus.value.wallet_scan.active &&
+    hotkeyStatus.value.overlay_scan.active &&
+    hotkeyStatus.value.overlay_hide.active,
 );
 
 const BARE_ALLOWED_NAV_CODES = new Set(['Insert', 'Home', 'End', 'PageUp', 'PageDown']);
@@ -261,6 +299,11 @@ function stopCapture(): void {
 
 function clearSlotErrors(): void {
   slotLocalErrors.value = {
+    wallet_scan: '',
+    overlay_scan: '',
+    overlay_hide: '',
+  };
+  slotCaptureHints.value = {
     wallet_scan: '',
     overlay_scan: '',
     overlay_hide: '',
@@ -393,8 +436,12 @@ function parseKeyboardEventToCombo(ev: KeyboardEvent): { combo?: string; error?:
 
 async function saveSlotHotkey(slot: HotkeySlotKey, nextCombo: string): Promise<void> {
   const res = await patchSettings({ hotkeys: { [slot]: nextCombo } });
-  if (!res && error.value) {
+  if (res) {
+    dirtyHotkeys.value[slot] = false;
+    manualHotkeys.value[slot] = res.settings.hotkeys[slot];
+  } else if (error.value) {
     slotLocalErrors.value[slot] = error.value;
+    clearError();
   }
 }
 
@@ -480,6 +527,8 @@ watch(lastNativeHotkeyCapture, (record) => {
   if (ev.cancelled) {
     capturePausedOnBackend = false;
     stopCapture();
+    slotCaptureHints.value[slot] =
+      ev.error?.trim() || 'Захват отменён (Esc или истёк тайм-аут 15 с).';
     return;
   }
 
@@ -516,7 +565,11 @@ async function commitManualHotkey(slot: HotkeySlotKey): Promise<void> {
     slotLocalErrors.value[slot] = `Конфликт: комбинация ${normalized} уже назначена на «${conflictSlot.label}».`;
     return;
   }
-  if (normalized.toUpperCase() === settings.value.hotkeys[slot].toUpperCase()) {
+  if (
+    hotkeyStatus.value[slot]?.active &&
+    normalized.toUpperCase() === settings.value.hotkeys[slot].toUpperCase()
+  ) {
+    dirtyHotkeys.value[slot] = false;
     return;
   }
   await saveSlotHotkey(slot, normalized);
@@ -531,7 +584,11 @@ async function applyPresetHotkey(slot: HotkeySlotKey, preset: string): Promise<v
     return;
   }
   manualHotkeys.value[slot] = preset;
-  if (preset.toUpperCase() === settings.value.hotkeys[slot].toUpperCase()) {
+  if (
+    hotkeyStatus.value[slot]?.active &&
+    preset.toUpperCase() === settings.value.hotkeys[slot].toUpperCase()
+  ) {
+    dirtyHotkeys.value[slot] = false;
     return;
   }
   await saveSlotHotkey(slot, preset);
@@ -540,16 +597,24 @@ async function applyPresetHotkey(slot: HotkeySlotKey, preset: string): Promise<v
 async function resetHotkeysToDefaults(): Promise<void> {
   stopCapture();
   clearSlotErrors();
-  await patchSettings({
+  const res = await patchSettings({
     hotkeys: { ...DEFAULT_HOTKEY_BINDINGS },
   });
+  if (res) {
+    dirtyHotkeys.value = { wallet_scan: false, overlay_scan: false, overlay_hide: false };
+    manualHotkeys.value = { ...res.settings.hotkeys };
+  }
 }
 
 async function handleLeagueChange(ev: Event): Promise<void> {
-  const league = (ev.target as HTMLSelectElement).value;
+  const selectEl = ev.target as HTMLSelectElement;
+  const prevLeague = settings.value.league;
+  const league = selectEl.value;
   const res = await patchSettings({ league });
   if (res) {
     emit('league-changed', league);
+  } else {
+    selectEl.value = prevLeague;
   }
 }
 
@@ -563,16 +628,34 @@ async function setLanguage(language: AppLanguage): Promise<void> {
   await patchSettings({ language });
 }
 
+async function setStackModifier(modifier: StackModifier): Promise<void> {
+  if (settings.value.overlay.stack_modifier === modifier) return;
+  await patchSettings({ overlay: { stack_modifier: modifier } });
+}
+
 async function toggleOverlay(
   key: 'show_unknown_badges' | 'show_legend' | 'hide_on_focus_loss' | 'copy_overlay_screenshot',
-  checked: boolean,
+  ev: Event,
 ): Promise<void> {
-  await patchSettings({ overlay: { [key]: checked } });
+  const input = ev.target as HTMLInputElement;
+  const prev = settings.value.overlay[key];
+  const checked = input.checked;
+  const res = await patchSettings({ overlay: { [key]: checked } });
+  if (!res) {
+    input.checked = prev;
+  }
 }
 
 async function commitMinDisplayEx(): Promise<void> {
-  const normalized = minDisplayDraft.value.trim().replace(',', '.');
-  const parsed = normalized === '' ? 0 : Number(normalized);
+  if (minDisplayCommitInFlight) return;
+  const normalized = String(minDisplayDraft.value ?? '')
+    .trim()
+    .replace(',', '.');
+  if (!normalized) {
+    minDisplayError.value = 'Введите неотрицательное число (например, 0 или 1.5).';
+    return;
+  }
+  const parsed = Number(normalized);
   if (!Number.isFinite(parsed) || parsed < 0) {
     minDisplayError.value = 'Введите неотрицательное число (например, 0 или 1.5).';
     return;
@@ -580,23 +663,58 @@ async function commitMinDisplayEx(): Promise<void> {
   minDisplayError.value = '';
   if (parsed === settings.value.overlay.min_display_ex) {
     minDisplayDraft.value = String(parsed);
+    minDisplayDirty.value = false;
     return;
   }
-  await patchSettings({ overlay: { min_display_ex: parsed } });
+  minDisplayCommitInFlight = true;
+  try {
+    const res = await patchSettings({ overlay: { min_display_ex: parsed } });
+    if (res) {
+      minDisplayDirty.value = false;
+      minDisplayDraft.value = String(res.settings.overlay.min_display_ex);
+    } else if (error.value) {
+      minDisplayError.value = error.value;
+      clearError();
+    }
+  } finally {
+    minDisplayCommitInFlight = false;
+  }
 }
 
 async function toggleModule(
-  key: 'expedition' | 'ritual' | 'essence_vaal',
-  checked: boolean,
+  key: 'expedition' | 'ritual' | 'essence_vaal' | 'stash_pricer',
+  ev: Event,
 ): Promise<void> {
-  await patchSettings({ modules: { [key]: checked } });
+  const input = ev.target as HTMLInputElement;
+  const prev = settings.value.modules[key];
+  const checked = input.checked;
+  const res = await patchSettings({ modules: { [key]: checked } });
+  if (!res) {
+    input.checked = prev;
+  }
 }
 
-async function toggleUpdates(key: 'auto_check' | 'auto_install', checked: boolean): Promise<void> {
-  await patchSettings({ updates: { [key]: checked } });
+async function toggleUpdates(key: 'auto_check' | 'auto_install', ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const prev = settings.value.updates[key];
+  const checked = input.checked;
+  if (key === 'auto_install' && checked && !settings.value.updates.auto_check) {
+    input.checked = false;
+    return;
+  }
+  repoNotice.value = '';
+  const patch =
+    key === 'auto_check' && !checked && settings.value.updates.auto_install
+      ? { auto_check: false, auto_install: false }
+      : { [key]: checked };
+  const res = await patchSettings({ updates: patch });
+  if (!res) {
+    input.checked = prev;
+  }
 }
 
 async function commitRepo(): Promise<void> {
+  repoNotice.value = '';
   const trimmed = repoDraft.value.trim();
   const validSlug =
     /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) &&
@@ -609,20 +727,58 @@ async function commitRepo(): Promise<void> {
     return;
   }
   repoError.value = '';
-  if (trimmed === settings.value.updates.repo) return;
-  const res = await patchSettings({ updates: { repo: trimmed } });
-  if (!res && error.value) {
+  if (settings.value.version > 0 && trimmed === settings.value.updates.repo) {
+    repoDirty.value = false;
+    return;
+  }
+  const hadAutoInstall = settings.value.updates.auto_install || settings.value.version === 0;
+  // Unconditionally disable auto_install whenever changing repo, even if initial GET /api/settings failed.
+  const res = await patchSettings({
+    updates: { repo: trimmed, auto_install: false },
+  });
+  if (res) {
+    repoDirty.value = false;
+    repoDraft.value = res.settings.updates.repo;
+    if (hadAutoInstall) {
+      repoNotice.value =
+        'Репозиторий изменён — автоустановка отключена в целях безопасности. Включите её заново вручную при необходимости.';
+    }
+  } else if (error.value) {
     repoError.value = error.value;
+    clearError();
+  }
+}
+
+function stopUpdatePolling(): void {
+  if (updatePollTimer !== null) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function syncUpdatePolling(): void {
+  const inProgress = Boolean(updateStatus.value.checking || updateStatus.value.installing);
+  if (inProgress && props.active !== false) {
+    if (updatePollTimer === null) {
+      updatePollTimer = setInterval(() => {
+        void refreshUpdateStatus();
+      }, 2000);
+    }
   } else {
-    void refreshUpdateStatus();
+    stopUpdatePolling();
   }
 }
 
 async function refreshUpdateStatus(): Promise<void> {
+  if (updateFetchInFlight) return;
+  updateFetchInFlight = true;
   try {
     updateStatus.value = await api.getUpdateStatus();
   } catch {
-    // Non-fatal on initial load.
+    // Non-fatal on background status refresh.
+  } finally {
+    updateFetchInFlight = false;
+    syncUpdatePolling();
   }
 }
 
@@ -636,6 +792,7 @@ async function handleCheckUpdates(): Promise<void> {
     updateLocalError.value = err instanceof Error ? err.message : String(err);
   } finally {
     updateBusy.value = false;
+    syncUpdatePolling();
   }
 }
 
@@ -650,15 +807,38 @@ async function handleInstallUpdate(): Promise<void> {
     updateLocalError.value = err instanceof Error ? err.message : String(err);
   } finally {
     updateInstalling.value = false;
+    syncUpdatePolling();
   }
 }
 
+watch(
+  () => [updateStatus.value.checking, updateStatus.value.installing] as const,
+  () => {
+    syncUpdatePolling();
+  },
+);
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive === false) {
+      stopCapture();
+      stopUpdatePolling();
+    } else {
+      void refreshUpdateStatus();
+    }
+  },
+);
+
 onMounted(() => {
-  void refreshUpdateStatus();
+  if (props.active !== false) {
+    void refreshUpdateStatus();
+  }
 });
 
 onUnmounted(() => {
   stopCapture();
+  stopUpdatePolling();
 });
 </script>
 
@@ -679,7 +859,7 @@ onUnmounted(() => {
         <div>
           <h2>Настройки мультитула</h2>
           <p class="settings-subtitle">
-            Хранятся локально в портативной базе SQLite и синхронизируются в реальном времени
+            Сохраняются локально и сразу применяются во всех модулях
           </p>
         </div>
       </div>
@@ -688,7 +868,7 @@ onUnmounted(() => {
         <span v-if="loading" class="badge badge-warn">Загрузка…</span>
         <span v-else-if="saving" class="badge badge-warn">Сохранение…</span>
         <span v-else-if="savedFlash" class="badge badge-ok">Сохранено</span>
-        <span class="pill mono">v{{ currentVersion }}</span>
+        <span v-if="currentVersion" class="pill mono">v{{ currentVersion }}</span>
       </div>
     </header>
 
@@ -697,542 +877,615 @@ onUnmounted(() => {
     </div>
 
     <div class="settings-grid">
-      <!-- Section 1: Основные -->
-      <section class="panel settings-card" aria-labelledby="settings-general-heading">
-        <div class="panel-header">
-          <div class="settings-card-title">
-            <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M4 7h16M4 12h16M4 17h16M9 7v0M15 12v0M11 17v0"
-              />
-              <circle cx="9" cy="7" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
-              <circle cx="15" cy="12" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
-              <circle cx="11" cy="17" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
-            </svg>
-            <h3 id="settings-general-heading">Основные</h3>
-          </div>
-        </div>
-
-        <div class="settings-field-list">
-          <div class="settings-field">
-            <label class="settings-label" for="settings-league-select">Лига</label>
-            <select
-              id="settings-league-select"
-              class="select settings-select"
-              :value="settings.league"
-              :disabled="saving"
-              @change="handleLeagueChange"
-            >
-              <option value="">{{ autoLeagueLabel }}</option>
-              <option v-for="lg in leagueOptions" :key="lg.id" :value="lg.id">
-                {{ lg.name }}
-              </option>
-            </select>
-            <p class="settings-hint">
-              При выборе «Авто» автоматически используется актуальная торговая лига из poe.ninja.
-            </p>
-          </div>
-
-          <div class="settings-field">
-            <span id="settings-currency-label" class="settings-label">Валюта по умолчанию</span>
-            <div
-              class="segmented-control"
-              role="radiogroup"
-              aria-labelledby="settings-currency-label"
-            >
-              <button
-                v-for="opt in CURRENCY_OPTIONS"
-                :key="opt.value"
-                type="button"
-                role="radio"
-                class="segmented-btn"
-                :class="{ active: settings.display_currency === opt.value }"
-                :aria-checked="settings.display_currency === opt.value"
-                :disabled="saving"
-                @click="setCurrency(opt.value)"
-              >
-                {{ opt.label }}
-              </button>
+      <div class="settings-col">
+        <!-- Section 1: Основные -->
+        <section class="panel settings-card" aria-labelledby="settings-general-heading">
+          <div class="panel-header">
+            <div class="settings-card-title">
+              <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M4 7h16M4 12h16M4 17h16M9 7v0M15 12v0M11 17v0"
+                />
+                <circle cx="9" cy="7" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+                <circle cx="15" cy="12" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+                <circle cx="11" cy="17" r="2" fill="#191512" stroke="currentColor" stroke-width="1.75" />
+              </svg>
+              <h3 id="settings-general-heading">Основные</h3>
             </div>
-            <p class="settings-hint">
-              Авто: автоматически выбирает Div / Ch / Ex по актуальным курсам (от старшей валюты к
-              младшей).
-            </p>
           </div>
 
-          <div class="settings-field">
-            <span id="settings-lang-label" class="settings-label">Язык игры / OCR</span>
-            <div class="segmented-control" role="radiogroup" aria-labelledby="settings-lang-label">
-              <button
-                v-for="opt in LANGUAGE_OPTIONS"
-                :key="opt.value"
-                type="button"
-                role="radio"
-                class="segmented-btn"
-                :class="{ active: settings.language === opt.value }"
-                :aria-checked="settings.language === opt.value"
+          <div class="settings-field-list">
+            <div class="settings-field">
+              <label class="settings-label" for="settings-league-select">Лига</label>
+              <select
+                id="settings-league-select"
+                class="select settings-select"
+                :value="settings.league"
                 :disabled="saving"
-                @click="setLanguage(opt.value)"
+                @change="handleLeagueChange"
               >
-                {{ opt.label }}
-              </button>
-            </div>
-            <p class="settings-hint">
-              Язык клиента Path of Exile 2 для распознавания текста и подсказок оверлея.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <!-- Section 2: Горячие клавиши -->
-      <section class="panel settings-card" aria-labelledby="settings-hotkeys-heading">
-        <div class="panel-header">
-          <div class="settings-card-title">
-            <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <rect
-                x="2.5"
-                y="5.5"
-                width="19"
-                height="13"
-                rx="2"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-              />
-              <path
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                d="M6.5 9.5h1M10.5 9.5h1M14.5 9.5h1M17.5 9.5h.5M6.5 13h1M10.5 13h1M14.5 13h1M8 15.5h8"
-              />
-            </svg>
-            <h3 id="settings-hotkeys-heading">Горячие клавиши</h3>
-          </div>
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            :disabled="saving || hotkeysAreDefault"
-            @click="resetHotkeysToDefaults"
-          >
-            Сбросить к дефолтам
-          </button>
-        </div>
-
-        <div class="hotkey-list">
-          <div v-for="slot in HOTKEY_SLOTS" :key="slot.key" class="hotkey-row">
-            <div class="hotkey-row-main">
-              <div class="hotkey-meta">
-                <div class="hotkey-label-line">
-                  <span class="settings-label">{{ slot.label }}</span>
-                  <span
-                    v-if="hotkeyStatus[slot.key].active"
-                    class="badge badge-ok"
-                    title="Глобальная комбинация зарегистрирована в Windows"
-                  >
-                    Активен
-                  </span>
-                  <span
-                    v-else-if="hotkeyStatus[slot.key].error"
-                    class="badge badge-danger"
-                    :title="hotkeyStatus[slot.key].error ?? ''"
-                  >
-                    Ошибка
-                  </span>
-                  <span
-                    v-else
-                    class="badge badge-neutral"
-                    title="Режим без системного трея или ожидание инициализации"
-                  >
-                    Без трея
-                  </span>
-                </div>
-                <p class="settings-hint">{{ slot.hint }}</p>
-              </div>
-
-              <button
-                type="button"
-                class="hotkey-capture-btn mono"
-                :class="{ capturing: capturingSlot === slot.key }"
-                :aria-pressed="capturingSlot === slot.key"
-                :disabled="saving"
-                @click="startCapture(slot.key)"
-              >
-                <span v-if="capturingSlot === slot.key">
-                  {{
-                    heldModifiers.length > 0
-                      ? `${heldModifiers.join('+')} + …`
-                      : 'Нажмите комбинацию… (Esc — отмена)'
-                  }}
-                </span>
-                <span v-else>{{ settings.hotkeys[slot.key] }}</span>
-              </button>
-            </div>
-
-            <div class="hotkey-manual-row">
-              <input
-                v-model="manualHotkeys[slot.key]"
-                type="text"
-                class="input mono hotkey-manual-input"
-                placeholder="Alt+C, F7, Numpad0..."
-                :aria-label="`Ввод комбинации для «${slot.label}»`"
-                :disabled="saving"
-                @keydown.enter.prevent="commitManualHotkey(slot.key)"
-              />
-              <button
-                type="button"
-                class="btn btn-sm"
-                :disabled="saving"
-                @click="commitManualHotkey(slot.key)"
-              >
-                Применить
-              </button>
-            </div>
-
-            <div class="hotkey-presets-row">
-              <span class="hotkey-presets-label">Пресеты:</span>
-              <button
-                v-for="preset in slot.presets"
-                :key="preset"
-                type="button"
-                class="hotkey-preset-chip mono"
-                :class="{
-                  active: settings.hotkeys[slot.key].toUpperCase() === preset.toUpperCase(),
-                }"
-                :aria-pressed="settings.hotkeys[slot.key].toUpperCase() === preset.toUpperCase()"
-                :disabled="saving"
-                @click="applyPresetHotkey(slot.key, preset)"
-              >
-                {{ preset }}
-              </button>
-            </div>
-
-            <p v-if="slotLocalErrors[slot.key]" class="hotkey-error" role="alert">
-              {{ slotLocalErrors[slot.key] }}
-            </p>
-            <p v-else-if="hotkeyStatus[slot.key].error" class="hotkey-error" role="alert">
-              {{ hotkeyStatus[slot.key].error }}
-            </p>
-          </div>
-        </div>
-
-        <p class="settings-hint hotkey-layout-note">
-          В Windows зарегистрированные хоткеи работают одинаково на русской и английской раскладках.
-          Если браузер перехватывает сочетание, выберите пресет или введите комбинацию вручную.
-        </p>
-      </section>
-
-      <!-- Section 3: Оверлей -->
-      <section class="panel settings-card" aria-labelledby="settings-overlay-heading">
-        <div class="panel-header">
-          <div class="settings-card-title">
-            <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M12 3 3 8l9 5 9-5-9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"
-              />
-            </svg>
-            <h3 id="settings-overlay-heading">Оверлей</h3>
-          </div>
-        </div>
-
-        <div class="settings-field-list">
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Показывать неизвестные (?)</span>
-              <span class="settings-hint">
-                Отображать бейдж «?» для предметов, которым не нашлась уверенная котировка.
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.overlay.show_unknown_badges"
-              :disabled="saving"
-              @change="toggleOverlay('show_unknown_badges', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Показывать легенду значков (★ ~ ⚠ ?)</span>
-              <span class="settings-hint">
-                Компактная строка расшифровки уверенности цен и рекомендаций в шапке оверлея.
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.overlay.show_legend"
-              :disabled="saving"
-              @change="toggleOverlay('show_legend', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Скрывать при потере фокуса (Alt+Tab)</span>
-              <span class="settings-hint">
-                Скрывает оверлей при Alt+Tab или сворачивании PoE 2, но сохраняет его на скриншотах Win+Shift+S
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.overlay.hide_on_focus_loss"
-              :disabled="saving"
-              @change="toggleOverlay('hide_on_focus_loss', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Копировать скриншот с оверлеем в буфер</span>
-              <span class="settings-hint">
-                После каждого скана оверлея автоматически кладёт готовый снимок экрана с бейджами в буфер обмена (Ctrl+V)
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.overlay.copy_overlay_screenshot"
-              :disabled="saving"
-              @change="toggleOverlay('copy_overlay_screenshot', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-
-          <div class="settings-field settings-inline-field">
-            <div class="toggle-copy">
-              <label class="settings-label" for="settings-min-display-ex">
-                Мин. порог показа (Ex)
-              </label>
+                <option value="">{{ autoLeagueLabel }}</option>
+                <option v-for="lg in leagueOptions" :key="lg.id" :value="lg.id">
+                  {{ lg.name }}
+                </option>
+              </select>
               <p class="settings-hint">
-                Скрывать в оверлее предметы дешевле указанной стоимости в Exalted (0 = показывать все).
+                При выборе «Авто» автоматически используется актуальная торговая лига из poe.ninja.
               </p>
             </div>
-            <div class="number-input-wrap">
+
+            <div class="settings-field">
+              <span id="settings-currency-label" class="settings-label">Валюта цен оверлея</span>
+              <div
+                class="segmented-control"
+                role="radiogroup"
+                aria-labelledby="settings-currency-label"
+              >
+                <button
+                  v-for="opt in CURRENCY_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  role="radio"
+                  class="segmented-btn"
+                  :class="{ active: settings.display_currency === opt.value }"
+                  :aria-checked="settings.display_currency === opt.value"
+                  :disabled="saving"
+                  @click="setCurrency(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+              <p class="settings-hint">
+                Авто: автоматически выбирает Div / Ch / Ex по актуальным курсам (от старшей валюты к
+                младшей).
+              </p>
+            </div>
+
+            <div class="settings-field">
+              <span id="settings-lang-label" class="settings-label">Язык клиента игры (OCR)</span>
+              <div class="segmented-control" role="radiogroup" aria-labelledby="settings-lang-label">
+                <button
+                  v-for="opt in LANGUAGE_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  role="radio"
+                  class="segmented-btn"
+                  :class="{ active: settings.language === opt.value }"
+                  :aria-checked="settings.language === opt.value"
+                  :disabled="saving"
+                  @click="setLanguage(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+              <p class="settings-hint">
+                Язык клиента Path of Exile 2 для распознавания текста в OCR оверлея (Expedition и Essence).
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 3: Оверлей -->
+        <section class="panel settings-card" aria-labelledby="settings-overlay-heading">
+          <div class="panel-header">
+            <div class="settings-card-title">
+              <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3 3 8l9 5 9-5-9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"
+                />
+              </svg>
+              <h3 id="settings-overlay-heading">Оверлей</h3>
+            </div>
+          </div>
+
+          <div class="settings-field-list">
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Показывать неизвестные (?)</span>
+                <span class="settings-hint">
+                  Отображать бейдж «?» для предметов, которым не нашлась уверенная котировка.
+                </span>
+              </span>
               <input
-                id="settings-min-display-ex"
-                v-model="minDisplayDraft"
-                type="number"
-                min="0"
-                step="0.5"
-                inputmode="decimal"
-                class="input mono settings-number-input"
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.overlay.show_unknown_badges"
                 :disabled="saving"
-                @change="commitMinDisplayEx"
-                @blur="commitMinDisplayEx"
-                @keydown.enter.prevent="commitMinDisplayEx"
+                @change="toggleOverlay('show_unknown_badges', $event)"
               />
-              <span class="input-unit mono">Ex</span>
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Показывать легенду значков оверлея</span>
+                <span class="settings-hint">
+                  Компактная строка расшифровки уверенности цен и рекомендаций в шапке оверлея.
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.overlay.show_legend"
+                :disabled="saving"
+                @change="toggleOverlay('show_legend', $event)"
+              />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Скрывать при потере фокуса (Alt+Tab)</span>
+                <span class="settings-hint">
+                  Скрывает оверлей при Alt+Tab или сворачивании PoE 2, но сохраняет его на скриншотах Win+Shift+S
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.overlay.hide_on_focus_loss"
+                :disabled="saving"
+                @change="toggleOverlay('hide_on_focus_loss', $event)"
+              />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Копировать скриншот с оверлеем в буфер</span>
+                <span class="settings-hint">
+                  После каждого скана оверлея автоматически кладёт готовый снимок экрана с бейджами в буфер обмена (Ctrl+V)
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.overlay.copy_overlay_screenshot"
+                :disabled="saving"
+                @change="toggleOverlay('copy_overlay_screenshot', $event)"
+              />
+            </label>
+
+            <div class="settings-field settings-inline-field">
+              <div class="toggle-copy">
+                <label class="settings-label" for="settings-min-display-ex">
+                  Мин. порог показа (Ex)
+                </label>
+                <p class="settings-hint">
+                  Скрывать в оверлее предметы дешевле указанной стоимости в Exalted (0 = показывать все).
+                </p>
+              </div>
+              <div class="number-input-wrap">
+                <input
+                  id="settings-min-display-ex"
+                  v-model="minDisplayDraft"
+                  type="text"
+                  inputmode="decimal"
+                  class="input mono settings-number-input"
+                  :disabled="saving"
+                  @input="
+                    minDisplayDirty = true;
+                    minDisplayError = '';
+                  "
+                  @blur="commitMinDisplayEx"
+                  @keydown.enter.prevent="commitMinDisplayEx"
+                />
+                <span class="input-unit mono">Ex</span>
+              </div>
+            </div>
+            <p v-if="minDisplayError" class="hotkey-error" role="alert">{{ minDisplayError }}</p>
+
+            <div class="settings-field">
+              <span id="settings-stack-modifier-label" class="settings-label">
+                Клавиша суммы стека (удержание)
+              </span>
+              <div
+                class="segmented-control"
+                role="radiogroup"
+                aria-labelledby="settings-stack-modifier-label"
+              >
+                <button
+                  v-for="opt in STACK_MODIFIER_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  role="radio"
+                  class="segmented-btn"
+                  :class="{ active: settings.overlay.stack_modifier === opt.value }"
+                  :aria-checked="settings.overlay.stack_modifier === opt.value"
+                  :disabled="saving"
+                  @click="setStackModifier(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+              <p class="settings-hint">
+                При удержании этой клавиши оверлей сундука и инвентаря переключает цены за 1 шт. на
+                полную стоимость стека.
+              </p>
             </div>
           </div>
-          <p v-if="minDisplayError" class="hotkey-error" role="alert">{{ minDisplayError }}</p>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <!-- Section 4: Модули и обновления -->
-      <section class="panel settings-card" aria-labelledby="settings-modules-heading">
-        <div class="panel-header">
-          <div class="settings-card-title">
-            <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"
-              />
-            </svg>
-            <h3 id="settings-modules-heading">Модули и обновления</h3>
+      <div class="settings-col">
+        <!-- Section 2: Горячие клавиши -->
+        <section class="panel settings-card" aria-labelledby="settings-hotkeys-heading">
+          <div class="panel-header">
+            <div class="settings-card-title">
+              <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <rect
+                  x="2.5"
+                  y="5.5"
+                  width="19"
+                  height="13"
+                  rx="2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                />
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  d="M6.5 9.5h1M10.5 9.5h1M14.5 9.5h1M17.5 9.5h.5M6.5 13h1M10.5 13h1M14.5 13h1M8 15.5h8"
+                />
+              </svg>
+              <h3 id="settings-hotkeys-heading">Горячие клавиши</h3>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              :disabled="saving || hotkeysAreDefault"
+              @click="resetHotkeysToDefaults"
+            >
+              Восстановить стандартные
+            </button>
           </div>
-        </div>
 
-        <div class="settings-field-list">
-          <div class="settings-subgroup-title">Активные модули оверлея</div>
+          <div class="hotkey-list">
+            <div v-for="slot in HOTKEY_SLOTS" :key="slot.key" class="hotkey-row">
+              <div class="hotkey-row-main">
+                <div class="hotkey-meta">
+                  <div class="hotkey-label-line">
+                    <span class="settings-label">{{ slot.label }}</span>
+                    <span
+                      v-if="hotkeyStatus[slot.key].active"
+                      class="badge badge-ok"
+                      title="Глобальная комбинация зарегистрирована в Windows"
+                    >
+                      Активен
+                    </span>
+                    <span
+                      v-else-if="hotkeyStatus[slot.key].error"
+                      class="badge badge-danger"
+                      :title="hotkeyStatus[slot.key].error ?? ''"
+                    >
+                      Ошибка
+                    </span>
+                    <span
+                      v-else
+                      class="badge badge-neutral"
+                      title="Режим без системного трея или ожидание инициализации"
+                    >
+                      Без трея
+                    </span>
+                  </div>
+                  <p class="settings-hint">{{ slot.hint }}</p>
+                </div>
 
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Expedition</span>
-              <span class="settings-hint">
-                Подсветка реликвий, взрывов и оценка наград торговцев Экспедиции.
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.modules.expedition"
-              :disabled="saving"
-              @change="toggleModule('expedition', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
+                <button
+                  type="button"
+                  class="hotkey-capture-btn mono"
+                  :class="{ capturing: capturingSlot === slot.key }"
+                  :aria-pressed="capturingSlot === slot.key"
+                  :disabled="saving"
+                  @click="startCapture(slot.key)"
+                >
+                  <span v-if="capturingSlot === slot.key">
+                    {{
+                      heldModifiers.length > 0
+                        ? `${heldModifiers.join('+')} + …`
+                        : 'Нажмите комбинацию… (Esc — отмена)'
+                    }}
+                  </span>
+                  <span v-else>{{ settings.hotkeys[slot.key] }}</span>
+                </button>
+              </div>
 
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Ritual</span>
-              <span class="settings-hint">
-                Оценка наград алтаря Ритуала и расчёт окупаемости отложенных предметов.
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.modules.ritual"
-              :disabled="saving"
-              @change="toggleModule('ritual', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
+              <div class="hotkey-manual-row">
+                <input
+                  v-model="manualHotkeys[slot.key]"
+                  type="text"
+                  class="input mono hotkey-manual-input"
+                  placeholder="Alt+C, F7, Numpad0..."
+                  :aria-label="`Ввод комбинации для «${slot.label}»`"
+                  :disabled="saving"
+                  @input="dirtyHotkeys[slot.key] = true"
+                  @keydown.enter.prevent="commitManualHotkey(slot.key)"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="saving"
+                  @click="commitManualHotkey(slot.key)"
+                >
+                  Применить
+                </button>
+              </div>
 
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Essence + Vaal Advisor</span>
-              <span class="settings-hint">
-                Расчёт EV порчи монолитов Сущностей сферой Ваал (Vaal Orb).
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.modules.essence_vaal"
-              :disabled="saving"
-              @change="toggleModule('essence_vaal', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
+              <div class="hotkey-presets-row">
+                <span class="hotkey-presets-label">Пресеты:</span>
+                <button
+                  v-for="preset in slot.presets"
+                  :key="preset"
+                  type="button"
+                  class="hotkey-preset-chip mono"
+                  :class="{
+                    active: settings.hotkeys[slot.key].toUpperCase() === preset.toUpperCase(),
+                  }"
+                  :aria-pressed="settings.hotkeys[slot.key].toUpperCase() === preset.toUpperCase()"
+                  :disabled="saving"
+                  @click="applyPresetHotkey(slot.key, preset)"
+                >
+                  {{ preset }}
+                </button>
+              </div>
 
-          <div class="settings-divider" />
-
-          <div class="settings-subgroup-title">Обновления GitHub</div>
-
-          <div class="update-meta-row">
-            <span class="settings-hint">Текущая версия</span>
-            <div class="update-version-badges">
-              <span class="pill mono"><strong>v{{ currentVersion }}</strong></span>
-              <span v-if="updateRestarting" class="badge badge-ok">
-                Перезапуск с обновлением…
-              </span>
-              <span v-else-if="updateInstalling || updateStatus.installing" class="badge badge-warn">
-                Установка…
-              </span>
-              <span v-else-if="updateBusy || updateStatus.checking" class="badge badge-warn">
-                Проверка…
-              </span>
-              <span v-else-if="updateStatus.update_available && updateStatus.latest_version" class="badge badge-ok">
-                Доступна {{ updateStatus.latest_version }}
-              </span>
-              <span v-else-if="updateStatus.latest_version" class="badge badge-neutral">
-                Актуально ({{ updateStatus.latest_version }})
-              </span>
+              <p v-if="slotLocalErrors[slot.key]" class="hotkey-error" role="alert">
+                {{ slotLocalErrors[slot.key] }}
+              </p>
+              <p v-else-if="hotkeyStatus[slot.key].error" class="hotkey-error" role="alert">
+                {{ hotkeyStatus[slot.key].error }}
+              </p>
+              <p v-else-if="slotCaptureHints[slot.key]" class="hotkey-capture-hint" role="status">
+                {{ slotCaptureHints[slot.key] }}
+              </p>
             </div>
           </div>
 
-          <div class="update-actions-row">
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="updateBusy || updateInstalling || updateStatus.checking || updateStatus.installing || updateRestarting"
-              @click="handleCheckUpdates"
-            >
-              {{ updateBusy || updateStatus.checking ? 'Проверка…' : 'Проверить сейчас' }}
-            </button>
-            <button
-              v-if="updateStatus.update_available"
-              type="button"
-              class="btn btn-sm btn-primary"
-              :disabled="updateBusy || updateInstalling || updateStatus.installing || updateRestarting"
-              @click="handleInstallUpdate"
-            >
-              {{ updateInstalling || updateStatus.installing ? 'Установка…' : 'Установить обновление' }}
-            </button>
-            <a
-              v-if="updateStatus.release_url"
-              :href="updateStatus.release_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="update-release-link"
-            >
-              Страница релиза ↗
-            </a>
-          </div>
-
-          <p v-if="updateLocalError || updateStatus.last_error" class="hotkey-error" role="alert">
-            {{ updateLocalError || updateStatus.last_error }}
+          <p class="settings-hint hotkey-layout-note">
+            В Windows зарегистрированные хоткеи работают одинаково на русской и английской раскладках.
+            Если браузер перехватывает сочетание, выберите пресет или введите комбинацию вручную.
           </p>
+        </section>
 
-          <div class="settings-field">
-            <label class="settings-label" for="settings-update-repo">Репозиторий релизов</label>
-            <div class="repo-input-row">
+        <!-- Section 4: Модули и обновления -->
+        <section class="panel settings-card" aria-labelledby="settings-modules-heading">
+          <div class="panel-header">
+            <div class="settings-card-title">
+              <svg class="settings-section-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3v11m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"
+                />
+              </svg>
+              <h3 id="settings-modules-heading">Модули и обновления</h3>
+            </div>
+          </div>
+
+          <div class="settings-field-list">
+            <div class="settings-subgroup-title">Активные модули оверлея</div>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Expedition</span>
+                <span class="settings-hint">
+                  Подсветка реликвий, взрывов и оценка наград торговцев Экспедиции.
+                </span>
+              </span>
               <input
-                id="settings-update-repo"
-                v-model="repoDraft"
-                type="text"
-                class="input mono settings-repo-input"
-                placeholder="UberMorgott/PoE2-Tools-Multitool"
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.modules.expedition"
                 :disabled="saving"
-                @blur="commitRepo"
-                @keydown.enter.prevent="commitRepo"
+                @change="toggleModule('expedition', $event)"
               />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Ritual</span>
+                <span class="settings-hint">
+                  Оценка наград алтаря Ритуала и расчёт окупаемости отложенных предметов.
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.modules.ritual"
+                :disabled="saving"
+                @change="toggleModule('ritual', $event)"
+              />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Essence + Vaal Advisor</span>
+                <span class="settings-hint">
+                  Расчёт EV порчи монолитов Сущностей сферой Ваал (Vaal Orb).
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.modules.essence_vaal"
+                :disabled="saving"
+                @change="toggleModule('essence_vaal', $event)"
+              />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Оценка вкладок (валюта и уники)</span>
+                <span class="settings-hint">
+                  Мгновенная оценка валюты, знамений и уников в обычных, Quad, спец-вкладках и
+                  инвентаре.
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.modules.stash_pricer"
+                :disabled="saving"
+                @change="toggleModule('stash_pricer', $event)"
+              />
+            </label>
+
+            <div class="settings-divider" />
+
+            <div class="settings-subgroup-title">Обновления GitHub</div>
+
+            <div class="update-meta-row">
+              <span class="settings-hint">Текущая версия</span>
+              <div class="update-version-badges">
+                <span v-if="currentVersion" class="pill mono"><strong>v{{ currentVersion }}</strong></span>
+                <span v-if="updateRestarting" class="badge badge-ok">
+                  Перезапуск с обновлением…
+                </span>
+                <span v-else-if="updateInstalling || updateStatus.installing" class="badge badge-warn">
+                  Установка…
+                </span>
+                <span v-else-if="updateBusy || updateStatus.checking" class="badge badge-warn">
+                  Проверка…
+                </span>
+                <span v-else-if="updateStatus.update_available && updateStatus.latest_version" class="badge badge-ok">
+                  Доступна {{ updateStatus.latest_version }}
+                </span>
+                <span v-else-if="updateStatus.latest_version" class="badge badge-neutral">
+                  Актуально ({{ updateStatus.latest_version }})
+                </span>
+              </div>
+            </div>
+
+            <div class="update-actions-row">
               <button
                 type="button"
                 class="btn btn-sm"
-                :disabled="saving || repoDraft.trim() === settings.updates.repo"
-                @click="commitRepo"
+                :disabled="updateBusy || updateInstalling || updateStatus.checking || updateStatus.installing || updateRestarting"
+                @click="handleCheckUpdates"
               >
-                Сохранить
+                {{ updateBusy || updateStatus.checking ? 'Проверка…' : 'Проверить сейчас' }}
               </button>
+              <button
+                v-if="updateStatus.update_available"
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="updateBusy || updateInstalling || updateStatus.installing || updateRestarting"
+                @click="handleInstallUpdate"
+              >
+                {{ updateInstalling || updateStatus.installing ? 'Установка…' : 'Установить обновление' }}
+              </button>
+              <a
+                v-if="updateStatus.release_url"
+                :href="updateStatus.release_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="update-release-link"
+              >
+                Страница релиза ↗
+              </a>
             </div>
-            <p v-if="repoError" class="hotkey-error" role="alert">{{ repoError }}</p>
-          </div>
 
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Автопроверка обновлений</span>
-              <span class="settings-hint">Проверять новые релизы на GitHub при запуске приложения.</span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.updates.auto_check"
-              :disabled="saving"
-              @change="toggleUpdates('auto_check', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
+            <div v-if="updateRestarting" class="alert alert-ok update-restart-note" role="status">
+              Приложение перезапустится — затем откройте новую вкладку из иконки в трее.
+            </div>
 
-          <label class="toggle-row">
-            <span class="toggle-copy">
-              <span class="settings-label">Автоустановка обновлений</span>
-              <span class="settings-hint">
-                Автоматически скачивать и применять подписанные релизы без подтверждения.
+            <p v-if="updateLocalError || updateStatus.last_error" class="hotkey-error" role="alert">
+              {{ updateLocalError || updateStatus.last_error }}
+            </p>
+
+            <div class="settings-field">
+              <label class="settings-label" for="settings-update-repo">Репозиторий релизов</label>
+              <div class="repo-input-row">
+                <input
+                  id="settings-update-repo"
+                  v-model="repoDraft"
+                  type="text"
+                  class="input mono settings-repo-input"
+                  placeholder="UberMorgott/PoE2-Tools-Multitool"
+                  :disabled="saving"
+                  @input="
+                    repoDirty = true;
+                    repoError = '';
+                    repoNotice = '';
+                  "
+                  @keydown.enter.prevent="commitRepo"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="saving || repoDraft.trim() === settings.updates.repo"
+                  @click="commitRepo"
+                >
+                  Сохранить
+                </button>
+              </div>
+              <p v-if="repoError" class="hotkey-error" role="alert">{{ repoError }}</p>
+              <p v-else-if="repoNotice" class="hotkey-capture-hint" role="status">{{ repoNotice }}</p>
+            </div>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Автопроверка обновлений</span>
+                <span class="settings-hint">Проверять новые релизы на GitHub при запуске приложения.</span>
               </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              class="poe-switch"
-              :checked="settings.updates.auto_install"
-              :disabled="saving"
-              @change="toggleUpdates('auto_install', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-        </div>
-      </section>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.updates.auto_check"
+                :disabled="saving"
+                @change="toggleUpdates('auto_check', $event)"
+              />
+            </label>
+
+            <label
+              class="toggle-row"
+              :class="{ 'toggle-row--disabled': !settings.updates.auto_check }"
+            >
+              <span class="toggle-copy">
+                <span class="settings-label">Автоустановка обновлений</span>
+                <span class="settings-hint">
+                  <template v-if="!settings.updates.auto_check">
+                    Сначала включите «Автопроверка обновлений».
+                  </template>
+                  <template v-else>
+                    Автоматически скачивать и применять релизы с проверкой контрольной суммы SHA-256 (HTTPS) без подтверждения.
+                  </template>
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.updates.auto_install && settings.updates.auto_check"
+                :disabled="saving || !settings.updates.auto_check"
+                @change="toggleUpdates('auto_install', $event)"
+              />
+            </label>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
@@ -1271,7 +1524,7 @@ onUnmounted(() => {
 .settings-subtitle {
   margin: 2px 0 0;
   color: #b7a78e;
-  font-size: 0.8rem;
+  font-size: 12px;
 }
 
 .settings-status-area {
@@ -1289,6 +1542,13 @@ onUnmounted(() => {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: start;
+}
+
+.settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 @media (max-width: 960px) {
@@ -1344,8 +1604,8 @@ onUnmounted(() => {
 .settings-hint {
   margin: 0;
   color: #b7a78e;
-  font-size: 0.77rem;
-  line-height: 1.38;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .settings-select {
@@ -1493,15 +1753,19 @@ onUnmounted(() => {
 
 .hotkey-presets-label {
   color: #b7a78e;
-  font-size: 0.74rem;
+  font-size: 11.5px;
 }
 
 .hotkey-preset-chip {
-  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 4px 10px;
   background: #17120e;
   border: 1px solid rgba(132, 104, 65, 0.55);
   color: #d8cab2;
-  font-size: 0.75rem;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -1531,8 +1795,21 @@ onUnmounted(() => {
 .hotkey-error {
   margin: 0;
   color: #f6b6b4;
-  font-size: 0.78rem;
+  font-size: 12px;
   line-height: 1.35;
+}
+
+.hotkey-capture-hint {
+  margin: 0;
+  color: #f3c169;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.update-restart-note {
+  margin: 0;
+  padding: 7px 10px;
+  font-size: 12px;
 }
 
 .badge-neutral {
@@ -1547,6 +1824,11 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 14px;
   cursor: pointer;
+}
+
+.toggle-row--disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
 }
 
 .toggle-copy {

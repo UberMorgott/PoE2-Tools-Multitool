@@ -118,6 +118,8 @@ pub struct OverlayAnnotation {
     pub highlight_rank: Option<u8>,
     pub confidence: PriceConfidence,
     pub tooltip_lines: Vec<String>,
+    #[serde(default)]
+    pub is_slot: bool,
 }
 
 #[cfg(test)]

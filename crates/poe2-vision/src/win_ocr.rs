@@ -1,5 +1,6 @@
 //! Native `WinRT` `Windows.Media.Ocr` wrapper (all installed languages) + pure-Rust stack digit OCR.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -309,11 +310,37 @@ fn is_stack_digit_pixel(rgba: [u8; 4]) -> bool {
     is_bright_white || is_bright_yellow || is_bright_cyan
 }
 
-fn has_dark_contrast_neighbor(rgba: &[u8], w: usize, h: usize, x: usize, y: usize) -> bool {
-    let x_lo = x.saturating_sub(3);
-    let x_hi = (x + 3).min(w.saturating_sub(1));
-    let y_lo = y.saturating_sub(3);
-    let y_hi = (y + 3).min(h.saturating_sub(1));
+/// Relaxed stack-digit color check for upscaled small cells (e.g. 24-40px Quad tabs) where
+/// 1px strokes soften slightly from subpixel rendering or downscaling.
+#[inline]
+fn is_small_cell_digit_pixel(rgba: [u8; 4], min_luma: f32) -> bool {
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let luma = pixel_luma(rgba);
+    if luma < min_luma {
+        return false;
+    }
+    let cmax = r.max(g).max(b);
+    let cmin = r.min(g).min(b);
+    let is_white = cmax.saturating_sub(cmin) <= 55;
+    let is_yellow = r >= g.saturating_sub(15) && g >= b + 20;
+    let is_cyan = b >= r + 20 && g >= r + 15;
+    is_white || is_yellow || is_cyan
+}
+
+fn has_dark_contrast_neighbor(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    radius: usize,
+) -> bool {
+    let x_lo = x.saturating_sub(radius);
+    let x_hi = (x + radius).min(w.saturating_sub(1));
+    let y_lo = y.saturating_sub(radius);
+    let y_hi = (y + radius).min(h.saturating_sub(1));
     for ny in y_lo..=y_hi {
         for nx in x_lo..=x_hi {
             if pixel_luma(cell_pixel(rgba, w, nx, ny)) < 75.0 {
@@ -372,19 +399,74 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    let cw = w as usize;
-    let ch = h as usize;
-    let rw = (((w as f32) * 0.85).round() as usize).clamp(8, cw);
-    let rh = (((h as f32) * 0.44).round() as usize).clamp(8, ch);
+    // Upscale small cells (e.g. 24-40px Quad stash cells) cleanly to ~70px using Catmull-Rom
+    // cubic resampling so thin 1px strokes and dark inner hollows stay crisp before thresholding.
+    let min_dim = w.min(h);
+    let upscaled = min_dim < 56;
+    let (eff_rgba, eff_w, eff_h): (Cow<'_, [u8]>, u32, u32) = if upscaled {
+        let scale = 70.0 / f64::from(min_dim);
+        let up_w = (f64::from(w) * scale).round().max(1.0) as u32;
+        let up_h = (f64::from(h) * scale).round().max(1.0) as u32;
+        if let Some(src_img) = image::RgbaImage::from_raw(w, h, cell_rgba.to_vec()) {
+            let resized = image::imageops::resize(
+                &src_img,
+                up_w,
+                up_h,
+                image::imageops::FilterType::CatmullRom,
+            );
+            (Cow::Owned(resized.into_raw()), up_w, up_h)
+        } else {
+            return empty;
+        }
+    } else {
+        (Cow::Borrowed(cell_rgba), w, h)
+    };
+
+    let cw = eff_w as usize;
+    let ch = eff_h as usize;
+    let rw = (((eff_w as f32) * 0.92).round() as usize).clamp(8, cw);
+    let rh_frac = if upscaled { 0.50 } else { 0.44 };
+    let rh = (((eff_h as f32) * rh_frac).round() as usize).clamp(8, ch);
+    let contrast_radius = if upscaled { 4 } else { 3 };
 
     let mut mask = vec![0u8; rw * rh];
     let mut bright_count = 0usize;
-    for y in 0..rh {
-        for x in 0..rw {
-            let px = cell_pixel(cell_rgba, cw, x, y);
-            if is_stack_digit_pixel(px) && has_dark_contrast_neighbor(cell_rgba, cw, ch, x, y) {
-                mask[y * rw + x] = 1;
-                bright_count += 1;
+    if upscaled {
+        // Small cells (e.g. 24-40px Quad tabs) have softened stroke peaks after anti-aliasing;
+        // adapt threshold relative to local bright peak while keeping dark-outline contrast gate.
+        let mut peak_luma = 0.0f32;
+        for y in 0..rh {
+            for x in 0..rw {
+                let px = cell_pixel(&eff_rgba, cw, x, y);
+                if has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius) {
+                    peak_luma = peak_luma.max(pixel_luma(px));
+                }
+            }
+        }
+        if peak_luma >= 120.0 {
+            let min_luma = (peak_luma * 0.44).clamp(92.0, 118.0);
+            for y in 0..rh {
+                for x in 0..rw {
+                    let px = cell_pixel(&eff_rgba, cw, x, y);
+                    if is_small_cell_digit_pixel(px, min_luma)
+                        && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
+                    {
+                        mask[y * rw + x] = 1;
+                        bright_count += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for y in 0..rh {
+            for x in 0..rw {
+                let px = cell_pixel(&eff_rgba, cw, x, y);
+                if is_stack_digit_pixel(px)
+                    && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
+                {
+                    mask[y * rw + x] = 1;
+                    bright_count += 1;
+                }
             }
         }
     }
@@ -449,25 +531,29 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         }
     }
 
-    // Stack digits start near the top-left of the cell (within left 35% of the cell).
+    // Stack digits start near the top-left of the cell (within left 35%, top 22% of the cell).
     let max_start_x = (cw * 35) / 100;
+    let max_start_y = ((ch * 22) / 100).max(8);
     let max_glyph_h = boxes
         .iter()
-        .filter(|b| b.min_x <= max_start_x)
+        .filter(|b| b.min_x <= max_start_x && b.min_y <= max_start_y)
         .map(|b| b.max_y - b.min_y + 1)
-        .filter(|&bh| bh >= 6 && bh <= rh.min(28))
+        .filter(|&bh| bh >= 6 && bh <= rh.min(34))
         .max()
         .unwrap_or(0);
     if max_glyph_h < 6 {
         return empty;
     }
 
+    let punct_max_w = if upscaled { 6 } else { 4 };
+    let punct_max_h = if upscaled { 7 } else { 5 };
+    let baseline_tol = if upscaled { 4 } else { 2 };
     let mut glyphs: Vec<ComponentBox> = boxes
         .into_iter()
         .filter(|b| {
             let bw = b.max_x - b.min_x + 1;
             let bh = b.max_y - b.min_y + 1;
-            let is_punct = bw <= 4 && bh <= 5 && b.area >= 2;
+            let is_punct = bw <= punct_max_w && bh <= punct_max_h && b.area >= 2;
             let is_digit_sized = bh * 2 >= max_glyph_h && bw <= max_glyph_h * 2 && b.area >= 5;
             is_digit_sized || is_punct
         })
@@ -477,13 +563,29 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    glyphs.sort_unstable_by_key(|b| b.min_x);
-    if glyphs[0].min_x > max_start_x {
+    glyphs.sort_unstable_by_key(|b| (b.min_x, b.min_y));
+    let Some(anchor_idx) = glyphs.iter().position(|b| {
+        let bh = b.max_y - b.min_y + 1;
+        b.min_x <= max_start_x && b.min_y <= max_start_y && bh * 2 >= max_glyph_h
+    }) else {
         return empty;
-    }
+    };
+    let anchor = glyphs[anchor_idx];
+    let y_tol = if upscaled { 5 } else { 4 };
 
     let mut kept_glyphs = Vec::with_capacity(glyphs.len());
-    for g in glyphs {
+    for g in glyphs.into_iter().skip(anchor_idx) {
+        let bw = g.max_x - g.min_x + 1;
+        let bh = g.max_y - g.min_y + 1;
+        let is_punct = bw <= punct_max_w && bh <= punct_max_h && bh * 2 < max_glyph_h;
+        let aligned = if is_punct {
+            g.min_y >= anchor.min_y && g.max_y <= anchor.max_y + y_tol
+        } else {
+            g.min_y.abs_diff(anchor.min_y) <= y_tol && g.max_y.abs_diff(anchor.max_y) <= y_tol
+        };
+        if !aligned {
+            continue;
+        }
         if let Some(prev) = kept_glyphs.last() {
             let prev: &ComponentBox = prev;
             let gap = g.min_x.saturating_sub(prev.max_x);
@@ -509,12 +611,22 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
     for g in kept_glyphs {
         let bw = g.max_x - g.min_x + 1;
         let bh = g.max_y - g.min_y + 1;
-        if bw <= 4 && bh <= 5 && g.max_y + 2 >= baseline_y {
+        if bw <= punct_max_w
+            && bh <= punct_max_h
+            && bh * 2 < max_glyph_h
+            && g.max_y + baseline_tol >= baseline_y
+        {
             raw_text.push(if bh > bw { ',' } else { '.' });
             continue;
         }
         non_punct_count += 1;
-        if let Some((ch, conf)) = classify_glyph(&labels, rw, g) {
+        if g.max_x + 1 >= rw {
+            // Digit clipped against the right edge of the ROI -> never fabricate a truncated count.
+            unreadable = true;
+            min_conf = 0.0;
+            continue;
+        }
+        if let Some((ch, conf)) = classify_glyph(&labels, rw, g, MIN_GLYPH_SCORE) {
             raw_text.push(ch);
             min_conf = min_conf.min(conf);
         } else {
@@ -673,7 +785,12 @@ fn has_one_glyph_geometry(labels: &[u16], stride: usize, b: ComponentBox) -> boo
     has_top_left_beak || has_bottom_foot
 }
 
-fn classify_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> Option<(char, f32)> {
+fn classify_glyph(
+    labels: &[u16],
+    stride: usize,
+    b: ComponentBox,
+    min_score: f32,
+) -> Option<(char, f32)> {
     let bw = (b.max_x - b.min_x + 1) as f32;
     let bh = (b.max_y - b.min_y + 1) as f32;
     let aspect = bw / bh.max(1.0);
@@ -711,7 +828,7 @@ fn classify_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> Option<(cha
         return None;
     }
 
-    if best_score < MIN_GLYPH_SCORE || (best_score - second_score) < MIN_GLYPH_MARGIN {
+    if best_score < min_score || (best_score - second_score) < MIN_GLYPH_MARGIN {
         return None;
     }
     Some((best_char, best_score))
@@ -1022,8 +1139,10 @@ mod tests {
                 }
                 set_px(cursor_x, dy_base, fg);
                 set_px(cursor_x + 1, dy_base, fg);
+                set_px(cursor_x, dy_base + 1, fg);
+                set_px(cursor_x + 1, dy_base + 1, fg);
                 if ch == ',' {
-                    set_px(cursor_x, dy_base + 1, fg);
+                    set_px(cursor_x, dy_base + 2, fg);
                 }
                 cursor_x += 4;
                 continue;
@@ -1082,22 +1201,66 @@ mod tests {
         for (text, expected, approx) in [
             ("1", 1u32, false),
             ("34", 34, false),
+            ("1000", 1000, false),
             ("1,250", 1250, false),
             ("1.2k", 1200, true),
         ] {
-            let mut buf = empty.clone();
-            render_test_stack_text(&mut buf, 70, 70, 4, 4, text, [245, 240, 225, 255]);
-            let res = read_stack_count_detailed(&buf, 70, 70);
+            for color in [
+                [245, 240, 225, 255], // white/cream
+                [245, 215, 70, 255],  // yellow
+                [75, 230, 240, 255],  // cyan
+            ] {
+                let mut buf = empty.clone();
+                render_test_stack_text(&mut buf, 70, 70, 4, 4, text, color);
+                let res = read_stack_count_detailed(&buf, 70, 70);
+                assert_eq!(
+                    res.status,
+                    StackRead::Known(expected),
+                    "failed for {text} ({color:?}): {res:?}"
+                );
+                assert_eq!(res.count, Some(expected), "failed for {text}: {res:?}");
+                assert_eq!(res.is_approximate, approx);
+                assert_eq!(read_stack_status(&buf, 70, 70), StackRead::Known(expected));
+                assert_eq!(read_stack_count_u32(&buf, 70, 70), Some(expected));
+            }
+        }
+
+        // Small 32x32 Quad stash cell upscaling test (PoE 2 Quad stack digits are ~7-9px tall
+        // on a 32-35px cell, represented here by rendering 12px glyphs on 52x52 and Triangle-
+        // downscaling to 32x32).
+        let mut empty_52 = vec![0u8; 52 * 52 * 4];
+        for px in empty_52.as_chunks_mut::<4>().0 {
+            *px = [20, 18, 24, 255];
+        }
+        for (text, expected, approx) in [
+            ("34", 34u32, false),
+            ("1000", 1000, false),
+            ("1,250", 1250, false),
+            ("1.2k", 1200, true),
+        ] {
+            let mut hi_res = empty_52.clone();
+            render_test_stack_text(&mut hi_res, 52, 52, 2, 3, text, [245, 215, 70, 255]);
+            let hi_img = image::RgbaImage::from_raw(52, 52, hi_res).unwrap();
+            let scaled =
+                image::imageops::resize(&hi_img, 32, 32, image::imageops::FilterType::Triangle);
+            let res = read_stack_count_detailed(scaled.as_raw(), 32, 32);
             assert_eq!(
                 res.status,
                 StackRead::Known(expected),
-                "failed for {text}: {res:?}"
+                "small 32x32 Quad cell failed for {text}: {res:?}"
             );
-            assert_eq!(res.count, Some(expected), "failed for {text}: {res:?}");
             assert_eq!(res.is_approximate, approx);
-            assert_eq!(read_stack_status(&buf, 70, 70), StackRead::Known(expected));
-            assert_eq!(read_stack_count_u32(&buf, 70, 70), Some(expected));
         }
+
+        // Clipped digit against right edge of ROI must return Uncertain (never a truncated number).
+        let mut clipped = empty.clone();
+        render_test_stack_text(&mut clipped, 70, 70, 2, 4, "1234567", [245, 240, 225, 255]);
+        let clipped_res = read_stack_count_detailed(&clipped, 70, 70);
+        assert_eq!(
+            clipped_res.status,
+            StackRead::Uncertain,
+            "clipped stack digits must return Uncertain, got {clipped_res:?}"
+        );
 
         // Two arbitrary white vertical bars in the top-left MUST NOT read as Known(11).
         for bar_w in [1usize, 2, 3] {

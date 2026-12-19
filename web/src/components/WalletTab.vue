@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { api, formatLabel } from '../api';
+import { ApiError, api, formatLabel, getLastWalletRevision } from '../api';
 import { formatCurrencyTooltip, type CurrencyTooltipInfo } from '../currencyTooltips';
 import type {
   CatalogCurrencyDto,
@@ -11,63 +11,113 @@ import type {
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
-const DEFAULT_HOTKEY_PRESETS = ['Alt+C', 'Ctrl+Shift+C', 'Ctrl+Alt+S', 'Alt+S', 'F8', 'F9'];
-
-const props = defineProps<{
-  catalog: WandCatalogDto | null;
-  wallet: Record<string, number>;
-  walletLoaded: boolean;
-  liveScan: WalletScanResponse | null;
-  hotkey: string;
-  hotkeyActive?: boolean;
-  hotkeyError?: string | null;
-  modLang: ModLangMode;
-}>();
+const props = withDefaults(
+  defineProps<{
+    catalog: WandCatalogDto | null;
+    wallet: Record<string, number>;
+    walletLoaded: boolean;
+    walletRevision?: number | null;
+    liveScan: WalletScanResponse | null;
+    hotkey: string;
+    hotkeyActive?: boolean;
+    hotkeyError?: string | null;
+    modLang: ModLangMode;
+    active?: boolean;
+  }>(),
+  {
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'wallet-saved', balances: Record<string, number>): void;
   (e: 'hotkey-updated', settings: HotkeySettingsResponse): void;
+  (e: 'open-settings'): void;
 }>();
 
-const drafts = reactive<Record<string, number>>({});
+const draftStrings = reactive<Record<string, string>>({});
 const categoryFilter = ref('All');
 const saving = ref(false);
+const reloadingWallet = ref(false);
 const saveMsg = ref('');
-
-const hotkeyDraft = ref(props.hotkey);
-const hotkeyDirty = ref(false);
-const hotkeyPresets = ref<string[]>([...DEFAULT_HOTKEY_PRESETS]);
-const savingHotkey = ref(false);
-const hotkeyMsg = ref('');
-const hotkeyErr = ref('');
-let hotkeyEpoch = 0;
+const saveError = ref('');
+const walletConflict = ref(false);
+const walletRevision = ref<number | undefined>(undefined);
 
 const scanning = ref(false);
 const scanError = ref('');
 const scanResult = ref<WalletScanResponse | null>(null);
-const scanCounts = reactive<Record<number, number>>({});
+const scanCounts = reactive<Record<number, string>>({});
+const fileInputEl = ref<HTMLInputElement | null>(null);
+let scanSeq = 0;
+
+function parseNonNegativeInt(
+  raw: string | undefined,
+  allowEmpty = true,
+): { valid: boolean; value: number } {
+  const s = String(raw ?? '').trim();
+  if (s === '') {
+    return allowEmpty ? { valid: true, value: 0 } : { valid: false, value: Number.NaN };
+  }
+  if (!/^\d+$/.test(s)) return { valid: false, value: Number.NaN };
+  const n = Number(s);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || !Number.isSafeInteger(n) || n < 0) {
+    return { valid: false, value: Number.NaN };
+  }
+  return { valid: true, value: n };
+}
+
+function clearScanCounts(): void {
+  for (const k of Object.keys(scanCounts)) delete scanCounts[Number(k)];
+}
+
+function syncRevisionFromApi(): void {
+  if (props.walletRevision != null) return;
+  const known = getLastWalletRevision();
+  if (typeof known === 'number' && Number.isFinite(known)) {
+    walletRevision.value = known;
+  }
+}
+
+watch(
+  () => props.walletRevision,
+  (rev) => {
+    if (typeof rev === 'number' && Number.isFinite(rev)) {
+      walletRevision.value = rev;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.walletLoaded,
+  (loaded) => {
+    if (loaded) {
+      syncRevisionFromApi();
+    }
+  },
+  { immediate: true },
+);
 
 watch(
   () => props.wallet,
   (w) => {
-    for (const k of Object.keys(drafts)) delete drafts[k];
-    for (const [k, v] of Object.entries(w)) drafts[k] = v;
+    for (const k of Object.keys(draftStrings)) delete draftStrings[k];
+    for (const [k, v] of Object.entries(w)) {
+      draftStrings[k] = Number.isFinite(v) ? String(v) : '0';
+    }
+    syncRevisionFromApi();
   },
   { immediate: true, deep: true },
-);
-
-watch(
-  () => props.hotkey,
-  (hk) => {
-    if (hk && !hotkeyDirty.value) hotkeyDraft.value = hk;
-  },
-  { immediate: true },
 );
 
 watch(
   () => props.liveScan,
   (scan) => {
     if (scan) {
+      scanSeq += 1;
+      scanning.value = false;
+      scanError.value = '';
       applyScanResult(scan);
     }
   },
@@ -75,9 +125,9 @@ watch(
 
 function applyScanResult(res: WalletScanResponse): void {
   scanResult.value = res;
-  for (const k of Object.keys(scanCounts)) delete scanCounts[Number(k)];
+  clearScanCounts();
   res.items.forEach((item, idx) => {
-    scanCounts[idx] = item.count ?? 1;
+    scanCounts[idx] = String(item.count ?? 1);
   });
 }
 
@@ -87,11 +137,24 @@ const visibleCurrencies = computed(() => {
   return list.filter((c) => c.category === categoryFilter.value);
 });
 
+const invalidBalanceIds = computed(() => {
+  const invalid = new Set<string>();
+  for (const [k, raw] of Object.entries(draftStrings)) {
+    if (!parseNonNegativeInt(raw).valid) {
+      invalid.add(k);
+    }
+  }
+  return invalid;
+});
+
 const totalValueDiv = computed(() => {
   const list = props.catalog?.currencies ?? [];
   let ex = 0;
   for (const c of list) {
-    ex += (drafts[c.id] ?? 0) * c.price_ex;
+    const parsed = parseNonNegativeInt(draftStrings[c.id]);
+    if (parsed.valid && parsed.value > 0) {
+      ex += parsed.value * c.price_ex;
+    }
   }
   const divRate = props.catalog?.divine_to_exalted ?? 120;
   return divRate > 0 ? ex / divRate : 0;
@@ -136,132 +199,209 @@ function formatWalletPrice(c: CatalogCurrencyDto): string {
   return `${exStr} Ex · ${divStr} Div`;
 }
 
-async function saveWallet(): Promise<void> {
-  if (!props.walletLoaded) return;
-  saving.value = true;
+async function reloadLatestWallet(): Promise<void> {
+  if (reloadingWallet.value || saving.value) return;
+  reloadingWallet.value = true;
   saveMsg.value = '';
   try {
-    const clean: Record<string, number> = {};
-    for (const [k, v] of Object.entries(drafts)) {
-      if (Number.isFinite(v) && v > 0) clean[k] = v;
+    const res = await api.getWallet();
+    if (typeof res.revision === 'number' && Number.isFinite(res.revision)) {
+      walletRevision.value = res.revision;
     }
-    const res = await api.putWallet(clean);
+    for (const k of Object.keys(draftStrings)) delete draftStrings[k];
+    for (const [k, v] of Object.entries(res.balances)) {
+      draftStrings[k] = Number.isFinite(v) ? String(v) : '0';
+    }
+    walletConflict.value = false;
+    saveError.value = '';
+    emit('wallet-saved', res.balances);
+    saveMsg.value = 'Загружен актуальный кошелёк';
+  } catch (err) {
+    saveError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    reloadingWallet.value = false;
+  }
+}
+
+async function saveWallet(): Promise<void> {
+  if (!props.walletLoaded || saving.value) return;
+  saveMsg.value = '';
+  saveError.value = '';
+  walletConflict.value = false;
+
+  const allKeys = new Set<string>([
+    ...Object.keys(props.wallet),
+    ...Object.keys(draftStrings),
+    ...(props.catalog?.currencies.map((c) => c.id) ?? []),
+  ]);
+  const clean: Record<string, number> = {};
+  for (const k of allKeys) {
+    const raw = draftStrings[k];
+    if (raw === undefined) {
+      const existing = props.wallet[k];
+      if (typeof existing === 'number') {
+        if (!Number.isFinite(existing) || !Number.isInteger(existing) || existing < 0) {
+          saveError.value =
+            'Проверьте количество валюты: допускаются только целые неотрицательные числа (0 и выше).';
+          return;
+        }
+        if (existing > 0) {
+          clean[k] = existing;
+        }
+      }
+      continue;
+    }
+    const parsed = parseNonNegativeInt(raw);
+    if (!parsed.valid) {
+      saveError.value =
+        'Проверьте количество валюты: допускаются только целые неотрицательные числа (0 и выше).';
+      return;
+    }
+    if (parsed.value > 0) {
+      clean[k] = parsed.value;
+    }
+  }
+
+  saving.value = true;
+  try {
+    const res = await api.putWallet(clean, walletRevision.value);
+    if (typeof res.revision === 'number' && Number.isFinite(res.revision)) {
+      walletRevision.value = res.revision;
+    }
+    walletConflict.value = false;
     emit('wallet-saved', res.balances);
     saveMsg.value = 'Кошелёк сохранён в SQLite';
   } catch (err) {
-    saveMsg.value = err instanceof Error ? err.message : String(err);
+    if (err instanceof ApiError && err.status === 409) {
+      walletConflict.value = true;
+      saveError.value =
+        'Кошелёк был изменён в другой вкладке. Обновите данные перед сохранением.';
+    } else {
+      walletConflict.value = false;
+      saveError.value = err instanceof Error ? err.message : String(err);
+    }
   } finally {
     saving.value = false;
   }
 }
 
-async function scanPngBytes(bytes: Uint8Array): Promise<void> {
+async function scanImageFile(file: File): Promise<void> {
+  // Capture sequence before awaiting file read so an SSE scan arriving during arrayBuffer() wins.
+  const mySeq = ++scanSeq;
   scanning.value = true;
   scanError.value = '';
+  scanResult.value = null;
+  clearScanCounts();
   try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (mySeq !== scanSeq) return;
     const res = await api.scanScreenshotPng(bytes);
+    if (mySeq !== scanSeq) return;
     applyScanResult(res);
   } catch (err) {
+    if (mySeq !== scanSeq) return;
+    scanResult.value = null;
+    clearScanCounts();
     scanError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    scanning.value = false;
+    if (mySeq === scanSeq) {
+      scanning.value = false;
+    }
   }
 }
 
+function triggerFileUpload(): void {
+  if (scanning.value) return;
+  fileInputEl.value?.click();
+}
+
 async function onFileSelected(ev: Event): Promise<void> {
-  const file = (ev.target as HTMLInputElement).files?.[0];
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
   if (!file) return;
-  const buf = new Uint8Array(await file.arrayBuffer());
-  await scanPngBytes(buf);
+  await scanImageFile(file);
 }
 
 async function onPaste(ev: ClipboardEvent): Promise<void> {
+  if (props.active === false) return;
   const items = ev.clipboardData?.items;
   if (!items) return;
   for (const item of Array.from(items)) {
     if (item.type.startsWith('image/')) {
       const file = item.getAsFile();
       if (file) {
-        const buf = new Uint8Array(await file.arrayBuffer());
-        await scanPngBytes(buf);
+        await scanImageFile(file);
         return;
       }
     }
   }
 }
 
-async function applyScannedToWallet(): Promise<void> {
-  if (!scanResult.value || !props.walletLoaded) return;
-  const summed: Record<string, number> = {};
-  scanResult.value.items.forEach((item, idx) => {
-    const qty = scanCounts[idx];
-    if (Number.isFinite(qty) && qty >= 0) {
-      summed[item.currency_id] = (summed[item.currency_id] ?? 0) + qty;
+const invalidScanCountIndices = computed(() => {
+  const invalid = new Set<number>();
+  const items = scanResult.value?.items ?? [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    if (!parseNonNegativeInt(scanCounts[idx], false).valid) {
+      invalid.add(idx);
     }
-  });
+  }
+  return invalid;
+});
+
+const scanValidationError = computed(() => {
+  const items = scanResult.value?.items ?? [];
+  if (!items.length || invalidScanCountIndices.value.size === 0) return '';
+  for (const idx of invalidScanCountIndices.value) {
+    if (String(scanCounts[idx] ?? '').trim() === '') {
+      return 'Пустое количество не допускается: введите целое число ≥ 0 (укажите 0 явно, чтобы обнулить валюту) или уберите строку из применения.';
+    }
+  }
+  return 'Проверьте количество распознанных стеков: допускаются только целые неотрицательные числа (≥ 0).';
+});
+
+function removeScanItem(idx: number): void {
+  if (!scanResult.value || saving.value) return;
+  const prevItems = scanResult.value.items;
+  const nextItems = prevItems.filter((_, i) => i !== idx);
+  const nextCounts: Record<number, string> = {};
+  let outIdx = 0;
+  for (let i = 0; i < prevItems.length; i += 1) {
+    if (i === idx) continue;
+    nextCounts[outIdx] = scanCounts[i] ?? String(prevItems[i]!.count ?? 1);
+    outIdx += 1;
+  }
+  scanResult.value = { ...scanResult.value, items: nextItems };
+  clearScanCounts();
+  Object.assign(scanCounts, nextCounts);
+  scanError.value = '';
+}
+
+async function applyScannedToWallet(): Promise<void> {
+  if (!scanResult.value || !props.walletLoaded || saving.value) return;
+  scanError.value = '';
+  const summed: Record<string, number> = {};
+  for (let idx = 0; idx < scanResult.value.items.length; idx += 1) {
+    const item = scanResult.value.items[idx]!;
+    const raw = scanCounts[idx];
+    const parsed = parseNonNegativeInt(raw, false);
+    if (!parsed.valid) {
+      scanError.value =
+        String(raw ?? '').trim() === ''
+          ? 'Пустое количество не допускается: введите целое число ≥ 0 (укажите 0 явно, чтобы обнулить валюту) или уберите строку из применения.'
+          : 'Проверьте количество распознанных стеков: допускаются только целые неотрицательные числа (≥ 0).';
+      return;
+    }
+    summed[item.currency_id] = (summed[item.currency_id] ?? 0) + parsed.value;
+  }
   for (const [currencyId, total] of Object.entries(summed)) {
-    drafts[currencyId] = total;
+    draftStrings[currencyId] = String(total);
   }
   await saveWallet();
 }
 
-async function loadHotkeyPresets(): Promise<void> {
-  const epoch = hotkeyEpoch;
-  try {
-    const res = await api.getHotkeySettings();
-    if (res.supported_presets.length) {
-      hotkeyPresets.value = res.supported_presets;
-    }
-    // Discard stale GET results if a PUT started/finished while this GET was in flight.
-    if (epoch !== hotkeyEpoch) return;
-    if (!hotkeyDirty.value) {
-      hotkeyDraft.value = res.hotkey;
-    }
-    emit('hotkey-updated', res);
-  } catch {
-    // Keep fallback presets until server status reconciles.
-  }
-}
-
-function selectPreset(preset: string): void {
-  hotkeyDraft.value = preset;
-  hotkeyDirty.value = true;
-  hotkeyMsg.value = '';
-  hotkeyErr.value = '';
-}
-
-async function saveHotkey(): Promise<void> {
-  const next = hotkeyDraft.value.trim();
-  if (!next || savingHotkey.value) return;
-  hotkeyEpoch += 1;
-  savingHotkey.value = true;
-  hotkeyMsg.value = '';
-  hotkeyErr.value = '';
-  try {
-    const res = await api.updateHotkey(next);
-    hotkeyDraft.value = res.hotkey;
-    hotkeyDirty.value = false;
-    if (res.supported_presets.length) {
-      hotkeyPresets.value = res.supported_presets;
-    }
-    emit('hotkey-updated', res);
-    if (res.error) {
-      hotkeyErr.value = res.error;
-    } else {
-      hotkeyMsg.value = res.active
-        ? `Горячая клавиша ${res.hotkey} сохранена и переназначена на лету.`
-        : `Горячая клавиша ${res.hotkey} сохранена в SQLite.`;
-    }
-  } catch (err) {
-    hotkeyErr.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    savingHotkey.value = false;
-  }
-}
-
 onMounted(() => {
   window.addEventListener('paste', onPaste);
-  void loadHotkeyPresets();
 });
 onUnmounted(() => window.removeEventListener('paste', onPaste));
 </script>
@@ -271,52 +411,28 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
     <!-- Screenshot & Passive Capture Panel -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Сканер вкладки валюты (Vision + OCR)</h2>
+        <h2>Сканер вкладки валюты</h2>
         <span class="pill" :class="{ live: hotkeyActive }">
           Горячая клавиша в игре: <strong>{{ hotkey }}</strong>
           <template v-if="hotkeyActive"> · активна</template>
         </span>
       </div>
 
-      <div class="hotkey-bar">
-        <div class="hotkey-presets">
-          <span class="muted" style="font-size: 0.78rem">Пресеты:</span>
-          <button
-            v-for="preset in hotkeyPresets"
-            :key="preset"
-            type="button"
-            class="preset-chip mono"
-            :class="{ active: hotkeyDraft.trim().toLowerCase() === preset.toLowerCase() }"
-            @click="selectPreset(preset)"
-          >
-            {{ preset }}
-          </button>
+      <div class="hotkey-status-strip">
+        <div class="hotkey-status-info">
+          <span class="muted" style="font-size: 0.8rem">Хоткей захвата экрана:</span>
+          <strong class="mono" style="color: var(--text-gold)">{{ hotkey }}</strong>
+          <span v-if="hotkeyActive" class="badge badge-ok">Активна</span>
+          <span v-else-if="hotkeyError" class="badge badge-danger">Ошибка</span>
+          <span v-else class="badge badge-warn">Неактивна</span>
         </div>
-        <div class="hotkey-editor">
-          <input
-            v-model="hotkeyDraft"
-            class="input mono hotkey-input"
-            type="text"
-            maxlength="32"
-            placeholder="Alt+C, Ctrl+Shift+C, F9"
-            aria-label="Горячая клавиша скриншота"
-            @input="hotkeyDirty = true"
-            @keydown.enter="saveHotkey"
-          />
-          <button
-            type="button"
-            class="btn btn-primary"
-            :disabled="savingHotkey || !hotkeyDraft.trim()"
-            @click="saveHotkey"
-          >
-            {{ savingHotkey ? 'Применяем...' : 'Сохранить хоткей' }}
-          </button>
-        </div>
+        <button type="button" class="btn btn-sm" @click="emit('open-settings')">
+          Настроить в Настройках
+        </button>
       </div>
 
-      <div v-if="hotkeyMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ hotkeyMsg }}</div>
-      <div v-if="hotkeyErr || hotkeyError" class="alert alert-error" style="margin-bottom: 10px">
-        {{ hotkeyErr || hotkeyError }}
+      <div v-if="hotkeyError" class="alert alert-error" style="margin-bottom: 10px" role="alert">
+        {{ hotkeyError }}
       </div>
 
       <div class="drop-zone">
@@ -325,15 +441,28 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
           <kbd>{{ hotkey }}</kbd> при открытой вкладке в Path of Exile 2.
         </div>
         <div class="muted" style="font-size: 0.8rem; margin: 4px 0 10px">
-          Сопоставление по реальным иконкам из дампа игры + локальный OCR стеков (полностью офлайн).
+          Распознавание иконок валюты и количества в стеках выполняется локально, без отправки в сеть.
         </div>
-        <label class="btn">
+        <input
+          ref="fileInputEl"
+          type="file"
+          accept="image/png"
+          hidden
+          @change="onFileSelected"
+        />
+        <button type="button" class="btn" :disabled="scanning" @click="triggerFileUpload">
           {{ scanning ? 'Распознаём иконки...' : 'Выбрать PNG-скриншот...' }}
-          <input type="file" accept="image/png" hidden @change="onFileSelected" />
-        </label>
+        </button>
       </div>
 
-      <div v-if="scanError" class="alert alert-error" style="margin-top: 10px">{{ scanError }}</div>
+      <div
+        v-if="scanError || scanValidationError"
+        class="alert alert-error"
+        style="margin-top: 10px"
+        role="alert"
+      >
+        {{ scanError || scanValidationError }}
+      </div>
 
       <div v-if="scanResult" class="stack-v" style="margin-top: 12px">
         <div class="row-between">
@@ -344,7 +473,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
           </span>
           <button
             class="btn btn-primary"
-            :disabled="!scanResult.items.length || !walletLoaded || saving"
+            :disabled="!scanResult.items.length || !walletLoaded || saving || invalidScanCountIndices.size > 0"
             @click="applyScannedToWallet"
           >
             Применить в кошелёк
@@ -358,6 +487,7 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
               <th>Уверенность иконки</th>
               <th>Кол-во (подтвердите)</th>
               <th>Координаты</th>
+              <th aria-label="Удалить строку"></th>
             </tr>
           </thead>
           <tbody>
@@ -382,11 +512,15 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
               </td>
               <td>
                 <input
-                  v-model.number="scanCounts[idx]"
+                  v-model="scanCounts[idx]"
                   class="input mono"
-                  type="number"
-                  min="0"
+                  :class="{ 'wallet-input--invalid': invalidScanCountIndices.has(idx) }"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="`Количество для ${formatLabel(item.name_en, item.name_ru, modLang)}`"
+                  :disabled="saving"
                   style="width: 90px"
+                  @input="scanError = ''"
                 />
                 <span v-if="item.is_approximate" class="muted" style="font-size: 0.75rem; margin-left: 4px">
                   (~прибл.)
@@ -395,11 +529,23 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
               <td class="mono muted" style="font-size: 0.78rem">
                 {{ item.bbox[0] }},{{ item.bbox[1] }} ({{ item.bbox[2] }}×{{ item.bbox[3] }})
               </td>
+              <td>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  :disabled="saving"
+                  :aria-label="`Убрать ${formatLabel(item.name_en, item.name_ru, modLang)} из применения`"
+                  title="Убрать строку из применения (текущий баланс в кошельке не изменится)"
+                  @click="removeScanItem(idx)"
+                >
+                  ✕
+                </button>
+              </td>
             </tr>
           </tbody>
         </table>
         <div v-else class="alert">
-          Совпадений не найдено. Убедитесь, что создан дамп игры (вкладка «База игры и Веса») с извлечёнными PNG-иконками.
+          Совпадений не найдено. Убедитесь, что обновлена база игры (вкладка «База и Веса») с извлечёнными иконками.
         </div>
       </div>
     </section>
@@ -408,13 +554,18 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
     <section class="panel">
       <div class="panel-header">
         <div>
-          <h2>Мой кошелёк (SQLite)</h2>
+          <h2>Мой кошелёк</h2>
           <div class="muted" style="font-size: 0.8rem">
             Оценочная стоимость: <strong style="color: var(--text-gold)">{{ totalValueDiv.toFixed(2) }} Div</strong>
           </div>
         </div>
         <div class="row-wrap">
-          <select v-model="categoryFilter" class="select">
+          <select
+            v-model="categoryFilter"
+            class="select"
+            aria-label="Категория валюты"
+            :disabled="saving"
+          >
             <option value="All">Все категории</option>
             <option value="Currency">Сферы (Currency)</option>
             <option value="Omens">Предзнаменования (Omens)</option>
@@ -423,13 +574,37 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
             <option value="Forgemark">Клейма кузни 1.0 (Forgemark)</option>
             <option value="Breach">Катализаторы (Breach)</option>
           </select>
-          <button class="btn btn-primary" :disabled="saving || !walletLoaded" @click="saveWallet">
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="saving || !walletLoaded"
+            @click="saveWallet"
+          >
             {{ saving ? 'Сохранение...' : 'Сохранить кошелёк' }}
           </button>
         </div>
       </div>
 
-      <div v-if="saveMsg" class="alert alert-ok" style="margin-bottom: 10px">{{ saveMsg }}</div>
+      <div v-if="saveMsg" class="alert alert-ok" style="margin-bottom: 10px" role="status">
+        {{ saveMsg }}
+      </div>
+      <div
+        v-if="saveError"
+        class="alert alert-error row-between"
+        style="margin-bottom: 10px; gap: 10px; flex-wrap: wrap"
+        role="alert"
+      >
+        <span>{{ saveError }}</span>
+        <button
+          v-if="walletConflict"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="reloadingWallet || saving"
+          @click="reloadLatestWallet"
+        >
+          {{ reloadingWallet ? 'Загрузка…' : 'Загрузить актуальный кошелёк' }}
+        </button>
+      </div>
 
       <div class="wallet-grid">
         <div v-for="c in visibleCurrencies" :key="c.id" class="wallet-card">
@@ -449,13 +624,22 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
             </div>
           </div>
           <input
-            :value="drafts[c.id] ?? 0"
+            :value="draftStrings[c.id] ?? '0'"
             class="input mono"
-            type="number"
-            min="0"
-            step="1"
+            :class="{ 'wallet-input--invalid': invalidBalanceIds.has(c.id) }"
+            type="text"
+            inputmode="numeric"
+            :aria-label="`Количество ${formatLabel(c.name_en, c.name_ru, modLang)}`"
+            :disabled="saving || !walletLoaded"
             style="width: 78px; text-align: right"
-            @input="(ev) => (drafts[c.id] = Number((ev.target as HTMLInputElement).value) || 0)"
+            @input="
+              (ev) => {
+                draftStrings[c.id] = (ev.target as HTMLInputElement).value;
+                saveMsg = '';
+                saveError = '';
+                walletConflict = false;
+              }
+            "
           />
         </div>
       </div>
@@ -464,53 +648,28 @@ onUnmounted(() => window.removeEventListener('paste', onPaste));
 </template>
 
 <style scoped>
-.hotkey-bar {
+.hotkey-status-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   margin-bottom: 10px;
   background: rgba(15, 13, 11, 0.85);
   border: 1px solid #3c2f20;
 }
 
-.hotkey-presets {
+.hotkey-status-info {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.preset-chip {
-  padding: 4px 8px;
-  font-size: 0.78rem;
-  color: var(--text-main, #d8c7a3);
-  background: var(--bg-input);
-  border: 1px solid #4c3b27;
-  cursor: pointer;
-}
-
-.preset-chip:hover {
-  border-color: var(--border-gold);
-}
-
-.preset-chip.active {
-  color: #120f0c;
-  background: var(--text-gold, #e4c580);
-  border-color: var(--text-gold, #e4c580);
-  font-weight: 700;
-}
-
-.hotkey-editor {
-  display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.hotkey-input {
-  width: 170px;
+.wallet-input--invalid {
+  border-color: #d9534f;
+  color: #f6c2c0;
 }
 
 .drop-zone {

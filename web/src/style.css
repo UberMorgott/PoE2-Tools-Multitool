@@ -11,7 +11,7 @@
 
   --text-main: #e6dac3;
   --text-muted: #9e8e74;
-  --text-dim: #736552;
+  --text-dim: #94846c;
   --text-gold: #e4c580;
   --text-rare: #f0d07c;
   --text-magic: #7998f8;
@@ -156,20 +156,84 @@ textarea {
 }
 
 .topbar {
-  height: 46px;
+  min-height: 46px;
   max-width: 100%;
   min-width: 0;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 14px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 4px 14px;
   background: linear-gradient(180deg, #1b1612 0%, #110e0c 100%);
   border-bottom: 1px solid var(--border-bronze);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(228, 197, 128, 0.14);
   position: relative;
   z-index: 30;
+}
+
+@media (max-width: 1440px) {
+  .topbar {
+    min-height: 44px;
+    padding: 4px 10px;
+    gap: 5px 8px;
+  }
+
+  .brand h1 {
+    font-size: 0.86rem;
+    letter-spacing: 0.06em;
+  }
+
+  .topbar-nav {
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .topbar-nav-btn {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 0.75rem;
+    letter-spacing: 0.02em;
+  }
+
+  .topbar-meta {
+    gap: 4px;
+    flex-shrink: 1;
+    flex-wrap: wrap;
+  }
+
+  .topbar-meta .pill {
+    padding: 2px 6px;
+    font-size: 0.71rem;
+    max-width: 195px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-meta .pill strong {
+    display: inline-block;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+
+  .topbar-meta .pill.syncing {
+    display: inline-block;
+    max-width: 180px;
+    vertical-align: middle;
+  }
+
+  .topbar-meta .pill.syncing .sync-dot {
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  .lang-toggle button {
+    padding: 2px 5px;
+    font-size: 0.69rem;
+  }
 }
 
 @media (max-width: 1023px) {
@@ -189,6 +253,7 @@ textarea {
 
   .topbar-nav {
     flex: 1 1 100%;
+    flex-wrap: wrap;
     max-width: 100%;
     min-width: 0;
   }
@@ -217,9 +282,11 @@ textarea {
 }
 
 .brand-crest {
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
   flex-shrink: 0;
+  filter: drop-shadow(0 0 4px rgba(228, 197, 128, 0.35));
 }
 
 .brand h1 {
@@ -234,12 +301,7 @@ textarea {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.topbar-nav::-webkit-scrollbar {
-  display: none;
+  flex-shrink: 0;
 }
 
 .topbar-nav-btn {
@@ -484,6 +546,19 @@ textarea {
 .select:focus,
 .textarea:focus {
   border-color: var(--border-bright);
+}
+
+.btn:focus-visible,
+.topbar-nav-btn:focus-visible,
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible,
+button:focus-visible,
+select:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--border-bright);
+  outline-offset: 2px;
 }
 
 /* Dark Gothic Gold Native Sliders & Checkboxes */
@@ -1144,4 +1219,22 @@ input[type='range']:disabled {
   font-weight: 700;
   color: var(--text-muted);
   line-height: 1;
+}
+
+.ui-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  vertical-align: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
