@@ -115,7 +115,61 @@ pub(crate) struct CachedSnapshot {
     pub(crate) league: String,
     pub(crate) fetched_at_unix: u64,
     pub(crate) exalted_per_divine: f64,
+    #[serde(default)]
+    pub(crate) categories_sig: String,
     pub(crate) items: Vec<FeedItem>,
+}
+
+fn fnv1a_64_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn compute_market_categories_sig(
+    exchange_categories: &[&str],
+    stash_categories: &[&str],
+    scout_categories: &[&str],
+    forgemark_identities: &[(&str, &str, &str)],
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &cat in exchange_categories {
+        fnv1a_64_update(&mut hash, cat.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+    }
+    fnv1a_64_update(&mut hash, &[0x01]);
+    for &cat in stash_categories {
+        fnv1a_64_update(&mut hash, cat.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+    }
+    fnv1a_64_update(&mut hash, &[0x01]);
+    for &cat in scout_categories {
+        fnv1a_64_update(&mut hash, cat.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+    }
+    fnv1a_64_update(&mut hash, &[0x01]);
+    for &(base_type_id, canonical_id, name) in forgemark_identities {
+        fnv1a_64_update(&mut hash, base_type_id.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+        fnv1a_64_update(&mut hash, canonical_id.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+        fnv1a_64_update(&mut hash, name.as_bytes());
+        fnv1a_64_update(&mut hash, &[0x00]);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministic FNV-1a 64-bit hex digest of active market feed categories and Forgemark
+/// identities so adding or changing categories invalidates stale disk caches on upgrade.
+#[must_use]
+pub fn current_market_categories_sig() -> String {
+    compute_market_categories_sig(
+        EXCHANGE_CATEGORIES,
+        STASH_ITEM_CATEGORIES,
+        POE2SCOUT_CATEGORIES,
+        ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES,
+    )
 }
 
 /// Builds an async HTTP client configured with our `User-Agent`, timeout, and no auto-redirects.
@@ -240,6 +294,7 @@ pub async fn fetch_live_price_book_with_ttl(
         league: clean_league.clone(),
         fetched_at_unix: fetched_at,
         exalted_per_divine,
+        categories_sig: current_market_categories_sig(),
         items: all_items,
     };
     let _ = write_snapshot_atomic(&cache_path, &snapshot);
@@ -1776,6 +1831,9 @@ pub(crate) fn read_fresh_cache(
     if !snap.league.eq_ignore_ascii_case(league) {
         return None;
     }
+    if snap.categories_sig != current_market_categories_sig() {
+        return None;
+    }
     if snap.fetched_at_unix > now_unix.saturating_add(MAX_FUTURE_CACHE_SKEW_SECS) {
         return None;
     }
@@ -1812,4 +1870,139 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "poe2_market_{label}_{}_{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn read_fresh_cache_rejects_legacy_json_without_categories_sig() {
+        let dir = unique_test_dir("legacy_sig");
+        let path = dir.join("market_standard.json");
+        let now = 1_750_000_000_u64;
+        let legacy_json = format!(
+            r#"{{"league":"Standard","fetched_at_unix":{now},"exalted_per_divine":200.0,"items":[]}}"#
+        );
+        atomic_write_bytes(&path, legacy_json.as_bytes()).expect("write legacy cache");
+
+        let hit = read_fresh_cache(&path, "Standard", now, DEFAULT_CACHE_TTL);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(hit.is_none());
+    }
+
+    #[test]
+    fn read_fresh_cache_rejects_mismatched_categories_sig() {
+        let dir = unique_test_dir("mismatch_sig");
+        let path = dir.join("market_standard.json");
+        let now = 1_750_000_000_u64;
+        let snap = CachedSnapshot {
+            league: "Standard".to_owned(),
+            fetched_at_unix: now,
+            exalted_per_divine: 200.0,
+            categories_sig: "0000000000000000".to_owned(),
+            items: Vec::new(),
+        };
+        write_snapshot_atomic(&path, &snap).expect("write mismatched cache");
+
+        let hit = read_fresh_cache(&path, "Standard", now, DEFAULT_CACHE_TTL);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(hit.is_none());
+    }
+
+    #[test]
+    fn read_fresh_cache_accepts_matching_categories_sig_and_fresh_timestamp() {
+        let dir = unique_test_dir("match_sig");
+        let path = dir.join("market_standard.json");
+        let now = 1_750_000_000_u64;
+        let expected_sig = current_market_categories_sig();
+        let snap = CachedSnapshot {
+            league: "Standard".to_owned(),
+            fetched_at_unix: now.saturating_sub(30),
+            exalted_per_divine: 215.5,
+            categories_sig: expected_sig.clone(),
+            items: Vec::new(),
+        };
+        write_snapshot_atomic(&path, &snap).expect("write valid cache");
+
+        let hit = read_fresh_cache(&path, "Standard", now, DEFAULT_CACHE_TTL);
+        let _ = fs::remove_dir_all(&dir);
+        let cached = hit.expect("fresh cache with current categories_sig should hit");
+        assert_eq!(cached.league, "Standard");
+        assert_eq!(cached.categories_sig, expected_sig);
+        assert!((cached.exalted_per_divine - 215.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn current_market_categories_sig_is_deterministic_and_sensitive_to_changes() {
+        let base = current_market_categories_sig();
+        assert_eq!(base.len(), 16);
+        assert!(base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(base, current_market_categories_sig());
+
+        let mut exchange = EXCHANGE_CATEGORIES.to_vec();
+        exchange.push("NewExchangeCategory");
+        let diff_exchange = compute_market_categories_sig(
+            &exchange,
+            STASH_ITEM_CATEGORIES,
+            POE2SCOUT_CATEGORIES,
+            ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES,
+        );
+        assert_ne!(base, diff_exchange);
+
+        let mut stash = STASH_ITEM_CATEGORIES.to_vec();
+        stash.push("NewStashCategory");
+        let diff_stash = compute_market_categories_sig(
+            EXCHANGE_CATEGORIES,
+            &stash,
+            POE2SCOUT_CATEGORIES,
+            ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES,
+        );
+        assert_ne!(base, diff_stash);
+
+        let mut scout = POE2SCOUT_CATEGORIES.to_vec();
+        scout.push("newscoutcategory");
+        let diff_scout = compute_market_categories_sig(
+            EXCHANGE_CATEGORIES,
+            STASH_ITEM_CATEGORIES,
+            &scout,
+            ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES,
+        );
+        assert_ne!(base, diff_scout);
+
+        let mut forgemarks = ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES.to_vec();
+        forgemarks.push((
+            "Metadata/Items/Currency/TestForgemark",
+            "test-forgemark",
+            "Test Forgemark",
+        ));
+        let diff_forgemark = compute_market_categories_sig(
+            EXCHANGE_CATEGORIES,
+            STASH_ITEM_CATEGORIES,
+            POE2SCOUT_CATEGORIES,
+            &forgemarks,
+        );
+        assert_ne!(base, diff_forgemark);
+
+        let mut renamed_forgemarks = ggg_cx::FORGEMARK_BASE_TYPE_IDENTITIES.to_vec();
+        renamed_forgemarks[0].2 = "Crimson Iron Renamed";
+        let diff_forgemark_name = compute_market_categories_sig(
+            EXCHANGE_CATEGORIES,
+            STASH_ITEM_CATEGORIES,
+            POE2SCOUT_CATEGORIES,
+            &renamed_forgemarks,
+        );
+        assert_ne!(base, diff_forgemark_name);
+    }
 }

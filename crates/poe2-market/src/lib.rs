@@ -38,9 +38,9 @@ pub use icons::{
 };
 pub use live_feeds::{
     DEFAULT_CACHE_TTL, EXCHANGE_CATEGORIES, FeedItem, POE2SCOUT_CATEGORIES, STASH_ITEM_CATEGORIES,
-    USER_AGENT, build_live_price_book, fetch_active_leagues, fetch_live_price_book,
-    fetch_live_price_book_with_ttl, parse_leagues_json, parse_poe_ninja_stash_overview,
-    parse_poe2scout_by_category, parse_slot_size_from_image_url,
+    USER_AGENT, build_live_price_book, current_market_categories_sig, fetch_active_leagues,
+    fetch_live_price_book, fetch_live_price_book_with_ttl, parse_leagues_json,
+    parse_poe_ninja_stash_overview, parse_poe2scout_by_category, parse_slot_size_from_image_url,
 };
 pub use trade2::{
     RateLimitRule, RateLimitState, RateLimiter, Trade2Client, TradeListingPreview,
@@ -1398,6 +1398,7 @@ mod market_tests {
                     league: "Standard".to_owned(),
                     fetched_at_unix,
                     exalted_per_divine: 200.0,
+                    categories_sig: live_feeds::current_market_categories_sig(),
                     items: Vec::new(),
                 },
             )

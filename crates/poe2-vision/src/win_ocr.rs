@@ -222,6 +222,24 @@ const GLYPH_W: usize = 8;
 const GLYPH_H: usize = 12;
 const MIN_GLYPH_SCORE: f32 = 0.50;
 const MIN_GLYPH_MARGIN: f32 = 0.03;
+const MIN_STACK_RECOVERY_CONFIDENCE: f32 = 0.72;
+
+const fn pack_template_rows(rows: &[&str; GLYPH_H]) -> u128 {
+    let mut mask = 0u128;
+    let mut y = 0usize;
+    while y < GLYPH_H {
+        let bytes = rows[y].as_bytes();
+        let mut x = 0usize;
+        while x < GLYPH_W && x < bytes.len() {
+            if bytes[x] == b'#' {
+                mask |= 1u128 << (y * GLYPH_W + x);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    mask
+}
 
 const DIGIT_TEMPLATES: &[(char, [&str; GLYPH_H])] = &[
     (
@@ -324,38 +342,140 @@ const DIGIT_TEMPLATES: &[(char, [&str; GLYPH_H])] = &[
     ),
 ];
 
-/// Real-capture 1080p Fontin `8x12` masks used strictly to refine confidence AFTER a digit has
-/// already passed primary classification, geometry checks, `min_score`, and `MIN_GLYPH_MARGIN`.
-const FONTIN_CONFIDENCE_REFINEMENT_MASKS: &[(char, [&str; GLYPH_H])] = &[
+/// Compact 96-bit (`8x12`, bit `y * 8 + x`) primary Fontin Regular templates:
+/// - 4 promoted real-capture 1080p Fontin masks (`'1'`, `'1'`, `'2'`, `'3'`);
+/// - Fontin Regular TTF digits `'0'` and `'2'..='9'` rasterized across `14..=22 px`
+///   (coverage threshold `>= 140`, tight bbox, center-sampled to `8x12`).
+///
+/// Extra TTF `'1'` variants are intentionally omitted: they cause `30 -> 10` misreads under
+/// 1px horizontal shifts, so `'1'` relies strictly on `DIGIT_TEMPLATES` + the 2 real-capture
+/// `'1'` masks below plus `has_one_glyph_geometry`.
+const FONTIN_PRIMARY_MASKS: &[(char, u128)] = &[
+    // Promoted real-capture 1080p Fontin masks ('1', '1', '2', '3').
     (
         '1',
-        [
+        pack_template_rows(&[
             "....####", "########", "......##", "......##", "......##", "......##", "......##",
             "......##", "......##", "......##", "......##", "......##",
-        ],
+        ]),
     ),
     (
         '1',
-        [
+        pack_template_rows(&[
             "..####..", "######..", "...###..", "...###..", "...###..", "...###..", "...###..",
             "...###..", "...###..", "...###..", "...#####", ".....#..",
-        ],
+        ]),
     ),
     (
         '2',
-        [
+        pack_template_rows(&[
             "#######.", "#.....#.", "......##", "......##", "......#.", ".....##.", "...###..",
             "...##...", "..#.....", ".#......", "###.....", "#.#.....",
-        ],
+        ]),
     ),
     (
         '3',
-        [
+        pack_template_rows(&[
             ".#####..", "##...##.", "......#.", ".....#..", "....##..", "....###.", ".....##.",
             "......##", "......##", ".....##.", ".....##.", "..###...",
-        ],
+        ]),
     ),
+    // Fontin Regular TTF 14..=22 px (digits '0', '2'..='9', fontdue grayscale coverage >= 140).
+    ('0', 0x7e7e_e781_8181_8181_81e1_e17e),
+    ('0', 0x3e43_4341_c1c1_c1c1_4162_623c),
+    ('0', 0x3e43_4383_8181_8181_81c2_c27e),
+    ('0', 0x3e62_4343_c3c1_c1c1_4343_623c),
+    ('0', 0x3c46_c383_8381_8181_c3c2_7c10),
+    ('0', 0x1c66_43c3_c3c3_c3c3_c362_763c),
+    ('0', 0x3c66_c6c3_8383_83c3_c2e6_7c10),
+    ('0', 0x3c06_4243_c3c3_c3c3_c342_603c),
+    ('0', 0x3c46_42c3_c3c3_c3c3_c2c2_6438),
+    ('2', 0xffff_0004_0418_2020_2020_203b),
+    ('2', 0xff00_0004_1820_2020_e023_231c),
+    ('2', 0xff03_0304_1820_20e0_c0e3_e3e7),
+    ('2', 0xff07_0e0e_0810_7060_6060_711e),
+    ('2', 0xff07_0e18_1060_6060_e0e1_7708),
+    ('2', 0xff03_061c_1820_2060_6060_613e),
+    ('2', 0xff03_061c_3820_6040_c0e1_633c),
+    ('2', 0xff03_061c_3820_60c0_c0c0_e37e),
+    ('2', 0xff83_060c_1830_6060_6063_733e),
+    ('3', 0x3cf0_f0c0_c0f0_f030_c0c0_c0f3),
+    ('3', 0x1c20_e0e0_e0e0_1820_2020_231c),
+    ('3', 0x1ce0_e0e0_c0e0_3838_e0e0_e323),
+    ('3', 0x1e70_60e0_6070_7018_7060_711f),
+    ('3', 0x1870_e0e0_e070_1870_60e1_7708),
+    ('3', 0x0118_60e0_e0e0_7810_e0e0_e17f),
+    ('3', 0x033c_60c0_c060_7818_6061_631e),
+    ('3', 0x033c_60c0_c0c0_6038_20c0_637f),
+    ('3', 0x0718_6060_e060_3810_2060_731e),
+    ('4', 0x2020_20ff_2323_2324_2438_3820),
+    ('4', 0xe0e0_e0e0_e3e3_e4e4_f8f8_e0e0),
+    ('4', 0x6060_7070_ff61_6666_6868_7070),
+    ('4', 0x2020_60ff_2122_2222_2424_3820),
+    ('4', 0x6060_60ff_6162_6262_6464_7860),
+    ('4', 0x2030_3030_ff31_3234_3438_3030),
+    ('4', 0x2020_20ff_6322_2224_2430_3020),
+    ('4', 0x3030_30ff_b332_3234_3438_3030),
+    ('4', 0x3030_30ff_ff32_3434_3838_3020),
+    ('5', 0x3cf0_f0c0_c0c0_c03f_0303_03ff),
+    ('5', 0x1c20_e0e0_e0e0_3803_0303_033c),
+    ('5', 0x1c20_e0e0_c0e0_e01f_0303_03ff),
+    ('5', 0x38e0_c0c0_c0e0_e03c_0303_03fc),
+    ('5', 0x1870_e0e0_e0e0_e078_0701_017f),
+    ('5', 0x1860_e0e0_e0e0_701f_0101_06fe),
+    ('5', 0x023c_6060_c0c0_603e_0303_027e),
+    ('5', 0x0638_60c0_c0c0_e078_0702_02fe),
+    ('5', 0x0718_e0e0_e0e0_781f_0101_ffff),
+    ('6', 0x7e67_6781_e1e1_e17f_0706_0668),
+    ('6', 0x7e86_8787_8781_ff07_0606_0ef8),
+    ('6', 0x3c42_c3c3_c363_6323_0202_0438),
+    ('6', 0x7cc6_8283_83c3_c37b_0202_06fc),
+    ('6', 0x3c46_42c3_c3c3_7f02_0206_0c78),
+    ('6', 0x3c46_c682_c3c3_7202_0604_dc30),
+    ('6', 0x3c66_46c6_c3c3_7e06_0606_0c78),
+    ('6', 0x3c46_c3c3_c3c1_7733_0306_8c78),
+    ('6', 0x1c66_43c3_c3e3_3b03_0306_7c10),
+    ('7', 0x0303_030c_0c30_3030_c0c0_c0ff),
+    ('7', 0x0304_0404_0418_1820_2020_fcff),
+    ('7', 0x0304_0404_1818_1820_2020_c0ff),
+    ('7', 0x0106_0608_0818_1810_1060_7eff),
+    ('7', 0x0706_0e08_0810_1010_7060_e0ff),
+    ('7', 0x0706_0e08_1810_1070_60e0_feff),
+    ('7', 0x0103_0206_041c_3820_2060_40ff),
+    ('7', 0x0102_0604_1c18_3820_6040_feff),
+    ('7', 0x0302_041c_1c18_2060_40c0_ffff),
+    ('8', 0x3cc3_c3c3_e33c_3c3c_c7c3_c3e4),
+    ('8', 0x7ee1_8181_e176_186e_6767_677e),
+    ('8', 0x7e87_81e1_f678_787e_0787_e618),
+    ('8', 0x3e43_c1c1_623c_3c3c_4643_4266),
+    ('8', 0x7ec3_83c3_c27c_3c5e_46c2_c27c),
+    ('8', 0x3e42_c3c3_e276_1c26_4242_6618),
+    ('8', 0x7cc2_c3c3_c266_3c2e_46c2_467c),
+    ('8', 0x3c66_c3e2_763c_181c_2e66_6638),
+    ('8', 0x3e63_c1c1_e372_1e27_4343_6618),
+    ('9', 0x1f60_6060_6ee7_e7e1_e161_6176),
+    ('9', 0x1f60_e0e0_88e7_8181_e1e1_6618),
+    ('9', 0x3b60_4040_40c6_c3c1_4141_4326),
+    ('9', 0x043b_6040_c0fe_c3c3_c3c3_423c),
+    ('9', 0x0c3b_2060_407e_c3c3_4343_6236),
+    ('9', 0x0c33_6040_c0dc_c3c3_c3c2_623c),
+    ('9', 0x0c12_3060_6c66_c343_6362_3418),
+    ('9', 0x0c32_6040_c8fe_c6c3_c362_663c),
+    ('9', 0x1c32_c0c0_c0fe_c7c3_c3c2_6c38),
 ];
+
+const DIGIT_TEMPLATE_MASKS: [(char, u128); DIGIT_TEMPLATES.len()] = {
+    let mut out = [(' ', 0u128); DIGIT_TEMPLATES.len()];
+    let mut i = 0usize;
+    while i < DIGIT_TEMPLATES.len() {
+        out[i] = (
+            DIGIT_TEMPLATES[i].0,
+            pack_template_rows(&DIGIT_TEMPLATES[i].1),
+        );
+        i += 1;
+    }
+    out
+};
 
 #[inline]
 pub(crate) fn pixel_luma(px: [u8; 4]) -> f32 {
@@ -366,16 +486,6 @@ pub(crate) fn pixel_luma(px: [u8; 4]) -> f32 {
 fn cell_pixel(rgba: &[u8], stride_px: usize, x: usize, y: usize) -> [u8; 4] {
     let off = (y * stride_px + x) * 4;
     [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
-}
-
-fn template_bitmap(rows: &[&str; GLYPH_H]) -> [f32; GLYPH_W * GLYPH_H] {
-    let mut out = [0.0f32; GLYPH_W * GLYPH_H];
-    for (y, row) in rows.iter().enumerate() {
-        for (x, ch) in row.bytes().enumerate().take(GLYPH_W) {
-            out[y * GLYPH_W + x] = if ch == b'#' { 1.0 } else { 0.0 };
-        }
-    }
-    out
 }
 
 /// Returns the stack-digit ink class (`1 = white`, `2 = yellow`, `3 = cyan`) for a high-brightness
@@ -468,6 +578,31 @@ fn is_adjacent_to_kept_glyph(
     false
 }
 
+/// Returns `cy ± 2` candidates that bridge a 1px vertical break inside a vertical stroke
+/// (requires >=2 consecutive vertical soft-ink pixels on both sides so stray specks never merge).
+#[inline]
+fn vertical_stem_bridges(
+    soft_mask: &[bool],
+    rw: usize,
+    rh: usize,
+    cx: usize,
+    cy: usize,
+) -> [Option<usize>; 2] {
+    let down = (cy >= 1
+        && cy + 3 < rh
+        && soft_mask[(cy - 1) * rw + cx]
+        && soft_mask[(cy + 2) * rw + cx]
+        && soft_mask[(cy + 3) * rw + cx])
+        .then(|| cy + 2);
+    let up = (cy >= 3
+        && cy + 1 < rh
+        && soft_mask[(cy + 1) * rw + cx]
+        && soft_mask[(cy - 2) * rw + cx]
+        && soft_mask[(cy - 3) * rw + cx])
+        .then(|| cy - 2);
+    [down, up]
+}
+
 /// Checks whether any rejected or soft-ink digit-sized component with dark outline contrast sits
 /// immediately adjacent to the accepted digit sequence (preventing truncated counts like `20 -> 2`).
 #[allow(clippy::too_many_arguments)]
@@ -549,14 +684,25 @@ fn has_adjacent_uncounted_stack_digit(
                         }
                     }
                 }
+                for ny in vertical_stem_bridges(&soft_mask, rw, rh, cx, cy)
+                    .into_iter()
+                    .flatten()
+                {
+                    let nidx = ny * rw + cx;
+                    if !visited[nidx] {
+                        visited[nidx] = true;
+                        queue.push_back((cx, ny));
+                    }
+                }
             }
 
             let bw = max_x - min_x + 1;
             let bh = max_y - min_y + 1;
-            let digit_sized = ((bw >= 3 && bh >= 6) || (bw == 2 && bh >= 7))
-                && bh <= rh.min(34)
-                && bw <= max_glyph_h * 2
-                && area >= 5;
+            let digit_sized =
+                ((bw >= 3 && bh >= 6) || (bw == 2 && bh >= 7) || (bw == 1 && bh >= 7 && area >= 7))
+                    && bh <= rh.min(34)
+                    && bw <= max_glyph_h * 2
+                    && area >= 5;
             if !digit_sized {
                 continue;
             }
@@ -574,6 +720,136 @@ fn has_adjacent_uncounted_stack_digit(
             let in_interior = !overlaps_kept && max_x >= seq_min_x && min_x <= seq_max_x;
             if adj_right || adj_left || in_interior {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a `'k'`-suffixed stack reading without a parsed decimal point has a dim
+/// baseline dot between two adjacent digits (preventing 10x overestimates like `5.2k -> 52k`).
+#[allow(clippy::too_many_arguments)]
+fn has_uncounted_k_decimal_dot(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rw: usize,
+    rh: usize,
+    contrast_radius: usize,
+    upscaled: bool,
+    anchor_ink: u8,
+    core_mask: &[u8],
+    core_labels: &[u16],
+    kept_glyphs: &[ComponentBox],
+    tokens: &[StackToken],
+    seq_min_y: usize,
+    seq_max_y: usize,
+    baseline_y: usize,
+    punct_max_w: usize,
+    punct_max_h: usize,
+    baseline_tol: usize,
+) -> bool {
+    let seq_h = seq_max_y.saturating_sub(seq_min_y) + 1;
+    let gy0 = seq_min_y + seq_h / 2;
+    let gy1 = (baseline_y + baseline_tol + 1).min(rh.saturating_sub(1));
+    if gy0 > gy1 {
+        return false;
+    }
+
+    for i in 0..tokens.len().saturating_sub(1) {
+        if !matches!(tokens[i], StackToken::Digit(_, _))
+            || !matches!(tokens[i + 1], StackToken::Digit(_, _))
+        {
+            continue;
+        }
+        let left = kept_glyphs[i];
+        let right = kept_glyphs[i + 1];
+        if right.min_x <= left.max_x + 1 {
+            continue;
+        }
+        let gx0 = left.max_x;
+        let gx1 = right.min_x.min(rw.saturating_sub(1));
+        let gw = gx1 - gx0 + 1;
+        let gh = gy1 - gy0 + 1;
+
+        let mut dot_mask = vec![false; gw * gh];
+        let mut any = false;
+        for ly in 0..gh {
+            let y = gy0 + ly;
+            for lx in 0..gw {
+                let x = gx0 + lx;
+                let idx = y * rw + x;
+                let cid = core_labels[idx];
+                if cid != 0 && kept_glyphs.iter().any(|g| g.id == cid) {
+                    continue;
+                }
+                let is_dot_px = if core_mask[idx] == anchor_ink {
+                    true
+                } else if !upscaled {
+                    let px = cell_pixel(eff_rgba, cw, x, y);
+                    stack_soft_ink_matches(px, anchor_ink)
+                        && !is_adjacent_to_kept_glyph(core_labels, rw, rh, kept_glyphs, x, y)
+                        && has_dark_contrast_neighbor(eff_rgba, cw, ch, x, y, contrast_radius)
+                } else {
+                    false
+                };
+                if is_dot_px {
+                    dot_mask[ly * gw + lx] = true;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            continue;
+        }
+
+        let mut visited = vec![false; gw * gh];
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        for ly in 0..gh {
+            for lx in 0..gw {
+                let lidx = ly * gw + lx;
+                if !dot_mask[lidx] || visited[lidx] {
+                    continue;
+                }
+                visited[lidx] = true;
+                queue.push_back((lx, ly));
+
+                let mut min_x = lx;
+                let mut max_x = lx;
+                let mut min_y = ly;
+                let mut max_y = ly;
+                let mut area = 0usize;
+                while let Some((cx, cy)) = queue.pop_front() {
+                    area += 1;
+                    min_x = min_x.min(cx);
+                    max_x = max_x.max(cx);
+                    min_y = min_y.min(cy);
+                    max_y = max_y.max(cy);
+
+                    let y_lo = cy.saturating_sub(1);
+                    let y_hi = (cy + 1).min(gh - 1);
+                    let x_lo = cx.saturating_sub(1);
+                    let x_hi = (cx + 1).min(gw - 1);
+                    for ny in y_lo..=y_hi {
+                        for nx in x_lo..=x_hi {
+                            let nidx = ny * gw + nx;
+                            if dot_mask[nidx] && !visited[nidx] {
+                                visited[nidx] = true;
+                                queue.push_back((nx, ny));
+                            }
+                        }
+                    }
+                }
+
+                let bw = max_x - min_x + 1;
+                let bh = max_y - min_y + 1;
+                if area >= 2
+                    && bw <= punct_max_w
+                    && bh <= punct_max_h
+                    && (gy0 + max_y) + baseline_tol >= baseline_y
+                {
+                    return true;
+                }
             }
         }
     }
@@ -829,6 +1105,116 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         }
     }
 
+    let pass1 = decode_stack_from_mask(
+        &eff_rgba,
+        cw,
+        ch,
+        rw,
+        rh,
+        contrast_radius,
+        upscaled,
+        &mask,
+        bright_count,
+    );
+
+    // Second-pass 8-connected stroke recovery for >=44px crops when pass 1 saw strokes but
+    // returned Uncertain or low-confidence Known (< 0.72). Never runs on NoDigits.
+    let needs_recovery = w >= 44
+        && h >= 44
+        && match pass1.status {
+            StackRead::NoDigits => false,
+            StackRead::Uncertain => true,
+            StackRead::Known(_) => pass1.confidence < MIN_STACK_RECOVERY_CONFIDENCE,
+        };
+    if !needs_recovery {
+        return pass1;
+    }
+
+    let mut mask2 = vec![0u8; rw * rh];
+    let mut bright2 = 0usize;
+    let mut grow_queue: VecDeque<(usize, usize)> = VecDeque::new();
+    for y in 0..rh {
+        for x in 0..rw {
+            let px = cell_pixel(&eff_rgba, cw, x, y);
+            if stack_core_ink(px, 215) == 1
+                && has_dark_contrast_neighbor(&eff_rgba, cw, ch, x, y, contrast_radius)
+            {
+                mask2[y * rw + x] = 1;
+                bright2 += 1;
+                grow_queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((cx, cy)) = grow_queue.pop_front() {
+        let y_lo = cy.saturating_sub(1);
+        let y_hi = (cy + 1).min(rh - 1);
+        let x_lo = cx.saturating_sub(1);
+        let x_hi = (cx + 1).min(rw - 1);
+        for ny in y_lo..=y_hi {
+            for nx in x_lo..=x_hi {
+                let nidx = ny * rw + nx;
+                if mask2[nidx] != 0 {
+                    continue;
+                }
+                let npx = cell_pixel(&eff_rgba, cw, nx, ny);
+                let red = u16::from(npx[0]);
+                let green = u16::from(npx[1]);
+                let blue = u16::from(npx[2]);
+                let cmin = red.min(green).min(blue);
+                let cmax = red.max(green).max(blue);
+                let chroma = cmax.saturating_sub(cmin);
+                if cmin >= 165
+                    && chroma < 45
+                    && has_dark_contrast_neighbor(&eff_rgba, cw, ch, nx, ny, contrast_radius)
+                {
+                    mask2[nidx] = 1;
+                    bright2 += 1;
+                    grow_queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    let pass2 = decode_stack_from_mask(
+        &eff_rgba,
+        cw,
+        ch,
+        rw,
+        rh,
+        contrast_radius,
+        upscaled,
+        &mask2,
+        bright2,
+    );
+    if matches!(pass2.status, StackRead::Known(_))
+        && pass2.confidence >= MIN_STACK_RECOVERY_CONFIDENCE
+    {
+        pass2
+    } else {
+        pass1
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn decode_stack_from_mask(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rw: usize,
+    rh: usize,
+    contrast_radius: usize,
+    upscaled: bool,
+    mask: &[u8],
+    bright_count: usize,
+) -> StackOcrReading {
+    let empty = StackOcrReading {
+        status: StackRead::NoDigits,
+        count: None,
+        raw_text: String::new(),
+        is_approximate: false,
+        confidence: 0.0,
+    };
+
     if bright_count < 6 {
         return empty;
     }
@@ -988,7 +1374,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
     let max_adj_dx = ((anchor_h as f32) * 0.65).round() as usize;
     let has_uncounted_neighbor = !kept_glyphs.is_empty()
         && has_adjacent_uncounted_stack_digit(
-            &eff_rgba,
+            eff_rgba,
             cw,
             ch,
             rw,
@@ -996,7 +1382,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
             contrast_radius,
             upscaled,
             anchor.ink,
-            &mask,
+            mask,
             &labels,
             &kept_glyphs,
             seq_min_x,
@@ -1015,7 +1401,7 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         .unwrap_or(anchor.max_y);
 
     let mut tokens: Vec<StackToken> = Vec::with_capacity(kept_glyphs.len());
-    for g in kept_glyphs {
+    for &g in &kept_glyphs {
         let bw = g.max_x - g.min_x + 1;
         let bh = g.max_y - g.min_y + 1;
         if g.max_x + 1 >= rw {
@@ -1097,13 +1483,40 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
         return empty;
     }
 
-    if has_uncounted_neighbor || unreadable || raw_text.is_empty() {
+    let has_k = tokens.iter().any(|t| matches!(t, StackToken::K(_)));
+    let has_punct = tokens.iter().any(|t| matches!(t, StackToken::Punct(_)));
+    let has_missing_k_dot = has_k
+        && !has_punct
+        && !unreadable
+        && !has_uncounted_neighbor
+        && has_uncounted_k_decimal_dot(
+            eff_rgba,
+            cw,
+            ch,
+            rw,
+            rh,
+            contrast_radius,
+            upscaled,
+            anchor.ink,
+            mask,
+            &labels,
+            &kept_glyphs,
+            &tokens,
+            seq_min_y,
+            seq_max_y,
+            baseline_y,
+            punct_max_w,
+            punct_max_h,
+            baseline_tol,
+        );
+
+    if has_uncounted_neighbor || has_missing_k_dot || unreadable || raw_text.is_empty() {
         return StackOcrReading {
             status: StackRead::Uncertain,
             count: None,
             raw_text,
             is_approximate: false,
-            confidence: if has_uncounted_neighbor {
+            confidence: if has_uncounted_neighbor || has_missing_k_dot {
                 0.0
             } else {
                 min_conf
@@ -1129,10 +1542,10 @@ pub fn read_stack_count_detailed(cell_rgba: &[u8], w: u32, h: u32) -> StackOcrRe
     }
 }
 
-fn resample_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> [f32; GLYPH_W * GLYPH_H] {
+fn resample_glyph_mask(labels: &[u16], stride: usize, b: ComponentBox) -> u128 {
     let bw = (b.max_x - b.min_x + 1) as f32;
     let bh = (b.max_y - b.min_y + 1) as f32;
-    let mut out = [0.0f32; GLYPH_W * GLYPH_H];
+    let mut out = 0u128;
 
     for gy in 0..GLYPH_H {
         let sy = b.min_y + ((((gy as f32) + 0.5) / (GLYPH_H as f32)) * bh).floor() as usize;
@@ -1141,35 +1554,40 @@ fn resample_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> [f32; GLYPH
             let sx = b.min_x + ((((gx as f32) + 0.5) / (GLYPH_W as f32)) * bw).floor() as usize;
             let sx = sx.min(b.max_x);
             if labels[sy * stride + sx] == b.id {
-                out[gy * GLYPH_W + gx] = 1.0;
+                out |= 1u128 << (gy * GLYPH_W + gx);
             }
         }
     }
     out
 }
 
-fn score_bitmap(a: &[f32; GLYPH_W * GLYPH_H], b: &[f32; GLYPH_W * GLYPH_H]) -> f32 {
-    let mut inter = 0.0f32;
-    let mut union = 0.0f32;
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-
-    for i in 0..(GLYPH_W * GLYPH_H) {
-        let va = a[i];
-        let vb = b[i];
-        inter += va.min(vb);
-        union += va.max(vb);
-        dot += va * vb;
-        na += va * va;
-        nb += vb * vb;
-    }
-    if union <= 0.0 || na <= 0.0 || nb <= 0.0 {
+#[inline]
+fn score_bitmask(a: u128, b: u128) -> f32 {
+    let union = (a | b).count_ones();
+    let na = a.count_ones();
+    let nb = b.count_ones();
+    if union == 0 || na == 0 || nb == 0 {
         return 0.0;
     }
-    let iou = inter / union;
-    let cos = dot / (na.sqrt() * nb.sqrt());
+    let inter = (a & b).count_ones() as f32;
+    let iou = inter / (union as f32);
+    let cos = inter / ((na as f32).sqrt() * (nb as f32).sqrt());
     0.55 * iou + 0.45 * cos
+}
+
+#[inline]
+const fn glyph_class_index(ch: char) -> Option<usize> {
+    match ch {
+        '0'..='9' => Some((ch as usize) - ('0' as usize)),
+        'k' => Some(10),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn glyph_class_char(idx: usize) -> char {
+    const CHARS: [char; 11] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'k'];
+    CHARS[idx]
 }
 
 /// Verifies actual `'1'` glyph geometry (continuous narrow stem plus a top-left beak/serif or
@@ -1263,24 +1681,34 @@ fn classify_glyph(
         return None;
     }
 
-    let sample = resample_glyph(labels, stride, b);
-    let mut best_char = ' ';
-    let mut best_score = -1.0f32;
-    let mut second_score = -1.0f32;
+    let sample = resample_glyph_mask(labels, stride, b);
+    let mut class_best = [-1.0f32; 11];
 
-    for &(ch, ref rows) in DIGIT_TEMPLATES {
-        let tmpl = template_bitmap(rows);
-        let s = score_bitmap(&sample, &tmpl);
-        if s > best_score {
-            if ch != best_char {
-                second_score = best_score;
+    for &(ch, tmpl_mask) in DIGIT_TEMPLATE_MASKS
+        .iter()
+        .chain(FONTIN_PRIMARY_MASKS.iter())
+    {
+        if let Some(cls) = glyph_class_index(ch) {
+            let s = score_bitmask(sample, tmpl_mask);
+            if s > class_best[cls] {
+                class_best[cls] = s;
             }
-            best_score = s;
-            best_char = ch;
-        } else if ch != best_char && s > second_score {
-            second_score = s;
         }
     }
+
+    let mut best_cls = 0usize;
+    let mut best_score = -1.0f32;
+    let mut second_score = -1.0f32;
+    for (cls, &score) in class_best.iter().enumerate() {
+        if score > best_score {
+            second_score = best_score;
+            best_score = score;
+            best_cls = cls;
+        } else if score > second_score {
+            second_score = score;
+        }
+    }
+    let best_char = glyph_class_char(best_cls);
 
     if best_char == '1' {
         if aspect > 0.65 || !has_one_glyph_geometry(labels, stride, b) {
@@ -1294,14 +1722,7 @@ fn classify_glyph(
         return None;
     }
 
-    let mut refined_score = best_score;
-    for &(ch, ref rows) in FONTIN_CONFIDENCE_REFINEMENT_MASKS {
-        if ch == best_char {
-            let tmpl = template_bitmap(rows);
-            refined_score = refined_score.max(score_bitmap(&sample, &tmpl));
-        }
-    }
-    Some((best_char, refined_score))
+    Some((best_char, best_score))
 }
 
 /// Parses recognized stack text such as `"1"`, `"34"`, `"1,250"`, `"1.2k"`, `"1,2k"`, `"5k"`.
@@ -1608,10 +2029,10 @@ fn is_roman_v_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
         return false;
     }
 
-    let sample = resample_glyph(labels, stride, b);
+    let sample = resample_glyph_mask(labels, stride, b);
     let best_v = ROMAN_V_TEMPLATES
         .iter()
-        .map(|rows| score_bitmap(&sample, &template_bitmap(rows)))
+        .map(|rows| score_bitmask(sample, pack_template_rows(rows)))
         .fold(0.0f32, f32::max);
     best_v >= 0.56
 }
@@ -2681,7 +3102,7 @@ mod tests {
         let white = [252, 252, 252, 255];
 
         // 1. Real-capture 1080p Fontin '1' (both 4x12 / 5x12 variants), '2', '3' (and multi-digit
-        //    '13'/'12') must all pass >= 0.72 confidence via FONTIN_CONFIDENCE_REFINEMENT_MASKS.
+        //    '13'/'12') must all pass >= 0.72 confidence via FONTIN_PRIMARY_MASKS.
         let one_a: [&str; 12] = [
             "..##", "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
             "...#",
@@ -2690,8 +3111,14 @@ mod tests {
             ".###.", "####.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.",
             "..##.", "..###", "...#.",
         ];
-        let two_m = &FONTIN_CONFIDENCE_REFINEMENT_MASKS[2].1;
-        let three_m = &FONTIN_CONFIDENCE_REFINEMENT_MASKS[3].1;
+        let two_m: [&str; 12] = [
+            "#######.", "#.....#.", "......##", "......##", "......#.", ".....##.", "...###..",
+            "...##...", "..#.....", ".#......", "###.....", "#.#.....",
+        ];
+        let three_m: [&str; 12] = [
+            ".#####..", "##...##.", "......#.", ".....#..", "....##..", "....###.", ".....##.",
+            "......##", "......##", ".....##.", ".....##.", "..###...",
+        ];
 
         for (label, expected, glyphs) in [
             ("fontin-1-a", 1u32, vec![(8usize, &one_a[..])]),
@@ -2744,7 +3171,7 @@ mod tests {
         ]) {
             let mut buf = empty.clone();
             paint_outlined_bitmap(&mut buf, 8, 6, &one_a, white);
-            paint_outlined_bitmap(&mut buf, 15, 6, two_m, [luma, luma, luma, 255]);
+            paint_outlined_bitmap(&mut buf, 15, 6, &two_m, [luma, luma, luma, 255]);
             let res = read_stack_count_detailed(&buf, 70, 70);
             if (135..=170).contains(&luma) {
                 assert_eq!(
@@ -2778,6 +3205,310 @@ mod tests {
             aa_res.confidence >= 0.72,
             "expected conf >= 0.72, got {aa_res:?}"
         );
+    }
+
+    fn unpack_mask_rows(mask: u128) -> [String; GLYPH_H] {
+        std::array::from_fn(|y| {
+            let mut row = String::with_capacity(GLYPH_W);
+            for x in 0..GLYPH_W {
+                row.push(if (mask >> (y * GLYPH_W + x)) & 1 == 1 {
+                    '#'
+                } else {
+                    '.'
+                });
+            }
+            row
+        })
+    }
+
+    #[test]
+    fn fontin_primary_masks_classify_fontin_and_synthetic_digits_cleanly() {
+        // Safety invariant: never add extra TTF '1' variants beyond the 2 promoted real-capture '1's.
+        assert_eq!(
+            FONTIN_PRIMARY_MASKS
+                .iter()
+                .filter(|(c, _)| *c == '1')
+                .count(),
+            2,
+            "extra TTF '1' masks cause 30 -> 10 misreads under 1px shift"
+        );
+
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [252, 252, 252, 255];
+
+        // 1. Fontin primary masks for '0', '3', '5', '6', '7', '8', '9' classify with conf >= 0.72.
+        let one_rows = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == '1')
+            .expect("1 template")
+            .1;
+        for ch in ['0', '3', '5', '6', '7', '8', '9'] {
+            // Pick a mid-size Fontin mask (px ~18) for each digit.
+            let (_, mask) = FONTIN_PRIMARY_MASKS
+                .iter()
+                .filter(|(c, _)| *c == ch)
+                .nth(4)
+                .unwrap_or_else(|| panic!("missing Fontin mask for '{ch}'"));
+            let owned = unpack_mask_rows(*mask);
+            let rows: [&str; GLYPH_H] = std::array::from_fn(|i| owned[i].as_str());
+
+            let mut buf = empty.clone();
+            let expected: u32 = if ch == '0' {
+                paint_outlined_bitmap(&mut buf, 6, 6, &one_rows, white);
+                paint_outlined_bitmap(&mut buf, 16, 6, &rows, white);
+                10
+            } else {
+                paint_outlined_bitmap(&mut buf, 8, 6, &rows, white);
+                ch.to_digit(10).unwrap()
+            };
+            let res = read_stack_count_detailed(&buf, 70, 70);
+            assert_eq!(
+                res.status,
+                StackRead::Known(expected),
+                "Fontin '{ch}': expected Known({expected}), got {res:?}"
+            );
+            assert!(
+                res.confidence >= 0.72,
+                "Fontin '{ch}': expected conf >= 0.72, got {res:?}"
+            );
+        }
+
+        // 2. Every synthetic DIGIT_TEMPLATES digit '0'..='9' (skipping index 3, which is the
+        //    8x12 aspect-stretched resampled representation of a narrow 4x14 Fontin '1')
+        //    still classifies with 0 misreads.
+        for (idx, &(ch, ref rows)) in DIGIT_TEMPLATES.iter().enumerate() {
+            if !ch.is_ascii_digit() || idx == 3 {
+                continue;
+            }
+            let mut buf = empty.clone();
+            let expected: u32 = if ch == '0' {
+                paint_outlined_bitmap(&mut buf, 6, 6, &one_rows, white);
+                paint_outlined_bitmap(&mut buf, 16, 6, rows, white);
+                10
+            } else {
+                paint_outlined_bitmap(&mut buf, 8, 6, rows, white);
+                ch.to_digit(10).unwrap()
+            };
+            let res = read_stack_count_detailed(&buf, 70, 70);
+            assert_eq!(
+                res.status,
+                StackRead::Known(expected),
+                "synthetic DIGIT_TEMPLATES[{idx}] ('{ch}'): expected Known({expected}), got {res:?}"
+            );
+            assert!(
+                res.confidence >= 0.72,
+                "synthetic DIGIT_TEMPLATES[{idx}] ('{ch}'): expected conf >= 0.72, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_pass_stroke_recovery_recovers_fragmented_digit_safely() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [250, 250, 250, 255];
+        let soft_170 = [170, 170, 170, 255];
+
+        // 1. Paint a Fontin '5' on a 70x70 (>=44px) crop where top/mid rows are bright (>=215
+        //    seeds) and the entire lower curve (rows 6..12) is softened to 170 (below pass-1
+        //    180 AA/215 core threshold, above pass-2 165 8-connected growth threshold).
+        let (_, five_mask) = FONTIN_PRIMARY_MASKS
+            .iter()
+            .filter(|(c, _)| *c == '5')
+            .nth(4)
+            .expect("Fontin 5 mask");
+        let five_owned = unpack_mask_rows(*five_mask);
+        let five_rows: [&str; GLYPH_H] = std::array::from_fn(|i| five_owned[i].as_str());
+
+        let mut frag = empty.clone();
+        paint_outlined_bitmap(&mut frag, 8, 6, &five_rows, white);
+        // Dim rows 6..12 of the '5' stroke to 170 so pass 1 truncates the bottom loop (leaving
+        // only a 6px-tall fragment -> Uncertain), while pass 2 grows 8-connected 215 -> 165.
+        for (ry, row) in five_rows.iter().enumerate().skip(6) {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let off = ((6 + ry) * 70 + (8 + rx)) * 4;
+                    frag[off..off + 4].copy_from_slice(&soft_170);
+                }
+            }
+        }
+        // Confirm pass 1 alone fails (< 0.72 or Uncertain), and full pipeline recovers Known(5).
+        let res = read_stack_count_detailed(&frag, 70, 70);
+        assert_eq!(
+            res.status,
+            StackRead::Known(5),
+            "second-pass 215->165 recovery must recover fragmented '5', got {res:?}"
+        );
+        assert!(
+            res.confidence >= 0.72,
+            "recovered '5' must pass >= 0.72 confidence, got {res:?}"
+        );
+
+        // 2. Dim-only strokes (all pixels 170, zero >=215 seeds) return NoDigits in pass 1 and
+        //    must NEVER trigger second-pass recovery.
+        let mut dim_only = empty.clone();
+        paint_outlined_bitmap(&mut dim_only, 8, 6, &five_rows, soft_170);
+        assert_eq!(
+            read_stack_status(&dim_only, 70, 70),
+            StackRead::NoDigits,
+            "dim-only 170 strokes without >=215 seeds must remain NoDigits"
+        );
+
+        // 3. Darkened "12" (second digit 135..=170) stays Uncertain even with second pass enabled.
+        let one_a: [&str; 12] = [
+            "..##", "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
+            "...#",
+        ];
+        let two_m: [&str; 12] = [
+            "#######.", "#.....#.", "......##", "......##", "......#.", ".....##.", "...###..",
+            "...##...", "..#.....", ".#......", "###.....", "#.#.....",
+        ];
+        for luma in [135u8, 150, 164, 165, 170] {
+            let mut buf = empty.clone();
+            paint_outlined_bitmap(&mut buf, 8, 6, &one_a, white);
+            paint_outlined_bitmap(&mut buf, 15, 6, &two_m, [luma, luma, luma, 255]);
+            let r = read_stack_count_detailed(&buf, 70, 70);
+            assert_eq!(
+                r.status,
+                StackRead::Uncertain,
+                "darkened '12' (luma={luma}) must stay Uncertain with second pass, got {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_pass_rejects_split_dim_trailing_one_on_fifty_one() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [250, 250, 250, 255];
+        let soft_170 = [170, 170, 170, 255];
+        let (_, five_mask) = FONTIN_PRIMARY_MASKS
+            .iter()
+            .filter(|(c, _)| *c == '5')
+            .nth(4)
+            .expect("Fontin 5 mask");
+        let five_owned = unpack_mask_rows(*five_mask);
+        let five_rows: [&str; GLYPH_H] = std::array::from_fn(|i| five_owned[i].as_str());
+        let one_a: [&str; 12] = [
+            "..##", "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
+            "...#",
+        ];
+
+        // Exact P1 #1 counterexample: fragmented '5' + dim '1' (170) at (18, 6) with stem pixel
+        // (21, 9) lowered to 134 (splitting '1' into 4x3 cap + 1x8 stem), plus mid-stem split
+        // (21, 11) lowered to 134 (4x5 + 1x6). Neither may truncate to Known(5).
+        for break_y in [9usize, 11usize] {
+            let mut buf = empty.clone();
+            paint_outlined_bitmap(&mut buf, 8, 6, &five_rows, white);
+            for (ry, row) in five_rows.iter().enumerate().skip(6) {
+                for (rx, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        let off = ((6 + ry) * 70 + (8 + rx)) * 4;
+                        buf[off..off + 4].copy_from_slice(&soft_170);
+                    }
+                }
+            }
+            paint_outlined_bitmap(&mut buf, 18, 6, &one_a, soft_170);
+            let break_off = (break_y * 70 + 21) * 4;
+            buf[break_off..break_off + 4].copy_from_slice(&[134, 134, 134, 255]);
+
+            let res = read_stack_count_detailed(&buf, 70, 70);
+            assert_eq!(
+                res.status,
+                StackRead::Uncertain,
+                "split dim trailing '1' (break_y={break_y}) must return Uncertain, never Known(5); got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_pass_rejects_dim_decimal_dot_on_k_stack() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [250, 250, 250, 255];
+        let soft_170 = [170, 170, 170, 255];
+        let (_, five_mask) = FONTIN_PRIMARY_MASKS
+            .iter()
+            .filter(|(c, _)| *c == '5')
+            .nth(4)
+            .expect("Fontin 5 mask");
+        let five_owned = unpack_mask_rows(*five_mask);
+        let five_rows: [&str; GLYPH_H] = std::array::from_fn(|i| five_owned[i].as_str());
+        let (_, two_tmpl) = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == '2')
+            .expect("2 template");
+        let (_, k_tmpl) = DIGIT_TEMPLATES
+            .iter()
+            .find(|(c, _)| *c == 'k')
+            .expect("k template");
+        let dot_2x2 = ["##", "##"];
+
+        // Exact P1 #2 counterexample: fragmented '5' + dim 2x2 dot (170) at (17, 16) + synthetic
+        // '2' at (20, 6) + synthetic 'k' at (30, 6) at 250. Must NOT 10x overestimate as 52_000.
+        let mut dim_dot = empty.clone();
+        paint_outlined_bitmap(&mut dim_dot, 8, 6, &five_rows, white);
+        for (ry, row) in five_rows.iter().enumerate().skip(6) {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let off = ((6 + ry) * 70 + (8 + rx)) * 4;
+                    dim_dot[off..off + 4].copy_from_slice(&soft_170);
+                }
+            }
+        }
+        paint_outlined_bitmap(&mut dim_dot, 17, 16, &dot_2x2, soft_170);
+        paint_outlined_bitmap(&mut dim_dot, 20, 6, two_tmpl, white);
+        paint_outlined_bitmap(&mut dim_dot, 30, 6, k_tmpl, white);
+
+        let res = read_stack_count_detailed(&dim_dot, 70, 70);
+        assert_eq!(
+            res.status,
+            StackRead::Uncertain,
+            "dim 2x2 decimal dot on fragmented '5.2k' must return Uncertain, never Known(52_000); got {res:?}"
+        );
+
+        // Same dim 2x2 dot on an unfragmented pass-1 '5.2k' must also return Uncertain.
+        let mut solid_dim_dot = empty.clone();
+        paint_outlined_bitmap(&mut solid_dim_dot, 8, 6, &five_rows, white);
+        paint_outlined_bitmap(&mut solid_dim_dot, 17, 16, &dot_2x2, soft_170);
+        paint_outlined_bitmap(&mut solid_dim_dot, 20, 6, two_tmpl, white);
+        paint_outlined_bitmap(&mut solid_dim_dot, 30, 6, k_tmpl, white);
+        let solid_res = read_stack_count_detailed(&solid_dim_dot, 70, 70);
+        assert_eq!(
+            solid_res.status,
+            StackRead::Uncertain,
+            "dim 2x2 decimal dot on solid '5.2k' must return Uncertain, never Known(52_000); got {solid_res:?}"
+        );
+
+        // Sanity: clean integer "10k" and bright decimal "5.2k" must continue to parse cleanly.
+        let mut ten_k = empty.clone();
+        render_test_stack_text(&mut ten_k, 70, 70, 4, 4, "10k", [245, 240, 225, 255]);
+        let ten_k_res = read_stack_count_detailed(&ten_k, 70, 70);
+        assert_eq!(
+            ten_k_res.status,
+            StackRead::Known(10_000),
+            "clean '10k' must remain Known(10_000), got {ten_k_res:?}"
+        );
+        assert!(ten_k_res.is_approximate);
+
+        let mut bright_dot = empty;
+        render_test_stack_text(&mut bright_dot, 70, 70, 4, 4, "5.2k", [245, 240, 225, 255]);
+        let bright_res = read_stack_count_detailed(&bright_dot, 70, 70);
+        assert_eq!(
+            bright_res.status,
+            StackRead::Known(5_200),
+            "bright '5.2k' must remain Known(5_200), got {bright_res:?}"
+        );
+        assert!(bright_res.is_approximate);
     }
 
     #[cfg(windows)]
