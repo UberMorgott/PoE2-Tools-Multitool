@@ -125,6 +125,7 @@ const props = withDefaults(
     savedGoals: SavedGoal[];
     liveClipboard: ClipboardMatchResponse | null;
     clipboardCaptureSeq: number;
+    pendingClipboardSwitchLabel?: string | null;
     modLang: ModLangMode;
     league: string;
     customEntryOffers: CustomEntryOfferInput[];
@@ -137,6 +138,7 @@ const props = withDefaults(
     active?: boolean;
   }>(),
   {
+    pendingClipboardSwitchLabel: null,
     active: true,
   },
 );
@@ -146,7 +148,11 @@ const emit = defineEmits<{
   'goals-changed': [];
   'check-trade': [payload: PendingTradeSearch];
   'solve-updated': [resp: SolveResponse | null];
-  'clipboard-updated': [parsed: ClipboardMatchResponse];
+  'clipboard-parse-started': [parseSeq: number];
+  'clipboard-updated': [parsed: ClipboardMatchResponse, parseSeq?: number];
+  'activate-pending-clipboard': [];
+  'confirm-pending-clipboard': [];
+  'dismiss-pending-clipboard': [];
   'catalog-remapped': [persist?: boolean];
   'craft-draft-changed': [draft: CraftEditorDraft, immediate?: boolean];
   'history-create': [payload: Omit<CreateHistoryRequest, 'workspace' | 'snapshot_id'>];
@@ -1309,9 +1315,55 @@ function createDefaultManualStartItem(cat: WandCatalogDto | null = props.catalog
   };
 }
 
+let autoCreatedManualSnapshot: string | null = null;
+
+function serializeManualStartSnapshot(item: CurrentItemInput): string {
+  return JSON.stringify({
+    rarity: item.rarity,
+    base_id: item.base_id ?? null,
+    base_key: item.base_key ?? null,
+    ilvl: item.ilvl ?? null,
+    quality: normalizeQuality(item.quality),
+    catalyst_type: isCatalystKind(item.catalyst_type) ? item.catalyst_type : null,
+    corrupted: Boolean(item.corrupted),
+    mirrored: Boolean(item.mirrored),
+    astrid_socketed: Boolean(item.astrid_socketed),
+    has_open_augment_socket: Boolean(item.has_open_augment_socket),
+    can_add_augment_socket: item.can_add_augment_socket !== false,
+    unidentified: Boolean(item.unidentified),
+    import_unresolved_reasons: item.import_unresolved_reasons ?? [],
+    affixes: (item.affixes ?? []).map((a) => ({
+      mod_group: a.mod_group,
+      tier: a.tier,
+      roll_class: a.roll_class ?? 0,
+      provenance: a.provenance,
+      rolled_value: a.rolled_value ?? null,
+      is_crafted: Boolean(a.is_crafted),
+      special: a.special ?? 'None',
+      slot: a.slot ?? null,
+    })),
+  });
+}
+
+function setAutoCreatedManualStartItem(
+  cat: WandCatalogDto | null = props.catalog,
+): CurrentItemInput {
+  const created = createDefaultManualStartItem(cat);
+  manualStartItem.value = created;
+  autoCreatedManualSnapshot = serializeManualStartSnapshot(created);
+  return created;
+}
+
+function isManualStartItemModified(): boolean {
+  const item = manualStartItem.value;
+  if (!item) return false;
+  if (autoCreatedManualSnapshot === null) return true;
+  return serializeManualStartSnapshot(item) !== autoCreatedManualSnapshot;
+}
+
 function ensureManualStartItem(): CurrentItemInput {
   if (!manualStartItem.value) {
-    manualStartItem.value = createDefaultManualStartItem();
+    return setAutoCreatedManualStartItem();
   }
   return manualStartItem.value;
 }
@@ -1322,7 +1374,10 @@ function switchContinueSource(src: 'clipboard' | 'manual'): void {
   if (src === 'manual') {
     ensureManualStartItem();
   } else {
-    pendingSameClassClipboard.value = null;
+    if (pendingSameClassClipboard.value) {
+      activateReceivedClipboardItem();
+    }
+    emit('activate-pending-clipboard');
   }
 }
 
@@ -1338,6 +1393,8 @@ function openContinueTab(): void {
   craftMode.value = 'continue';
   if (continueSource.value === 'manual') {
     ensureManualStartItem();
+  } else if (pendingSameClassClipboard.value) {
+    activateReceivedClipboardItem();
   }
 }
 
@@ -1415,12 +1472,80 @@ function togglePinBaseAffix(modGroup: number, tier: number): void {
   }
 }
 
+interface AutoPinnedClipboardReq {
+  mod_group: number;
+  min_tier: number;
+  max_tier: number;
+  min_roll_value: number | null;
+}
+
+const autoPinnedClipboardReqs = new Map<number, AutoPinnedClipboardReq>();
+let lastAutoPinnedClipboard: ClipboardMatchResponse | null = null;
+
+function clearAutoPinnedClipboardTracking(): void {
+  autoPinnedClipboardReqs.clear();
+  lastAutoPinnedClipboard = null;
+}
+
+function isUnmodifiedAutoPinnedReq(
+  req: SolveModReqInput,
+  snap: AutoPinnedClipboardReq,
+): boolean {
+  return (
+    req.mod_group === snap.mod_group &&
+    req.min_tier === snap.min_tier &&
+    req.max_tier === snap.max_tier &&
+    (req.min_roll_value ?? null) === (snap.min_roll_value ?? null) &&
+    !req.allow_essence_equivalents
+  );
+}
+
+function pruneAutoPinnedClipboardAffixes(): void {
+  if (autoPinnedClipboardReqs.size > 0) {
+    const toPrune = new Set<number>();
+    for (const [modGroup, snap] of autoPinnedClipboardReqs) {
+      const existing = required.value.find((r) => r.mod_group === modGroup);
+      if (existing && isUnmodifiedAutoPinnedReq(existing, snap)) {
+        toPrune.add(modGroup);
+      }
+    }
+    if (toPrune.size > 0) {
+      required.value = required.value.filter((r) => !toPrune.has(r.mod_group));
+      if (
+        orPickingTarget.value?.kind === 'required' &&
+        toPrune.has(orPickingTarget.value.modGroup)
+      ) {
+        orPickingTarget.value = null;
+      }
+    }
+    autoPinnedClipboardReqs.clear();
+  }
+  lastAutoPinnedClipboard = null;
+}
+
 function pinClipboardAffixes(clip: ClipboardMatchResponse | null): void {
   if (!clip || !props.catalog) return;
   if (clip.detected_item_class && clip.detected_item_class !== activeClassId.value) return;
+  if (clip === lastAutoPinnedClipboard) return;
+
+  pruneAutoPinnedClipboardAffixes();
+  if (!clip.can_use_as_start) return;
+
   for (const m of clip.matched_affixes) {
-    pinBaseAffixToGoal(m.mod_group, m.tier);
+    if (required.value.some((r) => r.mod_group === m.mod_group)) continue;
+    if (pinBaseAffixToGoal(m.mod_group, m.tier)) {
+      const added = required.value.find((r) => r.mod_group === m.mod_group);
+      if (added) {
+        autoPinnedClipboardReqs.set(added.mod_group, {
+          mod_group: added.mod_group,
+          min_tier: added.min_tier,
+          max_tier: added.max_tier,
+          min_roll_value: added.min_roll_value ?? null,
+        });
+      }
+    }
   }
+  lastAutoPinnedClipboard = clip;
 }
 
 const recognizedBaseAffixes = computed<Array<{ mod_group: number; tier: number }>>(() => {
@@ -1485,7 +1610,9 @@ function unpinAllBaseAffixes(): void {
 }
 
 function activateReceivedClipboardItem(): void {
-  const clip = pendingSameClassClipboard.value ?? props.liveClipboard;
+  const clip =
+    (clipboardMatchedSameClass.value ? props.liveClipboard : null) ??
+    pendingSameClassClipboard.value;
   pendingSameClassClipboard.value = null;
   craftMode.value = 'continue';
   continueSource.value = 'clipboard';
@@ -1494,13 +1621,52 @@ function activateReceivedClipboardItem(): void {
   }
 }
 
+watch(
+  () => props.liveClipboard,
+  (nextClip) => {
+    if (pendingSameClassClipboard.value && pendingSameClassClipboard.value !== nextClip) {
+      if (
+        nextClip &&
+        (!nextClip.detected_item_class || nextClip.detected_item_class === activeClassId.value)
+      ) {
+        pendingSameClassClipboard.value = nextClip;
+      } else {
+        pendingSameClassClipboard.value = null;
+      }
+    }
+  },
+);
+
+let manualParseSeq = 0;
+
+watch(
+  () => props.clipboardCaptureSeq,
+  () => {
+    manualParseSeq += 1;
+  },
+);
+
 function handlePassiveClipboardItem(payload: ClipboardMatchResponse): void {
-  if (workbenchView.value === 'results') return;
+  manualParseSeq += 1;
   const sameClass =
     !payload.detected_item_class || payload.detected_item_class === activeClassId.value;
   if (!sameClass) return;
 
-  if (continueSource.value === 'manual' || hasProtectedCraftSession()) {
+  if (workbenchView.value === 'results') {
+    if (
+      !hasProtectedCraftSession() &&
+      craftMode.value === 'continue' &&
+      continueSource.value === 'clipboard'
+    ) {
+      pendingSameClassClipboard.value = null;
+      pinClipboardAffixes(payload);
+    } else {
+      pendingSameClassClipboard.value = payload;
+    }
+    return;
+  }
+
+  if (hasProtectedManualStartItem() || hasProtectedCraftSession()) {
     pendingSameClassClipboard.value = payload;
     return;
   }
@@ -1508,9 +1674,7 @@ function handlePassiveClipboardItem(payload: ClipboardMatchResponse): void {
   pendingSameClassClipboard.value = null;
   craftMode.value = 'continue';
   continueSource.value = 'clipboard';
-  if (payload.can_use_as_start) {
-    pinClipboardAffixes(payload);
-  }
+  pinClipboardAffixes(payload);
 }
 
 function openClipboardInManualBuilder(): void {
@@ -1642,6 +1806,7 @@ function openClipboardInManualBuilder(): void {
     manualStartItem.value = draftItem;
   }
   manualAffixError.value = '';
+  autoCreatedManualSnapshot = null;
   preservedRawManualStartItem = null;
   pendingSameClassClipboard.value = null;
   craftMode.value = 'continue';
@@ -2090,6 +2255,7 @@ function resetSolveState(clearActiveHistory = true): void {
 }
 
 function resetCraftLab(): void {
+  clearAutoPinnedClipboardTracking();
   required.value = [];
   groups.value = [];
   orPickingTarget.value = null;
@@ -2118,8 +2284,12 @@ function resetCraftLab(): void {
   manualAffixRollText.value = '';
   manualAffixProv.value = 'Normal';
   manualAffixError.value = '';
-  manualStartItem.value =
-    continueSource.value === 'manual' ? createDefaultManualStartItem(props.catalog) : null;
+  if (continueSource.value === 'manual') {
+    setAutoCreatedManualStartItem(props.catalog);
+  } else {
+    manualStartItem.value = null;
+    autoCreatedManualSnapshot = null;
+  }
   manualClipboardText.value = '';
   clipboardError.value = '';
   persistenceNotice.value = '';
@@ -2188,6 +2358,7 @@ function applySorceressEndgamePreset(autoSolve = true): void {
       min_roll_value: null,
     });
   }
+  clearAutoPinnedClipboardTracking();
   required.value = reqs;
 
   const optReqs: SolveModReqInput[] = [];
@@ -2246,6 +2417,7 @@ function applyStarterPreset(autoSolve = true): void {
       min_roll_value: null,
     });
   }
+  clearAutoPinnedClipboardTracking();
   required.value = reqs;
   groups.value = [];
   orPickingTarget.value = null;
@@ -2352,6 +2524,7 @@ function applyClassPreset(endgame: boolean, autoSolve = true): void {
     if (!fam.is_desecrated) tryPick(fam);
   }
 
+  clearAutoPinnedClipboardTracking();
   required.value = picked.map((fam) => ({
     mod_group: fam.mod_group,
     min_tier: 1,
@@ -2495,10 +2668,17 @@ function applyEditorDraft(
   const lossyManual = sanitizedManual.droppedAffixes > 0 || sanitizedManual.baseUnmatched;
   preservedRawManualStartItem = lossyManual ? cloneCurrentItem(draft.manual_start_item) : null;
   const manualStartWarning = formatManualStartRemapWarning(sanitizedManual);
-  manualStartItem.value =
-    sanitizedManual.item ??
-    (continueSource.value === 'manual' ? createDefaultManualStartItem(cat) : null);
+  if (sanitizedManual.item) {
+    manualStartItem.value = sanitizedManual.item;
+    autoCreatedManualSnapshot = null;
+  } else if (continueSource.value === 'manual') {
+    setAutoCreatedManualStartItem(cat);
+  } else {
+    manualStartItem.value = null;
+    autoCreatedManualSnapshot = null;
+  }
   manualAffixError.value = '';
+  clearAutoPinnedClipboardTracking();
   required.value = remapped.required;
   groups.value = remapped.groups;
   orPickingTarget.value = null;
@@ -2882,6 +3062,7 @@ watch(
         craftMode.value === 'continue' && continueSource.value === 'manual';
       preservedRawManualStartItem = null;
       manualStartItem.value = null;
+      autoCreatedManualSnapshot = null;
       pendingSameClassClipboard.value = null;
       manualAffixSearch.value = '';
       manualAffixModGroup.value = 0;
@@ -2908,6 +3089,7 @@ watch(
         selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
         autoBase.value = true;
         autoIlvl.value = true;
+        clearAutoPinnedClipboardTracking();
         required.value = [];
         groups.value = [];
         budget.value = null;
@@ -2925,12 +3107,13 @@ watch(
         selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
         autoBase.value = true;
         autoIlvl.value = true;
+        clearAutoPinnedClipboardTracking();
         required.value = [];
         groups.value = [];
         budget.value = null;
         craftMode.value = 'continue';
         continueSource.value = 'manual';
-        manualStartItem.value = createDefaultManualStartItem(cat);
+        setAutoCreatedManualStartItem(cat);
       } else {
         craftMode.value = 'scratch';
         pendingPresetToLoad.value = null;
@@ -3016,6 +3199,8 @@ watch(
                       },
                 ),
               };
+          const wasUntouchedManual =
+            autoCreatedManualSnapshot !== null && !isManualStartItemModified();
           const sanitized = sanitizePersistedStartItem(
             enriched,
             cat,
@@ -3026,6 +3211,10 @@ watch(
           preservedRawManualStartItem = lossyManualRemap ? cloneCurrentItem(enriched) : null;
           manualStartWarning = formatManualStartRemapWarning(sanitized);
           manualStartItem.value = sanitized.item;
+          autoCreatedManualSnapshot =
+            wasUntouchedManual && sanitized.item
+              ? serializeManualStartSnapshot(sanitized.item)
+              : null;
         }
 
         resetSolveState(false);
@@ -3043,6 +3232,7 @@ watch(
           if (mapped) nextReq.push(mapped);
           else dropped += 1;
         }
+        clearAutoPinnedClipboardTracking();
         required.value = nextReq;
 
         groups.value = groups.value
@@ -3317,6 +3507,7 @@ function addRequiredMod(fam: WandModFamilyDto, minTier?: number, maxTier?: numbe
 }
 
 function removeRequiredMod(group: number): void {
+  autoPinnedClipboardReqs.delete(group);
   required.value = required.value.filter((r) => r.mod_group !== group);
   if (orPickingTarget.value?.kind === 'required' && orPickingTarget.value.modGroup === group) {
     orPickingTarget.value = null;
@@ -3444,6 +3635,7 @@ function pickOrAlternative(fam: WandModFamilyDto): void {
       return;
     }
     const anchorReq = { ...required.value[idx] };
+    autoPinnedClipboardReqs.delete(anchorReq.mod_group);
     required.value.splice(idx, 1);
     groups.value.push({
       required_count: 1,
@@ -3712,6 +3904,7 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
         if (m) next.push(m);
         else unresolved += 1;
       }
+      clearAutoPinnedClipboardTracking();
       required.value = next;
     }
     if (parsed.groups) {
@@ -3754,24 +3947,35 @@ async function removeSelectedPreset(): Promise<void> {
   }
 }
 
+function applyManualClipboardItem(payload: ClipboardMatchResponse): void {
+  pendingSameClassClipboard.value = null;
+  const sameClass =
+    !payload.detected_item_class || payload.detected_item_class === activeClassId.value;
+  if (sameClass) {
+    craftMode.value = 'continue';
+    continueSource.value = 'clipboard';
+    pinClipboardAffixes(payload);
+  }
+}
+
 async function parseManualClipboard(): Promise<void> {
   clipboardError.value = '';
   const rawText = manualClipboardText.value;
   if (!rawText.trim()) return;
+  const parseSeq = ++manualParseSeq;
+  const startCaptureSeq = props.clipboardCaptureSeq;
+  emit('clipboard-parse-started', parseSeq);
   try {
     const res = await api.parseClipboard(rawText);
-    const withRaw: ClipboardMatchResponse = { ...res, raw_text: rawText };
-    pendingSameClassClipboard.value = null;
-    emit('clipboard-updated', withRaw);
-    const sameClass = !withRaw.detected_item_class || withRaw.detected_item_class === activeClassId.value;
-    if (sameClass) {
-      craftMode.value = 'continue';
-      continueSource.value = 'clipboard';
-      if (withRaw.can_use_as_start) {
-        pinClipboardAffixes(withRaw);
-      }
+    if (parseSeq !== manualParseSeq || props.clipboardCaptureSeq !== startCaptureSeq) {
+      return;
     }
+    const withRaw: ClipboardMatchResponse = { ...res, raw_text: rawText };
+    emit('clipboard-updated', withRaw, parseSeq);
   } catch (err) {
+    if (parseSeq !== manualParseSeq || props.clipboardCaptureSeq !== startCaptureSeq) {
+      return;
+    }
     clipboardError.value = err instanceof Error ? err.message : String(err);
   }
 }
@@ -3984,6 +4188,7 @@ function handleWizardResolveRequested(
           cloned.ilvl = solveResult.value?.auto_ilvl_chosen ?? normalizeIlvl(ilvl.value);
         }
         manualStartItem.value = cloned;
+        autoCreatedManualSnapshot = null;
         manualAffixError.value = '';
         preservedRawManualStartItem = null;
         pendingSameClassClipboard.value = null;
@@ -4270,7 +4475,7 @@ function hasProtectedManualStartItem(): boolean {
   return (
     craftMode.value === 'continue' &&
     continueSource.value === 'manual' &&
-    manualStartItem.value !== null
+    isManualStartItemModified()
   );
 }
 
@@ -4288,6 +4493,7 @@ defineExpose({
   applyPreparedHistoryResume,
   applyServerSession,
   hasProtectedManualStartItem,
+  hasModifiedManualStartItem: isManualStartItemModified,
   hasProtectedCraftSession,
   getClipboardProtectionReason,
   openClipboardSource: () => {
@@ -4298,6 +4504,7 @@ defineExpose({
       pinClipboardAffixes(props.liveClipboard);
     }
   },
+  applyManualClipboardItem,
   handlePassiveClipboardItem,
   getCurrentDraft: () => buildEditorDraft(props.catalog),
   flushPendingProgress: () => {
@@ -4307,11 +4514,16 @@ defineExpose({
     activeSolveController?.abort();
     wizardRef.value?.cancelInFlight();
     solveRequestId += 1;
+    manualParseSeq += 1;
     solving.value = false;
     suppressNextClassPreset = false;
     setActiveSolveId(null);
   },
 });
+
+const showResultsSolvingPanel = computed(
+  () => solving.value && !solveResult.value && resultsTab.value !== 'simulator',
+);
 
 const distinctStrategies = computed<DeduplicatedStrategy[]>(() =>
   deduplicateStrategies(solveResult.value?.report.strategies ?? []),
@@ -5927,6 +6139,32 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
           <!-- SOURCE TAB 1: PASSIVE CLIPBOARD (Ctrl+C) -->
           <template v-if="continueSource === 'clipboard'">
+            <div
+              v-if="pendingClipboardSwitchLabel"
+              class="alert alert-warn row-between mb-clip-arrived-banner"
+            >
+              <span>
+                В буфере предмет другого класса: <strong>{{ pendingClipboardSwitchLabel }}</strong>
+                <span class="muted"> — переключить класс и импортировать?</span>
+              </span>
+              <div class="row-wrap" style="gap: 5px">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  @click="emit('confirm-pending-clipboard')"
+                >
+                  Переключить и импортировать
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  aria-label="Скрыть уведомление о предмете другого класса"
+                  @click="emit('dismiss-pending-clipboard')"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
             <div v-if="liveClipboard" class="copilot-card">
               <div class="row-between" style="gap: 6px; flex-wrap: wrap">
                 <strong style="font-size: 0.82rem">
@@ -7278,8 +7516,63 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
           </button>
         </div>
 
+        <!-- SHARED LIVE SOLVE PROGRESS PANEL (precedes empty states on wizard/plan/graph while solving && !solveResult) -->
+        <div v-if="showResultsSolvingPanel" class="results-pane-scroll">
+          <section class="panel results-empty-state">
+            <div class="solve-progress-box results-solving-box">
+              <div class="solve-progress-meta">
+                <span class="solve-progress-stage">{{ solveProgressView.stageLabel }}</span>
+                <div class="row-wrap" style="gap: 6px">
+                  <button
+                    v-if="solveProgressView.sampling"
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="stoppingSamples"
+                    @click="finishSampling"
+                  >
+                    {{ stoppingSamples ? 'Завершаю серию…' : 'Остановить и показать результат' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-crimson cancel-solve-btn"
+                    @click="cancelActiveSolve"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+              <div class="solve-progress-nums mono" style="margin-bottom: 4px">
+                <template v-if="solveProgressView.total > 0">
+                  {{ solveProgressView.current.toLocaleString('ru-RU') }} /
+                  {{ solveProgressView.total.toLocaleString('ru-RU') }} ·
+                </template>
+                <strong>{{ Math.round(solveProgressView.pct) }}%</strong>
+                · {{ solveProgressView.elapsedSec }} с
+              </div>
+              <div
+                class="solve-progress-track"
+                role="progressbar"
+                :aria-label="solveProgressView.stageLabel"
+                :aria-valuenow="solveProgressView.indeterminate ? undefined : Math.round(solveProgressView.pct)"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <div
+                  class="solve-progress-fill"
+                  :class="{ 'solve-progress-fill--indeterminate': solveProgressView.indeterminate }"
+                  :style="
+                    solveProgressView.indeterminate
+                      ? undefined
+                      : { width: `${solveProgressView.pct.toFixed(1)}%` }
+                  "
+                />
+              </div>
+            </div>
+          </section>
+        </div>
+
         <!-- TAB 1: INTERACTIVE STEP-BY-STEP WIZARD (v-show preserves live session & Undo!) -->
-        <div v-show="resultsTab === 'wizard'" class="results-pane-scroll">
+        <div v-show="resultsTab === 'wizard' && !showResultsSolvingPanel" class="results-pane-scroll">
           <div v-if="focusedWizardStep" class="alert alert-ok row-between graph-jump-banner">
             <span>
               <strong>Шаг из графа:</strong>
@@ -7365,7 +7658,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         </div>
 
         <!-- TAB 2: FULL PLAN, CURRENCY BREAKDOWN, RISK, BREAK-EVENS & HIDDEN SNIPES -->
-        <div v-if="resultsTab === 'plan'" class="results-pane-scroll stack-v">
+        <div v-if="resultsTab === 'plan' && !showResultsSolvingPanel" class="results-pane-scroll stack-v">
           <section v-if="!solveResult" class="panel results-empty-state">
             <h3>План крафта ещё не рассчитан</h3>
             <p class="muted">
@@ -8488,7 +8781,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         </div>
 
         <!-- TAB 3: INTERACTIVE CRAFT DECISION GRAPH -->
-        <div v-if="resultsTab === 'graph'" class="results-pane-canvas results-pane-canvas--graph">
+        <div v-if="resultsTab === 'graph' && !showResultsSolvingPanel" class="results-pane-canvas results-pane-canvas--graph">
           <CraftFlowGraph
             v-if="solveResult && activeStrategy"
             :strategy="activeStrategy"
@@ -8999,6 +9292,12 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   gap: 10px;
   padding: 36px 20px;
   height: 100%;
+}
+
+.results-solving-box {
+  width: 100%;
+  max-width: 520px;
+  text-align: left;
 }
 
 @media (max-width: 1023px) {

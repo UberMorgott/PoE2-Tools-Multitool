@@ -140,7 +140,12 @@ const activeSolveId = ref<string | null>(null);
 const solveProgress = ref<SolveProgressDto | null>(null);
 const liveClipboard = ref<ClipboardMatchResponse | null>(null);
 const clipboardCaptureSeq = ref(0);
+let pendingClipboardSeq = 0;
+let clipboardIntentSeq = 0;
+let activeManualParseSeq = 0;
+let activeManualParseIntentSeq = 0;
 const pendingClipboardSwitch = ref<{
+  seq: number;
   payload: ClipboardMatchResponse;
   targetClassId: string;
   reason: 'wizard' | 'manual';
@@ -179,9 +184,11 @@ const craftLabRef = ref<{
   applyPreparedHistoryResume: (entry: CraftHistoryEntryDto) => void;
   applyServerSession: (state: InitialCraftRestoreState) => void;
   hasProtectedManualStartItem: () => boolean;
+  hasModifiedManualStartItem: () => boolean;
   hasProtectedCraftSession: () => boolean;
   getClipboardProtectionReason: () => 'wizard' | 'manual' | null;
   openClipboardSource: () => void;
+  applyManualClipboardItem: (payload: ClipboardMatchResponse) => void;
   handlePassiveClipboardItem: (payload: ClipboardMatchResponse) => void;
   getCurrentDraft: () => CraftEditorDraft;
   flushPendingProgress: () => void;
@@ -902,31 +909,147 @@ async function retryConnection(): Promise<void> {
   }
 }
 
+function getClipboardProtectionReason(): 'wizard' | 'manual' | null {
+  return (
+    craftLabRef.value?.getClipboardProtectionReason?.() ??
+    (craftLabRef.value?.hasProtectedManualStartItem?.() ? 'manual' : null)
+  );
+}
+
 async function confirmPendingClipboardSwitch(): Promise<void> {
   const pending = pendingClipboardSwitch.value;
   if (!pending) return;
-  pendingClipboardSwitch.value = null;
-  const switched = await handleSelectClass(pending.targetClassId, true, pending.payload);
+  const pendingSeq = pending.seq;
+  const intentSeq = ++clipboardIntentSeq;
+  const wasSameClass = pending.targetClassId === selectedClassId.value;
+  const switched = await handleSelectClass(pending.targetClassId, true, pending.payload, {
+    expectedPendingSeq: pendingSeq,
+    expectedIntentSeq: intentSeq,
+  });
   if (!switched) return;
-  await nextTick();
-  craftLabRef.value?.openClipboardSource?.();
+  if (pendingClipboardSwitch.value?.seq === pendingSeq) {
+    pendingClipboardSwitch.value = null;
+  }
+  const appliedCaptureSeq = clipboardCaptureSeq.value;
+  const appliedClassId = selectedClassId.value;
+  if (!wasSameClass) {
+    await nextTick();
+    if (
+      intentSeq !== clipboardIntentSeq ||
+      pendingClipboardSwitch.value !== null ||
+      clipboardCaptureSeq.value !== appliedCaptureSeq ||
+      selectedClassId.value !== appliedClassId
+    ) {
+      return;
+    }
+    craftLabRef.value?.openClipboardSource?.();
+  } else if (
+    intentSeq !== clipboardIntentSeq ||
+    pendingClipboardSwitch.value !== null ||
+    clipboardCaptureSeq.value !== appliedCaptureSeq ||
+    selectedClassId.value !== appliedClassId
+  ) {
+    return;
+  }
   setActiveTab('craft');
 }
 
 function dismissPendingClipboardSwitch(): void {
+  clipboardIntentSeq += 1;
   pendingClipboardSwitch.value = null;
+}
+
+function handleActivatePendingClipboard(): void {
+  const pending = pendingClipboardSwitch.value;
+  if (!pending || pending.reason !== 'manual') return;
+  if (craftLabRef.value?.hasProtectedCraftSession?.()) return;
+  if (
+    pending.targetClassId !== selectedClassId.value &&
+    craftLabRef.value?.hasModifiedManualStartItem?.()
+  ) {
+    return;
+  }
+  void confirmPendingClipboardSwitch();
+}
+
+interface SelectClassOptions {
+  expectedPendingSeq?: number;
+  expectedIntentSeq?: number;
+  recheckProtection?: boolean;
 }
 
 async function handleSelectClass(
   classId: string,
   preserveClipboard = false,
   incomingClipboard?: ClipboardMatchResponse | null,
+  options?: SelectClassOptions,
 ): Promise<boolean> {
-  if (!classId || classId === selectedClassId.value) return true;
+  if (!classId) return true;
+  const expectedPendingSeq = options?.expectedPendingSeq;
+  const expectedIntentSeq = options?.expectedIntentSeq;
+  if (expectedIntentSeq === undefined) {
+    clipboardIntentSeq += 1;
+  }
+  if (classId === selectedClassId.value) {
+    if (incomingClipboard !== undefined) {
+      if (
+        (expectedPendingSeq !== undefined &&
+          pendingClipboardSwitch.value?.seq !== expectedPendingSeq) ||
+        (expectedIntentSeq !== undefined && expectedIntentSeq !== clipboardIntentSeq)
+      ) {
+        return false;
+      }
+      pendingClipboardSwitch.value = null;
+      const validated = incomingClipboard
+        ? revalidatePersistedClipboard(incomingClipboard, catalog.value)
+        : null;
+      liveClipboard.value = validated;
+      if (validated) {
+        const nextSeq = clipboardCaptureSeq.value + 1;
+        clipboardCaptureSeq.value = nextSeq;
+        syncCtrl.scheduleWorkspaceSave(true);
+        await nextTick();
+        if (
+          (expectedIntentSeq === undefined || expectedIntentSeq === clipboardIntentSeq) &&
+          clipboardCaptureSeq.value === nextSeq &&
+          selectedClassId.value === classId &&
+          pendingClipboardSwitch.value === null
+        ) {
+          craftLabRef.value?.openClipboardSource?.();
+        }
+      } else {
+        syncCtrl.scheduleWorkspaceSave(true);
+      }
+    }
+    return true;
+  }
   const seq = ++catalogSeq;
   try {
     const cat = await api.getItemCatalog(classId);
     if (seq !== catalogSeq) return false;
+    if (expectedIntentSeq !== undefined && expectedIntentSeq !== clipboardIntentSeq) {
+      return false;
+    }
+    if (
+      expectedPendingSeq !== undefined &&
+      pendingClipboardSwitch.value?.seq !== expectedPendingSeq
+    ) {
+      return false;
+    }
+    if (options?.recheckProtection) {
+      const protectReason = getClipboardProtectionReason();
+      if (protectReason) {
+        if (incomingClipboard) {
+          pendingClipboardSwitch.value = {
+            seq: ++pendingClipboardSeq,
+            payload: incomingClipboard,
+            targetClassId: classId,
+            reason: protectReason,
+          };
+        }
+        return false;
+      }
+    }
     pendingClipboardSwitch.value = null;
     selectedClassId.value = classId;
     catalog.value = cat;
@@ -934,10 +1057,11 @@ async function handleSelectClass(
     customEntryOffers.value = [];
     pendingTradeSearch.value = null;
     if (incomingClipboard !== undefined) {
-      liveClipboard.value = incomingClipboard
+      const validated = incomingClipboard
         ? revalidatePersistedClipboard(incomingClipboard, cat)
         : null;
-      if (incomingClipboard) {
+      liveClipboard.value = validated;
+      if (validated) {
         clipboardCaptureSeq.value += 1;
       }
     } else if (!preserveClipboard) {
@@ -953,6 +1077,9 @@ async function handleSelectClass(
     return true;
   } catch (err) {
     if (seq !== catalogSeq) return false;
+    if (expectedIntentSeq !== undefined && expectedIntentSeq !== clipboardIntentSeq) {
+      return false;
+    }
     sessionNotice.value = formatErrorForState(err);
     return false;
   }
@@ -1015,21 +1142,24 @@ function connectEvents(): void {
     try {
       const msg = JSON.parse((ev as MessageEvent).data) as { payload: ClipboardMatchResponse };
       if (msg.payload) {
+        const intentSeq = ++clipboardIntentSeq;
         const det = msg.payload.detected_item_class;
         if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
-          const protectReason =
-            craftLabRef.value?.getClipboardProtectionReason?.() ??
-            (craftLabRef.value?.hasProtectedManualStartItem?.() ? 'manual' : null);
+          const protectReason = getClipboardProtectionReason();
           if (protectReason) {
             // Protect active Craft Master session or manual starting-base builder from passive cross-class Ctrl+C wipe.
             pendingClipboardSwitch.value = {
+              seq: ++pendingClipboardSeq,
               payload: msg.payload,
               targetClassId: det,
               reason: protectReason,
             };
           } else {
             pendingClipboardSwitch.value = null;
-            void handleSelectClass(det, true, msg.payload);
+            void handleSelectClass(det, true, msg.payload, {
+              expectedIntentSeq: intentSeq,
+              recheckProtection: true,
+            });
           }
         } else {
           pendingClipboardSwitch.value = null;
@@ -1207,14 +1337,38 @@ function handleCatalogResetState(persist = true): void {
   syncCtrl.detachActiveHistory(persist);
 }
 
-function handleClipboardUpdated(parsed: ClipboardMatchResponse): void {
+function handleClipboardParseStarted(parseSeq: number): void {
+  activeManualParseSeq = parseSeq;
+  activeManualParseIntentSeq = ++clipboardIntentSeq;
+}
+
+function handleClipboardUpdated(parsed: ClipboardMatchResponse, parseSeq?: number): void {
+  let intentSeq: number;
+  if (parseSeq !== undefined) {
+    if (
+      parseSeq !== activeManualParseSeq ||
+      activeManualParseIntentSeq !== clipboardIntentSeq
+    ) {
+      return;
+    }
+    activeManualParseSeq = 0;
+    intentSeq = activeManualParseIntentSeq;
+  } else {
+    activeManualParseSeq = 0;
+    intentSeq = ++clipboardIntentSeq;
+  }
   pendingClipboardSwitch.value = null;
   const det = parsed.detected_item_class;
   if (det && det !== selectedClassId.value && itemClasses.value.some((c) => c.id === det)) {
-    void handleSelectClass(det, true, parsed);
+    void handleSelectClass(det, true, parsed, {
+      expectedIntentSeq: intentSeq,
+    });
   } else {
     liveClipboard.value = parsed;
     clipboardCaptureSeq.value += 1;
+    if (parseSeq !== undefined) {
+      craftLabRef.value?.applyManualClipboardItem?.(parsed);
+    }
     syncCtrl.scheduleWorkspaceSave(true);
   }
 }
@@ -1302,6 +1456,7 @@ async function handleConflictReloadFromServer(): Promise<void> {
   if (resolvingConflict.value) return;
   resolvingConflict.value = true;
   localUiApplySeq += 1;
+  clipboardIntentSeq += 1;
   beginHydrating();
   let appliedSession = false;
   try {
@@ -1401,6 +1556,7 @@ async function handleConflictKeepLocal(): Promise<void> {
 
 async function handleResumeHistory(summary: CraftHistorySummary): Promise<void> {
   const mySeq = ++resumeSeq;
+  clipboardIntentSeq += 1;
   historyError.value = '';
   resumingHistoryId.value = summary.id;
   let appliedResume = false;
@@ -1774,6 +1930,7 @@ onUnmounted(() => {
         :saved-goals="savedGoals"
         :live-clipboard="liveClipboard"
         :clipboard-capture-seq="clipboardCaptureSeq"
+        :pending-clipboard-switch-label="pendingClipboardSwitch ? pendingClipboardSwitchLabel : null"
         :mod-lang="modLang"
         :league="resolvedActiveLeague"
         :custom-entry-offers="customEntryOffers"
@@ -1787,7 +1944,11 @@ onUnmounted(() => {
         @goals-changed="refreshGoals"
         @check-trade="handleCheckTrade"
         @solve-updated="(r) => (lastSolve = r)"
+        @clipboard-parse-started="handleClipboardParseStarted"
         @clipboard-updated="handleClipboardUpdated"
+        @activate-pending-clipboard="handleActivatePendingClipboard"
+        @confirm-pending-clipboard="confirmPendingClipboardSwitch"
+        @dismiss-pending-clipboard="dismissPendingClipboardSwitch"
         @catalog-remapped="handleCatalogResetState"
         @craft-draft-changed="handleCraftDraftChanged"
         @history-create="handleHistoryCreate"

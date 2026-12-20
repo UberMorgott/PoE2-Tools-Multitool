@@ -9625,6 +9625,278 @@ struct AdmissibleHeuristic {
     alloy_reqs: Vec<(u16, u8, u8, f64)>,
     /// Lower bound of `restart` w.r.t. `alloy_reqs` (`min(offer + alloy cost)`, `INF` without hub).
     h_hub_alloy: f64,
+    /// Relaxed sub-goal containing ONLY requirements with NO craftable source from scratch
+    /// under `pool`'s enabled mechanics (e.g. `weight=0, desecration_weight=0` Genesis mods).
+    uncraftable_goal: Option<GoalSpec>,
+}
+
+#[inline]
+fn tier_roll_ok_for_req(
+    req: poe2_core::ModRequirement,
+    t: &ModTierSpec,
+    relax_roll_bounds: bool,
+) -> bool {
+    if relax_roll_bounds {
+        return true;
+    }
+    if t.roll_class_weights.is_empty() {
+        req.min_roll_class == 0
+    } else {
+        t.roll_class_weights.iter().enumerate().any(|(rc, &w)| {
+            w > 0.0
+                && u8::try_from(rc)
+                    .is_ok_and(|r| r >= req.min_roll_class && r <= req.max_roll_class)
+        })
+    }
+}
+
+/// Conservatively returns `true` iff `req` has ANY craftable source from scratch under `pool`'s
+/// enabled mechanics (standard spawn weight, Desecration, active Essences/Alloys, or Patch10
+/// Forgemark / Upgrading Forgemark). When in doubt, returns `true` so `uncraftable_goal` never
+/// produces false `GoalUnreachable`.
+fn mod_req_has_craftable_source(
+    pool: &CraftPool,
+    cat: Option<&CanonicalCatalog>,
+    req: poe2_core::ModRequirement,
+    relax_roll_bounds: bool,
+) -> bool {
+    let tier_in_range = |tier: u8| tier >= req.min_tier && tier <= req.max_tier;
+    let tier_roll_ok = |t: &ModTierSpec| tier_roll_ok_for_req(req, t, relax_roll_bounds);
+
+    let can_upgrade_forgemark = pool
+        .active_forgemarks()
+        .any(|(c, _)| c == CraftCurrency::UpgradingForgemark);
+
+    // 1. Standard spawn pool (covers Transmute/Augment/Regal/Alchemy/Exalt/Chaos/Vaal/Forgemark),
+    //    Desecration (`pool.allow_desecration`), and Patch10 Upgrading Forgemark.
+    for fam in pool
+        .families
+        .iter()
+        .filter(|f| f.mod_group == req.mod_group)
+    {
+        for t in &fam.tiers {
+            if !tier_in_range(t.tier) || !tier_roll_ok(t) {
+                continue;
+            }
+            if t.ilvl_req <= pool.item_ilvl
+                && (t.weight > 0.0 || (pool.allow_desecration && t.desecration_weight > 0.0))
+            {
+                return true;
+            }
+            if can_upgrade_forgemark && fam.can_upgrade_to(t, pool.item_ilvl) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Active Essences / Alloys (primary target or `alt_targets`).
+    for (idx, ess) in pool.essences.iter().enumerate() {
+        if ess.is_abyss_mark || !ess.price.is_finite() || ess.price < 0.0 {
+            continue;
+        }
+        if cat.is_some_and(|c| !c.active_essences.get(idx).copied().unwrap_or(true)) {
+            continue;
+        }
+        let targets_req = std::iter::once((ess.target_mod_group, ess.target_tier))
+            .chain(ess.alt_targets.iter().copied())
+            .any(|(mg, tier)| {
+                if mg != req.mod_group || !tier_in_range(tier) {
+                    return false;
+                }
+                if relax_roll_bounds {
+                    return true;
+                }
+                if let Some(rc) = ess.target_roll_class {
+                    rc >= req.min_roll_class && rc <= req.max_roll_class
+                } else {
+                    pool.families
+                        .iter()
+                        .find(|f| f.mod_group == mg)
+                        .and_then(|f| f.tiers.iter().find(|t| t.tier == tier))
+                        .map_or(req.min_roll_class == 0, tier_roll_ok)
+                }
+            });
+        if targets_req {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Builds the relaxed sub-goal containing ONLY requirements with NO craftable source from scratch
+/// under `pool`'s enabled mechanics. Any state failing this sub-goal can never reach `goal` via
+/// crafting alone.
+fn build_uncraftable_goal_spec(
+    pool: &CraftPool,
+    cat: Option<&CanonicalCatalog>,
+    goal: &GoalSpec,
+) -> Option<GoalSpec> {
+    let divine_enabled = pool.prices.divine.is_finite() && pool.prices.divine > 0.0;
+    let sanctify_enabled = pool.allow_sanctification
+        && divine_enabled
+        && pool.prices.omen_sanctification.is_finite()
+        && pool.prices.omen_sanctification > 0.0;
+    let relax_roll_bounds = divine_enabled || sanctify_enabled;
+    let can_upgrade_forgemark = pool
+        .active_forgemarks()
+        .any(|(c, _)| c == CraftCurrency::UpgradingForgemark);
+
+    let relax_req = |req: poe2_core::ModRequirement| -> poe2_core::ModRequirement {
+        // Under active Patch10 Upgrading Forgemark (`ilvl <= 35`), an existing precursor tier
+        // `t + 1` (even with `weight = 0`) can still be upgraded into goal tier `t` (`weight > 0`),
+        // rerolling its roll class; keep `t + 1` accepted so losing it is still caught as a brick.
+        let upgrade_max_tier = if can_upgrade_forgemark {
+            pool.families
+                .iter()
+                .filter(|f| f.mod_group == req.mod_group)
+                .flat_map(|f| f.tiers.iter())
+                .filter(|t| {
+                    t.tier > 0
+                        && t.tier >= req.min_tier
+                        && t.tier <= req.max_tier
+                        && t.weight > 0.0
+                        && tier_roll_ok_for_req(req, t, relax_roll_bounds)
+                })
+                .filter_map(|t| t.tier.checked_add(1))
+                .max()
+        } else {
+            None
+        };
+        let max_tier = upgrade_max_tier.map_or(req.max_tier, |t| req.max_tier.max(t));
+        if relax_roll_bounds || upgrade_max_tier.is_some() {
+            poe2_core::ModRequirement {
+                max_tier,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+                ..req
+            }
+        } else {
+            poe2_core::ModRequirement { max_tier, ..req }
+        }
+    };
+
+    let mut required = Vec::new();
+    for &req in &goal.required {
+        if !mod_req_has_craftable_source(pool, cat, req, relax_roll_bounds) {
+            required.push(relax_req(req));
+        }
+    }
+
+    let mut groups = Vec::new();
+    for grp in &goal.groups {
+        if grp.required_count == 0 {
+            continue;
+        }
+        let mut uncraftable_reqs = Vec::new();
+        let mut removed_count = 0u8;
+        for &req in &grp.requirements {
+            if mod_req_has_craftable_source(pool, cat, req, relax_roll_bounds) {
+                removed_count = removed_count.saturating_add(1);
+            } else {
+                uncraftable_reqs.push(relax_req(req));
+            }
+        }
+        let new_need = grp.required_count.saturating_sub(removed_count);
+        if new_need > 0 {
+            groups.push(poe2_core::AffixGroupReq {
+                required_count: new_need,
+                requirements: uncraftable_reqs,
+            });
+        }
+    }
+
+    if required.is_empty() && groups.is_empty() {
+        None
+    } else {
+        Some(GoalSpec {
+            required,
+            groups,
+            allowed_bases: Vec::new(),
+        })
+    }
+}
+
+/// Zero-allocation check whether `key` still satisfies all uncraftable requirements in
+/// `uncraftable_goal`.
+#[inline]
+fn satisfies_uncraftable_goal(
+    key: ItemKey,
+    affixes: &[AffixDef],
+    uncraftable_goal: Option<&GoalSpec>,
+) -> bool {
+    uncraftable_goal.is_none_or(|ug| ug.is_satisfied(key, affixes))
+}
+
+/// Zero-allocation check whether a single market [`EntryBaseOffer`] satisfies `uncraftable_goal`:
+/// - `FinishedItem` always satisfies;
+/// - `WhiteBase` always fails a non-empty `uncraftable_goal`;
+/// - `PartialBase` checks exact bipartite `GoalSpec::is_satisfied` on its encoded `ItemKey`.
+fn entry_offer_satisfies_uncraftable_goal(
+    pool: &CraftPool,
+    offer: &EntryBaseOffer,
+    uncraftable_goal: &GoalSpec,
+) -> bool {
+    match offer.kind {
+        EntryBaseKind::FinishedItem => true,
+        EntryBaseKind::WhiteBase => false,
+        EntryBaseKind::PartialBase => {
+            if offer.affixes.len() > 6 {
+                return false;
+            }
+            let mut defs = [AffixDef::EMPTY; 7];
+            let mut p = [AffixId::EMPTY; 3];
+            let mut s = [AffixId::EMPTY; 3];
+            let mut pi = 0usize;
+            let mut si = 0usize;
+            for (idx, spec) in offer.affixes.iter().enumerate() {
+                let Some(aid) = AffixId::new((idx + 1) as u32) else {
+                    return false;
+                };
+                let slot = pool
+                    .families
+                    .iter()
+                    .find(|f| f.mod_group == spec.mod_group)
+                    .map_or(AffixSlot::Prefix, |f| f.slot);
+                defs[idx + 1] = AffixDef {
+                    id: aid,
+                    slot,
+                    mod_group: spec.mod_group,
+                    tier: spec.tier,
+                    roll_class: spec.roll_class,
+                    ilvl: pool.item_ilvl,
+                    tag_mask: 0,
+                    provenance: spec.provenance,
+                    locked: spec.provenance == Provenance::Fractured,
+                    is_crafted: spec.is_crafted,
+                    special: AffixSpecial::None,
+                };
+                if pi < 3 {
+                    p[pi] = aid;
+                    pi += 1;
+                } else if si < 3 {
+                    s[si] = aid;
+                    si += 1;
+                }
+            }
+            let key = ItemKey::new(p, s, ItemFlags::with_rarity(offer.rarity));
+            uncraftable_goal.is_satisfied(key, &defs)
+        }
+    }
+}
+
+/// Returns `true` iff `!pool.keep_base` and at least one non-`symbolic_only`, `repeatable`
+/// market offer individually satisfies `uncraftable_goal` (when present).
+fn has_viable_repeatable_hub(pool: &CraftPool, uncraftable_goal: Option<&GoalSpec>) -> bool {
+    if pool.keep_base {
+        return false;
+    }
+    pool.entry_bases.iter().any(|offer| {
+        !offer.symbolic_only
+            && offer.repeatable
+            && uncraftable_goal
+                .is_none_or(|ug| entry_offer_satisfies_uncraftable_goal(pool, offer, ug))
+    })
 }
 
 /// Sum of mandatory essence/alloy prices of `alloy_reqs` not yet present on `key` (zero-alloc).
@@ -9731,6 +10003,7 @@ impl AdmissibleHeuristic {
                 .iter()
                 .all(|b| b.price.is_finite() && b.price >= 0.0);
 
+        let uncraftable_goal = build_uncraftable_goal_spec(pool, Some(cat), &pool.goal);
         if !non_neg_prices {
             return Self {
                 guidance_valid: false,
@@ -9749,6 +10022,7 @@ impl AdmissibleHeuristic {
                 needs_sanctification: false,
                 alloy_reqs: Vec::new(),
                 h_hub_alloy: f64::INFINITY,
+                uncraftable_goal,
             };
         }
 
@@ -10045,6 +10319,7 @@ impl AdmissibleHeuristic {
             needs_sanctification,
             alloy_reqs,
             h_hub_alloy,
+            uncraftable_goal,
         }
     }
 
@@ -10150,6 +10425,9 @@ impl AdmissibleHeuristic {
     fn is_unrecoverable_brick(&self, goal: &GoalSpec, key: ItemKey, affixes: &[AffixDef]) -> bool {
         if goal.is_satisfied(key, affixes) {
             return false;
+        }
+        if !satisfies_uncraftable_goal(key, affixes, self.uncraftable_goal.as_ref()) {
+            return true;
         }
         let fl = key.flags();
         if fl.is_mirrored() {
@@ -10336,7 +10614,10 @@ impl AdmissibleHeuristic {
                     .get(id.as_usize())
                     .is_some_and(AffixDef::is_pending_desecrate)
         });
-        if fl.is_mirrored() || self.is_locked_exclusion_dead(goal, key, affixes) {
+        if fl.is_mirrored()
+            || !satisfies_uncraftable_goal(key, affixes, self.uncraftable_goal.as_ref())
+            || self.is_locked_exclusion_dead(goal, key, affixes)
+        {
             return hub_fallback;
         }
         if fl.has_unrevealed_desecrated() && !has_pending {
@@ -10429,7 +10710,10 @@ impl AdmissibleHeuristic {
                     .get(id.as_usize())
                     .is_some_and(AffixDef::is_pending_desecrate)
         });
-        if fl.is_mirrored() || self.is_locked_exclusion_dead(goal, key, affixes) {
+        if fl.is_mirrored()
+            || !satisfies_uncraftable_goal(key, affixes, self.uncraftable_goal.as_ref())
+            || self.is_locked_exclusion_dead(goal, key, affixes)
+        {
             return None;
         }
         if fl.has_unrevealed_desecrated() && !has_pending {
@@ -12083,15 +12367,18 @@ fn evaluate_merged_step_risk(
         }
         let dst_progress = goal_satisfied_units(&pool.goal, nk, affix_defs);
         let loses_progress = src_progress >= 1 && dst_progress < src_progress;
+        let lost_uncraftable =
+            !satisfies_uncraftable_goal(nk, affix_defs, heuristic.uncraftable_goal.as_ref());
         let fl = nk.flags();
         let corrupt_brick = fl.is_corrupted()
             && !(fl.has_unrevealed_desecrated() && has_pending_desecrate_slot(nk, affix_defs));
         let is_brick = corrupt_brick
             || fl.is_mirrored()
+            || lost_uncraftable
             || heuristic.is_unrecoverable_brick(&pool.goal, nk, affix_defs);
         if is_brick {
             brick_prob += p;
-            if loses_progress {
+            if loses_progress || lost_uncraftable {
                 any_brick_with_loss = true;
             }
         } else if loses_progress {
@@ -12298,7 +12585,7 @@ const fn action_allowed_by_safety(
     match safety_mode {
         CraftSafetyMode::Economic => true,
         CraftSafetyMode::Safe => {
-            src_progress == 0 || (risk.loss_prob <= 0.0 && !any_brick_with_loss)
+            !any_brick_with_loss && (src_progress == 0 || risk.loss_prob <= 0.0)
         }
         CraftSafetyMode::Deterministic => {
             risk.brick_prob <= 0.0 && (src_progress == 0 || risk.loss_prob <= 0.0)
@@ -15084,6 +15371,7 @@ pub fn extract_training_samples(
         None,
         Some(&mut capture_slot),
         false,
+        None,
     )?;
     if built.truncated {
         return Ok(Vec::new());
@@ -15265,6 +15553,7 @@ fn build_wand_craft_graph_internal(
                     progress,
                     None,
                     false,
+                    None,
                 )
             });
         }
@@ -15277,6 +15566,7 @@ fn build_wand_craft_graph_internal(
         progress,
         None,
         false,
+        None,
     )
 }
 
@@ -15351,7 +15641,7 @@ fn catalysing_quality_parts(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn build_wand_craft_graph_core(
     pool: &CraftPool,
     config: &CraftSolveConfig,
@@ -15360,15 +15650,23 @@ fn build_wand_craft_graph_core(
     progress: Option<&SolveProgressShared>,
     training_capture: Option<&mut Option<TrainingGraphCapture>>,
     recovery: bool,
+    lock_max_states: Option<usize>,
 ) -> Result<BuiltWandGraph, SolverError> {
     validate_pool(pool, config)?;
     let build_started = Instant::now();
+    let effective_lock_max_states = lock_max_states.unwrap_or(config.max_states);
+    let progress_state_denom = lock_max_states.unwrap_or(config.max_states).max(1);
     let mut cat = CanonicalCatalog::build_with_forgemark_whittling(
         pool,
         config.salvage_good_miss_ex > 0.0,
         enable_symmetry_merging,
         config.allow_forgemark_whittling,
     )?;
+    let uncraftable_goal = build_uncraftable_goal_spec(pool, Some(&cat), &pool.goal);
+    let filter_offers_by_uncraftable = pool.current_item.is_some()
+        && uncraftable_goal.is_some()
+        && !(config.salvage_good_miss_ex > 0.0
+            && has_viable_repeatable_hub(pool, uncraftable_goal.as_ref()));
     // Recovery mode retains Crystallisation, helper Essences, and Essence of the Abyss.
     let truncated_mechanics_mask = std::cell::Cell::new(0u32);
     let record_trunc_mech = |bit: u32| {
@@ -15702,11 +16000,7 @@ fn build_wand_craft_graph_core(
                     extra_eval_states.push(Vec::new());
                     continue;
                 }
-                let has_repeatable_hub = !pool.keep_base
-                    && pool
-                        .entry_bases
-                        .iter()
-                        .any(|o| !o.symbolic_only && o.repeatable);
+                let has_repeatable_hub = has_viable_repeatable_hub(pool, uncraftable_goal.as_ref());
                 let is_tracked_choice = cat.tracked_groups.contains_key(&choice.mod_group);
                 let choice_ilvl = fam
                     .tiers
@@ -15795,6 +16089,10 @@ fn build_wand_craft_graph_core(
         if offer.symbolic_only
             || skip_all_entry_offers
             || (pool.keep_base && matches!(offer.kind, EntryBaseKind::FinishedItem))
+            || (filter_offers_by_uncraftable
+                && uncraftable_goal
+                    .as_ref()
+                    .is_some_and(|ug| !entry_offer_satisfies_uncraftable_goal(pool, offer, ug)))
         {
             continue;
         }
@@ -16077,6 +16375,33 @@ fn build_wand_craft_graph_core(
         HashMap::new();
     let has_hub = !hub_actions.is_empty();
     has_hub_cell.set(has_hub);
+    // When `!has_hub` and `uncraftable_goal` is present in Economic mode, reserve ONE shared
+    // absorbing dead-brick sink state up front (0 outgoing actions, already expanded) so every
+    // lost-uncraftable outcome coalesces with exact probability mass — zero dead-state explosion,
+    // zero renormalization, and Hinekora's Lock keeps its exact reject option.
+    let dead_brick_sid: Option<u32> = if !has_hub
+        && heuristic.uncraftable_goal.is_some()
+        && config.safety_mode == CraftSafetyMode::Economic
+        && states.len() < config.max_states
+    {
+        let bsid = states.len() as u32;
+        states.push(ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::CORRUPTED, true),
+        ));
+        state_maps.has_init_quality.push(false);
+        state_expanded.push(true);
+        state_is_synthetic.push(true);
+        state_root_idx.push(0);
+        state_pending_extra.push(false);
+        state_pending_broad.push(false);
+        state_pending_lock.push(false);
+        state_emitted_family_mask.push(0);
+        Some(bsid)
+    } else {
+        None
+    };
     let max_alchemy_intermediate = if has_hub && config.max_states >= 4_096 {
         32_768
     } else {
@@ -16474,8 +16799,8 @@ fn build_wand_craft_graph_core(
                 && states.len().trailing_zeros() >= 6
             {
                 let cur = u32::try_from(states.len()).unwrap_or(u32::MAX);
-                let tot = u32::try_from(config.max_states.max(1)).unwrap_or(u32::MAX);
-                let state_ratio = (states.len() as f64 / config.max_states.max(1) as f64).min(1.0);
+                let tot = u32::try_from(progress_state_denom.max(states.len())).unwrap_or(u32::MAX);
+                let state_ratio = (states.len() as f64 / progress_state_denom as f64).min(1.0);
                 let time_ratio = if config.max_build_ms > 0 {
                     (build_started.elapsed().as_millis() as f64 / config.max_build_ms as f64)
                         .min(1.0)
@@ -16577,7 +16902,8 @@ fn build_wand_craft_graph_core(
                 && pending_desec.is_some();
             if (flags.is_corrupted() && !corrupted_with_pending)
                 || flags.is_mirrored()
-                || (!has_hub && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
+                || ((!has_hub || heuristic.bounds_valid)
+                    && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
             {
                 total_outcomes += state_outcomes_cell.get();
                 total_outcomes_cell.set(total_outcomes);
@@ -16696,6 +17022,8 @@ fn build_wand_craft_graph_core(
 
                     let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
                     let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+                    let mut has_dead_brick = false;
+                    let mut has_non_brick = false;
                     let allow_bnb_prune = has_hub
                         && config.safety_mode == CraftSafetyMode::Economic
                         && heuristic.bounds_valid
@@ -16704,29 +17032,47 @@ fn build_wand_craft_graph_core(
                         && u_hub_upper.is_finite();
                     let eff_target_init_q = has_initial_catalyst_layer && target_has_init_q;
                     for (_, (nk, w)) in merged {
+                        let lost_uncraftable = !satisfies_uncraftable_goal(
+                            nk,
+                            affix_defs,
+                            heuristic.uncraftable_goal.as_ref(),
+                        );
                         if pool.goal.is_satisfied(nk, affix_defs) {
+                            has_non_brick = true;
                             // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
                             if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
                                 g.1 += w;
                             } else {
                                 known_or_goal.push((GOAL_STATE, w));
                             }
+                        } else if let Some(bsid) = dead_brick_sid
+                            && lost_uncraftable
+                        {
+                            has_dead_brick = true;
+                            if let Some(b) = known_or_goal.iter_mut().find(|e| e.0 == bsid) {
+                                b.1 += w;
+                            } else {
+                                known_or_goal.push((bsid, w));
+                            }
                         } else if let Some(&existing_sid) =
                             state_maps.map(eff_target_init_q).get(&nk)
                         {
+                            has_non_brick = true;
                             known_or_goal.push((existing_sid, w));
                         } else if has_hub
                             && heuristic.bounds_valid
                             && (config.safety_mode == CraftSafetyMode::Economic
                                 || goal_satisfied_units(&pool.goal, nk, affix_defs) == 0)
-                            && (heuristic.is_locked_exclusion_dead(&pool.goal, nk, affix_defs)
+                            && (lost_uncraftable
+                                || heuristic.is_locked_exclusion_dead(&pool.goal, nk, affix_defs)
                                 || (allow_bnb_prune
                                     && heuristic.eval_h(&pool.goal, nk, affix_defs)
                                         > u_hub_upper * (1.0 + 1e-4) + 1e-3))
                         {
-                            // Provably dead locked-exclusion brick or Branch-and-Bound dominated
-                            // (`eval_h(nk) > U_hub >= V*(HUB)`): restart is provably optimal, so
-                            // route directly to HUB without registering a dead state or truncating!
+                            has_non_brick = true;
+                            // Provably dead uncraftable/locked-exclusion brick or Branch-and-Bound
+                            // dominated (`eval_h(nk) > U_hub >= V*(HUB)`): restart is provably
+                            // optimal, so route directly to HUB without registering a dead state!
                             if let Some(h) =
                                 known_or_goal.iter_mut().find(|e| e.0 == HUB_MARKET_STATE)
                             {
@@ -16735,9 +17081,22 @@ fn build_wand_craft_graph_core(
                                 known_or_goal.push((HUB_MARKET_STATE, w));
                             }
                         } else {
+                            has_non_brick = true;
                             let prio = goal_progress_priority(&pool.goal, nk, affix_defs);
                             unseen.push((nk, w, prio));
                         }
+                    }
+
+                    // Under `!has_hub`, any action with `P(dead_brick_sid) > 0` has `Q = +∞` unless
+                    // previewed via Hinekora's Lock (and in recovery closure or 100%-brick cases,
+                    // Lock cannot salvage it). Drop atomically BEFORE registering any unseen state.
+                    if has_dead_brick
+                        && (recovery
+                            || !lock_enabled
+                            || !is_hinekora_previewable_action(&id, comps)
+                            || !has_non_brick)
+                    {
+                        return;
                     }
 
                     let rem_slots = active_state_limit.saturating_sub(states.len());
@@ -16923,6 +17282,11 @@ fn build_wand_craft_graph_core(
                                 .sum();
                             local_opt_trunc.push((action_cost, bs));
                         }
+                        return;
+                    }
+                    if dead_brick_sid
+                        .is_some_and(|bsid| outcomes.len() == 1 && outcomes[0].next_state == bsid)
+                    {
                         return;
                     }
                     for o in &mut outcomes {
@@ -17392,7 +17756,20 @@ fn build_wand_craft_graph_core(
                                 bone_tier,
                                 &pool.goal,
                             );
-                            if !opts.is_empty() {
+                            // Reveal is never Hinekora's Lock previewable, so any `lost_uncraftable`
+                            // outcome under `!has_hub` drops the reveal atomically before registering states.
+                            let reveal_has_dead_brick = dead_brick_sid.is_some()
+                                && opts.iter().any(|(variants, _, _, _, _)| {
+                                    variants.iter().any(|&(nk, _, _)| {
+                                        !pool.goal.is_satisfied(nk, &cat.affix_defs)
+                                            && !satisfies_uncraftable_goal(
+                                                nk,
+                                                &cat.affix_defs,
+                                                heuristic.uncraftable_goal.as_ref(),
+                                            )
+                                    })
+                                });
+                            if !opts.is_empty() && !reveal_has_dead_brick {
                                 let total_reveal_outcomes: usize = opts
                                     .iter()
                                     .map(|(variants, _, mult, _, _)| variants.len() * *mult)
@@ -17543,13 +17920,27 @@ fn build_wand_craft_graph_core(
                                         let mut resolved_vars: Vec<(u32, u32, bool, f64, u8, u32)> =
                                             Vec::with_capacity(variants.len());
                                         for &(nk, var_mass, var_tier) in variants {
+                                            let lost_uncraftable = !satisfies_uncraftable_goal(
+                                                nk,
+                                                &cat.affix_defs,
+                                                heuristic.uncraftable_goal.as_ref(),
+                                            );
                                             let (target_sid, opt_target_sid, reaches_goal) =
                                                 if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                                                     (GOAL_STATE, GOAL_STATE, true)
+                                                } else if let Some(bsid) = dead_brick_sid
+                                                    && lost_uncraftable
+                                                {
+                                                    (bsid, bsid, false)
                                                 } else if let Some(&ex_sid) =
                                                     state_maps.map(cur_has_init_q).get(&nk)
                                                 {
                                                     (ex_sid, ex_sid, false)
+                                                } else if has_hub
+                                                    && heuristic.bounds_valid
+                                                    && lost_uncraftable
+                                                {
+                                                    (HUB_MARKET_STATE, HUB_MARKET_STATE, false)
                                                 } else if let Some(ns) = register_item_state(
                                                     nk,
                                                     root_idx,
@@ -17591,13 +17982,17 @@ fn build_wand_craft_graph_core(
                                                         ));
                                                 let is_brick = corrupt_brick
                                                     || fl.is_mirrored()
+                                                    || lost_uncraftable
                                                     || heuristic.is_unrecoverable_brick(
                                                         &pool.goal,
                                                         nk,
                                                         &cat.affix_defs,
                                                     );
                                                 if is_brick {
-                                                    if loses_progress || src_progress >= 1 {
+                                                    if loses_progress
+                                                        || src_progress >= 1
+                                                        || lost_uncraftable
+                                                    {
                                                         4u32
                                                     } else {
                                                         3u32
@@ -20732,20 +21127,60 @@ fn build_wand_craft_graph_core(
                 }
                 let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
                 let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+                let mut has_dead_brick = false;
+                let mut has_non_brick = false;
                 for (_, (nk, w)) in merged {
+                    let lost_uncraftable = !satisfies_uncraftable_goal(
+                        nk,
+                        affix_defs,
+                        heuristic.uncraftable_goal.as_ref(),
+                    );
                     if pool.goal.is_satisfied(nk, affix_defs) {
+                        has_non_brick = true;
                         // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
                         if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
                             g.1 += w;
                         } else {
                             known_or_goal.push((GOAL_STATE, w));
                         }
+                    } else if let Some(bsid) = dead_brick_sid
+                        && lost_uncraftable
+                    {
+                        has_dead_brick = true;
+                        if let Some(b) = known_or_goal.iter_mut().find(|e| e.0 == bsid) {
+                            b.1 += w;
+                        } else {
+                            known_or_goal.push((bsid, w));
+                        }
                     } else if let Some(&ex) = state_maps.map(cur_has_init_q).get(&nk) {
+                        has_non_brick = true;
                         known_or_goal.push((ex, w));
+                    } else if has_hub
+                        && heuristic.bounds_valid
+                        && lost_uncraftable
+                        && (config.safety_mode == CraftSafetyMode::Economic
+                            || goal_satisfied_units(&pool.goal, nk, affix_defs) == 0)
+                    {
+                        has_non_brick = true;
+                        if let Some(h) = known_or_goal.iter_mut().find(|e| e.0 == HUB_MARKET_STATE)
+                        {
+                            h.1 += w;
+                        } else {
+                            known_or_goal.push((HUB_MARKET_STATE, w));
+                        }
                     } else {
+                        has_non_brick = true;
                         let prio = goal_progress_priority(&pool.goal, nk, affix_defs);
                         unseen.push((nk, w, prio));
                     }
+                }
+                if has_dead_brick
+                    && (recovery
+                        || !lock_enabled
+                        || !is_hinekora_previewable_action(&id, comps)
+                        || !has_non_brick)
+                {
+                    return;
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
                 let cur_outcomes = total_outcomes_cell.get();
@@ -20898,6 +21333,11 @@ fn build_wand_craft_graph_core(
                             .sum();
                         local_extra_trunc.push((action_cost, bs));
                     }
+                    return;
+                }
+                if dead_brick_sid
+                    .is_some_and(|bsid| outcomes.len() == 1 && outcomes[0].next_state == bsid)
+                {
                     return;
                 }
                 for o in &mut outcomes {
@@ -21422,21 +21862,61 @@ fn build_wand_craft_graph_core(
                 }
                 let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
                 let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+                let mut has_dead_brick = false;
+                let mut has_non_brick = false;
                 let eff_target_init_q = has_initial_catalyst_layer && target_has_init_q;
                 for (_, (nk, w)) in merged {
+                    let lost_uncraftable = !satisfies_uncraftable_goal(
+                        nk,
+                        &cat.affix_defs,
+                        heuristic.uncraftable_goal.as_ref(),
+                    );
                     if pool.goal.is_satisfied(nk, &cat.affix_defs) {
+                        has_non_brick = true;
                         // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
                         if let Some(g) = known_or_goal.iter_mut().find(|e| e.0 == GOAL_STATE) {
                             g.1 += w;
                         } else {
                             known_or_goal.push((GOAL_STATE, w));
                         }
+                    } else if let Some(bsid) = dead_brick_sid
+                        && lost_uncraftable
+                    {
+                        has_dead_brick = true;
+                        if let Some(b) = known_or_goal.iter_mut().find(|e| e.0 == bsid) {
+                            b.1 += w;
+                        } else {
+                            known_or_goal.push((bsid, w));
+                        }
                     } else if let Some(&ex) = state_maps.map(eff_target_init_q).get(&nk) {
+                        has_non_brick = true;
                         known_or_goal.push((ex, w));
+                    } else if has_hub
+                        && heuristic.bounds_valid
+                        && lost_uncraftable
+                        && (config.safety_mode == CraftSafetyMode::Economic
+                            || goal_satisfied_units(&pool.goal, nk, &cat.affix_defs) == 0)
+                    {
+                        has_non_brick = true;
+                        if let Some(h) = known_or_goal.iter_mut().find(|e| e.0 == HUB_MARKET_STATE)
+                        {
+                            h.1 += w;
+                        } else {
+                            known_or_goal.push((HUB_MARKET_STATE, w));
+                        }
                     } else {
+                        has_non_brick = true;
                         let prio = goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
                         unseen.push((nk, w, prio));
                     }
+                }
+                if has_dead_brick
+                    && (recovery
+                        || !lock_enabled
+                        || !is_hinekora_previewable_action(&id, comps)
+                        || !has_non_brick)
+                {
+                    return;
                 }
                 let rem_slots = config.max_states.saturating_sub(states.len());
                 // Budget-invariant per-broad-action cap (when `has_hub` and fanout > 256):
@@ -21619,6 +22099,11 @@ fn build_wand_craft_graph_core(
                             .sum();
                         local_broad_trunc.push((action_cost, bs));
                     }
+                    return;
+                }
+                if dead_brick_sid
+                    .is_some_and(|bsid| outcomes.len() == 1 && outcomes[0].next_state == bsid)
+                {
                     return;
                 }
                 for o in &mut outcomes {
@@ -22341,6 +22826,7 @@ fn build_wand_craft_graph_core(
                     || !time_ok(build_started, config.max_build_ms)
                 {
                     truncated = true;
+                    record_trunc_mech(TRUNC_MECH_HINEKORA_LOCK);
                     break;
                 }
                 state_pending_lock[sid as usize] = false;
@@ -22355,6 +22841,8 @@ fn build_wand_craft_graph_core(
                         light_reset_cid_opt,
                         pool,
                         config,
+                        lock_max_states: effective_lock_max_states,
+                        dead_brick_sid,
                         cat: &cat,
                         heuristic: &heuristic,
                         entry_outcomes: entry_outcomes_cell.get(),
@@ -22385,14 +22873,17 @@ fn build_wand_craft_graph_core(
                 unexpanded_items_cell.set(unexp_items);
                 unexpanded_light_cell.set(unexp_light);
                 total_outcomes_cell.set(total_outcomes);
-                if any_lock_trunc && heuristic.guidance_valid {
-                    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
-                    push_opt_trunc(
-                        &mut opt_truncated_placeholders,
-                        local_idx,
-                        pool.prices.hinekoras_lock,
-                        encode_opt_sink(0),
-                    );
+                if any_lock_trunc {
+                    record_trunc_mech(TRUNC_MECH_HINEKORA_LOCK);
+                    if heuristic.guidance_valid {
+                        let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+                        push_opt_trunc(
+                            &mut opt_truncated_placeholders,
+                            local_idx,
+                            pool.prices.hinekoras_lock,
+                            encode_opt_sink(0),
+                        );
+                    }
                 }
             }
         }
@@ -22998,9 +23489,16 @@ fn build_wand_craft_graph_core(
         lock_candidates.sort_unstable();
 
         for (_, _, sid) in lock_candidates {
+            if outcomes_exhausted(total_outcomes, states.len())
+                || !time_ok(build_started, config.max_build_ms)
+            {
+                truncated = true;
+                record_trunc_mech(TRUNC_MECH_HINEKORA_LOCK);
+                break;
+            }
             let mut unexp_items = unexpanded_items_cell.get();
             let mut unexp_light = unexpanded_light_cell.get();
-            let _ = expand_hinekora_lock_on_state(
+            let any_lock_trunc = expand_hinekora_lock_on_state(
                 sid,
                 LockExpandArgs {
                     lock_cid,
@@ -23009,6 +23507,8 @@ fn build_wand_craft_graph_core(
                     light_reset_cid_opt,
                     pool,
                     config,
+                    lock_max_states: effective_lock_max_states,
+                    dead_brick_sid,
                     cat: &cat,
                     heuristic: &heuristic,
                     entry_outcomes: entry_outcomes_cell.get(),
@@ -23039,6 +23539,18 @@ fn build_wand_craft_graph_core(
             unexpanded_items_cell.set(unexp_items);
             unexpanded_light_cell.set(unexp_light);
             total_outcomes_cell.set(total_outcomes);
+            if any_lock_trunc {
+                record_trunc_mech(TRUNC_MECH_HINEKORA_LOCK);
+                if heuristic.guidance_valid {
+                    let local_idx = (sid - FIRST_ITEM_STATE) as usize;
+                    push_opt_trunc(
+                        &mut opt_truncated_placeholders,
+                        local_idx,
+                        pool.prices.hinekoras_lock,
+                        encode_opt_sink(0),
+                    );
+                }
+            }
         }
     }
 
@@ -23130,7 +23642,7 @@ fn build_wand_craft_graph_core(
                 if flags.is_corrupted()
                     || flags.is_mirrored()
                     || rarity == Rarity::Normal
-                    || (!has_hub
+                    || ((!has_hub || heuristic.bounds_valid)
                         && heuristic.is_unrecoverable_brick(&pool.goal, key, &cat.affix_defs))
                 {
                     continue;
@@ -23838,6 +24350,8 @@ struct LockExpandArgs<'a> {
     light_reset_cid_opt: Option<CurrencyId>,
     pool: &'a CraftPool,
     config: &'a CraftSolveConfig,
+    lock_max_states: usize,
+    dead_brick_sid: Option<u32>,
     cat: &'a CanonicalCatalog,
     heuristic: &'a AdmissibleHeuristic,
     entry_outcomes: usize,
@@ -23874,6 +24388,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         light_reset_cid_opt,
         pool,
         config,
+        lock_max_states,
+        dead_brick_sid,
         cat,
         heuristic,
         entry_outcomes,
@@ -23958,8 +24474,18 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 let mut sum_w = 0.0f64;
                 let mut light_ok = true;
                 for (_, (nk, w)) in acc {
+                    let lost_uncraftable = !satisfies_uncraftable_goal(
+                        nk,
+                        &cat.affix_defs,
+                        heuristic.uncraftable_goal.as_ref(),
+                    );
                     if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                         row.push(GOAL_STATE, w);
+                        sum_w += w;
+                    } else if let Some(bsid) = dead_brick_sid
+                        && lost_uncraftable
+                    {
+                        row.push(bsid, w);
                         sum_w += w;
                     } else if let Some(&ex_sid) = state_maps.map(cur_has_init_q).get(&nk) {
                         row.push(ex_sid, w);
@@ -23970,7 +24496,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                         let res =
                             lock_reserve_for(*unexpanded_items, *unexpanded_light, 1, add_light);
                         let proj_out = (*total_outcomes).saturating_add(res);
-                        let can_register = states.len() < config.max_states
+                        let can_register = states.len() < lock_max_states
                             && (!enforce_outcome_reserve || proj_out <= config.max_outcomes)
                             && mem_ok_lock(states.len().saturating_add(1), proj_out);
                         if can_register {
@@ -24151,7 +24677,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         );
         let cur_res = lock_reserve_for(*unexpanded_items, *unexpanded_light, 0, 0);
         let projected_with_res = projected_outcomes.saturating_add(cur_res);
-        if projected_states > config.max_states
+        if projected_states > lock_max_states
             || projected_with_res > config.max_outcomes
             || !mem_ok_lock(projected_states, projected_with_res)
         {
@@ -24323,7 +24849,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             );
             let cur_res = lock_reserve_for(*unexpanded_items, *unexpanded_light, 0, 0);
             let projected_with_res = projected_outcomes.saturating_add(cur_res);
-            if projected_states > config.max_states
+            if projected_states > lock_max_states
                 || projected_with_res > config.max_outcomes
                 || !mem_ok_lock(projected_states, projected_with_res)
             {
@@ -29598,6 +30124,7 @@ fn compute_first_passage_brick_prob(
         return Some(0.0);
     }
 
+    let uncraftable_goal = build_uncraftable_goal_spec(pool, None, &pool.goal);
     let mut is_brick_state = vec![false; n];
     for (s, slot) in is_brick_state
         .iter_mut()
@@ -29608,7 +30135,11 @@ fn compute_first_passage_brick_prob(
             && !built.preview_state_meta.contains_key(&(s as u32))
             && !is_resolve_desecration_roll_state(built, s as u32)
         {
-            *slot = is_item_brick_state(
+            *slot = !satisfies_uncraftable_goal(
+                graph.states[s],
+                &built.affix_defs,
+                uncraftable_goal.as_ref(),
+            ) || is_item_brick_state(
                 pool,
                 graph.states[s],
                 &built.affix_defs,
@@ -30499,6 +31030,12 @@ fn compute_entry_break_evens(
         .filter(|o| o.symbolic_only && o.kind == EntryBaseKind::PartialBase)
         .collect();
     if !sym_offers.is_empty() {
+        let sym_uncraftable_goal = if pool.current_item.is_some() {
+            build_uncraftable_goal_spec(pool, None, &pool.goal)
+        } else {
+            None
+        };
+        let sym_has_hub = has_viable_repeatable_hub(pool, sym_uncraftable_goal.as_ref());
         let mut isolated_sym_offers: Vec<&EntryBaseOffer> = Vec::new();
         for &offer in &sym_offers {
             let trade_pen = if offer.requires_trade {
@@ -30506,6 +31043,24 @@ fn compute_entry_break_evens(
             } else {
                 0.0
             };
+            if !sym_has_hub
+                && sym_uncraftable_goal
+                    .as_ref()
+                    .is_some_and(|ug| !entry_offer_satisfies_uncraftable_goal(pool, offer, ug))
+            {
+                results.push(EntryBreakEven {
+                    offer_id: offer.id.clone(),
+                    name_en: offer.name_en.clone(),
+                    name_ru: offer.name_ru.clone(),
+                    current_offer_price: 0.0,
+                    base_reachable: false,
+                    one_shot_max_price: None,
+                    repeatable_max_price: None,
+                    profitable_at_offer_price: false,
+                    is_symbolic: true,
+                });
+                continue;
+            }
             if let Some(v_base) = find_existing_state_value(offer) {
                 let one_shot = v_start_baseline
                     .is_finite()
@@ -30551,9 +31106,13 @@ fn compute_entry_break_evens(
                         sym_pool.current_item_affixes.clear();
                         sym_pool.starting_quality = 0;
                         sym_pool.starting_catalyst = None;
-                        sym_pool
-                            .entry_bases
-                            .retain(|o| !o.symbolic_only && o.repeatable);
+                        sym_pool.entry_bases.retain(|o| {
+                            !o.symbolic_only
+                                && o.repeatable
+                                && sym_uncraftable_goal.as_ref().is_none_or(|ug| {
+                                    entry_offer_satisfies_uncraftable_goal(pool, o, ug)
+                                })
+                        });
                         let mut forced_entry = (*offer).clone();
                         forced_entry.price = 0.0;
                         forced_entry.repeatable = false;
@@ -31184,12 +31743,21 @@ pub fn solve_wand_craft_with_policies(
 /// (Essence / Alloy) than the maximum reachable crafted modifier cap under `pool.rule_profile`.
 #[allow(clippy::too_many_lines)]
 fn is_goal_violating_crafted_cap(pool: &CraftPool) -> bool {
-    // Mirror exact entry-offer eligibility from graph construction (`keep_base` + `current_item`).
+    // Mirror exact entry-offer eligibility from graph construction (`keep_base` + `current_item`
+    // + `uncraftable_goal` filtering when `current_item.is_some()`).
     let skip_all_entry_offers = pool.keep_base && pool.current_item.is_some();
+    let uncraftable_goal = if pool.current_item.is_some() {
+        build_uncraftable_goal_spec(pool, None, &pool.goal)
+    } else {
+        None
+    };
     let is_usable_entry_offer = |o: &EntryBaseOffer| -> bool {
         !o.symbolic_only
             && !skip_all_entry_offers
             && (!pool.keep_base || o.kind != EntryBaseKind::FinishedItem)
+            && uncraftable_goal
+                .as_ref()
+                .is_none_or(|ug| entry_offer_satisfies_uncraftable_goal(pool, o, ug))
     };
 
     // If a usable `FinishedItem` market offer is available, `GOAL` is directly purchasable
@@ -31247,18 +31815,115 @@ fn is_goal_violating_crafted_cap(pool: &CraftPool) -> bool {
         }
     }
 
+    let divine_enabled = pool.prices.divine.is_finite() && pool.prices.divine > 0.0;
+    let sanctify_enabled = pool.allow_sanctification
+        && divine_enabled
+        && pool.prices.omen_sanctification.is_finite()
+        && pool.prices.omen_sanctification > 0.0;
+    let relax_roll_bounds = divine_enabled || sanctify_enabled;
+    let can_upgrade_forgemark = pool
+        .active_forgemarks()
+        .any(|(c, _)| c == CraftCurrency::UpgradingForgemark);
+
+    let tier_roll_ok = |t: &ModTierSpec, req: &poe2_core::ModRequirement| -> bool {
+        if t.roll_class_weights.is_empty() {
+            req.min_roll_class == 0
+        } else {
+            t.roll_class_weights.iter().enumerate().any(|(rc, &w)| {
+                w > 0.0
+                    && u8::try_from(rc)
+                        .is_ok_and(|r| r >= req.min_roll_class && r <= req.max_roll_class)
+            })
+        }
+    };
+
+    let existing_roll_reachable = |mod_group: u16,
+                                   tier: u8,
+                                   roll_class: u8,
+                                   is_locked: bool,
+                                   item_mutable: bool,
+                                   req: &poe2_core::ModRequirement|
+     -> bool {
+        if roll_class >= req.min_roll_class && roll_class <= req.max_roll_class {
+            return true;
+        }
+        if !item_mutable || is_locked {
+            return false;
+        }
+        if divine_enabled
+            && pool
+                .families
+                .iter()
+                .filter(|f| f.mod_group == mod_group)
+                .any(|f| {
+                    f.tiers
+                        .iter()
+                        .any(|t| t.tier == tier && tier_roll_ok(t, req))
+                })
+        {
+            return true;
+        }
+        sanctify_enabled
+            && pool
+                .sanctify_targets
+                .iter()
+                .any(|st| st.mod_group == mod_group && st.tier.is_none_or(|t| t == tier))
+    };
+
+    let can_upgrade_existing =
+        |mod_group: u16, existing_tier: u8, req: &poe2_core::ModRequirement| -> bool {
+            can_upgrade_forgemark
+                && pool
+                    .families
+                    .iter()
+                    .filter(|f| f.mod_group == mod_group)
+                    .any(|f| {
+                        f.tiers.iter().any(|t| {
+                            t.tier > 0
+                                && t.tier >= req.min_tier
+                                && t.tier <= req.max_tier
+                                && t.tier.checked_add(1) == Some(existing_tier)
+                                && t.weight > 0.0
+                                && tier_roll_ok(t, req)
+                        })
+                    })
+        };
+
     let has_non_crafted_source = |req: &poe2_core::ModRequirement| -> bool {
-        if let Some(fam) = pool.families.iter().find(|f| f.mod_group == req.mod_group)
-            && fam.tiers.iter().any(|t| {
-                t.tier >= req.min_tier
-                    && t.tier <= req.max_tier
-                    && t.ilvl_req <= pool.item_ilvl
-                    && (t.weight > 0.0 || (pool.allow_desecration && t.desecration_weight > 0.0))
+        if pool
+            .families
+            .iter()
+            .filter(|f| f.mod_group == req.mod_group)
+            .any(|fam| {
+                fam.tiers.iter().any(|t| {
+                    if t.tier < req.min_tier || t.tier > req.max_tier {
+                        return false;
+                    }
+                    let natural_or_desec = t.ilvl_req <= pool.item_ilvl
+                        && (t.weight > 0.0
+                            || (pool.allow_desecration && t.desecration_weight > 0.0))
+                        && (relax_roll_bounds || tier_roll_ok(t, req));
+                    let upgradeable = can_upgrade_forgemark
+                        && fam.can_upgrade_to(t, pool.item_ilvl)
+                        && tier_roll_ok(t, req);
+                    natural_or_desec || upgradeable
+                })
             })
         {
             return true;
         }
         if let Some(cur_key) = pool.current_item {
+            let cur_flags = cur_key.flags();
+            let cur_mutable = !cur_flags.is_corrupted() && !cur_flags.is_mirrored();
+            let cur_has_fractured = cur_flags.has_fractured()
+                || cur_key
+                    .prefixes()
+                    .into_iter()
+                    .chain(cur_key.suffixes())
+                    .filter(|id| !id.is_empty())
+                    .filter_map(|id| pool.current_item_affixes.get(id.as_usize()))
+                    .any(AffixDef::is_locked);
+            let cur_can_upgrade = cur_mutable && !cur_has_fractured;
             let found = cur_key
                 .prefixes()
                 .into_iter()
@@ -31266,13 +31931,27 @@ fn is_goal_violating_crafted_cap(pool: &CraftPool) -> bool {
                 .filter(|id| !id.is_empty())
                 .filter_map(|id| pool.current_item_affixes.get(id.as_usize()))
                 .any(|d| {
-                    matches!(d.special, AffixSpecial::None)
-                        && !d.counts_as_crafted()
-                        && d.mod_group == req.mod_group
-                        && d.tier >= req.min_tier
+                    if !matches!(d.special, AffixSpecial::None)
+                        || d.counts_as_crafted()
+                        || d.mod_group != req.mod_group
+                    {
+                        return false;
+                    }
+                    let direct_or_reroll = d.tier >= req.min_tier
                         && d.tier <= req.max_tier
-                        && d.roll_class >= req.min_roll_class
-                        && d.roll_class <= req.max_roll_class
+                        && existing_roll_reachable(
+                            d.mod_group,
+                            d.tier,
+                            d.roll_class,
+                            d.is_locked(),
+                            cur_mutable,
+                            req,
+                        );
+                    let via_upgrade = cur_can_upgrade
+                        && matches!(d.provenance, Provenance::Normal)
+                        && !d.is_locked()
+                        && can_upgrade_existing(d.mod_group, d.tier, req);
+                    direct_or_reroll || via_upgrade
                 });
             if found {
                 return true;
@@ -31282,14 +31961,32 @@ fn is_goal_violating_crafted_cap(pool: &CraftPool) -> bool {
             if !is_usable_entry_offer(offer) {
                 continue;
             }
+            let offer_has_fractured = offer
+                .affixes
+                .iter()
+                .any(|a| matches!(a.provenance, Provenance::Fractured));
             if offer.affixes.iter().any(|a| {
-                !a.is_crafted
-                    && !matches!(a.provenance, Provenance::Essence)
-                    && a.mod_group == req.mod_group
-                    && a.tier >= req.min_tier
+                if a.is_crafted
+                    || matches!(a.provenance, Provenance::Essence)
+                    || a.mod_group != req.mod_group
+                {
+                    return false;
+                }
+                let is_locked = matches!(a.provenance, Provenance::Fractured);
+                let direct_or_reroll = a.tier >= req.min_tier
                     && a.tier <= req.max_tier
-                    && a.roll_class >= req.min_roll_class
-                    && a.roll_class <= req.max_roll_class
+                    && existing_roll_reachable(
+                        a.mod_group,
+                        a.tier,
+                        a.roll_class,
+                        is_locked,
+                        true,
+                        req,
+                    );
+                let via_upgrade = !offer_has_fractured
+                    && matches!(a.provenance, Provenance::Normal)
+                    && can_upgrade_existing(a.mod_group, a.tier, req);
+                direct_or_reroll || via_upgrade
             }) {
                 return true;
             }
@@ -31362,7 +32059,15 @@ fn build_strategy_graph(
     progress: Option<&SolveProgressShared>,
 ) -> Result<(BuiltWandGraph, bool), SolverError> {
     let explore = || build_wand_craft_graph_internal(pool, config, choices, true, progress);
-    if config.recovery == RecoveryMode::Disabled || !pool.keep_base {
+    let uncraftable_goal = if pool.current_item.is_some() {
+        build_uncraftable_goal_spec(pool, None, &pool.goal)
+    } else {
+        None
+    };
+    let effective_keep_base = pool.keep_base
+        || (uncraftable_goal.is_some()
+            && !has_viable_repeatable_hub(pool, uncraftable_goal.as_ref()));
+    if config.recovery == RecoveryMode::Disabled || !effective_keep_base {
         return explore().map(|g| (g, false));
     }
     validate_pool(pool, config)?;
@@ -31394,12 +32099,54 @@ fn build_strategy_graph(
     let mut restricted = pool.clone();
     restricted.allow_vaal = false;
     let mut closure = config.clone();
-    // State IDs must fit the CSR representation. Keep the caller's memory guard and safety_mode.
+    // State IDs must fit the CSR representation. Keep the caller's time cap, memory guard, and safety_mode.
     closure.max_states = u32::MAX as usize;
-    closure.max_build_ms = 0;
+    closure.max_build_ms = config.max_build_ms;
     closure.use_neural_guide = false;
-    let graph =
-        build_wand_craft_graph_core(&restricted, &closure, choices, true, None, None, true)?;
+    // When `Economic` `explore()` already failed to close a proper policy, try zero-loss (`Safe`)
+    // recovery closure first so satisfied goal mods are not destroyed into a huge state explosion;
+    // if `Safe` cannot close (craft genuinely needs a `loss_prob > 0` step), fall back to full
+    // `Economic` recovery closure.
+    let graph = if !recovery_first && config.safety_mode == CraftSafetyMode::Economic {
+        let mut safe_closure = closure.clone();
+        safe_closure.safety_mode = CraftSafetyMode::Safe;
+        let safe_graph = build_wand_craft_graph_core(
+            &restricted,
+            &safe_closure,
+            choices,
+            true,
+            progress,
+            None,
+            true,
+            Some(config.max_states),
+        )?;
+        if safe(&safe_graph) {
+            safe_graph
+        } else {
+            drop(safe_graph);
+            build_wand_craft_graph_core(
+                &restricted,
+                &closure,
+                choices,
+                true,
+                progress,
+                None,
+                true,
+                Some(config.max_states),
+            )?
+        }
+    } else {
+        build_wand_craft_graph_core(
+            &restricted,
+            &closure,
+            choices,
+            true,
+            progress,
+            None,
+            true,
+            Some(config.max_states),
+        )?
+    };
     if recovery_first && !safe(&graph) {
         drop(graph);
         return explore().map(|g| (g, false));
@@ -42264,6 +43011,7 @@ mod tests {
             needs_sanctification: false,
             alloy_reqs: Vec::new(),
             h_hub_alloy: f64::INFINITY,
+            uncraftable_goal: None,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.5 (buy_base), 3=1.0 (lock / good accept),
@@ -42510,6 +43258,7 @@ mod tests {
             needs_sanctification: false,
             alloy_reqs: Vec::new(),
             h_hub_alloy: f64::INFINITY,
+            uncraftable_goal: None,
         };
 
         // Currencies: 0=0.0, 1=10.0 (buy_finished), 2=0.8 (buy_base), 3=1.0 (craft_step).
@@ -59541,7 +60290,8 @@ mod tests {
             ..CraftSolveConfig::default()
         };
         let built_rec =
-            build_wand_craft_graph_core(&pool, &rec_cfg, &[], true, None, None, true).unwrap();
+            build_wand_craft_graph_core(&pool, &rec_cfg, &[], true, None, None, true, None)
+                .unwrap();
         let (lo, hi) = built_rec
             .graph
             .state_action_range(FIRST_ITEM_STATE as usize);
@@ -60063,7 +60813,7 @@ mod tests {
             AffixSlot::Prefix,
             0,
             1,
-            0.0,
+            100.0,
             0.0,
             LichTarget::None,
         );
@@ -64446,6 +65196,1820 @@ mod tests {
             (snipe.max_buy_price_ex - expected_snipe_buy).abs() < 1e-9,
             "hidden snipe max_buy_price_ex must use consumed layer ({expected_snipe_buy}), got {} (init={inflated_snipe_buy})",
             snipe.max_buy_price_ex
+        );
+    }
+
+    #[test]
+    fn spirit_grasp_uncraftable_prefixes_all_six_modes_fast_and_zero_loss() {
+        let families = vec![
+            // Two uncraftable Genesis-style prefixes (weight=0, desecration_weight=0).
+            r1_family(
+                105,
+                "Genesis Prefix A",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                130,
+                "Genesis Prefix B",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            // One normal prefix (fills 3rd prefix slot on Spirit Grasp).
+            r1_family(
+                10,
+                "Normal Prefix",
+                AffixSlot::Prefix,
+                0,
+                1,
+                500.0,
+                200.0,
+                LichTarget::None,
+            ),
+            // Target suffix 1 + 1-of-2 OR target suffixes (21 | 22) + 2 junk suffixes.
+            r1_family(
+                20,
+                "Target Suffix 1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                200.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Target Suffix OR-A",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                200.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "Target Suffix OR-B",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                200.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                23,
+                "Junk Suffix 1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                600.0,
+                300.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                24,
+                "Junk Suffix 2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                600.0,
+                300.0,
+                LichTarget::None,
+            ),
+        ];
+
+        let cur_defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: AffixId::new(1).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 105,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(2).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 130,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(3).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 50,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(4).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 23,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 40,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let start_key = ItemKey::new(
+            [
+                AffixId::new(1).unwrap(),
+                AffixId::new(2).unwrap(),
+                AffixId::new(3).unwrap(),
+            ],
+            [AffixId::new(4).unwrap(), AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 105,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 130,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![
+                    ModRequirement {
+                        mod_group: 21,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 22,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+            }],
+            allowed_bases: vec![1],
+        };
+
+        let mut base_pool = phase2_base_pool(families, goal);
+        base_pool.current_item = Some(start_key);
+        base_pool.current_item_affixes = cur_defs;
+        base_pool.allow_desecration = true;
+        base_pool.allow_hinekora_lock = true;
+        base_pool.allow_whittling = true;
+        base_pool.allow_fracturing = true;
+        base_pool.has_rerollable_implicit = true;
+        base_pool.prices.exalted = 2.0;
+        base_pool.prices.annul = 5.0;
+        base_pool.prices.omen_dextral_exalt = 10.0;
+        base_pool.prices.omen_dextral_annul = 12.0;
+        base_pool.prices.omen_sinistral_annul = 12.0;
+        base_pool.prices.omen_light = 8.0;
+        base_pool.prices.omen_whittling = 30.0;
+        base_pool.prices.chaos = 2.0;
+        base_pool.prices.abyssal_bone = 4.0;
+        base_pool.prices.omen_dextral_necromancy = 6.0;
+        base_pool.prices.hinekoras_lock = 80.0;
+        base_pool.prices.blessed_orb = 1.0;
+        base_pool.entry_bases = vec![EntryBaseOffer {
+            id: "white_ring".to_owned(),
+            name_en: "White Ring".to_owned(),
+            name_ru: "Обычное кольцо".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        }];
+
+        let ug = build_uncraftable_goal_spec(&base_pool, None, &base_pool.goal)
+            .expect("Genesis prefixes 105 and 130 must be detected as uncraftable");
+        assert_eq!(ug.required.len(), 2);
+        assert_eq!(ug.groups.len(), 0);
+
+        for safety_mode in [
+            CraftSafetyMode::Safe,
+            CraftSafetyMode::Deterministic,
+            CraftSafetyMode::Economic,
+        ] {
+            for keep_base in [false, true] {
+                let mut pool = base_pool.clone();
+                pool.keep_base = keep_base;
+                let cfg = CraftSolveConfig {
+                    safety_mode,
+                    recovery: RecoveryMode::Automatic,
+                    max_states: 2_048,
+                    mc_rollouts: 100,
+                    sensitivity_pct: 0.0,
+                    ..CraftSolveConfig::default()
+                };
+                let started = Instant::now();
+                let bundle = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap_or_else(
+                    |e| {
+                        panic!(
+                            "Spirit Grasp must solve cleanly for ({safety_mode:?}, keep_base={keep_base}): {e:?}"
+                        )
+                    },
+                );
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed.as_secs() < 15,
+                    "Spirit Grasp ({safety_mode:?}, keep_base={keep_base}) took too long: {elapsed:?}"
+                );
+                let cheapest = &bundle.report.strategies[0];
+                assert!(
+                    cheapest.expected_cost.is_finite() && cheapest.expected_cost > 0.0,
+                    "expected finite positive cost for ({safety_mode:?}, keep_base={keep_base}), got {}",
+                    cheapest.expected_cost
+                );
+                // HUB must be disabled because WhiteBase fails `uncraftable_goal`.
+                let (h_lo, h_hi) = bundle
+                    .built
+                    .graph
+                    .state_action_range(HUB_MARKET_STATE as usize);
+                assert_eq!(
+                    h_lo, h_hi,
+                    "HUB_MARKET_STATE must be disabled when only WhiteBase is offered ({safety_mode:?}, keep_base={keep_base})"
+                );
+                assert!(
+                    bundle.built.explored_states < 4_096
+                        && bundle.built.preview_state_meta.len() <= cfg.max_states,
+                    "synthetic Lock / explored states must stay tightly bounded for ({safety_mode:?}, keep_base={keep_base}): explored={}, previews={}",
+                    bundle.built.explored_states,
+                    bundle.built.preview_state_meta.len()
+                );
+                assert!(
+                    cheapest.total_brick_prob.unwrap_or(0.0) <= 1e-9,
+                    "optimal policy must have 0% brick/loss of uncraftable prefixes for ({safety_mode:?}, keep_base={keep_base}), got {:?}",
+                    cheapest.total_brick_prob
+                );
+
+                // BFS every state reachable under the Cheapest optimal policy and verify 0% loss
+                // of the two uncraftable prefixes (mg=105 & mg=130).
+                let cheapest_policy = &bundle.policies[&StrategyKind::Cheapest].policy;
+                let graph = &bundle.built.graph;
+                let mut visited = vec![false; graph.num_states()];
+                let mut queue = std::collections::VecDeque::new();
+                queue.push_back(START_STATE as usize);
+                visited[START_STATE as usize] = true;
+                while let Some(s) = queue.pop_front() {
+                    if graph.is_goal[s] {
+                        continue;
+                    }
+                    if s >= FIRST_ITEM_STATE as usize
+                        && !bundle.built.preview_state_meta.contains_key(&(s as u32))
+                    {
+                        assert!(
+                            ug.is_satisfied(graph.states[s], &bundle.built.affix_defs),
+                            "reachable optimal-policy state {s} lost an uncraftable Genesis prefix in ({safety_mode:?}, keep_base={keep_base})"
+                        );
+                    }
+                    let act_idx = cheapest_policy[s];
+                    assert_ne!(
+                        act_idx, ACTION_NONE,
+                        "reachable state {s} must have a finite policy action"
+                    );
+                    for o in graph.action_outcomes(&graph.actions[act_idx as usize]) {
+                        if o.weight > 0.0 {
+                            let ns = o.next_state as usize;
+                            if !visited[ns] {
+                                visited[ns] = true;
+                                queue.push_back(ns);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Screening (`solve_wand_craft_min_cost_info`) & Copilot must also succeed cleanly.
+        let screen_cfg = CraftSolveConfig {
+            safety_mode: CraftSafetyMode::Safe,
+            recovery: RecoveryMode::Automatic,
+            max_states: 2_048,
+            mc_rollouts: 0,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let min_info = solve_wand_craft_min_cost_info(&base_pool, &screen_cfg).unwrap();
+        assert!(min_info.expected_cost.is_finite());
+        let copilot = solve_copilot_recommendation(&base_pool, &screen_cfg, &[]).unwrap();
+        assert!(!copilot.done && copilot.action_id.is_some());
+    }
+
+    #[test]
+    fn uncraftable_goal_hub_vs_start_offers_k_of_n_and_conservative_sources() {
+        let families = vec![
+            r1_family(
+                105,
+                "Uncraftable P1",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                130,
+                "Uncraftable P2",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Craftable S1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                200.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Craftable S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                300.0,
+                200.0,
+                LichTarget::None,
+            ),
+        ];
+        let cur_defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: AffixId::new(1).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 105,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(2).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 130,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let cur_key = ItemKey::new(
+            [
+                AffixId::new(1).unwrap(),
+                AffixId::new(2).unwrap(),
+                AffixId::EMPTY,
+            ],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 105,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 130,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let mut base_pool = phase2_base_pool(families, goal);
+        base_pool.current_item = Some(cur_key);
+        base_pool.current_item_affixes = cur_defs;
+        let cfg = CraftSolveConfig {
+            max_states: 256,
+            mc_rollouts: 0,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        let white_offer = EntryBaseOffer {
+            id: "white".to_owned(),
+            name_en: "White".to_owned(),
+            name_ru: "Белая".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        };
+        let partial_both = |repeatable: bool| EntryBaseOffer {
+            id: "partial_both".to_owned(),
+            name_en: "Partial Both".to_owned(),
+            name_ru: "Оба мода".to_owned(),
+            kind: EntryBaseKind::PartialBase,
+            rarity: Rarity::Rare,
+            affixes: vec![
+                StartingAffixSpec {
+                    mod_group: 105,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+                StartingAffixSpec {
+                    mod_group: 130,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                },
+            ],
+            price: 50.0,
+            repeatable,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        };
+
+        // 1. One-shot offer satisfying `ug` is kept in START while HUB is disabled.
+        let mut p1 = base_pool.clone();
+        p1.entry_bases = vec![white_offer.clone(), partial_both(false)];
+        let g1 = build_wand_craft_graph(&p1, &cfg).unwrap();
+        let (h_lo, h_hi) = g1.graph.state_action_range(HUB_MARKET_STATE as usize);
+        assert_eq!(
+            h_lo, h_hi,
+            "HUB must be disabled when only one-shot offer satisfies ug"
+        );
+        let (s_lo, s_hi) = g1.graph.state_action_range(START_STATE as usize);
+        let start_ids: Vec<&str> = g1.action_meta[s_lo as usize..s_hi as usize]
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(
+            start_ids.contains(&"continue_current") && start_ids.contains(&"buy_partial_both"),
+            "START must preserve both continue_current and qualifying one-shot offer: {start_ids:?}"
+        );
+
+        // 2. Repeatable offer satisfying `ug` keeps HUB enabled (and excludes dead WhiteBase).
+        let mut p2 = base_pool.clone();
+        p2.entry_bases = vec![white_offer.clone(), partial_both(true)];
+        let g2 = build_wand_craft_graph(&p2, &cfg).unwrap();
+        let (h_lo, h_hi) = g2.graph.state_action_range(HUB_MARKET_STATE as usize);
+        let hub_ids: Vec<&str> = g2.action_meta[h_lo as usize..h_hi as usize]
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            hub_ids,
+            vec!["buy_partial_both"],
+            "HUB must keep qualifying repeatable offer and filter WhiteBase"
+        );
+
+        // 3. Two incompatible repeatable partial offers (one with P1, one with P2) do NOT enable HUB.
+        let mut p3 = base_pool.clone();
+        p3.entry_bases = vec![
+            EntryBaseOffer {
+                id: "only_p1".to_owned(),
+                name_en: "Only P1".to_owned(),
+                name_ru: "Только P1".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 105,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                }],
+                price: 20.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+            EntryBaseOffer {
+                id: "only_p2".to_owned(),
+                name_en: "Only P2".to_owned(),
+                name_ru: "Только P2".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![StartingAffixSpec {
+                    mod_group: 130,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                }],
+                price: 20.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CannotSocket,
+            },
+        ];
+        let g3 = build_wand_craft_graph(&p3, &cfg).unwrap();
+        let (h_lo, h_hi) = g3.graph.state_action_range(HUB_MARKET_STATE as usize);
+        assert_eq!(
+            h_lo, h_hi,
+            "two separate partial offers carrying P1 and P2 individually must NOT enable HUB"
+        );
+
+        // 4. FinishedItem is always accepted (enables HUB when repeatable, kept in START when one-shot).
+        let finished = |repeatable: bool| EntryBaseOffer {
+            id: "finished".to_owned(),
+            name_en: "Finished".to_owned(),
+            name_ru: "Готовый".to_owned(),
+            kind: EntryBaseKind::FinishedItem,
+            rarity: Rarity::Rare,
+            affixes: vec![],
+            price: 500.0,
+            repeatable,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CannotSocket,
+        };
+        let mut p4 = base_pool.clone();
+        p4.entry_bases = vec![white_offer, finished(true)];
+        let g4 = build_wand_craft_graph(&p4, &cfg).unwrap();
+        let (h_lo, h_hi) = g4.graph.state_action_range(HUB_MARKET_STATE as usize);
+        let hub_ids_4: Vec<&str> = g4.action_meta[h_lo as usize..h_hi as usize]
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(hub_ids_4, vec!["buy_finished"]);
+
+        // 5. K-of-N OR-group: 1-of-2 with 1 craftable -> None; 1-of-2 both uncraftable -> Some(1);
+        //    2-of-3 with 1 craftable -> Some(required_count=1 over the 2 uncraftable members).
+        let req_c = ModRequirement {
+            mod_group: 20,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let req_u1 = ModRequirement {
+            mod_group: 105,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let req_u2 = ModRequirement {
+            mod_group: 130,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let g_or_craftable = GoalSpec {
+            required: vec![],
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![req_c, req_u1],
+            }],
+            allowed_bases: vec![],
+        };
+        assert!(
+            build_uncraftable_goal_spec(&base_pool, None, &g_or_craftable).is_none(),
+            "1-of-2 OR group with a craftable alternative must not produce an uncraftable constraint"
+        );
+        let g_or_both_uncraft = GoalSpec {
+            required: vec![],
+            groups: vec![AffixGroupReq {
+                required_count: 1,
+                requirements: vec![req_u1, req_u2],
+            }],
+            allowed_bases: vec![],
+        };
+        let ug_both = build_uncraftable_goal_spec(&base_pool, None, &g_or_both_uncraft).unwrap();
+        assert_eq!(ug_both.groups.len(), 1);
+        assert_eq!(ug_both.groups[0].required_count, 1);
+        assert_eq!(ug_both.groups[0].requirements.len(), 2);
+
+        let g_2_of_3 = GoalSpec {
+            required: vec![],
+            groups: vec![AffixGroupReq {
+                required_count: 2,
+                requirements: vec![req_c, req_u1, req_u2],
+            }],
+            allowed_bases: vec![],
+        };
+        let ug_2_of_3 = build_uncraftable_goal_spec(&base_pool, None, &g_2_of_3).unwrap();
+        assert_eq!(ug_2_of_3.groups[0].required_count, 1);
+        assert_eq!(ug_2_of_3.groups[0].requirements.len(), 2);
+
+        // 6. Conservative source checks: Divine/Sanctify roll-bound relaxation, Desecration,
+        //    Essence `alt_targets`, and Patch10 Upgrading Forgemark.
+        let mut p_src = base_pool.clone();
+        p_src.families.push(ModFamilySpec {
+            mod_group: 50,
+            exclusion_groups: vec![],
+            name_en: "RollBoundMod".to_owned(),
+            name_ru: "RollBoundMod".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 50,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![1.0, 0.0],
+                lich_target: LichTarget::None,
+            }],
+        });
+        let g_roll = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 50,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 1,
+                max_roll_class: 1,
+            }],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        p_src.prices.divine = 0.0;
+        p_src.allow_sanctification = false;
+        assert!(
+            build_uncraftable_goal_spec(&p_src, None, &g_roll).is_some(),
+            "roll_class=1 with weight 0 and Divine/Sanctify disabled has no craftable source"
+        );
+        p_src.prices.divine = 100.0;
+        assert!(
+            build_uncraftable_goal_spec(&p_src, None, &g_roll).is_none(),
+            "Divine enabled must conservatively relax mutable roll-bound checks"
+        );
+
+        // Desecration-only mod: uncraftable when disabled, craftable when enabled.
+        p_src.families.push(r1_family(
+            51,
+            "DesecOnly",
+            AffixSlot::Suffix,
+            0,
+            1,
+            0.0,
+            100.0,
+            LichTarget::None,
+        ));
+        let g_desec = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 51,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        p_src.allow_desecration = false;
+        assert!(build_uncraftable_goal_spec(&p_src, None, &g_desec).is_some());
+        p_src.allow_desecration = true;
+        assert!(build_uncraftable_goal_spec(&p_src, None, &g_desec).is_none());
+
+        // Essence `alt_targets` makes an otherwise weight=0 mod craftable.
+        p_src.essences.push(EssenceSpec {
+            id: "ess_alt".to_owned(),
+            name_en: "Essence Alt".to_owned(),
+            name_ru: "Эссенция".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 20,
+            target_tier: 1,
+            alt_targets: vec![(105, 1)],
+            target_roll_class: None,
+            is_abyss_mark: false,
+            max_quality_bonus: 0,
+            price: 10.0,
+        });
+        let g_105 = GoalSpec {
+            required: vec![req_u1],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        assert!(
+            build_uncraftable_goal_spec(&p_src, None, &g_105).is_none(),
+            "Essence alt_targets must count as a craftable source"
+        );
+
+        // Patch10 Upgrading Forgemark makes ilvl-capped T1 craftable from T2 at ilvl <= 35.
+        let mut p_fm = base_pool.clone();
+        p_fm.item_ilvl = 35;
+        p_fm.families.push(ModFamilySpec {
+            mod_group: 60,
+            exclusion_groups: vec![],
+            name_en: "UpgradeTarget".to_owned(),
+            name_ru: "UpgradeTarget".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![
+                ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 40,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                },
+                ModTierSpec {
+                    tier: 2,
+                    ilvl_req: 20,
+                    weight: 200.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                },
+            ],
+        });
+        let g_fm = GoalSpec {
+            required: vec![ModRequirement {
+                mod_group: 60,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            }],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        p_fm.rule_profile = RuleProfile::Patch05;
+        assert!(build_uncraftable_goal_spec(&p_fm, None, &g_fm).is_some());
+        p_fm.rule_profile = RuleProfile::Patch10;
+        p_fm.allow_fracturing = true;
+        p_fm.prices.forgemarks[3] = 25.0;
+        assert!(
+            build_uncraftable_goal_spec(&p_fm, None, &g_fm).is_none(),
+            "Patch10 Upgrading Forgemark must make T1 reachable from T2 at ilvl=35"
+        );
+
+        // 7. Losing an uncraftable mod while simultaneously gaining a craftable target (so
+        //    `dst_progress >= src_progress`) MUST still mark `any_brick_with_loss = true` and
+        //    be rejected by `Safe` and `Deterministic` modes!
+        let mut p_risk = base_pool;
+        p_risk.goal = GoalSpec {
+            required: vec![req_u1, req_c],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+        let cat_r = CanonicalCatalog::build(&p_risk).unwrap();
+        let heur_r = AdmissibleHeuristic::build(&p_risk, &cfg, &cat_r, &[]);
+        let aff_u1 = AffixDef {
+            id: AffixId::new(1).unwrap(),
+            slot: AffixSlot::Prefix,
+            mod_group: 105,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 82,
+            tag_mask: 0,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        };
+        let aff_c = AffixDef {
+            id: AffixId::new(2).unwrap(),
+            slot: AffixSlot::Suffix,
+            mod_group: 20,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 82,
+            tag_mask: 0,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        };
+        let risk_defs = [AffixDef::EMPTY, aff_u1, aff_c];
+        let src_has_u1 = ItemKey::new(
+            [AffixId::new(1).unwrap(), AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        // Outcome lost uncraftable `105` but gained craftable `20`: `dst_progress == src_progress == 1`!
+        let dst_swapped = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::new(2).unwrap(), AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let mut merged = BTreeMap::new();
+        merged.insert(dst_swapped.raw(), (dst_swapped, 1.0));
+        let (src_prog, step_risk, any_brick_with_loss) =
+            evaluate_merged_step_risk(&p_risk, &heur_r, src_has_u1, &merged, &risk_defs);
+        assert_eq!(src_prog, 1);
+        assert!((step_risk.brick_prob - 1.0).abs() < 1e-9);
+        assert!(
+            any_brick_with_loss,
+            "losing an uncraftable mod must set any_brick_with_loss even when dst_progress >= src_progress"
+        );
+        assert!(!action_allowed_by_safety(
+            CraftSafetyMode::Safe,
+            src_prog,
+            step_risk,
+            any_brick_with_loss
+        ));
+        assert!(!action_allowed_by_safety(
+            CraftSafetyMode::Deterministic,
+            src_prog,
+            step_risk,
+            any_brick_with_loss
+        ));
+    }
+
+    #[test]
+    fn hinekora_lock_cap_in_recovery_closure_preserves_probs_and_progress() {
+        let families = vec![
+            r1_family(
+                10,
+                "Target P1",
+                AffixSlot::Prefix,
+                0,
+                1,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                11,
+                "Target P2",
+                AffixSlot::Prefix,
+                0,
+                1,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Target S1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                24,
+                "Target S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                200.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Junk S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                22,
+                "Junk S3",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                23,
+                "Junk S4",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: AffixId::new(1).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(2).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 11,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(3).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 21,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(4).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 22,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 82,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        let start_key = ItemKey::new(
+            [
+                AffixId::new(1).unwrap(),
+                AffixId::new(2).unwrap(),
+                AffixId::EMPTY,
+            ],
+            [
+                AffixId::new(3).unwrap(),
+                AffixId::new(4).unwrap(),
+                AffixId::EMPTY,
+            ],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 24,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.current_item = Some(start_key);
+        pool.current_item_affixes = defs;
+        pool.keep_base = true;
+        pool.allow_fracturing = true;
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = true;
+        pool.prices.fracturing = 20.0;
+        pool.prices.hinekoras_lock = 25.0;
+        pool.prices.blessed_orb = 1.0;
+
+        // 1. Recovery closure with tight `max_states = 4` allows real states to close cleanly
+        //    while strictly capping Hinekora's Lock synthetic previews at `lock_max_states = 4`
+        //    and forwarding progress updates.
+        let tiny_recovery_cfg = CraftSolveConfig {
+            max_states: 4,
+            recovery: RecoveryMode::Automatic,
+            mc_rollouts: 20,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+        let progress = SolveProgressShared::new();
+        let (built_rec, is_rec) =
+            build_strategy_graph(&pool, &tiny_recovery_cfg, &[], Some(&progress)).unwrap();
+        assert!(is_rec, "tiny max_states=4 must trigger recovery closure");
+        assert!(
+            built_rec.preview_state_meta.len() <= tiny_recovery_cfg.max_states,
+            "recovery closure must cap synthetic Lock previews at orig max_states ({}), got {}",
+            tiny_recovery_cfg.max_states,
+            built_rec.preview_state_meta.len()
+        );
+        assert!(
+            built_rec
+                .truncated_mechanics
+                .iter()
+                .any(|m| m == "hinekora_lock"),
+            "capped Lock expansion must record hinekora_lock truncation, got {:?}",
+            built_rec.truncated_mechanics
+        );
+        built_rec.graph.validate().unwrap();
+        let mut scratch = SolverScratch::for_graph(&built_rec.graph, 0);
+        let sol = solve_ssp(
+            &built_rec.graph,
+            0.0,
+            tiny_recovery_cfg.ssp_config,
+            &mut scratch,
+        )
+        .expect("capped recovery closure must remain finitely solvable");
+        assert!(sol.expected_cost.is_finite());
+
+        // 2. Direct single + joint Lock cap test via `lock_max_states`: first measure uncapped
+        //    recovery graph (which emits both single and joint Lock previews), then cap tightly
+        //    below the joint preview count and verify atomic skip + exact probability sums!
+        let mut closure_cfg = CraftSolveConfig {
+            max_states: u32::MAX as usize,
+            recovery: RecoveryMode::Automatic,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let uncapped = build_wand_craft_graph_core(
+            &pool,
+            &closure_cfg,
+            &[],
+            true,
+            None,
+            None,
+            true,
+            Some(4_096),
+        )
+        .unwrap();
+        assert!(
+            uncapped
+                .action_meta
+                .iter()
+                .any(|m| m.id.starts_with("lock_joint_")),
+            "uncapped recovery graph should emit at least one joint Lock preview"
+        );
+        let real_state_count = uncapped.explored_states - uncapped.preview_state_meta.len();
+        let tight_lock_cap = real_state_count + 4;
+        closure_cfg.max_states = u32::MAX as usize;
+        let capped = build_wand_craft_graph_core(
+            &pool,
+            &closure_cfg,
+            &[],
+            true,
+            None,
+            None,
+            true,
+            Some(tight_lock_cap),
+        )
+        .unwrap();
+        assert!(
+            capped.explored_states <= tight_lock_cap,
+            "capped Lock graph must not exceed lock_max_states ({tight_lock_cap}), got {}",
+            capped.explored_states
+        );
+        assert!(
+            capped
+                .truncated_mechanics
+                .iter()
+                .any(|m| m == "hinekora_lock"),
+            "capped single/joint Lock must record hinekora_lock in truncated_mechanics"
+        );
+        capped.graph.validate().unwrap();
+        for act in &capped.graph.actions {
+            if act.kind == ActionKind::Stochastic {
+                let sum: f64 = capped
+                    .graph
+                    .action_outcomes(act)
+                    .iter()
+                    .map(|o| o.weight)
+                    .sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-6,
+                    "stochastic action probability sum must stay exact 1.0, got {sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn economic_dead_brick_prunes_recovery_and_non_lock_but_keeps_lock_preview() {
+        let families = vec![
+            r1_family(
+                105,
+                "Genesis P1",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                130,
+                "Genesis P2",
+                AffixSlot::Prefix,
+                0,
+                1,
+                0.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                10,
+                "Keep P3",
+                AffixSlot::Prefix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                20,
+                "Target S1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                21,
+                "Target S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                23,
+                "Junk S1",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+            r1_family(
+                24,
+                "Junk S2",
+                AffixSlot::Suffix,
+                0,
+                1,
+                500.0,
+                0.0,
+                LichTarget::None,
+            ),
+        ];
+        let defs = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: AffixId::new(1).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 105,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(2).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 130,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(3).unwrap(),
+                slot: AffixSlot::Prefix,
+                mod_group: 10,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(4).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 20,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(5).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 23,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+            AffixDef {
+                id: AffixId::new(6).unwrap(),
+                slot: AffixSlot::Suffix,
+                mod_group: 24,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 81,
+                tag_mask: 0,
+                provenance: Provenance::Normal,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            },
+        ];
+        // Full 3P + 3S Rare: P1(105) + P2(130) uncraftable, P3(10), S1(20), S2(23 junk), S3(24 junk).
+        let start_key = ItemKey::new(
+            [
+                AffixId::new(1).unwrap(),
+                AffixId::new(2).unwrap(),
+                AffixId::new(3).unwrap(),
+            ],
+            [
+                AffixId::new(4).unwrap(),
+                AffixId::new(5).unwrap(),
+                AffixId::new(6).unwrap(),
+            ],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let req = |mg: u16| ModRequirement {
+            mod_group: mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        };
+        let goal = GoalSpec {
+            required: vec![req(105), req(130), req(10), req(20), req(21)],
+            groups: vec![],
+            allowed_bases: vec![1],
+        };
+
+        let mut pool = phase2_base_pool(families, goal);
+        pool.current_item = Some(start_key);
+        pool.current_item_affixes = defs;
+        pool.keep_base = true;
+        pool.allow_desecration = true;
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = true;
+        pool.prices.exalted = 2.0;
+        pool.prices.annul = 2.0;
+        pool.prices.chaos = 2.0;
+        pool.prices.abyssal_bone = 4.0;
+        pool.prices.omen_dextral_necromancy = 6.0;
+        pool.prices.omen_dextral_exalt = 6.0;
+        pool.prices.omen_dextral_annul = 500.0;
+        pool.prices.omen_light = 5.0;
+        pool.prices.hinekoras_lock = 5.0;
+        pool.prices.blessed_orb = 1.0;
+
+        let ug = build_uncraftable_goal_spec(&pool, None, &pool.goal)
+            .expect("Genesis P1 & P2 must be uncraftable");
+        let cfg = CraftSolveConfig {
+            safety_mode: CraftSafetyMode::Economic,
+            recovery: RecoveryMode::Automatic,
+            max_states: 2_048,
+            mc_rollouts: 0,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // 1. Recovery closure (`recovery = true`) drops ALL `P(dead_brick_sid) > 0` actions
+        //    before registering unseen states (zero `annul` / `chaos` / unguarded `abyssal_bone`).
+        let rec_built =
+            build_wand_craft_graph_core(&pool, &cfg, &[], true, None, None, true, Some(2_048))
+                .unwrap();
+        assert!(
+            !rec_built
+                .action_meta
+                .iter()
+                .any(|m| matches!(m.id.as_str(), "annul" | "chaos" | "abyssal_bone")),
+            "recovery closure must drop all P(bsid)>0 actions"
+        );
+        for (sid, &k) in rec_built.graph.states.iter().enumerate() {
+            if sid >= FIRST_ITEM_STATE as usize
+                && !rec_built.preview_state_meta.contains_key(&(sid as u32))
+                && !k.flags().is_corrupted()
+            {
+                assert!(
+                    ug.is_satisfied(k, &rec_built.affix_defs),
+                    "recovery closure must not register lost-uncraftable state {sid}"
+                );
+            }
+        }
+
+        // 2. Normal search (`recovery = false`) with `allow_hinekora_lock = true` drops
+        //    non-Lock-previewable `P(bsid) > 0` actions (e.g. unguarded `abyssal_bone`),
+        //    while keeping Lock-previewable `annul` so Hinekora's Lock beats `dextral_annul` (500 Ex)!
+        let norm_built =
+            build_wand_craft_graph_core(&pool, &cfg, &[], true, None, None, false, None).unwrap();
+        assert!(
+            !norm_built
+                .action_meta
+                .iter()
+                .any(|m| m.id == "abyssal_bone"),
+            "normal Economic search must drop non-Lock-previewable P(bsid)>0 `abyssal_bone`"
+        );
+        assert!(
+            norm_built.action_meta.iter().any(|m| m.id == "annul"),
+            "normal Economic search must keep Lock-previewable `annul` for Hinekora's Lock"
+        );
+        let bundle = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let best = &bundle.report.strategies[0];
+        assert!(
+            best.expected_cost < 150.0,
+            "cheap Hinekora's Lock + Annul must beat 500 Ex Dextral Annul, got {:.2}",
+            best.expected_cost
+        );
+        assert!(
+            best.total_brick_prob.unwrap_or(0.0) <= 1e-9,
+            "optimal Lock policy must have 0% brick, got {:?}",
+            best.total_brick_prob
+        );
+
+        // 3. Normal search with `allow_hinekora_lock = false` drops ALL `P(bsid) > 0` actions
+        //    (including `annul` and `chaos`) and still solves via `dextral_annul`.
+        let mut no_lock_pool = pool;
+        no_lock_pool.allow_hinekora_lock = false;
+        let no_lock_built =
+            build_wand_craft_graph_core(&no_lock_pool, &cfg, &[], true, None, None, false, None)
+                .unwrap();
+        assert!(
+            !no_lock_built
+                .action_meta
+                .iter()
+                .any(|m| matches!(m.id.as_str(), "annul" | "chaos" | "abyssal_bone")),
+            "normal Economic search with lock disabled must drop all P(bsid)>0 actions"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn crafted_cap_allows_divine_rerollable_genesis_and_upgrading_forgemark_but_blocks_true_violation()
+     {
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            max_outcomes: 200_000,
+            max_build_ms: 0,
+            mc_rollouts: 0,
+            sensitivity_pct: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // 1. Astra's counterexample: 2 non-fractured `w = 0` Genesis mods on `current_item`
+        //    with `roll_class = 0`, goal `min_roll_class = 1`, `roll_class_weights = [1.0, 1.0]`,
+        //    Divine enabled, and Patch10 `crafted_cap = 1` (`allow_astrids_creativity = false`).
+        //    Must NOT falsely violate crafted cap, and `solve_wand_craft` must succeed via Divine!
+        let g1_id = AffixId::new(1).unwrap();
+        let g2_id = AffixId::new(2).unwrap();
+        let genesis_families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "GenesisA".to_owned(),
+                name_ru: "GenesisA".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 0.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![1.0, 1.0],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 11,
+                exclusion_groups: vec![],
+                name_en: "GenesisB".to_owned(),
+                name_ru: "GenesisB".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 50,
+                    weight: 0.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![1.0, 1.0],
+                    lich_target: LichTarget::None,
+                }],
+            },
+        ];
+        let genesis_goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: 1,
+                },
+                ModRequirement {
+                    mod_group: 11,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 1,
+                    max_roll_class: 1,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        let mut genesis_pool = phase2_base_pool(genesis_families, genesis_goal);
+        genesis_pool.rule_profile = RuleProfile::Patch10;
+        genesis_pool.item_ilvl = 82;
+        genesis_pool.keep_base = true;
+        genesis_pool.allow_astrids_creativity = false;
+        genesis_pool.prices.divine = 10.0;
+        genesis_pool.current_item = Some(ItemKey::new(
+            [g1_id, g2_id, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        genesis_pool.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: g1_id,
+                mod_group: 10,
+                tier: 1,
+                ilvl: 50,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+            AffixDef {
+                id: g2_id,
+                mod_group: 11,
+                tier: 1,
+                ilvl: 50,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+
+        assert!(
+            !is_goal_violating_crafted_cap(&genesis_pool),
+            "2 non-fractured w=0 Genesis mods rerollable by Divine must NOT violate crafted_cap=1"
+        );
+        let rep = solve_wand_craft(&genesis_pool, &cfg)
+            .expect("Divine reroll on 2 non-fractured Genesis mods must solve");
+        // Expected Divines for two independent 1/2 roll classes to both hit rc=1 is 4.0 * 10 = 40 Ex.
+        assert!(
+            (rep.strategies[0].expected_cost - 40.0).abs() < 1e-6,
+            "expected exact 40.0 Ex (4 Divines), got {:.6}",
+            rep.strategies[0].expected_cost
+        );
+
+        // If Divine is disabled, neither Genesis mod can reach rc=1 without a crafted source -> blocked.
+        let mut no_div_pool = genesis_pool.clone();
+        no_div_pool.prices.divine = 0.0;
+        assert!(
+            is_goal_violating_crafted_cap(&no_div_pool),
+            "with Divine disabled and no crafted source, roll_class=0 cannot reach min_roll_class=1"
+        );
+
+        // If both Genesis mods are fractured, Divine cannot reroll them -> blocked.
+        let mut frac_pool = genesis_pool;
+        frac_pool.current_item_affixes[1].provenance = Provenance::Fractured;
+        frac_pool.current_item_affixes[2].provenance = Provenance::Fractured;
+        frac_pool.current_item = Some(ItemKey::new(
+            [g1_id, g2_id, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare).with_flag(ItemFlags::HAS_FRACTURED, true),
+        ));
+        assert!(
+            is_goal_violating_crafted_cap(&frac_pool),
+            "fractured Genesis mods at roll_class=0 cannot be Divined to min_roll_class=1"
+        );
+
+        // 2. Patch10 Upgrading Forgemark (`ilvl = 30 <= 35`) provides a non-crafted source for
+        //    an above-ilvl T1 mod (`ilvl_req = 40`) alongside 1 crafted-only Essence mod (`cap = 1`).
+        let fm_families = vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![],
+                name_en: "UpgradedPrefix".to_owned(),
+                name_ru: "UpgradedPrefix".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![
+                    ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 40,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    },
+                    ModTierSpec {
+                        tier: 2,
+                        ilvl_req: 20,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    },
+                ],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![],
+                name_en: "EssenceOnlySuffix".to_owned(),
+                name_ru: "EssenceOnlySuffix".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 21,
+                exclusion_groups: vec![],
+                name_en: "FillerSuffix".to_owned(),
+                name_ru: "FillerSuffix".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            },
+        ];
+        let fm_goal = GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![],
+        };
+        let mut fm_pool = phase2_base_pool(fm_families, fm_goal);
+        fm_pool.rule_profile = RuleProfile::Patch10;
+        fm_pool.item_ilvl = 30;
+        fm_pool.allow_fracturing = true;
+        fm_pool.allow_astrids_creativity = false;
+        fm_pool.prices.forgemarks = [0.0, 0.0, 0.0, 5.0];
+        fm_pool.entry_bases = vec![EntryBaseOffer {
+            id: "white_base".to_owned(),
+            name_en: "White Base".to_owned(),
+            name_ru: "Белая база".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 1.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+        fm_pool.essences = vec![EssenceSpec {
+            id: "ess_s".to_owned(),
+            name_en: "Essence S".to_owned(),
+            name_ru: "Эссенция S".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 20,
+            target_tier: 1,
+            alt_targets: vec![],
+            target_roll_class: None,
+            is_abyss_mark: false,
+            max_quality_bonus: 0,
+            price: 5.0,
+        }];
+        assert!(
+            !is_goal_violating_crafted_cap(&fm_pool),
+            "Patch10 UpgradingForgemark T2->T1 must count as a non-crafted source"
+        );
+        solve_wand_craft(&fm_pool, &cfg)
+            .expect("UpgradingForgemark + 1 crafted Essence must solve under crafted_cap=1");
+
+        // Also works when T2 (`w = 0`) is already on `current_item` (non-fractured Normal) and T1
+        // (`w = 100, ilvl_req = 40`) is reachable via UpgradingForgemark.
+        let mut fm_cur_pool = fm_pool.clone();
+        fm_cur_pool.families[0].tiers[1].weight = 0.0;
+        let t2_id = AffixId::new(1).unwrap();
+        fm_cur_pool.keep_base = true;
+        fm_cur_pool.current_item = Some(ItemKey::new(
+            [t2_id, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        fm_cur_pool.current_item_affixes = vec![
+            AffixDef::EMPTY,
+            AffixDef {
+                id: t2_id,
+                mod_group: 10,
+                tier: 2,
+                ilvl: 20,
+                slot: AffixSlot::Prefix,
+                locked: false,
+                provenance: Provenance::Normal,
+                is_crafted: false,
+                special: AffixSpecial::None,
+                tag_mask: 0,
+                roll_class: 0,
+            },
+        ];
+        assert!(
+            !is_goal_violating_crafted_cap(&fm_cur_pool),
+            "existing Normal T2 on current_item upgradeable via UpgradingForgemark is non-crafted"
+        );
+        let mut fm_cur_t1_pool = fm_cur_pool.clone();
+        fm_cur_t1_pool.goal.required.truncate(1);
+        let fm_cur_res = solve_wand_craft(&fm_cur_t1_pool, &cfg).expect(
+            "existing weight=0 Normal T2 on current_item must upgrade to T1 via UpgradingForgemark",
+        );
+        assert!(
+            (fm_cur_res.strategies[0].expected_cost - 5.0).abs() < 1e-6,
+            "expected UpgradingForgemark T2->T1 cost 5.0 Ex, got {:.6}",
+            fm_cur_res.strategies[0].expected_cost
+        );
+
+        // 3. Genuine crafted-cap violation: 2 crafted-only Essence mods with `crafted_cap = 1`
+        //    (UpgradingForgemark disabled, no non-crafted source for either mod) MUST return `true`.
+        fm_pool.prices.forgemarks = [0.0; 4];
+        fm_pool.essences.push(EssenceSpec {
+            id: "ess_p".to_owned(),
+            name_en: "Essence P".to_owned(),
+            name_ru: "Эссенция P".to_owned(),
+            mode: EssenceMode::ReplaceOnRare,
+            target_mod_group: 10,
+            target_tier: 1,
+            alt_targets: vec![],
+            target_roll_class: None,
+            is_abyss_mark: false,
+            max_quality_bonus: 0,
+            price: 5.0,
+        });
+        assert!(
+            is_goal_violating_crafted_cap(&fm_pool),
+            "2 crafted-only mods under Patch10 crafted_cap=1 MUST still return true"
+        );
+        assert_eq!(
+            solve_wand_craft(&fm_pool, &cfg),
+            Err(SolverError::GoalUnreachable)
         );
     }
 }
